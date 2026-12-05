@@ -6,6 +6,7 @@
 //!
 //! 这一层不出现任何 LSP 类型：位置用 `TextSize` / `TextRange`，文件用 `FileId`。
 
+pub mod aop;
 mod assists;
 mod beans;
 mod change_signature;
