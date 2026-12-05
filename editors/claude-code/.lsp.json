@@ -1,0 +1,8 @@
+{
+  "java-analyzer": {
+    "command": "java-analyzer",
+    "extensionToLanguage": {
+      ".java": "java"
+    }
+  }
+}

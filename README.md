@@ -108,6 +108,17 @@ name = "java"
 language-servers = ["java-analyzer"]
 ```
 
+**Claude Code.** With `java-analyzer` on your `PATH`, install the plugin from this repository:
+
+```sh
+claude plugin marketplace add l0ng-ai/java-analyzer
+claude plugin install java-analyzer@java-analyzer
+```
+
+Claude then gets the server's diagnostics after every edit to a `.java` file, so it sees the
+errors `javac` would report without running a build, and its `LSP` tool can look up definitions
+and references.
+
 Zed, debugger setup and the remaining options are in [docs/editors.md](docs/editors.md).
 
 ## Configuration
@@ -121,7 +132,7 @@ the build files cannot describe can be configured with a `java-analyzer.toml`. S
 | | |
 |---|---|
 | [Features](docs/features.md) | Everything the server does, by area |
-| [Editors](docs/editors.md) | VS Code, Neovim, Helix, Zed and the debugger |
+| [Editors](docs/editors.md) | VS Code, Neovim, Helix, Zed, Claude Code and the debugger |
 | [Configuration](docs/configuration.md) | Server options, `java-analyzer.toml`, language levels, code style |
 | [Measurements](docs/measurements.md) | Speed and accuracy on the JDK and real projects |
 | [Limitations](docs/limitations.md) | What is deliberately not checked, and why |

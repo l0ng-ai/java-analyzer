@@ -1,0 +1,5 @@
+{
+  "name": "java-analyzer",
+  "description": "Java language server: diagnostics after every edit and code navigation for Claude Code",
+  "homepage": "https://github.com/l0ng-ai/java-analyzer"
+}
