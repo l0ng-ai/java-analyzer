@@ -99,13 +99,14 @@ pub fn read_file(path: &Path, encoding: Option<&'static Encoding>) -> Option<Str
 }
 
 /// 递归收集目录下所有 `.java` 文件并并行读入，按各自源码根声明的编码解码。
-/// 跳过隐藏目录；跟随目录符号链接（指向文件的链接不算），按规范路径登记进去过的
-/// 目录避免环，同一个目录经多个链接（或同时被几个源码根看到）也只走第一次。
+/// 跳过隐藏目录；跟随指向源码根以外目录的符号链接（指向文件的链接不算），按规范路径
+/// 登记进去过的目录，同一个目录经多个链接到达也只走第一次。
 pub fn load_java_files(roots: &[PathBuf], encodings: &SourceEncodings) -> Vec<LoadedFile> {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
+    let owned = canonical_roots(roots);
     for root in roots {
-        collect(root, &mut seen, &mut paths);
+        collect(root, &owned, &mut seen, &mut paths);
     }
     paths.sort();
     paths.dedup();
@@ -118,7 +119,25 @@ pub fn load_java_files(roots: &[PathBuf], encodings: &SourceEncodings) -> Vec<Lo
         .collect()
 }
 
-fn collect(dir: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
+/// 源码根的规范路径，见 [`walk_into`]。
+fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect()
+}
+
+/// 目录项是不是要走进去的目录。指向目录的链接也跟，但目标在某个源码根里面时不跟：
+/// 那些文件由所在的源码根按自己的路径加载，不能借链接算到别的模块名下（也就没有环）。
+fn walk_into(path: &Path, file_type: std::fs::FileType, owned: &[PathBuf]) -> bool {
+    if !file_type.is_symlink() {
+        return file_type.is_dir();
+    }
+    std::fs::canonicalize(path)
+        .is_ok_and(|target| target.is_dir() && !owned.iter().any(|root| target.starts_with(root)))
+}
+
+fn collect(dir: &Path, owned: &[PathBuf], seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
     // 登记走进去的目录的规范路径：环一定经过链接，链接目标登记后不会二次进入
     if let Ok(target) = std::fs::canonicalize(dir) {
         if !seen.insert(target) {
@@ -140,20 +159,11 @@ fn collect(dir: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // `DirEntry::file_type` 不跟随链接：链接要解析到目标才知道是不是目录
-        let is_dir = if file_type.is_symlink() {
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_dir() => true,
-                _ => continue,
-            }
-        } else {
-            file_type.is_dir()
-        };
-        if is_dir {
+        if walk_into(&path, file_type, owned) {
             if name.starts_with('.') {
                 continue;
             }
-            collect(&path, seen, out);
+            collect(&path, owned, seen, out);
         } else if file_type.is_file() && name.ends_with(".java") {
             out.push(path);
         }
@@ -280,8 +290,9 @@ pub fn load_dir_configs(module_roots: &[PathBuf], source_roots: &[PathBuf]) -> V
         .flat_map(|name| upward_paths(module_roots, name))
         .collect();
     let mut seen = HashSet::new();
+    let owned = canonical_roots(source_roots);
     for root in source_roots {
-        collect_named(root, &NAMES, &mut seen, &mut paths);
+        collect_named(root, &NAMES, &owned, &mut seen, &mut paths);
     }
     paths.sort();
     paths.dedup();
@@ -296,7 +307,13 @@ pub fn load_dir_configs(module_roots: &[PathBuf], source_roots: &[PathBuf]) -> V
 
 /// 目录下（递归，跳过隐藏目录）所有叫 `name` 的文件。跟 [`collect`] 一样跟随目录
 /// 符号链接，按规范路径避免环和重复；链接本身就是文件的（符号链接的 `lombok.config`）不跟。
-fn collect_named(dir: &Path, names: &[&str], seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
+fn collect_named(
+    dir: &Path,
+    names: &[&str],
+    owned: &[PathBuf],
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
     if let Ok(target) = std::fs::canonicalize(dir) {
         if !seen.insert(target) {
             return;
@@ -310,17 +327,9 @@ fn collect_named(dir: &Path, names: &[&str], seen: &mut HashSet<PathBuf>, out: &
             continue;
         };
         let file_name = entry.file_name();
-        let is_dir = if file_type.is_symlink() {
-            match std::fs::metadata(entry.path()) {
-                Ok(meta) if meta.is_dir() => true,
-                _ => continue,
-            }
-        } else {
-            file_type.is_dir()
-        };
-        if is_dir {
+        if walk_into(&entry.path(), file_type, owned) {
             if !file_name.to_string_lossy().starts_with('.') {
-                collect_named(&entry.path(), names, seen, out);
+                collect_named(&entry.path(), names, owned, seen, out);
             }
         } else if file_type.is_file() && names.iter().any(|name| file_name == *name) {
             out.push(entry.path());
@@ -498,6 +507,25 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["A.java", "B.java"]);
+    }
+
+    /// 链接指向另一个源码根里面时不跟：文件按那个源码根自己的路径加载，和遍历顺序无关。
+    #[test]
+    fn a_symlink_into_another_source_root_is_not_followed() {
+        let dir = TempDir::new("symlink-other-root");
+        let first = dir.0.join("a/src/main/java");
+        let second = dir.0.join("b/src/main/java");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(second.join("b")).unwrap();
+        std::fs::write(second.join("b/B.java"), SOURCE).unwrap();
+        if !link_dir(&second.join("b"), &first.join("b")) {
+            eprintln!("无法创建目录符号链接，跳过");
+            return;
+        }
+
+        let files = load_java_files(&[first, second.clone()], &SourceEncodings::default());
+        let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+        assert_eq!(paths, [second.join("b/B.java").as_path()]);
     }
 
     /// 链接进去的目录里的 `lombok.config` 也要收集到。
