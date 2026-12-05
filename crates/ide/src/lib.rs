@@ -7,6 +7,7 @@
 //! 这一层不出现任何 LSP 类型：位置用 `TextSize` / `TextRange`，文件用 `FileId`。
 
 pub mod aop;
+mod aop_markers;
 mod assists;
 mod beans;
 mod change_signature;
@@ -65,6 +66,7 @@ pub use ide_diagnostics::{
 pub use salsa::Cancelled;
 
 pub use crate::{
+    aop_markers::{AopAdviceKind, AopMarker, AopMarkerDirection, AopMarkerTarget},
     assists::{
         Assist, AssistKind, ExtractInterfaceInfo, ExtractInterfaceMember, RefactorProblem,
         RefactorSeverity,
@@ -952,6 +954,15 @@ impl Analysis {
         self.with_db(|db| {
             Self::file(db, file_id)
                 .map(|file| beans::bean_markers(db, file))
+                .unwrap_or_default()
+        })
+    }
+
+    /// 文件里的 Spring AOP 标记，两个方向（编辑器的行侧图标用）。
+    pub fn spring_aop_markers(&self, file_id: FileId) -> Cancellable<Vec<AopMarker>> {
+        self.with_db(|db| {
+            Self::file(db, file_id)
+                .map(|file| aop_markers::aop_markers(db, file))
                 .unwrap_or_default()
         })
     }

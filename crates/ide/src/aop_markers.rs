@@ -1,0 +1,721 @@
+//! Spring AOP 的索引与编辑器行侧标记（第一个切片）。
+//!
+//! 切面是直接带 `@Aspect` 的类；advice 是带 `@Before` / `@After` / `@AfterReturning` /
+//! `@AfterThrowing` / `@Around` 的方法，`@Pointcut` 方法提供具名 pointcut。注解先按文件的
+//! import 解析成全限定名再比较，源码里写简单名还是全限定名不影响结果，不同包里同名的注解
+//! 也不会互相匹配。pointcut 的解析与匹配用 [`crate::aop`]。
+//!
+//! 标记和 `beans.rs` 一样用 salsa 查询按文件缓存：`file_aspects` / `file_pointcuts` /
+//! `file_join_points` 只随所在文件变化，`workspace_*` 把它们汇总起来，重复请求不用重新扫描
+//! 工作区。只有工作区源码里的方法连接点，构造器和静态初始化块不在其中。
+
+use std::{collections::HashMap, sync::Arc};
+
+use base_db::{workspace, Db, FileId, SourceFile};
+use hir::{
+    class_data, class_in_file, expr_constant, field_constant, is_subtype, lookup_class,
+    source_class_index, BodyId, ClassId, Definition, MethodId, Semantics, Ty, TypeNs, TypeScope,
+};
+use smol_str::SmolStr;
+use syntax::{
+    ast::{self, AstNode},
+    SyntaxKind, TextRange,
+};
+
+use crate::{
+    aop::{parse, JoinPointContext, Pointcut, Pointcuts},
+    endpoints::annotations,
+};
+
+const ASPECT: &str = "org/aspectj/lang/annotation/Aspect";
+const POINTCUT: &str = "org/aspectj/lang/annotation/Pointcut";
+const ORDER: &str = "org/springframework/core/annotation/Order";
+const ORDERED: &str = "org/springframework/core/annotation/Ordered";
+
+/// advice 注解和它对应的类型。
+const ADVICES: &[(&str, AopAdviceKind)] = &[
+    ("org/aspectj/lang/annotation/Before", AopAdviceKind::Before),
+    ("org/aspectj/lang/annotation/After", AopAdviceKind::After),
+    (
+        "org/aspectj/lang/annotation/AfterReturning",
+        AopAdviceKind::AfterReturning,
+    ),
+    (
+        "org/aspectj/lang/annotation/AfterThrowing",
+        AopAdviceKind::AfterThrowing,
+    ),
+    ("org/aspectj/lang/annotation/Around", AopAdviceKind::Around),
+];
+
+/// 编辑器行侧图标的方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AopMarkerDirection {
+    /// 被通知的方法 → 通知它的 advice 方法
+    ToAdvice,
+    /// advice 方法 → 它通知的方法
+    ToAdvised,
+}
+
+/// advice 的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AopAdviceKind {
+    Before,
+    After,
+    AfterReturning,
+    AfterThrowing,
+    Around,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AopMarkerTarget {
+    pub file_id: FileId,
+    /// advice 方法名，或被通知的方法名
+    pub range: TextRange,
+    pub label: String,
+    /// 指向 advice 方法的标记带种类；指向被通知方法的标记为空
+    pub advice_kind: Option<AopAdviceKind>,
+    /// 切面的 Spring order；不知道时为空
+    pub order: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AopMarker {
+    /// 本文件里的方法名范围
+    pub range: TextRange,
+    pub name: SmolStr,
+    pub direction: AopMarkerDirection,
+    pub targets: Vec<AopMarkerTarget>,
+}
+
+/// 解析后的 advice：所属切面、方法名位置、种类和展开好的 pointcut。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Advice {
+    file_id: FileId,
+    /// 切面类的全限定名（点分）
+    aspect_name: String,
+    /// 切面类的简单名
+    aspect_simple: String,
+    /// advice 方法名和它的范围
+    name: SmolStr,
+    range: TextRange,
+    kind: AopAdviceKind,
+    order: Option<i32>,
+    /// 还没展开具名引用的表达式
+    pointcut: Pointcut,
+}
+
+/// 工作区里的一个方法连接点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JoinPoint {
+    file_id: FileId,
+    class: ClassId,
+    /// 声明类型的全限定名（点分，成员类用 `.`）
+    type_name: String,
+    type_simple: String,
+    method_name: SmolStr,
+    name_range: TextRange,
+    /// 形参类型，已擦除泛型实参；可变参数按数组
+    params: Vec<String>,
+    /// 直接写在方法上的注解类型（全限定名）
+    method_annotations: Vec<String>,
+    /// 直接写在声明类型上的注解类型（全限定名）
+    type_annotations: Vec<String>,
+}
+
+/// 节点上直接声明的注解，按解析后的类给出。
+fn resolved_annotations(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &syntax::SyntaxNode,
+) -> Vec<(ClassId, ast::Annotation)> {
+    annotations(node)
+        .into_iter()
+        .filter_map(|(_, annotation)| {
+            let segments = annotation.name()?.segments();
+            let scope = sema.type_scope(file, annotation.syntax());
+            match hir::resolve_type_path(db, &scope, &segments)? {
+                TypeNs::Class(class) => Some((class, annotation)),
+                TypeNs::TypeParam(_) => None,
+            }
+        })
+        .collect()
+}
+
+fn find_annotation<'a>(
+    list: &'a [(ClassId, ast::Annotation)],
+    db: &dyn Db,
+    binary_name: &str,
+) -> Option<&'a ast::Annotation> {
+    list.iter()
+        .find(|(class, _)| class.binary_name(db) == binary_name)
+        .map(|(_, annotation)| annotation)
+}
+
+/// 注解里 `value` 属性的表达式（不写名字的唯一实参也是 `value`）。
+fn value_expr(annotation: &ast::Annotation) -> Option<ast::Expr> {
+    let args = annotation.arg_list()?;
+    let args: Vec<ast::AnnotationArg> = args.args().collect();
+    if args.iter().all(|arg| arg.name_ref().is_none()) {
+        return args.first()?.value_expr();
+    }
+    args.into_iter()
+        .find(|arg| arg.name_ref().is_some_and(|name| name.text() == "value"))?
+        .value_expr()
+}
+
+/// 注解里的 pointcut 文本：`value`，`@AfterReturning` / `@AfterThrowing` 还可以是
+/// `pointcut`（Spring 把两者当作同一个属性）。
+fn pointcut_text(annotation: &ast::Annotation) -> Option<String> {
+    crate::endpoints::attribute_strings(annotation, &["value", "pointcut"])
+        .into_iter()
+        .find(|text| !text.is_empty())
+}
+
+fn parse_java_int(text: &str) -> Option<i32> {
+    let text = text.replace('_', "");
+    let (digits, radix) = if let Some(hex) = text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        (hex, 16)
+    } else if let Some(bin) = text.strip_prefix("0b").or(text.strip_prefix("0B")) {
+        (bin, 2)
+    } else if text.len() > 1 && text.starts_with('0') {
+        (&text[1..], 8)
+    } else {
+        (text.as_str(), 10)
+    };
+    i32::try_from(i64::from_str_radix(digits, radix).ok()?).ok()
+}
+
+fn field_int(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    name: &ast::NameRef,
+) -> Option<i32> {
+    let Definition::Field(field) = sema.classify_name_ref(file, name)? else {
+        return None;
+    };
+    match field_constant(db, field)? {
+        hir::Constant::Int(value) => Some(value),
+        hir::Constant::Char(value) => Some(i32::from(value)),
+        hir::Constant::Long(value) => i32::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+/// 注解属性里的 int 常量表达式。注解实参不在任何方法体里，先用 `classify_name_ref` 解析
+/// 名字，再按 Java 的整数运算求值。
+fn eval_int(db: &dyn Db, sema: &Semantics<'_>, file: SourceFile, expr: &ast::Expr) -> Option<i32> {
+    use ast::Expr;
+    Some(match expr {
+        Expr::Literal(literal) => {
+            let token = literal.token()?;
+            match token.kind() {
+                SyntaxKind::INT_LITERAL => parse_java_int(token.text())?,
+                SyntaxKind::CHAR_LITERAL => {
+                    let text = token
+                        .text()
+                        .strip_prefix('\'')
+                        .and_then(|text| text.strip_suffix('\''))?;
+                    let mut chars = text.chars();
+                    let value = chars.next()?;
+                    if chars.next().is_some() {
+                        return None;
+                    }
+                    value as i32
+                }
+                _ => return None,
+            }
+        }
+        Expr::ParenExpr(paren) => eval_int(db, sema, file, &paren.expr()?)?,
+        Expr::UnaryExpr(unary) => {
+            let value = eval_int(db, sema, file, &unary.operand()?)?;
+            match unary.op_token()?.kind() {
+                SyntaxKind::MINUS => value.wrapping_neg(),
+                SyntaxKind::PLUS => value,
+                SyntaxKind::TILDE => !value,
+                _ => return None,
+            }
+        }
+        Expr::BinaryExpr(binary) => {
+            let left = eval_int(db, sema, file, &binary.lhs()?)?;
+            let right = eval_int(db, sema, file, &binary.rhs()?)?;
+            match binary.op_kind()? {
+                SyntaxKind::PLUS => left.wrapping_add(right),
+                SyntaxKind::MINUS => left.wrapping_sub(right),
+                SyntaxKind::STAR => left.wrapping_mul(right),
+                SyntaxKind::SLASH if right == 0 => return None,
+                SyntaxKind::SLASH => left.wrapping_div(right),
+                SyntaxKind::PERCENT if right == 0 => return None,
+                SyntaxKind::PERCENT => left.wrapping_rem(right),
+                SyntaxKind::AMP => left & right,
+                SyntaxKind::PIPE => left | right,
+                SyntaxKind::CARET => left ^ right,
+                SyntaxKind::SHL => left.wrapping_shl(right as u32),
+                SyntaxKind::SHR => left.wrapping_shr(right as u32),
+                SyntaxKind::USHR => ((left as u32) >> (right as u32)) as i32,
+                _ => return None,
+            }
+        }
+        Expr::NameExpr(name) => field_int(db, sema, file, &name.name_ref()?)?,
+        Expr::FieldAccess(field) => field_int(db, sema, file, &field.name_ref()?)?,
+        _ => return None,
+    })
+}
+
+/// `@Order` 的值，或 `Ordered.getOrder()` 常量返回值。
+fn aspect_order(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    class: ClassId,
+    list: &[(ClassId, ast::Annotation)],
+) -> Option<i32> {
+    if let Some(annotation) = find_annotation(list, db, ORDER) {
+        return value_expr(annotation).and_then(|expr| eval_int(db, sema, file, &expr));
+    }
+    let ordered = sema.class_by_binary_name(ORDERED)?;
+    if !is_subtype(db, &Ty::class(class), &Ty::class(ordered)) {
+        return None;
+    }
+    let data = class_data(db, class)?;
+    let idx = data.methods.iter().position(|method| {
+        method.name.as_str() == "getOrder"
+            && method.params.is_empty()
+            && !method.is_constructor
+            && method.has_body
+    })?;
+    let method = MethodId {
+        class,
+        idx: idx as u32,
+    };
+    let body = BodyId::Method(method);
+    let (_, node) = hir::body_syntax(db, body)?;
+    let decl = ast::MethodDecl::cast(node)?;
+    let ret = decl
+        .body()?
+        .statements()
+        .find_map(|statement| match statement {
+            ast::Stmt::ReturnStmt(ret) => ret.expr(),
+            _ => None,
+        })?;
+    match expr_constant(db, &sema.infer(body), ret.syntax())? {
+        hir::Constant::Int(value) => Some(value),
+        hir::Constant::Char(value) => Some(i32::from(value)),
+        hir::Constant::Long(value) => i32::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+/// 把 pointcut 注解模式里的名字按 `scope` 的 import / 类作用域解析成全限定名。
+fn resolve_pointcut_types(db: &dyn Db, scope: &TypeScope, pointcut: Pointcut) -> Pointcut {
+    pointcut.resolve_annotation_types(&|name| {
+        if name.contains('*') || name.contains("..") || name.contains('+') {
+            return None;
+        }
+        let segments: Vec<&str> = name.split('.').collect();
+        match hir::resolve_type_path(db, scope, &segments)? {
+            TypeNs::Class(class) => Some(class.qualified_name(db)),
+            TypeNs::TypeParam(_) => None,
+        }
+    })
+}
+
+/// 文件里的切面及其 advice（`pointcut` 还没有展开具名引用）。
+#[salsa::tracked]
+fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
+    let text: &str = file.text(db);
+    if !text.contains("@Aspect") && !text.contains("aspectj.lang.annotation") {
+        return Arc::new(Vec::new());
+    }
+    let file_id = file.file_id(db);
+    let sema = Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    let mut advices = Vec::new();
+    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+        let Some(class) = sema.class_of_decl(file, &decl) else {
+            continue;
+        };
+        let list = resolved_annotations(db, &sema, file, decl.syntax());
+        if find_annotation(&list, db, ASPECT).is_none() {
+            continue;
+        }
+        let (Some(_), Some(body)) = (decl.name(), decl.body()) else {
+            continue;
+        };
+        let aspect_name = class.qualified_name(db);
+        let aspect_simple = class_data(db, class)
+            .map(|data| data.name.to_string())
+            .unwrap_or_default();
+        let order = aspect_order(db, &sema, file, class, &list);
+        for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
+            let Some(name) = method.name() else {
+                continue;
+            };
+            let list = resolved_annotations(db, &sema, file, method.syntax());
+            let scope = sema.type_scope(file, method.syntax());
+            for (binary_name, kind) in ADVICES {
+                let Some(annotation) = find_annotation(&list, db, binary_name) else {
+                    continue;
+                };
+                let Some(pointcut) = pointcut_text(annotation).and_then(|text| parse(&text).ok())
+                else {
+                    continue;
+                };
+                advices.push(Advice {
+                    file_id,
+                    aspect_name: aspect_name.clone(),
+                    aspect_simple: aspect_simple.clone(),
+                    name: name.text(),
+                    range: name.syntax().text_range(),
+                    kind: *kind,
+                    order,
+                    pointcut: resolve_pointcut_types(db, &scope, pointcut),
+                });
+            }
+        }
+    }
+    Arc::new(advices)
+}
+
+/// 工作区里所有切面的 advice。
+#[salsa::tracked]
+fn workspace_advices(db: &dyn Db) -> Arc<Vec<Advice>> {
+    let files = workspace(db).files(db);
+    let mut res = Vec::new();
+    for (_, file) in files.workspace_files() {
+        db.unwind_if_revision_cancelled();
+        res.extend(file_aspects(db, file).iter().cloned());
+    }
+    Arc::new(res)
+}
+
+/// 文件里 `@Pointcut` 方法定义的具名 pointcut：`(声明类型全限定名, 名字, 表达式)`。
+#[salsa::tracked]
+fn file_pointcuts(db: &dyn Db, file: SourceFile) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
+    let text: &str = file.text(db);
+    if !text.contains("@Pointcut") && !text.contains("aspectj.lang.annotation") {
+        return Arc::new(Vec::new());
+    }
+    let sema = Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    let mut res = Vec::new();
+    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+        let Some(class) = sema.class_of_decl(file, &decl) else {
+            continue;
+        };
+        let Some(body) = decl.body() else {
+            continue;
+        };
+        for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
+            let Some(name) = method.name() else {
+                continue;
+            };
+            let list = resolved_annotations(db, &sema, file, method.syntax());
+            let Some(annotation) = find_annotation(&list, db, POINTCUT) else {
+                continue;
+            };
+            let Some(pointcut) = pointcut_text(annotation).and_then(|text| parse(&text).ok())
+            else {
+                continue;
+            };
+            let scope = sema.type_scope(file, method.syntax());
+            res.push((
+                class.qualified_name(db),
+                name.text(),
+                resolve_pointcut_types(db, &scope, pointcut),
+            ));
+        }
+    }
+    Arc::new(res)
+}
+
+/// 工作区里全部 `@Pointcut` 定义。
+#[salsa::tracked]
+fn workspace_pointcuts(db: &dyn Db) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
+    let files = workspace(db).files(db);
+    let mut res = Vec::new();
+    for (_, file) in files.workspace_files() {
+        db.unwind_if_revision_cancelled();
+        res.extend(file_pointcuts(db, file).iter().cloned());
+    }
+    Arc::new(res)
+}
+
+/// 展开具名引用之后的 advice；无法解析的整条丢弃。
+#[salsa::tracked]
+fn workspace_resolved_advices(db: &dyn Db) -> Arc<Vec<(Advice, Pointcut)>> {
+    let advices = workspace_advices(db);
+    if advices.is_empty() {
+        return Arc::new(Vec::new());
+    }
+    let definitions = workspace_pointcuts(db);
+    let mut pointcuts: HashMap<&str, Pointcuts> = HashMap::new();
+    let mut res = Vec::new();
+    for advice in advices.iter() {
+        let entries = pointcuts
+            .entry(advice.aspect_name.as_str())
+            .or_insert_with(|| {
+                let mut pointcuts = Pointcuts::new(advice.aspect_name.as_str());
+                for (owner, name, pointcut) in definitions.iter() {
+                    pointcuts.insert(owner.as_str(), name.as_str(), pointcut.clone());
+                }
+                pointcuts
+            });
+        if let Ok(pointcut) = entries.resolve(&advice.pointcut) {
+            res.push((advice.clone(), pointcut));
+        }
+    }
+    Arc::new(res)
+}
+
+/// 形参类型的匹配名字：擦除泛型实参，可变参数按数组。
+fn param_type(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    param: &ast::Param,
+) -> Option<String> {
+    let ty = sema.resolve_type(file, &param.ty()?);
+    let mut name = ty.erasure(db).display_qualified(db);
+    if param.is_varargs() {
+        name.push_str("[]");
+    }
+    Some(name)
+}
+
+/// 文件里的方法连接点（构造器和静态初始化块不算）。
+#[salsa::tracked]
+fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
+    let file_id = file.file_id(db);
+    let sema = Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    let mut res = Vec::new();
+    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+        let Some(class) = sema.class_of_decl(file, &decl) else {
+            continue;
+        };
+        let Some(body) = decl.body() else {
+            continue;
+        };
+        let type_name = class.qualified_name(db);
+        let type_simple = class_data(db, class)
+            .map(|data| data.name.to_string())
+            .unwrap_or_else(|| type_name.rsplit('.').next().unwrap_or_default().to_string());
+        let type_annotations: Vec<String> = resolved_annotations(db, &sema, file, decl.syntax())
+            .into_iter()
+            .map(|(class, _)| class.qualified_name(db))
+            .collect();
+        for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
+            let Some(name) = method.name() else {
+                continue;
+            };
+            let params = method
+                .param_list()
+                .iter()
+                .flat_map(|list| list.params())
+                .filter_map(|param| param_type(db, &sema, file, &param))
+                .collect();
+            let method_annotations = resolved_annotations(db, &sema, file, method.syntax())
+                .into_iter()
+                .map(|(class, _)| class.qualified_name(db))
+                .collect();
+            res.push(JoinPoint {
+                file_id,
+                class,
+                type_name: type_name.clone(),
+                type_simple: type_simple.clone(),
+                method_name: name.text(),
+                name_range: name.syntax().text_range(),
+                params,
+                method_annotations,
+                type_annotations: type_annotations.clone(),
+            });
+        }
+    }
+    Arc::new(res)
+}
+
+/// 工作区里全部方法连接点。
+#[salsa::tracked]
+fn workspace_join_points(db: &dyn Db) -> Arc<Vec<JoinPoint>> {
+    let files = workspace(db).files(db);
+    let mut res = Vec::new();
+    for (_, file) in files.workspace_files() {
+        db.unwind_if_revision_cancelled();
+        res.extend(file_join_points(db, file).iter().cloned());
+    }
+    Arc::new(res)
+}
+
+/// 按名字解析一个类型：先按全限定名，再按简单名在工作区里找（A1 的约定：任意一个
+/// 同名的类在继承关系上成立即可）。
+fn class_by_name(db: &dyn Db, name: &str) -> Option<ClassId> {
+    if name.contains('*') || name.contains("..") || name.contains("[]") || name.contains('?') {
+        return None;
+    }
+    let binary_name = name.replace('.', "/");
+    if let Some(class) = lookup_class(db, &binary_name) {
+        return Some(class);
+    }
+    let simple = name.rsplit('.').next()?;
+    let index = source_class_index(db);
+    let found = index.iter().find_map(|(binary_name, file, _)| {
+        let candidate = binary_name.rsplit(['/', '$']).next().unwrap_or(binary_name);
+        (candidate == simple).then(|| class_in_file(db, file, binary_name))
+    });
+    found
+}
+
+struct Context<'a> {
+    db: &'a dyn Db,
+    point: &'a JoinPoint,
+}
+
+impl JoinPointContext for Context<'_> {
+    fn declaring_type(&self) -> &str {
+        &self.point.type_name
+    }
+
+    fn method_name(&self) -> &str {
+        &self.point.method_name
+    }
+
+    fn param_types(&self) -> &[String] {
+        &self.point.params
+    }
+
+    fn method_annotations(&self) -> &[String] {
+        &self.point.method_annotations
+    }
+
+    fn type_annotations(&self) -> &[String] {
+        &self.point.type_annotations
+    }
+
+    fn is_subtype(&self, type_name: &str, of_type_name: &str) -> bool {
+        let (Some(actual), Some(base)) = (
+            class_by_name(self.db, type_name),
+            class_by_name(self.db, of_type_name),
+        ) else {
+            return false;
+        };
+        is_subtype(self.db, &Ty::class(actual), &Ty::class(base))
+    }
+}
+
+/// 简单名重名的类型：`简单名 → 是否不止一个全限定名`。
+fn ambiguous_names<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<&'a str, bool> {
+    let mut seen: HashMap<&str, &str> = HashMap::new();
+    let mut ambiguous: HashMap<&str, bool> = HashMap::new();
+    for (simple, fqn) in pairs {
+        match seen.get(simple) {
+            Some(other) if *other != fqn => {
+                ambiguous.insert(simple, true);
+            }
+            Some(_) => {}
+            None => {
+                seen.insert(simple, fqn);
+                ambiguous.insert(simple, false);
+            }
+        }
+    }
+    ambiguous
+}
+
+fn type_label(ambiguous: &HashMap<&str, bool>, simple: &str, fqn: &str, method: &str) -> String {
+    let owner = if ambiguous.get(simple).copied().unwrap_or(false) {
+        fqn
+    } else {
+        simple
+    };
+    format!("{owner}.{method}")
+}
+
+/// 一个文件里的全部 AOP 标记，两个方向一次给出（编辑器画行侧图标用）。
+pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Vec<AopMarker> {
+    let file_id = file.file_id(db);
+    let advices = workspace_resolved_advices(db);
+    if advices.is_empty() {
+        return Vec::new();
+    }
+    let mut res = Vec::new();
+
+    // 本文件里被通知的方法 → advice 方法
+    let aspect_names = ambiguous_names(
+        advices
+            .iter()
+            .map(|(advice, _)| (advice.aspect_simple.as_str(), advice.aspect_name.as_str())),
+    );
+    for point in file_join_points(db, file).iter() {
+        let mut targets = Vec::new();
+        for (advice, pointcut) in advices.iter() {
+            if pointcut.matches(&Context { db, point }) {
+                targets.push(AopMarkerTarget {
+                    file_id: advice.file_id,
+                    range: advice.range,
+                    label: type_label(
+                        &aspect_names,
+                        &advice.aspect_simple,
+                        &advice.aspect_name,
+                        &advice.name,
+                    ),
+                    advice_kind: Some(advice.kind),
+                    order: advice.order,
+                });
+            }
+        }
+        if !targets.is_empty() {
+            res.push(AopMarker {
+                range: point.name_range,
+                name: point.method_name.clone(),
+                direction: AopMarkerDirection::ToAdvice,
+                targets,
+            });
+        }
+    }
+
+    // 本文件里的 advice 方法 → 被通知的方法
+    let local: Vec<&(Advice, Pointcut)> = advices
+        .iter()
+        .filter(|(advice, _)| advice.file_id == file_id)
+        .collect();
+    if !local.is_empty() {
+        let points = workspace_join_points(db);
+        let type_names = ambiguous_names(
+            points
+                .iter()
+                .map(|point| (point.type_simple.as_str(), point.type_name.as_str())),
+        );
+        for (advice, pointcut) in local {
+            let mut targets = Vec::new();
+            for point in points.iter() {
+                if pointcut.matches(&Context { db, point }) {
+                    targets.push(AopMarkerTarget {
+                        file_id: point.file_id,
+                        range: point.name_range,
+                        label: type_label(
+                            &type_names,
+                            &point.type_simple,
+                            &point.type_name,
+                            &point.method_name,
+                        ),
+                        advice_kind: None,
+                        order: None,
+                    });
+                }
+            }
+            if !targets.is_empty() {
+                res.push(AopMarker {
+                    range: advice.range,
+                    name: advice.name.clone(),
+                    direction: AopMarkerDirection::ToAdvised,
+                    targets,
+                });
+            }
+        }
+    }
+
+    res.sort_by_key(|marker| (marker.range.start(), marker.range.end(), marker.direction));
+    res
+}

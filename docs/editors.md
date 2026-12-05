@@ -392,6 +392,63 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 通知会合并：第一次修改之后约 300 毫秒才发，这期间的修改只算一次，连续输入时最多每 300 毫秒一次。
 没有声明的客户端不会收到它。
 
+### `java-analyzer/springAopMarkers`
+
+一个已打开的 Java 文件里全部 Spring AOP 关系，两个方向一次给出，供编辑器在行侧画图标：
+被通知的方法（`direction` 是 `toAdvice`）跳到通知它的 advice 方法，advice 方法（`toAdvised`）
+跳到它通知的方法。pointcut 的配对规则和 advice 注解上的跳转相同，只是不用每个方法各发一次请求。
+
+```jsonc
+// 参数
+{ "textDocument": { "uri": "file:///.../Checkout.java" } }
+// 结果
+{
+  "markers": [
+    {
+      "range": { "start": { "line": 4, "character": 18 }, "end": { "line": 4, "character": 26 } },
+      "name": "checkout",
+      "direction": "toAdvice",          // 或 "toAdvised"
+      "targets": [
+        {
+          "location": { "uri": "file:///.../AuditAspect.java", "range": { "start": { "line": 12, "character": 16 }, "end": { "line": 12, "character": 21 } } },
+          "label": "AuditAspect.audit",
+          "adviceKind": "before",       // before | after | afterReturning | afterThrowing | around
+          "order": 1                    // Spring order，不知道时为 null
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `range` 是本文件里方法名的范围；目标的 `range` 是对方方法名的范围。位置用协商的编码。
+  标记按 `range`、方向排序，目标按 order 从小到大（不知道 order 的排在最后）、再按 URI 和
+  范围排序；没有目标的标记不列出，`markers` 为空表示这个文件没有 AOP 关系。
+- 切面是直接带 `@Aspect` 的类；advice 是带 `@Before` / `@After` / `@AfterReturning` /
+  `@AfterThrowing` / `@Around` 的方法。pointcut 文本取注解的 `value`，`@AfterReturning` /
+  `@AfterThrowing` 也可以用 `pointcut` 属性（Spring 把它当作 `value` 的别名）；`returning` /
+  `throwing` 不参与匹配。`@Pointcut` 方法提供具名 pointcut，可以跨切面按 `Type.name()` 或全限定名
+  引用。注解类型按文件的 import 解析成全限定名，源码里写简单名或全限定名结果相同。
+- `adviceKind` 和 `order` 只在指向 advice 方法的标记上有值，指向被通知方法的标记里是 `null`。
+  `order` 取自类上的 `@Order(<int 字面量或编译期常量>)`，或实现了
+  `org.springframework.core.annotation.Ordered` 的 `getOrder()` 的常量返回值；静态上算不出来时为
+  `null`。lower value = higher precedence。
+- 工程还在导入时，请求等导入完成再回答；可以用 `$/cancelRequest` 取消，执行中遇到新的编辑
+  回复 `ContentModified`。
+
+别的文件改了（例如切面里的 pointcut、`@Aspect` 或 `@Order`）也会改变已打开文件的标记。
+客户端在 `initialize` 的 `capabilities.experimental` 里声明
+`"java-analyzer/springAopMarkersChanged": true` 时，服务器应用了 Java 文件或构建文件的修改、
+以及导入完成之后发送通知 `java-analyzer/springAopMarkersChanged`（参数为空对象），客户端据此
+重新请求可见文件的标记。通知会合并：第一次修改之后约 300 毫秒才发，这期间的修改只算一次，
+连续输入时最多每 300 毫秒一次。没有声明的客户端不会收到它。
+
+第一个切片支持 `execution`、`within`、`@annotation`、`@within`、具名 `@Pointcut` 引用、
+`&&` / `||` / `!` 和括号。不支持 XML `<aop:config>`、introduction / `@DeclareParents`、
+`bean(...)`、运行时的 `args` / `target` / `this`、Kotlin 切面、profile 和条件装配；pointcut 里
+出现这些设计符时整条 advice 不产生标记。构造器和静态初始化块不是连接点，只看工作区源码，
+不看依赖库里的类。
+
 ### `java-analyzer/extractInterfaceInfo` / `java-analyzer/extractInterface`
 
 给有对话框的客户端分两步做提取接口。两个请求都在 `capabilities.experimental` 里声明；

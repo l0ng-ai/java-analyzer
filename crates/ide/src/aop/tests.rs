@@ -88,6 +88,30 @@ fn parse_error(text: &str) -> PointcutError {
 }
 
 #[test]
+fn annotation_type_names_can_be_resolved_to_full_names() {
+    let pointcut = parse("@annotation(Logged)")
+        .unwrap()
+        .resolve_annotation_types(&|name| {
+            (name == "Logged").then(|| "com.example.Loggable".to_string())
+        });
+    assert!(pointcut.matches(
+        &Fake::new("com.example.Checkout", "m").method_annotation("com.example.Loggable")
+    ));
+    // 另一个包里同名的注解不再匹配
+    assert!(!pointcut
+        .matches(&Fake::new("com.example.Checkout", "m").method_annotation("com.other.Loggable")));
+    assert!(!pointcut
+        .matches(&Fake::new("com.example.Checkout", "m").method_annotation("com.example.Other")));
+
+    // resolve 返回 None 时保留原来的简单名
+    let pointcut = parse("@within(Logged)")
+        .unwrap()
+        .resolve_annotation_types(&|_| None);
+    assert!(pointcut
+        .matches(&Fake::new("com.example.Checkout", "m").type_annotation("com.example.Logged")));
+}
+
+#[test]
 fn and_binds_tighter_than_or() {
     let pointcut = "execution(* a()) || execution(* b()) && within(com.example.Wanted)";
     assert!(matches(pointcut, &Fake::new("com.example.Other", "a")));

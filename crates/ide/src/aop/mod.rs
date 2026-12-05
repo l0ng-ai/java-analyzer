@@ -119,6 +119,34 @@ pub enum Pointcut {
 }
 
 impl Pointcut {
+    /// 把 `@annotation` / `@within` 里的类型名换写成 `resolve` 给出的名字（通常是全限定名）。
+    ///
+    /// 集成层按声明这个表达式的切面（或 `@Pointcut` 方法所在的类）的 import / 作用域解析，
+    /// 这样 `@annotation(Loggable)` 只匹配 import 指向的那个注解，不会匹配别的包里同名的注解。
+    /// `resolve` 返回 `None` 时保留原来的名字；带通配符的模式一般应当返回 `None`。
+    pub fn resolve_annotation_types(&self, resolve: &dyn Fn(&str) -> Option<String>) -> Pointcut {
+        match self {
+            Pointcut::And(left, right) => Pointcut::And(
+                Box::new(left.resolve_annotation_types(resolve)),
+                Box::new(right.resolve_annotation_types(resolve)),
+            ),
+            Pointcut::Or(left, right) => Pointcut::Or(
+                Box::new(left.resolve_annotation_types(resolve)),
+                Box::new(right.resolve_annotation_types(resolve)),
+            ),
+            Pointcut::Not(inner) => {
+                Pointcut::Not(Box::new(inner.resolve_annotation_types(resolve)))
+            }
+            Pointcut::MethodAnnotation(pattern) => {
+                Pointcut::MethodAnnotation(pattern.resolve_name(resolve))
+            }
+            Pointcut::TypeAnnotation(pattern) => {
+                Pointcut::TypeAnnotation(pattern.resolve_name(resolve))
+            }
+            Pointcut::Execution(_) | Pointcut::Within(_) | Pointcut::Reference(_) => self.clone(),
+        }
+    }
+
     /// 判断一个方法连接点是否匹配。
     ///
     /// 含具名引用的表达式必须先经 [`Pointcuts::resolve`] 展开；残留的引用没有解析环境，这里
@@ -224,6 +252,20 @@ impl TypePattern {
         self.subtype
             && self.segments.iter().all(|s| s != ".." && !s.contains('*'))
             && ctx.is_subtype(name, &self.text)
+    }
+
+    /// 用 `resolve` 给出的名字替换模式文本；解析失败时保持原样。
+    fn resolve_name(&self, resolve: &dyn Fn(&str) -> Option<String>) -> TypePattern {
+        let Some(resolved) = resolve(&self.text) else {
+            return self.clone();
+        };
+        match TypePattern::new(&resolved) {
+            Some(mut pattern) => {
+                pattern.subtype = self.subtype;
+                pattern
+            }
+            None => self.clone(),
+        }
     }
 
     /// 只按名字匹配，不查子类型。

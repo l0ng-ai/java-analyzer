@@ -153,6 +153,73 @@ impl lsp_types::notification::Notification for SpringBeanMarkersChanged {
     const METHOD: &'static str = "java-analyzer/springBeanMarkersChanged";
 }
 
+/// `java-analyzer/springAopMarkers`：一个已打开文件里的全部 Spring AOP 关系，两个方向一次给出，
+/// 供编辑器画行侧图标（不用每个方法各发一次请求）。
+pub enum SpringAopMarkers {}
+
+impl lsp_types::request::Request for SpringAopMarkers {
+    type Params = SpringAopMarkersParams;
+    type Result = SpringAopMarkersResult;
+    const METHOD: &'static str = "java-analyzer/springAopMarkers";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringAopMarkersParams {
+    pub text_document: lsp_types::TextDocumentIdentifier,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SpringAopMarkersResult {
+    pub markers: Vec<SpringAopMarker>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SpringAopMarker {
+    /// 被通知的方法名或 advice 方法名
+    pub range: lsp_types::Range,
+    pub name: String,
+    pub direction: SpringAopDirection,
+    pub targets: Vec<SpringAopTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpringAopDirection {
+    ToAdvice,
+    ToAdvised,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringAopTarget {
+    pub location: lsp_types::Location,
+    pub label: String,
+    /// 指向 advice 方法时是 advice 的种类；指向被通知的方法时是 `null`
+    pub advice_kind: Option<SpringAopAdviceKind>,
+    /// 切面的 Spring order；不知道时是 `null`（指向被通知的方法时也是 `null`）
+    pub order: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpringAopAdviceKind {
+    Before,
+    After,
+    AfterReturning,
+    AfterThrowing,
+    Around,
+}
+
+/// `java-analyzer/springAopMarkersChanged`：服务器应用了 Java 或构建文件的修改、或导入完成后发出，
+/// 客户端重新请求可见文件的标记。只发给在 `capabilities.experimental` 里声明了它的客户端。
+pub enum SpringAopMarkersChanged {}
+
+impl lsp_types::notification::Notification for SpringAopMarkersChanged {
+    type Params = serde_json::Value;
+    const METHOD: &'static str = "java-analyzer/springAopMarkersChanged";
+}
+
 /// 对话框驱动的提取接口：`Info` 返回候选名、包和成员，`extractInterface` 返回编辑和问题。
 /// 服务器不保存状态：`Edit` 必须由当前文档内容重新计算，不依赖 `Info` 被调用过。
 pub enum ExtractInterfaceInfo {}

@@ -116,6 +116,7 @@ impl Client {
             "java-analyzer/classFile",
             "java-analyzer/projectClasspath",
             "java-analyzer/springBeanMarkers",
+            "java-analyzer/springAopMarkers",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
@@ -2497,6 +2498,276 @@ fn spring_bean_markers_changed_is_coalesced() {
         }),
     );
     client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
+    client.shutdown();
+}
+
+const AOP_STUBS: &[(&str, &str)] = &[
+    (
+        "src/org/aspectj/lang/annotation/Aspect.java",
+        "package org.aspectj.lang.annotation;\npublic @interface Aspect {}\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/Before.java",
+        "package org.aspectj.lang.annotation;\npublic @interface Before { String value(); }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/After.java",
+        "package org.aspectj.lang.annotation;\npublic @interface After { String value(); }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/AfterReturning.java",
+        "package org.aspectj.lang.annotation;\npublic @interface AfterReturning { String value() default \"\"; String pointcut() default \"\"; String returning() default \"\"; }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/AfterThrowing.java",
+        "package org.aspectj.lang.annotation;\npublic @interface AfterThrowing { String value() default \"\"; String pointcut() default \"\"; String throwing() default \"\"; }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/Around.java",
+        "package org.aspectj.lang.annotation;\npublic @interface Around { String value(); }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/Pointcut.java",
+        "package org.aspectj.lang.annotation;\npublic @interface Pointcut { String value() default \"\"; }\n",
+    ),
+    (
+        "src/org/springframework/core/annotation/Order.java",
+        "package org.springframework.core.annotation;\npublic @interface Order { int value() default 0; }\n",
+    ),
+    (
+        "src/org/springframework/core/annotation/Ordered.java",
+        "package org.springframework.core.annotation;\npublic interface Ordered { int HIGHEST_PRECEDENCE = 5; int getOrder(); }\n",
+    ),
+];
+
+const LOGGED: &str = "package app;\npublic @interface Logged {}\n";
+const OTHER_LOGGED: &str = "package other;\npublic @interface Logged {}\n";
+
+const CHECKOUT: &str = "package app;\n\n@Logged\npublic class Checkout {\n    public void pay(String card) {}\n\n    @Logged\n    public String status() { return \"\"; }\n\n    @other.Logged\n    public void save() {}\n\n    public void cancel() {}\n}\n";
+
+const EXCLUDED: &str = "package app;\n\npublic class Excluded {\n    public void run() {}\n}\n";
+
+const ORDERS: &str =
+    "package app;\n\npublic final class Orders {\n    static final int AUDIT = 1;\n}\n";
+
+const AUDIT_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.AfterReturning;\nimport org.aspectj.lang.annotation.AfterThrowing;\nimport org.aspectj.lang.annotation.Around;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(Orders.AUDIT)\npublic class AuditAspect {\n    @Pointcut(\"execution(* app.Checkout.pay(..))\")\n    public void payments() {}\n\n    @Before(\"payments() && !within(app.Excluded)\")\n    public void auditPay() {}\n\n    @AfterReturning(pointcut = \"execution(* app.Checkout.status(..))\", returning = \"result\")\n    public void afterStatus() {}\n\n    @Around(\"execution(* app.Checkout.*(..)) && !execution(* app.Checkout.pay(..))\")\n    public Object timing() { return null; }\n\n    @After(\"args(java.lang.String)\")\n    public void unsupported() {}\n\n    @Before(\"@annotation(Logged)\")\n    public void loggedMethod() {}\n\n    @Before(\"@within(Logged)\")\n    public void loggedType() {}\n\n    @AfterThrowing(pointcut = \"@annotation(Logged)\", throwing = \"error\")\n    public void onError() {}\n}\n";
+
+const SECURITY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Ordered;\n\n@Aspect\npublic class SecurityAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"AuditAspect.payments() || within(app.Excluded)\")\n    public void guard() {}\n}\n";
+
+fn aop_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Checkout.java", CHECKOUT),
+        ("src/app/Excluded.java", EXCLUDED),
+        ("src/app/Orders.java", ORDERS),
+        ("src/app/Logged.java", LOGGED),
+        ("src/app/AuditAspect.java", AUDIT_ASPECT),
+        ("src/app/SecurityAspect.java", SECURITY_ASPECT),
+        ("src/other/Logged.java", OTHER_LOGGED),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+/// 每个标记一行：`名字 方向 -> 标签 种类 order, ...`，按服务器给的顺序
+fn aop_markers(client: &mut Client, url: &Url) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    result["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let targets: Vec<String> = m["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{} {} {}",
+                        t["label"].as_str().unwrap(),
+                        t["adviceKind"].as_str().unwrap_or("-"),
+                        t["order"]
+                            .as_i64()
+                            .map(|o| o.to_string())
+                            .unwrap_or_else(|| "-".to_owned())
+                    )
+                })
+                .collect();
+            format!(
+                "{} {} -> {}",
+                m["name"].as_str().unwrap(),
+                m["direction"].as_str().unwrap(),
+                targets.join(", ")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn spring_aop_markers_both_directions() {
+    let project = aop_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    let audit = project.url("src/app/AuditAspect.java");
+    client.open(&audit, AUDIT_ASPECT);
+    let security = project.url("src/app/SecurityAspect.java");
+    client.open(&security, SECURITY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    let result = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": checkout } }),
+    );
+    let markers = result["markers"].as_array().unwrap();
+    assert_eq!(
+        markers[0]["range"]["start"],
+        position_of(CHECKOUT, "pay", 0, 0),
+        "{result}"
+    );
+    assert_eq!(
+        aop_markers(&mut client, &checkout),
+        [
+            "pay toAdvice -> AuditAspect.auditPay before 1, AuditAspect.loggedType before 1, SecurityAspect.guard before 2",
+            "status toAdvice -> AuditAspect.afterStatus afterReturning 1, AuditAspect.timing around 1, AuditAspect.loggedMethod before 1, AuditAspect.loggedType before 1, AuditAspect.onError afterThrowing 1",
+            // `@other.Logged` 和切面 import 的 `app.Logged` 同名但不是同一个注解
+            "save toAdvice -> AuditAspect.timing around 1, AuditAspect.loggedType before 1",
+            "cancel toAdvice -> AuditAspect.timing around 1, AuditAspect.loggedType before 1",
+        ]
+    );
+    assert_eq!(
+        aop_markers(&mut client, &audit),
+        [
+            "auditPay toAdvised -> Checkout.pay - -",
+            "afterStatus toAdvised -> Checkout.status - -",
+            "timing toAdvised -> Checkout.status - -, Checkout.save - -, Checkout.cancel - -",
+            "loggedMethod toAdvised -> Checkout.status - -",
+            "loggedType toAdvised -> Checkout.pay - -, Checkout.status - -, Checkout.save - -, Checkout.cancel - -",
+            "onError toAdvised -> Checkout.status - -",
+        ]
+    );
+    // 跨切面的具名引用和 `||`
+    assert_eq!(
+        aop_markers(&mut client, &security),
+        ["guard toAdvised -> Checkout.pay - -, Excluded.run - -"]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_markers_follow_edits_in_other_files() {
+    let project = aop_project();
+    let capabilities = json!({ "experimental": { "java-analyzer/springAopMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    let audit = project.url("src/app/AuditAspect.java");
+    client.open(&audit, AUDIT_ASPECT);
+    let security = project.url("src/app/SecurityAspect.java");
+    client.open(&security, SECURITY_ASPECT);
+    // 导入完成时通知一次
+    client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
+    wait_until_loaded(&mut client, &project);
+    assert!(aop_markers(&mut client, &checkout)
+        .iter()
+        .any(|line| line.starts_with("pay toAdvice") && line.contains("SecurityAspect.guard")));
+
+    // 另一个文件里去掉 `@Aspect`：客户端收到通知，`guard` 不再出现在 Checkout 上
+    client.notifications.clear();
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": security, "version": 2 },
+            "contentChanges": [{ "text": SECURITY_ASPECT.replace("@Aspect\n", "") }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
+    assert_eq!(
+        aop_markers(&mut client, &checkout)[0],
+        "pay toAdvice -> AuditAspect.auditPay before 1, AuditAspect.loggedType before 1"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_markers_changed_needs_the_client_capability() {
+    let project = aop_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    client.open(&project.url("src/app/AuditAspect.java"), AUDIT_ASPECT);
+    wait_until_loaded(&mut client, &project);
+    // 通知合并后会晚一个窗口才发：等过窗口再看有没有收到
+    std::thread::sleep(crate::global_state::AOP_MARKERS_CHANGED_DELAY + Duration::from_millis(500));
+    assert_eq!(aop_markers(&mut client, &checkout).len(), 4);
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "java-analyzer/springAopMarkersChanged"),
+        "{:?}",
+        client.notifications
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_markers_changed_is_coalesced() {
+    let project = aop_project();
+    let capabilities = json!({ "experimental": { "java-analyzer/springAopMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    client.open(&project.url("src/app/AuditAspect.java"), AUDIT_ASPECT);
+    let security = project.url("src/app/SecurityAspect.java");
+    client.open(&security, SECURITY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+    // 等导入完成的那次通知发出去再开始计数
+    let settle = crate::global_state::AOP_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
+    std::thread::sleep(settle);
+    aop_markers(&mut client, &checkout);
+    client.notifications.clear();
+
+    // 连续输入：接连几次修改只通知一次
+    for version in 2..7 {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": security, "version": version },
+                "contentChanges": [{ "text": format!("{SECURITY_ASPECT}// {version}\n") }],
+            }),
+        );
+    }
+    client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
+    std::thread::sleep(settle);
+    aop_markers(&mut client, &checkout);
+    let count = |client: &Client| {
+        client
+            .notifications
+            .iter()
+            .filter(|n| n.method == "java-analyzer/springAopMarkersChanged")
+            .count()
+    };
+    assert_eq!(count(&client), 0, "{:?}", client.notifications);
+
+    // 之后单独的一次修改仍然通知一次
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": security, "version": 7 },
+            "contentChanges": [{ "text": SECURITY_ASPECT }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
     client.shutdown();
 }
 
