@@ -2862,3 +2862,207 @@ public class Bar {{
         assert_eq!(refs.iter().filter(|r| r.is_declaration).count(), 1);
     }
 }
+
+#[test]
+fn move_class_adds_import_for_on_demand_users() {
+    let fx = fixture(
+        r#"
+//- /app/util/Strings.java
+package app.util;
+
+public class Strings {
+}
+//- /c/Main.java
+package c;
+
+import app.util.*;
+
+class Main { Strings value; }
+"#,
+    );
+    let moved = fx.file_by_path("/app/util/Strings.java");
+    let change = crate::move_class::move_to_package_checked(&fx.db, moved.file_id, "app.text")
+        .expect("move should be allowed");
+    let files = apply_change(&fx, &change);
+    let main = files
+        .iter()
+        .find(|(path, _)| path == "/c/Main.java")
+        .map(|(_, text)| text.as_str())
+        .unwrap();
+    assert!(main.contains("import app.text.Strings;"), "{main}");
+}
+
+#[test]
+fn move_class_adds_all_on_demand_imports_in_one_edit() {
+    let fx = fixture(
+        r#"
+//- /app/util/Strings.java
+package app.util;
+
+public class Strings {
+}
+//- /app/util/Helper.java
+package app.util;
+
+public class Helper {
+}
+//- /c/Main.java
+package c;
+
+import app.util.*;
+
+class Main { Strings a; Helper b; }
+"#,
+    );
+    let moves = [
+        (
+            fx.file_by_path("/app/util/Strings.java").file_id,
+            "app.text".to_owned(),
+        ),
+        (
+            fx.file_by_path("/app/util/Helper.java").file_id,
+            "app.text".to_owned(),
+        ),
+    ];
+    let change =
+        crate::move_class::move_files_checked(&fx.db, &moves).expect("move should be allowed");
+    let main = apply_change(&fx, &change)
+        .into_iter()
+        .find(|(path, _)| path == "/c/Main.java")
+        .map(|(_, text)| text)
+        .expect("/c/Main.java not edited");
+    assert!(main.contains("import app.text.Helper;"), "{main}");
+    assert!(main.contains("import app.text.Strings;"), "{main}");
+}
+
+#[test]
+fn move_files_checked_refuses_fully_qualified_references() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+public class Dog {
+}
+//- /c/Main.java
+package c;
+class Main { app.Dog dog; }
+"#,
+    );
+    let moves = [(
+        fx.file_by_path("/app/Dog.java").file_id,
+        "app.text".to_owned(),
+    )];
+    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("Fully-qualified") || m.contains("限定")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn move_files_checked_refuses_package_private_types_used_elsewhere() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+class Dog {
+}
+//- /app/Main.java
+package app;
+class Main { Dog dog; }
+"#,
+    );
+    let moves = [(
+        fx.file_by_path("/app/Dog.java").file_id,
+        "app.text".to_owned(),
+    )];
+    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("Package-private") || m.contains("包私有")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn move_files_checked_refuses_nested_package_private_types_used_elsewhere() {
+    let fx = fixture(
+        r#"
+//- /app/Outer.java
+package app;
+public class Outer {
+    static class Inner {
+    }
+}
+//- /app/Main.java
+package app;
+class Main { Outer.Inner inner; }
+"#,
+    );
+    let moves = [(
+        fx.file_by_path("/app/Outer.java").file_id,
+        "app.text".to_owned(),
+    )];
+    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("Package-private") || m.contains("包私有")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn move_files_checked_refuses_fully_qualified_static_calls() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+public class Dog {
+    public static Dog create() { return null; }
+}
+//- /c/Main.java
+package c;
+class Main { Object value = app.Dog.create(); }
+"#,
+    );
+    let moves = [(
+        fx.file_by_path("/app/Dog.java").file_id,
+        "app.text".to_owned(),
+    )];
+    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("Fully-qualified") || m.contains("限定")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn move_files_checked_refuses_fully_qualified_self_references() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+public class Dog {
+    public static void use() {}
+    void call() { app.Dog.use(); }
+}
+"#,
+    );
+    let moves = [(
+        fx.file_by_path("/app/Dog.java").file_id,
+        "app.text".to_owned(),
+    )];
+    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("Fully-qualified") || m.contains("限定")),
+        "{error:?}"
+    );
+}

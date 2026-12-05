@@ -1388,7 +1388,9 @@ pub fn will_rename_files(
 
     let mut changes_list = Vec::new();
     if !moves.is_empty() {
-        changes_list.push(snap.analysis.move_files(&moves)?);
+        let change = snap.analysis.move_files_checked(&moves)?;
+        let change = change.map_err(|messages| anyhow::anyhow!(messages.join("; ")))?;
+        changes_list.push(change);
     }
     // 同目录改名：文件名对应的顶层类跟着改
     for (file_id, old_stem, new_stem) in renames {
@@ -1908,6 +1910,92 @@ pub fn push_down(
         .analysis
         .push_down(position, &hierarchy_choices(&params))?;
     hierarchy_result(&snap, result)
+}
+
+/// `java-analyzer/moveInfo`：对话框需要的元素和目标。
+pub fn move_info(
+    snap: Snapshot,
+    params: lsp_ext::MoveInfoParams,
+) -> anyhow::Result<Option<lsp_ext::MoveInfoResult>> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let Some(info) = snap.analysis.move_info(position)? else {
+        return Ok(None);
+    };
+    Ok(Some(lsp_ext::MoveInfoResult {
+        kind: match info.kind {
+            ide::MoveKind::Type => lsp_ext::MoveKind::Type,
+            ide::MoveKind::StaticMember => lsp_ext::MoveKind::StaticMember,
+        },
+        label: info.label,
+        top_level: info.top_level,
+        destinations: info
+            .destinations
+            .into_iter()
+            .map(|destination| lsp_ext::MoveDestination {
+                kind: destination.kind,
+                id: destination.id,
+                name: destination.name,
+            })
+            .collect(),
+    }))
+}
+
+/// `java-analyzer/move`：按对话框的选择重新计算编辑，不保存 Info 的状态。
+pub fn move_edit(
+    snap: Snapshot,
+    params: lsp_ext::MoveParams,
+) -> anyhow::Result<lsp_ext::MoveResult> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document.clone(),
+            position: params.position,
+        },
+    )?;
+    // 包移动要改文件名、新建文件移动要建文件：客户端不支持资源操作时不要给半截编辑。
+    if params.destination.kind == "package" && !snap.config.rename_file_ops {
+        return Ok(move_error(base_db::trs!(
+            "客户端不支持在编辑里重命名文件（workspaceEdit.resourceOperations 里没有 rename）",
+            "The client cannot rename files in a workspace edit (no `rename` in workspaceEdit.resourceOperations)"
+        )));
+    }
+    if params.destination.kind == "newFile" && !snap.config.create_file_ops {
+        return Ok(move_error(base_db::trs!(
+            "客户端不支持在编辑里新建文件（workspaceEdit.resourceOperations 里没有 create）",
+            "The client cannot create files in a workspace edit (no `create` in workspaceEdit.resourceOperations)"
+        )));
+    }
+    let choice = ide::MoveChoice {
+        kind: params.destination.kind.clone(),
+        id: params.destination.id.clone(),
+        name: params.destination.name.clone(),
+    };
+    let expected_kind = match params.kind {
+        lsp_ext::MoveKind::Type => ide::MoveKind::Type,
+        lsp_ext::MoveKind::StaticMember => ide::MoveKind::StaticMember,
+    };
+    let result = snap.analysis.move_edit(position, &choice, expected_kind)?;
+    hierarchy_result(&snap, result).map(|result| lsp_ext::MoveResult {
+        edit: result.edit,
+        problems: result.problems,
+    })
+}
+
+fn move_error(message: &str) -> lsp_ext::MoveResult {
+    lsp_ext::MoveResult {
+        edit: None,
+        problems: vec![lsp_ext::RefactorProblem {
+            severity: lsp_ext::RefactorSeverity::Error,
+            message: message.to_owned(),
+            location: None,
+        }],
+    }
 }
 
 #[cfg(test)]

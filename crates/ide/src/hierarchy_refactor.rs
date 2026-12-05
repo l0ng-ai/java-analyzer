@@ -92,15 +92,15 @@ struct Member {
 }
 
 /// A class plus the syntax needed to edit it.
-struct ClassAt {
-    class: ClassId,
-    file: SourceFile,
-    decl: ast::TypeDecl,
-    text: String,
+pub(crate) struct ClassAt {
+    pub(crate) class: ClassId,
+    pub(crate) file: SourceFile,
+    pub(crate) decl: ast::TypeDecl,
+    pub(crate) text: String,
 }
 
 /// The class whose body contains `offset`, including local classes.
-fn class_at(db: &dyn Db, position: FilePosition) -> Option<ClassAt> {
+pub(crate) fn class_at(db: &dyn Db, position: FilePosition) -> Option<ClassAt> {
     let file = base_db::source_file(db, position.file_id)?;
     let root = base_db::parse(db, file).syntax_node();
     if !root.text_range().contains_inclusive(position.offset) {
@@ -185,11 +185,11 @@ pub(crate) fn method_handle(method: &ast::MethodDecl) -> String {
     format!("method:{name}({})", params.join(","))
 }
 
-fn field_handle(name: &str) -> String {
+pub(crate) fn field_handle(name: &str) -> String {
     format!("field:{name}")
 }
 
-fn has_modifier(decl: &ast::Member, kind: SyntaxKind) -> bool {
+pub(crate) fn has_modifier(decl: &ast::Member, kind: SyntaxKind) -> bool {
     let modifiers = match decl {
         ast::Member::FieldDecl(field) => field.modifier_list(),
         ast::Member::MethodDecl(method) => method.modifier_list(),
@@ -290,7 +290,7 @@ fn selected_member(class_body: &ast::ClassBody, offset: TextSize) -> Option<Stri
     None
 }
 
-fn target_of(db: &dyn Db, class: ClassId) -> Option<HierarchyTarget> {
+pub(crate) fn target_of(db: &dyn Db, class: ClassId) -> Option<HierarchyTarget> {
     let data = class_data(db, class)?;
     if !data.is_source || !data.type_params.is_empty() {
         return None;
@@ -397,7 +397,7 @@ fn fail(message: impl Into<String>) -> Vec<String> {
     vec![message.into()]
 }
 
-fn class_source(db: &dyn Db, class: ClassId) -> Option<ClassAt> {
+pub(crate) fn class_source(db: &dyn Db, class: ClassId) -> Option<ClassAt> {
     let source = Definition::Class(class).source(db)?;
     let file = source.file;
     let root = base_db::parse(db, file).syntax_node();
@@ -413,7 +413,7 @@ fn class_source(db: &dyn Db, class: ClassId) -> Option<ClassAt> {
     })
 }
 
-fn line_indent(text: &str, offset: TextSize) -> String {
+pub(crate) fn line_indent(text: &str, offset: TextSize) -> String {
     let pos = usize::from(offset).min(text.len());
     let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
     text[line_start..]
@@ -422,7 +422,7 @@ fn line_indent(text: &str, offset: TextSize) -> String {
         .collect()
 }
 
-fn statement_removal_range(text: &str, stmt: TextRange) -> TextRange {
+pub(crate) fn statement_removal_range(text: &str, stmt: TextRange) -> TextRange {
     let start = usize::from(stmt.start());
     let end = usize::from(stmt.end());
     let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
@@ -439,7 +439,7 @@ fn statement_removal_range(text: &str, stmt: TextRange) -> TextRange {
     }
 }
 
-fn member_removal(text: &str, range: TextRange) -> TextRange {
+pub(crate) fn member_removal(text: &str, range: TextRange) -> TextRange {
     let mut removal = statement_removal_range(text, range);
     let before = &text[..usize::from(removal.start())];
     let after = &text[usize::from(removal.end())..];
@@ -453,7 +453,7 @@ fn member_removal(text: &str, range: TextRange) -> TextRange {
     removal
 }
 
-fn render_member(text: &str, own_indent: &str, target_indent: &str) -> String {
+pub(crate) fn render_member(text: &str, own_indent: &str, target_indent: &str) -> String {
     let inner = format!("{target_indent}    ");
     let mut out = String::new();
     for (i, line) in text.lines().enumerate() {
@@ -471,7 +471,7 @@ fn render_member(text: &str, own_indent: &str, target_indent: &str) -> String {
     out
 }
 
-fn insertion(target: &ClassAt, rendered: &str) -> Option<(TextRange, String)> {
+pub(crate) fn insertion(target: &ClassAt, rendered: &str) -> Option<(TextRange, String)> {
     let body = target.decl.body()?;
     let close = body
         .syntax()
@@ -513,7 +513,7 @@ fn render_members(prepared: &[Prepared], target_indent: &str) -> String {
     out
 }
 
-fn abstract_decl(method: &ast::MethodDecl, interface: bool) -> Option<String> {
+pub(crate) fn abstract_decl(method: &ast::MethodDecl, interface: bool) -> Option<String> {
     let start = usize::from(method.syntax().text_range().start());
     let text = method.syntax().text().to_string();
     let body = method.body();
@@ -568,7 +568,7 @@ fn abstract_decl(method: &ast::MethodDecl, interface: bool) -> Option<String> {
     Some(format!("{head};"))
 }
 
-fn add_override(text: &str, method: &ast::MethodDecl) -> Option<(TextSize, String)> {
+pub(crate) fn add_override(text: &str, method: &ast::MethodDecl) -> Option<(TextSize, String)> {
     if method.modifier_list().is_some_and(|mods| {
         mods.annotations().any(|annotation| {
             annotation.name().is_some_and(|name| {
@@ -630,10 +630,13 @@ fn member_for_definition(
     }
 }
 
+pub(crate) fn target_has_field_named(db: &dyn Db, target: ClassId, name: &str) -> bool {
+    class_data(db, target).is_some_and(|data| data.fields.iter().any(|field| field.name == name))
+}
+
+#[allow(dead_code)]
 fn target_has_field(db: &dyn Db, target: ClassId, member: &Member) -> bool {
-    member.kind == HierarchyMemberKind::Field
-        && class_data(db, target)
-            .is_some_and(|data| data.fields.iter().any(|field| field.name == member.name))
+    member.kind == HierarchyMemberKind::Field && target_has_field_named(db, target, &member.name)
 }
 
 fn target_has_method(db: &dyn Db, target: ClassId, member: &Member) -> bool {
@@ -895,7 +898,7 @@ fn make_protected(member: &Member) -> String {
     text
 }
 
-fn target_id(db: &dyn Db, class: ClassId) -> String {
+pub(crate) fn target_id(db: &dyn Db, class: ClassId) -> String {
     class_data(db, class)
         .map(|data| data.binary_name.replace(['/', '$'], "."))
         .unwrap_or_default()

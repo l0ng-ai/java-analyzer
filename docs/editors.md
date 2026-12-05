@@ -526,6 +526,59 @@ lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方
 并把类改成 abstract。下移后编译不过的用法（通过基类类型的变量访问、基类里剩下的成员使用它）
 各返回一条带 `location` 的 warning，`edit` 照常返回。
 
+### `java-analyzer/moveInfo` / `move`
+
+给有对话框的客户端做 Move（F6）。两个请求都在 `capabilities.experimental` 里声明；服务器
+不保存状态，`move` 用当前文档内容重新计算，不依赖 Info 是否被调用过。本轮只支持类型、静态
+成员和文件到另一个包；实例方法移到字段或形参留到后续 PR。
+
+`Info` 的参数是元素所在的光标（声明或引用处都可以），结果只给出本地能直接给出的目标，
+不枚举工作区：
+
+```jsonc
+{
+  "kind": "type",                 // type | staticMember
+  "label": "app.Dog",             // 类型用全限定名；静态方法用 app.Dog.bark(int)
+  "topLevel": true,               // 顶层类型（文件级）为 true；嵌套类型和静态成员为 false
+  "destinations": [
+    { "kind": "newFile", "id": "newFile", "name": "Dog" }
+  ]
+}
+```
+
+类型的 `newFile` 建议：当移动的类型已经是文件里唯一的顶层类型且文件名和它相同时不给出。
+静态成员的 `destinations` 总是空数组；Info 仍返回结果。类目标由客户端用 `workspace/symbol`
+搜索后填入类的全限定名；包目标是用户输入的点分包名（可以是还不存在的包）。Info 不返回
+`class` 或 `package` 条目。客户端用 `topLevel` 决定是否提供“移到包”。
+
+`Edit` 的参数是光标、元素种类（必填，作为检查）和选中的目标：
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Dog.java" },
+  "position": { "line": 4, "character": 16 },
+  "kind": "type",
+  "destination": { "kind": "newFile", "id": "newFile", "name": "Dog" }
+}
+```
+
+目标种类：`class`（`id` 是类的全限定名，`name` 为空）、`package`（`id` 是点分包名，空串是
+默认包，`name` 为空）、`newFile`（`id` 是 `newFile`，`name` 是新文件名，不含 `.java`）。
+`kind` 必须和光标处的元素一致，否则返回 error（例如光标处已经不是类型）。`newFile` 的
+`name` 必须是合法的 Java 标识符，且不能和同包的类或同目录的文件重名；改名时类型不能是
+public、也不能被包外的引用使用，声明保持包私有。移到另一个类时类型作为嵌套类型、
+静态成员作为静态成员加入目标；移动到自己或后代、枚举/注解、泛型目标、名字冲突等被拒绝。
+
+结果里的 `edit` 是普通的 LSP `WorkspaceEdit`，`problems` 的格式和 Extract Interface 相同。
+移到包复用移动文件的逻辑：包声明/import 改写加一个 `RenameFile` 操作（客户端需要在
+`capabilities.workspace.workspaceEdit.resourceOperations` 里声明 `rename`）；移到新文件用
+`CreateFile` 加随后的 `TextDocumentEdit`（需要 `create`）；不支持资源操作时只返回 error。
+移动文件会检查全限定名引用、跨文件的包私有类型使用和移到默认包的外部引用；`import old.*`
+的使用者会补上新类的显式 import。这些规则同样用于编辑器的 `workspace/willRenameFiles`。
+
+引用在同一编辑里改写：静态成员的限定符和静态 import、类型的限定符。目标不可达、
+同步方法等拒绝原因以及无法安全改写的用法以带 `location` 的 warning 返回。
+
 ## 调试（Debug Adapter Protocol）
 
 `java-analyzer dap` 在标准输入输出上运行一个调试适配器（DAP，分帧方式和 LSP 一样）。

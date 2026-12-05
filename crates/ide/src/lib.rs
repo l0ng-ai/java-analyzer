@@ -27,6 +27,9 @@ mod incremental_tests;
 mod inlay_hints;
 mod library;
 mod move_class;
+mod move_refactoring;
+#[cfg(test)]
+mod move_refactoring_tests;
 mod navigation;
 mod references;
 mod rename;
@@ -84,6 +87,7 @@ pub use crate::{
     hover::HoverResult,
     inlay_hints::{InlayHint, InlayKind},
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
+    move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
     navigation::{NavFile, NavigationTarget},
     references::{HighlightedRange, ReferenceItem},
     rename::SourceChange,
@@ -746,6 +750,21 @@ impl Analysis {
         self.with_db(|db| hierarchy_refactor::push_down_edit(db, position, members))
     }
 
+    /// Move 对话框：可以移动的元素和它的目标。
+    pub fn move_info(&self, position: FilePosition) -> Cancellable<Option<MoveInfo>> {
+        self.with_db(|db| move_refactoring::move_info(db, position))
+    }
+
+    /// 按对话框的选择计算移动的编辑。
+    pub fn move_edit(
+        &self,
+        position: FilePosition,
+        choice: &MoveChoice,
+        expected_kind: MoveKind,
+    ) -> Cancellable<move_refactoring::MoveEditResult> {
+        self.with_db(|db| move_refactoring::move_edit(db, position, choice, expected_kind))
+    }
+
     /// 重命名前的检查：返回可以重命名的范围和当前名字，或者不能重命名的原因。
     pub fn prepare_rename(
         &self,
@@ -913,6 +932,14 @@ impl Analysis {
     /// 一起移动一批文件：`(文件, 新包)`。
     pub fn move_files(&self, moves: &[(FileId, String)]) -> Cancellable<SourceChange> {
         self.with_db(|db| move_class::move_files(db, moves))
+    }
+
+    /// 和 `move_files` 相同，但先检查全限定引用、包私有类型和默认包等无法安全改写的用法。
+    pub fn move_files_checked(
+        &self,
+        moves: &[(FileId, String)],
+    ) -> Cancellable<Result<SourceChange, Vec<String>>> {
+        self.with_db(|db| move_class::move_files_checked(db, moves))
     }
 
     /// 文件的包名（点分形式）；默认包为空串。
