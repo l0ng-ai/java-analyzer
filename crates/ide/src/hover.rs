@@ -42,7 +42,7 @@ impl HoverResult {
     }
 }
 
-/// 定义自己的文档；方法没有文档时沿覆写链向上找。
+/// 定义自己的文档；方法没有文档时沿覆写链向上找，并注明文档来自哪个方法。
 fn docs_of(db: &dyn Db, def: &Definition) -> Option<String> {
     if let Some(raw) = def.doc_comment(db) {
         let markdown = javadoc_to_markdown(&raw);
@@ -51,16 +51,40 @@ fn docs_of(db: &dyn Db, def: &Definition) -> Option<String> {
         }
     }
     if let Definition::Method(method) = def {
-        return inherited_docs(db, *method);
+        let (note, markdown) = inherited_docs(db, *method)?;
+        return Some(format!("{note}\n\n{markdown}"));
     }
     None
 }
 
-fn inherited_docs(db: &dyn Db, method: MethodId) -> Option<String> {
+/// 覆写链上第一个带文档的方法，和注明来源的一行：父类是 `覆写：Base 中的 run`，
+/// 接口是 `指定者：Shape 中的 area`。
+fn inherited_docs(db: &dyn Db, method: MethodId) -> Option<(String, String)> {
     super_methods(db, method).into_iter().find_map(|sup| {
         let raw = Definition::Method(sup).doc_comment(db)?;
         let markdown = javadoc_to_markdown(&raw);
-        (!markdown.is_empty()).then_some(markdown)
+        if markdown.is_empty() {
+            return None;
+        }
+        let data = class_data(db, sup.class);
+        let name = data
+            .as_ref()
+            .and_then(|d| d.methods.get(sup.idx as usize))
+            .map(|m| m.name.to_string())
+            .unwrap_or_default();
+        let owner = data
+            .as_ref()
+            .map(|d| d.name.to_string())
+            .unwrap_or_default();
+        let note = if data.is_some_and(|d| d.is_interface()) {
+            base_db::tr!(
+                "指定者：{owner} 中的 {name}",
+                "Specified by: {name} in {owner}"
+            )
+        } else {
+            base_db::tr!("覆写：{owner} 中的 {name}", "Overrides: {name} in {owner}")
+        };
+        Some((note, markdown))
     })
 }
 
@@ -93,6 +117,34 @@ pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult
     if let Some(constant) = constant.filter(|_| !signature.is_empty()) {
         signature.push_str(" = ");
         signature.push_str(&constant.render());
+    }
+    // 枚举常量另起一行显示序数：`// 枚举常量序数: 0`
+    let ordinal = match def {
+        Definition::Field(field) => class_data(db, field.class).and_then(|data| {
+            let idx = field.idx as usize;
+            data.fields
+                .get(idx)
+                .filter(|f| f.is_enum_constant())
+                .map(|_| {
+                    data.fields[..idx]
+                        .iter()
+                        .filter(|f| f.is_enum_constant())
+                        .count()
+                })
+        }),
+        _ => None,
+    };
+    if let Some(ordinal) = ordinal.filter(|_| !signature.is_empty()) {
+        signature.push('\n');
+        signature.push_str(&base_db::tr!(
+            "// 枚举常量序数: {ordinal}",
+            "// Enum constant ordinal: {ordinal}"
+        ));
+    }
+    // 声明上的注解列在签名前面，一个注解一行
+    let annotations = ide_db::render::annotations_of(db, def);
+    if !annotations.is_empty() && !signature.is_empty() {
+        signature = format!("{}\n{signature}", annotations.join("\n"));
     }
     if let Definition::Method(method) = def {
         // 注解元素等没有类数据时签名为空，退回名字

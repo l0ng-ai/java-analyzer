@@ -5,6 +5,7 @@ use hir::{
     class_data, class_supertypes, field_ty, method_sig, type_param_bounds, ClassId, ClassKind,
     Definition, FieldId, GenericOwner, LocalData, MethodId, Modifiers, Subst, Ty, TypeParamId,
 };
+use syntax::{ast, AstNode, SyntaxKind};
 
 fn push_modifiers(out: &mut String, flags: Modifiers) {
     let rendered = flags.render();
@@ -28,6 +29,43 @@ pub fn type_param_decl(db: &dyn Db, param: TypeParamId) -> String {
         out.push_str(&shown.join(" & "));
     }
     out
+}
+
+/// 声明的语法节点（跳过和声明范围相同的 NAME，和文档注释的找法一致）。
+fn declaration_node(db: &dyn Db, def: &Definition) -> Option<syntax::SyntaxNode> {
+    let source = def.source(db)?;
+    let root = base_db::parse(db, source.file).syntax_node();
+    root.covering_element(source.full_range)
+        .ancestors()
+        .filter(|n| n.text_range() == source.full_range)
+        .find(|n| n.kind() != SyntaxKind::NAME)
+}
+
+/// 声明上的注解原文（例如 `@Transactional(rollbackFor = Exception.class)`），按源码里
+/// 写的样子，每个一条。只有源码里的声明才有；二进制类和合成成员没有。
+pub fn annotations_of(db: &dyn Db, def: &Definition) -> Vec<String> {
+    let Some(node) = declaration_node(db, def) else {
+        return Vec::new();
+    };
+    // 枚举常量的注解是自己的直接子节点；其余声明的注解挂在修饰符列表上，
+    // 字段的声明节点是 VARIABLE_DECLARATOR，列表在外层 FIELD_DECL 上
+    let owner = if node.kind() == SyntaxKind::VARIABLE_DECLARATOR {
+        node.parent().unwrap_or_else(|| node.clone())
+    } else {
+        node
+    };
+    let annotations: Vec<ast::Annotation> = match ast::EnumConstant::cast(owner.clone()) {
+        Some(constant) => constant.annotations().collect(),
+        None => owner
+            .children()
+            .find_map(ast::ModifierList::cast)
+            .map(|list| list.annotations().collect())
+            .unwrap_or_default(),
+    };
+    annotations
+        .iter()
+        .map(|annotation| annotation.syntax().text().to_string())
+        .collect()
 }
 
 pub fn type_params_decl(db: &dyn Db, owner: GenericOwner, count: usize) -> String {
@@ -172,6 +210,14 @@ pub fn method_signature(db: &dyn Db, method: MethodId, subst: &Subst) -> String 
             .collect();
         out.push_str(&throws.join(", "));
     }
+    // 注解元素带默认值：`String value() default ""`（原文含 `default` 关键字）
+    if let Some(default) = declaration_node(db, &Definition::Method(method))
+        .and_then(ast::MethodDecl::cast)
+        .and_then(|decl| decl.default_value())
+    {
+        out.push(' ');
+        out.push_str(default.syntax().text().to_string().trim());
+    }
     out
 }
 
@@ -192,6 +238,25 @@ pub fn field_signature(db: &dyn Db, field: FieldId, subst: &Subst) -> String {
     out.push_str(&field_ty(db, field).subst(subst).display(db));
     out.push(' ');
     out.push_str(&f.name);
+    // 枚举常量带上构造参数的原文，有类体时加 `{...}`；库里的枚举只有 class 文件，
+    // 拿不到参数，仍然只显示名字
+    if f.is_enum_constant() {
+        if let Some(extra) = declaration_node(db, &Definition::Field(field))
+            .and_then(ast::EnumConstant::cast)
+            .and_then(|constant| {
+                let mut extra = constant
+                    .arg_list()
+                    .map(|args| args.syntax().text().to_string())
+                    .unwrap_or_default();
+                if constant.body().is_some() {
+                    extra.push_str(" {...}");
+                }
+                (!extra.is_empty()).then_some(extra)
+            })
+        {
+            out.push_str(&extra);
+        }
+    }
     out
 }
 

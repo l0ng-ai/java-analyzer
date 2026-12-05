@@ -272,7 +272,95 @@ class Circle implements Shape {
 "#,
     );
     let result = hover::hover(&fx.db, position(&fx)).unwrap();
-    assert_eq!(result.info.docs.as_deref(), Some("The area."));
+    assert_eq!(
+        result.info.docs.as_deref(),
+        Some("指定者：Shape 中的 area\n\nThe area."),
+    );
+    // 文档来自父类时注明覆写
+    let fx = fixture(
+        r#"
+class Base {
+    /** Runs the job. */
+    void run() {}
+}
+class Sub extends Base {
+    void ru$0n() {}
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(
+        result.info.docs.as_deref(),
+        Some("覆写：Base 中的 run\n\nRuns the job."),
+    );
+}
+
+/// 声明上的注解列在签名前面，一个注解一行，保留参数。
+#[test]
+fn hover_lists_annotations_on_the_declaration() {
+    let cases = [
+        (
+            "@Service\n@Transactional(rollbackFor = Exception.class)\nclass Order$0Service {}",
+            "@Service\n@Transactional(rollbackFor = Exception.class)\nclass OrderService",
+        ),
+        (
+            "class Main {\n    @Override\n    public String to$0String() { return \"x\"; }\n}",
+            "@Override\npublic String toString()",
+        ),
+        (
+            "class Main {\n    @Autowired(required = false)\n    private int cou$0nt;\n}",
+            "@Autowired(required = false)\nprivate int count",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fx = fixture(source);
+        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.signature, expected, "{source}");
+    }
+}
+
+/// 枚举常量带上构造参数的原文，有类体时加 `{...}`，另起一行显示序数。
+#[test]
+fn hover_shows_enum_constant_arguments_and_ordinal() {
+    let cases = [
+        (
+            "enum OperationType {\n    CREATE(\"1\", \"提交订单\"),\n    UPDATE(\"2\", \"修改订单\");\n}\nclass Main { void f() { OperationType c = OperationType.CR$0EATE; } }",
+            "OperationType CREATE(\"1\", \"提交订单\")\n// 枚举常量序数: 0",
+        ),
+        (
+            "enum OperationType {\n    CREATE(\"1\", \"提交订单\"),\n    UPDATE(\"2\", \"修改订单\");\n}\nclass Main { void f() { OperationType c = OperationType.UP$0DATE; } }",
+            "OperationType UPDATE(\"2\", \"修改订单\")\n// 枚举常量序数: 1",
+        ),
+        (
+            "enum E {\n    WITH_BODY(\"3\") { void m() {} },\n    PLAIN;\n}\nclass Main { void f() { E e = E.WI$0TH_BODY; } }",
+            "E WITH_BODY(\"3\") {...}\n// 枚举常量序数: 0",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fx = fixture(source);
+        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.signature, expected, "{source}");
+    }
+}
+
+/// 注解元素带上默认值：`String value() default ""`。
+#[test]
+fn hover_shows_annotation_element_default_value() {
+    let cases = [
+        (
+            "@interface Marker {\n    String va$0lue() default \"\";\n}",
+            "String value() default \"\"",
+        ),
+        (
+            "@interface Marker {\n    int cou$0nt() default 3;\n}",
+            "int count() default 3",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fx = fixture(source);
+        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.signature, expected, "{source}");
+    }
 }
 
 /// 字段的文档注释挂在 FIELD_DECL 上：没有初始值、`final`、注解、数组、一行声明多个变量
