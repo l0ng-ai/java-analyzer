@@ -1089,15 +1089,20 @@ fn lower_constructor(
             }
             params
         }
-        // 记录的紧凑构造器：形参就是全部组件
-        None => record_components
-            .iter()
-            .map(|(name, ty, _, _)| ParamData {
-                name: Some(name.clone()),
-                ty: ty.clone(),
-                nullness: Default::default(),
-            })
-            .collect(),
+        // 记录的紧凑构造器：形参就是全部组件，最后一个组件是可变参数时它也是（JLS 8.10.4.2）
+        None => {
+            if record_components.last().is_some_and(|c| c.3) {
+                flags.insert(Modifiers::VARARGS);
+            }
+            record_components
+                .iter()
+                .map(|(name, ty, _, _)| ParamData {
+                    name: Some(name.clone()),
+                    ty: ty.clone(),
+                    nullness: Default::default(),
+                })
+                .collect()
+        }
     };
     MethodData {
         name: class_name.clone(),
