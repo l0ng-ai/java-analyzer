@@ -16,8 +16,8 @@ public @interface Around { String value(); }
 //- /org/springframework/core/annotation/Order.java lib:spring
 package org.springframework.core.annotation;
 public @interface Order { int value() default 0; }
-//- /org/springframework/core/annotation/Ordered.java lib:spring
-package org.springframework.core.annotation;
+//- /org/springframework/core/Ordered.java lib:spring
+package org.springframework.core;
 public interface Ordered { int HIGHEST_PRECEDENCE = 5; int getOrder(); }
 //- /src/main/java/demo/Logged.java
 package demo;
@@ -68,7 +68,7 @@ package demo;
 
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Before;
-import org.springframework.core.annotation.Ordered;
+import org.springframework.core.Ordered;
 
 @Aspect
 public class SecurityAspect implements Ordered {

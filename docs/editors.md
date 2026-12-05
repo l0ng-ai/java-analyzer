@@ -433,7 +433,7 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
   "no match for this type name"）；带通配符的名字仍按文本匹配。
 - `adviceKind` 和 `order` 只在指向 advice 方法的标记上有值，指向被通知方法的标记里是 `null`。
   `order` 取自类上的 `@Order(<int 字面量或编译期常量>)`，或实现了
-  `org.springframework.core.annotation.Ordered` 的 `getOrder()` 的常量返回值；静态上算不出来时为
+  `org.springframework.core.Ordered` 的 `getOrder()` 的常量返回值；静态上算不出来时为
   `null`。lower value = higher precedence。
 - 工程还在导入时，请求等导入完成再回答；可以用 `$/cancelRequest` 取消，执行中遇到新的编辑
   回复 `ContentModified`。

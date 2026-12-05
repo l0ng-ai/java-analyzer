@@ -34,7 +34,7 @@ use crate::{
 const ASPECT: &str = "org/aspectj/lang/annotation/Aspect";
 const POINTCUT: &str = "org/aspectj/lang/annotation/Pointcut";
 const ORDER: &str = "org/springframework/core/annotation/Order";
-const ORDERED: &str = "org/springframework/core/annotation/Ordered";
+const ORDERED: &str = "org/springframework/core/Ordered";
 
 /// advice 注解和它对应的类型。
 const ADVICES: &[(&str, AopAdviceKind)] = &[
@@ -759,4 +759,17 @@ pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Vec<AopMarker> {
 
     res.sort_by_key(|marker| (marker.range.start(), marker.range.end(), marker.direction));
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ORDER, ORDERED};
+
+    /// Spring 的 `Ordered` 接口在 `org.springframework.core`；`annotation` 包里只有 `@Order`
+    /// 注解。两个全限定名不能混用，否则真实切面的 `getOrder()` 算不出来。
+    #[test]
+    fn spring_order_types_are_in_their_real_packages() {
+        assert_eq!(ORDER, "org/springframework/core/annotation/Order");
+        assert_eq!(ORDERED, "org/springframework/core/Ordered");
+    }
 }

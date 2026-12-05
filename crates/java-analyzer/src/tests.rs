@@ -2535,8 +2535,8 @@ const AOP_STUBS: &[(&str, &str)] = &[
         "package org.springframework.core.annotation;\npublic @interface Order { int value() default 0; }\n",
     ),
     (
-        "src/org/springframework/core/annotation/Ordered.java",
-        "package org.springframework.core.annotation;\npublic interface Ordered { int HIGHEST_PRECEDENCE = 5; int getOrder(); }\n",
+        "src/org/springframework/core/Ordered.java",
+        "package org.springframework.core;\npublic interface Ordered { int HIGHEST_PRECEDENCE = 5; int getOrder(); }\n",
     ),
 ];
 
@@ -2552,7 +2552,7 @@ const ORDERS: &str =
 
 const AUDIT_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.AfterReturning;\nimport org.aspectj.lang.annotation.AfterThrowing;\nimport org.aspectj.lang.annotation.Around;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(Orders.AUDIT)\npublic class AuditAspect {\n    @Pointcut(\"execution(* app.Checkout.pay(..))\")\n    public void payments() {}\n\n    @Before(\"payments() && !within(app.Excluded)\")\n    public void auditPay() {}\n\n    @AfterReturning(pointcut = \"execution(* app.Checkout.status(..))\", returning = \"result\")\n    public void afterStatus() {}\n\n    @Around(\"execution(* app.Checkout.*(..)) && !execution(* app.Checkout.pay(..))\")\n    public Object timing() { return null; }\n\n    @After(\"args(java.lang.String)\")\n    public void unsupported() {}\n\n    @Before(\"@annotation(Logged)\")\n    public void loggedMethod() {}\n\n    @Before(\"@within(Logged)\")\n    public void loggedType() {}\n\n    @AfterThrowing(pointcut = \"@annotation(Logged)\", throwing = \"error\")\n    public void onError() {}\n}\n";
 
-const SECURITY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Ordered;\n\n@Aspect\npublic class SecurityAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"AuditAspect.payments() || within(app.Excluded)\")\n    public void guard() {}\n}\n";
+const SECURITY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.Ordered;\n\n@Aspect\npublic class SecurityAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"AuditAspect.payments() || within(app.Excluded)\")\n    public void guard() {}\n}\n";
 
 // `aspect.Logged` 不存在：`@annotation(Logged)` / `@within(Logged)` 解析不到类型，
 // 不能退化成按简单名匹配 `app.Logged` / `other.Logged`。
@@ -2657,6 +2657,9 @@ fn aop_array_project() -> TempProject {
 const ORDERED_SUBJECT: &str =
     "package app;\n\npublic class OrderedSubject {\n    public void run() {}\n}\n";
 const ORDERED_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(1)\npublic class OrderedAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void ordered() {}\n}\n";
+/// 实现 `org.springframework.core.Ordered` 的切面：order 来自 `getOrder()` 的常量返回值。
+const MIDDLE_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.Ordered;\n\n@Aspect\npublic class MiddleAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"within(app.OrderedSubject)\")\n    public void middle() {}\n}\n";
+const LAST_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(3)\npublic class LastAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void last() {}\n}\n";
 const UNKNOWN_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class UnknownAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void unknown() {}\n}\n";
 const AFTER_SUBJECT: &str =
     "package app;\n\npublic class AfterSubject {\n    public void run() {}\n}\n";
@@ -2669,6 +2672,8 @@ fn aop_order_project() -> TempProject {
         ("src/app/Main.java", MAIN),
         ("src/app/OrderedSubject.java", ORDERED_SUBJECT),
         ("src/app/OrderedAspect.java", ORDERED_ASPECT),
+        ("src/app/MiddleAspect.java", MIDDLE_ASPECT),
+        ("src/app/LastAspect.java", LAST_ASPECT),
         ("src/app/UnknownAspect.java", UNKNOWN_ASPECT),
         ("src/app/AfterSubject.java", AFTER_SUBJECT),
         ("src/app/AfterAspect.java", AFTER_ASPECT),
@@ -2886,10 +2891,10 @@ fn spring_aop_unknown_order_is_null_and_sorted_last() {
     client.open(&unknown, UNKNOWN_ASPECT);
     wait_until_loaded(&mut client, &project);
 
-    // 不知道 order 的切面排在最后，值给 null
+    // `@Order` 的 1 和 3、`Ordered.getOrder()` 的 2 按 order 排序；不知道 order 的切面排在最后
     assert_eq!(
         aop_markers(&mut client, &subject),
-        ["run toAdvice -> OrderedAspect.ordered before 1, UnknownAspect.unknown before -"]
+        ["run toAdvice -> OrderedAspect.ordered before 1, MiddleAspect.middle before 2, LastAspect.last before 3, UnknownAspect.unknown before -"]
     );
     // 指向被通知方法的标记不带种类和 order
     assert_eq!(
