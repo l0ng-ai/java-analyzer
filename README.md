@@ -115,8 +115,8 @@ claude plugin marketplace add l0ng-ai/java-analyzer
 claude plugin install java-analyzer@java-analyzer
 ```
 
-Claude then gets the server's diagnostics after every edit to a `.java` file, so it sees the
-errors `javac` would report without running a build, and its `LSP` tool can look up definitions
+Claude then gets the server's diagnostics after every edit to a `.java` file, so it sees
+compile errors without running a build, and its `LSP` tool can look up definitions
 and references.
 
 Zed, debugger setup and the remaining options are in [docs/editors.md](docs/editors.md).

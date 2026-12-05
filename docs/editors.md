@@ -127,7 +127,7 @@ Zed 里语言服务器由扩展注册，不能只靠设置文件接入一个全�
 ## Claude Code
 
 仓库根目录是一个 Claude Code 插件市场，插件在 [`editors/claude-code`](../editors/claude-code)。
-插件只登记语言服务器，不带可执行文件，要先把 `java-analyzer` 放到 `PATH` 里：
+插件只注册语言服务器，不带可执行文件，要先把 `java-analyzer` 放到 `PATH` 里：
 
 ```sh
 claude plugin marketplace add l0ng-ai/java-analyzer
@@ -135,8 +135,8 @@ claude plugin install java-analyzer@java-analyzer
 ```
 
 装好后，Claude 每次编辑或写入 `.java` 文件都会收到服务器报告的诊断，并能用 `LSP` 工具跳转到定义、
-查找引用。服务器在第一次碰到 `.java` 文件时才启动，第一次编辑的诊断可能晚一步才出现。
-同时启用了别的 Java 语言服务器插件时，先停用它。
+查找引用。服务器刚启动、工程还在导入时，诊断会晚一步出现，跳转和查找引用会返回空结果，导入完成后就正常。
+同时启用了别的 Java 语言服务器插件（比如官方市场的 `jdtls-lsp`）时，先停用它。
 
 要传配置项，复制 `editors/claude-code`，在它的 `.lsp.json` 里加 `initializationOptions`，
 再用 `claude --plugin-dir <目录>` 加载。键要写成嵌套对象，比如
