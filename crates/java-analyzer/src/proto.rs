@@ -204,6 +204,27 @@ pub fn diagnostic(doc: &Doc, diag: &Diagnostic) -> lsp_types::Diagnostic {
     }
 }
 
+/// `file_renames` 里写的是相对旧文件所在目录的路径（也可以只是一个新文件名）。
+fn rename_target(old_path: &std::path::Path, new_name: &str) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let candidate = PathBuf::from(new_name);
+    if candidate.is_absolute() {
+        return candidate;
+    }
+    let mut out = old_path.parent().map(PathBuf::from).unwrap_or_default();
+    for component in candidate.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// 跨文件的修改 → `WorkspaceEdit`。
 ///
 /// 需要重命名文件且客户端支持资源操作时用 `documentChanges`（文本修改在前、改名在后，
@@ -230,7 +251,8 @@ pub fn workspace_edit(
         .filter_map(|(file_id, new_name)| {
             let old = snap.url(*file_id)?;
             let old_path = url_to_path(&old).ok()?;
-            let new = path_to_url(&old_path.with_file_name(new_name)).ok()?;
+            let new_path = rename_target(&old_path, new_name);
+            let new = path_to_url(&new_path).ok()?;
             Some((old, new))
         })
         .collect();

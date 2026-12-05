@@ -2798,3 +2798,150 @@ fn push_down_info_and_edit_reach_direct_subclasses() {
     assert_eq!(json.matches("@Override").count(), 2, "{json}");
     client.shutdown();
 }
+
+#[test]
+fn move_static_member_to_another_class() {
+    let project = TempProject::new(&[
+        (
+            "src/a/Source.java",
+            "package a;\npublic class Source {\n    public static int util(int x) { return x + 1; }\n}\n",
+        ),
+        ("src/b/Target.java", "package b;\npublic class Target {\n}\n"),
+        (
+            "src/c/Main.java",
+            "package c;\nclass Main {\n    int run() { return a.Source.util(2); }\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create", "rename", "delete"] } },
+        }),
+    );
+    let url = project.url("src/a/Source.java");
+    let text = std::fs::read_to_string(project.path("src/a/Source.java")).unwrap();
+    client.open(&url, &text);
+
+    let info = client.request_raw(
+        "java-analyzer/moveInfo",
+        json!({ "textDocument": { "uri": url }, "position": { "line": 2, "character": 24 } }),
+    );
+    assert_eq!(info["kind"], "staticMember");
+    assert!(info["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["kind"] == "class" && d["id"] == "b.Target"));
+
+    let result = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 2, "character": 24 },
+            "destination": { "kind": "class", "id": "b.Target" },
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("static int util"), "{json}");
+    assert!(json.contains("import b.Target;"), "{json}");
+    assert!(json.contains("\"newText\":\"Target\""), "{json}");
+    client.shutdown();
+}
+
+#[test]
+fn move_instance_method_to_a_parameter() {
+    let project = TempProject::new(&[
+        (
+            "src/app/A.java",
+            "package app;\nclass A {\n    int value;\n    int m(B b) { return value + b.other(); }\n}\n",
+        ),
+        ("src/app/B.java", "package app;\nclass B {\n    int other() { return 2; }\n}\n"),
+        (
+            "src/app/Main.java",
+            "package app;\nclass Main {\n    int run(A a, B b) { return a.m(b); }\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create", "rename", "delete"] } },
+        }),
+    );
+    let url = project.url("src/app/A.java");
+    let text = std::fs::read_to_string(project.path("src/app/A.java")).unwrap();
+    client.open(&url, &text);
+
+    let info = client.request_raw(
+        "java-analyzer/moveInfo",
+        json!({ "textDocument": { "uri": url }, "position": { "line": 3, "character": 9 } }),
+    );
+    assert_eq!(info["kind"], "instanceMethod");
+    let result = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 3, "character": 9 },
+            "destination": { "kind": "parameter", "id": "parameter:b" },
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("int m(A a)"), "{json}");
+    assert!(json.contains("a.value"), "{json}");
+    assert!(json.contains("b.m(a)"), "{json}");
+    client.shutdown();
+}
+
+#[test]
+fn move_file_to_another_package_renames_it() {
+    let project = TempProject::new(&[
+        (
+            "src/app/Dog.java",
+            "package app;\npublic class Dog {\n    int bark() { return 1; }\n}\n",
+        ),
+        (
+            "src/app/Main.java",
+            "package app;\nclass Main {\n    int run(Dog dog) { return dog.bark(); }\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create", "rename", "delete"] } },
+        }),
+    );
+    let url = project.url("src/app/Dog.java");
+    let text = std::fs::read_to_string(project.path("src/app/Dog.java")).unwrap();
+    client.open(&url, &text);
+
+    let result = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 1, "character": 13 },
+            "destination": { "kind": "package", "id": "app.text" },
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("\"newText\":\"app.text\""), "{json}");
+    assert!(json.contains("rename"), "{json}");
+    assert!(json.contains("text/Dog.java"), "{json}");
+    client.shutdown();
+
+    // Without `rename` the handler refuses instead of returning a partial edit.
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&url, &text);
+    let refused = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 1, "character": 13 },
+            "destination": { "kind": "package", "id": "app.text" },
+        }),
+    );
+    assert_eq!(refused["edit"], Value::Null);
+    assert_eq!(refused["problems"][0]["severity"], "error");
+    client.shutdown();
+}

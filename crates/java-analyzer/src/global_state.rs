@@ -462,6 +462,8 @@ impl GlobalState {
                 || request.method == lsp_ext::PullUp::METHOD
                 || request.method == lsp_ext::PushDownInfo::METHOD
                 || request.method == lsp_ext::PushDown::METHOD
+                || request.method == lsp_ext::MoveInfo::METHOD
+                || request.method == lsp_ext::Move::METHOD
                 || request.method == project_classpath::METHOD)
         {
             self.deferred_requests.push(request);
@@ -539,6 +541,8 @@ impl GlobalState {
             .on::<lsp_ext::PullUp>(Tier::Normal, handlers::pull_up)
             .on::<lsp_ext::PushDownInfo>(Tier::Normal, handlers::push_down_info)
             .on::<lsp_ext::PushDown>(Tier::Normal, handlers::push_down)
+            .on::<lsp_ext::MoveInfo>(Tier::Normal, handlers::move_info)
+            .on::<lsp_ext::Move>(Tier::Normal, handlers::move_edit)
             .finish();
     }
 

@@ -526,6 +526,52 @@ lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方
 并把类改成 abstract。下移后编译不过的用法（通过基类类型的变量访问、基类里剩下的成员使用它）
 各返回一条带 `location` 的 warning，`edit` 照常返回。
 
+### `java-analyzer/moveInfo` / `move`
+
+给有对话框的客户端做 Move（F6）。两个请求都在 `capabilities.experimental` 里声明；服务器
+不保存状态，`move` 用当前文档内容重新计算，不依赖 Info 是否被调用过。
+
+`Info` 的参数是元素所在的光标（声明或引用处都可以），结果：
+
+```jsonc
+{
+  "kind": "instanceMethod",            // type | staticMember | instanceMethod
+  "label": "app.Dog.bark()",
+  "destinations": [
+    { "kind": "field", "id": "field:target", "name": "target", "qualifiedName": "app.Target",
+      "targetType": "app.Target", "isField": true },
+    { "kind": "parameter", "id": "parameter:target", "name": "target", "qualifiedName": "app.Target",
+      "targetType": "app.Target", "isField": false },
+    { "kind": "class", "id": "app.Target", "name": "Target", "qualifiedName": "app.Target" },
+    { "kind": "package", "id": "app.text", "name": "app.text", "current": false },
+    { "kind": "newFile", "id": "newFile", "name": "Inner" }
+  ]
+}
+```
+
+目标按元素种类给出：顶层类型给包（整个文件）、类（作为嵌套类型）和新文件；嵌套类型给类和
+新文件；静态成员给类；实例方法给所在类的字段和它自己的形参（类型为某个类的那些）。
+
+`Edit` 的参数是上面的光标加上选中的目标：
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Dog.java" },
+  "position": { "line": 4, "character": 16 },
+  "destination": { "kind": "parameter", "id": "parameter:target" }
+}
+```
+
+结果里的 `edit` 是普通的 LSP `WorkspaceEdit`，`problems` 的格式和 Extract Interface 相同。
+移到包是包声明/import 改写加一个 `RenameFile` 操作（客户端需要在
+`capabilities.workspace.workspaceEdit.resourceOperations` 里声明 `rename`）；移到新文件用
+`CreateFile` 加随后的 `TextDocumentEdit`（需要 `create`）；不支持资源操作时只返回 error。
+
+引用在同一编辑里改写：静态成员的限定符和静态 import、类型的限定符。实例方法移到形参时，
+那个形参从新签名里去掉，方法体用到原类实例时在它原来的位置加回一个原类类型的形参；移到
+字段时新形参加在最前面。字段/形参不可达、匿名类捕获外层实例、同步/native/抽象方法、递归
+调用会被拒绝；其余无法安全改写的用法留原样并返回 warning。
+
 ## 调试（Debug Adapter Protocol）
 
 `java-analyzer dap` 在标准输入输出上运行一个调试适配器（DAP，分帧方式和 LSP 一样）。
