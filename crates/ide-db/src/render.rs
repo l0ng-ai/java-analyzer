@@ -68,6 +68,20 @@ pub fn annotations_of(db: &dyn Db, def: &Definition) -> Vec<String> {
         .collect()
 }
 
+/// 源码原文压成一行：换行连同两边的缩进换成一个空格，紧跟开括号和闭括号之前的不留
+/// （签名也用在单行的地方）。
+fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let joined = out.ends_with(['(', '{', '[']) || line.starts_with([')', '}', ']']);
+        if !out.is_empty() && !joined {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 pub fn type_params_decl(db: &dyn Db, owner: GenericOwner, count: usize) -> String {
     if count == 0 {
         return String::new();
@@ -216,7 +230,7 @@ pub fn method_signature(db: &dyn Db, method: MethodId, subst: &Subst) -> String 
         .and_then(|decl| decl.default_value())
     {
         out.push(' ');
-        out.push_str(default.syntax().text().to_string().trim());
+        out.push_str(&one_line(&default.syntax().text().to_string()));
     }
     out
 }
@@ -246,7 +260,7 @@ pub fn field_signature(db: &dyn Db, field: FieldId, subst: &Subst) -> String {
             .and_then(|constant| {
                 let mut extra = constant
                     .arg_list()
-                    .map(|args| args.syntax().text().to_string())
+                    .map(|args| one_line(&args.syntax().text().to_string()))
                     .unwrap_or_default();
                 if constant.body().is_some() {
                     extra.push_str(" {...}");

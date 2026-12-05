@@ -335,6 +335,10 @@ fn hover_shows_enum_constant_arguments_and_ordinal() {
             "enum E {\n    WITH_BODY(\"3\") { void m() {} },\n    PLAIN;\n}\nclass Main { void f() { E e = E.WI$0TH_BODY; } }",
             "E WITH_BODY(\"3\") {...}\n// 枚举常量序数: 0",
         ),
+        (
+            "enum Code {\n    LONG(\n        \"a\",\n        2\n    );\n    Code(String s, int n) {}\n}\nclass Main { void f() { Code c = Code.LO$0NG; } }",
+            "Code LONG(\"a\", 2)\n// 枚举常量序数: 0",
+        ),
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
