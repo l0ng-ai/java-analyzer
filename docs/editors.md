@@ -396,7 +396,7 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 
 一个已打开的 Java 文件里全部 Spring AOP 关系，两个方向一次给出，供编辑器在行侧画图标：
 被通知的方法（`direction` 是 `toAdvice`）跳到通知它的 advice 方法，advice 方法（`toAdvised`）
-跳到它通知的方法。pointcut 的配对规则和 advice 注解上的跳转相同，只是不用每个方法各发一次请求。
+跳到它通知的方法。两个方向按同一套 pointcut 匹配规则计算，不用每个方法各发一次请求。
 
 ```jsonc
 // 参数
@@ -429,6 +429,8 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
   `@AfterThrowing` 也可以用 `pointcut` 属性（Spring 把它当作 `value` 的别名）；`returning` /
   `throwing` 不参与匹配。`@Pointcut` 方法提供具名 pointcut，可以跨切面按 `Type.name()` 或全限定名
   引用。注解类型按文件的 import 解析成全限定名，源码里写简单名或全限定名结果相同。
+  `@annotation` / `@within` 里不带通配符的名字解析不到类型时整条 advice 不产生标记（Spring 的
+  "no match for this type name"）；带通配符的名字仍按文本匹配。
 - `adviceKind` 和 `order` 只在指向 advice 方法的标记上有值，指向被通知方法的标记里是 `null`。
   `order` 取自类上的 `@Order(<int 字面量或编译期常量>)`，或实现了
   `org.springframework.core.annotation.Ordered` 的 `getOrder()` 的常量返回值；静态上算不出来时为
@@ -444,10 +446,17 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 连续输入时最多每 300 毫秒一次。没有声明的客户端不会收到它。
 
 第一个切片支持 `execution`、`within`、`@annotation`、`@within`、具名 `@Pointcut` 引用、
-`&&` / `||` / `!` 和括号。不支持 XML `<aop:config>`、introduction / `@DeclareParents`、
-`bean(...)`、运行时的 `args` / `target` / `this`、Kotlin 切面、profile 和条件装配；pointcut 里
-出现这些设计符时整条 advice 不产生标记。构造器和静态初始化块不是连接点，只看工作区源码，
-不看依赖库里的类。
+`&&` / `||` / `!` 和括号；参数和返回类型支持数组（`String[]`、`byte[]`、`String...`，多维数组
+按维数比较）。`@annotation` / `@within` 只看直接声明的方法 / 类型注解，不模拟 `@Inherited`，
+也不看父类 / 接口上的注解。`execution` 的修饰符、返回类型和 `throws` 只做语法接受，不参与匹配。
+接口和抽象方法没有方法体，不是连接点；static / private / final 方法 Spring 代理通知不到，也不是
+连接点。标记按 Spring AOP 代理的语义计算，不是 AspectJ 的加载期织入。接口到实现的派发没有建模：
+具体实现只按自己的声明类型匹配，
+`execution(* app.CacheService.get(..))` 不会命中实现类，要用 `CacheService+` 或实现类自己的名字。
+具名 `@Pointcut` 引用只在声明它的类里查找，不沿继承关系查父类 / 接口里的定义（漏报，不会误报）。
+不支持 XML `<aop:config>`、introduction / `@DeclareParents`、`bean(...)`、运行时的 `args` /
+`target` / `this`、Kotlin 切面、profile 和条件装配；pointcut 里出现这些设计符时整条 advice
+不产生标记。构造器和静态初始化块不是连接点，只看工作区源码，不看依赖库里的类。
 
 ### `java-analyzer/extractInterfaceInfo` / `java-analyzer/extractInterface`
 

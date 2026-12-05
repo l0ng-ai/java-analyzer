@@ -371,6 +371,71 @@ fn execution_parameter_patterns() {
 }
 
 #[test]
+fn execution_array_types() {
+    let array = Fake::new("app.ArrayService", "log").params(&["java.lang.String[]"]);
+    assert!(matches(
+        "execution(* app.ArrayService.log(java.lang.String[]))",
+        &array
+    ));
+    assert!(matches(
+        "execution(* app.ArrayService.log(String[]))",
+        &array
+    ));
+    assert!(matches(
+        "execution(* app.ArrayService.log(java.lang.String...))",
+        &array
+    ));
+    assert!(!matches(
+        "execution(* app.ArrayService.log(java.lang.String))",
+        &array
+    ));
+    // `(*)` 是任意一个参数，数组也算；`(..)` 本来就不看类型
+    assert!(matches("execution(* app.ArrayService.log(*))", &array));
+    assert!(matches("execution(* app.ArrayService.log(..))", &array));
+
+    let primitive = Fake::new("app.ArrayService", "copy").params(&["byte[]"]);
+    assert!(matches(
+        "execution(* app.ArrayService.copy(byte[]))",
+        &primitive
+    ));
+    assert!(!matches(
+        "execution(* app.ArrayService.copy(byte))",
+        &primitive
+    ));
+
+    // 数组返回类型只做语法接受
+    assert!(matches(
+        "execution(byte[] app.ArrayService.copy(byte[]))",
+        &primitive
+    ));
+    assert!(matches(
+        "execution(java.lang.String[] app.ArrayService.log(..))",
+        &array
+    ));
+
+    // 多维数组按维数比较
+    let matrix = Fake::new("app.ArrayService", "grid").params(&["int[][]"]);
+    assert!(matches(
+        "execution(* app.ArrayService.grid(int[][]))",
+        &matrix
+    ));
+    assert!(!matches(
+        "execution(* app.ArrayService.grid(int[]))",
+        &matrix
+    ));
+
+    let pair = Fake::new("app.ArrayService", "mix").params(&["int", "java.lang.String[]"]);
+    assert!(matches(
+        "execution(* app.ArrayService.mix(int, String[]))",
+        &pair
+    ));
+    assert!(!matches(
+        "execution(* app.ArrayService.mix(int, String))",
+        &pair
+    ));
+}
+
+#[test]
 fn within_type_patterns() {
     let pointcut = "within(com.example.service..*)";
     assert!(matches(
@@ -453,6 +518,22 @@ fn annotation_designators_match_direct_declarations() {
     assert!(matches("@annotation(  com.example.Loggable  )", &annotated));
 }
 
+#[test]
+fn annotation_type_names_are_collected_for_integration() {
+    let pointcut = parse(
+        "@annotation(Logged) && (@within(com.example.Transactional) || !@annotation(com.example.*))",
+    )
+    .unwrap();
+    assert_eq!(
+        pointcut.annotation_types(),
+        ["Logged", "com.example.Transactional", "com.example.*"]
+    );
+
+    // 结尾的 `+` 和数组后缀不算名字的一部分；具名引用里的名字在它自己的声明类里检查
+    let pointcut = parse("@annotation(com.example.Logged[]) && named()").unwrap();
+    assert_eq!(pointcut.annotation_types(), ["com.example.Logged"]);
+}
+
 fn local_env() -> Pointcuts {
     let mut env = Pointcuts::new("com.example.LoggingAspect");
     env.insert(
@@ -533,6 +614,26 @@ fn referenced_pointcut_resolves_its_own_local_names() {
     );
     let pointcut = env.resolve(&parse("OtherAspect.both()").unwrap()).unwrap();
     assert!(pointcut.matches(&Fake::new("com.example.Foo", "bar")));
+}
+
+#[test]
+fn inherited_named_references_are_not_resolved() {
+    // 第一个切片的限制：裸引用只在给出它的类里找，不沿继承关系查父类 / 接口。
+    // 解析不到时整条 advice 丢弃（漏报，不会误报）。
+    let mut env = Pointcuts::new("com.example.ChildAspect");
+    env.insert(
+        "com.example.BaseAspect",
+        "checkout",
+        parse("within(com.example.Checkout)").unwrap(),
+    );
+    assert!(matches!(
+        env.resolve(&parse("checkout()").unwrap()),
+        Err(PointcutError::UnresolvedReference(_))
+    ));
+    // 显式写出父类名可以解析
+    assert!(env
+        .resolve(&parse("BaseAspect.checkout()").unwrap())
+        .is_ok());
 }
 
 #[test]

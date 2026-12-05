@@ -2554,6 +2554,10 @@ const AUDIT_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.A
 
 const SECURITY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Ordered;\n\n@Aspect\npublic class SecurityAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"AuditAspect.payments() || within(app.Excluded)\")\n    public void guard() {}\n}\n";
 
+// `aspect.Logged` 不存在：`@annotation(Logged)` / `@within(Logged)` 解析不到类型，
+// 不能退化成按简单名匹配 `app.Logged` / `other.Logged`。
+const UNRESOLVED_ASPECT: &str = "package aspect;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class UnresolvedAspect {\n    @Before(\"@annotation(Logged)\")\n    public void unresolvedAnnotation() {}\n\n    @Before(\"@within(Logged)\")\n    public void unresolvedType() {}\n}\n";
+
 fn aop_project() -> TempProject {
     let mut files = vec![
         ("java-analyzer.toml", MANUAL_CONFIG),
@@ -2565,6 +2569,7 @@ fn aop_project() -> TempProject {
         ("src/app/Logged.java", LOGGED),
         ("src/app/AuditAspect.java", AUDIT_ASPECT),
         ("src/app/SecurityAspect.java", SECURITY_ASPECT),
+        ("src/aspect/UnresolvedAspect.java", UNRESOLVED_ASPECT),
         ("src/other/Logged.java", OTHER_LOGGED),
     ];
     files.extend_from_slice(AOP_STUBS);
@@ -2606,6 +2611,89 @@ fn aop_markers(client: &mut Client, url: &Url) -> Vec<String> {
             )
         })
         .collect()
+}
+
+const CACHE_SERVICE: &str =
+    "package app;\n\npublic interface CacheService {\n    String get(String key);\n}\n";
+const USER_CACHE_SERVICE: &str = "package app;\n\npublic class UserCacheService implements CacheService {\n    @Override\n    public String get(String key) { return key; }\n}\n";
+const ABSTRACT_WORKER: &str =
+    "package app;\n\npublic abstract class AbstractWorker {\n    public abstract void work();\n}\n";
+const WORKER: &str = "package app;\n\npublic class Worker extends AbstractWorker {\n    @Override\n    public void work() {}\n}\n";
+const UTILS: &str = "package app;\n\npublic class Utils {\n    public static void help() {}\n\n    private void secret() {}\n\n    public final void locked() {}\n\n    public void open() {}\n}\n";
+const PROXY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ProxyAspect {\n    @Before(\"execution(* app.CacheService.get(..))\")\n    public void interfaceGet() {}\n\n    @Before(\"execution(* app.CacheService+.get(..))\")\n    public void interfaceGetSubtype() {}\n\n    @Before(\"execution(* app.AbstractWorker.work(..))\")\n    public void abstractWork() {}\n\n    @Before(\"execution(* app.AbstractWorker+.work(..))\")\n    public void abstractWorkSubtype() {}\n\n    @Before(\"execution(* app.Utils.help(..))\")\n    public void staticHelp() {}\n\n    @Before(\"execution(* app.Utils.secret(..))\")\n    public void privateSecret() {}\n\n    @Before(\"execution(* app.Utils.locked(..))\")\n    public void finalLocked() {}\n\n    @Before(\"execution(* app.Utils.open(..))\")\n    public void open() {}\n}\n";
+
+/// 接口 / 抽象声明和 Spring 代理通知不到的方法；`+` 和实现类自己的名字是预期的替代写法。
+fn aop_proxy_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/CacheService.java", CACHE_SERVICE),
+        ("src/app/UserCacheService.java", USER_CACHE_SERVICE),
+        ("src/app/AbstractWorker.java", ABSTRACT_WORKER),
+        ("src/app/Worker.java", WORKER),
+        ("src/app/Utils.java", UTILS),
+        ("src/app/ProxyAspect.java", PROXY_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+const ARRAY_SERVICE: &str = "package app;\n\npublic class ArrayService {\n    public void log(String... lines) {}\n\n    public void copy(byte[] bytes) {}\n\n    public byte[] bytes() { return null; }\n\n    public void grid(int[][] matrix) {}\n}\n";
+const ARRAY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ArrayAspect {\n    @Before(\"execution(* app.ArrayService.log(java.lang.String[]))\")\n    public void logArray() {}\n\n    @Before(\"execution(* app.ArrayService.log(String...))\")\n    public void logVarargs() {}\n\n    @Before(\"execution(* app.ArrayService.copy(byte[]))\")\n    public void copyArray() {}\n\n    @After(\"execution(byte[] app.ArrayService.bytes())\")\n    public void afterBytes() {}\n\n    @Before(\"execution(* app.ArrayService.grid(int[][]))\")\n    public void grid() {}\n}\n";
+
+fn aop_array_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/ArrayService.java", ARRAY_SERVICE),
+        ("src/app/ArrayAspect.java", ARRAY_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+const ORDERED_SUBJECT: &str =
+    "package app;\n\npublic class OrderedSubject {\n    public void run() {}\n}\n";
+const ORDERED_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(1)\npublic class OrderedAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void ordered() {}\n}\n";
+const UNKNOWN_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class UnknownAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void unknown() {}\n}\n";
+const AFTER_SUBJECT: &str =
+    "package app;\n\npublic class AfterSubject {\n    public void run() {}\n}\n";
+const AFTER_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\n\n@Aspect\npublic class AfterAspect {\n    @After(\"execution(* app.AfterSubject.run(..))\")\n    public void afterRun() {}\n}\n";
+
+fn aop_order_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/OrderedSubject.java", ORDERED_SUBJECT),
+        ("src/app/OrderedAspect.java", ORDERED_ASPECT),
+        ("src/app/UnknownAspect.java", UNKNOWN_ASPECT),
+        ("src/app/AfterSubject.java", AFTER_SUBJECT),
+        ("src/app/AfterAspect.java", AFTER_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+const INHERITED_SUBJECT: &str =
+    "package app;\n\npublic class InheritedSubject {\n    public void run() {}\n}\n";
+const BASE_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Pointcut;\n\npublic abstract class BaseAspect {\n    @Pointcut(\"within(app.InheritedSubject)\")\n    public void inSubject() {}\n}\n";
+const CHILD_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ChildAspect extends BaseAspect {\n    @Before(\"inSubject()\")\n    public void inheritedRef() {}\n}\n";
+
+/// 父类里的 `@Pointcut`：裸引用不沿继承关系查找，整条 advice 丢弃（漏报）。
+fn aop_inherited_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/InheritedSubject.java", INHERITED_SUBJECT),
+        ("src/app/BaseAspect.java", BASE_ASPECT),
+        ("src/app/ChildAspect.java", CHILD_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
 }
 
 #[test]
@@ -2657,6 +2745,196 @@ fn spring_aop_markers_both_directions() {
         aop_markers(&mut client, &security),
         ["guard toAdvised -> Checkout.pay - -, Excluded.run - -"]
     );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_abstract_and_interface_declarations_are_not_join_points() {
+    let project = aop_proxy_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let cache = project.url("src/app/CacheService.java");
+    client.open(&cache, CACHE_SERVICE);
+    let abstract_worker = project.url("src/app/AbstractWorker.java");
+    client.open(&abstract_worker, ABSTRACT_WORKER);
+    let user_cache = project.url("src/app/UserCacheService.java");
+    client.open(&user_cache, USER_CACHE_SERVICE);
+    let worker = project.url("src/app/Worker.java");
+    client.open(&worker, WORKER);
+    let aspect = project.url("src/app/ProxyAspect.java");
+    client.open(&aspect, PROXY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 接口和抽象方法没有方法体，不是 execution 连接点
+    let cache_markers = aop_markers(&mut client, &cache);
+    assert!(cache_markers.is_empty(), "{cache_markers:?}");
+    let abstract_markers = aop_markers(&mut client, &abstract_worker);
+    assert!(abstract_markers.is_empty(), "{abstract_markers:?}");
+
+    // 接口到实现的派发没有建模：实现类只按自己的声明类型匹配，`CacheService+` 才命中它
+    assert_eq!(
+        aop_markers(&mut client, &user_cache),
+        ["get toAdvice -> ProxyAspect.interfaceGetSubtype before -"]
+    );
+    assert_eq!(
+        aop_markers(&mut client, &worker),
+        ["work toAdvice -> ProxyAspect.abstractWorkSubtype before -"]
+    );
+    // advice 的 toAdvised 方向也不列出接口 / 抽象声明
+    assert_eq!(
+        aop_markers(&mut client, &aspect),
+        [
+            "interfaceGetSubtype toAdvised -> UserCacheService.get - -",
+            "abstractWorkSubtype toAdvised -> Worker.work - -",
+            "open toAdvised -> Utils.open - -",
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_static_private_final_methods_are_not_join_points() {
+    let project = aop_proxy_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let utils = project.url("src/app/Utils.java");
+    client.open(&utils, UTILS);
+    let aspect = project.url("src/app/ProxyAspect.java");
+    client.open(&aspect, PROXY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // Spring 代理通知不到 static / private / final 方法，只有普通的实例方法有标记
+    assert_eq!(
+        aop_markers(&mut client, &utils),
+        ["open toAdvice -> ProxyAspect.open before -"]
+    );
+    let advice = aop_markers(&mut client, &aspect);
+    for absent in ["staticHelp", "privateSecret", "finalLocked"] {
+        assert!(
+            !advice.iter().any(|line| line.starts_with(absent)),
+            "{absent}: {advice:?}"
+        );
+    }
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_array_types_in_execution_patterns() {
+    let project = aop_array_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let service = project.url("src/app/ArrayService.java");
+    client.open(&service, ARRAY_SERVICE);
+    let aspect = project.url("src/app/ArrayAspect.java");
+    client.open(&aspect, ARRAY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 数组参数、`String...`、数组返回类型都能解析并匹配；数组 pattern 不再让整条 advice 消失
+    assert_eq!(
+        aop_markers(&mut client, &service),
+        [
+            "log toAdvice -> ArrayAspect.logArray before -, ArrayAspect.logVarargs before -",
+            "copy toAdvice -> ArrayAspect.copyArray before -",
+            "bytes toAdvice -> ArrayAspect.afterBytes after -",
+            "grid toAdvice -> ArrayAspect.grid before -",
+        ]
+    );
+    assert_eq!(
+        aop_markers(&mut client, &aspect),
+        [
+            "logArray toAdvised -> ArrayService.log - -",
+            "logVarargs toAdvised -> ArrayService.log - -",
+            "copyArray toAdvised -> ArrayService.copy - -",
+            "afterBytes toAdvised -> ArrayService.bytes - -",
+            "grid toAdvised -> ArrayService.grid - -",
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_unresolved_annotation_name_matches_nothing() {
+    let project = aop_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    let unresolved = project.url("src/aspect/UnresolvedAspect.java");
+    client.open(&unresolved, UNRESOLVED_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // `aspect.Logged` 不存在：不带通配符的名字解析不到，整条 advice 不匹配，
+    // 不会退化成按简单名匹配 app.Logged / other.Logged
+    let aspect_markers = aop_markers(&mut client, &unresolved);
+    assert!(aspect_markers.is_empty(), "{aspect_markers:?}");
+    for line in aop_markers(&mut client, &checkout) {
+        assert!(!line.contains("UnresolvedAspect"), "{line}");
+    }
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_unknown_order_is_null_and_sorted_last() {
+    let project = aop_order_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let subject = project.url("src/app/OrderedSubject.java");
+    client.open(&subject, ORDERED_SUBJECT);
+    let ordered = project.url("src/app/OrderedAspect.java");
+    client.open(&ordered, ORDERED_ASPECT);
+    let unknown = project.url("src/app/UnknownAspect.java");
+    client.open(&unknown, UNKNOWN_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 不知道 order 的切面排在最后，值给 null
+    assert_eq!(
+        aop_markers(&mut client, &subject),
+        ["run toAdvice -> OrderedAspect.ordered before 1, UnknownAspect.unknown before -"]
+    );
+    // 指向被通知方法的标记不带种类和 order
+    assert_eq!(
+        aop_markers(&mut client, &unknown),
+        ["unknown toAdvised -> OrderedSubject.run - -"]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_after_advice_kind() {
+    let project = aop_order_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let subject = project.url("src/app/AfterSubject.java");
+    client.open(&subject, AFTER_SUBJECT);
+    let aspect = project.url("src/app/AfterAspect.java");
+    client.open(&aspect, AFTER_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    assert_eq!(
+        aop_markers(&mut client, &subject),
+        ["run toAdvice -> AfterAspect.afterRun after -"]
+    );
+    assert_eq!(
+        aop_markers(&mut client, &aspect),
+        ["afterRun toAdvised -> AfterSubject.run - -"]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_inherited_pointcut_reference_is_unsupported() {
+    let project = aop_inherited_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let subject = project.url("src/app/InheritedSubject.java");
+    client.open(&subject, INHERITED_SUBJECT);
+    let child = project.url("src/app/ChildAspect.java");
+    client.open(&child, CHILD_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 第一个切片的限制：裸引用不查父类的 @Pointcut，advice 整体丢弃（漏报，不会误报）
+    assert!(aop_markers(&mut client, &subject).is_empty());
+    assert!(aop_markers(&mut client, &child).is_empty());
     client.shutdown();
 }
 

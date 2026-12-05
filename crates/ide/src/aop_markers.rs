@@ -3,11 +3,15 @@
 //! 切面是直接带 `@Aspect` 的类；advice 是带 `@Before` / `@After` / `@AfterReturning` /
 //! `@AfterThrowing` / `@Around` 的方法，`@Pointcut` 方法提供具名 pointcut。注解先按文件的
 //! import 解析成全限定名再比较，源码里写简单名还是全限定名不影响结果，不同包里同名的注解
-//! 也不会互相匹配。pointcut 的解析与匹配用 [`crate::aop`]。
+//! 也不会互相匹配。`@annotation` / `@within` 里不带通配符的名字解析不到类型时整条 advice
+//! 不产生标记（带通配符的名字仍按文本匹配）。pointcut 的解析与匹配用 [`crate::aop`]。
 //!
 //! 标记和 `beans.rs` 一样用 salsa 查询按文件缓存：`file_aspects` / `file_pointcuts` /
 //! `file_join_points` 只随所在文件变化，`workspace_*` 把它们汇总起来，重复请求不用重新扫描
-//! 工作区。只有工作区源码里的方法连接点，构造器和静态初始化块不在其中。
+//! 工作区。只有工作区源码里的方法连接点：构造器和静态初始化块不算，没有方法体的抽象 / 接口
+//! 方法以及在 Spring 代理上通知不到的 static / private / final 方法也不算。接口到实现的派发
+//! 没有建模：实现类的方法只按自己的声明类型匹配（`CacheService+` 或实现类自己的名字才能
+//! 命中实现），这是第一个切片的限制。
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -308,8 +312,23 @@ fn aspect_order(
 }
 
 /// 把 pointcut 注解模式里的名字按 `scope` 的 import / 类作用域解析成全限定名。
-fn resolve_pointcut_types(db: &dyn Db, scope: &TypeScope, pointcut: Pointcut) -> Pointcut {
-    pointcut.resolve_annotation_types(&|name| {
+///
+/// 带通配符的模式保持文本匹配；不带通配符却解析不到类型的名字返回 `None`，整条表达式
+/// （advice 或 `@Pointcut` 定义）不参与匹配，等同 Spring 的 "no match for this type name"。
+fn resolve_pointcut_types(db: &dyn Db, scope: &TypeScope, pointcut: Pointcut) -> Option<Pointcut> {
+    for name in pointcut.annotation_types() {
+        if name.contains('*') || name.contains("..") {
+            continue;
+        }
+        let segments: Vec<&str> = name.split('.').collect();
+        if !matches!(
+            hir::resolve_type_path(db, scope, &segments),
+            Some(TypeNs::Class(_))
+        ) {
+            return None;
+        }
+    }
+    Some(pointcut.resolve_annotation_types(&|name| {
         if name.contains('*') || name.contains("..") || name.contains('+') {
             return None;
         }
@@ -318,7 +337,7 @@ fn resolve_pointcut_types(db: &dyn Db, scope: &TypeScope, pointcut: Pointcut) ->
             TypeNs::Class(class) => Some(class.qualified_name(db)),
             TypeNs::TypeParam(_) => None,
         }
-    })
+    }))
 }
 
 /// 文件里的切面及其 advice（`pointcut` 还没有展开具名引用）。
@@ -358,7 +377,9 @@ fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
                 let Some(annotation) = find_annotation(&list, db, binary_name) else {
                     continue;
                 };
-                let Some(pointcut) = pointcut_text(annotation).and_then(|text| parse(&text).ok())
+                let Some(pointcut) = pointcut_text(annotation)
+                    .and_then(|text| parse(&text).ok())
+                    .and_then(|pointcut| resolve_pointcut_types(db, &scope, pointcut))
                 else {
                     continue;
                 };
@@ -370,7 +391,7 @@ fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
                     range: name.syntax().text_range(),
                     kind: *kind,
                     order,
-                    pointcut: resolve_pointcut_types(db, &scope, pointcut),
+                    pointcut,
                 });
             }
         }
@@ -415,16 +436,14 @@ fn file_pointcuts(db: &dyn Db, file: SourceFile) -> Arc<Vec<(String, SmolStr, Po
             let Some(annotation) = find_annotation(&list, db, POINTCUT) else {
                 continue;
             };
-            let Some(pointcut) = pointcut_text(annotation).and_then(|text| parse(&text).ok())
+            let scope = sema.type_scope(file, method.syntax());
+            let Some(pointcut) = pointcut_text(annotation)
+                .and_then(|text| parse(&text).ok())
+                .and_then(|pointcut| resolve_pointcut_types(db, &scope, pointcut))
             else {
                 continue;
             };
-            let scope = sema.type_scope(file, method.syntax());
-            res.push((
-                class.qualified_name(db),
-                name.text(),
-                resolve_pointcut_types(db, &scope, pointcut),
-            ));
+            res.push((class.qualified_name(db), name.text(), pointcut));
         }
     }
     Arc::new(res)
@@ -484,7 +503,22 @@ fn param_type(
     Some(name)
 }
 
-/// 文件里的方法连接点（构造器和静态初始化块不算）。
+/// 方法能不能被 Spring AOP 代理通知：抽象 / 接口方法没有方法体（AspectJ 里也没有 execution
+/// 连接点），static / private / final 方法代理不到。接口的实现在这里只看自己的声明类型：
+/// 不把接口上的 pattern 展开到实现类（第一个切片的限制）。
+///
+/// 这是对 Spring 代理的近似：AspectJ 的加载期织入能通知其中一些方法，但编辑器里的标记对应
+/// Spring AOP 的代理语义。
+fn proxyable(method: &ast::MethodDecl) -> bool {
+    method.body().is_some()
+        && method.modifier_list().is_none_or(|list| {
+            !list.has(SyntaxKind::STATIC_KW)
+                && !list.has(SyntaxKind::PRIVATE_KW)
+                && !list.has(SyntaxKind::FINAL_KW)
+        })
+}
+
+/// 文件里的方法连接点（构造器、静态初始化块以及 Spring 代理不到的方法不算）。
 #[salsa::tracked]
 fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
     let file_id = file.file_id(db);
@@ -507,6 +541,9 @@ fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
             .map(|(class, _)| class.qualified_name(db))
             .collect();
         for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
+            if !proxyable(&method) {
+                continue;
+            }
             let Some(name) = method.name() else {
                 continue;
             };
@@ -550,6 +587,10 @@ fn workspace_join_points(db: &dyn Db) -> Arc<Vec<JoinPoint>> {
 
 /// 按名字解析一个类型：先按全限定名，再按简单名在工作区里找（A1 的约定：任意一个
 /// 同名的类在继承关系上成立即可）。
+///
+/// 带 `+` 的简单名模式会走到下面的线性扫描：每个连接点、每个这样的模式都扫一遍工作区
+/// 类索引。限定的基类型走 `lookup_class`，没有这个开销；大工程里的简单名 `+` 模式交给
+/// 后续切片优化。
 fn class_by_name(db: &dyn Db, name: &str) -> Option<ClassId> {
     if name.contains('*') || name.contains("..") || name.contains("[]") || name.contains('?') {
         return None;

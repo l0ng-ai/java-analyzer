@@ -32,11 +32,14 @@
 //!   省略，此时等价于 `*`。`*` 在一个名字段内匹配任意字符（`com.example.*Service`）；`..`
 //!   匹配任意多个名字段或参数；`+` 表示该类型或它的子类型（通过
 //!   [`JoinPointContext::is_subtype`]）。`()` 表示没有参数，`(..)` 表示任意个，`(*)` 表示
-//!   恰好一个任意类型，也可以写具体的类型模式和 `..`。
+//!   恰好一个任意类型，也可以写具体的类型模式和 `..`。参数和返回类型支持数组：`String[]`、
+//!   `byte[]`、`String...`（`...` 按一维数组），多维数组按维数比较；`(*)` 也匹配数组。
 //! - `within(...)`：方法的声明类型匹配类型模式。
 //! - `@annotation(...)`：方法本身直接带有该注解；`@within(...)`：声明类型直接带有该注解。
 //!   这一层只检查 [`JoinPointContext`] 给出的直接声明，不模拟运行时 / 继承语义，`@Inherited`
-//!   也不考虑；需要时由集成层的上下文决定。注解类型名比较区分大小写。
+//!   也不考虑；需要时由集成层的上下文决定。注解类型名比较区分大小写。集成层用
+//!   [`Pointcut::annotation_types`] 检查模式里的非通配符名字：解析不到注解类型时整条 advice
+//!   不匹配，避免退化成按简单名匹配别的包里的同名注解。
 //!
 //! 类型模式按点分段匹配。带点的模式与点分的全限定名比较；不带点的模式（例如
 //! `within(Checkout)`、`@annotation(Loggable)`）只与全限定名的最后一段比较。集成层应提供
@@ -123,7 +126,8 @@ impl Pointcut {
     ///
     /// 集成层按声明这个表达式的切面（或 `@Pointcut` 方法所在的类）的 import / 作用域解析，
     /// 这样 `@annotation(Loggable)` 只匹配 import 指向的那个注解，不会匹配别的包里同名的注解。
-    /// `resolve` 返回 `None` 时保留原来的名字；带通配符的模式一般应当返回 `None`。
+    /// `resolve` 返回 `None` 时保留原来的名字；带通配符的模式一般应当返回 `None`。解析不了的
+    /// 名字是否让整条 advice 失效由集成层决定（见 [`Pointcut::annotation_types`]）。
     pub fn resolve_annotation_types(&self, resolve: &dyn Fn(&str) -> Option<String>) -> Pointcut {
         match self {
             Pointcut::And(left, right) => Pointcut::And(
@@ -145,6 +149,29 @@ impl Pointcut {
             }
             Pointcut::Execution(_) | Pointcut::Within(_) | Pointcut::Reference(_) => self.clone(),
         }
+    }
+
+    /// 收集 `@annotation` / `@within` 里的类型名（不含结尾 `+` 和数组后缀）。
+    ///
+    /// 集成层在匹配前检查这些名字：带通配符的按文本匹配，其余的必须能解析到注解类型，
+    /// 否则整条 advice 不匹配。`@Pointcut` 定义里的名字同样适用。
+    pub fn annotation_types(&self) -> Vec<&str> {
+        fn collect<'a>(pointcut: &'a Pointcut, out: &mut Vec<&'a str>) {
+            match pointcut {
+                Pointcut::And(left, right) | Pointcut::Or(left, right) => {
+                    collect(left, out);
+                    collect(right, out);
+                }
+                Pointcut::Not(inner) => collect(inner, out),
+                Pointcut::MethodAnnotation(pattern) | Pointcut::TypeAnnotation(pattern) => {
+                    out.push(pattern.as_str());
+                }
+                Pointcut::Execution(_) | Pointcut::Within(_) | Pointcut::Reference(_) => {}
+            }
+        }
+        let mut out = Vec::new();
+        collect(self, &mut out);
+        out
     }
 
     /// 判断一个方法连接点是否匹配。
@@ -203,18 +230,21 @@ pub trait JoinPointContext {
     fn is_subtype(&self, type_name: &str, of_type_name: &str) -> bool;
 }
 
-/// 类型名模式（`within` 的实参、`@annotation` / `@within` 的实参、`execution` 的声明类型和
-/// 参数类型）。
+/// 类型名模式（`within` 的实参、`@annotation` / `@within` 的实参、`execution` 的声明类型、
+/// 参数类型和返回类型）。
 ///
-/// 按 `.` 分段；`*` 在一个名字段内匹配任意字符，`..` 匹配任意多个名字段。结尾的 `+` 表示
-/// “该类型或它的子类型”，匹配时通过 [`JoinPointContext::is_subtype`]；基类型模式里带通配符
-/// 时只按名字模式匹配，不查子类型。
+/// 按 `.` 分段；`*` 在一个名字段内匹配任意字符，`..` 匹配任意多个名字段。结尾的 `[]` / `...`
+/// 表示数组类型（`[]` 可以重复，`...` 算一维），`String[]` 和 `String...` 都能匹配按数组给出的
+/// 实际类型；单独的 `*` 也匹配数组。结尾的 `+` 表示“该类型或它的子类型”，匹配时通过
+/// [`JoinPointContext::is_subtype`]；基类型模式里带通配符时只按名字模式匹配，不查子类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypePattern {
-    /// 不含结尾 `+` 的模式文本。
+    /// 不含结尾 `+` 和数组后缀的模式文本。
     text: String,
     /// 按 `.` 切开的段，`..` 是单独的一段。
     segments: Vec<String>,
+    /// 数组维数（`String[]` 是 1，`int[][]` 是 2）。
+    array: usize,
     subtype: bool,
 }
 
@@ -224,17 +254,19 @@ impl TypePattern {
             Some(base) => (base, true),
             None => (text, false),
         };
+        let (text, array) = split_array_suffix(text);
         if text.is_empty() || text.contains('+') {
             return None;
         }
         Some(TypePattern {
             text: text.to_string(),
             segments: split_type_pattern(text)?,
+            array,
             subtype,
         })
     }
 
-    /// 不含结尾 `+` 的模式文本。
+    /// 不含结尾 `+` 和数组后缀的模式文本。
     pub fn as_str(&self) -> &str {
         &self.text
     }
@@ -250,6 +282,7 @@ impl TypePattern {
             return true;
         }
         self.subtype
+            && self.array == 0
             && self.segments.iter().all(|s| s != ".." && !s.contains('*'))
             && ctx.is_subtype(name, &self.text)
     }
@@ -262,6 +295,7 @@ impl TypePattern {
         match TypePattern::new(&resolved) {
             Some(mut pattern) => {
                 pattern.subtype = self.subtype;
+                pattern.array = self.array;
                 pattern
             }
             None => self.clone(),
@@ -270,6 +304,13 @@ impl TypePattern {
 
     /// 只按名字匹配，不查子类型。
     fn matches_text(&self, name: &str) -> bool {
+        let (name, array) = split_array_suffix(name);
+        match (self.array, array) {
+            (pattern, actual) if pattern == actual => {}
+            // `(*)` 这类任意一个参数的模式也匹配数组
+            (0, _) if self.segments.len() == 1 && self.segments[0] == "*" => {}
+            _ => return false,
+        }
         if self.segments.len() == 1 && name.contains('.') {
             // 不带点的模式只和全限定名的最后一段比较
             let simple = name.rsplit('.').next().unwrap_or(name);
@@ -278,6 +319,25 @@ impl TypePattern {
             segments_match(&self.segments, name)
         }
     }
+}
+
+/// 去掉结尾的 `[]` / `...`，返回基类型和数组维数。
+fn split_array_suffix(text: &str) -> (&str, usize) {
+    let mut text = text;
+    let mut dimensions = 0;
+    loop {
+        if let Some(base) = text.strip_suffix("[]") {
+            text = base;
+            dimensions += 1;
+        } else if let Some(base) = text.strip_suffix("...") {
+            text = base;
+            dimensions += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+    (text, dimensions)
 }
 
 /// 把类型模式按 `.` 切开，`..` 单独成段。空段、末尾点、连续 `..` 和非法字符都算错误。
