@@ -665,7 +665,7 @@ fn add_imports_for_nodes(
 /// move they would not resolve in the target. References to the new home class itself,
 /// to members it inherits, and to the moved member (a recursive call) stay bare.
 #[allow(clippy::too_many_arguments)]
-fn qualify_static_refs_in_slice(
+fn static_ref_edits(
     db: &dyn Db,
     sema: &Semantics<'_>,
     source_file: SourceFile,
@@ -674,10 +674,8 @@ fn qualify_static_refs_in_slice(
     decl: &SyntaxNode,
     skip_owner: ClassId,
     skip_def: Option<&Definition>,
-    text: &mut String,
-    slice_start: TextSize,
     builder: &mut Builder,
-) {
+) -> Vec<(TextRange, String)> {
     let skip_supers: FxHashSet<ClassId> = hir::all_supers(db, skip_owner).iter().copied().collect();
     let mut replacements: Vec<(TextRange, String)> = Vec::new();
     for name_ref in decl.descendants().filter_map(ast::NameRef::cast) {
@@ -745,14 +743,7 @@ fn qualify_static_refs_in_slice(
             format!("{owner}.{}", name_ref.text()),
         ));
     }
-    replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start()));
-    for (range, replacement) in replacements {
-        let start = rel_offset(slice_start, range.start());
-        let end = rel_offset(slice_start, range.end());
-        if start <= end && end <= text.len() {
-            text.replace_range(start..end, &replacement);
-        }
-    }
+    replacements
 }
 
 fn dedent(text: &str, own_indent: &str) -> String {
@@ -818,8 +809,82 @@ fn decl_insert_at(decl: &SyntaxNode, slice_start: TextSize) -> usize {
     rel_offset(slice_start, decl.text_range().start())
 }
 
-fn ensure_public_in_slice(mut text: String, decl: &SyntaxNode, slice_start: TextSize) -> String {
-    if let Some((start, end, _)) = find_keyword(
+fn slice_pos(slice_start: TextSize, offset: usize) -> TextSize {
+    slice_start + TextSize::from(offset as u32)
+}
+
+fn modifier_insert(text: &str, at: usize, modifier: &str) -> String {
+    let needs_space = text[..at]
+        .chars()
+        .last()
+        .is_some_and(|c| !c.is_whitespace());
+    if needs_space {
+        format!(" {modifier} ")
+    } else {
+        format!("{modifier} ")
+    }
+}
+
+fn visibility_edit(
+    text: &str,
+    decl: &SyntaxNode,
+    slice_start: TextSize,
+    visibility: Visibility,
+) -> Option<(TextRange, String)> {
+    let desired = match visibility {
+        Visibility::Public => Some(("public", SyntaxKind::PUBLIC_KW)),
+        Visibility::Protected => Some(("protected", SyntaxKind::PROTECTED_KW)),
+        Visibility::Private => Some(("private", SyntaxKind::PRIVATE_KW)),
+        Visibility::Package => None,
+    };
+    let current = find_keyword(
+        decl,
+        slice_start,
+        &[
+            SyntaxKind::PUBLIC_KW,
+            SyntaxKind::PROTECTED_KW,
+            SyntaxKind::PRIVATE_KW,
+        ],
+    );
+    match (desired, current) {
+        (Some((word, kind)), Some((start, end, current_kind))) => {
+            (current_kind != kind).then(|| {
+                (
+                    TextRange::new(slice_pos(slice_start, start), slice_pos(slice_start, end)),
+                    word.to_owned(),
+                )
+            })
+        }
+        (Some((word, _)), None) => {
+            let at = decl_insert_at(decl, slice_start);
+            Some((
+                TextRange::empty(slice_pos(slice_start, at)),
+                modifier_insert(text, at, word),
+            ))
+        }
+        (None, Some((start, mut end, _))) => {
+            if text.as_bytes().get(end).is_some_and(|b| *b == b' ') {
+                end += 1;
+            }
+            Some((
+                TextRange::new(slice_pos(slice_start, start), slice_pos(slice_start, end)),
+                String::new(),
+            ))
+        }
+        (None, None) => None,
+    }
+}
+
+fn static_modifier_edit(
+    text: &str,
+    decl: &SyntaxNode,
+    slice_start: TextSize,
+) -> Option<(TextRange, String)> {
+    if find_keyword(decl, slice_start, &[SyntaxKind::STATIC_KW]).is_some() {
+        return None;
+    }
+    // After an explicit visibility (`public static`), otherwise at the first modifier.
+    let mut at = match find_keyword(
         decl,
         slice_start,
         &[
@@ -828,53 +893,60 @@ fn ensure_public_in_slice(mut text: String, decl: &SyntaxNode, slice_start: Text
             SyntaxKind::PRIVATE_KW,
         ],
     ) {
-        text.replace_range(start..end, "public");
-    } else {
-        let at = decl_insert_at(decl, slice_start);
-        let needs_space = text[..at]
-            .chars()
-            .last()
-            .is_some_and(|c| !c.is_whitespace());
-        text.insert_str(at, if needs_space { " public" } else { "public " });
+        Some((_, end, _)) => end,
+        None => decl_insert_at(decl, slice_start),
+    };
+    if text.as_bytes().get(at).is_some_and(|b| *b == b' ') {
+        at += 1;
     }
-    text
+    Some((
+        TextRange::empty(slice_pos(slice_start, at)),
+        modifier_insert(text, at, "static"),
+    ))
 }
 
-fn remove_modifier_in_slice(
-    mut text: String,
+fn modifier_removal(
+    text: &str,
     decl: &SyntaxNode,
     slice_start: TextSize,
     kind: SyntaxKind,
-) -> String {
-    if let Some((start, mut end, _)) = find_keyword(decl, slice_start, &[kind]) {
+) -> Option<(TextRange, String)> {
+    find_keyword(decl, slice_start, &[kind]).map(|(start, mut end, _)| {
         if text.as_bytes().get(end).is_some_and(|b| *b == b' ') {
             end += 1;
         }
-        text.replace_range(start..end, "");
-    }
-    text
+        (
+            TextRange::new(slice_pos(slice_start, start), slice_pos(slice_start, end)),
+            String::new(),
+        )
+    })
 }
 
-fn insert_modifier_in_slice(
-    mut text: String,
-    decl: &SyntaxNode,
+fn apply_slice_edits(
+    text: &mut String,
     slice_start: TextSize,
-    modifier: &str,
-) -> String {
-    if find_keyword(decl, slice_start, &[SyntaxKind::STATIC_KW]).is_none() {
-        let at = decl_insert_at(decl, slice_start);
-        let needs_space = text[..at]
-            .chars()
-            .last()
-            .is_some_and(|c| !c.is_whitespace());
-        let inserted = if needs_space {
-            format!(" {modifier}")
-        } else {
-            format!("{modifier} ")
-        };
-        text.insert_str(at, &inserted);
+    mut edits: Vec<(TextRange, String)>,
+) {
+    // Merge insertions at the same offset (for example a visibility and `static` when the
+    // declaration has no modifiers yet); they must become one edit, in push order.
+    edits.sort_by_key(|(range, _)| (range.start(), range.end()));
+    let mut merged: Vec<(TextRange, String)> = Vec::new();
+    for (range, new_text) in edits {
+        if let Some((last_range, last_text)) = merged.last_mut() {
+            if *last_range == range && range.is_empty() {
+                last_text.push_str(&new_text);
+                continue;
+            }
+        }
+        merged.push((range, new_text));
     }
-    text
+    for (range, new_text) in merged.into_iter().rev() {
+        let start = rel_offset(slice_start, range.start());
+        let end = rel_offset(slice_start, range.end());
+        if start <= end && end <= text.len() {
+            text.replace_range(start..end, &new_text);
+        }
+    }
 }
 
 fn remove_decl(
@@ -1494,7 +1566,7 @@ fn static_member_edit(
     let slice_start = range.start();
     let own_indent = line_indent(&source.text, decl_syntax.text_range().start());
     let mut builder = Builder::default();
-    qualify_static_refs_in_slice(
+    let mut edits = static_ref_edits(
         db,
         &sema,
         source.file,
@@ -1503,8 +1575,6 @@ fn static_member_edit(
         &decl_syntax,
         target_class,
         Some(&def),
-        &mut text,
-        slice_start,
         &mut builder,
     );
     // Widen when the member would lose access at existing references, and whenever the
@@ -1521,8 +1591,11 @@ fn static_member_edit(
             && package_of(db, source.class) != package_of(db, target_class)
             && !same_nest(db, source.class, target_class));
     if widen {
-        text = ensure_public_in_slice(text, &decl_syntax, slice_start);
+        if let Some(edit) = visibility_edit(&text, &decl_syntax, slice_start, Visibility::Public) {
+            edits.push(edit);
+        }
     }
+    apply_slice_edits(&mut text, slice_start, edits);
     if target_data.is_interface() && !is_method {
         let initializer = match movable {
             Movable::StaticField { decl, .. } => {
@@ -2005,7 +2078,7 @@ fn type_to_class_edit(
     let slice_start = range.start();
     let own_indent = line_indent(&at.text, at.decl.syntax().text_range().start());
     let mut builder = Builder::default();
-    qualify_static_refs_in_slice(
+    let mut edits = static_ref_edits(
         db,
         &sema,
         at.file,
@@ -2014,17 +2087,22 @@ fn type_to_class_edit(
         at.decl.syntax(),
         at.class,
         Some(&Definition::Class(at.class)),
-        &mut text,
-        slice_start,
         &mut builder,
     );
-    if matches!(at.decl, ast::TypeDecl::ClassDecl(_)) {
-        text = insert_modifier_in_slice(text, at.decl.syntax(), slice_start, "static");
-    }
     let from_container = at.container.unwrap_or(at.class);
     if target_data.is_interface() || !same_nest(db, from_container, target_class) {
-        text = ensure_public_in_slice(text, at.decl.syntax(), slice_start);
+        if let Some(edit) =
+            visibility_edit(&text, at.decl.syntax(), slice_start, Visibility::Public)
+        {
+            edits.push(edit);
+        }
     }
+    if matches!(at.decl, ast::TypeDecl::ClassDecl(_)) {
+        if let Some(edit) = static_modifier_edit(&text, at.decl.syntax(), slice_start) {
+            edits.push(edit);
+        }
+    }
+    apply_slice_edits(&mut text, slice_start, edits);
     let mut warnings = Vec::new();
     remove_decl(&mut builder, db, at.file, &at.text, at.decl.syntax());
     add_imports_for_nodes(
@@ -2280,21 +2358,6 @@ fn has_external_refs(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> bool 
         })
 }
 
-fn make_package_private_in_slice(
-    mut text: String,
-    decl: &SyntaxNode,
-    slice_start: TextSize,
-) -> String {
-    for kind in [
-        SyntaxKind::PUBLIC_KW,
-        SyntaxKind::PROTECTED_KW,
-        SyntaxKind::PRIVATE_KW,
-    ] {
-        text = remove_modifier_in_slice(text, decl, slice_start, kind);
-    }
-    text
-}
-
 fn type_to_new_file_edit(
     db: &dyn Db,
     movable: &Movable,
@@ -2380,12 +2443,21 @@ fn type_to_new_file_edit(
     }
     let (mut text, range) = decl_with_doc(&at.text, at.decl.syntax());
     let slice_start = range.start();
-    text = remove_modifier_in_slice(text, at.decl.syntax(), slice_start, SyntaxKind::STATIC_KW);
-    if name == simple && external_refs {
-        text = ensure_public_in_slice(text, at.decl.syntax(), slice_start);
-    } else {
-        text = make_package_private_in_slice(text, at.decl.syntax(), slice_start);
+    let mut edits = Vec::new();
+    if let Some(edit) =
+        modifier_removal(&text, at.decl.syntax(), slice_start, SyntaxKind::STATIC_KW)
+    {
+        edits.push(edit);
     }
+    let visibility = if name == simple && external_refs {
+        Visibility::Public
+    } else {
+        Visibility::Package
+    };
+    if let Some(edit) = visibility_edit(&text, at.decl.syntax(), slice_start, visibility) {
+        edits.push(edit);
+    }
+    apply_slice_edits(&mut text, slice_start, edits);
     let own_indent = line_indent(&at.text, at.decl.syntax().text_range().start());
     let decl_text = dedent(&text, &own_indent);
     let cu = sema.parse(at.file);

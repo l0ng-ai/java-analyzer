@@ -277,6 +277,62 @@ class Target {
 }
 
 #[test]
+fn public_nested_type_gets_one_public_static() {
+    let fx = fixture(
+        r#"
+class Outer {
+    public static class Inner {
+    }
+}
+class Target {
+}
+"#,
+    );
+    let position = at(&fx, "class Inner");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("class", "Target"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let main = text(&applied, "/Main.java");
+    assert!(main.contains("public static class Inner"), "{main}");
+    assert!(!main.contains("public public"), "{main}");
+    assert!(!main.contains("static public"), "{main}");
+}
+
+#[test]
+fn public_top_level_type_gets_one_public_static_when_moved_into_a_class() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+public class Dog {
+}
+//- /app/Target.java
+package app;
+public class Target {
+}
+"#,
+    );
+    let position = at_in(&fx, "/app/Dog.java", "class Dog");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("class", "app.Target"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let target = text(&applied, "/app/Target.java");
+    assert!(target.contains("public static class Dog"), "{target}");
+    assert!(!target.contains("public public"), "{target}");
+    assert!(!target.contains("static public"), "{target}");
+}
+
+#[test]
 fn type_ref_suffix_is_not_duplicated() {
     let fx = fixture(
         r#"
