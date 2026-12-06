@@ -246,6 +246,73 @@ fn bind_method_params(
     }
 }
 
+/// 定义所在的模块名，或者所在的 jar 的库名（通常是 `group:artifact:version`）。
+/// 按定义自己的类来源找容器，多个 jar 里有同名类时和跳转打开的是同一个。JDK、不属于模块的
+/// 文件、局部变量等没有这一行。
+fn location_line(db: &dyn Db, file: base_db::SourceFile, def: &Definition) -> Option<String> {
+    let class = match def {
+        Definition::Class(class) => *class,
+        Definition::Field(_) | Definition::Method(_) => def.container_class()?,
+        _ => return None,
+    };
+    let ws = base_db::workspace(db);
+    let project = ws.project(db);
+    let container = match hir::class_origin(db, class)? {
+        hir::ClassOrigin::Source { file, .. } => match ws.files(db).get(file.file_id(db))?.kind {
+            base_db::FileKind::Workspace {
+                module: Some(module),
+                ..
+            } => {
+                let name = &project.module(module).name;
+                return Some(format!("{}`{name}`", base_db::trs!("模块：", "Module: ")));
+            }
+            base_db::FileKind::Library { container } => container?,
+            _ => return None,
+        },
+        hir::ClassOrigin::Binary { container } => {
+            // 不知道来自哪个 jar 的库源码文件（重启后重新打开的）里，同名类有多个副本时解析退回
+            // 第一个副本，不一定是这个文件所在的 jar：不显示，免得标错
+            let unknown_jar = matches!(
+                ws.files(db).get(file.file_id(db)).map(|entry| entry.kind),
+                Some(base_db::FileKind::Library { container: None })
+            );
+            if unknown_jar && ws.class_path(db).is_shadowed(&class.binary_name(db)) {
+                return None;
+            }
+            container
+        }
+    };
+    let jar = ws.class_path(db).container_path_at(container as usize)?;
+    // JDK 自己的 jar 也可能被列成依赖，路径里可能带 `..`（手动配置的相对 classpath）
+    if project
+        .jdk
+        .as_ref()
+        .is_some_and(|jdk| lexically_normal(jar).starts_with(lexically_normal(&jdk.home)))
+    {
+        return None;
+    }
+    let name = &project.library_by_jar(jar)?.name;
+    Some(format!("{}`{name}`", base_db::trs!("库：", "Library: ")))
+}
+
+/// 按字面化简 `.` 和 `..`，不访问文件系统。
+fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut res = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !res.pop() {
+                    res.push("..");
+                }
+            }
+            other => res.push(other.as_os_str()),
+        }
+    }
+    res
+}
+
 pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<HoverResult>> {
     let file = position_file(db, position)?;
     if let Some((placeholder, module)) =
@@ -296,6 +363,13 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
             info.docs = Some(match info.docs.take() {
                 Some(docs) => format!("{lines}\n\n---\n\n{docs}"),
                 None => lines,
+            });
+        }
+        // 末尾一行：定义所在的模块或库。不放进 `hover_for_definition`，补全项的文档不要这一行
+        if let Some(line) = location_line(db, file, &def) {
+            info.docs = Some(match info.docs.take() {
+                Some(docs) => format!("{docs}\n\n---\n\n{line}"),
+                None => line,
             });
         }
         return Some(RangeInfo { range, info });

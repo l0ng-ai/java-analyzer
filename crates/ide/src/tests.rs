@@ -395,6 +395,102 @@ fn hover_shows_field_docs_without_initializer() {
     }
 }
 
+/// 悬停的最后一行是定义所在的模块；不属于任何模块的文件没有这一行，补全项的文档也没有。
+#[test]
+fn hover_ends_with_the_module_of_the_definition() {
+    use base_db::{
+        salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind, ModuleData,
+        ModuleId, ProjectGraph, Scope, SourceRootKind,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut fx = fixture(
+        r#"
+//- /common/src/com/example/OperationType.java
+package com.example;
+/** Order operations. */
+public enum OperationType { CREATE, UPDATE }
+//- /app/src/com/example/Main.java
+package com.example;
+class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
+"#,
+    );
+    let before = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(before.info.docs, None, "不属于模块的文件没有这一行");
+
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for (module, path) in [
+        (0, "/common/src/com/example/OperationType.java"),
+        (1, "/app/src/com/example/Main.java"),
+    ] {
+        let file = fx.file_by_path(path);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(module)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+    }
+    let module = |name: &str, dependencies: Vec<Dependency>| ModuleData {
+        name: name.to_owned(),
+        root: PathBuf::from(format!("/{name}")),
+        source_roots: Vec::new(),
+        language_level: None,
+        test_language_level: None,
+        api_release: None,
+        preview: false,
+        dependencies,
+        output_dirs: Vec::new(),
+        encoding: None,
+        transitive_dependencies: false,
+    };
+    let project = ProjectGraph {
+        modules: vec![
+            module("common", Vec::new()),
+            module(
+                "app",
+                vec![Dependency {
+                    target: DependencyTarget::Module(ModuleId(0)),
+                    scope: Scope::Compile,
+                }],
+            ),
+        ],
+        ..ProjectGraph::default()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+
+    // 枚举常量没有自己的文档：这一行就是文档
+    let constant = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(constant.info.docs.as_deref(), Some("模块：`common`"));
+    // 类型有文档：接在后面，中间一条分隔线
+    let main = fx.file_by_path("/app/src/com/example/Main.java");
+    let offset = main.source.text(&fx.db).find("OperationType t").unwrap() as u32;
+    let ty = hover::hover(
+        &fx.db,
+        crate::FilePosition {
+            file_id: main.file_id,
+            offset: offset.into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ty.info.docs.as_deref(),
+        Some("Order operations.\n\n---\n\n模块：`common`"),
+    );
+    // 补全项的文档不带这一行
+    let (_, def) = crate::navigation::definition_at(&fx.db, main.source, offset.into()).unwrap();
+    assert_eq!(
+        hover::hover_for_definition(&fx.db, &def).docs.as_deref(),
+        Some("Order operations."),
+    );
+}
+
 #[test]
 fn signature_help_tracks_active_parameter() {
     let fx = fixture(
