@@ -531,6 +531,8 @@ pub(crate) struct InferCtx<'a> {
     frame_scope_base: Vec<usize>,
     /// 下一次重载决议失败时可以报"实参不匹配"的方法名（由调用方在确认候选完整之后设置）
     pub(crate) report_inapplicable: Option<Name>,
+    /// 下一次 `finish_call` 的构造器候选里访问得到的那些（由 `infer_constructor_call` 设置）
+    pub(crate) accessible_ctors: Option<Vec<crate::members::MethodCandidate>>,
     /// 当前函数体（方法或 lambda）里各 `return` 的类型
     return_tys: Vec<Vec<Ty>>,
     /// 当前函数体期望的返回类型
@@ -601,6 +603,7 @@ impl<'a> InferCtx<'a> {
             scopes: vec![FxHashMap::default()],
             frame_scope_base: vec![0],
             report_inapplicable: None,
+            accessible_ctors: None,
             return_tys: Vec::new(),
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
@@ -681,6 +684,7 @@ impl<'a> InferCtx<'a> {
                             &args,
                             None,
                             key,
+                            false,
                         );
                     }
                     if let Some(body) = constant.body() {

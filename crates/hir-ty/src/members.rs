@@ -370,6 +370,42 @@ pub fn is_accessible(
     }
 }
 
+/// 构造器的可访问性（JLS 6.6.2.2）：包外的 protected 构造器只能经由 `super(...)` 或匿名类的
+/// 实例创建表达式访问，普通的 `new` 不行（即使在子类里）。
+pub fn is_constructor_accessible(
+    db: &dyn Db,
+    flags: Modifiers,
+    declaring_class: ClassId,
+    from_class: ClassId,
+    via_subclass: bool,
+) -> bool {
+    // Unicode 转义在二进制名里保留原样（`package \u0070;` 和 `package p;` 比不上），
+    // 这种比较靠不住时不排除候选
+    if declaring_class.binary_name(db).contains('\\') || from_class.binary_name(db).contains('\\') {
+        return true;
+    }
+    match flags.visibility() {
+        hir_def::Visibility::Protected => {
+            via_subclass || same_package(db, declaring_class, from_class)
+        }
+        // 按二进制名截取的最外层类在顶层类名本身带 `$`、又有同名副本时会认错，
+        // 沿声明的外层类再比一次：任一种认为在同一个顶层类里就算访问得到
+        hir_def::Visibility::Private => {
+            is_accessible(db, flags, declaring_class, Some(from_class))
+                || declared_outermost(db, declaring_class) == declared_outermost(db, from_class)
+        }
+        _ => is_accessible(db, flags, declaring_class, Some(from_class)),
+    }
+}
+
+/// 沿声明的外层类（不是二进制名）走到的最外层类。
+fn declared_outermost(db: &dyn Db, mut class: ClassId) -> ClassId {
+    while let Some(outer) = hir_def::outer_class(db, class) {
+        class = outer;
+    }
+    class
+}
+
 /// 通过类型为 `receiver` 的表达式访问实例成员时的可访问性。在 [`is_accessible`] 之上多一条
 /// protected 的规则（JLS 6.6.2.1）：不在同一个包里时，只能通过"访问发生处的类或其子类"
 /// 类型的表达式访问——`Object.clone()` 不能在任意对象上调用。

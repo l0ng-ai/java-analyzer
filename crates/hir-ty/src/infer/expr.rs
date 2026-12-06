@@ -439,7 +439,15 @@ impl InferCtx<'_> {
                 if let Some(args) = it.arg_list() {
                     match &ty {
                         Ty::Class(class, _) => {
-                            self.infer_constructor_call(*class, &ty, false, &args, None, key);
+                            self.infer_constructor_call(
+                                *class,
+                                &ty,
+                                false,
+                                &args,
+                                None,
+                                key,
+                                it.is_super(),
+                            );
                         }
                         _ => self.infer_args_untargeted(&args),
                     }
@@ -482,7 +490,15 @@ impl InferCtx<'_> {
                             && expected.is_none()
                             && it.body().is_none()
                             && self.without_target(it.syntax());
-                        self.infer_constructor_call(*class, &ty, diamond, &args, expected, key)
+                        self.infer_constructor_call(
+                            *class,
+                            &ty,
+                            diamond,
+                            &args,
+                            expected,
+                            key,
+                            it.body().is_some(),
+                        )
                     }
                     (_, Some(args)) => {
                         self.infer_args_untargeted(&args);
@@ -1142,12 +1158,7 @@ impl InferCtx<'_> {
         found: Vec<MethodCandidate>,
         receiver: Option<&Ty>,
     ) -> Vec<MethodCandidate> {
-        let from_classes: Vec<ClassId> = std::iter::once(self.class)
-            .chain(self.frames.iter().filter_map(|frame| match &frame.this_ty {
-                Ty::Class(class, _) => Some(*class),
-                _ => None,
-            }))
-            .collect();
+        let from_classes = self.access_sites();
         found
             .into_iter()
             .filter(|candidate| {
@@ -1164,6 +1175,16 @@ impl InferCtx<'_> {
                     None => crate::members::is_accessible(self.db, flags, class, Some(*from)),
                 })
             })
+            .collect()
+    }
+
+    /// 访问发生处的类：当前类，以及体内的局部类、匿名类
+    fn access_sites(&self) -> Vec<ClassId> {
+        std::iter::once(self.class)
+            .chain(self.frames.iter().filter_map(|frame| match &frame.this_ty {
+                Ty::Class(class, _) => Some(*class),
+                _ => None,
+            }))
             .collect()
     }
 
@@ -1643,6 +1664,9 @@ impl InferCtx<'_> {
     }
 
     /// 构造器调用（`new`、`this(...)`、`super(...)`、枚举常量）。返回被构造对象的类型。
+    /// `via_subclass`：经由 `super(...)` 或匿名类的实例创建表达式调用（见
+    /// [`crate::members::is_constructor_accessible`]）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn infer_constructor_call(
         &mut self,
         class: ClassId,
@@ -1651,6 +1675,7 @@ impl InferCtx<'_> {
         args: &ast::ArgList,
         expected: Option<&Ty>,
         key: Option<TextRange>,
+        via_subclass: bool,
     ) -> Ty {
         let db = self.db;
         // 期望类型是声明出来的目标类型（由调用方设置，见 `infer_method_call`）
@@ -1682,6 +1707,33 @@ impl InferCtx<'_> {
                 class_ty.clone()
             };
         }
+
+        let from_classes = self.access_sites();
+        let accessible: Vec<MethodCandidate> = candidates
+            .iter()
+            .filter(|candidate| {
+                let flags = method_flags(self, candidate.id);
+                from_classes.iter().any(|from| {
+                    crate::members::is_constructor_accessible(
+                        db,
+                        flags,
+                        candidate.id.class,
+                        *from,
+                        via_subclass,
+                    )
+                })
+            })
+            .cloned()
+            .collect();
+        // 显式写出的构造器类型实参（`new <T> C(..)`）决议时用不上，这时只剩可访问的候选
+        // 可能选到 javac 不会选的那个：照以前按全部候选决议
+        let explicit_type_args = args
+            .syntax()
+            .parent()
+            .is_some_and(|p| p.children().any(|c| c.kind() == SyntaxKind::TYPE_ARG_LIST));
+        self.accessible_ctors =
+            (!explicit_type_args && !accessible.is_empty() && accessible.len() < candidates.len())
+                .then_some(accessible);
 
         // 菱形构造时，被构造类的类型参数也是待推断的
         let class_owner = [GenericOwner::Class(class)];
@@ -1736,6 +1788,7 @@ impl InferCtx<'_> {
         let db = self.db;
         // 先取走：推断实参时里面嵌套的调用会改写这两个字段
         let report_inapplicable = self.report_inapplicable.take();
+        let accessible_ctors = self.accessible_ctors.take();
         let call_receiver = std::mem::take(&mut self.call_receiver);
         let arg_exprs: Vec<ast::Expr> = arg_list.args().collect();
         let args: Vec<Arg> = arg_exprs
@@ -1757,7 +1810,14 @@ impl InferCtx<'_> {
             })
             .collect();
 
-        let resolved = resolve_call(db, &candidates, &args, explicit_type_args, extra_owners);
+        // 访问得到的构造器里有适用、无歧义的就选它，访问不到的不参与决议（JLS 15.9.3）；
+        // 否则按全部候选决议，结果和以前一样。下面判断"选择是否确定"仍看全部候选。
+        let resolved = accessible_ctors
+            .and_then(|accessible| {
+                resolve_call(db, &accessible, &args, explicit_type_args, extra_owners)
+            })
+            .filter(|call| call.applicable && call.ambiguous.is_none())
+            .or_else(|| resolve_call(db, &candidates, &args, explicit_type_args, extra_owners));
         // 候选完整、参数个数合得上的只有选中的这一个（选择不可能取决于 lambda 的形状）：
         // 实参 lambda 的函数式接口是确定的
         let lambda_shapes_certain = report_inapplicable.is_some()
