@@ -977,7 +977,12 @@ impl Analysis {
     ) -> Cancellable<Vec<AopMarkerTarget>> {
         self.with_db(|db| {
             Self::file(db, file_id)
-                .map(|file| aop_markers::spring_aop_advised(db, file, offset))
+                .map(|file| {
+                    // salsa 按文件和位置缓存，两次编辑之间的重复请求直接复用结果
+                    aop_markers::spring_aop_advised(db, file, u32::from(offset))
+                        .as_ref()
+                        .clone()
+                })
                 .unwrap_or_default()
         })
     }

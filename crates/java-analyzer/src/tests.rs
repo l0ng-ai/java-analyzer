@@ -3063,6 +3063,63 @@ fn spring_aop_broad_advice_returns_count_only() {
     client.shutdown();
 }
 
+const SPLIT_BEFORE_SUBJECT: &str =
+    "package app;\n\npublic class SplitBeforeSubject {\n    public void one() {}\n}\n";
+const SPLIT_AFTER_SUBJECT: &str =
+    "package app;\n\npublic class SplitAfterSubject {\n    public void two() {}\n}\n";
+const SPLIT_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\n\n@Aspect\npublic class SplitAspect {\n    @Before(\"within(app.SplitBeforeSubject)\")\n    @After(\"within(app.SplitAfterSubject)\")\n    public void split() {}\n\n    @Pointcut(\"within(app.SplitAfterSubject)\")\n    @Before(\"within(app.SplitAfterSubject)\")\n    public void both() {}\n}\n";
+
+/// Spring 的 `AbstractAspectJAdvisorFactory` 一个方法只取一个 AspectJ 注解：`@Pointcut` 优先
+/// （带它是 pointcut 定义，不是 advice），其余按 Around / Before / After / AfterReturning /
+/// AfterThrowing 的顺序取第一个。同一方法上的第二个 advice 注解因此不产生第二个标记，
+/// `targetCount` 和懒加载目标数始终一致。
+#[test]
+fn spring_aop_one_advice_annotation_per_method() {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/SplitBeforeSubject.java", SPLIT_BEFORE_SUBJECT),
+        ("src/app/SplitAfterSubject.java", SPLIT_AFTER_SUBJECT),
+        ("src/app/SplitAspect.java", SPLIT_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    let project = TempProject::new(&files);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let before = project.url("src/app/SplitBeforeSubject.java");
+    client.open(&before, SPLIT_BEFORE_SUBJECT);
+    let after = project.url("src/app/SplitAfterSubject.java");
+    client.open(&after, SPLIT_AFTER_SUBJECT);
+    let aspect = project.url("src/app/SplitAspect.java");
+    client.open(&aspect, SPLIT_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 一个方法只有一个 toAdvised 标记：@Before 按 Spring 的顺序胜出，@After 被忽略
+    assert_eq!(aop_markers(&mut client, &aspect), ["split toAdvised #1"]);
+    assert_eq!(
+        aop_advised(&mut client, &aspect, "split"),
+        ["SplitBeforeSubject.one"]
+    );
+    // 只有选中的 @Before 生效：被忽略的 @After 不再通知 SplitAfterSubject
+    assert_eq!(
+        aop_markers(&mut client, &before),
+        ["one toAdvice -> SplitAspect.split before -"]
+    );
+    assert!(aop_markers(&mut client, &after).is_empty());
+    // 带 @Pointcut 的方法是 pointcut 定义，不是 advice：`both` 没有标记，也不能懒加载
+    assert!(!aop_markers(&mut client, &aspect)
+        .iter()
+        .any(|line| line.starts_with("both ")));
+    assert!(aop_advised_at(
+        &mut client,
+        &aspect,
+        position_of(SPLIT_ASPECT, "both", 0, 0)
+    )
+    .is_empty());
+    client.shutdown();
+}
+
 #[test]
 fn spring_aop_inherited_pointcut_reference_is_unsupported() {
     let project = aop_inherited_project();

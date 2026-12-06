@@ -4,7 +4,7 @@
 //! `@Pointcut` / advice 注解里的字符串交给 [`parse`]，再用 [`Pointcuts`] 展开具名引用，最后对
 //! 每个方法调用 [`Pointcut::matches`]：
 //!
-//! ```ignore
+//! ```text
 //! use crate::aop::{parse, JoinPointContext, Pointcuts};
 //!
 //! fn matches(text: &str, aspect: &str, join_point: &impl JoinPointContext) -> bool {
@@ -17,6 +17,9 @@
 //!     pointcut.matches(join_point)
 //! }
 //! ```
+//!
+//! 模块是私有的，示例不能作为 doctest 编译；`tests::documented_pipeline_parses_resolves_and_matches`
+//! 用同样的调用顺序检查这条流水线。
 //!
 //! [`parse`] 只接受本切片支持的设计符：`execution(...)`、`within(...)`、`@annotation(...)`、
 //! `@within(...)`、具名 pointcut 引用、`&&` / `||` / `!` 和括号。出现其它设计符（`args`、

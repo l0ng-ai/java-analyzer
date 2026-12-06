@@ -429,7 +429,11 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
   `java-analyzer/springAopAdvised` 在用户点开标记时按需取。同一个方法只算一次。
   没有目标的标记不列出，`markers` 为空表示这个文件没有 AOP 关系，`targetCount` 总是大于 0。
 - 切面是直接带 `@Aspect` 的类；advice 是带 `@Before` / `@After` / `@AfterReturning` /
-  `@AfterThrowing` / `@Around` 的方法。pointcut 文本取注解的 `value`，`@AfterReturning` /
+  `@AfterThrowing` / `@Around` 的方法。和 Spring 的 `AbstractAspectJAdvisorFactory` 一样，一个
+  方法只取一个 AspectJ 注解：带 `@Pointcut` 的方法是 pointcut 定义，不是 advice；否则按
+  Pointcut / Around / Before / After / AfterReturning / AfterThrowing 的顺序取第一个，同一方法
+  上的其它 advice 注解被忽略。因此一个方法最多只有一个标记，`targetCount` 和
+  `springAopAdvised` 返回的目标数始终一致。pointcut 文本取注解的 `value`，`@AfterReturning` /
   `@AfterThrowing` 也可以用 `pointcut` 属性（Spring 把它当作 `value` 的别名）；`returning` /
   `throwing` 不参与匹配。`@Pointcut` 方法提供具名 pointcut，可以跨切面按 `Type.name()` 或全限定名
   引用。注解类型按文件的 import 解析成全限定名，源码里写简单名或全限定名结果相同。

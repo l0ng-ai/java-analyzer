@@ -691,3 +691,14 @@ fn ambiguous_simple_type_reference_is_an_error() {
         .resolve(&parse("com.example.a.Aspects.p()").unwrap())
         .is_ok());
 }
+
+/// 模块文档里的示例流水线：解析 → 展开具名引用 → 匹配（文档里因为模块私有不能跑 doctest）。
+#[test]
+fn documented_pipeline_parses_resolves_and_matches() {
+    let pointcut = parse("execution(* com.example.Checkout.*(..))").unwrap();
+    let pointcut = Pointcuts::new("com.example.Aspect")
+        .resolve(&pointcut)
+        .unwrap();
+    assert!(pointcut.matches(&Fake::new("com.example.Checkout", "pay")));
+    assert!(!pointcut.matches(&Fake::new("com.example.Other", "pay")));
+}

@@ -738,3 +738,58 @@ public class AuditAspect {
     assert_eq!(third.len(), 1);
     assert_eq!(third[0].target_count, 1);
 }
+
+/// 懒加载的 AOP 目标按 `(文件, 位置)` 缓存：两次编辑之间的重复请求不再重新匹配工作区。
+#[test]
+fn aop_advised_is_cached_between_requests() {
+    let mut fx = fixture(
+        r#"
+//- /p/org/aspectj/lang/annotation/Aspect.java
+package org.aspectj.lang.annotation;
+public @interface Aspect {}
+//- /p/org/aspectj/lang/annotation/Before.java
+package org.aspectj.lang.annotation;
+public @interface Before { String value(); }
+//- /p/Service.java
+package p;
+public class Service {
+    public void first() {}
+    public void second() {}
+}
+//- /p/AuditAspect.java
+package p;
+
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Before;
+
+@Aspect
+public class AuditAspect {
+    @Before("execution(* p.Service.*(..))")
+    public void audit() {}
+}
+"#,
+    );
+    let aspect = source(&fx, "/p/AuditAspect.java");
+    let service = source(&fx, "/p/Service.java");
+    let offset = aspect.text(&fx.db).find("audit()").unwrap() as u32;
+    let (first, executions) = record_executions(&fx.db, || {
+        crate::aop_markers::spring_aop_advised(&fx.db, aspect, offset)
+    });
+    assert_eq!(executions.count("spring_aop_advised"), 1, "{executions:?}");
+    assert_eq!(first.len(), 2);
+
+    // 没有编辑：直接命中缓存，不再重新匹配
+    let (second, executions) = record_executions(&fx.db, || {
+        crate::aop_markers::spring_aop_advised(&fx.db, aspect, offset)
+    });
+    assert_eq!(executions.count("spring_aop_advised"), 0, "{executions:?}");
+    assert_eq!(second, first);
+
+    // 改了被通知的类：查询重新执行，目标跟着变（advice 文件和位置都没动）
+    replace(&mut fx.db, service, "public void second() {}", "");
+    let (third, executions) = record_executions(&fx.db, || {
+        crate::aop_markers::spring_aop_advised(&fx.db, aspect, offset)
+    });
+    assert_eq!(executions.count("spring_aop_advised"), 1, "{executions:?}");
+    assert_eq!(third.len(), 1);
+}

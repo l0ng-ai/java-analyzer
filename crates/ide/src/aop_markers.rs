@@ -1,14 +1,18 @@
 //! Spring AOP 的索引与编辑器行侧标记（第一个切片）。
 //!
 //! 切面是直接带 `@Aspect` 的类；advice 是带 `@Before` / `@After` / `@AfterReturning` /
-//! `@AfterThrowing` / `@Around` 的方法，`@Pointcut` 方法提供具名 pointcut。注解先按文件的
+//! `@AfterThrowing` / `@Around` 的方法，`@Pointcut` 方法提供具名 pointcut。和 Spring 的
+//! `AbstractAspectJAdvisorFactory` 一样，一个方法只取一个 AspectJ 注解：`@Pointcut` 优先
+//! （有它是 pointcut 定义，不是 advice），其余按 Around / Before / After / AfterReturning /
+//! AfterThrowing 的顺序取第一个，同一方法上的其它 advice 注解被忽略。注解先按文件的
 //! import 解析成全限定名再比较，源码里写简单名还是全限定名不影响结果，不同包里同名的注解
 //! 也不会互相匹配。`@annotation` / `@within` 里不带通配符的名字解析不到类型时整条 advice
 //! 不产生标记（带通配符的名字仍按文本匹配）。pointcut 的解析与匹配用 [`crate::aop`]。
 //!
 //! 标记和 `beans.rs` 一样用 salsa 查询按文件缓存：`file_aspects` / `file_pointcuts` /
 //! `file_join_points` 只随所在文件变化，`workspace_*` 把它们汇总起来，[`aop_markers`] 本身
-//! 也按文件缓存，两次编辑之间的重复请求直接复用结果。只有工作区源码里的方法连接点：构造器
+//! 也按文件缓存，两次编辑之间的重复请求直接复用结果；懒加载的 [`spring_aop_advised`] 按
+//! 文件和位置缓存。只有工作区源码里的方法连接点：构造器
 //! 和静态初始化块不算，没有方法体的抽象 / 接口方法以及在 Spring 代理上通知不到的 static /
 //! private / final 方法也不算。接口到实现的派发没有建模：实现类的方法只按自己的声明类型匹配
 //! （`CacheService+` 或实现类自己的名字才能命中实现），这是第一个切片的限制。
@@ -40,8 +44,13 @@ const POINTCUT: &str = "org/aspectj/lang/annotation/Pointcut";
 const ORDER: &str = "org/springframework/core/annotation/Order";
 const ORDERED: &str = "org/springframework/core/Ordered";
 
-/// advice 注解和它对应的类型。
+/// advice 注解和它对应的类型，按 Spring `AbstractAspectJAdvisorFactory` 的选择顺序排列。
+///
+/// Spring 对一个方法只取一个 AspectJ 注解：`@Pointcut` 优先（有它是 pointcut 定义，不是
+/// advice，见 `file_aspects`），其余按 Around / Before / After / AfterReturning /
+/// AfterThrowing 的顺序取第一个。同一方法上的其它 advice 注解被忽略。
 const ADVICES: &[(&str, AopAdviceKind)] = &[
+    ("org/aspectj/lang/annotation/Around", AopAdviceKind::Around),
     ("org/aspectj/lang/annotation/Before", AopAdviceKind::Before),
     ("org/aspectj/lang/annotation/After", AopAdviceKind::After),
     (
@@ -52,7 +61,6 @@ const ADVICES: &[(&str, AopAdviceKind)] = &[
         "org/aspectj/lang/annotation/AfterThrowing",
         AopAdviceKind::AfterThrowing,
     ),
-    ("org/aspectj/lang/annotation/Around", AopAdviceKind::Around),
 ];
 
 /// 编辑器行侧图标的方向。
@@ -380,27 +388,34 @@ fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
             };
             let list = resolved_annotations(db, &sema, file, method.syntax());
             let scope = sema.type_scope(file, method.syntax());
-            for (binary_name, kind) in ADVICES {
-                let Some(annotation) = find_annotation(&list, db, binary_name) else {
-                    continue;
-                };
-                let Some(pointcut) = pointcut_text(annotation)
-                    .and_then(|text| parse(&text).ok())
-                    .and_then(|pointcut| resolve_pointcut_types(db, &scope, pointcut))
-                else {
-                    continue;
-                };
-                advices.push(Advice {
-                    file_id,
-                    aspect_name: aspect_name.clone(),
-                    aspect_simple: aspect_simple.clone(),
-                    name: name.text(),
-                    range: name.syntax().text_range(),
-                    kind: *kind,
-                    order,
-                    pointcut,
-                });
+            // 和 Spring 的 `AbstractAspectJAdvisorFactory` 一样，一个方法只取一个 AspectJ
+            // 注解：带 `@Pointcut` 的方法是 pointcut 定义，不是 advice；否则按 Pointcut /
+            // Around / Before / After / AfterReturning / AfterThrowing 的顺序取第一个。
+            // 选中的注解解析失败时整条 advice 不产生标记，不退回后面的注解。
+            if find_annotation(&list, db, POINTCUT).is_some() {
+                continue;
             }
+            let Some((kind, annotation)) = ADVICES.iter().find_map(|(binary_name, kind)| {
+                find_annotation(&list, db, binary_name).map(|annotation| (*kind, annotation))
+            }) else {
+                continue;
+            };
+            let Some(pointcut) = pointcut_text(annotation)
+                .and_then(|text| parse(&text).ok())
+                .and_then(|pointcut| resolve_pointcut_types(db, &scope, pointcut))
+            else {
+                continue;
+            };
+            advices.push(Advice {
+                file_id,
+                aspect_name: aspect_name.clone(),
+                aspect_simple: aspect_simple.clone(),
+                name: name.text(),
+                range: name.syntax().text_range(),
+                kind,
+                order,
+                pointcut,
+            });
         }
     }
     Arc::new(advices)
@@ -777,21 +792,24 @@ pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<AopMarker>> 
 
 /// 文件里 `offset` 处的 advice 方法通知到的全部方法（`java-analyzer/springAopAdvised` 用）。
 ///
-/// 位置不在本文件的 advice 方法名上时返回空。目标按文件和位置排序、去重，和标记请求原来的
-/// `toAdvised` 目标一致；数量与 [`aop_markers`] 给出的 `target_count` 相同。
+/// salsa 按文件和位置缓存：两次编辑之间重复点开同一个标记直接复用结果。位置不在本文件的
+/// advice 方法名上时返回空。目标按文件和位置排序、去重，和标记请求原来的 `toAdvised` 目标
+/// 一致；数量与 [`aop_markers`] 给出的 `target_count` 相同。
+#[salsa::tracked]
 pub(crate) fn spring_aop_advised(
     db: &dyn Db,
     file: SourceFile,
-    offset: TextSize,
-) -> Vec<AopMarkerTarget> {
+    offset: u32,
+) -> Arc<Vec<AopMarkerTarget>> {
     let file_id = file.file_id(db);
+    let offset = TextSize::from(offset);
     let advices = workspace_resolved_advices(db);
     let local: Vec<&(Advice, Pointcut)> = advices
         .iter()
         .filter(|(advice, _)| advice.file_id == file_id && advice.range.contains(offset))
         .collect();
     if local.is_empty() {
-        return Vec::new();
+        return Arc::new(Vec::new());
     }
     let points = workspace_join_points(db);
     let type_names = ambiguous_names(
@@ -821,7 +839,7 @@ pub(crate) fn spring_aop_advised(
     // 同一个文件里重复声明的类会让同一条关系出现两次；排序让结果与匹配顺序无关
     targets.sort_by_key(|target| (target.file_id, target.range.start(), target.range.end()));
     targets.dedup_by(|a, b| a.file_id == b.file_id && a.range == b.range);
-    targets
+    Arc::new(targets)
 }
 
 #[cfg(test)]
