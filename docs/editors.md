@@ -556,7 +556,7 @@ IDE 或脚本里的 `javac -g`）。要看到局部变量，编译时需要带�
 支持的功能：行断点（类还没加载时先挂起，加载后生效；行上没有代码时挪到下一行代码）、条件断点、
 命中次数条件（`5`、`>= 5`、`% 5` 等）、日志断点（`{表达式}` 会被替换成求值结果）、
 异常断点（`caught` / `uncaught` 两个过滤器）、继续 / 单步跳过 / 单步进入 / 单步跳出 / 暂停
-（单步会跳过 JDK 自己的代码）、线程列表、调用栈（工程源码根下的文件直接打开，依赖库的 `-sources.jar`
+（单步默认跳过 JDK 自己的代码，可以用 `stepFilters` 和 `skipSynthetics` 追加过滤）、线程列表、调用栈（工程源码根下的文件直接打开，依赖库的 `-sources.jar`
 和 JDK 的 `src.zip` 里的源码按 `sourceReference` 提供）、局部变量和 `this`、静态字段、对象字段、数组、
 字符串和包装类型直接显示值、修改变量（新值可以是表达式），以及表达式求值。
 
@@ -596,6 +596,8 @@ IDE 或脚本里的 `javac -g`）。要看到局部变量，编译时需要带�
 | `env` | 环境变量（对象）；值为 `null` 时删掉这个变量 |
 | `javaExec` | `java` 可执行文件；默认用工程配置的 JDK、`JAVA_HOME`，或在系统里找到的 JDK |
 | `sourcePaths` | 额外的源码目录（字符串数组），显示调用栈时在这些目录里找源文件 |
+| `stepFilters` | 单步时额外跳过的类名模式（字符串数组，在默认的 `java.*`、`javax.*`、`jdk.*`、`sun.*`、`com.sun.*` 之外生效）。采用 JDWP `ClassExclude` 语义：非空，最多一个 `*` 且只能在开头或结尾（如 `org.example.proxy.*`、`*Proxy`、单独的 `*`）；空字符串或其它含 `*` 的写法（如 `a*b`、`*a*`）会让 `launch` 直接报错 |
+| `skipSynthetics` | 布尔值，默认 `false`；为 `true` 时，单步停在编译器生成的合成方法（`ACC_SYNTHETIC`，如泛型桥接方法）里会自动继续单步（单步本身从合成方法里发起时除外） |
 | `jdkHome` | JDK 的安装目录：导入工程、启动 JVM（没有 `javaExec` 时）都用它，相当于[配置](configuration.md)里的 `jdkHome` |
 | `mavenSettings` | Maven 设置文件，代替 `~/.m2/settings.xml`，相当于配置里的 `maven.settings` |
 | `mavenLocalRepository` | Maven 本地仓库的目录，相当于配置里的 `maven.localRepository` |
@@ -640,6 +642,8 @@ nvim-dap 里可以用 `require("dap").session():request("redefineClasses", {}, f
 | `port` | JDWP 端口（必填；数字或字符串） |
 | `projectRoot` | 工程根目录，用来找源码；默认取适配器的当前目录 |
 | `sourcePaths` | 额外的源码目录 |
+| `stepFilters` | 同 launch，单步时额外跳过的类名模式；模式不合法时 `attach` 直接报错 |
+| `skipSynthetics` | 同 launch，单步时是否自动跳过合成方法，默认 `false` |
 | `timeout` | 连接超时（毫秒），默认 10000 |
 | `jdkHome`、`mavenSettings`、`mavenLocalRepository` | 同 launch，用来找 JDK 和依赖的源码 |
 

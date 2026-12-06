@@ -23,7 +23,7 @@ use crate::{
         self, event_kind, signature_to_type_name, simple_name, suspend_policy, Connection, Event,
         EventSet, JdwpEvent, Location, Modifier, StepDepth, Vm,
     },
-    launch::{self, AttachArgs, Debuggee, LaunchArgs},
+    launch::{self, AttachArgs, Debuggee, LaunchArgs, StepFilterSettings},
     protocol::{Output, Request},
     sources::{relative_source_path, FoundSource, SourceLocator},
 };
@@ -108,6 +108,15 @@ struct ExceptionStop {
     caught: bool,
 }
 
+/// 正在进行中的单步请求。
+#[derive(Debug, Clone, Copy)]
+struct ActiveStep {
+    request: i32,
+    depth: StepDepth,
+    /// 本次单步停在合成方法里时是否继续单步（单步起点本身在合成方法里时为假）
+    skip_synthetics: bool,
+}
+
 pub struct Session {
     pub(crate) out: Output,
     events_tx: Sender<JdwpEvent>,
@@ -131,7 +140,8 @@ pub struct Session {
     pub(crate) next_breakpoint_id: i64,
     exception_filters: (bool, bool),
     exception_request: Option<i32>,
-    step_request: Option<i32>,
+    step_filters: StepFilterSettings,
+    step_request: Option<ActiveStep>,
     threads: ThreadIds,
     pub(crate) frames: HashMap<i64, FrameRef>,
     pub(crate) vars: HashMap<i64, VarRef>,
@@ -176,6 +186,7 @@ impl Session {
             next_breakpoint_id: 0,
             exception_filters: (false, false),
             exception_request: None,
+            step_filters: StepFilterSettings::default(),
             step_request: None,
             threads: ThreadIds::default(),
             frames: HashMap::new(),
@@ -345,8 +356,7 @@ impl Session {
             self.vm.is_none(),
             trs!("已经在调试中", "A debug session is already running")
         );
-        let args: LaunchArgs = serde_json::from_value(args.clone())
-            .context(trs!("launch 参数格式不对", "Malformed launch arguments"))?;
+        let args = LaunchArgs::parse(args)?;
         let main_class = args
             .main_class
             .clone()
@@ -422,6 +432,7 @@ impl Session {
         };
         self.debuggee = Some(debuggee);
         self.launched = true;
+        self.step_filters = args.step;
         if let Err(err) = self.connect(stream, Duration::from_secs(10)) {
             self.shutdown(true);
             return Err(err);
@@ -483,6 +494,7 @@ impl Session {
             )),
         };
         self.launched = false;
+        self.step_filters = args.step;
         // 以 suspend=y 启动、等着调试器的 JVM 会立刻发 VMStart；已经在运行的不会
         if let Err(err) = self.connect(stream, Duration::from_millis(500)) {
             self.shutdown(false);
@@ -626,6 +638,7 @@ impl Session {
         }
         self.invalidate_handles();
         self.vm_start_pending = false;
+        self.step_request = None;
         self.suspends = 0;
         self.abort_exception = None;
         self.pinned.clear();
@@ -660,6 +673,7 @@ impl Session {
     pub(crate) fn handle_event_set(&mut self, vm: &Rc<Vm>, set: EventSet) {
         let mut stop: Option<Stop> = None;
         let mut hold = false;
+        let mut continue_step: Option<(u64, StepDepth)> = None;
         let merge = |stop: &mut Option<Stop>, new: Stop| {
             if stop.as_ref().is_none_or(|s| new.priority() > s.priority()) {
                 *stop = Some(new);
@@ -718,19 +732,27 @@ impl Session {
                     }
                 }
                 Event::SingleStep {
-                    request, thread, ..
+                    request,
+                    thread,
+                    location,
                 } => {
-                    if self.step_request == Some(*request) {
-                        merge(
-                            &mut stop,
-                            Stop {
-                                reason: "step",
-                                thread: *thread,
-                                description: None,
-                                text: None,
-                                hit_breakpoints: Vec::new(),
-                            },
-                        );
+                    if let Some(active) = self.step_request {
+                        if active.request == *request {
+                            if active.skip_synthetics && is_synthetic_method(vm, location) {
+                                continue_step = Some((*thread, active.depth));
+                            } else {
+                                merge(
+                                    &mut stop,
+                                    Stop {
+                                        reason: "step",
+                                        thread: *thread,
+                                        description: None,
+                                        text: None,
+                                        hit_breakpoints: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
                 Event::Exception {
@@ -783,6 +805,26 @@ impl Session {
             }
         }
 
+        if stop.is_none() && !hold {
+            if let Some((thread, depth)) = continue_step {
+                // 用同样的深度重新单步：Into 继续进入桥接方法的目标，Over / Out 沿返回路径离开合成方法
+                if let Err(err) = self.install_step_request(vm, thread, depth, true) {
+                    tracing::debug!("跳过合成方法继续单步失败: {err:#}");
+                    if !vm.connection().is_closed()
+                        && !jdwp::is_error(&err, jdwp::error_code::VM_DEAD)
+                    {
+                        stop = Some(Stop {
+                            reason: "step",
+                            thread,
+                            description: None,
+                            text: None,
+                            hit_breakpoints: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
         if let Some(stop) = stop {
             if set.suspend_policy == suspend_policy::ALL {
                 self.suspends += 1;
@@ -826,9 +868,9 @@ impl Session {
     }
 
     fn clear_step_request(&mut self) {
-        if let Some(request) = self.step_request.take() {
+        if let Some(active) = self.step_request.take() {
             if let Some(vm) = &self.vm {
-                let _ = vm.clear_event(event_kind::SINGLE_STEP, request);
+                let _ = vm.clear_event(event_kind::SINGLE_STEP, active.request);
             }
         }
     }
@@ -875,20 +917,35 @@ impl Session {
         Ok(json!({ "allThreadsContinued": true }))
     }
 
+    fn install_step_request(
+        &mut self,
+        vm: &Vm,
+        thread: u64,
+        depth: StepDepth,
+        skip_synthetics: bool,
+    ) -> anyhow::Result<()> {
+        self.clear_step_request();
+        let modifiers = step_modifiers(thread, depth, &self.step_filters.step_filters);
+        let request = vm.set_event(event_kind::SINGLE_STEP, suspend_policy::ALL, &modifiers)?;
+        self.step_request = Some(ActiveStep {
+            request,
+            depth,
+            skip_synthetics,
+        });
+        Ok(())
+    }
+
     fn step(&mut self, args: &Value, depth: StepDepth) -> anyhow::Result<Value> {
         let vm = self.vm()?;
         let thread = self.thread_arg(args)?;
-        self.clear_step_request();
-        let mut modifiers = vec![Modifier::Step { thread, depth }];
-        modifiers.extend(
-            STEP_EXCLUDES
-                .iter()
-                .map(|pattern| Modifier::ClassExclude((*pattern).to_owned())),
-        );
-        // 计数放在最后：只数通过了前面过滤的事件
-        modifiers.push(Modifier::Count(1));
-        let request = vm.set_event(event_kind::SINGLE_STEP, suspend_policy::ALL, &modifiers)?;
-        self.step_request = Some(request);
+        // 单步从合成方法（如 lambda 方法体）里发起时不再跳过合成方法，否则 Next 会一直跑到方法返回
+        let skip_synthetics = self.step_filters.skip_synthetics
+            && !vm
+                .frames(thread, 0, 1)
+                .ok()
+                .and_then(|frames| frames.into_iter().next())
+                .is_some_and(|(_, location)| is_synthetic_method(&vm, &location));
+        self.install_step_request(&vm, thread, depth, skip_synthetics)?;
         self.resume_all()?;
         Ok(Value::Null)
     }
@@ -1121,5 +1178,66 @@ impl Session {
             self.exception_request = Some(request);
         }
         Ok(())
+    }
+}
+
+/// 构造 `SINGLE_STEP` 事件请求的修饰条件：`Step`、`ClassExclude`（内置 + 客户端）、最后 `Count(1)`。
+fn step_modifiers(thread: u64, depth: StepDepth, extra_excludes: &[String]) -> Vec<Modifier> {
+    let mut modifiers = Vec::with_capacity(2 + STEP_EXCLUDES.len() + extra_excludes.len());
+    modifiers.push(Modifier::Step { thread, depth });
+    modifiers.extend(
+        STEP_EXCLUDES
+            .iter()
+            .copied()
+            .chain(extra_excludes.iter().map(String::as_str))
+            .map(|pattern| Modifier::ClassExclude(pattern.to_owned())),
+    );
+    // 计数放在最后：只数通过了前面过滤的事件
+    modifiers.push(Modifier::Count(1));
+    modifiers
+}
+
+fn is_synthetic_method(vm: &Vm, location: &Location) -> bool {
+    vm.method(location.class, location.method)
+        .ok()
+        .flatten()
+        .is_some_and(|method| method.is_synthetic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_step_modifiers_with_client_excludes() {
+        let extra = vec!["demo.filtered.*".to_owned(), "*Proxy".to_owned()];
+        let modifiers = step_modifiers(42, StepDepth::Into, &extra);
+        let mut expected = vec![Modifier::Step {
+            thread: 42,
+            depth: StepDepth::Into,
+        }];
+        expected.extend(
+            STEP_EXCLUDES
+                .iter()
+                .map(|p| Modifier::ClassExclude((*p).to_owned())),
+        );
+        expected.push(Modifier::ClassExclude("demo.filtered.*".to_owned()));
+        expected.push(Modifier::ClassExclude("*Proxy".to_owned()));
+        expected.push(Modifier::Count(1));
+        assert_eq!(modifiers, expected);
+    }
+
+    #[test]
+    fn builds_step_modifiers_without_client_excludes() {
+        let modifiers = step_modifiers(7, StepDepth::Over, &[]);
+        assert_eq!(modifiers.len(), 2 + STEP_EXCLUDES.len());
+        assert_eq!(
+            modifiers.first(),
+            Some(&Modifier::Step {
+                thread: 7,
+                depth: StepDepth::Over,
+            })
+        );
+        assert_eq!(modifiers.last(), Some(&Modifier::Count(1)));
     }
 }
