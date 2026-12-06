@@ -109,16 +109,24 @@ fn raise_open_file_limit() {
         {
             return;
         }
-        let wanted = libc::rlimit {
-            rlim_cur: limit.rlim_max,
-            rlim_max: limit.rlim_max,
-        };
-        if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) != 0 {
-            tracing::warn!(
-                "提高文件描述符上限失败：{}",
-                std::io::Error::last_os_error()
-            );
+        // macOS 不接受把软上限设成 unlimited（硬上限常常就是它）：那时退到 `OPEN_MAX`（10240）
+        let fallback = limit.rlim_max.min(10240);
+        for cur in [limit.rlim_max, fallback] {
+            if cur <= limit.rlim_cur {
+                return;
+            }
+            let wanted = libc::rlimit {
+                rlim_cur: cur,
+                rlim_max: limit.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) == 0 {
+                return;
+            }
         }
+        tracing::warn!(
+            "提高文件描述符上限失败：{}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
