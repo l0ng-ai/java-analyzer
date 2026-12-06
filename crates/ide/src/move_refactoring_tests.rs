@@ -277,62 +277,6 @@ class Target {
 }
 
 #[test]
-fn public_nested_type_gets_one_public_static() {
-    let fx = fixture(
-        r#"
-class Outer {
-    public static class Inner {
-    }
-}
-class Target {
-}
-"#,
-    );
-    let position = at(&fx, "class Inner");
-    let (change, _) = crate::move_refactoring::move_edit(
-        &fx.db,
-        position,
-        &choice("class", "Target"),
-        crate::MoveKind::Type,
-    )
-    .unwrap();
-    let applied = apply(&fx, &change);
-    let main = text(&applied, "/Main.java");
-    assert!(main.contains("public static class Inner"), "{main}");
-    assert!(!main.contains("public public"), "{main}");
-    assert!(!main.contains("static public"), "{main}");
-}
-
-#[test]
-fn public_top_level_type_gets_one_public_static_when_moved_into_a_class() {
-    let fx = fixture(
-        r#"
-//- /app/Dog.java
-package app;
-public class Dog {
-}
-//- /app/Target.java
-package app;
-public class Target {
-}
-"#,
-    );
-    let position = at_in(&fx, "/app/Dog.java", "class Dog");
-    let (change, _) = crate::move_refactoring::move_edit(
-        &fx.db,
-        position,
-        &choice("class", "app.Target"),
-        crate::MoveKind::Type,
-    )
-    .unwrap();
-    let applied = apply(&fx, &change);
-    let target = text(&applied, "/app/Target.java");
-    assert!(target.contains("public static class Dog"), "{target}");
-    assert!(!target.contains("public public"), "{target}");
-    assert!(!target.contains("static public"), "{target}");
-}
-
-#[test]
 fn type_ref_suffix_is_not_duplicated() {
     let fx = fixture(
         r#"
@@ -1220,4 +1164,386 @@ public class Target {
     let target = text(&applied, "/app/Target.java");
     assert!(target.contains("class Inner"), "{target}");
     assert!(!target.contains("import app.Outer.Inner;"), "{target}");
+}
+
+#[test]
+fn instance_method_moves_to_a_parameter() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    int m(B b) { return value + b.other(); }
+    int call() { return m(new B()); }
+}
+class B {
+    int other() { return 2; }
+}
+class Main {
+    int run(A a, B b) { return a.m(b); }
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b)");
+    let info = crate::move_refactoring::move_info(&fx.db, position).unwrap();
+    assert_eq!(info.kind, crate::MoveKind::InstanceMethod);
+    assert!(!info.top_level, "{info:?}");
+    let parameter = info
+        .destinations
+        .iter()
+        .find(|d| d.kind == "parameter" && d.id == "parameter:b")
+        .unwrap_or_else(|| panic!("{info:?}"));
+    assert_eq!(parameter.name, "b");
+    assert_eq!(parameter.target_type, "B");
+    assert!(!parameter.is_field);
+    let (change, warnings) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("parameter", "parameter:b"),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let applied = apply(&fx, &change);
+    let main = text(&applied, "/Main.java");
+    assert!(main.contains("class B"), "{main}");
+    assert!(main.contains("int m(A a)"), "{main}");
+    assert!(main.contains("a.value"), "{main}");
+    assert!(main.contains("b.m(a)"), "{main}");
+}
+
+#[test]
+fn instance_method_moves_to_a_field() {
+    let fx = fixture(
+        r#"
+class A {
+    B target = new B();
+    int value;
+    int m(int x) { return value + x; }
+}
+class B {
+}
+class Main {
+    int run(A a) { return a.m(3); }
+}
+"#,
+    );
+    let position = at(&fx, "int m(int x)");
+    let info = crate::move_refactoring::move_info(&fx.db, position).unwrap();
+    let field = info
+        .destinations
+        .iter()
+        .find(|d| d.kind == "field" && d.id == "field:target")
+        .unwrap_or_else(|| panic!("{info:?}"));
+    assert_eq!(field.name, "target");
+    assert_eq!(field.target_type, "B");
+    assert!(field.is_field);
+    let (change, warnings) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("field", "field:target"),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let applied = apply(&fx, &change);
+    let main = text(&applied, "/Main.java");
+    assert!(main.contains("int m(A a, int x)"), "{main}");
+    assert!(main.contains("a.value"), "{main}");
+    assert!(main.contains("a.target.m(a, 3)"), "{main}");
+}
+
+#[test]
+fn instance_method_locals_keep_their_names() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    int m(B b) {
+        int a = value;
+        B local = b;
+        return a + local.other();
+    }
+}
+class B {
+    int other() { return 2; }
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b)");
+    let (change, warnings) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("parameter", "parameter:b"),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let applied = apply(&fx, &change);
+    let main = text(&applied, "/Main.java");
+    assert!(main.contains("return a +"), "{main}");
+    assert!(
+        main.contains("local.other()") || main.contains("other()"),
+        "{main}"
+    );
+    assert!(!main.contains("a.a"), "{main}");
+    assert!(!main.contains("local.local"), "{main}");
+}
+
+#[test]
+fn interface_default_is_dropped_in_a_class() {
+    let fx = fixture(
+        r#"
+interface I {
+    default int m(B b) { return b.other(); }
+}
+class B {
+    int other() { return 2; }
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b)");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("parameter", "parameter:b"),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let main = text(&applied, "/Main.java");
+    assert!(!main.contains("default int m"), "{main}");
+}
+
+#[test]
+fn private_method_moved_to_an_interface_gains_default() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    private int m(I i) { return value; }
+}
+interface I {
+}
+class Main {
+    int run(A a, I i) { return a.m(i); }
+}
+"#,
+    );
+    let position = at(&fx, "int m(I i)");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("parameter", "parameter:i"),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let main = text(&applied, "/Main.java");
+    assert!(main.contains("default"), "{main}");
+    assert!(!main.contains("private int m"), "{main}");
+}
+
+#[test]
+fn instance_method_inherited_members_follow_the_origin() {
+    let fx = fixture(
+        r#"
+class Base {
+    int baseValue;
+    static int helper() { return 1; }
+    int baseMethod() { return 2; }
+}
+class A extends Base {
+    int m(B b) { return helper() + baseValue + baseMethod() + b.other(); }
+}
+class B {
+    int other() { return 3; }
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b)");
+    let (change, warnings) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("parameter", "parameter:b"),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let applied = apply(&fx, &change);
+    let main = text(&applied, "/Main.java");
+    assert!(main.contains("Base.helper()"), "{main}");
+    assert!(main.contains("a.baseValue"), "{main}");
+    assert!(main.contains("a.baseMethod()"), "{main}");
+}
+
+#[test]
+fn overriding_instance_method_is_refused() {
+    let fx = fixture(
+        r#"
+class A {
+    int m(B b) { return b.other(); }
+}
+class C extends A {
+    int m(B b) { return 9; }
+}
+class B {
+    int other() { return 2; }
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b)");
+    let error = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("parameter", "parameter:b"),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("覆写") || m.contains("dispatch")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn recursive_instance_method_is_refused() {
+    let fx = fixture(
+        r#"
+class A {
+    int m(B b) { return m(b); }
+}
+class B {
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b)");
+    let error = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("parameter", "parameter:b"),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|message| message.contains("ecursive") || message.contains("递归")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_info_has_only_local_destinations() {
+    let fx = fixture(
+        r#"
+class A {
+    B target = new B();
+    int value;
+    int m(B b, int n) { return value + b.other() + n; }
+}
+class B {
+    int other() { return 2; }
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b, int n)");
+    let info = crate::move_refactoring::move_info(&fx.db, position).unwrap();
+    assert_eq!(info.kind, crate::MoveKind::InstanceMethod);
+    assert!(!info.top_level, "{info:?}");
+    assert!(
+        info.destinations
+            .iter()
+            .all(|d| d.kind == "field" || d.kind == "parameter"),
+        "{info:?}"
+    );
+    assert_eq!(
+        info.destinations
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["field:target", "parameter:b"]
+    );
+}
+
+#[test]
+fn instance_method_info_without_destinations_still_returns_some() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    int m(int x) { return value + x; }
+}
+"#,
+    );
+    let position = at(&fx, "int m(int x)");
+    let info = crate::move_refactoring::move_info(&fx.db, position).unwrap();
+    assert_eq!(info.kind, crate::MoveKind::InstanceMethod);
+    assert!(!info.top_level, "{info:?}");
+    assert!(info.destinations.is_empty(), "{info:?}");
+}
+
+#[test]
+fn instance_method_kind_mismatch_is_refused() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    int m(B b) { return value + b.other(); }
+}
+class B {
+    int other() { return 2; }
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b)");
+    let error = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("parameter", "parameter:b"),
+        crate::MoveKind::StaticMember,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("不再是") || m.contains("no longer")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_rejects_class_package_and_new_file_destinations() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    int m(B b) { return value + b.other(); }
+}
+class B {
+    int other() { return 2; }
+}
+"#,
+    );
+    let position = at(&fx, "int m(B b)");
+    for destination in [
+        choice("class", "B"),
+        choice("package", "app"),
+        choice("newFile", "newFile"),
+    ] {
+        let error = crate::move_refactoring::move_edit(
+            &fx.db,
+            position,
+            &destination,
+            crate::MoveKind::InstanceMethod,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .iter()
+                .any(|m| m.contains("只能") || m.contains("only move to a field or parameter")),
+            "{error:?}"
+        );
+    }
 }

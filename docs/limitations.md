@@ -24,14 +24,18 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Refactorings** have dialog requests for extract interface, change signature, pull up, push
   down and move. Pull up moves the members a method uses up with it; push down only targets direct
   source subclasses and refuses abstract methods. Move covers files to a package, types into a
-  class or a new file, and static members into a class. It refuses generic destination types and
-  synchronized static methods. The Move dialog refuses fully-qualified references to a moved
-  file's types, package-private types used from other files and uses from other files when moving
-  into the default package; `workspace/willRenameFiles` applies the same package and import
-  rewrites without those checks, because the client moves the file regardless. A new file name
-  must be a valid Java identifier and must not collide with a type or file; a public type or a
-  type with external references must keep its own file name. The dialog reports uses it cannot
-  rewrite as warnings.
+  class or a new file, static members into a class, and instance methods to a field or parameter
+  of the declaring class. It refuses generic destination types and synchronized static methods;
+  instance methods additionally refuse generic declaring classes, generic or non-source targets,
+  constructors, abstract / native / synchronized methods, recursive and overriding methods,
+  qualified `this` / `super`, and fields with more than one declarator; only non-generic
+  class-typed fields (one declarator) and parameters are offered as destinations. The Move
+  dialog refuses fully-qualified references to a moved file's types, package-private types used
+  from other files and uses from other files when moving into the default package;
+  `workspace/willRenameFiles` applies the same package and import rewrites without those checks,
+  because the client moves the file regardless. A new file name must be a valid Java identifier
+  and must not collide with a type or file; a public type or a type with external references must
+  keep its own file name. The dialog reports uses it cannot rewrite as warnings.
   - Moving a type into another class writes its references fully qualified, leaves an unused
     import and the emptied source file (no `DeleteFile`).
   - Moving a file to another package does not check its own uses of package-private members or

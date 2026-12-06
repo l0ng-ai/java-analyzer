@@ -540,6 +540,7 @@ pub enum MoveKind {
     #[default]
     Type,
     StaticMember,
+    InstanceMethod,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -557,6 +558,10 @@ pub struct MoveDestination {
     pub kind: String,
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_type: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_field: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -2087,6 +2087,7 @@ pub fn move_info(
         kind: match info.kind {
             ide::MoveKind::Type => lsp_ext::MoveKind::Type,
             ide::MoveKind::StaticMember => lsp_ext::MoveKind::StaticMember,
+            ide::MoveKind::InstanceMethod => lsp_ext::MoveKind::InstanceMethod,
         },
         label: info.label,
         top_level: info.top_level,
@@ -2097,6 +2098,8 @@ pub fn move_info(
                 kind: destination.kind,
                 id: destination.id,
                 name: destination.name,
+                target_type: destination.target_type,
+                is_field: destination.is_field,
             })
             .collect(),
     }))
@@ -2135,6 +2138,7 @@ pub fn move_edit(
     let expected_kind = match params.kind {
         lsp_ext::MoveKind::Type => ide::MoveKind::Type,
         lsp_ext::MoveKind::StaticMember => ide::MoveKind::StaticMember,
+        lsp_ext::MoveKind::InstanceMethod => ide::MoveKind::InstanceMethod,
     };
     let result = snap.analysis.move_edit(position, &choice, expected_kind)?;
     hierarchy_result(&snap, result).map(|result| lsp_ext::MoveResult {
