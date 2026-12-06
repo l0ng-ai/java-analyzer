@@ -1113,6 +1113,86 @@ pub fn spring_bean_markers(
     Ok(lsp_ext::SpringBeanMarkersResult { markers })
 }
 
+pub fn spring_aop_markers(
+    snap: Snapshot,
+    params: lsp_ext::SpringAopMarkersParams,
+) -> anyhow::Result<lsp_ext::SpringAopMarkersResult> {
+    use lsp_ext::{SpringAopAdviceKind, SpringAopDirection};
+    let file_id = snap.file_id(&params.text_document.uri)?;
+    let doc = snap.doc(file_id)?;
+    let found = snap.analysis.spring_aop_markers(file_id)?;
+    // 目标常在别的文件：每个文件只取一次文本和行索引
+    let mut docs: std::collections::HashMap<FileId, Option<(Url, Doc)>> = Default::default();
+    let mut markers = Vec::with_capacity(found.len());
+    for marker in found {
+        let mut targets = Vec::with_capacity(marker.targets.len());
+        for target in marker.targets {
+            let entry = match docs.entry(target.file_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let url = snap.url(target.file_id);
+                    let target_doc = url.map(|url| snap.doc(target.file_id).map(|d| (url, d)));
+                    e.insert(target_doc.transpose()?)
+                }
+            };
+            let Some((url, target_doc)) = entry else {
+                continue;
+            };
+            targets.push(lsp_ext::SpringAopTarget {
+                location: lsp::Location {
+                    uri: url.clone(),
+                    range: target_doc.range(target.range),
+                },
+                label: target.label,
+                advice_kind: target.advice_kind.map(|kind| match kind {
+                    ide::AopAdviceKind::Before => SpringAopAdviceKind::Before,
+                    ide::AopAdviceKind::After => SpringAopAdviceKind::After,
+                    ide::AopAdviceKind::AfterReturning => SpringAopAdviceKind::AfterReturning,
+                    ide::AopAdviceKind::AfterThrowing => SpringAopAdviceKind::AfterThrowing,
+                    ide::AopAdviceKind::Around => SpringAopAdviceKind::Around,
+                }),
+                order: target.order,
+            });
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        // order 小的切面先执行；不知道 order 的排在最后，再按文件、位置
+        targets.sort_by(|a, b| {
+            let position = |t: &lsp_ext::SpringAopTarget| {
+                let r = t.location.range;
+                (r.start.line, r.start.character, r.end.line, r.end.character)
+            };
+            (
+                a.order.is_none(),
+                a.order.unwrap_or_default(),
+                a.location.uri.as_str(),
+                position(a),
+            )
+                .cmp(&(
+                    b.order.is_none(),
+                    b.order.unwrap_or_default(),
+                    b.location.uri.as_str(),
+                    position(b),
+                ))
+        });
+        // 同一个文件里重复声明的类会让同一条关系出现两次
+        targets.dedup_by(|a, b| {
+            a.location == b.location && a.advice_kind == b.advice_kind && a.order == b.order
+        });
+        markers.push(lsp_ext::SpringAopMarker {
+            range: doc.range(marker.range),
+            name: marker.name.to_string(),
+            direction: match marker.direction {
+                ide::AopMarkerDirection::ToAdvice => SpringAopDirection::ToAdvice,
+                ide::AopMarkerDirection::ToAdvised => SpringAopDirection::ToAdvised,
+            },
+            targets,
+        });
+    }
+    Ok(lsp_ext::SpringAopMarkersResult { markers })
+}
+
 pub fn code_lens(
     snap: Snapshot,
     params: lsp::CodeLensParams,
