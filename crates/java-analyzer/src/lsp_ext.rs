@@ -509,3 +509,84 @@ pub struct HierarchyResult {
     pub edit: Option<WorkspaceEdit>,
     pub problems: Vec<RefactorProblem>,
 }
+
+/// 对话框驱动的 Move：`Info` 返回元素种类和可去的目标，`move` 返回编辑和问题。
+/// 服务器不保存状态：`Edit` 必须由当前文档内容重新计算，不依赖 `Info` 被调用过。
+pub enum MoveInfo {}
+pub enum Move {}
+
+impl lsp_types::request::Request for MoveInfo {
+    type Params = MoveInfoParams;
+    type Result = Option<MoveInfoResult>;
+    const METHOD: &'static str = "java-analyzer/moveInfo";
+}
+
+impl lsp_types::request::Request for Move {
+    type Params = MoveParams;
+    type Result = MoveResult;
+    const METHOD: &'static str = "java-analyzer/move";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveInfoParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MoveKind {
+    #[default]
+    Type,
+    StaticMember,
+    InstanceMethod,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveInfoResult {
+    pub kind: MoveKind,
+    pub label: String,
+    pub destinations: Vec<MoveDestination>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveDestination {
+    /// `package`、`class`、`newFile`、`field` 或 `parameter`。
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub detail: String,
+    pub current: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_type: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_field: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    #[serde(default)]
+    pub kind: Option<MoveKind>,
+    pub destination: MoveDestinationChoice,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveDestinationChoice {
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveResult {
+    pub edit: Option<WorkspaceEdit>,
+    pub problems: Vec<RefactorProblem>,
+}

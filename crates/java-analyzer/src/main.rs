@@ -375,6 +375,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::PullUp as lsp::request::Request>::METHOD,
                 <lsp_ext::PushDownInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::PushDown as lsp::request::Request>::METHOD,
+                <lsp_ext::MoveInfo as lsp::request::Request>::METHOD,
+                <lsp_ext::Move as lsp::request::Request>::METHOD,
                 project_classpath::METHOD,
             ]
             .into_iter()

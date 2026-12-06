@@ -691,7 +691,7 @@ fn default_value(ty: &Ty) -> &'static str {
     }
 }
 
-fn has_side_effects(node: &SyntaxNode) -> bool {
+pub(crate) fn has_side_effects(node: &SyntaxNode) -> bool {
     match node.kind() {
         SyntaxKind::LAMBDA_EXPR | SyntaxKind::METHOD_REF => return false,
         SyntaxKind::METHOD_CALL
@@ -2830,7 +2830,7 @@ fn rewrite_doc_links(
 /// 改写文档注释里的 `@param`：按新的形参顺序排列，改名的换成新名字，删掉的去掉，新增的补上
 /// 空的标签。`names_before` 是文档注释现在写的形参名（按旧顺序），`targets` 是每个新形参
 /// 对应的旧形参和它的新名字。没有 `@param` 的文档注释不改。
-fn doc_rewrite(
+pub(crate) fn doc_rewrite(
     decl: &SyntaxNode,
     names_before: &[String],
     targets: &[(Option<usize>, String)],
