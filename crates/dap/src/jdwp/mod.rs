@@ -619,6 +619,11 @@ pub fn simple_name(type_name: &str) -> &str {
     type_name.rsplit('.').next().unwrap_or(type_name)
 }
 
+/// 把 Java 引用类型名转成 JVM 签名：`java.lang.Exception` → `Ljava/lang/Exception;`。
+pub fn type_name_to_signature(name: &str) -> String {
+    format!("L{};", name.replace('.', "/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,5 +759,14 @@ mod tests {
             "demo.Outer$Inner"
         );
         assert_eq!(simple_name("java.util.ArrayList"), "ArrayList");
+        assert_eq!(
+            type_name_to_signature("java.lang.IllegalStateException"),
+            "Ljava/lang/IllegalStateException;"
+        );
+        assert_eq!(
+            type_name_to_signature("demo.Outer$Inner"),
+            "Ldemo/Outer$Inner;"
+        );
+        assert_eq!(type_name_to_signature("MyException"), "LMyException;");
     }
 }

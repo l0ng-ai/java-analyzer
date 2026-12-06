@@ -88,6 +88,7 @@ struct Client {
     output: String,
     /// 收到的全部消息
     transcript: Vec<Value>,
+    caps: Value,
     thread: Option<JoinHandle<()>>,
     _shared_lang: Option<RwLockReadGuard<'static, ()>>,
     _exclusive_lang: Option<RwLockWriteGuard<'static, ()>>,
@@ -122,6 +123,7 @@ impl Client {
             backlog: Vec::new(),
             output: String::new(),
             transcript: Vec::new(),
+            caps: Value::Null,
             thread: Some(thread),
             _shared_lang: shared_lang,
             _exclusive_lang: exclusive_lang,
@@ -138,6 +140,7 @@ impl Client {
         assert_eq!(caps["supportsConfigurationDoneRequest"], json!(true));
         assert_eq!(caps["supportsCompletionsRequest"], json!(true));
         assert_eq!(caps["completionTriggerCharacters"], json!(["."]));
+        client.caps = caps;
         client
     }
 
@@ -1909,4 +1912,174 @@ fn step_filters_reject_invalid_patterns() {
         );
     }
     client.finish();
+}
+
+const EXCEPTION_FILTER_JAVA: &str = r#"package demo;
+
+public class ExceptionFilter {
+    static class NoiseException extends RuntimeException {
+        NoiseException(String msg) { super(msg); }
+    }
+
+    static class CustomBaseException extends RuntimeException {
+        CustomBaseException(String msg) { super(msg); }
+    }
+
+    static class CustomSubException extends CustomBaseException {
+        CustomSubException(String msg) { super(msg); }
+    }
+
+    static class UnhandledTargetException extends RuntimeException {
+        UnhandledTargetException(String msg) { super(msg); }
+    }
+
+    public static void main(String[] args) {
+        try {
+            throw new NoiseException("ignore-1");
+        } catch (NoiseException ignored) {}
+
+        try {
+            throw new CustomSubException("caught-sub");
+        } catch (CustomBaseException ignored) {}
+
+        try {
+            throw new CustomBaseException("after-replace");
+        } catch (CustomBaseException ignored) {}
+
+        try {
+            throw new UnhandledTargetException("caught-target");
+        } catch (UnhandledTargetException ignored) {}
+
+        throw new UnhandledTargetException("uncaught-target");
+    }
+}
+"#;
+
+#[test]
+fn exception_options_filter_by_class_and_defer_unloaded() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("exception-options");
+    let source = dir.join("src/demo/ExceptionFilter.java");
+    write(&source, EXCEPTION_FILTER_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    assert_eq!(client.caps["supportsExceptionOptions"], json!(true));
+
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.ExceptionFilter",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+
+    // 类还没加载：通过 ClassPrepare 推迟装上，先报告 pending
+    let set = client.request(
+        "setExceptionBreakpoints",
+        json!({
+            "filters": [],
+            "exceptionOptions": [
+                {
+                    "path": [{ "names": ["demo.ExceptionFilter$CustomBaseException"] }],
+                    "breakMode": "always",
+                }
+            ],
+        }),
+    );
+    let bps = set["breakpoints"].as_array().unwrap();
+    assert_eq!(bps.len(), 1, "{set}");
+    assert_eq!(bps[0]["verified"], json!(false), "{set}");
+    assert_eq!(bps[0]["reason"], json!("pending"), "{set}");
+    let base_bp_id = bps[0]["id"].as_i64().unwrap();
+    client.request("configurationDone", json!({}));
+
+    // NoiseException 被跳过；CustomBaseException 准备就绪后断点生效
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["id"], json!(base_bp_id), "{changed}");
+    assert_eq!(changed["breakpoint"]["verified"], json!(true), "{changed}");
+
+    // 子类 CustomSubException 被捕获抛出时按 breakMode=always 停下
+    let thread = client.wait_stopped("exception");
+    let info = client.request("exceptionInfo", json!({"threadId": thread}));
+    assert_eq!(
+        info["exceptionId"],
+        json!("demo.ExceptionFilter$CustomSubException")
+    );
+    assert_eq!(info["description"], json!("caught-sub"));
+    assert_eq!(info["breakMode"], json!("always"));
+
+    // CustomBaseException 已经加载：再次设置立即 verified: true
+    let already_loaded = client.request(
+        "setExceptionBreakpoints",
+        json!({
+            "filters": [],
+            "exceptionOptions": [
+                {
+                    "path": [{ "names": ["demo.ExceptionFilter$CustomBaseException"] }],
+                    "breakMode": "always",
+                }
+            ],
+        }),
+    );
+    assert_eq!(
+        already_loaded["breakpoints"][0]["verified"],
+        json!(true),
+        "{already_loaded}"
+    );
+
+    // 替换掉先前的 exceptionOptions：清掉旧的 JDWP 请求，改成 CustomBaseException=never
+    // 和 UnhandledTargetException=unhandled
+    let replaced = client.request(
+        "setExceptionBreakpoints",
+        json!({
+            "filters": [],
+            "exceptionOptions": [
+                {
+                    "path": [{ "names": ["demo.ExceptionFilter$CustomBaseException"] }],
+                    "breakMode": "never",
+                },
+                {
+                    "path": [{ "names": ["demo.ExceptionFilter$UnhandledTargetException"] }],
+                    "breakMode": "unhandled",
+                },
+            ],
+        }),
+    );
+    let bps = replaced["breakpoints"].as_array().unwrap();
+    assert_eq!(bps.len(), 2, "{replaced}");
+    assert_eq!(bps[0]["verified"], json!(true), "{replaced}");
+    assert_eq!(bps[1]["verified"], json!(false), "{replaced}");
+    let target_bp_id = bps[1]["id"].as_i64().unwrap();
+
+    client.request("continue", json!({"threadId": thread}));
+
+    // after-replace（已替换）和 caught-target（unhandled 模式）都不停，只在 uncaught-target 停
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(
+        changed["breakpoint"]["id"],
+        json!(target_bp_id),
+        "{changed}"
+    );
+    assert_eq!(changed["breakpoint"]["verified"], json!(true), "{changed}");
+
+    let thread = client.wait_stopped("exception");
+    let info = client.request("exceptionInfo", json!({"threadId": thread}));
+    assert_eq!(
+        info["exceptionId"],
+        json!("demo.ExceptionFilter$UnhandledTargetException")
+    );
+    assert_eq!(info["description"], json!("uncaught-target"));
+    assert_eq!(info["breakMode"], json!("unhandled"));
+
+    client.request("continue", json!({"threadId": thread}));
+    let exited = client.wait_event("exited");
+    assert_eq!(exited["exitCode"], json!(1));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
 }

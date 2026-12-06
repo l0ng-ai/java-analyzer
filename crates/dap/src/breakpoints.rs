@@ -7,13 +7,14 @@
 use std::{path::Path, rc::Rc};
 
 use base_db::{tr, trs};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
     eval,
     jdwp::{
-        event_kind, signature_to_type_name, suspend_policy, LineTable, Location, Modifier, Vm,
-        CLASS_STATUS_PREPARED,
+        event_kind, signature_to_type_name, suspend_policy, type_name_to_signature, LineTable,
+        Location, Modifier, Vm, CLASS_STATUS_PREPARED,
     },
     session::Session,
     sources::SourceClasses,
@@ -72,6 +73,230 @@ impl SourceBreakpoints {
             bp.moved = false;
         }
     }
+}
+
+/// DAP `ExceptionBreakMode`：异常抛出时何时停下。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ExceptionBreakMode {
+    Never,
+    Always,
+    Unhandled,
+    UserUnhandled,
+}
+
+impl ExceptionBreakMode {
+    /// 映射到 JDWP `ExceptionOnly` 的 `(caught, uncaught)`。
+    pub(crate) fn to_flags(self) -> (bool, bool) {
+        match self {
+            ExceptionBreakMode::Never => (false, false),
+            ExceptionBreakMode::Always => (true, true),
+            ExceptionBreakMode::Unhandled => (false, true),
+            // JDWP `ExceptionOnly` 不区分 user-unhandled，按 uncaught 处理
+            ExceptionBreakMode::UserUnhandled => (false, true),
+        }
+    }
+}
+
+/// DAP `ExceptionPathSegment`。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExceptionPathSegment {
+    #[serde(default)]
+    negate: bool,
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+/// DAP `ExceptionOptions`。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExceptionOptionArgs {
+    #[serde(default)]
+    path: Option<Vec<ExceptionPathSegment>>,
+    break_mode: ExceptionBreakMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExceptionTarget {
+    /// 没给 `path`（或 `path` 为空）：匹配所有异常（JDWP `refTypeID = 0`）
+    All,
+    /// 指定的全限定类名（子类由 JDWP `ExceptionOnly` 自动覆盖）
+    Classes(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExceptionBreakpoint {
+    pub id: i64,
+    pub target: ExceptionTarget,
+    pub caught: bool,
+    pub uncaught: bool,
+    /// 已注册的 `ClassPrepare` 请求
+    pub prepare_requests: Vec<i32>,
+    /// 已装上的 JDWP `Exception` 请求
+    pub requests: Vec<i32>,
+    /// 已经处理过的类
+    pub examined: Vec<u64>,
+}
+
+impl ExceptionBreakpoint {
+    fn is_active(&self) -> bool {
+        self.caught || self.uncaught
+    }
+
+    fn matches_class(&self, class_name: &str) -> bool {
+        match &self.target {
+            ExceptionTarget::All => false,
+            ExceptionTarget::Classes(names) => names.iter().any(|n| n == class_name),
+        }
+    }
+
+    /// JVM 断开后清掉所有 JDWP 侧的状态。
+    pub fn reset(&mut self) {
+        self.prepare_requests.clear();
+        self.requests.clear();
+        self.examined.clear();
+    }
+}
+
+/// 解析 `setExceptionBreakpoints` 的 `exceptionOptions` 参数。
+pub(crate) fn parse_exception_options(args: &Value) -> anyhow::Result<Vec<ExceptionBreakpoint>> {
+    let Some(raw) = args.get("exceptionOptions") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let options: Vec<ExceptionOptionArgs> = serde_json::from_value(raw.clone()).map_err(|err| {
+        anyhow::anyhow!(
+            "{}: {err}",
+            trs!(
+                "exceptionOptions 参数格式不对",
+                "Malformed exceptionOptions arguments"
+            )
+        )
+    })?;
+    let mut out = Vec::with_capacity(options.len());
+    for option in options {
+        let (caught, uncaught) = option.break_mode.to_flags();
+        let target = match option.path {
+            None => ExceptionTarget::All,
+            Some(segments) if segments.is_empty() => ExceptionTarget::All,
+            Some(segments) => {
+                // 多段 `path` 展平成全限定类名列表；JDWP `ExceptionOnly` 没有排除形式，`negate: true` 直接报错
+                let mut names = Vec::new();
+                for segment in segments {
+                    anyhow::ensure!(
+                        !segment.negate,
+                        trs!(
+                            "不支持 exceptionOptions.path 里的 negate",
+                            "negate in exceptionOptions.path is not supported"
+                        )
+                    );
+                    for name in segment.names {
+                        let name = name.trim();
+                        if !name.is_empty() && !names.iter().any(|existing| existing == name) {
+                            names.push(name.to_owned());
+                        }
+                    }
+                }
+                ExceptionTarget::Classes(names)
+            }
+        };
+        out.push(ExceptionBreakpoint {
+            id: 0,
+            target,
+            caught,
+            uncaught,
+            prepare_requests: Vec::new(),
+            requests: Vec::new(),
+            examined: Vec::new(),
+        });
+    }
+    Ok(out)
+}
+
+/// 给一个已准备好的异常类装上 JDWP `ExceptionOnly` 请求。
+fn install_exception_class(vm: &Vm, bp: &mut ExceptionBreakpoint, class: u64) -> bool {
+    if !bp.is_active() || bp.examined.contains(&class) {
+        return false;
+    }
+    bp.examined.push(class);
+    match vm.set_event(
+        event_kind::EXCEPTION,
+        suspend_policy::ALL,
+        &[Modifier::ExceptionOnly {
+            class,
+            caught: bp.caught,
+            uncaught: bp.uncaught,
+        }],
+    ) {
+        Ok(request) => {
+            bp.requests.push(request);
+            true
+        }
+        Err(err) => {
+            tracing::warn!("设置异常断点失败: {err:#}");
+            false
+        }
+    }
+}
+
+/// 给一条 `ExceptionBreakpoint` 注册 `ClassPrepare`（若按类过滤）并装上已加载类的异常请求。
+fn install_exception_breakpoint(vm: &Vm, bp: &mut ExceptionBreakpoint) -> anyhow::Result<()> {
+    if !bp.is_active() {
+        return Ok(());
+    }
+    match &bp.target {
+        ExceptionTarget::All => {
+            if bp.requests.is_empty() {
+                let request = vm.set_event(
+                    event_kind::EXCEPTION,
+                    suspend_policy::ALL,
+                    &[Modifier::ExceptionOnly {
+                        class: 0,
+                        caught: bp.caught,
+                        uncaught: bp.uncaught,
+                    }],
+                )?;
+                bp.requests.push(request);
+            }
+        }
+        ExceptionTarget::Classes(names) => {
+            let names = names.clone();
+            if bp.prepare_requests.is_empty() {
+                // 先注册事件再查已加载的类，中间加载的类也不会漏掉（重复的由 `examined` 去掉）
+                for name in &names {
+                    match vm.set_event(
+                        event_kind::CLASS_PREPARE,
+                        suspend_policy::EVENT_THREAD,
+                        &[Modifier::ClassMatch(name.clone())],
+                    ) {
+                        Ok(request) => bp.prepare_requests.push(request),
+                        Err(err) => tracing::warn!("注册异常类准备事件失败: {err:#}"),
+                    }
+                }
+            }
+            for name in &names {
+                let signature = type_name_to_signature(name);
+                let classes = match vm.classes_by_signature(&signature) {
+                    Ok(classes) => classes,
+                    Err(err) => {
+                        tracing::warn!("查询已加载的异常类 {name} 失败: {err:#}");
+                        continue;
+                    }
+                };
+                for (_tag, class, status) in classes {
+                    if status & CLASS_STATUS_PREPARED == 0 {
+                        continue;
+                    }
+                    vm.remember_signature(class, &signature);
+                    install_exception_class(vm, bp, class);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 某一行在行号表里对应的代码位置。
@@ -426,6 +651,164 @@ impl Session {
             });
             self.out.event("breakpoint", body);
         }
+        let mut exception_changed = Vec::new();
+        for (i, bp) in self.exception_breakpoints.iter_mut().enumerate() {
+            if !bp.matches_class(class_name) {
+                continue;
+            }
+            if install_exception_class(&vm, bp, class) {
+                exception_changed.push(i);
+            }
+        }
+        for i in exception_changed {
+            let body = json!({
+                "reason": "changed",
+                "breakpoint": self.exception_breakpoint_json(&self.exception_breakpoints[i]),
+            });
+            self.out.event("breakpoint", body);
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // 异常断点
+    // ---------------------------------------------------------------
+
+    pub(crate) fn set_exception_breakpoints(&mut self, args: &Value) -> anyhow::Result<Value> {
+        let mut filters: Vec<String> = args
+            .get("filters")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(options) = args.get("filterOptions").and_then(Value::as_array) {
+            filters.extend(
+                options
+                    .iter()
+                    .filter_map(|o| o.get("filterId").and_then(Value::as_str))
+                    .map(str::to_owned),
+            );
+        }
+        let mut exception_breakpoints = parse_exception_options(args)?;
+
+        self.clear_exception_requests();
+        let caught = filters.iter().any(|f| f == "caught");
+        let uncaught = filters.iter().any(|f| f == "uncaught");
+        self.exception_filters = (caught, uncaught);
+        for bp in &mut exception_breakpoints {
+            self.next_breakpoint_id += 1;
+            bp.id = self.next_breakpoint_id;
+        }
+        self.exception_breakpoints = exception_breakpoints;
+        if self.vm.is_some() {
+            self.apply_exception_requests()?;
+        }
+        let mut breakpoints: Vec<Value> = filters
+            .iter()
+            .map(|_| json!({ "verified": true }))
+            .collect();
+        breakpoints.extend(
+            self.exception_breakpoints
+                .iter()
+                .map(|bp| self.exception_breakpoint_json(bp)),
+        );
+        Ok(json!({ "breakpoints": breakpoints }))
+    }
+
+    pub(crate) fn apply_exception_requests(&mut self) -> anyhow::Result<()> {
+        let vm = self.vm()?;
+        if let Some(request) = self.exception_request.take() {
+            let _ = vm.clear_event(event_kind::EXCEPTION, request);
+        }
+        let (caught, uncaught) = self.exception_filters;
+        if caught || uncaught {
+            let request = vm.set_event(
+                event_kind::EXCEPTION,
+                suspend_policy::ALL,
+                &[Modifier::ExceptionOnly {
+                    class: 0,
+                    caught,
+                    uncaught,
+                }],
+            )?;
+            self.exception_request = Some(request);
+        }
+        for bp in &mut self.exception_breakpoints {
+            install_exception_breakpoint(&vm, bp)?;
+        }
+        Ok(())
+    }
+
+    fn clear_exception_requests(&mut self) {
+        let Some(vm) = &self.vm else {
+            self.exception_request = None;
+            for bp in &mut self.exception_breakpoints {
+                bp.reset();
+            }
+            return;
+        };
+        if let Some(request) = self.exception_request.take() {
+            let _ = vm.clear_event(event_kind::EXCEPTION, request);
+        }
+        for bp in &mut self.exception_breakpoints {
+            for request in bp.prepare_requests.drain(..) {
+                let _ = vm.clear_event(event_kind::CLASS_PREPARE, request);
+            }
+            for request in bp.requests.drain(..) {
+                let _ = vm.clear_event(event_kind::EXCEPTION, request);
+            }
+            bp.examined.clear();
+        }
+    }
+
+    pub(crate) fn exception_breakpoint_json(&self, bp: &ExceptionBreakpoint) -> Value {
+        if !bp.is_active() || !bp.requests.is_empty() {
+            return json!({
+                "id": bp.id,
+                "verified": true,
+            });
+        }
+        if matches!(&bp.target, ExceptionTarget::Classes(names) if names.is_empty()) {
+            return json!({
+                "id": bp.id,
+                "verified": false,
+            });
+        }
+        json!({
+            "id": bp.id,
+            "verified": false,
+            "reason": "pending",
+            "message": if self.vm.is_some() {
+                trs!(
+                    "异常类还没有加载",
+                    "The exception class is not loaded yet"
+                )
+            } else {
+                trs!(
+                    "调试目标还没有启动",
+                    "The debuggee has not been started yet"
+                )
+            },
+        })
+    }
+
+    pub(crate) fn owns_exception_request(&self, request: i32) -> bool {
+        self.exception_request == Some(request)
+            || self
+                .exception_breakpoints
+                .iter()
+                .any(|bp| bp.requests.contains(&request))
+    }
+
+    pub(crate) fn exception_hit_ids(&self, request: i32) -> Vec<i64> {
+        self.exception_breakpoints
+            .iter()
+            .filter(|bp| bp.requests.contains(&request))
+            .map(|bp| bp.id)
+            .collect()
     }
 
     /// 断点命中：检查条件和命中次数，日志断点输出消息。需要停下时返回断点 ID。
@@ -518,5 +901,97 @@ mod tests {
         // 远离任何方法
         assert_eq!(find_locations(&tables, 3), None);
         assert_eq!(find_locations(&tables, 20), None);
+    }
+
+    #[test]
+    fn exception_break_mode_maps_to_caught_and_uncaught() {
+        assert_eq!(ExceptionBreakMode::Never.to_flags(), (false, false));
+        assert_eq!(ExceptionBreakMode::Always.to_flags(), (true, true));
+        assert_eq!(ExceptionBreakMode::Unhandled.to_flags(), (false, true));
+        assert_eq!(ExceptionBreakMode::UserUnhandled.to_flags(), (false, true));
+    }
+
+    #[test]
+    fn parses_exception_options_paths_and_modes() {
+        // 省略或 null 时为空
+        assert!(parse_exception_options(&json!({})).unwrap().is_empty());
+        assert!(
+            parse_exception_options(&json!({ "exceptionOptions": null }))
+                .unwrap()
+                .is_empty()
+        );
+
+        // 省略 path / 空 path -> All；多段 path 展平、去空白并去重
+        let parsed = parse_exception_options(&json!({
+            "exceptionOptions": [
+                { "breakMode": "always" },
+                { "path": [], "breakMode": "unhandled" },
+                {
+                    "path": [
+                        { "names": [" java.lang.IllegalStateException ", "", "demo.MyException"] },
+                        { "names": ["demo.MyException", "demo.OtherException"] }
+                    ],
+                    "breakMode": "userUnhandled"
+                },
+                {
+                    "path": [{ "names": ["demo.IgnoredException"] }],
+                    "breakMode": "never"
+                },
+                {
+                    "path": [{ "names": [] }],
+                    "breakMode": "always"
+                }
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].target, ExceptionTarget::All);
+        assert_eq!((parsed[0].caught, parsed[0].uncaught), (true, true));
+        assert!(parsed[0].is_active());
+
+        assert_eq!(parsed[1].target, ExceptionTarget::All);
+        assert_eq!((parsed[1].caught, parsed[1].uncaught), (false, true));
+
+        assert_eq!(
+            parsed[2].target,
+            ExceptionTarget::Classes(vec![
+                "java.lang.IllegalStateException".to_owned(),
+                "demo.MyException".to_owned(),
+                "demo.OtherException".to_owned(),
+            ])
+        );
+        assert_eq!((parsed[2].caught, parsed[2].uncaught), (false, true));
+        assert!(parsed[2].matches_class("demo.MyException"));
+        assert!(!parsed[2].matches_class("demo.UnknownException"));
+
+        assert_eq!(
+            parsed[3].target,
+            ExceptionTarget::Classes(vec!["demo.IgnoredException".to_owned()])
+        );
+        assert_eq!((parsed[3].caught, parsed[3].uncaught), (false, false));
+        assert!(!parsed[3].is_active());
+
+        assert_eq!(parsed[4].target, ExceptionTarget::Classes(Vec::new()));
+    }
+
+    #[test]
+    fn rejects_invalid_exception_options() {
+        // 未知 breakMode
+        let err = parse_exception_options(&json!({
+            "exceptionOptions": [{ "breakMode": "unknown" }]
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("exceptionOptions"), "{err}");
+
+        // 不支持 negate: true
+        let err = parse_exception_options(&json!({
+            "exceptionOptions": [{
+                "path": [{ "negate": true, "names": ["java.lang.Exception"] }],
+                "breakMode": "always"
+            }]
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("negate"), "{err}");
     }
 }

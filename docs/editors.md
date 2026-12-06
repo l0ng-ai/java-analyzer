@@ -555,7 +555,7 @@ IDE 或脚本里的 `javac -g`）。要看到局部变量，编译时需要带�
 
 支持的功能：行断点（类还没加载时先挂起，加载后生效；行上没有代码时挪到下一行代码）、条件断点、
 命中次数条件（`5`、`>= 5`、`% 5` 等）、日志断点（`{表达式}` 会被替换成求值结果）、
-异常断点（`caught` / `uncaught` 两个过滤器）、继续 / 单步跳过 / 单步进入 / 单步跳出 / 暂停
+异常断点（`caught` / `uncaught` 两个全局过滤器，以及标准 DAP `exceptionOptions` 按异常类过滤）、继续 / 单步跳过 / 单步进入 / 单步跳出 / 暂停
 （单步默认跳过 JDK 自己的代码，可以用 `stepFilters` 和 `skipSynthetics` 追加过滤）、线程列表、调用栈（工程源码根下的文件直接打开，依赖库的 `-sources.jar`
 和 JDK 的 `src.zip` 里的源码按 `sourceReference` 提供）、局部变量和 `this`、静态字段、对象字段、数组、
 字符串和包装类型直接显示值、修改变量（新值可以是表达式），以及表达式求值。
@@ -630,6 +630,33 @@ JVM 的标准输出和标准错误以 `output` 事件转发给编辑器；断开
 
 VS Code 扩展里是命令 **java-analyzer: Hot Swap Changed Classes**（调试工具栏上也有按钮）；
 nvim-dap 里可以用 `require("dap").session():request("redefineClasses", {}, function(err, result) ... end)`。
+
+### 异常断点（`exceptionOptions`）
+
+除了 `caught` / `uncaught` 两个全局过滤器，适配器在 `initialize` 响应里声明 `supportsExceptionOptions: true`，
+支持标准 DAP `setExceptionBreakpoints` 请求的 `exceptionOptions` 参数，在 JVM 侧按异常类过滤（不用拦下全部异常再在客户端过滤）：
+
+```jsonc
+{
+  "filters": [],
+  "exceptionOptions": [
+    {
+      "path": [{ "names": ["com.example.AppException", "java.lang.IllegalStateException"] }],
+      "breakMode": "always"
+    }
+  ]
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `path` | 异常类的选择路径，全限定类名写在 `path[].names` 里（内部类用 `$`，如 `com.example.Outer$AppException`）；省略或为空数组时匹配所有异常。子类由 JDWP `ExceptionOnly` 自动覆盖，不需要单独列出。不支持 `negate: true` |
+| `breakMode` | `always`（已捕获和未捕获都停）、`unhandled` / `userUnhandled`（仅未捕获时停）、`never`（不停） |
+
+- 类已经加载时立即装上 JDWP 异常请求（`verified: true`）；还没加载时先注册 `ClassPrepare` 挂起
+  （响应里 `verified: false`、`reason: "pending"`），等类准备就绪后再装上并发 `breakpoint` 事件更新状态。
+- 和标准 DAP 一致，每次 `setExceptionBreakpoints` 会替换此前全部的异常过滤器与 `exceptionOptions`，
+  并清除旧的 JDWP 异常和 `ClassPrepare` 请求。
 
 ### attach 参数
 
