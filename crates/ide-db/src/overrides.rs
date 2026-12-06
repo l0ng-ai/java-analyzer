@@ -137,7 +137,22 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
                     let erased = sup.erasure(db);
                     !erased.contains_unknown() && same_ty(db, own, &erased)
                 });
-            if exact || by_erasure {
+            // 原始类型只擦除泛型类自己的成员（javac `Types.memberType`）：非泛型顶层类的非泛型方法
+            // 经由原始类型继承时签名照原样，`new Raw() { void decode(List<Object> out) }` 仍覆写它。
+            // 只补上覆写关系；返回类型等后续检查仍按擦除后的签名，和以前一样宽松。
+            let unerased = !exact
+                && !by_erasure
+                && erase
+                && !own_generic
+                && candidate.type_params.is_empty()
+                && owner_data.type_params.is_empty()
+                && owner_data.outer.is_none()
+                && sig
+                    .params
+                    .iter()
+                    .zip(&super_sig.params)
+                    .all(|(own, sup)| !sup.contains_unknown() && same_ty(db, own, sup));
+            if exact || by_erasure || unerased {
                 res.methods.push(OverriddenMethod {
                     method: candidate_id,
                     subst,
