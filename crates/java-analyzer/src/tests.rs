@@ -2227,12 +2227,15 @@ fn hover_names_the_library_of_the_definition() {
     );
     client.shutdown();
 
-    // 重启后重新打开的库源码文件不知道来自哪个 jar：不显示，而不是标成第一个副本的 jar
+    // 重启后重新打开的库源码文件：缓存目录里记着它来自哪个 jar，仍然是同一个库
     let mut client = start();
     let _ = std::fs::remove_file(&cache_file);
     client.open(&external_url, &external_text);
     let hover_source = hover_value(&mut client, &external_url, &external_text, "Same {");
-    assert!(!hover_source.contains("Library:"), "{hover_source}");
+    assert!(
+        hover_source.ends_with("Library: `external-1.jar`"),
+        "{hover_source}"
+    );
     client.shutdown();
 }
 
