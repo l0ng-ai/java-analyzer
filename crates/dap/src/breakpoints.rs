@@ -694,9 +694,12 @@ impl Session {
         }
         let mut exception_breakpoints = parse_exception_options(args)?;
 
-        self.clear_exception_requests();
         let caught = filters.iter().any(|f| f == "caught");
         let uncaught = filters.iter().any(|f| f == "uncaught");
+        // 过滤器没变就留着原来的请求：换成新请求会让它已经发出的事件被当成过期事件丢掉
+        let keep_filter_request =
+            self.exception_filters == (caught, uncaught) && self.exception_request.is_some();
+        self.clear_exception_requests(keep_filter_request);
         self.exception_filters = (caught, uncaught);
         for bp in &mut exception_breakpoints {
             self.next_breakpoint_id += 1;
@@ -704,7 +707,14 @@ impl Session {
         }
         self.exception_breakpoints = exception_breakpoints;
         if self.vm.is_some() {
-            self.apply_exception_requests()?;
+            if !keep_filter_request {
+                self.apply_filter_request()?;
+            }
+            self.install_exception_breakpoints()?;
+            if keep_filter_request {
+                // 留着的过滤器请求不发命令：发一个无副作用的命令等回复，连接断开时和换请求时一样报错
+                self.vm()?.version()?;
+            }
         }
         let mut breakpoints: Vec<Value> = filters
             .iter()
@@ -719,6 +729,12 @@ impl Session {
     }
 
     pub(crate) fn apply_exception_requests(&mut self) -> anyhow::Result<()> {
+        self.apply_filter_request()?;
+        self.install_exception_breakpoints()
+    }
+
+    /// 重装 `caught` / `uncaught` 过滤器对应的请求。
+    fn apply_filter_request(&mut self) -> anyhow::Result<()> {
         let vm = self.vm()?;
         if let Some(request) = self.exception_request.take() {
             let _ = vm.clear_event(event_kind::EXCEPTION, request);
@@ -736,13 +752,18 @@ impl Session {
             )?;
             self.exception_request = Some(request);
         }
+        Ok(())
+    }
+
+    fn install_exception_breakpoints(&mut self) -> anyhow::Result<()> {
+        let vm = self.vm()?;
         for bp in &mut self.exception_breakpoints {
             install_exception_breakpoint(&vm, bp)?;
         }
         Ok(())
     }
 
-    fn clear_exception_requests(&mut self) {
+    fn clear_exception_requests(&mut self, keep_filter_request: bool) {
         let Some(vm) = &self.vm else {
             self.exception_request = None;
             for bp in &mut self.exception_breakpoints {
@@ -750,8 +771,10 @@ impl Session {
             }
             return;
         };
-        if let Some(request) = self.exception_request.take() {
-            let _ = vm.clear_event(event_kind::EXCEPTION, request);
+        if !keep_filter_request {
+            if let Some(request) = self.exception_request.take() {
+                let _ = vm.clear_event(event_kind::EXCEPTION, request);
+            }
         }
         for bp in &mut self.exception_breakpoints {
             for request in bp.prepare_requests.drain(..) {
