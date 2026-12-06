@@ -835,8 +835,42 @@ impl Checker<'_> {
                 let marker = markers.iter().find(|m| {
                     m.direction == direction && contains(m.range, u32::from(position.offset))
                 });
+                // toAdvised 的标记只带数量，目标从懒加载请求取
+                let targets: Vec<ide::AopMarkerTarget> = if *to_advice {
+                    let marker = marker.ok_or("没有找到 toAdvice 标记")?;
+                    if marker.target_count != marker.targets.len() {
+                        return Err(format!(
+                            "targetCount 是 {}，内联目标有 {} 个",
+                            marker.target_count,
+                            marker.targets.len()
+                        ));
+                    }
+                    marker.targets.clone()
+                } else {
+                    let Some(marker) = marker else {
+                        return Err(format!("没有找到 toAdvised 标记 {at}"));
+                    };
+                    if !marker.targets.is_empty() {
+                        return Err(format!(
+                            "toAdvised 标记不应带内联目标，实际有 {} 个",
+                            marker.targets.len()
+                        ));
+                    }
+                    let targets = self
+                        .analysis
+                        .spring_aop_advised(position.file_id, position.offset)
+                        .map_err(|_| CANCELLED)?;
+                    if marker.target_count != targets.len() {
+                        return Err(format!(
+                            "targetCount 是 {}，懒加载返回 {} 个目标",
+                            marker.target_count,
+                            targets.len()
+                        ));
+                    }
+                    targets
+                };
                 let mut actual: Vec<String> = Vec::new();
-                for target in marker.map_or(&[][..], |m| &m.targets[..]) {
+                for target in &targets {
                     let name = self
                         .scenario
                         .markers

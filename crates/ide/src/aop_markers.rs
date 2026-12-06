@@ -7,11 +7,15 @@
 //! 不产生标记（带通配符的名字仍按文本匹配）。pointcut 的解析与匹配用 [`crate::aop`]。
 //!
 //! 标记和 `beans.rs` 一样用 salsa 查询按文件缓存：`file_aspects` / `file_pointcuts` /
-//! `file_join_points` 只随所在文件变化，`workspace_*` 把它们汇总起来，重复请求不用重新扫描
-//! 工作区。只有工作区源码里的方法连接点：构造器和静态初始化块不算，没有方法体的抽象 / 接口
-//! 方法以及在 Spring 代理上通知不到的 static / private / final 方法也不算。接口到实现的派发
-//! 没有建模：实现类的方法只按自己的声明类型匹配（`CacheService+` 或实现类自己的名字才能
-//! 命中实现），这是第一个切片的限制。
+//! `file_join_points` 只随所在文件变化，`workspace_*` 把它们汇总起来，[`aop_markers`] 本身
+//! 也按文件缓存，两次编辑之间的重复请求直接复用结果。只有工作区源码里的方法连接点：构造器
+//! 和静态初始化块不算，没有方法体的抽象 / 接口方法以及在 Spring 代理上通知不到的 static /
+//! private / final 方法也不算。接口到实现的派发没有建模：实现类的方法只按自己的声明类型匹配
+//! （`CacheService+` 或实现类自己的名字才能命中实现），这是第一个切片的限制。
+//!
+//! `toAdvised` 的目标可能多到几万个（一条 `execution(* com.x..service..*.*(..))`），标记里
+//! 只放数量 `target_count`，目标由 [`spring_aop_advised`] 在用户点开标记时按需计算。`toAdvice`
+//! 的目标数量受 advice 个数限制，仍然内联在标记里。
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -23,7 +27,7 @@ use hir::{
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, TextRange,
+    SyntaxKind, TextRange, TextSize,
 };
 
 use crate::{
@@ -88,6 +92,9 @@ pub struct AopMarker {
     pub range: TextRange,
     pub name: SmolStr,
     pub direction: AopMarkerDirection,
+    /// 目标个数；`toAdvised` 不内联目标，只给数量
+    pub target_count: usize,
+    /// `toAdvice` 的目标；`toAdvised` 总是空的，目标由 [`spring_aop_advised`] 按需计算
     pub targets: Vec<AopMarkerTarget>,
 }
 
@@ -673,12 +680,27 @@ fn type_label(ambiguous: &HashMap<&str, bool>, simple: &str, fqn: &str, method: 
     format!("{owner}.{method}")
 }
 
+/// 一条 advice 通知到的不同方法数（按文件和名字范围去重，与标记请求的去重一致）。
+fn advised_target_count(db: &dyn Db, pointcut: &Pointcut, points: &[JoinPoint]) -> usize {
+    let mut seen = rustc_hash::FxHashSet::default();
+    for point in points {
+        if pointcut.matches(&Context { db, point }) {
+            seen.insert((point.file_id, point.name_range));
+        }
+    }
+    seen.len()
+}
+
 /// 一个文件里的全部 AOP 标记，两个方向一次给出（编辑器画行侧图标用）。
-pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Vec<AopMarker> {
+///
+/// salsa 按文件缓存，两次编辑之间的重复请求直接复用结果。`toAdvised` 标记只给目标数量，
+/// 目标由 [`spring_aop_advised`] 按需计算。
+#[salsa::tracked]
+pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<AopMarker>> {
     let file_id = file.file_id(db);
     let advices = workspace_resolved_advices(db);
     if advices.is_empty() {
-        return Vec::new();
+        return Arc::new(Vec::new());
     }
     let mut res = Vec::new();
 
@@ -706,11 +728,22 @@ pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Vec<AopMarker> {
                 });
             }
         }
+        // 同一个文件里重复声明的类会让同一条关系出现两次
+        let mut seen = rustc_hash::FxHashSet::default();
+        targets.retain(|target| {
+            seen.insert((
+                target.file_id,
+                target.range,
+                target.advice_kind,
+                target.order,
+            ))
+        });
         if !targets.is_empty() {
             res.push(AopMarker {
                 range: point.name_range,
                 name: point.method_name.clone(),
                 direction: AopMarkerDirection::ToAdvice,
+                target_count: targets.len(),
                 targets,
             });
         }
@@ -723,42 +756,72 @@ pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Vec<AopMarker> {
         .collect();
     if !local.is_empty() {
         let points = workspace_join_points(db);
-        let type_names = ambiguous_names(
-            points
-                .iter()
-                .map(|point| (point.type_simple.as_str(), point.type_name.as_str())),
-        );
         for (advice, pointcut) in local {
-            let mut targets = Vec::new();
-            for point in points.iter() {
-                if pointcut.matches(&Context { db, point }) {
-                    targets.push(AopMarkerTarget {
-                        file_id: point.file_id,
-                        range: point.name_range,
-                        label: type_label(
-                            &type_names,
-                            &point.type_simple,
-                            &point.type_name,
-                            &point.method_name,
-                        ),
-                        advice_kind: None,
-                        order: None,
-                    });
-                }
-            }
-            if !targets.is_empty() {
+            // 目标可能多到几万个：不构造标签，只数不同的方法
+            let target_count = advised_target_count(db, pointcut, &points);
+            if target_count > 0 {
                 res.push(AopMarker {
                     range: advice.range,
                     name: advice.name.clone(),
                     direction: AopMarkerDirection::ToAdvised,
-                    targets,
+                    target_count,
+                    targets: Vec::new(),
                 });
             }
         }
     }
 
     res.sort_by_key(|marker| (marker.range.start(), marker.range.end(), marker.direction));
-    res
+    Arc::new(res)
+}
+
+/// 文件里 `offset` 处的 advice 方法通知到的全部方法（`java-analyzer/springAopAdvised` 用）。
+///
+/// 位置不在本文件的 advice 方法名上时返回空。目标按文件和位置排序、去重，和标记请求原来的
+/// `toAdvised` 目标一致；数量与 [`aop_markers`] 给出的 `target_count` 相同。
+pub(crate) fn spring_aop_advised(
+    db: &dyn Db,
+    file: SourceFile,
+    offset: TextSize,
+) -> Vec<AopMarkerTarget> {
+    let file_id = file.file_id(db);
+    let advices = workspace_resolved_advices(db);
+    let local: Vec<&(Advice, Pointcut)> = advices
+        .iter()
+        .filter(|(advice, _)| advice.file_id == file_id && advice.range.contains(offset))
+        .collect();
+    if local.is_empty() {
+        return Vec::new();
+    }
+    let points = workspace_join_points(db);
+    let type_names = ambiguous_names(
+        points
+            .iter()
+            .map(|point| (point.type_simple.as_str(), point.type_name.as_str())),
+    );
+    let mut targets = Vec::new();
+    for (_, pointcut) in local {
+        for point in points.iter() {
+            if pointcut.matches(&Context { db, point }) {
+                targets.push(AopMarkerTarget {
+                    file_id: point.file_id,
+                    range: point.name_range,
+                    label: type_label(
+                        &type_names,
+                        &point.type_simple,
+                        &point.type_name,
+                        &point.method_name,
+                    ),
+                    advice_kind: None,
+                    order: None,
+                });
+            }
+        }
+    }
+    // 同一个文件里重复声明的类会让同一条关系出现两次；排序让结果与匹配顺序无关
+    targets.sort_by_key(|target| (target.file_id, target.range.start(), target.range.end()));
+    targets.dedup_by(|a, b| a.file_id == b.file_id && a.range == b.range);
+    targets
 }
 
 #[cfg(test)]

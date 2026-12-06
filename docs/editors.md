@@ -408,7 +408,8 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
       "range": { "start": { "line": 4, "character": 18 }, "end": { "line": 4, "character": 26 } },
       "name": "checkout",
       "direction": "toAdvice",          // 或 "toAdvised"
-      "targets": [
+      "targetCount": 1,                 // 目标个数，总是大于 0
+      "targets": [                      // 只有 toAdvice 内联；toAdvised 总是 []
         {
           "location": { "uri": "file:///.../AuditAspect.java", "range": { "start": { "line": 12, "character": 16 }, "end": { "line": 12, "character": 21 } } },
           "label": "AuditAspect.audit",
@@ -422,8 +423,11 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 ```
 
 - `range` 是本文件里方法名的范围；目标的 `range` 是对方方法名的范围。位置用协商的编码。
-  标记按 `range`、方向排序，目标按 order 从小到大（不知道 order 的排在最后）、再按 URI 和
-  范围排序；没有目标的标记不列出，`markers` 为空表示这个文件没有 AOP 关系。
+  标记按 `range`、方向排序，`toAdvice` 的目标按 order 从小到大（不知道 order 的排在最后）、
+  再按 URI 和范围排序。`toAdvised` 不内联目标（一条宽泛的 advice 可能通知几万个方法），
+  `targets` 总是空数组，`targetCount` 是被通知的不同方法数；目标由下面的
+  `java-analyzer/springAopAdvised` 在用户点开标记时按需取。同一个方法只算一次。
+  没有目标的标记不列出，`markers` 为空表示这个文件没有 AOP 关系，`targetCount` 总是大于 0。
 - 切面是直接带 `@Aspect` 的类；advice 是带 `@Before` / `@After` / `@AfterReturning` /
   `@AfterThrowing` / `@Around` 的方法。pointcut 文本取注解的 `value`，`@AfterReturning` /
   `@AfterThrowing` 也可以用 `pointcut` 属性（Spring 把它当作 `value` 的别名）；`returning` /
@@ -457,6 +461,39 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 不支持 XML `<aop:config>`、introduction / `@DeclareParents`、`bean(...)`、运行时的 `args` /
 `target` / `this`、Kotlin 切面、profile 和条件装配；pointcut 里出现这些设计符时整条 advice
 不产生标记。构造器和静态初始化块不是连接点，只看工作区源码，不看依赖库里的类。
+
+### `java-analyzer/springAopAdvised`
+
+`springAopMarkers` 的 `toAdvised` 方向不内联目标：一条宽泛的 advice（例如
+`execution(* com.x..service..*.*(..))`）可能通知工作区里的几万个方法。用户点开 advice 标记时，
+客户端用这个请求取它通知的方法。`position` 放在 advice 方法名上，也就是标记的 `range.start`，
+位置用协商的编码。
+
+```jsonc
+// 参数
+{
+  "textDocument": { "uri": "file:///.../AuditAspect.java" },
+  "position": { "line": 12, "character": 16 }
+}
+// 结果
+{
+  "targets": [
+    {
+      "location": { "uri": "file:///.../OrderService.java", "range": { ... } },
+      "label": "OrderService.place",
+      "adviceKind": null,
+      "order": null
+    }
+  ]
+}
+```
+
+- 目标的形状和 `springAopMarkers` 的目标相同，按 URI 和范围排序后去重；`adviceKind` 和
+  `order` 总是 `null`。位置不在本文件的 advice 方法名上时 `targets` 为空。
+- 目标个数和对应的 `toAdvised` 标记的 `targetCount` 相同。
+- 和 `springAopMarkers` 一样在 `capabilities.experimental` 里声明，只有需要的客户端才发它。
+  工程还在导入时，请求等导入完成再回答；可以用 `$/cancelRequest` 取消，执行中遇到新的编辑
+  回复 `ContentModified`。
 
 ### `java-analyzer/extractInterfaceInfo` / `java-analyzer/extractInterface`
 

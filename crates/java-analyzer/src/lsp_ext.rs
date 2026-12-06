@@ -175,11 +175,16 @@ pub struct SpringAopMarkersResult {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpringAopMarker {
     /// 被通知的方法名或 advice 方法名
     pub range: lsp_types::Range,
     pub name: String,
     pub direction: SpringAopDirection,
+    /// 目标个数，总是大于 0（数量为 0 的标记不会列出）
+    pub target_count: u32,
+    /// `toAdvice` 的目标，内联在标记里；`toAdvised` 总是空的，目标由
+    /// `java-analyzer/springAopAdvised` 按需取
     pub targets: Vec<SpringAopTarget>,
 }
 
@@ -209,6 +214,30 @@ pub enum SpringAopAdviceKind {
     AfterReturning,
     AfterThrowing,
     Around,
+}
+
+/// `java-analyzer/springAopAdvised`：一个 advice 方法通知到的全部方法。`springAopMarkers` 里
+/// 的 `toAdvised` 标记只给目标数量（可能几万个），客户端在用户点开标记时用这个请求取目标。
+pub enum SpringAopAdvised {}
+
+impl lsp_types::request::Request for SpringAopAdvised {
+    type Params = SpringAopAdvisedParams;
+    type Result = SpringAopAdvisedResult;
+    const METHOD: &'static str = "java-analyzer/springAopAdvised";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringAopAdvisedParams {
+    pub text_document: lsp_types::TextDocumentIdentifier,
+    /// advice 方法名上的位置（就是标记的 `range.start`）
+    pub position: lsp_types::Position,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SpringAopAdvisedResult {
+    /// 位置不在 advice 方法名上时为空
+    pub targets: Vec<SpringAopTarget>,
 }
 
 /// `java-analyzer/springAopMarkersChanged`：服务器应用了 Java 或构建文件的修改、或导入完成后发出，

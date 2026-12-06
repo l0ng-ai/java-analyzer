@@ -4,8 +4,8 @@
 //! `@Pointcut` / advice 注解里的字符串交给 [`parse`]，再用 [`Pointcuts`] 展开具名引用，最后对
 //! 每个方法调用 [`Pointcut::matches`]：
 //!
-//! ```
-//! use ide::aop::{parse, JoinPointContext, Pointcuts};
+//! ```ignore
+//! use crate::aop::{parse, JoinPointContext, Pointcuts};
 //!
 //! fn matches(text: &str, aspect: &str, join_point: &impl JoinPointContext) -> bool {
 //!     let Ok(pointcut) = parse(text) else {
@@ -271,11 +271,6 @@ impl TypePattern {
         &self.text
     }
 
-    /// 是否带结尾的 `+`。
-    pub fn is_subtype_pattern(&self) -> bool {
-        self.subtype
-    }
-
     /// 名字模式匹配；`name` 是点分的全限定名或简单名。
     fn matches(&self, name: &str, ctx: &impl JoinPointContext) -> bool {
         if self.matches_text(name) {
@@ -502,11 +497,6 @@ pub struct PointcutRef {
 }
 
 impl PointcutRef {
-    /// 点分的各段。
-    pub fn segments(&self) -> &[String] {
-        &self.segments
-    }
-
     /// pointcut 名（最后一段）。
     pub fn name(&self) -> &str {
         self.segments.last().map(String::as_str).unwrap_or_default()

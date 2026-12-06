@@ -124,16 +124,9 @@ type FileChanges = (
     Option<Resources>,
 );
 
-/// 合并 `java-analyzer/springBeanMarkersChanged` 的时间窗口。测试里放宽，
-/// 免得负载高时测试连发的几次修改被拆到两个窗口里。
+/// 合并 `java-analyzer/springBeanMarkersChanged` 和 `java-analyzer/springAopMarkersChanged`
+/// 的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
 pub(crate) const BEAN_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
-    Duration::from_secs(1)
-} else {
-    Duration::from_millis(300)
-};
-
-/// 合并 `java-analyzer/springAopMarkersChanged` 的时间窗口，和 Bean 标记相同。
-pub(crate) const AOP_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
     Duration::from_millis(300)
@@ -473,6 +466,7 @@ impl GlobalState {
             && (request.method == lsp_ext::ClassFile::METHOD
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
+                || request.method == lsp_ext::SpringAopAdvised::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
                 || request.method == lsp_ext::ChangeSignatureInfo::METHOD
@@ -550,6 +544,7 @@ impl GlobalState {
             .on::<lsp_ext::ClassFile>(Tier::Normal, handlers::class_file)
             .on::<lsp_ext::SpringBeanMarkers>(Tier::Background, handlers::spring_bean_markers)
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
+            .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
@@ -1050,7 +1045,7 @@ impl GlobalState {
             self.bean_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
         if self.config.spring_aop_markers_changed && self.aop_markers_changed_at.is_none() {
-            self.aop_markers_changed_at = Some(Instant::now() + AOP_MARKERS_CHANGED_DELAY);
+            self.aop_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
     }
 

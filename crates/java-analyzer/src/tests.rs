@@ -117,6 +117,7 @@ impl Client {
             "java-analyzer/projectClasspath",
             "java-analyzer/springBeanMarkers",
             "java-analyzer/springAopMarkers",
+            "java-analyzer/springAopAdvised",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
@@ -2576,7 +2577,8 @@ fn aop_project() -> TempProject {
     TempProject::new(&files)
 }
 
-/// 每个标记一行：`名字 方向 -> 标签 种类 order, ...`，按服务器给的顺序
+/// 每个标记一行：`toAdvice` 是 `名字 方向 -> 标签 种类 order, ...`，`toAdvised` 只显示
+/// `targetCount`（`名字 方向 #数量`），目标用 [`aop_advised`] 懒加载。
 fn aop_markers(client: &mut Client, url: &Url) -> Vec<String> {
     let result = client.request_raw(
         "java-analyzer/springAopMarkers",
@@ -2587,6 +2589,14 @@ fn aop_markers(client: &mut Client, url: &Url) -> Vec<String> {
         .unwrap()
         .iter()
         .map(|m| {
+            let name = m["name"].as_str().unwrap();
+            let direction = m["direction"].as_str().unwrap();
+            let target_count = m["targetCount"].as_u64().unwrap();
+            if direction == "toAdvised" {
+                // 内联目标是空数组，数量单独给出
+                assert!(m["targets"].as_array().unwrap().is_empty(), "{m}");
+                return format!("{name} {direction} #{target_count}");
+            }
             let targets: Vec<String> = m["targets"]
                 .as_array()
                 .unwrap()
@@ -2603,13 +2613,46 @@ fn aop_markers(client: &mut Client, url: &Url) -> Vec<String> {
                     )
                 })
                 .collect();
-            format!(
-                "{} {} -> {}",
-                m["name"].as_str().unwrap(),
-                m["direction"].as_str().unwrap(),
-                targets.join(", ")
-            )
+            assert_eq!(target_count as usize, targets.len(), "{m}");
+            format!("{name} {direction} -> {}", targets.join(", "))
         })
+        .collect()
+}
+
+/// 在 `url` 里名为 `name` 的 `toAdvised` 标记上发懒加载请求，返回目标标签；
+/// 同时校验 `targetCount` 和懒加载的目标数一致。
+fn aop_advised(client: &mut Client, url: &Url, name: &str) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let marker = result["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == name && m["direction"] == "toAdvised")
+        .unwrap_or_else(|| panic!("{url} 里没有 advice {name}: {result}"));
+    assert!(marker["targets"].as_array().unwrap().is_empty(), "{marker}");
+    let targets = aop_advised_at(client, url, marker["range"]["start"].clone());
+    assert_eq!(
+        marker["targetCount"].as_u64().unwrap() as usize,
+        targets.len(),
+        "{marker}"
+    );
+    targets
+}
+
+/// 在 `position`（UTF-16 位置，默认协商编码）上发懒加载请求，返回目标标签。
+fn aop_advised_at(client: &mut Client, url: &Url, position: Value) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springAopAdvised",
+        json!({ "textDocument": { "uri": url }, "position": position }),
+    );
+    result["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["label"].as_str().unwrap().to_owned())
         .collect()
 }
 
@@ -2737,19 +2780,46 @@ fn spring_aop_markers_both_directions() {
     assert_eq!(
         aop_markers(&mut client, &audit),
         [
-            "auditPay toAdvised -> Checkout.pay - -",
-            "afterStatus toAdvised -> Checkout.status - -",
-            "timing toAdvised -> Checkout.status - -, Checkout.save - -, Checkout.cancel - -",
-            "loggedMethod toAdvised -> Checkout.status - -",
-            "loggedType toAdvised -> Checkout.pay - -, Checkout.status - -, Checkout.save - -, Checkout.cancel - -",
-            "onError toAdvised -> Checkout.status - -",
+            "auditPay toAdvised #1",
+            "afterStatus toAdvised #1",
+            "timing toAdvised #3",
+            "loggedMethod toAdvised #1",
+            "loggedType toAdvised #4",
+            "onError toAdvised #1",
         ]
     );
     // 跨切面的具名引用和 `||`
+    assert_eq!(aop_markers(&mut client, &security), ["guard toAdvised #2"]);
+    // toAdvised 标记不内联目标，按需从 java-analyzer/springAopAdvised 取
     assert_eq!(
-        aop_markers(&mut client, &security),
-        ["guard toAdvised -> Checkout.pay - -, Excluded.run - -"]
+        aop_advised(&mut client, &audit, "auditPay"),
+        ["Checkout.pay"]
     );
+    assert_eq!(
+        aop_advised(&mut client, &audit, "timing"),
+        ["Checkout.status", "Checkout.save", "Checkout.cancel"]
+    );
+    assert_eq!(
+        aop_advised(&mut client, &audit, "loggedType"),
+        [
+            "Checkout.pay",
+            "Checkout.status",
+            "Checkout.save",
+            "Checkout.cancel"
+        ]
+    );
+    assert_eq!(
+        aop_advised(&mut client, &security, "guard"),
+        ["Checkout.pay", "Excluded.run"]
+    );
+    // 位置不在 advice 方法名上时懒加载返回空：`@Pointcut` 方法和普通方法都不算
+    assert!(aop_advised_at(
+        &mut client,
+        &audit,
+        position_of(AUDIT_ASPECT, "payments", 1, 1)
+    )
+    .is_empty());
+    assert!(aop_advised_at(&mut client, &checkout, position_of(CHECKOUT, "pay", 0, 1)).is_empty());
     client.shutdown();
 }
 
@@ -2789,9 +2859,9 @@ fn spring_aop_abstract_and_interface_declarations_are_not_join_points() {
     assert_eq!(
         aop_markers(&mut client, &aspect),
         [
-            "interfaceGetSubtype toAdvised -> UserCacheService.get - -",
-            "abstractWorkSubtype toAdvised -> Worker.work - -",
-            "open toAdvised -> Utils.open - -",
+            "interfaceGetSubtype toAdvised #1",
+            "abstractWorkSubtype toAdvised #1",
+            "open toAdvised #1",
         ]
     );
     client.shutdown();
@@ -2847,11 +2917,11 @@ fn spring_aop_array_types_in_execution_patterns() {
     assert_eq!(
         aop_markers(&mut client, &aspect),
         [
-            "logArray toAdvised -> ArrayService.log - -",
-            "logVarargs toAdvised -> ArrayService.log - -",
-            "copyArray toAdvised -> ArrayService.copy - -",
-            "afterBytes toAdvised -> ArrayService.bytes - -",
-            "grid toAdvised -> ArrayService.grid - -",
+            "logArray toAdvised #1",
+            "logVarargs toAdvised #1",
+            "copyArray toAdvised #1",
+            "afterBytes toAdvised #1",
+            "grid toAdvised #1",
         ]
     );
     client.shutdown();
@@ -2897,10 +2967,7 @@ fn spring_aop_unknown_order_is_null_and_sorted_last() {
         ["run toAdvice -> OrderedAspect.ordered before 1, MiddleAspect.middle before 2, LastAspect.last before 3, UnknownAspect.unknown before -"]
     );
     // 指向被通知方法的标记不带种类和 order
-    assert_eq!(
-        aop_markers(&mut client, &unknown),
-        ["unknown toAdvised -> OrderedSubject.run - -"]
-    );
+    assert_eq!(aop_markers(&mut client, &unknown), ["unknown toAdvised #1"]);
     client.shutdown();
 }
 
@@ -2919,10 +2986,80 @@ fn spring_aop_after_advice_kind() {
         aop_markers(&mut client, &subject),
         ["run toAdvice -> AfterAspect.afterRun after -"]
     );
-    assert_eq!(
-        aop_markers(&mut client, &aspect),
-        ["afterRun toAdvised -> AfterSubject.run - -"]
+    assert_eq!(aop_markers(&mut client, &aspect), ["afterRun toAdvised #1"]);
+    client.shutdown();
+}
+
+/// 一条宽泛的 advice 通知到很多方法：标记响应只带 targetCount，目标是懒加载请求给出的。
+#[test]
+fn spring_aop_broad_advice_returns_count_only() {
+    const METHODS: usize = 40;
+    let mut subject = String::from("package app;\n\npublic class BroadSubject {\n");
+    for i in 0..METHODS {
+        subject.push_str(&format!("    public void method{i}() {{}}\n"));
+    }
+    subject.push_str("}\n");
+    let aspect = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class BroadAspect {\n    @Before(\"execution(* app.BroadSubject.*(..))\")\n    public void broad() {}\n}\n";
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/BroadSubject.java", subject.as_str()),
+        ("src/app/BroadAspect.java", aspect),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    let project = TempProject::new(&files);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let subject_url = project.url("src/app/BroadSubject.java");
+    client.open(&subject_url, &subject);
+    let aspect_url = project.url("src/app/BroadAspect.java");
+    client.open(&aspect_url, aspect);
+    wait_until_loaded(&mut client, &project);
+
+    let response = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": aspect_url } }),
     );
+    let markers = response["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 1, "{response}");
+    let marker = &markers[0];
+    assert_eq!(marker["direction"], "toAdvised");
+    assert_eq!(marker["targetCount"], json!(METHODS));
+    assert!(marker["targets"].as_array().unwrap().is_empty(), "{marker}");
+
+    // 懒加载请求返回完整目标，数量和标记里的一致
+    let lazy = client.request_raw(
+        "java-analyzer/springAopAdvised",
+        json!({
+            "textDocument": { "uri": aspect_url },
+            "position": marker["range"]["start"].clone(),
+        }),
+    );
+    let targets = lazy["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), METHODS, "{lazy}");
+    assert!(targets.iter().all(|t| t["label"]
+        .as_str()
+        .unwrap()
+        .starts_with("BroadSubject.method")));
+    // 宽泛 advice 的标记响应只带数量，远小于懒加载的目标列表
+    let marker_len = response.to_string().len();
+    let lazy_len = lazy.to_string().len();
+    assert!(
+        marker_len * 10 < lazy_len,
+        "marker {marker_len} bytes, lazy {lazy_len} bytes"
+    );
+
+    // 被通知的方法一侧不受影响：每个方法只内联它自己的 advice
+    let methods = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": subject_url } }),
+    );
+    let methods = methods["markers"].as_array().unwrap();
+    assert_eq!(methods.len(), METHODS);
+    assert!(methods
+        .iter()
+        .all(|m| m["direction"] == "toAdvice" && m["targets"].as_array().unwrap().len() == 1));
     client.shutdown();
 }
 
@@ -2989,7 +3126,9 @@ fn spring_aop_markers_changed_needs_the_client_capability() {
     client.open(&project.url("src/app/AuditAspect.java"), AUDIT_ASPECT);
     wait_until_loaded(&mut client, &project);
     // 通知合并后会晚一个窗口才发：等过窗口再看有没有收到
-    std::thread::sleep(crate::global_state::AOP_MARKERS_CHANGED_DELAY + Duration::from_millis(500));
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
     assert_eq!(aop_markers(&mut client, &checkout).len(), 4);
     assert!(
         !client
@@ -3015,7 +3154,7 @@ fn spring_aop_markers_changed_is_coalesced() {
     client.open(&security, SECURITY_ASPECT);
     wait_until_loaded(&mut client, &project);
     // 等导入完成的那次通知发出去再开始计数
-    let settle = crate::global_state::AOP_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
+    let settle = crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
     std::thread::sleep(settle);
     aop_markers(&mut client, &checkout);
     client.notifications.clear();
