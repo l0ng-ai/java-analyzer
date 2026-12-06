@@ -446,23 +446,27 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
   `targets` 总是空数组，`targetCount` 是被通知的不同方法数；目标由下面的
   `java-analyzer/springAopAdvised` 在用户点开标记时按需取。同一个方法只算一次。
   没有目标的标记不列出，`markers` 为空表示这个文件没有 AOP 关系，`targetCount` 总是大于 0。
-- 切面是直接带 `@Aspect` 的类；advice 是带 `@Before` / `@After` / `@AfterReturning` /
+- 切面是直接带 `@Aspect`、并且是 Bean 的类（带 `@Component` 等 stereotype，或者是 `@Bean` 方法
+  声明的返回类型）；没注册成 Bean 的切面和抽象切面 Spring 不会用，没有标记。advice 是带
+  `@Before` / `@After` / `@AfterReturning` /
   `@AfterThrowing` / `@Around` 的方法。和 Spring 的 `AbstractAspectJAdvisorFactory` 一样，一个
   方法只取一个 AspectJ 注解：带 `@Pointcut` 的方法是 pointcut 定义，不是 advice；否则按
   Pointcut / Around / Before / After / AfterReturning / AfterThrowing 的顺序取第一个，同一方法
   上的其它 advice 注解被忽略。因此每个方法在每个方向上最多只有一个标记：一个方法既是
   被通知方法、又是 advice 方法时，同一个 `range` 上有两个标记，`toAdvice` 和 `toAdvised`
   各一个。`toAdvised` 标记的 `targetCount` 和 `springAopAdvised` 返回的目标数始终一致。
-  pointcut 文本取注解的 `value`，`@AfterReturning` /
-  `@AfterThrowing` 也可以用 `pointcut` 属性（Spring 把它当作 `value` 的别名）；`returning` /
-  `throwing` 不参与匹配。`@Pointcut` 方法提供具名 pointcut，可以跨切面按 `Type.name()` 或全限定名
-  引用。注解类型按文件的 import 解析成全限定名，源码里写简单名或全限定名结果相同。
-  `@annotation` / `@within` 里不带通配符的名字解析不到类型时整条 advice 不产生标记（Spring 的
-  "no match for this type name"）；带通配符的名字仍按文本匹配。
+  pointcut 文本取注解的 `value`，`@AfterReturning` / `@AfterThrowing` 的 `pointcut` 属性优先
+  （Spring 取第一个非空的）；`returning` / `throwing` 不参与匹配。值必须整个是字符串字面量或
+  字面量拼接，拼上常量的 advice 不产生标记。`@Pointcut` 方法提供具名 pointcut，可以跨切面按
+  `Type.name()` 或全限定名引用。
+- pointcut 里不带点的类型名（`within(OrderService)`、`@annotation(Loggable)`、`*Service`）和
+  AspectJ 的注解风格切面一样，只在声明这条 pointcut 的类所在的包和 `java.lang` 里找，切面文件的
+  import 不算；单独的 `*` 匹配任何类型。`@annotation` / `@within` 里不带通配符的名字找不到类型时
+  整条 advice 不产生标记（Spring 的 "no match for this type name"）。
 - `adviceKind` 和 `order` 只在指向 advice 方法的标记上有值，指向被通知方法的标记里是 `null`。
-  `order` 取自类上的 `@Order(<int 字面量或编译期常量>)`，或实现了
-  `org.springframework.core.Ordered` 的 `getOrder()` 的常量返回值；静态上算不出来时为
-  `null`。lower value = higher precedence。
+  和 Spring 一样，实现了 `org.springframework.core.Ordered` 的切面取 `getOrder()` 的值（方法体
+  正好是一条 `return <常量>;` 时才算得出来），否则取类上的 `@Order(<int 字面量或编译期常量>)`；
+  静态上算不出来时为 `null`。值越小优先级越高。
 - 工程还在导入时，请求等导入完成再回答；可以用 `$/cancelRequest` 取消，执行中遇到新的编辑
   回复 `ContentModified`。
 
@@ -476,9 +480,10 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 第一个切片支持 `execution`、`within`、`@annotation`、`@within`、具名 `@Pointcut` 引用、
 `&&` / `||` / `!` 和括号；参数和返回类型支持数组（`String[]`、`byte[]`、`String...`，多维数组
 按维数比较）。`@annotation` / `@within` 只看直接声明的方法 / 类型注解，不模拟 `@Inherited`，
-也不看父类 / 接口上的注解。`execution` 的修饰符、返回类型和 `throws` 只做语法接受，不参与匹配。
-接口和抽象方法没有方法体，不是连接点；static / private / final 方法 Spring 代理通知不到，也不是
-连接点。标记按 Spring AOP 代理的语义计算，不是 AspectJ 的加载期织入。接口到实现的派发没有建模：
+也不看父类 / 接口上的注解。`execution` 里写出的修饰符方法都要有（`public` 不匹配 protected 和包
+私有的方法），返回类型按擦除后的类型匹配；`throws` 只做语法接受。`com.x..*(..)` 里的声明类型
+按 `com.x..*`。只有 Bean 类（同上）的方法是连接点，切面类自己不是；接口和抽象方法没有方法体，
+不是连接点；static / private / final 方法 Spring 代理通知不到，也不是连接点。标记按 Spring AOP 代理的语义计算，不是 AspectJ 的加载期织入。接口到实现的派发没有建模：
 具体实现只按自己的声明类型匹配，
 `execution(* app.CacheService.get(..))` 不会命中实现类，要用 `CacheService+` 或实现类自己的名字。
 具名 `@Pointcut` 引用只在声明它的类里查找，不沿继承关系查父类 / 接口里的定义（漏报，不会误报）。

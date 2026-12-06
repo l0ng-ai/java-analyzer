@@ -1,10 +1,13 @@
 use super::{parse, JoinPointContext, Pointcut, PointcutError, Pointcuts};
 
 /// 假的连接点上下文：匹配逻辑不碰数据库，测试只需要这些字段。
+#[derive(Clone)]
 struct Fake {
     ty: String,
     method: String,
     params: Vec<String>,
+    return_type: String,
+    modifiers: Vec<String>,
     method_annotations: Vec<String>,
     type_annotations: Vec<String>,
     subtypes: Vec<(String, String)>,
@@ -16,6 +19,8 @@ impl Fake {
             ty: ty.to_string(),
             method: method.to_string(),
             params: Vec::new(),
+            return_type: "void".to_string(),
+            modifiers: vec!["public".to_string()],
             method_annotations: Vec::new(),
             type_annotations: Vec::new(),
             subtypes: Vec::new(),
@@ -24,6 +29,16 @@ impl Fake {
 
     fn params(mut self, params: &[&str]) -> Fake {
         self.params = params.iter().map(|p| p.to_string()).collect();
+        self
+    }
+
+    fn returns(mut self, ty: &str) -> Fake {
+        self.return_type = ty.to_string();
+        self
+    }
+
+    fn modifiers(mut self, modifiers: &[&str]) -> Fake {
+        self.modifiers = modifiers.iter().map(|m| m.to_string()).collect();
         self
     }
 
@@ -54,6 +69,14 @@ impl JoinPointContext for Fake {
 
     fn param_types(&self) -> &[String] {
         &self.params
+    }
+
+    fn return_type(&self) -> &str {
+        &self.return_type
+    }
+
+    fn modifiers(&self) -> &[String] {
+        &self.modifiers
     }
 
     fn method_annotations(&self) -> &[String] {
@@ -87,28 +110,59 @@ fn parse_error(text: &str) -> PointcutError {
     }
 }
 
-#[test]
-fn annotation_type_names_can_be_resolved_to_full_names() {
-    let pointcut = parse("@annotation(Logged)")
-        .unwrap()
-        .resolve_annotation_types(&|name| {
-            (name == "Logged").then(|| "com.example.Loggable".to_string())
-        });
-    assert!(pointcut.matches(
-        &Fake::new("com.example.Checkout", "m").method_annotation("com.example.Loggable")
-    ));
-    // 另一个包里同名的注解不再匹配
-    assert!(!pointcut
-        .matches(&Fake::new("com.example.Checkout", "m").method_annotation("com.other.Loggable")));
-    assert!(!pointcut
-        .matches(&Fake::new("com.example.Checkout", "m").method_annotation("com.example.Other")));
+fn scoped(text: &str, scopes: &[&str]) -> Pointcut {
+    let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+    parse(text).unwrap().with_scopes(&scopes)
+}
 
-    // resolve 返回 None 时保留原来的简单名
-    let pointcut = parse("@within(Logged)")
-        .unwrap()
-        .resolve_annotation_types(&|_| None);
-    assert!(pointcut
-        .matches(&Fake::new("com.example.Checkout", "m").type_annotation("com.example.Logged")));
+#[test]
+fn simple_names_are_looked_up_in_the_scope_packages_only() {
+    let scopes = ["com.example.aspect", "java.lang"];
+    // 和切面同包的注解匹配，import 进来的别的包里的同名注解不匹配
+    let pointcut = scoped("@annotation(Logged)", &scopes);
+    assert!(pointcut.matches(
+        &Fake::new("com.example.Checkout", "m").method_annotation("com.example.aspect.Logged")
+    ));
+    assert!(!pointcut
+        .matches(&Fake::new("com.example.Checkout", "m").method_annotation("com.example.Logged")));
+
+    let pointcut = scoped("within(Checkout)", &scopes);
+    assert!(pointcut.matches(&Fake::new("com.example.aspect.Checkout", "m")));
+    assert!(!pointcut.matches(&Fake::new("com.example.Checkout", "m")));
+
+    // 单段通配也只在作用域里：`*Service` 不匹配别的包里的 `OrderService`
+    let pointcut = scoped("execution(* *Service.*(..))", &scopes);
+    assert!(pointcut.matches(&Fake::new("com.example.aspect.OrderService", "m")));
+    assert!(!pointcut.matches(&Fake::new("com.example.service.OrderService", "m")));
+    // 单独的 `*` 匹配任何类型
+    assert!(scoped("execution(* *.m(..))", &scopes)
+        .matches(&Fake::new("com.example.service.OrderService", "m")));
+
+    // `java.lang` 里的类型和基本类型
+    let pointcut = scoped("execution(String *(int, String))", &scopes);
+    assert!(pointcut.matches(
+        &Fake::new("com.example.A", "m")
+            .returns("java.lang.String")
+            .params(&["int", "java.lang.String"])
+    ));
+    assert!(!pointcut.matches(
+        &Fake::new("com.example.A", "m")
+            .returns("com.example.String")
+            .params(&["int", "java.lang.String"])
+    ));
+
+    // 带点的名字不受作用域影响
+    let pointcut = scoped("within(com.example.Checkout)", &scopes);
+    assert!(pointcut.matches(&Fake::new("com.example.Checkout", "m")));
+
+    // `+` 的基类型按作用域补全包名
+    let pointcut = scoped("within(Service+)", &scopes);
+    let impl_ = Fake::new("com.example.OrderService", "m")
+        .subtype("com.example.OrderService", "com.example.aspect.Service");
+    assert!(pointcut.matches(&impl_));
+    let other = Fake::new("com.example.OrderService", "m")
+        .subtype("com.example.OrderService", "com.example.Service");
+    assert!(!pointcut.matches(&other));
 }
 
 #[test]
@@ -286,14 +340,49 @@ fn execution_type_and_method_wildcards() {
 }
 
 #[test]
-fn execution_accepts_and_ignores_modifiers_return_type_and_throws() {
-    let ctx = Fake::new("com.example.Foo", "bar");
+fn execution_matches_modifiers_and_return_type() {
+    let ctx = Fake::new("com.example.Foo", "bar")
+        .returns("java.lang.String")
+        .modifiers(&["public", "static", "final"]);
     assert!(matches(
         "execution(public static final java.lang.String com.example.Foo.bar(..) \
          throws java.io.IOException, java.sql.SQLException)",
         &ctx
     ));
-    assert!(matches("execution(void com.example.Foo.bar(..))", &ctx));
+    assert!(!matches("execution(void com.example.Foo.bar(..))", &ctx));
+    assert!(matches("execution(* com.example.Foo.bar(..))", &ctx));
+
+    // `public` 不匹配 protected 和包私有的方法
+    let pointcut = "execution(public * com.example..*.*(..))";
+    assert!(matches(pointcut, &Fake::new("com.example.Foo", "a")));
+    assert!(!matches(
+        pointcut,
+        &Fake::new("com.example.Foo", "a").modifiers(&["protected"])
+    ));
+    assert!(!matches(
+        pointcut,
+        &Fake::new("com.example.Foo", "a").modifiers(&[])
+    ));
+
+    // 返回类型 `void` 不匹配有返回值的方法
+    let pointcut = "execution(void com.example..*.set*(..))";
+    assert!(matches(pointcut, &Fake::new("com.example.Foo", "setName")));
+    assert!(!matches(
+        pointcut,
+        &Fake::new("com.example.Foo", "setName").returns("com.example.Foo")
+    ));
+}
+
+#[test]
+fn execution_declaring_type_ending_in_ellipsis() {
+    // `com.example.service..*(..)`：service 包及子包里任意类型的任意方法
+    let pointcut = "execution(* com.example.service..*(..))";
+    assert!(matches(pointcut, &Fake::new("com.example.service.A", "m")));
+    assert!(matches(
+        pointcut,
+        &Fake::new("com.example.service.sub.B", "m")
+    ));
+    assert!(!matches(pointcut, &Fake::new("com.example.web.C", "m")));
 }
 
 #[test]
@@ -403,14 +492,18 @@ fn execution_array_types() {
         &primitive
     ));
 
-    // 数组返回类型只做语法接受
+    // 数组返回类型
     assert!(matches(
+        "execution(byte[] app.ArrayService.copy(byte[]))",
+        &primitive.clone().returns("byte[]")
+    ));
+    assert!(!matches(
         "execution(byte[] app.ArrayService.copy(byte[]))",
         &primitive
     ));
     assert!(matches(
         "execution(java.lang.String[] app.ArrayService.log(..))",
-        &array
+        &array.clone().returns("java.lang.String[]")
     ));
 
     // 多维数组按维数比较

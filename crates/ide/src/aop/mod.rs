@@ -30,9 +30,9 @@
 //!
 //! 只有方法连接点：构造器和静态初始化块不在本切片的范围里，集成层不要为它们构造上下文。
 //!
-//! - `execution([修饰符] 返回类型 声明类型.方法名(参数) [throws ...])`：修饰符、返回类型和
-//!   `throws` 只做语法接受，不参与匹配（第一个切片只看声明类型、方法名和参数）。声明类型可以
-//!   省略，此时等价于 `*`。`*` 在一个名字段内匹配任意字符（`com.example.*Service`）；`..`
+//! - `execution([修饰符] 返回类型 声明类型.方法名(参数) [throws ...])`：写出的修饰符方法都要有，
+//!   返回类型按类型模式匹配（擦除后的类型，`void` 也是一个名字）；`throws` 只做语法接受。
+//!   声明类型可以省略，此时等价于 `*`；`com.x..*(..)` 里的声明类型 `com.x..` 按 `com.x..*`。`*` 在一个名字段内匹配任意字符（`com.example.*Service`）；`..`
 //!   匹配任意多个名字段或参数；`+` 表示该类型或它的子类型（通过
 //!   [`JoinPointContext::is_subtype`]）。`()` 表示没有参数，`(..)` 表示任意个，`(*)` 表示
 //!   恰好一个任意类型，也可以写具体的类型模式和 `..`。参数和返回类型支持数组：`String[]`、
@@ -44,9 +44,11 @@
 //!   [`Pointcut::annotation_types`] 检查模式里的非通配符名字：解析不到注解类型时整条 advice
 //!   不匹配，避免退化成按简单名匹配别的包里的同名注解。
 //!
-//! 类型模式按点分段匹配。带点的模式与点分的全限定名比较；不带点的模式（例如
-//! `within(Checkout)`、`@annotation(Loggable)`）只与全限定名的最后一段比较。集成层应提供
-//! 全限定名。`execution` 的声明类型和参数类型、`within` 的类型、注解模式都遵循这条规则。
+//! 类型模式按点分段匹配。带点的模式与点分的全限定名比较。不带点的模式（例如
+//! `within(Checkout)`、`@annotation(Loggable)`、`*Service`）和 AspectJ 的注解风格切面一样只在
+//! 作用域里找：声明这个表达式的类所在的包和 `java.lang`（见 [`Pointcut::with_scopes`]），import
+//! 不算；单独的 `*` 匹配任何类型。集成层应提供全限定名，并且总是设置作用域：没有作用域的
+//! 不带点模式退化成只比较全限定名的最后一段（只用于这一层的单元测试）。
 //! 注解类型不能继承，所以注解模式里的 `+` 没有额外含义；`+` 的基类型里带通配符时也只按名字
 //! 模式匹配，不查子类型。
 //!
@@ -125,39 +127,54 @@ pub enum Pointcut {
 }
 
 impl Pointcut {
-    /// 把 `@annotation` / `@within` 里的类型名换写成 `resolve` 给出的名字（通常是全限定名）。
+    /// 给表达式里的全部类型模式设置作用域：不带点的名字只在这些包里找（见模块文档）。
     ///
-    /// 集成层按声明这个表达式的切面（或 `@Pointcut` 方法所在的类）的 import / 作用域解析，
-    /// 这样 `@annotation(Loggable)` 只匹配 import 指向的那个注解，不会匹配别的包里同名的注解。
-    /// `resolve` 返回 `None` 时保留原来的名字；带通配符的模式一般应当返回 `None`。解析不了的
-    /// 名字是否让整条 advice 失效由集成层决定（见 [`Pointcut::annotation_types`]）。
-    pub fn resolve_annotation_types(&self, resolve: &dyn Fn(&str) -> Option<String>) -> Pointcut {
+    /// 集成层传声明这个表达式的类（切面，或 `@Pointcut` 方法所在的类）所在的包和
+    /// `java.lang`。具名引用展开后，被引用的表达式保留它自己声明处的作用域。
+    pub fn with_scopes(&self, scopes: &[String]) -> Pointcut {
         match self {
             Pointcut::And(left, right) => Pointcut::And(
-                Box::new(left.resolve_annotation_types(resolve)),
-                Box::new(right.resolve_annotation_types(resolve)),
+                Box::new(left.with_scopes(scopes)),
+                Box::new(right.with_scopes(scopes)),
             ),
             Pointcut::Or(left, right) => Pointcut::Or(
-                Box::new(left.resolve_annotation_types(resolve)),
-                Box::new(right.resolve_annotation_types(resolve)),
+                Box::new(left.with_scopes(scopes)),
+                Box::new(right.with_scopes(scopes)),
             ),
-            Pointcut::Not(inner) => {
-                Pointcut::Not(Box::new(inner.resolve_annotation_types(resolve)))
-            }
+            Pointcut::Not(inner) => Pointcut::Not(Box::new(inner.with_scopes(scopes))),
+            Pointcut::Execution(pattern) => Pointcut::Execution(ExecutionPattern {
+                return_type: pattern.return_type.with_scopes(scopes),
+                declaring_type: pattern.declaring_type.with_scopes(scopes),
+                method_name: pattern.method_name.clone(),
+                modifiers: pattern.modifiers.clone(),
+                params: match &pattern.params {
+                    ParamPattern::Any => ParamPattern::Any,
+                    ParamPattern::List(items) => ParamPattern::List(
+                        items
+                            .iter()
+                            .map(|item| match item {
+                                Param::AnySequence => Param::AnySequence,
+                                Param::Type(pattern) => Param::Type(pattern.with_scopes(scopes)),
+                            })
+                            .collect(),
+                    ),
+                },
+            }),
+            Pointcut::Within(pattern) => Pointcut::Within(pattern.with_scopes(scopes)),
             Pointcut::MethodAnnotation(pattern) => {
-                Pointcut::MethodAnnotation(pattern.resolve_name(resolve))
+                Pointcut::MethodAnnotation(pattern.with_scopes(scopes))
             }
             Pointcut::TypeAnnotation(pattern) => {
-                Pointcut::TypeAnnotation(pattern.resolve_name(resolve))
+                Pointcut::TypeAnnotation(pattern.with_scopes(scopes))
             }
-            Pointcut::Execution(_) | Pointcut::Within(_) | Pointcut::Reference(_) => self.clone(),
+            Pointcut::Reference(_) => self.clone(),
         }
     }
 
     /// 收集 `@annotation` / `@within` 里的类型名（不含结尾 `+` 和数组后缀）。
     ///
-    /// 集成层在匹配前检查这些名字：带通配符的按文本匹配，其余的必须能解析到注解类型，
-    /// 否则整条 advice 不匹配。`@Pointcut` 定义里的名字同样适用。
+    /// 集成层在匹配前检查这些名字：带通配符的按文本匹配，其余的必须能在作用域里找到注解
+    /// 类型，否则整条 advice 不匹配。`@Pointcut` 定义里的名字同样适用。
     pub fn annotation_types(&self) -> Vec<&str> {
         fn collect<'a>(pointcut: &'a Pointcut, out: &mut Vec<&'a str>) {
             match pointcut {
@@ -215,6 +232,12 @@ pub trait JoinPointContext {
     /// 形参类型；可变参数按数组类型给出。
     fn param_types(&self) -> &[String];
 
+    /// 擦除后的返回类型（`void`、`int`、`java.lang.String` 等）。
+    fn return_type(&self) -> &str;
+
+    /// 方法上的修饰符关键字；接口里的方法带隐含的 `public`。
+    fn modifiers(&self) -> &[String];
+
     /// 方法上直接声明的注解类型。
     ///
     /// 只报告直接写在方法上的注解，不要展开元注解或继承；比较区分大小写。
@@ -227,9 +250,7 @@ pub trait JoinPointContext {
 
     /// `type_name` 与 `of_type_name` 相同，或是它的子类型。
     ///
-    /// `of_type_name` 是模式里的类型名，可能是全限定名，也可能是简单名（模式不带点时）。
-    /// 集成层按自己的名字解析规则找到候选类型；简单名有多个同名类型时，其中任意一个在继承
-    /// 关系上成立即可。
+    /// `of_type_name` 是全限定名（不带点的模式先按作用域补全包名）；成员类的名字也用点分。
     fn is_subtype(&self, type_name: &str, of_type_name: &str) -> bool;
 }
 
@@ -249,6 +270,8 @@ pub struct TypePattern {
     /// 数组维数（`String[]` 是 1，`int[][]` 是 2）。
     array: usize,
     subtype: bool,
+    /// 不带点的名字在这些包里找（见 [`Pointcut::with_scopes`]）；为空时只比较最后一段
+    scopes: Vec<String>,
 }
 
 impl TypePattern {
@@ -266,7 +289,29 @@ impl TypePattern {
             segments: split_type_pattern(text)?,
             array,
             subtype,
+            scopes: Vec::new(),
         })
+    }
+
+    fn with_scopes(&self, scopes: &[String]) -> TypePattern {
+        TypePattern {
+            scopes: scopes.to_vec(),
+            ..self.clone()
+        }
+    }
+
+    /// `+` 的基类型的全限定名：不带点的名字按作用域补全，没有包的类型也算。
+    fn subtype_bases(&self) -> Vec<String> {
+        if self.segments.len() != 1 || self.scopes.is_empty() {
+            return vec![self.text.clone()];
+        }
+        let mut bases: Vec<String> = self
+            .scopes
+            .iter()
+            .map(|scope| format!("{scope}.{}", self.text))
+            .collect();
+        bases.push(self.text.clone());
+        bases
     }
 
     /// 不含结尾 `+` 和数组后缀的模式文本。
@@ -282,22 +327,10 @@ impl TypePattern {
         self.subtype
             && self.array == 0
             && self.segments.iter().all(|s| s != ".." && !s.contains('*'))
-            && ctx.is_subtype(name, &self.text)
-    }
-
-    /// 用 `resolve` 给出的名字替换模式文本；解析失败时保持原样。
-    fn resolve_name(&self, resolve: &dyn Fn(&str) -> Option<String>) -> TypePattern {
-        let Some(resolved) = resolve(&self.text) else {
-            return self.clone();
-        };
-        match TypePattern::new(&resolved) {
-            Some(mut pattern) => {
-                pattern.subtype = self.subtype;
-                pattern.array = self.array;
-                pattern
-            }
-            None => self.clone(),
-        }
+            && self
+                .subtype_bases()
+                .iter()
+                .any(|base| ctx.is_subtype(name, base))
     }
 
     /// 只按名字匹配，不查子类型。
@@ -309,8 +342,21 @@ impl TypePattern {
             (0, _) if self.segments.len() == 1 && self.segments[0] == "*" => {}
             _ => return false,
         }
+        if self.segments.len() == 1 && self.segments[0] == "*" {
+            return true;
+        }
+        if self.segments.len() == 1 && !self.scopes.is_empty() && name.contains('.') {
+            // 不带点的模式只在作用域的包里找（AspectJ 的 imported prefixes）
+            return self.scopes.iter().any(|scope| {
+                name.strip_prefix(scope.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|rest| {
+                        !rest.contains('.') && wildcard_matches(&self.segments[0], rest)
+                    })
+            });
+        }
         if self.segments.len() == 1 && name.contains('.') {
-            // 不带点的模式只和全限定名的最后一段比较
+            // 没有作用域时（单元测试）不带点的模式只和全限定名的最后一段比较
             let simple = name.rsplit('.').next().unwrap_or(name);
             segments_match(&self.segments, simple)
         } else {
@@ -436,7 +482,9 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
 /// `execution(...)` 的模式。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionPattern {
-    /// 返回类型模式；第一个切片只做语法接受，不参与匹配。
+    /// 写出的修饰符（`public`、`static` 等），方法都要有
+    pub modifiers: Vec<String>,
+    /// 返回类型模式
     pub return_type: TypePattern,
     /// 声明类型模式；签名里省略声明类型时是 `*`。
     pub declaring_type: TypePattern,
@@ -447,7 +495,11 @@ pub struct ExecutionPattern {
 
 impl ExecutionPattern {
     fn matches(&self, ctx: &impl JoinPointContext) -> bool {
-        self.declaring_type.matches(ctx.declaring_type(), ctx)
+        self.modifiers
+            .iter()
+            .all(|modifier| ctx.modifiers().iter().any(|m| m == modifier))
+            && self.return_type.matches(ctx.return_type(), ctx)
+            && self.declaring_type.matches(ctx.declaring_type(), ctx)
             && wildcard_matches(&self.method_name, ctx.method_name())
             && self.params.matches(ctx.param_types(), ctx)
     }

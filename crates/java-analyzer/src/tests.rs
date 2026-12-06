@@ -3090,25 +3090,29 @@ const AOP_STUBS: &[(&str, &str)] = &[
         "src/org/springframework/core/Ordered.java",
         "package org.springframework.core;\npublic interface Ordered { int HIGHEST_PRECEDENCE = 5; int getOrder(); }\n",
     ),
+    (
+        "src/org/springframework/stereotype/Component.java",
+        "package org.springframework.stereotype;\npublic @interface Component {}\n",
+    ),
 ];
 
 const LOGGED: &str = "package app;\npublic @interface Logged {}\n";
 const OTHER_LOGGED: &str = "package other;\npublic @interface Logged {}\n";
 
-const CHECKOUT: &str = "package app;\n\n@Logged\npublic class Checkout {\n    public void pay(String card) {}\n\n    @Logged\n    public String status() { return \"\"; }\n\n    @other.Logged\n    public void save() {}\n\n    public void cancel() {}\n}\n";
+const CHECKOUT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\n@Logged\npublic class Checkout {\n    public void pay(String card) {}\n\n    @Logged\n    public String status() { return \"\"; }\n\n    @other.Logged\n    public void save() {}\n\n    public void cancel() {}\n}\n";
 
-const EXCLUDED: &str = "package app;\n\npublic class Excluded {\n    public void run() {}\n}\n";
+const EXCLUDED: &str = "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class Excluded {\n    public void run() {}\n}\n";
 
 const ORDERS: &str =
     "package app;\n\npublic final class Orders {\n    static final int AUDIT = 1;\n}\n";
 
-const AUDIT_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.AfterReturning;\nimport org.aspectj.lang.annotation.AfterThrowing;\nimport org.aspectj.lang.annotation.Around;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(Orders.AUDIT)\npublic class AuditAspect {\n    @Pointcut(\"execution(* app.Checkout.pay(..))\")\n    public void payments() {}\n\n    @Before(\"payments() && !within(app.Excluded)\")\n    public void auditPay() {}\n\n    @AfterReturning(pointcut = \"execution(* app.Checkout.status(..))\", returning = \"result\")\n    public void afterStatus() {}\n\n    @Around(\"execution(* app.Checkout.*(..)) && !execution(* app.Checkout.pay(..))\")\n    public Object timing() { return null; }\n\n    @After(\"args(java.lang.String)\")\n    public void unsupported() {}\n\n    @Before(\"@annotation(Logged)\")\n    public void loggedMethod() {}\n\n    @Before(\"@within(Logged)\")\n    public void loggedType() {}\n\n    @AfterThrowing(pointcut = \"@annotation(Logged)\", throwing = \"error\")\n    public void onError() {}\n}\n";
+const AUDIT_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.AfterReturning;\nimport org.aspectj.lang.annotation.AfterThrowing;\nimport org.aspectj.lang.annotation.Around;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\nimport org.springframework.core.annotation.Order;\n\n@Component\n@Aspect\n@Order(Orders.AUDIT)\npublic class AuditAspect {\n    @Pointcut(\"execution(* app.Checkout.pay(..))\")\n    public void payments() {}\n\n    @Before(\"payments() && !within(app.Excluded)\")\n    public void auditPay() {}\n\n    @AfterReturning(pointcut = \"execution(* app.Checkout.status(..))\", returning = \"result\")\n    public void afterStatus() {}\n\n    @Around(\"execution(* app.Checkout.*(..)) && !execution(* app.Checkout.pay(..))\")\n    public Object timing() { return null; }\n\n    @After(\"args(java.lang.String)\")\n    public void unsupported() {}\n\n    @Before(\"@annotation(Logged)\")\n    public void loggedMethod() {}\n\n    @Before(\"@within(Logged)\")\n    public void loggedType() {}\n\n    @AfterThrowing(pointcut = \"@annotation(Logged)\", throwing = \"error\")\n    public void onError() {}\n}\n";
 
-const SECURITY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.Ordered;\n\n@Aspect\npublic class SecurityAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"AuditAspect.payments() || within(app.Excluded)\")\n    public void guard() {}\n}\n";
+const SECURITY_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.Ordered;\n\n@Component\n@Aspect\npublic class SecurityAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"AuditAspect.payments() || within(app.Excluded)\")\n    public void guard() {}\n}\n";
 
 // `aspect.Logged` 不存在：`@annotation(Logged)` / `@within(Logged)` 解析不到类型，
 // 不能退化成按简单名匹配 `app.Logged` / `other.Logged`。
-const UNRESOLVED_ASPECT: &str = "package aspect;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class UnresolvedAspect {\n    @Before(\"@annotation(Logged)\")\n    public void unresolvedAnnotation() {}\n\n    @Before(\"@within(Logged)\")\n    public void unresolvedType() {}\n}\n";
+const UNRESOLVED_ASPECT: &str = "package aspect;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Component\n@Aspect\npublic class UnresolvedAspect {\n    @Before(\"@annotation(Logged)\")\n    public void unresolvedAnnotation() {}\n\n    @Before(\"@within(Logged)\")\n    public void unresolvedType() {}\n}\n";
 
 fn aop_project() -> TempProject {
     let mut files = vec![
@@ -3209,12 +3213,12 @@ fn aop_advised_at(client: &mut Client, url: &Url, position: Value) -> Vec<String
 
 const CACHE_SERVICE: &str =
     "package app;\n\npublic interface CacheService {\n    String get(String key);\n}\n";
-const USER_CACHE_SERVICE: &str = "package app;\n\npublic class UserCacheService implements CacheService {\n    @Override\n    public String get(String key) { return key; }\n}\n";
+const USER_CACHE_SERVICE: &str = "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class UserCacheService implements CacheService {\n    @Override\n    public String get(String key) { return key; }\n}\n";
 const ABSTRACT_WORKER: &str =
     "package app;\n\npublic abstract class AbstractWorker {\n    public abstract void work();\n}\n";
-const WORKER: &str = "package app;\n\npublic class Worker extends AbstractWorker {\n    @Override\n    public void work() {}\n}\n";
-const UTILS: &str = "package app;\n\npublic class Utils {\n    public static void help() {}\n\n    private void secret() {}\n\n    public final void locked() {}\n\n    public void open() {}\n}\n";
-const PROXY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ProxyAspect {\n    @Before(\"execution(* app.CacheService.get(..))\")\n    public void interfaceGet() {}\n\n    @Before(\"execution(* app.CacheService+.get(..))\")\n    public void interfaceGetSubtype() {}\n\n    @Before(\"execution(* app.AbstractWorker.work(..))\")\n    public void abstractWork() {}\n\n    @Before(\"execution(* app.AbstractWorker+.work(..))\")\n    public void abstractWorkSubtype() {}\n\n    @Before(\"execution(* app.Utils.help(..))\")\n    public void staticHelp() {}\n\n    @Before(\"execution(* app.Utils.secret(..))\")\n    public void privateSecret() {}\n\n    @Before(\"execution(* app.Utils.locked(..))\")\n    public void finalLocked() {}\n\n    @Before(\"execution(* app.Utils.open(..))\")\n    public void open() {}\n}\n";
+const WORKER: &str = "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class Worker extends AbstractWorker {\n    @Override\n    public void work() {}\n}\n";
+const UTILS: &str = "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class Utils {\n    public static void help() {}\n\n    private void secret() {}\n\n    public final void locked() {}\n\n    public void open() {}\n}\n";
+const PROXY_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Component\n@Aspect\npublic class ProxyAspect {\n    @Before(\"execution(* app.CacheService.get(..))\")\n    public void interfaceGet() {}\n\n    @Before(\"execution(* app.CacheService+.get(..))\")\n    public void interfaceGetSubtype() {}\n\n    @Before(\"execution(* app.AbstractWorker.work(..))\")\n    public void abstractWork() {}\n\n    @Before(\"execution(* app.AbstractWorker+.work(..))\")\n    public void abstractWorkSubtype() {}\n\n    @Before(\"execution(* app.Utils.help(..))\")\n    public void staticHelp() {}\n\n    @Before(\"execution(* app.Utils.secret(..))\")\n    public void privateSecret() {}\n\n    @Before(\"execution(* app.Utils.locked(..))\")\n    public void finalLocked() {}\n\n    @Before(\"execution(* app.Utils.open(..))\")\n    public void open() {}\n}\n";
 
 /// 接口 / 抽象声明和 Spring 代理通知不到的方法；`+` 和实现类自己的名字是预期的替代写法。
 fn aop_proxy_project() -> TempProject {
@@ -3233,8 +3237,8 @@ fn aop_proxy_project() -> TempProject {
     TempProject::new(&files)
 }
 
-const ARRAY_SERVICE: &str = "package app;\n\npublic class ArrayService {\n    public void log(String... lines) {}\n\n    public void copy(byte[] bytes) {}\n\n    public byte[] bytes() { return null; }\n\n    public void grid(int[][] matrix) {}\n}\n";
-const ARRAY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ArrayAspect {\n    @Before(\"execution(* app.ArrayService.log(java.lang.String[]))\")\n    public void logArray() {}\n\n    @Before(\"execution(* app.ArrayService.log(String...))\")\n    public void logVarargs() {}\n\n    @Before(\"execution(* app.ArrayService.copy(byte[]))\")\n    public void copyArray() {}\n\n    @After(\"execution(byte[] app.ArrayService.bytes())\")\n    public void afterBytes() {}\n\n    @Before(\"execution(* app.ArrayService.grid(int[][]))\")\n    public void grid() {}\n}\n";
+const ARRAY_SERVICE: &str = "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class ArrayService {\n    public void log(String... lines) {}\n\n    public void copy(byte[] bytes) {}\n\n    public byte[] bytes() { return null; }\n\n    public void grid(int[][] matrix) {}\n}\n";
+const ARRAY_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Component\n@Aspect\npublic class ArrayAspect {\n    @Before(\"execution(* app.ArrayService.log(java.lang.String[]))\")\n    public void logArray() {}\n\n    @Before(\"execution(* app.ArrayService.log(String...))\")\n    public void logVarargs() {}\n\n    @Before(\"execution(* app.ArrayService.copy(byte[]))\")\n    public void copyArray() {}\n\n    @After(\"execution(byte[] app.ArrayService.bytes())\")\n    public void afterBytes() {}\n\n    @Before(\"execution(* app.ArrayService.grid(int[][]))\")\n    public void grid() {}\n}\n";
 
 fn aop_array_project() -> TempProject {
     let mut files = vec![
@@ -3249,15 +3253,15 @@ fn aop_array_project() -> TempProject {
 }
 
 const ORDERED_SUBJECT: &str =
-    "package app;\n\npublic class OrderedSubject {\n    public void run() {}\n}\n";
-const ORDERED_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(1)\npublic class OrderedAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void ordered() {}\n}\n";
+    "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class OrderedSubject {\n    public void run() {}\n}\n";
+const ORDERED_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Component\n@Aspect\n@Order(1)\npublic class OrderedAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void ordered() {}\n}\n";
 /// 实现 `org.springframework.core.Ordered` 的切面：order 来自 `getOrder()` 的常量返回值。
-const MIDDLE_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.Ordered;\n\n@Aspect\npublic class MiddleAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"within(app.OrderedSubject)\")\n    public void middle() {}\n}\n";
-const LAST_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(3)\npublic class LastAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void last() {}\n}\n";
-const UNKNOWN_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class UnknownAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void unknown() {}\n}\n";
+const MIDDLE_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.Ordered;\n\n@Component\n@Aspect\npublic class MiddleAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"within(app.OrderedSubject)\")\n    public void middle() {}\n}\n";
+const LAST_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Component\n@Aspect\n@Order(3)\npublic class LastAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void last() {}\n}\n";
+const UNKNOWN_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Component\n@Aspect\npublic class UnknownAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void unknown() {}\n}\n";
 const AFTER_SUBJECT: &str =
-    "package app;\n\npublic class AfterSubject {\n    public void run() {}\n}\n";
-const AFTER_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\n\n@Aspect\npublic class AfterAspect {\n    @After(\"execution(* app.AfterSubject.run(..))\")\n    public void afterRun() {}\n}\n";
+    "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class AfterSubject {\n    public void run() {}\n}\n";
+const AFTER_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\n\n@Component\n@Aspect\npublic class AfterAspect {\n    @After(\"execution(* app.AfterSubject.run(..))\")\n    public void afterRun() {}\n}\n";
 
 fn aop_order_project() -> TempProject {
     let mut files = vec![
@@ -3277,9 +3281,9 @@ fn aop_order_project() -> TempProject {
 }
 
 const INHERITED_SUBJECT: &str =
-    "package app;\n\npublic class InheritedSubject {\n    public void run() {}\n}\n";
+    "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class InheritedSubject {\n    public void run() {}\n}\n";
 const BASE_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Pointcut;\n\npublic abstract class BaseAspect {\n    @Pointcut(\"within(app.InheritedSubject)\")\n    public void inSubject() {}\n}\n";
-const CHILD_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ChildAspect extends BaseAspect {\n    @Before(\"inSubject()\")\n    public void inheritedRef() {}\n}\n";
+const CHILD_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Component\n@Aspect\npublic class ChildAspect extends BaseAspect {\n    @Before(\"inSubject()\")\n    public void inheritedRef() {}\n}\n";
 
 /// 父类里的 `@Pointcut`：裸引用不沿继承关系查找，整条 advice 丢弃（漏报）。
 fn aop_inherited_project() -> TempProject {
@@ -3541,16 +3545,220 @@ fn spring_aop_after_advice_kind() {
     client.shutdown();
 }
 
+/// 只有 Spring 会代理、会用的才算：Bean 类的方法、Bean 切面的 advice。切面自己不是连接点。
+/// pointcut 里写出的修饰符和返回类型参与匹配；不带点的名字只在切面所在的包和 `java.lang`
+/// 里找；拼上常量的 pointcut 不产生标记；实现了 `Ordered` 的切面看 `getOrder()`。
+#[test]
+fn spring_aop_follows_spring_proxy_rules() {
+    let bean = "package app;
+import org.springframework.stereotype.Component;
+
+@Component
+public class Bean {
+    public void run() {}
+    protected void prot() {}
+    void pkg() {}
+    public String name() { return null; }
+    @Logged
+    public void logged() {}
+}
+";
+    let plain = "package app;
+
+public class Plain {
+    public void run() {}
+}
+";
+    let commands = "package app;
+import org.springframework.stereotype.Component;
+
+public class Commands {
+    public interface Command {}
+
+    public static class Order {
+        @Component
+        public static class Create implements Command {
+            public void exec() {}
+        }
+    }
+
+    public static class User {
+        @Component
+        public static class Create {
+            public void exec() {}
+        }
+    }
+}
+";
+    let rules = "package app;
+import org.springframework.stereotype.Component;
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Before;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
+
+@Component
+@Aspect
+@Order(1)
+public class RulesAspect implements Ordered {
+    static final String EXTRA = \" && !within(app.Plain)\";
+
+    @Override
+    public int getOrder() {
+        return 7;
+    }
+
+    @Before(\"within(app..*)\")
+    public void wide() {}
+
+    @Before(\"execution(public void app.Bean.*(..))\")
+    public void publicVoid() {}
+
+    @Before(\"execution(String app.Bean.*(..))\")
+    public void returnsString() {}
+
+    @Before(\"execution(* app.Commands.Command+.exec(..))\")
+    public void command() {}
+
+    @Before(\"within(app.Bean)\" + EXTRA)
+    public void withConstant() {}
+
+    @Before(\"within(app.\" + \"Bean) && execution(* run(..))\")
+    public void literalConcat() {}
+}
+";
+    let branch = "package app;
+import org.springframework.stereotype.Component;
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Before;
+import org.springframework.core.Ordered;
+
+@Component
+@Aspect
+public class BranchAspect implements Ordered {
+    boolean early;
+
+    @Override
+    public int getOrder() {
+        if (early) {
+            return 1;
+        }
+        return 2;
+    }
+
+    @Before(\"execution(* app.Bean.pkg(..))\")
+    public void branch() {}
+}
+";
+    let not_bean = "package app;
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Before;
+
+@Aspect
+public class NotBeanAspect {
+    @Before(\"within(app..*)\")
+    public void ignored() {}
+}
+";
+    let imported = "package app.aspect;
+import org.springframework.stereotype.Component;
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Before;
+import app.Logged;
+
+@Component
+@Aspect
+public class ImportAspect {
+    @Before(\"@annotation(Logged)\")
+    public void viaImport() {}
+
+    @Before(\"within(Bean)\")
+    public void simpleName() {}
+}
+";
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Logged.java", LOGGED),
+        ("src/app/Bean.java", bean),
+        ("src/app/Plain.java", plain),
+        ("src/app/Commands.java", commands),
+        ("src/app/RulesAspect.java", rules),
+        ("src/app/BranchAspect.java", branch),
+        ("src/app/NotBeanAspect.java", not_bean),
+        ("src/app/aspect/ImportAspect.java", imported),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    let project = TempProject::new(&files);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let urls: Vec<(Url, &str)> = [
+        ("src/app/Bean.java", bean),
+        ("src/app/Plain.java", plain),
+        ("src/app/Commands.java", commands),
+        ("src/app/RulesAspect.java", rules),
+        ("src/app/NotBeanAspect.java", not_bean),
+        ("src/app/aspect/ImportAspect.java", imported),
+    ]
+    .into_iter()
+    .map(|(path, text)| {
+        let url = project.url(path);
+        client.open(&url, text);
+        (url, text)
+    })
+    .collect();
+    wait_until_loaded(&mut client, &project);
+
+    assert_eq!(
+        aop_markers(&mut client, &urls[0].0),
+        [
+            "run toAdvice -> RulesAspect.wide before 7, RulesAspect.publicVoid before 7, RulesAspect.literalConcat before 7",
+            "prot toAdvice -> RulesAspect.wide before 7",
+            // `getOrder()` 里有分支：order 算不出来，不退回 `@Order`
+            "pkg toAdvice -> RulesAspect.wide before 7, BranchAspect.branch before -",
+            "name toAdvice -> RulesAspect.wide before 7, RulesAspect.returnsString before 7",
+            "logged toAdvice -> RulesAspect.wide before 7, RulesAspect.publicVoid before 7",
+        ]
+    );
+    // 不是 Bean 的类没有标记
+    assert_eq!(aop_markers(&mut client, &urls[1].0), Vec::<String>::new());
+    // `+` 的实际类型用连接点自己的类：同名的另一个 `Create` 不实现 `Command`
+    assert_eq!(
+        aop_markers(&mut client, &urls[2].0),
+        [
+            "exec toAdvice -> RulesAspect.wide before 7, RulesAspect.command before 7",
+            "exec toAdvice -> RulesAspect.wide before 7",
+        ]
+    );
+    // 切面自己的方法不是连接点；拼上常量的 advice 没有标记
+    assert_eq!(
+        aop_markers(&mut client, &urls[3].0),
+        [
+            "wide toAdvised #7",
+            "publicVoid toAdvised #2",
+            "returnsString toAdvised #1",
+            "command toAdvised #1",
+            "literalConcat toAdvised #1",
+        ]
+    );
+    // 不是 Bean 的切面没有 advice
+    assert_eq!(aop_markers(&mut client, &urls[4].0), Vec::<String>::new());
+    // import 不算：`Logged` 和 `Bean` 不在 `app.aspect` 包里
+    assert_eq!(aop_markers(&mut client, &urls[5].0), Vec::<String>::new());
+    client.shutdown();
+}
+
 /// 一条宽泛的 advice 通知到很多方法：标记响应只带 targetCount，目标是懒加载请求给出的。
 #[test]
 fn spring_aop_broad_advice_returns_count_only() {
     const METHODS: usize = 40;
-    let mut subject = String::from("package app;\n\npublic class BroadSubject {\n");
+    let mut subject = String::from("package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class BroadSubject {\n");
     for i in 0..METHODS {
         subject.push_str(&format!("    public void method{i}() {{}}\n"));
     }
     subject.push_str("}\n");
-    let aspect = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class BroadAspect {\n    @Before(\"execution(* app.BroadSubject.*(..))\")\n    public void broad() {}\n}\n";
+    let aspect = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Component\n@Aspect\npublic class BroadAspect {\n    @Before(\"execution(* app.BroadSubject.*(..))\")\n    public void broad() {}\n}\n";
     let mut files = vec![
         ("java-analyzer.toml", MANUAL_CONFIG),
         ("src/app/Greeter.java", GREETER),
@@ -3615,10 +3823,10 @@ fn spring_aop_broad_advice_returns_count_only() {
 }
 
 const SPLIT_BEFORE_SUBJECT: &str =
-    "package app;\n\npublic class SplitBeforeSubject {\n    public void one() {}\n}\n";
+    "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class SplitBeforeSubject {\n    public void one() {}\n}\n";
 const SPLIT_AFTER_SUBJECT: &str =
-    "package app;\n\npublic class SplitAfterSubject {\n    public void two() {}\n}\n";
-const SPLIT_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\n\n@Aspect\npublic class SplitAspect {\n    @Before(\"within(app.SplitBeforeSubject)\")\n    @After(\"within(app.SplitAfterSubject)\")\n    public void split() {}\n\n    @Pointcut(\"within(app.SplitAfterSubject)\")\n    @Before(\"within(app.SplitAfterSubject)\")\n    public void both() {}\n}\n";
+    "package app;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class SplitAfterSubject {\n    public void two() {}\n}\n";
+const SPLIT_ASPECT: &str = "package app;\nimport org.springframework.stereotype.Component;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\n\n@Component\n@Aspect\npublic class SplitAspect {\n    @Before(\"within(app.SplitBeforeSubject)\")\n    @After(\"within(app.SplitAfterSubject)\")\n    public void split() {}\n\n    @Pointcut(\"within(app.SplitAfterSubject)\")\n    @Before(\"within(app.SplitAfterSubject)\")\n    public void both() {}\n}\n";
 
 /// Spring 的 `AbstractAspectJAdvisorFactory` 一个方法只取一个 AspectJ 注解：`@Pointcut` 优先
 /// （带它是 pointcut 定义，不是 advice），其余按 Around / Before / After / AfterReturning /

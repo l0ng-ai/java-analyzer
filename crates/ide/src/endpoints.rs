@@ -148,7 +148,7 @@ fn string_literals(node: &SyntaxNode) -> Vec<String> {
 
 /// `"/a" + ("/b" + "/c")` 拼出来的字符串；有一项不是字符串字面量就是 `None`。带转义的字面量
 /// （包括 text block）也是 `None`：这里不按 Java 的规则解码，拼起来的原文可能是另一个转义。
-fn literal_concat(expr: &ast::Expr) -> Option<String> {
+pub(crate) fn literal_concat(expr: &ast::Expr) -> Option<String> {
     match expr {
         ast::Expr::Literal(literal) => {
             let token = literal.token()?;

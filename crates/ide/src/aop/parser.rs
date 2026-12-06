@@ -27,7 +27,7 @@ const UNSUPPORTED: &[&str] = &[
     "withincode",
 ];
 
-/// `execution` 签名里接受并忽略的修饰符。
+/// `execution` 签名里能写的修饰符。
 const MODIFIERS: &[&str] = &[
     "public",
     "protected",
@@ -398,6 +398,10 @@ fn parse_execution(content: &str, base: usize) -> Result<ExecutionPattern, Point
     let (declaring_type, method_name) = parse_method_pattern(method, text_start)?;
     let params = parse_params(params, text_start + open + 1)?;
     Ok(ExecutionPattern {
+        modifiers: tokens[..tokens.len() - 2]
+            .iter()
+            .map(|modifier| modifier.to_string())
+            .collect(),
         return_type,
         declaring_type,
         method_name,
@@ -408,9 +412,14 @@ fn parse_execution(content: &str, base: usize) -> Result<ExecutionPattern, Point
 /// `[声明类型.]方法名`；没有点时声明类型是 `*`。
 fn parse_method_pattern(text: &str, base: usize) -> Result<(TypePattern, String), PointcutError> {
     let (declaring, name) = match text.rfind('.') {
-        Some(i) => (&text[..i], &text[i + 1..]),
-        None => ("*", text),
+        // `com.x..*(..)`：最后一个点属于 `..`，声明类型是 `com.x..`，按 `com.x..*`
+        Some(i) if i > 0 && text.as_bytes()[i - 1] == b'.' => {
+            (format!("{}*", &text[..=i]), &text[i + 1..])
+        }
+        Some(i) => (text[..i].to_string(), &text[i + 1..]),
+        None => ("*".to_string(), text),
     };
+    let declaring = declaring.as_str();
     if name.is_empty() {
         return Err(malformed_at(base, "missing method name pattern"));
     }

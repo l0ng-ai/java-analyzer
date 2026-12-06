@@ -695,6 +695,7 @@ package org.aspectj.lang.annotation;
 public @interface Before { String value(); }
 //- /p/Service.java
 package p;
+@Component
 public class Service {
     public void first() {}
     public void second() {}
@@ -705,6 +706,7 @@ package p;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Before;
 
+@Component
 @Aspect
 public class AuditAspect {
     @Before("execution(* p.Service.*(..))")
@@ -752,6 +754,7 @@ package org.aspectj.lang.annotation;
 public @interface Before { String value(); }
 //- /p/Service.java
 package p;
+@Component
 public class Service {
     public void first() {}
     public void second() {}
@@ -762,6 +765,7 @@ package p;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Before;
 
+@Component
 @Aspect
 public class AuditAspect {
     @Before("execution(* p.Service.*(..))")

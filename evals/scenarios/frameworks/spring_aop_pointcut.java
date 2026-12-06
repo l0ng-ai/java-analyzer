@@ -19,6 +19,9 @@ public @interface Order { int value() default 0; }
 //- /org/springframework/core/Ordered.java lib:spring
 package org.springframework.core;
 public interface Ordered { int HIGHEST_PRECEDENCE = 5; int getOrder(); }
+//- /org/springframework/stereotype/Component.java lib:spring
+package org.springframework.stereotype;
+public @interface Component {}
 //- /src/main/java/demo/Logged.java
 package demo;
 
@@ -26,6 +29,9 @@ public @interface Logged {}
 //- /src/main/java/demo/Checkout.java
 package demo;
 
+import org.springframework.stereotype.Component;
+
+@Component
 @Logged
 public class Checkout {
     public void /*@pay*/pay(String card) {}
@@ -45,7 +51,9 @@ import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Before;
 import org.aspectj.lang.annotation.Pointcut;
 import org.springframework.core.annotation.Order;
+import org.springframework.stereotype.Component;
 
+@Component
 @Aspect
 @Order(1)
 public class AuditAspect {
@@ -69,7 +77,9 @@ package demo;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Before;
 import org.springframework.core.Ordered;
+import org.springframework.stereotype.Component;
 
+@Component
 @Aspect
 public class SecurityAspect implements Ordered {
     @Override
