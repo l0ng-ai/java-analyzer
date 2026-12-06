@@ -90,16 +90,9 @@ pub(crate) fn library_class_info(
     let container = container_idx
         .and_then(|idx| class_path.container_path_at(idx as usize))
         .map(|p| p.to_path_buf());
-    let sources = container.as_deref().and_then(|container| {
-        if let Some(library) = project.library_by_jar(container) {
-            return library.sources.clone();
-        }
-        let jdk = project.jdk.as_ref()?;
-        container
-            .starts_with(&jdk.home)
-            .then(|| jdk.src_zip.clone())
-            .flatten()
-    });
+    let sources = container
+        .as_deref()
+        .and_then(|container| project.sources_of(container));
     Some(LibraryClassInfo {
         outermost,
         container,

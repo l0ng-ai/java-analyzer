@@ -896,10 +896,21 @@ impl GlobalState {
 
     fn file_kind(&self, path: &Path) -> FileKind {
         if self.libraries.is_library_path(path) {
-            let container = self
-                .libraries
-                .container_of(path)
-                .and_then(|jar| self.class_path.container_index(&jar));
+            let container = match self.libraries.container_of(path) {
+                Some(jar) => self.class_path.container_index(&jar),
+                // 重启后本次运行还没物化过这个文件（编辑器恢复的标签页），用磁盘上记下的来源。
+                // 多个 jar 共用一个源码包时目录里只记着最后一个，所以还要确认那个 jar 里有这个类。
+                None => self
+                    .libraries
+                    .recorded_class(path, |jar| self.project.sources_of(jar))
+                    .and_then(|(jar, class)| {
+                        let idx = self.class_path.container_index(&jar)?;
+                        self.class_path
+                            .containers_of(&class)
+                            .any(|c| c == idx)
+                            .then_some(idx)
+                    }),
+            };
             return FileKind::Library { container };
         }
         match self.project.source_root_of(path) {

@@ -2102,6 +2102,355 @@ classpath = [\"../lib/external-1.jar\"]
 }
 
 #[test]
+fn reopened_library_source_keeps_its_jar_after_restart() {
+    reopened_library_file_keeps_its_jar_after_restart(true);
+}
+
+#[test]
+fn reopened_library_stub_keeps_its_jar_after_restart() {
+    reopened_library_file_keeps_its_jar_after_restart(false);
+}
+
+/// 有源码包时打开的是解压出来的源码，没有时是反编译的桩代码；两者都在缓存目录里记着来源 jar。
+fn reopened_library_file_keeps_its_jar_after_restart(with_sources: bool) {
+    let config = "\
+[[module]]
+name = \"aaa\"
+root = \"aaa\"
+sources = [\"src\"]
+classpath = [\"../lib/a.jar\"]
+
+[[module]]
+name = \"app\"
+root = \"app\"
+sources = [\"src\"]
+classpath = [\"../lib/b.jar\"]
+";
+    let use_a = "package use;\nimport api.Same;\nclass UseA { int read() { return Same.id(); } }\n";
+    let use_b =
+        "package use;\nimport api.Same;\nclass UseB { long read() { return Same.id(); } }\n";
+    let a_src = "package api;\npublic class Same {\n    /** a doc */\n    public static int id() { return 1; }\n}\n";
+    let b_src = "package api;\npublic class Same {\n    /** b doc */\n    public static long id() { return 2L; }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("aaa/src/use/UseA.java", use_a),
+        ("app/src/use/UseB.java", use_b),
+    ]);
+    for (name, descriptor, src) in [("a", "()I", a_src), ("b", "()J", b_src)] {
+        write_jar(
+            &project.path(&format!("lib/{name}.jar")),
+            &[(
+                "api/Same.class",
+                class_bytes_with_static_method("api/Same", "id", descriptor),
+            )],
+        );
+        if with_sources {
+            write_jar(
+                &project.path(&format!("lib/{name}-sources.jar")),
+                &[("api/Same.java", src.as_bytes().to_vec())],
+            );
+        }
+    }
+    let start = || {
+        Client::start_with_options(
+            &project.root,
+            json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+            json!({ "downloadSources": false }),
+        )
+    };
+    let url_b = project.url("app/src/use/UseB.java");
+    let hover_id = |client: &mut Client, url: &Url, text: &str| -> String {
+        let resp = client.request_raw(
+            "textDocument/hover",
+            json!({ "textDocument": { "uri": url }, "position": position_of(text, "id()", 0, 0) }),
+        );
+        resp["contents"]["value"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected hover: {resp}"))
+            .to_owned()
+    };
+
+    // 第一次运行：从 app 跳进 b.jar 的源码（没有源码包时是桩代码）并打开
+    let mut client = start();
+    client.open(&url_b, use_b);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let resp = client.request_raw(
+        "textDocument/definition",
+        json!({ "textDocument": { "uri": url_b }, "position": position_of(use_b, "id()", 0, 0) }),
+    );
+    let item = &resp[0];
+    let b_url = Url::parse(
+        item["targetUri"]
+            .as_str()
+            .or_else(|| item["uri"].as_str())
+            .unwrap_or_else(|| panic!("expected definition: {resp}")),
+    )
+    .unwrap();
+    let b_text = std::fs::read_to_string(b_url.to_file_path().unwrap()).unwrap();
+    assert!(b_text.contains("long id()"), "{b_text}");
+    client.open(&b_url, &b_text);
+    let before = hover_id(&mut client, &b_url, &b_text);
+    assert!(before.contains("long id()"), "before restart:\n{before}");
+    client.shutdown();
+
+    // 重启后编辑器恢复同一个标签页：缓存目录的 .origin.json 记着它来自 b.jar
+    let mut client = start();
+    client.open(&b_url, &b_text);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": b_url }));
+    let jar = if with_sources {
+        &origin["binaryArchive"]
+    } else {
+        &origin["archive"]
+    };
+    assert_eq!(jar, &json!(project.url("lib/b.jar")), "{origin}");
+    let after = hover_id(&mut client, &b_url, &b_text);
+    assert!(
+        after.contains("long id()"),
+        "reopened b.jar file resolved against another jar after restart:\n{after}"
+    );
+    client.shutdown();
+}
+
+/// 第一次运行里从 `url` 的 `needle` 跳到的库文件（物化出来的路径）。
+fn definition_target(client: &mut Client, url: &Url, text: &str, needle: &str) -> Url {
+    let resp = client.request_raw(
+        "textDocument/definition",
+        json!({ "textDocument": { "uri": url }, "position": position_of(text, needle, 0, 0) }),
+    );
+    let item = &resp[0];
+    Url::parse(
+        item["targetUri"]
+            .as_str()
+            .or_else(|| item["uri"].as_str())
+            .unwrap_or_else(|| panic!("expected definition for `{needle}`: {resp}")),
+    )
+    .unwrap()
+}
+
+#[test]
+fn reopened_source_from_a_shared_sources_jar_keeps_its_class_after_restart() {
+    // 两个 jar 挂上同一个源码包：解压出来的文件在同一个缓存目录，
+    // 目录里的 .origin.json 只记着最后物化的那个 jar
+    let config = "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/a.jar\", \"lib/b.jar\"]\n";
+    let use_src = "package use;\nimport api.A;\nimport api.B;\nclass Use { int a() { return A.id(); } long b() { return B.id(); } }\n";
+    let a_src = "package api;\npublic class A {\n    /** a doc */\n    public static int id() { return 1; }\n}\n";
+    let b_src = "package api;\npublic class B {\n    /** b doc */\n    public static long id() { return 2L; }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("src/use/Use.java", use_src),
+    ]);
+    write_jar(
+        &project.path("lib/a.jar"),
+        &[(
+            "api/A.class",
+            class_bytes_with_static_method("api/A", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/b.jar"),
+        &[(
+            "api/B.class",
+            class_bytes_with_static_method("api/B", "id", "()J"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/shared-sources.jar"),
+        &[
+            ("api/A.java", a_src.as_bytes().to_vec()),
+            ("api/B.java", b_src.as_bytes().to_vec()),
+        ],
+    );
+    let start = || {
+        Client::start_with_options(
+            &project.root,
+            json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+            json!({ "downloadSources": false }),
+        )
+    };
+    let url = project.url("src/use/Use.java");
+
+    let mut client = start();
+    client.open(&url, use_src);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    for jar in ["lib/a.jar", "lib/b.jar"] {
+        let result = client.request_raw(
+            "java-analyzer/attachSources",
+            json!({ "archive": project.url(jar), "sources": project.url("lib/shared-sources.jar") }),
+        );
+        assert_eq!(result["attached"], true, "{result}");
+    }
+    let a_url = definition_target(&mut client, &url, use_src, "id()");
+    let b_url = definition_target(&mut client, &url, use_src, "B.id()");
+    assert_ne!(a_url, b_url);
+    client.shutdown();
+
+    // 重启后两个 jar 又挂上同一个源码包，目录对两个 jar 都是现在会用的那个
+    let mut client = start();
+    client.open(&url, use_src);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    for jar in ["lib/a.jar", "lib/b.jar"] {
+        let result = client.request_raw(
+            "java-analyzer/attachSources",
+            json!({ "archive": project.url(jar), "sources": project.url("lib/shared-sources.jar") }),
+        );
+        assert_eq!(result["attached"], true, "{result}");
+    }
+    let a_text = std::fs::read_to_string(a_url.to_file_path().unwrap()).unwrap();
+    client.open(&a_url, &a_text);
+    let resp = client.request_raw(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": a_url }, "position": position_of(&a_text, "id()", 0, 0) }),
+    );
+    let hover = resp["contents"]["value"].as_str().unwrap_or_default();
+    assert!(
+        hover.contains("int id()"),
+        "reopened A.java lost its class after restart: {resp}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn reopened_stub_of_a_replaced_jar_is_not_tied_to_the_new_jar() {
+    reopened_file_of_a_changed_library_is_not_tied_to_the_jar(LibraryChange::StubJar);
+}
+
+#[test]
+fn reopened_source_of_a_replaced_jar_is_not_tied_to_the_new_jar() {
+    reopened_file_of_a_changed_library_is_not_tied_to_the_jar(LibraryChange::Jar);
+}
+
+#[test]
+fn reopened_source_of_a_replaced_jar_and_sources_is_not_tied_to_the_new_jar() {
+    reopened_file_of_a_changed_library_is_not_tied_to_the_jar(LibraryChange::JarAndSources);
+}
+
+#[test]
+fn reopened_source_from_detached_sources_is_not_tied_to_the_jar() {
+    reopened_file_of_a_changed_library_is_not_tied_to_the_jar(LibraryChange::Sources);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LibraryChange {
+    /// 没有源码包，打开的是桩代码；之后 b.jar 在原路径换成新版本
+    StubJar,
+    /// b.jar 在原路径换成新版本，源码包没变
+    Jar,
+    /// b.jar 和它的源码包都在原路径换成新版本
+    JarAndSources,
+    /// 重启后给 b.jar 挂上了另一个源码包
+    Sources,
+}
+
+/// 重启前打开的库文件，在库变了之后是旧内容，不能关联到 b.jar（main 这时退回类路径上的第一份）。
+fn reopened_file_of_a_changed_library_is_not_tied_to_the_jar(change: LibraryChange) {
+    let config = "\
+[[module]]
+name = \"aaa\"
+root = \"aaa\"
+sources = [\"src\"]
+classpath = [\"../lib/a.jar\"]
+
+[[module]]
+name = \"app\"
+root = \"app\"
+sources = [\"src\"]
+classpath = [\"../lib/b.jar\"]
+";
+    let use_b = "package use;\nimport api.Same;\nclass UseB { void read() { Same.id(); } }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("aaa/src/use/UseA.java", "package use;\nclass UseA {}\n"),
+        ("app/src/use/UseB.java", use_b),
+    ]);
+    let same = |descriptor| {
+        vec![(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", descriptor),
+        )]
+    };
+    let sources = |ret: &str| {
+        let src = format!(
+            "package api;\npublic class Same {{\n    public static {ret} id() {{ return 1; }}\n}}\n"
+        );
+        vec![("api/Same.java", src.into_bytes())]
+    };
+    let with_sources = change != LibraryChange::StubJar;
+    write_jar(&project.path("lib/a.jar"), &same("()I"));
+    if with_sources {
+        write_jar(&project.path("lib/a-sources.jar"), &sources("int"));
+    }
+    if change == LibraryChange::Sources {
+        write_jar(&project.path("lib/b.jar"), &same("()J"));
+        write_jar(&project.path("lib/b-sources.jar"), &sources("int"));
+        write_jar(&project.path("lib/b-new-sources.jar"), &sources("long"));
+    } else {
+        write_jar(&project.path("lib/b.jar"), &same("()I"));
+        if with_sources {
+            write_jar(&project.path("lib/b-sources.jar"), &sources("int"));
+        }
+    }
+    let start = || {
+        Client::start_with_options(
+            &project.root,
+            json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+            json!({ "downloadSources": false }),
+        )
+    };
+    let url_b = project.url("app/src/use/UseB.java");
+
+    let mut client = start();
+    client.open(&url_b, use_b);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let file_url = definition_target(&mut client, &url_b, use_b, "id()");
+    let file_text = std::fs::read_to_string(file_url.to_file_path().unwrap()).unwrap();
+    assert!(file_text.contains("int id()"), "{file_text}");
+    client.shutdown();
+
+    let replace = |path: PathBuf, entries: Vec<(&str, Vec<u8>)>| {
+        write_jar(&path, &entries);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+    };
+    if change != LibraryChange::Sources {
+        replace(project.path("lib/b.jar"), same("()J"));
+    }
+    if change == LibraryChange::JarAndSources {
+        replace(project.path("lib/b-sources.jar"), sources("long"));
+    }
+
+    let mut client = start();
+    if change == LibraryChange::Sources {
+        client.open(&url_b, use_b);
+        client.wait_server_request("workspace/semanticTokens/refresh");
+        let result = client.request_raw(
+            "java-analyzer/attachSources",
+            // 工程里的路径带着 `..`，URL 会把它规范化掉
+            json!({ "archive": project.path("app/../lib/b.jar"), "sources": project.url("lib/b-new-sources.jar") }),
+        );
+        assert_eq!(result["attached"], true, "{result}");
+        client.open(&file_url, &file_text);
+    } else {
+        client.open(&file_url, &file_text);
+        client.wait_server_request("workspace/semanticTokens/refresh");
+    }
+    let resp = client.request_raw(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": file_url }, "position": position_of(&file_text, "id()", 0, 0) }),
+    );
+    let hover = resp["contents"]["value"].as_str().unwrap_or_default();
+    assert!(
+        hover.contains("int id()"),
+        "old file resolved against b.jar after the library changed: {resp}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn attached_sources_replace_stubs() {
     let config = "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/lib-1.jar\", \"lib/other-1.jar\"]\n";
     let main = "package app;\nimport api.Same;\nimport api.Other;\nclass Main { int a() { return Same.id(); } int b() { return Other.id(); } }\n";
