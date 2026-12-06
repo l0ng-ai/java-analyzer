@@ -116,6 +116,8 @@ impl Client {
             "java-analyzer/classFile",
             "java-analyzer/projectClasspath",
             "java-analyzer/springBeanMarkers",
+            "java-analyzer/springAopMarkers",
+            "java-analyzer/springAopAdvised",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
@@ -3048,6 +3050,754 @@ fn spring_bean_markers_changed_is_coalesced() {
         }),
     );
     client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
+    client.shutdown();
+}
+
+const AOP_STUBS: &[(&str, &str)] = &[
+    (
+        "src/org/aspectj/lang/annotation/Aspect.java",
+        "package org.aspectj.lang.annotation;\npublic @interface Aspect {}\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/Before.java",
+        "package org.aspectj.lang.annotation;\npublic @interface Before { String value(); }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/After.java",
+        "package org.aspectj.lang.annotation;\npublic @interface After { String value(); }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/AfterReturning.java",
+        "package org.aspectj.lang.annotation;\npublic @interface AfterReturning { String value() default \"\"; String pointcut() default \"\"; String returning() default \"\"; }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/AfterThrowing.java",
+        "package org.aspectj.lang.annotation;\npublic @interface AfterThrowing { String value() default \"\"; String pointcut() default \"\"; String throwing() default \"\"; }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/Around.java",
+        "package org.aspectj.lang.annotation;\npublic @interface Around { String value(); }\n",
+    ),
+    (
+        "src/org/aspectj/lang/annotation/Pointcut.java",
+        "package org.aspectj.lang.annotation;\npublic @interface Pointcut { String value() default \"\"; }\n",
+    ),
+    (
+        "src/org/springframework/core/annotation/Order.java",
+        "package org.springframework.core.annotation;\npublic @interface Order { int value() default 0; }\n",
+    ),
+    (
+        "src/org/springframework/core/Ordered.java",
+        "package org.springframework.core;\npublic interface Ordered { int HIGHEST_PRECEDENCE = 5; int getOrder(); }\n",
+    ),
+];
+
+const LOGGED: &str = "package app;\npublic @interface Logged {}\n";
+const OTHER_LOGGED: &str = "package other;\npublic @interface Logged {}\n";
+
+const CHECKOUT: &str = "package app;\n\n@Logged\npublic class Checkout {\n    public void pay(String card) {}\n\n    @Logged\n    public String status() { return \"\"; }\n\n    @other.Logged\n    public void save() {}\n\n    public void cancel() {}\n}\n";
+
+const EXCLUDED: &str = "package app;\n\npublic class Excluded {\n    public void run() {}\n}\n";
+
+const ORDERS: &str =
+    "package app;\n\npublic final class Orders {\n    static final int AUDIT = 1;\n}\n";
+
+const AUDIT_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.AfterReturning;\nimport org.aspectj.lang.annotation.AfterThrowing;\nimport org.aspectj.lang.annotation.Around;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(Orders.AUDIT)\npublic class AuditAspect {\n    @Pointcut(\"execution(* app.Checkout.pay(..))\")\n    public void payments() {}\n\n    @Before(\"payments() && !within(app.Excluded)\")\n    public void auditPay() {}\n\n    @AfterReturning(pointcut = \"execution(* app.Checkout.status(..))\", returning = \"result\")\n    public void afterStatus() {}\n\n    @Around(\"execution(* app.Checkout.*(..)) && !execution(* app.Checkout.pay(..))\")\n    public Object timing() { return null; }\n\n    @After(\"args(java.lang.String)\")\n    public void unsupported() {}\n\n    @Before(\"@annotation(Logged)\")\n    public void loggedMethod() {}\n\n    @Before(\"@within(Logged)\")\n    public void loggedType() {}\n\n    @AfterThrowing(pointcut = \"@annotation(Logged)\", throwing = \"error\")\n    public void onError() {}\n}\n";
+
+const SECURITY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.Ordered;\n\n@Aspect\npublic class SecurityAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"AuditAspect.payments() || within(app.Excluded)\")\n    public void guard() {}\n}\n";
+
+// `aspect.Logged` 不存在：`@annotation(Logged)` / `@within(Logged)` 解析不到类型，
+// 不能退化成按简单名匹配 `app.Logged` / `other.Logged`。
+const UNRESOLVED_ASPECT: &str = "package aspect;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class UnresolvedAspect {\n    @Before(\"@annotation(Logged)\")\n    public void unresolvedAnnotation() {}\n\n    @Before(\"@within(Logged)\")\n    public void unresolvedType() {}\n}\n";
+
+fn aop_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Checkout.java", CHECKOUT),
+        ("src/app/Excluded.java", EXCLUDED),
+        ("src/app/Orders.java", ORDERS),
+        ("src/app/Logged.java", LOGGED),
+        ("src/app/AuditAspect.java", AUDIT_ASPECT),
+        ("src/app/SecurityAspect.java", SECURITY_ASPECT),
+        ("src/aspect/UnresolvedAspect.java", UNRESOLVED_ASPECT),
+        ("src/other/Logged.java", OTHER_LOGGED),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+/// 每个标记一行：`toAdvice` 是 `名字 方向 -> 标签 种类 order, ...`，`toAdvised` 只显示
+/// `targetCount`（`名字 方向 #数量`），目标用 [`aop_advised`] 懒加载。
+fn aop_markers(client: &mut Client, url: &Url) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    result["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let name = m["name"].as_str().unwrap();
+            let direction = m["direction"].as_str().unwrap();
+            let target_count = m["targetCount"].as_u64().unwrap();
+            if direction == "toAdvised" {
+                // 内联目标是空数组，数量单独给出
+                assert!(m["targets"].as_array().unwrap().is_empty(), "{m}");
+                return format!("{name} {direction} #{target_count}");
+            }
+            let targets: Vec<String> = m["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{} {} {}",
+                        t["label"].as_str().unwrap(),
+                        t["adviceKind"].as_str().unwrap_or("-"),
+                        t["order"]
+                            .as_i64()
+                            .map(|o| o.to_string())
+                            .unwrap_or_else(|| "-".to_owned())
+                    )
+                })
+                .collect();
+            assert_eq!(target_count as usize, targets.len(), "{m}");
+            format!("{name} {direction} -> {}", targets.join(", "))
+        })
+        .collect()
+}
+
+/// 在 `url` 里名为 `name` 的 `toAdvised` 标记上发懒加载请求，返回目标标签；
+/// 同时校验 `targetCount` 和懒加载的目标数一致。
+fn aop_advised(client: &mut Client, url: &Url, name: &str) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let marker = result["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == name && m["direction"] == "toAdvised")
+        .unwrap_or_else(|| panic!("{url} 里没有 advice {name}: {result}"));
+    assert!(marker["targets"].as_array().unwrap().is_empty(), "{marker}");
+    let targets = aop_advised_at(client, url, marker["range"]["start"].clone());
+    assert_eq!(
+        marker["targetCount"].as_u64().unwrap() as usize,
+        targets.len(),
+        "{marker}"
+    );
+    targets
+}
+
+/// 在 `position`（UTF-16 位置，默认协商编码）上发懒加载请求，返回目标标签。
+fn aop_advised_at(client: &mut Client, url: &Url, position: Value) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springAopAdvised",
+        json!({ "textDocument": { "uri": url }, "position": position }),
+    );
+    result["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["label"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+const CACHE_SERVICE: &str =
+    "package app;\n\npublic interface CacheService {\n    String get(String key);\n}\n";
+const USER_CACHE_SERVICE: &str = "package app;\n\npublic class UserCacheService implements CacheService {\n    @Override\n    public String get(String key) { return key; }\n}\n";
+const ABSTRACT_WORKER: &str =
+    "package app;\n\npublic abstract class AbstractWorker {\n    public abstract void work();\n}\n";
+const WORKER: &str = "package app;\n\npublic class Worker extends AbstractWorker {\n    @Override\n    public void work() {}\n}\n";
+const UTILS: &str = "package app;\n\npublic class Utils {\n    public static void help() {}\n\n    private void secret() {}\n\n    public final void locked() {}\n\n    public void open() {}\n}\n";
+const PROXY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ProxyAspect {\n    @Before(\"execution(* app.CacheService.get(..))\")\n    public void interfaceGet() {}\n\n    @Before(\"execution(* app.CacheService+.get(..))\")\n    public void interfaceGetSubtype() {}\n\n    @Before(\"execution(* app.AbstractWorker.work(..))\")\n    public void abstractWork() {}\n\n    @Before(\"execution(* app.AbstractWorker+.work(..))\")\n    public void abstractWorkSubtype() {}\n\n    @Before(\"execution(* app.Utils.help(..))\")\n    public void staticHelp() {}\n\n    @Before(\"execution(* app.Utils.secret(..))\")\n    public void privateSecret() {}\n\n    @Before(\"execution(* app.Utils.locked(..))\")\n    public void finalLocked() {}\n\n    @Before(\"execution(* app.Utils.open(..))\")\n    public void open() {}\n}\n";
+
+/// 接口 / 抽象声明和 Spring 代理通知不到的方法；`+` 和实现类自己的名字是预期的替代写法。
+fn aop_proxy_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/CacheService.java", CACHE_SERVICE),
+        ("src/app/UserCacheService.java", USER_CACHE_SERVICE),
+        ("src/app/AbstractWorker.java", ABSTRACT_WORKER),
+        ("src/app/Worker.java", WORKER),
+        ("src/app/Utils.java", UTILS),
+        ("src/app/ProxyAspect.java", PROXY_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+const ARRAY_SERVICE: &str = "package app;\n\npublic class ArrayService {\n    public void log(String... lines) {}\n\n    public void copy(byte[] bytes) {}\n\n    public byte[] bytes() { return null; }\n\n    public void grid(int[][] matrix) {}\n}\n";
+const ARRAY_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ArrayAspect {\n    @Before(\"execution(* app.ArrayService.log(java.lang.String[]))\")\n    public void logArray() {}\n\n    @Before(\"execution(* app.ArrayService.log(String...))\")\n    public void logVarargs() {}\n\n    @Before(\"execution(* app.ArrayService.copy(byte[]))\")\n    public void copyArray() {}\n\n    @After(\"execution(byte[] app.ArrayService.bytes())\")\n    public void afterBytes() {}\n\n    @Before(\"execution(* app.ArrayService.grid(int[][]))\")\n    public void grid() {}\n}\n";
+
+fn aop_array_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/ArrayService.java", ARRAY_SERVICE),
+        ("src/app/ArrayAspect.java", ARRAY_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+const ORDERED_SUBJECT: &str =
+    "package app;\n\npublic class OrderedSubject {\n    public void run() {}\n}\n";
+const ORDERED_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(1)\npublic class OrderedAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void ordered() {}\n}\n";
+/// 实现 `org.springframework.core.Ordered` 的切面：order 来自 `getOrder()` 的常量返回值。
+const MIDDLE_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.Ordered;\n\n@Aspect\npublic class MiddleAspect implements Ordered {\n    @Override\n    public int getOrder() {\n        return 2;\n    }\n\n    @Before(\"within(app.OrderedSubject)\")\n    public void middle() {}\n}\n";
+const LAST_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.springframework.core.annotation.Order;\n\n@Aspect\n@Order(3)\npublic class LastAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void last() {}\n}\n";
+const UNKNOWN_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class UnknownAspect {\n    @Before(\"within(app.OrderedSubject)\")\n    public void unknown() {}\n}\n";
+const AFTER_SUBJECT: &str =
+    "package app;\n\npublic class AfterSubject {\n    public void run() {}\n}\n";
+const AFTER_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\n\n@Aspect\npublic class AfterAspect {\n    @After(\"execution(* app.AfterSubject.run(..))\")\n    public void afterRun() {}\n}\n";
+
+fn aop_order_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/OrderedSubject.java", ORDERED_SUBJECT),
+        ("src/app/OrderedAspect.java", ORDERED_ASPECT),
+        ("src/app/MiddleAspect.java", MIDDLE_ASPECT),
+        ("src/app/LastAspect.java", LAST_ASPECT),
+        ("src/app/UnknownAspect.java", UNKNOWN_ASPECT),
+        ("src/app/AfterSubject.java", AFTER_SUBJECT),
+        ("src/app/AfterAspect.java", AFTER_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+const INHERITED_SUBJECT: &str =
+    "package app;\n\npublic class InheritedSubject {\n    public void run() {}\n}\n";
+const BASE_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Pointcut;\n\npublic abstract class BaseAspect {\n    @Pointcut(\"within(app.InheritedSubject)\")\n    public void inSubject() {}\n}\n";
+const CHILD_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class ChildAspect extends BaseAspect {\n    @Before(\"inSubject()\")\n    public void inheritedRef() {}\n}\n";
+
+/// 父类里的 `@Pointcut`：裸引用不沿继承关系查找，整条 advice 丢弃（漏报）。
+fn aop_inherited_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/InheritedSubject.java", INHERITED_SUBJECT),
+        ("src/app/BaseAspect.java", BASE_ASPECT),
+        ("src/app/ChildAspect.java", CHILD_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    TempProject::new(&files)
+}
+
+#[test]
+fn spring_aop_markers_both_directions() {
+    let project = aop_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    let audit = project.url("src/app/AuditAspect.java");
+    client.open(&audit, AUDIT_ASPECT);
+    let security = project.url("src/app/SecurityAspect.java");
+    client.open(&security, SECURITY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    let result = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": checkout } }),
+    );
+    let markers = result["markers"].as_array().unwrap();
+    assert_eq!(
+        markers[0]["range"]["start"],
+        position_of(CHECKOUT, "pay", 0, 0),
+        "{result}"
+    );
+    assert_eq!(
+        aop_markers(&mut client, &checkout),
+        [
+            "pay toAdvice -> AuditAspect.auditPay before 1, AuditAspect.loggedType before 1, SecurityAspect.guard before 2",
+            "status toAdvice -> AuditAspect.afterStatus afterReturning 1, AuditAspect.timing around 1, AuditAspect.loggedMethod before 1, AuditAspect.loggedType before 1, AuditAspect.onError afterThrowing 1",
+            // `@other.Logged` 和切面 import 的 `app.Logged` 同名但不是同一个注解
+            "save toAdvice -> AuditAspect.timing around 1, AuditAspect.loggedType before 1",
+            "cancel toAdvice -> AuditAspect.timing around 1, AuditAspect.loggedType before 1",
+        ]
+    );
+    assert_eq!(
+        aop_markers(&mut client, &audit),
+        [
+            "auditPay toAdvised #1",
+            "afterStatus toAdvised #1",
+            "timing toAdvised #3",
+            "loggedMethod toAdvised #1",
+            "loggedType toAdvised #4",
+            "onError toAdvised #1",
+        ]
+    );
+    // 跨切面的具名引用和 `||`
+    assert_eq!(aop_markers(&mut client, &security), ["guard toAdvised #2"]);
+    // toAdvised 标记不内联目标，按需从 java-analyzer/springAopAdvised 取
+    assert_eq!(
+        aop_advised(&mut client, &audit, "auditPay"),
+        ["Checkout.pay"]
+    );
+    assert_eq!(
+        aop_advised(&mut client, &audit, "timing"),
+        ["Checkout.status", "Checkout.save", "Checkout.cancel"]
+    );
+    assert_eq!(
+        aop_advised(&mut client, &audit, "loggedType"),
+        [
+            "Checkout.pay",
+            "Checkout.status",
+            "Checkout.save",
+            "Checkout.cancel"
+        ]
+    );
+    assert_eq!(
+        aop_advised(&mut client, &security, "guard"),
+        ["Checkout.pay", "Excluded.run"]
+    );
+    // 位置不在 advice 方法名上时懒加载返回空：`@Pointcut` 方法和普通方法都不算
+    assert!(aop_advised_at(
+        &mut client,
+        &audit,
+        position_of(AUDIT_ASPECT, "payments", 1, 1)
+    )
+    .is_empty());
+    assert!(aop_advised_at(&mut client, &checkout, position_of(CHECKOUT, "pay", 0, 1)).is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_abstract_and_interface_declarations_are_not_join_points() {
+    let project = aop_proxy_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let cache = project.url("src/app/CacheService.java");
+    client.open(&cache, CACHE_SERVICE);
+    let abstract_worker = project.url("src/app/AbstractWorker.java");
+    client.open(&abstract_worker, ABSTRACT_WORKER);
+    let user_cache = project.url("src/app/UserCacheService.java");
+    client.open(&user_cache, USER_CACHE_SERVICE);
+    let worker = project.url("src/app/Worker.java");
+    client.open(&worker, WORKER);
+    let aspect = project.url("src/app/ProxyAspect.java");
+    client.open(&aspect, PROXY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 接口和抽象方法没有方法体，不是 execution 连接点
+    let cache_markers = aop_markers(&mut client, &cache);
+    assert!(cache_markers.is_empty(), "{cache_markers:?}");
+    let abstract_markers = aop_markers(&mut client, &abstract_worker);
+    assert!(abstract_markers.is_empty(), "{abstract_markers:?}");
+
+    // 接口到实现的派发没有建模：实现类只按自己的声明类型匹配，`CacheService+` 才命中它
+    assert_eq!(
+        aop_markers(&mut client, &user_cache),
+        ["get toAdvice -> ProxyAspect.interfaceGetSubtype before -"]
+    );
+    assert_eq!(
+        aop_markers(&mut client, &worker),
+        ["work toAdvice -> ProxyAspect.abstractWorkSubtype before -"]
+    );
+    // advice 的 toAdvised 方向也不列出接口 / 抽象声明
+    assert_eq!(
+        aop_markers(&mut client, &aspect),
+        [
+            "interfaceGetSubtype toAdvised #1",
+            "abstractWorkSubtype toAdvised #1",
+            "open toAdvised #1",
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_static_private_final_methods_are_not_join_points() {
+    let project = aop_proxy_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let utils = project.url("src/app/Utils.java");
+    client.open(&utils, UTILS);
+    let aspect = project.url("src/app/ProxyAspect.java");
+    client.open(&aspect, PROXY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // Spring 代理通知不到 static / private / final 方法，只有普通的实例方法有标记
+    assert_eq!(
+        aop_markers(&mut client, &utils),
+        ["open toAdvice -> ProxyAspect.open before -"]
+    );
+    let advice = aop_markers(&mut client, &aspect);
+    for absent in ["staticHelp", "privateSecret", "finalLocked"] {
+        assert!(
+            !advice.iter().any(|line| line.starts_with(absent)),
+            "{absent}: {advice:?}"
+        );
+    }
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_array_types_in_execution_patterns() {
+    let project = aop_array_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let service = project.url("src/app/ArrayService.java");
+    client.open(&service, ARRAY_SERVICE);
+    let aspect = project.url("src/app/ArrayAspect.java");
+    client.open(&aspect, ARRAY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 数组参数、`String...`、数组返回类型都能解析并匹配；数组 pattern 不再让整条 advice 消失
+    assert_eq!(
+        aop_markers(&mut client, &service),
+        [
+            "log toAdvice -> ArrayAspect.logArray before -, ArrayAspect.logVarargs before -",
+            "copy toAdvice -> ArrayAspect.copyArray before -",
+            "bytes toAdvice -> ArrayAspect.afterBytes after -",
+            "grid toAdvice -> ArrayAspect.grid before -",
+        ]
+    );
+    assert_eq!(
+        aop_markers(&mut client, &aspect),
+        [
+            "logArray toAdvised #1",
+            "logVarargs toAdvised #1",
+            "copyArray toAdvised #1",
+            "afterBytes toAdvised #1",
+            "grid toAdvised #1",
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_unresolved_annotation_name_matches_nothing() {
+    let project = aop_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    let unresolved = project.url("src/aspect/UnresolvedAspect.java");
+    client.open(&unresolved, UNRESOLVED_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // `aspect.Logged` 不存在：不带通配符的名字解析不到，整条 advice 不匹配，
+    // 不会退化成按简单名匹配 app.Logged / other.Logged
+    let aspect_markers = aop_markers(&mut client, &unresolved);
+    assert!(aspect_markers.is_empty(), "{aspect_markers:?}");
+    for line in aop_markers(&mut client, &checkout) {
+        assert!(!line.contains("UnresolvedAspect"), "{line}");
+    }
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_unknown_order_is_null_and_sorted_last() {
+    let project = aop_order_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let subject = project.url("src/app/OrderedSubject.java");
+    client.open(&subject, ORDERED_SUBJECT);
+    let ordered = project.url("src/app/OrderedAspect.java");
+    client.open(&ordered, ORDERED_ASPECT);
+    let unknown = project.url("src/app/UnknownAspect.java");
+    client.open(&unknown, UNKNOWN_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // `@Order` 的 1 和 3、`Ordered.getOrder()` 的 2 按 order 排序；不知道 order 的切面排在最后
+    assert_eq!(
+        aop_markers(&mut client, &subject),
+        ["run toAdvice -> OrderedAspect.ordered before 1, MiddleAspect.middle before 2, LastAspect.last before 3, UnknownAspect.unknown before -"]
+    );
+    // 指向被通知方法的标记不带种类和 order
+    assert_eq!(aop_markers(&mut client, &unknown), ["unknown toAdvised #1"]);
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_after_advice_kind() {
+    let project = aop_order_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let subject = project.url("src/app/AfterSubject.java");
+    client.open(&subject, AFTER_SUBJECT);
+    let aspect = project.url("src/app/AfterAspect.java");
+    client.open(&aspect, AFTER_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    assert_eq!(
+        aop_markers(&mut client, &subject),
+        ["run toAdvice -> AfterAspect.afterRun after -"]
+    );
+    assert_eq!(aop_markers(&mut client, &aspect), ["afterRun toAdvised #1"]);
+    client.shutdown();
+}
+
+/// 一条宽泛的 advice 通知到很多方法：标记响应只带 targetCount，目标是懒加载请求给出的。
+#[test]
+fn spring_aop_broad_advice_returns_count_only() {
+    const METHODS: usize = 40;
+    let mut subject = String::from("package app;\n\npublic class BroadSubject {\n");
+    for i in 0..METHODS {
+        subject.push_str(&format!("    public void method{i}() {{}}\n"));
+    }
+    subject.push_str("}\n");
+    let aspect = "package app;\n\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\n\n@Aspect\npublic class BroadAspect {\n    @Before(\"execution(* app.BroadSubject.*(..))\")\n    public void broad() {}\n}\n";
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/BroadSubject.java", subject.as_str()),
+        ("src/app/BroadAspect.java", aspect),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    let project = TempProject::new(&files);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let subject_url = project.url("src/app/BroadSubject.java");
+    client.open(&subject_url, &subject);
+    let aspect_url = project.url("src/app/BroadAspect.java");
+    client.open(&aspect_url, aspect);
+    wait_until_loaded(&mut client, &project);
+
+    let response = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": aspect_url } }),
+    );
+    let markers = response["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 1, "{response}");
+    let marker = &markers[0];
+    assert_eq!(marker["direction"], "toAdvised");
+    assert_eq!(marker["targetCount"], json!(METHODS));
+    assert!(marker["targets"].as_array().unwrap().is_empty(), "{marker}");
+
+    // 懒加载请求返回完整目标，数量和标记里的一致
+    let lazy = client.request_raw(
+        "java-analyzer/springAopAdvised",
+        json!({
+            "textDocument": { "uri": aspect_url },
+            "position": marker["range"]["start"].clone(),
+        }),
+    );
+    let targets = lazy["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), METHODS, "{lazy}");
+    assert!(targets.iter().all(|t| t["label"]
+        .as_str()
+        .unwrap()
+        .starts_with("BroadSubject.method")));
+    // 宽泛 advice 的标记响应只带数量，远小于懒加载的目标列表
+    let marker_len = response.to_string().len();
+    let lazy_len = lazy.to_string().len();
+    assert!(
+        marker_len * 10 < lazy_len,
+        "marker {marker_len} bytes, lazy {lazy_len} bytes"
+    );
+
+    // 被通知的方法一侧不受影响：每个方法只内联它自己的 advice
+    let methods = client.request_raw(
+        "java-analyzer/springAopMarkers",
+        json!({ "textDocument": { "uri": subject_url } }),
+    );
+    let methods = methods["markers"].as_array().unwrap();
+    assert_eq!(methods.len(), METHODS);
+    assert!(methods
+        .iter()
+        .all(|m| m["direction"] == "toAdvice" && m["targets"].as_array().unwrap().len() == 1));
+    client.shutdown();
+}
+
+const SPLIT_BEFORE_SUBJECT: &str =
+    "package app;\n\npublic class SplitBeforeSubject {\n    public void one() {}\n}\n";
+const SPLIT_AFTER_SUBJECT: &str =
+    "package app;\n\npublic class SplitAfterSubject {\n    public void two() {}\n}\n";
+const SPLIT_ASPECT: &str = "package app;\n\nimport org.aspectj.lang.annotation.After;\nimport org.aspectj.lang.annotation.Aspect;\nimport org.aspectj.lang.annotation.Before;\nimport org.aspectj.lang.annotation.Pointcut;\n\n@Aspect\npublic class SplitAspect {\n    @Before(\"within(app.SplitBeforeSubject)\")\n    @After(\"within(app.SplitAfterSubject)\")\n    public void split() {}\n\n    @Pointcut(\"within(app.SplitAfterSubject)\")\n    @Before(\"within(app.SplitAfterSubject)\")\n    public void both() {}\n}\n";
+
+/// Spring 的 `AbstractAspectJAdvisorFactory` 一个方法只取一个 AspectJ 注解：`@Pointcut` 优先
+/// （带它是 pointcut 定义，不是 advice），其余按 Around / Before / After / AfterReturning /
+/// AfterThrowing 的顺序取第一个。同一方法上的第二个 advice 注解因此不产生第二个标记，
+/// `targetCount` 和懒加载目标数始终一致。
+#[test]
+fn spring_aop_one_advice_annotation_per_method() {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/SplitBeforeSubject.java", SPLIT_BEFORE_SUBJECT),
+        ("src/app/SplitAfterSubject.java", SPLIT_AFTER_SUBJECT),
+        ("src/app/SplitAspect.java", SPLIT_ASPECT),
+    ];
+    files.extend_from_slice(AOP_STUBS);
+    let project = TempProject::new(&files);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let before = project.url("src/app/SplitBeforeSubject.java");
+    client.open(&before, SPLIT_BEFORE_SUBJECT);
+    let after = project.url("src/app/SplitAfterSubject.java");
+    client.open(&after, SPLIT_AFTER_SUBJECT);
+    let aspect = project.url("src/app/SplitAspect.java");
+    client.open(&aspect, SPLIT_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 一个方法只有一个 toAdvised 标记：@Before 按 Spring 的顺序胜出，@After 被忽略
+    assert_eq!(aop_markers(&mut client, &aspect), ["split toAdvised #1"]);
+    assert_eq!(
+        aop_advised(&mut client, &aspect, "split"),
+        ["SplitBeforeSubject.one"]
+    );
+    // 只有选中的 @Before 生效：被忽略的 @After 不再通知 SplitAfterSubject
+    assert_eq!(
+        aop_markers(&mut client, &before),
+        ["one toAdvice -> SplitAspect.split before -"]
+    );
+    assert!(aop_markers(&mut client, &after).is_empty());
+    // 带 @Pointcut 的方法是 pointcut 定义，不是 advice：`both` 没有标记，也不能懒加载
+    assert!(!aop_markers(&mut client, &aspect)
+        .iter()
+        .any(|line| line.starts_with("both ")));
+    assert!(aop_advised_at(
+        &mut client,
+        &aspect,
+        position_of(SPLIT_ASPECT, "both", 0, 0)
+    )
+    .is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_inherited_pointcut_reference_is_unsupported() {
+    let project = aop_inherited_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let subject = project.url("src/app/InheritedSubject.java");
+    client.open(&subject, INHERITED_SUBJECT);
+    let child = project.url("src/app/ChildAspect.java");
+    client.open(&child, CHILD_ASPECT);
+    wait_until_loaded(&mut client, &project);
+
+    // 第一个切片的限制：裸引用不查父类的 @Pointcut，advice 整体丢弃（漏报，不会误报）
+    assert!(aop_markers(&mut client, &subject).is_empty());
+    assert!(aop_markers(&mut client, &child).is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_markers_follow_edits_in_other_files() {
+    let project = aop_project();
+    let capabilities = json!({ "experimental": { "java-analyzer/springAopMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    let audit = project.url("src/app/AuditAspect.java");
+    client.open(&audit, AUDIT_ASPECT);
+    let security = project.url("src/app/SecurityAspect.java");
+    client.open(&security, SECURITY_ASPECT);
+    // 导入完成时通知一次
+    client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
+    wait_until_loaded(&mut client, &project);
+    assert!(aop_markers(&mut client, &checkout)
+        .iter()
+        .any(|line| line.starts_with("pay toAdvice") && line.contains("SecurityAspect.guard")));
+
+    // 另一个文件里去掉 `@Aspect`：客户端收到通知，`guard` 不再出现在 Checkout 上
+    client.notifications.clear();
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": security, "version": 2 },
+            "contentChanges": [{ "text": SECURITY_ASPECT.replace("@Aspect\n", "") }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
+    assert_eq!(
+        aop_markers(&mut client, &checkout)[0],
+        "pay toAdvice -> AuditAspect.auditPay before 1, AuditAspect.loggedType before 1"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_markers_changed_needs_the_client_capability() {
+    let project = aop_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    client.open(&project.url("src/app/AuditAspect.java"), AUDIT_ASPECT);
+    wait_until_loaded(&mut client, &project);
+    // 通知合并后会晚一个窗口才发：等过窗口再看有没有收到
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
+    assert_eq!(aop_markers(&mut client, &checkout).len(), 4);
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "java-analyzer/springAopMarkersChanged"),
+        "{:?}",
+        client.notifications
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_aop_markers_changed_is_coalesced() {
+    let project = aop_project();
+    let capabilities = json!({ "experimental": { "java-analyzer/springAopMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let checkout = project.url("src/app/Checkout.java");
+    client.open(&checkout, CHECKOUT);
+    client.open(&project.url("src/app/AuditAspect.java"), AUDIT_ASPECT);
+    let security = project.url("src/app/SecurityAspect.java");
+    client.open(&security, SECURITY_ASPECT);
+    wait_until_loaded(&mut client, &project);
+    // 等导入完成的那次通知发出去再开始计数
+    let settle = crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
+    std::thread::sleep(settle);
+    aop_markers(&mut client, &checkout);
+    client.notifications.clear();
+
+    // 连续输入：接连几次修改只通知一次
+    for version in 2..7 {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": security, "version": version },
+                "contentChanges": [{ "text": format!("{SECURITY_ASPECT}// {version}\n") }],
+            }),
+        );
+    }
+    client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
+    std::thread::sleep(settle);
+    aop_markers(&mut client, &checkout);
+    let count = |client: &Client| {
+        client
+            .notifications
+            .iter()
+            .filter(|n| n.method == "java-analyzer/springAopMarkersChanged")
+            .count()
+    };
+    assert_eq!(count(&client), 0, "{:?}", client.notifications);
+
+    // 之后单独的一次修改仍然通知一次
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": security, "version": 7 },
+            "contentChanges": [{ "text": SECURITY_ASPECT }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
     client.shutdown();
 }
 

@@ -124,8 +124,8 @@ type FileChanges = (
     Option<Resources>,
 );
 
-/// 合并 `java-analyzer/springBeanMarkersChanged` 的时间窗口。测试里放宽，
-/// 免得负载高时测试连发的几次修改被拆到两个窗口里。
+/// 合并 `java-analyzer/springBeanMarkersChanged` 和 `java-analyzer/springAopMarkersChanged`
+/// 的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
 pub(crate) const BEAN_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
@@ -182,6 +182,8 @@ pub struct GlobalState {
     shutdown_requested: bool,
     /// 什么时候发 `java-analyzer/springBeanMarkersChanged`：这之前的修改合并成一次通知
     bean_markers_changed_at: Option<Instant>,
+    /// 什么时候发 `java-analyzer/springAopMarkersChanged`：这之前的修改合并成一次通知
+    aop_markers_changed_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
     /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件
@@ -224,6 +226,7 @@ impl GlobalState {
             priming: false,
             shutdown_requested: false,
             bean_markers_changed_at: None,
+            aop_markers_changed_at: None,
             watcher: None,
             pending_skeletons: Vec::new(),
             skeleton_done: Default::default(),
@@ -254,6 +257,10 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let aop_markers_timer = match self.aop_markers_changed_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             select! {
                 recv(connection.receiver) -> message => {
                     let Ok(message) = message else { return Ok(()) };
@@ -276,6 +283,10 @@ impl GlobalState {
                 recv(bean_markers_timer) -> _ => {
                     self.bean_markers_changed_at = None;
                     self.notify::<lsp_ext::SpringBeanMarkersChanged>(serde_json::json!({}));
+                }
+                recv(aop_markers_timer) -> _ => {
+                    self.aop_markers_changed_at = None;
+                    self.notify::<lsp_ext::SpringAopMarkersChanged>(serde_json::json!({}));
                 }
             }
             self.process_changes();
@@ -454,6 +465,8 @@ impl GlobalState {
         if self.loading
             && (request.method == lsp_ext::ClassFile::METHOD
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
+                || request.method == lsp_ext::SpringAopMarkers::METHOD
+                || request.method == lsp_ext::SpringAopAdvised::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
                 || request.method == lsp_ext::ChangeSignatureInfo::METHOD
@@ -530,6 +543,8 @@ impl GlobalState {
             .on::<req::CodeLensResolve>(Tier::Background, handlers::code_lens_resolve)
             .on::<lsp_ext::ClassFile>(Tier::Normal, handlers::class_file)
             .on::<lsp_ext::SpringBeanMarkers>(Tier::Background, handlers::spring_bean_markers)
+            .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
+            .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
@@ -1008,7 +1023,7 @@ impl GlobalState {
         });
         self.push_diagnostics();
         if changed {
-            self.notify_bean_markers_changed();
+            self.notify_markers_changed();
         }
     }
 
@@ -1036,16 +1051,19 @@ impl GlobalState {
     }
 
     /// 输入或导入时修改接连到达：第一次修改之后等一小段时间再发，期间的修改都算在这一次里。
-    fn notify_bean_markers_changed(&mut self) {
+    fn notify_markers_changed(&mut self) {
         if self.config.spring_bean_markers_changed && self.bean_markers_changed_at.is_none() {
             self.bean_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
+        }
+        if self.config.spring_aop_markers_changed && self.aop_markers_changed_at.is_none() {
+            self.aop_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
     }
 
     /// 语义结果整体变了（工程重新导入、索引完成）：让客户端重新取。
     fn refresh_client(&mut self) {
         self.push_diagnostics();
-        self.notify_bean_markers_changed();
+        self.notify_markers_changed();
         if self.config.pull_diagnostics && self.config.diagnostic_refresh {
             self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
         }
