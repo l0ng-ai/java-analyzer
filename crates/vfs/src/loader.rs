@@ -12,10 +12,12 @@ pub struct LoadedFile {
 }
 
 /// 各源码根的源文件编码（来自构建文件里的 `project.build.sourceEncoding` 等）。
-/// 路径落在多个互相嵌套的根下时取最深的那个；没有声明编码的根按 UTF-8 读。
+/// 路径落在多个互相嵌套的根下时取最深的那个；没有声明编码的根按 UTF-8 读，
+/// 除非调用方给了 `fallback`：那时没有声明的根按 fallback 读（已声明的仍优先）。
 #[derive(Debug, Default, Clone)]
 pub struct SourceEncodings {
     roots: Vec<(PathBuf, Option<&'static Encoding>)>,
+    fallback: Option<&'static Encoding>,
 }
 
 impl SourceEncodings {
@@ -38,16 +40,32 @@ impl SourceEncodings {
                 (root, encoding)
             })
             .collect();
-        SourceEncodings { roots }
+        SourceEncodings {
+            roots,
+            fallback: None,
+        }
     }
 
-    /// 路径所在源码根声明的编码；不在任何源码根下或者没有声明时为 `None`。
+    /// 没有声明编码的源码根按这个编码读；已声明的仍优先。
+    /// 比如用户在 `initializationOptions.encoding` 里传了工程编码（IntelliJ 的
+    /// project encoding），构建文件没有声明的模块就按它读。
+    pub fn with_fallback(mut self, fallback: Option<&'static Encoding>) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    /// 路径所在源码根声明的编码；没有声明时按 fallback（没有 fallback 时为 `None`，
+    /// 调用方按 UTF-8 读）。不在任何源码根下时也为 `None`。
     pub fn for_path(&self, path: &Path) -> Option<&'static Encoding> {
-        self.roots
+        let (_, encoding) = self
+            .roots
             .iter()
             .filter(|(root, _)| path.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count())
-            .and_then(|(_, encoding)| *encoding)
+            .max_by_key(|(root, _)| root.components().count())?;
+        match encoding {
+            Some(encoding) => Some(*encoding),
+            None => self.fallback,
+        }
     }
 }
 
@@ -568,6 +586,29 @@ mod tests {
             None
         );
         assert_eq!(encodings.for_path(Path::new("/q/src/A.java")), None);
+        assert_eq!(encodings.for_path(Path::new("/r/A.java")), None);
+    }
+
+    #[test]
+    fn fallback_encoding_applies_only_where_nothing_is_declared() {
+        let encodings = SourceEncodings::new([
+            (PathBuf::from("/p/src"), Some("GBK")),
+            (PathBuf::from("/p/src/generated"), None),
+            (PathBuf::from("/q/src"), Some("not-an-encoding")),
+        ])
+        .with_fallback(Some(encoding_rs::SHIFT_JIS));
+        let gbk = Some(encoding_rs::GBK);
+        let shift_jis = Some(encoding_rs::SHIFT_JIS);
+        // 已声明的仍优先
+        assert_eq!(encodings.for_path(Path::new("/p/src/A.java")), gbk);
+        // 没声明的根按 fallback 读
+        assert_eq!(
+            encodings.for_path(Path::new("/p/src/generated/A.java")),
+            shift_jis
+        );
+        // 认不出的编码名当作没声明，也走 fallback
+        assert_eq!(encodings.for_path(Path::new("/q/src/A.java")), shift_jis);
+        // 不在任何源码根下时仍为 None，不走 fallback
         assert_eq!(encodings.for_path(Path::new("/r/A.java")), None);
     }
 

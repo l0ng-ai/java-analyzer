@@ -19,6 +19,9 @@ pub enum PositionEncoding {
 #[serde(rename_all = "camelCase", default)]
 pub struct UserConfig {
     pub jdk_home: Option<PathBuf>,
+    /// 构建文件没有声明编码的模块按这个编码读源码（比如 `"GBK"`）；已声明的仍优先，
+    /// 合法的 UTF-8 仍按 UTF-8 读。相当于 IntelliJ 的 project encoding
+    pub encoding: Option<String>,
     pub maven: MavenConfig,
     pub gradle: GradleConfig,
     pub completion: CompletionUserConfig,
@@ -283,6 +286,17 @@ impl Config {
         config
     }
 
+    /// 用户设置的源文件编码（`encoding`）：构建文件没有声明编码的模块按它读；
+    /// 已声明的仍优先，合法的 UTF-8 仍按 UTF-8 读。认不出的名字当作没设置。
+    pub fn fallback_encoding(&self) -> Option<&'static vfs::Encoding> {
+        let label = self.user.encoding.as_deref()?;
+        let encoding = vfs::encoding_for_label(label);
+        if encoding.is_none() {
+            tracing::warn!("不认识的源文件编码 {label}，按 UTF-8 读");
+        }
+        encoding
+    }
+
     /// 用户配置里的代码风格（`format`），按 `.editorconfig` 的规则解读；数组、对象之类的值忽略。
     pub fn format_style(&self) -> ide::EditorConfig {
         ide::EditorConfig::from_pairs(self.user.format.iter().filter_map(|(key, value)| {
@@ -322,6 +336,7 @@ impl Config {
         match serde_json::from_value::<UserConfig>(value) {
             Ok(user) => {
                 let reload = user.jdk_home != self.user.jdk_home
+                    || user.encoding != self.user.encoding
                     || user.maven.use_cli != self.user.maven.use_cli
                     || user.maven.local_repository != self.user.maven.local_repository
                     || user.maven.settings != self.user.maven.settings
@@ -379,6 +394,27 @@ mod tests {
     fn config(raw_caps: serde_json::Value) -> Config {
         let caps = serde_json::from_value(raw_caps.clone()).unwrap();
         Config::new(&caps, &raw_caps, None)
+    }
+
+    #[test]
+    fn encoding_option_is_parsed_and_triggers_reload() {
+        let mut c = config(json!({}));
+        assert_eq!(c.fallback_encoding(), None);
+        assert!(c.update(json!({ "encoding": "GBK" })));
+        assert_eq!(c.user.encoding.as_deref(), Some("GBK"));
+        assert_eq!(c.fallback_encoding(), vfs::encoding_for_label("GBK"));
+        // 同样的值再传一次不触发重新导入
+        assert!(!c.update(json!({ "encoding": "GBK" })));
+        // 包在 "java-analyzer" 键下也认
+        assert!(c.update(json!({ "java-analyzer": { "encoding": "MS936" } })));
+        assert_eq!(c.fallback_encoding(), vfs::encoding_for_label("GBK"));
+    }
+
+    #[test]
+    fn unknown_encoding_label_is_treated_as_unset() {
+        let mut c = config(json!({}));
+        c.update(json!({ "encoding": "not-an-encoding" }));
+        assert_eq!(c.fallback_encoding(), None);
     }
 
     #[test]
