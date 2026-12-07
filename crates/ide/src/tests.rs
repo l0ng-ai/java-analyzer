@@ -697,6 +697,39 @@ class Outer {
 }
 
 #[test]
+fn file_structure_keeps_c_style_array_dims() {
+    let fx = fixture(
+        r#"
+class Legacy {
+    int plain, legacy[], matrix[][];
+    String[] names, grid[];
+    int row()[] { return null; }
+    int[] table()[] { return null; }
+}
+"#,
+    );
+    let cu = base_db::parse(&fx.db, fx.file().source).tree();
+    let nodes = structure::file_structure(&cu);
+    let details: Vec<(&str, Option<&str>)> = nodes[0]
+        .children
+        .iter()
+        .map(|n| (n.name.as_str(), n.detail.as_deref()))
+        .collect();
+    assert_eq!(
+        details,
+        [
+            ("plain", Some("int")),
+            ("legacy", Some("int[]")),
+            ("matrix", Some("int[][]")),
+            ("names", Some("String[]")),
+            ("grid", Some("String[][]")),
+            ("row", Some("(): int[]")),
+            ("table", Some("(): int[][]")),
+        ]
+    );
+}
+
+#[test]
 fn folding_regions_from_comments() {
     let fx = fixture(
         "class Main {\n    //region helpers\n    void a() {}\n    // <editor-fold desc=\"more\">\n    void b() {}\n    // </editor-fold>\n    //endregion\n}\n",

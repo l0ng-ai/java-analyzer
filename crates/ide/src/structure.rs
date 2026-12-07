@@ -79,6 +79,7 @@ fn callable_node(
     name: Option<ast::Name>,
     params: Option<ast::ParamList>,
     ret: Option<ast::Type>,
+    extra_dims: usize,
     kind: SymbolKind,
 ) -> Option<StructureNode> {
     let name = name?;
@@ -88,6 +89,8 @@ fn callable_node(
     if let Some(ret) = ret {
         detail.push_str(": ");
         detail.push_str(&normalized_text(ret.syntax()));
+        // `int f()[]`
+        detail.push_str(&"[]".repeat(extra_dims));
     }
     Some(StructureNode {
         name: name.text().to_string(),
@@ -130,9 +133,13 @@ fn members(body: &SyntaxNode, out: &mut Vec<StructureNode>) {
                     let Some(name) = declarator.name() else {
                         continue;
                     };
+                    // `int legacy[], matrix[][];`
+                    let detail = ty
+                        .as_ref()
+                        .map(|ty| format!("{ty}{}", "[]".repeat(declarator.extra_dims())));
                     out.push(StructureNode {
                         name: name.text().to_string(),
-                        detail: ty.clone(),
+                        detail,
                         kind: SymbolKind::Field,
                         full_range: child.text_range(),
                         focus_range: name.syntax().text_range(),
@@ -150,6 +157,7 @@ fn members(body: &SyntaxNode, out: &mut Vec<StructureNode>) {
                     method.name(),
                     method.param_list(),
                     method.return_type(),
+                    method.extra_dims(),
                     SymbolKind::Method,
                 ));
             }
@@ -162,6 +170,7 @@ fn members(body: &SyntaxNode, out: &mut Vec<StructureNode>) {
                     ctor.name(),
                     ctor.param_list(),
                     None,
+                    0,
                     SymbolKind::Constructor,
                 ));
             }
