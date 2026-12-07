@@ -26,6 +26,31 @@ fn position(
     Ok((FilePosition { file_id, offset }, doc))
 }
 
+/// 光标所在行在光标前的行首缩进。
+fn line_indent(text: &str, pos: usize) -> &str {
+    let pos = pos.min(text.len());
+    let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line = &text[line_start..pos];
+    let len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    &line[..len]
+}
+
+/// 补全生成的多行文本每行都带着当前行的缩进，而客户端展开 snippet 时会再给后续行补上
+/// 当前行的缩进（VS Code、OpenIDEA 都这样，jdtls 等服务器的 snippet 也按此不带缩进），
+/// 所以 snippet 的后续行去掉这份缩进，免得缩进两遍。
+fn snippet_text(text: &str, indent: &str) -> String {
+    if indent.is_empty() || !text.contains('\n') {
+        return text.to_owned();
+    }
+    let mut lines = text.split('\n');
+    let mut out = lines.next().unwrap_or_default().to_owned();
+    for line in lines {
+        out.push('\n');
+        out.push_str(line.strip_prefix(indent).unwrap_or(line));
+    }
+    out
+}
+
 fn key_from_data(data: Option<&serde_json::Value>) -> anyhow::Result<ide::DefKey> {
     data.and_then(proto::def_key_from_json)
         .context(base_db::trs!(
@@ -45,6 +70,7 @@ pub fn completion(
     let (position, doc) = position(&snap, &params.text_document_position)?;
     let config = snap.config.completion();
     let list = snap.analysis.completions(position, &config)?;
+    let indent = line_indent(&doc.text, usize::from(position.offset));
 
     let items =
         list.items
@@ -76,8 +102,15 @@ pub fn completion(
                     }),
                     text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
                         range: doc.range(item.source_range),
-                        new_text: item.insert_text.clone(),
+                        new_text: if item.is_snippet {
+                            snippet_text(&item.insert_text, indent)
+                        } else {
+                            item.insert_text.clone()
+                        },
                     })),
+                    insert_text_mode: item
+                        .is_snippet
+                        .then_some(lsp::InsertTextMode::ADJUST_INDENTATION),
                     additional_text_edits: (!additional.is_empty()).then_some(additional),
                     tags: item
                         .deprecated
@@ -2037,8 +2070,8 @@ mod path_tests {
     use std::path::Path;
 
     use super::{
-        entry_binary_name, new_file_skeleton, normalize_binary_name, package_for_new_file,
-        package_for_new_path,
+        entry_binary_name, line_indent, new_file_skeleton, normalize_binary_name,
+        package_for_new_file, package_for_new_path, snippet_text,
     };
 
     #[test]
@@ -2134,5 +2167,20 @@ mod path_tests {
         // 目录名不是合法的包名
         let bad = Path::new("/w/src/main/java/com/my-pkg/Foo.java");
         assert_eq!(package_for_new_file(bad, &roots), None);
+    }
+
+    #[test]
+    fn snippet_lines_leave_the_current_indentation_to_the_client() {
+        let text = "class A {\n    void f() {}\n    upd\n}";
+        let pos = text.find("upd").unwrap() + 3;
+        assert_eq!(line_indent(text, pos), "    ");
+        let generated = "@Override\n    public void update() {\n        $0\n    }";
+        assert_eq!(
+            snippet_text(generated, "    "),
+            "@Override\npublic void update() {\n    $0\n}"
+        );
+        assert_eq!(snippet_text("a\n\tb", "\t"), "a\nb");
+        assert_eq!(snippet_text(generated, ""), generated);
+        assert_eq!(line_indent("x", 1), "");
     }
 }
