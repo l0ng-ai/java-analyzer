@@ -709,6 +709,7 @@ IDE 或脚本里的 `javac -g`）。要看到局部变量，编译时需要带�
 | `args` | 程序参数，字符串或字符串数组 |
 | `env` | 环境变量（对象）；值为 `null` 时删掉这个变量 |
 | `javaExec` | `java` 可执行文件；默认用工程配置的 JDK、`JAVA_HOME`，或在系统里找到的 JDK |
+| `console` | `internalConsole`（默认）：程序的输出转成 `output` 事件，标准输入为空。`integratedTerminal` / `externalTerminal`：客户端声明了 `supportsRunInTerminalRequest` 时，用 `runInTerminal` 请求让客户端在它的终端里启动 JVM，程序的输入输出都在那个终端里（能读到用户输入）；客户端不支持时同 `internalConsole` |
 | `sourcePaths` | 额外的源码目录（字符串数组），显示调用栈时在这些目录里找源文件 |
 | `stepFilters` | 单步时额外跳过的类名模式（字符串数组，在默认的 `java.*`、`javax.*`、`jdk.*`、`sun.*`、`com.sun.*` 之外生效）。采用 JDWP `ClassExclude` 语义：非空，最多一个 `*` 且只能在开头或结尾（如 `org.example.proxy.*`、`*Proxy`、单独的 `*`）；空字符串或其它含 `*` 的写法（如 `a*b`、`*a*`）会让 `launch` 直接报错 |
 | `skipSynthetics` | 布尔值，默认 `false`；为 `true` 时，单步停在编译器生成的合成方法（`ACC_SYNTHETIC`，如泛型桥接方法）里会自动继续单步（单步本身从合成方法里发起时除外） |

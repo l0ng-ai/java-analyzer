@@ -131,6 +131,10 @@ pub struct Session {
     pub(crate) pinned: Vec<u64>,
     pub(crate) vm: Option<Rc<Vm>>,
     debuggee: Option<Debuggee>,
+    /// 客户端支持 `runInTerminal`（`initialize` 的 `supportsRunInTerminalRequest`）
+    run_in_terminal: bool,
+    /// 在客户端终端里启动的 JVM 的参数文件，会话结束时删掉
+    terminal_arg_file: Option<launch::ArgFile>,
     /// JVM 是调试器启动的（断开时默认结束它）
     launched: bool,
     lines_start_at1: bool,
@@ -179,6 +183,8 @@ impl Session {
             pinned: Vec::new(),
             vm: None,
             debuggee: None,
+            run_in_terminal: false,
+            terminal_arg_file: None,
             launched: false,
             lines_start_at1: true,
             columns_start_at1: true,
@@ -327,6 +333,10 @@ impl Session {
             .get("columnsStartAt1")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        self.run_in_terminal = args
+            .get("supportsRunInTerminalRequest")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Ok(json!({
             "supportsConfigurationDoneRequest": true,
             "supportsConditionalBreakpoints": true,
@@ -424,18 +434,43 @@ impl Session {
                 file.class_path
             );
         }
-        let mut debuggee = Debuggee::spawn(command, &self.out)?;
-        let stream = match launch::accept_debuggee(&listener, &mut debuggee, CONNECT_TIMEOUT) {
-            Ok(stream) => stream,
-            Err(err) => {
-                debuggee.kill();
-                debuggee.drain_output(Duration::from_secs(1));
-                return Err(err);
+        match args.terminal_kind().filter(|_| self.run_in_terminal) {
+            // 程序在客户端的终端里运行：输入输出都在那里，进程也由客户端管
+            Some(kind) => {
+                let title = main_class.rsplit('.').next().unwrap_or(&main_class);
+                self.out
+                    .request("runInTerminal", command.run_in_terminal(kind, title));
+                let stream = launch::accept_debuggee(&listener, None, CONNECT_TIMEOUT)?;
+                self.terminal_arg_file = command.arg_file;
+                self.continue_launch(stream, args.step)
             }
-        };
-        self.debuggee = Some(debuggee);
+            None => {
+                let mut debuggee = Debuggee::spawn(command, &self.out)?;
+                let stream = match launch::accept_debuggee(
+                    &listener,
+                    Some(&mut debuggee),
+                    CONNECT_TIMEOUT,
+                ) {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        debuggee.kill();
+                        debuggee.drain_output(Duration::from_secs(1));
+                        return Err(err);
+                    }
+                };
+                self.debuggee = Some(debuggee);
+                self.continue_launch(stream, args.step)
+            }
+        }
+    }
+
+    fn continue_launch(
+        &mut self,
+        stream: std::net::TcpStream,
+        step: launch::StepFilterSettings,
+    ) -> anyhow::Result<Value> {
         self.launched = true;
-        self.step_filters = args.step;
+        self.step_filters = step;
         if let Err(err) = self.connect(stream, Duration::from_secs(10)) {
             self.shutdown(true);
             return Err(err);

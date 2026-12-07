@@ -101,6 +101,11 @@ impl Client {
 
     /// `locale`：`initialize` 里客户端声明的界面语言。
     fn start_with_locale(locale: Option<&str>) -> Client {
+        Client::start_with(locale, false)
+    }
+
+    /// `run_in_terminal`：客户端声明支持 `runInTerminal`。
+    fn start_with(locale: Option<&str>, run_in_terminal: bool) -> Client {
         let english = locale.is_none_or(|locale| !locale.starts_with("zh"));
         let (shared_lang, exclusive_lang) = if english {
             let guard = LANG_LOCK.read().unwrap_or_else(PoisonError::into_inner);
@@ -135,6 +140,7 @@ impl Client {
                 "linesStartAt1": true,
                 "columnsStartAt1": true,
                 "locale": locale,
+                "supportsRunInTerminalRequest": run_in_terminal,
             }),
         );
         assert_eq!(caps["supportsConfigurationDoneRequest"], json!(true));
@@ -1092,6 +1098,85 @@ public class Main {
         "{}",
         client.output
     );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `console: integratedTerminal`：客户端用 `runInTerminal` 启动 JVM，程序读得到终端里的输入。
+#[test]
+fn launch_in_the_client_terminal_reads_standard_input() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("run-in-terminal");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        System.out.print("> ");
+        String line = new java.io.BufferedReader(new java.io.InputStreamReader(System.in)).readLine();
+        System.out.println("read: " + line);
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start_with(None, true);
+    let launch = client.send(
+        "launch",
+        json!({"mainClass": "demo.Main", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk), "console": "integratedTerminal"}),
+    );
+    let request = loop {
+        let message = client.next();
+        if message["type"] == "request" {
+            break message;
+        }
+        client.backlog.push(message);
+    };
+    assert_eq!(request["command"], json!("runInTerminal"));
+    let arguments = &request["arguments"];
+    assert_eq!(arguments["kind"], json!("integrated"));
+    assert_eq!(arguments["title"], json!("Main"));
+    let argv: Vec<String> = arguments["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect();
+    let mut program = Command::new(&argv[0]);
+    program
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    if let Some(cwd) = arguments["cwd"].as_str() {
+        program.current_dir(cwd);
+    }
+    let mut program = program.spawn().unwrap();
+    use std::io::Write as _;
+    program.stdin.take().unwrap().write_all(b"typed\n").unwrap();
+
+    let response = loop {
+        let message = client.next();
+        if message["type"] == "response" && message["request_seq"] == json!(launch) {
+            break message;
+        }
+        client.backlog.push(message);
+    };
+    assert_eq!(response["success"], json!(true), "{response}");
+    client.wait_event("initialized");
+    client.request("configurationDone", json!({}));
+    let output = program.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("> read: typed"), "{stdout}");
+    assert!(
+        !client.output.contains("read: typed"),
+        "the program's output stays in the terminal: {}",
+        client.output
+    );
+    client.wait_event("terminated");
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }

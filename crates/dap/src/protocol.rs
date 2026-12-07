@@ -30,6 +30,11 @@ impl Output {
         (inner.sink)(&message);
     }
 
+    /// 发给客户端的反向请求（`runInTerminal`）；它的响应不需要等。
+    pub fn request(&self, command: &str, arguments: Value) {
+        self.send(json!({ "type": "request", "command": command, "arguments": arguments }));
+    }
+
     pub fn event(&self, event: &str, body: Value) {
         self.send(json!({ "type": "event", "event": event, "body": body }));
     }

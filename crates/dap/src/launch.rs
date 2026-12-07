@@ -47,6 +47,9 @@ pub struct LaunchArgs {
     pub env: HashMap<String, Option<String>>,
     pub java_exec: Option<PathBuf>,
     pub source_paths: Vec<PathBuf>,
+    /// `internalConsole`（默认）：输出转成 `output` 事件，标准输入为空；`integratedTerminal` /
+    /// `externalTerminal`：客户端支持时用 `runInTerminal` 让客户端启动 JVM，程序能读到用户的输入。
+    pub console: Option<String>,
     #[serde(flatten)]
     pub settings: ProjectSettings,
     #[serde(flatten)]
@@ -54,6 +57,15 @@ pub struct LaunchArgs {
 }
 
 impl LaunchArgs {
+    /// `runInTerminal` 的 `kind`：要在终端里运行时为 `integrated` / `external`。
+    pub fn terminal_kind(&self) -> Option<&'static str> {
+        match self.console.as_deref() {
+            Some("integratedTerminal") => Some("integrated"),
+            Some("externalTerminal") => Some("external"),
+            _ => None,
+        }
+    }
+
     pub fn parse(args: &Value) -> anyhow::Result<LaunchArgs> {
         let parsed: LaunchArgs = serde_json::from_value(args.clone())
             .context(trs!("launch 参数格式不对", "Malformed launch arguments"))?;
@@ -482,7 +494,7 @@ fn forward(
 /// 等调试目标 JVM 连回来。进程提前退出或超时都报错。
 pub fn accept_debuggee(
     listener: &TcpListener,
-    debuggee: &mut Debuggee,
+    mut debuggee: Option<&mut Debuggee>,
     timeout: Duration,
 ) -> anyhow::Result<TcpStream> {
     listener.set_nonblocking(true)?;
@@ -501,7 +513,7 @@ pub fn accept_debuggee(
                 ))
             }
         }
-        if let Some(code) = debuggee.try_exit_code() {
+        if let Some(code) = debuggee.as_mut().and_then(|d| d.try_exit_code()) {
             anyhow::bail!(tr!(
                 "JVM 在连上调试器之前就退出了（退出码 {code}），详见输出",
                 "The JVM exited before connecting to the debugger (exit code {code}); see the output"
@@ -551,6 +563,30 @@ impl Drop for ArgFile {
 pub struct JavaCommand {
     pub command: Command,
     pub arg_file: Option<ArgFile>,
+}
+
+impl JavaCommand {
+    /// `runInTerminal` 请求的参数：由客户端在终端里运行这条命令。
+    pub fn run_in_terminal(&self, kind: &str, title: &str) -> Value {
+        let command = &self.command;
+        let mut args = vec![command.get_program().to_string_lossy().into_owned()];
+        args.extend(command.get_args().map(|a| a.to_string_lossy().into_owned()));
+        let env: serde_json::Map<String, Value> = command
+            .get_envs()
+            .map(|(k, v)| {
+                let value = v.map_or(Value::Null, |v| {
+                    Value::from(v.to_string_lossy().into_owned())
+                });
+                (k.to_string_lossy().into_owned(), value)
+            })
+            .collect();
+        let mut arguments =
+            serde_json::json!({ "kind": kind, "title": title, "args": args, "env": env });
+        if let Some(cwd) = command.get_current_dir() {
+            arguments["cwd"] = Value::from(cwd.to_string_lossy().into_owned());
+        }
+        arguments
+    }
 }
 
 /// `java` 可执行文件所在 JDK 的特性版本号：读 `bin/` 上一级的 `release` 文件。
