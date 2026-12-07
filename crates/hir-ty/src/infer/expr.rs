@@ -2076,14 +2076,19 @@ impl InferCtx<'_> {
         Some(call)
     }
 
-    /// 记下实参的类型；[`unparen_lambda`] 剥掉的括号也记上同样的类型。
+    /// 记下实参的类型。[`unparen_lambda`] 剥掉的括号和以前一样是未知类型：提取字段、提取方法
+    /// 按表达式的类型判断能不能处理，整个括号 lambda 不该被提取。
     fn record_arg_ty(&mut self, arg: &ast::Expr, ty: Ty) {
-        for node in arg
+        self.result.expr_types.insert(arg.syntax().text_range(), ty);
+        for paren in arg
             .syntax()
             .ancestors()
-            .take_while(|n| n == arg.syntax() || n.kind() == SyntaxKind::PAREN_EXPR)
+            .skip(1)
+            .take_while(|n| n.kind() == SyntaxKind::PAREN_EXPR)
         {
-            self.result.expr_types.insert(node.text_range(), ty.clone());
+            self.result
+                .expr_types
+                .insert(paren.text_range(), Ty::Unknown);
         }
     }
 
