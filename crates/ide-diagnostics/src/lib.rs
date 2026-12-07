@@ -2039,6 +2039,60 @@ public class Main {
         assert!(wrong.is_empty(), "{diags:?}");
     }
 
+    /// 增强 `for` 的变量名后带数组括号（JLS 14.14.2 VariableDeclaratorId）：javac 编译的
+    /// 各种拼写都不该有诊断，变量类型按 JLS 10.2 算上括号（`for (String s[] : a)` 里
+    /// `s` 是 `String[]`）；`var` 带括号 javac 拒绝，诊断要保留。
+    #[test]
+    fn enhanced_for_dims_after_the_name() {
+        // 合法拼写：头和体内都不报
+        let diags = check(
+            r#"
+public class Main {
+    void f(String[][] a, int[][][] c, java.util.List<String> list) {
+        for (String s[] : a) {
+            System.out.println(s.length);
+        }
+        for (final String s[] : a) { }
+        for (int s[][] : c) { }
+        for (int[] s[] : c) { }
+        for (String item : list) {
+            System.out.println(item.isEmpty());
+        }
+    }
+}
+"#,
+        );
+        let problems: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::UnresolvedName
+                )
+            })
+            .collect();
+        assert!(problems.is_empty(), "{diags:?}");
+
+        // `var` 带括号仍然拒绝（javac: "'var' is not allowed as an element type of an array"）
+        let diags = check(
+            r#"
+public class Main {
+    void f(String[][] a) {
+        for (var s[] : a) {
+            System.out.println(s.length);
+        }
+    }
+}
+"#,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|(code, text)| *code == DiagnosticCode::TypeMismatch && text == "s"),
+            "{diags:?}"
+        );
+    }
+
     /// 多重 catch 的形参按各备选的最小上界参与重载决议（JLS 14.20）：`A | B` 是 `Base`，
     /// 选 `f(Base)`。javac 编译无错误。
     #[test]
