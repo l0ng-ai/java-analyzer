@@ -2459,8 +2459,8 @@ impl InferCtx<'_> {
             .collect();
         let explicit = arg_exprs
             .first()
-            .and_then(|arg| arg.syntax().parent()?.parent())
-            .and_then(ast::MethodCall::cast)
+            .and_then(|arg| arg.syntax().ancestors().find_map(ast::ArgList::cast))
+            .and_then(|list| ast::MethodCall::cast(list.syntax().parent()?))
             .is_some_and(|call| call.type_arg_list().is_some());
         // 方法的类型变量没有显式写出、在所有形参里只出现一次时只由那个实参推断，给出它代换后
         // 不提到方法自己类型变量的声明上界（见 `Incompatibility::with_inferred`）。出现在别处时
