@@ -23,16 +23,24 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Refactorings** have dialog requests for extract interface, change signature, pull up, push
   down and move. Pull up moves the members a method uses up with it; push down only targets direct
   source subclasses and refuses abstract methods. Move covers files to a package, types into a
-  class or a new file, and static members into a class; instance methods to a field or parameter
-  are a follow-up PR. It refuses generic destination types and synchronized static methods;
-  moving a file refuses fully-qualified references to its types, package-private types used from
-  other files and uses from other files when moving into the default package. A new file name
+  class or a new file, and static members into a class. It refuses generic destination types and
+  synchronized static methods;
+  the Move dialog refuses fully-qualified references to its types, package-private types used from
+  other files and uses from other files when moving into the default package; the editor's
+  `workspace/willRenameFiles` applies the same rewrites without those checks because the client
+  moves the file regardless. A new file name
   must be a valid identifier and must not collide with a type or file; a public type keeps its
-  own file name. Uses it cannot rewrite are reported as warnings.
+  own file name. The dialog reports uses it cannot rewrite as warnings.
   Extract interface only creates the new interface in the class's own package. Change signature refuses method references that no longer fit and explicit type arguments
   when the method stays generic but its type parameter count changes; adding a checked exception
   updates the declarations but not the callers. A subclass with no declared constructor cannot
   receive the new arguments for its implicit `super()` and is reported as a problem.
+  - Moving a type into another class writes its references fully qualified, leaves an unused
+    import and the emptied source file (no DeleteFile).
+  - Moving a file to another package does not check its own uses of package-private members or
+    types of the old package.
+  - A file that only uses a static import gets an unused import after a move.
+  - `Builder::finish` drops overlapping edits silently.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
   reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
   ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are

@@ -301,13 +301,6 @@ impl Movable {
             Movable::StaticMethod { .. } | Movable::StaticField { .. } => MoveKind::StaticMember,
         }
     }
-
-    fn top_level(&self) -> bool {
-        match self {
-            Movable::Type(at) => at.top_level,
-            Movable::StaticMethod { .. } | Movable::StaticField { .. } => false,
-        }
-    }
 }
 
 fn type_at(
@@ -320,6 +313,9 @@ fn type_at(
         .class_of_decl(file, &decl)
         .or_else(|| sema.local_class_of_decl(file, &decl))?;
     if is_local_or_anonymous(db, class) {
+        return None;
+    }
+    if !class_data(db, class).is_some_and(|data| data.is_source) {
         return None;
     }
     let parent = decl.syntax().parent();
@@ -354,6 +350,9 @@ fn movable_from_definition(db: &dyn Db, sema: &Semantics<'_>, def: &Definition) 
     match def {
         Definition::Method(method) => {
             let data = class_data(db, method.class)?;
+            if !data.is_source {
+                return None;
+            }
             if data.is_interface() {
                 // An interface's own methods are not moved by this refactoring.
             }
@@ -380,6 +379,9 @@ fn movable_from_definition(db: &dyn Db, sema: &Semantics<'_>, def: &Definition) 
         }
         Definition::Field(field) => {
             let data = class_data(db, field.class)?;
+            if !data.is_source {
+                return None;
+            }
             let field_data = data.fields.get(field.idx as usize)?;
             if !field_data.flags.is_static() || field_data.is_enum_constant() {
                 return None;
@@ -398,7 +400,10 @@ fn movable_from_definition(db: &dyn Db, sema: &Semantics<'_>, def: &Definition) 
                 decl,
             })
         }
-        Definition::Class(_) => {
+        Definition::Class(class) => {
+            if !class_data(db, *class).is_some_and(|data| data.is_source) {
+                return None;
+            }
             let decl = covering_type(&root, source.full_range)?;
             type_at(db, sema, source.file, decl).map(Movable::Type)
         }
@@ -415,6 +420,9 @@ fn movable_at(db: &dyn Db, position: FilePosition) -> Option<Movable> {
         }
     }
     let class = class_at(db, position)?;
+    if !class_data(db, class.class).is_some_and(|data| data.is_source) {
+        return None;
+    }
     let body = class.decl.body()?;
     for member in body.members() {
         if !member
@@ -531,13 +539,30 @@ pub(crate) fn move_info(db: &dyn Db, position: FilePosition) -> Option<MoveInfo>
     Some(MoveInfo {
         kind: movable.kind(),
         label,
-        top_level: movable.top_level(),
+        top_level: match &movable {
+            Movable::Type(at) => primary_top_level(db, &sema, at),
+            Movable::StaticMethod { .. } | Movable::StaticField { .. } => false,
+        },
         destinations,
     })
 }
 
 fn file_stem(file: &SourceFile, db: &dyn Db) -> smol_str::SmolStr {
     file.name(db).clone()
+}
+
+/// The file's primary top-level type: top-level and either named after the file or the only
+/// top-level type in it. A secondary top-level type shares its file with another type.
+fn primary_top_level(db: &dyn Db, sema: &Semantics<'_>, at: &TypeAt) -> bool {
+    if !at.top_level {
+        return false;
+    }
+    if class_data(db, at.class)
+        .is_some_and(|data| data.name.as_str() == file_stem(&at.file, db).as_str())
+    {
+        return true;
+    }
+    sema.parse(at.file).type_decls().count() == 1
 }
 
 // ---------------------------------------------------------------------------
@@ -1755,13 +1780,13 @@ fn package_edit(
     let Movable::Type(at) = movable else {
         return Err(fail(base_db::trs!("不是类型", "Not a type")));
     };
-    if !at.top_level {
+    let sema = Semantics::new(db);
+    if !primary_top_level(db, &sema, at) {
         return Err(fail(base_db::trs!(
-            "只能移动文件（顶层类型）到包",
-            "Only a file (top-level type) can move to a package"
+            "只能移动文件的主顶层类型到包",
+            "Only the file's primary top-level type can move to a package"
         )));
     }
-    let sema = Semantics::new(db);
     let cu = sema.parse(at.file);
     let current = cu
         .package()
@@ -1800,8 +1825,27 @@ fn expr_for_moved_type(
     dest: &TypeDest,
     builder: &mut Builder,
 ) -> String {
-    if let Some(top) = dest.top {
-        return expr_for_class(db, sema, file, node, top, builder);
+    if dest.top.is_some() {
+        // The moved type becomes top-level in the destination package; the old nested name
+        // (`Outer.Inner`) no longer exists, so never resolve through it.
+        let reference_package = sema
+            .parse(file)
+            .package()
+            .and_then(|decl| decl.name())
+            .map(|name| name.text().to_string())
+            .unwrap_or_default();
+        let dest_package = dest
+            .qualified
+            .rsplit_once('.')
+            .map_or("", |(package, _)| package);
+        if reference_package != dest_package {
+            builder.add(
+                db,
+                file,
+                ide_db::imports::insert_import(db, file, &dest.qualified),
+            );
+        }
+        return dest.simple.clone();
     }
     let Some(container) = dest.container else {
         return dest.qualified.clone();
@@ -2212,7 +2256,12 @@ fn generated_imports(db: &dyn Db, sema: &Semantics<'_>, at: &TypeAt) -> Vec<Stri
         if used == at.class || is_descendant_of(db, used, at.class) {
             continue;
         }
-        if package_of(db, used) == package || package_of(db, used) == "java.lang" {
+        // A same-package top-level type needs no import; a nested one loses its enclosing
+        // type when the moved type leaves it, so it must be imported explicitly.
+        if package_of(db, used) == "java.lang"
+            || (package_of(db, used) == package
+                && class_data(db, used).is_some_and(|data| data.outer.is_none()))
+        {
             continue;
         }
         if let Some(name) = ide_db::imports::importable_name(db, used) {

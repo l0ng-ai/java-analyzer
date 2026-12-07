@@ -8,7 +8,8 @@
 //! - 被移动文件自己用到的、原包里的其它类：补上 import。
 //!
 //! 以全限定名直接书写的引用（`a.b.Foo x`）不改写。`move_files_checked` 在改写前
-//! 拒绝这类引用、跨文件的包私有类型使用和移到默认包的外部使用。
+//! 拒绝这类引用、跨文件的包私有类型使用和移到默认包的外部使用；编辑器的
+//! `workspace/willRenameFiles` 用不检查的 `move_files`，因为客户端无论如何都会移动文件。
 
 use base_db::{Db, SourceFile};
 use hir::{Definition, Semantics, Visibility};

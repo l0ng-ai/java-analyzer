@@ -1388,8 +1388,9 @@ pub fn will_rename_files(
 
     let mut changes_list = Vec::new();
     if !moves.is_empty() {
-        let change = snap.analysis.move_files_checked(&moves)?;
-        let change = change.map_err(|messages| anyhow::anyhow!(messages.join("; ")))?;
+        // The client moves the file regardless of the result, so return the best-effort
+        // edits even when the dialog checks would refuse the move.
+        let change = snap.analysis.move_files(&moves)?;
         changes_list.push(change);
     }
     // 同目录改名：文件名对应的顶层类跟着改

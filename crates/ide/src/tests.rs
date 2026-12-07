@@ -2936,6 +2936,34 @@ class Main { Strings a; Helper b; }
 }
 
 #[test]
+fn move_files_unchecked_still_edits_fully_qualified_references() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+public class Dog {
+}
+//- /c/Main.java
+package c;
+class Main { app.Dog dog; }
+"#,
+    );
+    let moves = [(
+        fx.file_by_path("/app/Dog.java").file_id,
+        "app.text".to_owned(),
+    )];
+    assert!(crate::move_class::move_files_checked(&fx.db, &moves).is_err());
+    let change = crate::move_class::move_files(&fx.db, &moves);
+    let files = apply_change(&fx, &change);
+    let dog = files
+        .iter()
+        .find(|(path, _)| path == "/app/Dog.java")
+        .map(|(_, text)| text)
+        .expect("/app/Dog.java not edited");
+    assert!(dog.contains("package app.text;"), "{dog}");
+}
+
+#[test]
 fn move_files_checked_refuses_fully_qualified_references() {
     let fx = fixture(
         r#"

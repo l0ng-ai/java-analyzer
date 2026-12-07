@@ -529,8 +529,8 @@ lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方
 ### `java-analyzer/moveInfo` / `move`
 
 给有对话框的客户端做 Move（F6）。两个请求都在 `capabilities.experimental` 里声明；服务器
-不保存状态，`move` 用当前文档内容重新计算，不依赖 Info 是否被调用过。本轮只支持类型、静态
-成员和文件到另一个包；实例方法移到字段或形参留到后续 PR。
+不保存状态，`move` 用当前文档内容重新计算，不依赖 Info 是否被调用过。支持类型、静态成员
+和文件到另一个包的移动。
 
 `Info` 的参数是元素所在的光标（声明或引用处都可以），结果只给出本地能直接给出的目标，
 不枚举工作区：
@@ -539,7 +539,8 @@ lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方
 {
   "kind": "type",                 // type | staticMember
   "label": "app.Dog",             // 类型用全限定名；静态方法用 app.Dog.bark(int)
-  "topLevel": true,               // 顶层类型（文件级）为 true；嵌套类型和静态成员为 false
+  "topLevel": true,               // 文件的主顶层类型（与文件同名或唯一的顶层类型）为 true；
+                                  // 次顶层类型、嵌套类型和静态成员为 false
   "destinations": [
     { "kind": "newFile", "id": "newFile", "name": "Dog" }
   ]
@@ -573,8 +574,10 @@ public、也不能被包外的引用使用，声明保持包私有。移到另�
 移到包复用移动文件的逻辑：包声明/import 改写加一个 `RenameFile` 操作（客户端需要在
 `capabilities.workspace.workspaceEdit.resourceOperations` 里声明 `rename`）；移到新文件用
 `CreateFile` 加随后的 `TextDocumentEdit`（需要 `create`）；不支持资源操作时只返回 error。
-移动文件会检查全限定名引用、跨文件的包私有类型使用和移到默认包的外部引用；`import old.*`
-的使用者会补上新类的显式 import。这些规则同样用于编辑器的 `workspace/willRenameFiles`。
+对话框的移到包会检查全限定名引用、跨文件的包私有类型使用和移到默认包的外部引用，无法安全
+改写时返回 error；`import old.*` 的使用者会补上新类的显式 import。编辑器的
+`workspace/willRenameFiles` 使用同一套改写但不做这些检查（客户端无论如何都会移动文件），
+只尽力更新 package 声明和 import。
 
 引用在同一编辑里改写：静态成员的限定符和静态 import、类型的限定符。目标不可达、
 同步方法等拒绝原因以及无法安全改写的用法以带 `location` 的 warning 返回。

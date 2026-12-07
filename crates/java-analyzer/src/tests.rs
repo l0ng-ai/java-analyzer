@@ -460,6 +460,40 @@ fn full_session_with_manual_project() {
 }
 
 #[test]
+fn will_rename_files_edits_even_with_fully_qualified_references() {
+    const FQN: &str = "package app;\n\nclass Fqn {\n    app.Greeter greeter;\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Fqn.java", FQN),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let main_url = project.url("src/app/Main.java");
+    client.open(&main_url, MAIN);
+    wait_until_loaded(&mut client, &project);
+
+    let old_url = project.url("src/app/Greeter.java");
+    let new_url = project.url("src/app/util/Greeter.java");
+    let edit = client.request_raw(
+        "workspace/willRenameFiles",
+        json!({ "files": [{ "oldUri": old_url, "newUri": new_url }] }),
+    );
+    let changes = edit["changes"].as_object().expect("应当返回 changes");
+    let main_edits = changes
+        .get(main_url.as_str())
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("Main.java 应当被改写: {edit}"));
+    assert!(
+        main_edits.iter().any(|edit| edit["newText"]
+            .as_str()
+            .is_some_and(|text| text.contains("import app.util.Greeter;"))),
+        "{edit}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn incremental_edits_and_pushed_diagnostics() {
     let project = manual_project();
     // 没有声明 pull 诊断能力：服务器应当主动推送

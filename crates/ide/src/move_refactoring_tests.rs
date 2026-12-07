@@ -937,6 +937,191 @@ public class Target {
 }
 
 #[test]
+fn nested_type_moved_to_a_new_file_imports_the_new_top_level_name() {
+    let fx = fixture(
+        r#"
+//- /app/Outer.java
+package app;
+public class Outer {
+    public static class Inner {
+    }
+}
+//- /app/Same.java
+package app;
+class Same {
+    Outer.Inner inner;
+}
+//- /c/User.java
+package c;
+import app.Outer;
+class User {
+    Outer.Inner inner;
+}
+"#,
+    );
+    let position = at_in(&fx, "/app/Outer.java", "class Inner");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &named_choice("newFile", "newFile", "Inner"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    assert_eq!(applied.creates.len(), 1);
+    let (name, content) = &applied.creates[0];
+    assert_eq!(name, "Inner.java");
+    assert!(content.contains("class Inner"), "{content}");
+    let same = text(&applied, "/app/Same.java");
+    assert!(same.contains("Inner inner"), "{same}");
+    assert!(!same.contains("Outer.Inner"), "{same}");
+    assert!(!same.contains("import app.Inner;"), "{same}");
+    let user = text(&applied, "/c/User.java");
+    assert!(user.contains("import app.Inner;"), "{user}");
+    assert!(user.contains("Inner inner"), "{user}");
+    assert!(!user.contains("Outer.Inner"), "{user}");
+    for (_, text) in applied.files.iter().chain(&applied.creates) {
+        assert!(
+            !text.contains("import app.Outer.Inner;"),
+            "stale nested import:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn nested_type_moved_to_a_new_file_imports_sibling_nested_types() {
+    let fx = fixture(
+        r#"
+//- /app/Tree.java
+package app;
+class Tree {
+    enum Color { RED }
+    static class Node {
+        Color c;
+    }
+}
+"#,
+    );
+    let position = at_in(&fx, "/app/Tree.java", "class Node");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &named_choice("newFile", "newFile", "Node"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let (name, content) = &applied.creates[0];
+    assert_eq!(name, "Node.java");
+    assert!(content.contains("import app.Tree.Color;"), "{content}");
+    assert!(content.contains("Color c;"), "{content}");
+}
+
+#[test]
+fn secondary_top_level_type_is_not_top_level_and_cannot_move_to_a_package() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+public class Dog {
+}
+class Extra {
+}
+"#,
+    );
+    let extra = at_in(&fx, "/app/Dog.java", "class Extra");
+    let info = crate::move_refactoring::move_info(&fx.db, extra).unwrap();
+    assert!(!info.top_level, "{info:?}");
+    let error = crate::move_refactoring::move_edit(
+        &fx.db,
+        extra,
+        &choice("package", "other"),
+        crate::MoveKind::Type,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .iter()
+            .any(|message| message.contains("top-level") || message.contains("顶层")),
+        "{error:?}"
+    );
+
+    let dog = at_in(&fx, "/app/Dog.java", "class Dog");
+    let info = crate::move_refactoring::move_info(&fx.db, dog).unwrap();
+    assert!(info.top_level, "{info:?}");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        dog,
+        &choice("package", "other"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    assert!(text(&applied, "/app/Dog.java").contains("package other;"));
+}
+
+#[test]
+fn library_source_types_and_members_are_not_movable() {
+    use base_db::{salsa::Setter, workspace, FileEntry, FileKind};
+    use std::sync::Arc;
+
+    let mut fx = fixture(
+        r#"
+//- /app/Lib.java
+package app;
+public class Lib {
+    public static int util() {
+        return 1;
+    }
+}
+"#,
+    );
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    let file = fx.file_by_path("/app/Lib.java").clone();
+    files.insert(
+        file.file_id,
+        FileEntry {
+            source: file.source,
+            kind: FileKind::Library { container: None },
+        },
+    );
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+
+    let type_position = at_in(&fx, "/app/Lib.java", "class Lib");
+    assert!(
+        crate::move_refactoring::move_info(&fx.db, type_position).is_none(),
+        "a library type must not be movable"
+    );
+    assert!(
+        crate::move_refactoring::move_edit(
+            &fx.db,
+            type_position,
+            &named_choice("newFile", "newFile", "Lib"),
+            crate::MoveKind::Type,
+        )
+        .is_err(),
+        "moving a library type must fail"
+    );
+
+    let member_position = at_in(&fx, "/app/Lib.java", "util()");
+    assert!(
+        crate::move_refactoring::move_info(&fx.db, member_position).is_none(),
+        "a library member must not be movable"
+    );
+    assert!(
+        crate::move_refactoring::move_edit(
+            &fx.db,
+            member_position,
+            &choice("class", "app.Lib"),
+            crate::MoveKind::StaticMember,
+        )
+        .is_err(),
+        "moving a library member must fail"
+    );
+}
+
+#[test]
 fn new_file_rejects_a_chosen_name_that_is_an_existing_type() {
     let fx = fixture(
         r#"
