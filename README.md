@@ -7,7 +7,6 @@
 [![CI](https://github.com/l0ng-ai/java-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/l0ng-ai/java-analyzer/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/l0ng-ai/java-analyzer)](https://github.com/l0ng-ai/java-analyzer/releases/latest)
 ![Java](https://img.shields.io/badge/Java-8%20→%2025-orange)
-![License](https://img.shields.io/badge/license-MIT-blue)
 
 <br>
 
@@ -24,16 +23,17 @@
 <br>
 
 java-analyzer reimplements the front half of a Java compiler (parser, name resolution, type
-inference, flow analysis) as an incremental Rust program, and builds an IDE on top of it. Your JDK
-and dependencies are read as data, never run. A diagnostic is reported only when it can be decided
-exactly, so an error in the editor is an error `javac` would report too.
+inference and flow analysis) as an incremental Rust program, and builds an IDE on top of it.
+Language analysis reads JDK and dependency files as data. Project import can invoke Maven or
+Gradle to resolve dependencies.
 
 ## Highlights
 
-- **Fast where it counts.** Completion p95 is 1.2 ms on the JDK sources; after an edit only the
-  method body you touched is checked again.
-- **No false positives.** Zero error-level diagnostics on all 5.15 million lines of the JDK, while
-  catching 97 % of the errors `javac` reports in [differential testing](evals/README.md).
+- **Incremental analysis.** The recorded JDK benchmark measured completion at 1.2 ms p95.
+  A method-body edit can reuse analysis for unchanged bodies.
+- **Conservative diagnostics.** The recorded JDK run reported zero errors across 5.15 million
+  lines. The differential baseline detects 97% of the supported errors reported by javac.
+  See [Measurements](docs/measurements.md).
 - **Java 8 through 25,** including records, sealed types, pattern matching, module declarations,
   compact source files and current preview features, with the language level set per module.
 - **Maven and Gradle** projects import directly from `pom.xml` and the Gradle model, with test roots,
@@ -63,7 +63,7 @@ curl -fL "https://github.com/l0ng-ai/java-analyzer/releases/latest/download/java
 [latest release](https://github.com/l0ng-ai/java-analyzer/releases/latest) and put
 `java-analyzer.exe` on your `PATH`.
 
-**From source** (Rust 1.85+):
+**From source** (current stable Rust)
 
 ```sh
 cargo install --locked --git https://github.com/l0ng-ai/java-analyzer java-analyzer
@@ -87,7 +87,12 @@ Disable other Java language extensions in the workspace.
 return {
   cmd = { "java-analyzer" },
   filetypes = { "java" },
-  root_markers = { "settings.gradle", "settings.gradle.kts", "pom.xml", "build.gradle", ".git" },
+  root_markers = {
+    "java-analyzer.toml",
+    "settings.gradle", "settings.gradle.kts",
+    "pom.xml", "build.gradle", "build.gradle.kts",
+    ".git",
+  },
 }
 ```
 
@@ -108,6 +113,17 @@ name = "java"
 language-servers = ["java-analyzer"]
 ```
 
+**Claude Code.** With `java-analyzer` on your `PATH`, install the plugin from this repository:
+
+```sh
+claude plugin marketplace add l0ng-ai/java-analyzer
+claude plugin install java-analyzer@java-analyzer
+```
+
+Claude then gets the server's diagnostics after every edit to a `.java` file, so it sees
+compile errors without running a build, and its `LSP` tool can look up definitions
+and references.
+
 Zed, debugger setup and the remaining options are in [docs/editors.md](docs/editors.md).
 
 ## Configuration
@@ -121,7 +137,7 @@ the build files cannot describe can be configured with a `java-analyzer.toml`. S
 | | |
 |---|---|
 | [Features](docs/features.md) | Everything the server does, by area |
-| [Editors](docs/editors.md) | VS Code, Neovim, Helix, Zed and the debugger |
+| [Editors](docs/editors.md) | VS Code, Neovim, Helix, Zed, Claude Code and the debugger |
 | [Configuration](docs/configuration.md) | Server options, `java-analyzer.toml`, language levels, code style |
 | [Measurements](docs/measurements.md) | Speed and accuracy on the JDK and real projects |
 | [Limitations](docs/limitations.md) | What is deliberately not checked, and why |
@@ -135,4 +151,4 @@ error-level diagnostic on code that compiles is a bug. For building and testing,
 
 ## License
 
-MIT
+The Rust workspace declares `MIT OR Apache-2.0`. The VS Code extension declares `MIT`.

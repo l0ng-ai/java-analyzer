@@ -170,4 +170,16 @@ impl ProjectGraph {
     pub fn library_by_jar(&self, jar: &Path) -> Option<&LibraryData> {
         self.libraries.iter().find(|lib| lib.jar == jar)
     }
+
+    /// 容器（jar、JDK 镜像）的源码包：库自己配的；JDK 里的类用 JDK 的 `src.zip`。
+    pub fn sources_of(&self, container: &Path) -> Option<PathBuf> {
+        if let Some(library) = self.library_by_jar(container) {
+            return library.sources.clone();
+        }
+        let jdk = self.jdk.as_ref()?;
+        container
+            .starts_with(&jdk.home)
+            .then(|| jdk.src_zip.clone())
+            .flatten()
+    }
 }

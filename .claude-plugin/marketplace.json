@@ -1,0 +1,14 @@
+{
+  "name": "java-analyzer",
+  "description": "java-analyzer language server plugin for Claude Code",
+  "owner": {
+    "name": "l0ng-ai"
+  },
+  "plugins": [
+    {
+      "name": "java-analyzer",
+      "source": "./editors/claude-code",
+      "description": "Java language server for Claude Code"
+    }
+  ]
+}

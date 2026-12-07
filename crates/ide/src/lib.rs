@@ -6,6 +6,8 @@
 //!
 //! 这一层不出现任何 LSP 类型：位置用 `TextSize` / `TextRange`，文件用 `FileId`。
 
+mod aop;
+mod aop_markers;
 mod assists;
 mod beans;
 mod change_signature;
@@ -67,6 +69,7 @@ pub use ide_diagnostics::{
 pub use salsa::Cancelled;
 
 pub use crate::{
+    aop_markers::{AopAdviceKind, AopMarker, AopMarkerDirection, AopMarkerTarget},
     assists::{
         Assist, AssistKind, ExtractInterfaceInfo, ExtractInterfaceMember, RefactorProblem,
         RefactorSeverity,
@@ -978,6 +981,35 @@ impl Analysis {
         self.with_db(|db| {
             Self::file(db, file_id)
                 .map(|file| beans::bean_markers(db, file))
+                .unwrap_or_default()
+        })
+    }
+
+    /// 文件里的 Spring AOP 标记，两个方向（编辑器的行侧图标用）。`toAdvised` 标记只带目标
+    /// 数量，目标由 [`Analysis::spring_aop_advised`] 按需取。
+    pub fn spring_aop_markers(&self, file_id: FileId) -> Cancellable<Vec<AopMarker>> {
+        self.with_db(|db| {
+            Self::file(db, file_id)
+                .map(|file| aop_markers::aop_markers(db, file).as_ref().clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// 文件里 `offset` 处的 advice 方法通知到的全部方法（`java-analyzer/springAopAdvised` 用）。
+    /// 位置不在 advice 方法名上时返回空。
+    pub fn spring_aop_advised(
+        &self,
+        file_id: FileId,
+        offset: TextSize,
+    ) -> Cancellable<Vec<AopMarkerTarget>> {
+        self.with_db(|db| {
+            Self::file(db, file_id)
+                .map(|file| {
+                    // salsa 按文件和位置缓存，两次编辑之间的重复请求直接复用结果
+                    aop_markers::spring_aop_advised(db, file, u32::from(offset))
+                        .as_ref()
+                        .clone()
+                })
                 .unwrap_or_default()
         })
     }

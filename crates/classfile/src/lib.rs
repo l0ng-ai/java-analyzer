@@ -13,6 +13,7 @@ mod jimage;
 mod reader;
 pub mod signature;
 mod sources;
+mod zip_file;
 
 use std::sync::{Arc, OnceLock};
 
@@ -346,20 +347,15 @@ impl ClassPath {
 /// 不经过缓存，直接读容器里每个类的类头。
 pub(crate) fn index_container(container: &dyn ClassContainer) -> Vec<ClassSummary> {
     let mut res = Vec::new();
-    for name in container.class_names() {
-        let Some(bytes) = container.read_class(&name) else {
-            continue;
-        };
-        match parse_header(&bytes) {
-            Ok(header) => res.push(ClassSummary {
-                name: SmolStr::new(&header.name),
-                access: header.access,
-                super_name: header.super_name.as_deref().map(SmolStr::new),
-                interfaces: header.interfaces.iter().map(SmolStr::new).collect(),
-            }),
-            Err(err) => tracing::debug!("跳过 {name}: {err}"),
-        }
-    }
+    container.for_each_class(&mut |name, bytes| match parse_header(bytes) {
+        Ok(header) => res.push(ClassSummary {
+            name: SmolStr::new(&header.name),
+            access: header.access,
+            super_name: header.super_name.as_deref().map(SmolStr::new),
+            interfaces: header.interfaces.iter().map(SmolStr::new).collect(),
+        }),
+        Err(err) => tracing::debug!("跳过 {name}: {err}"),
+    });
     res.sort_by(|a, b| a.name.cmp(&b.name));
     res
 }

@@ -2,7 +2,7 @@
 
 ## JDK 25 sources
 
-Release build on an 8-core / 31 GB Linux machine, running `java-analyzer parse` and
+Recorded release-build benchmark on an 8-core / 31 GB Linux machine, using `java-analyzer parse` and
 `java-analyzer analysis-stats` on the `src.zip` shipped with JDK 25 (15,227 files and 5.15 million
 lines once unpacked):
 
@@ -17,17 +17,17 @@ lines once unpacked):
 | Hover / go to definition | p95 below 0.05 ms |
 | Diagnostics of the current file after an edit inside a method body | p50 about 6 ms, p95 35–100 ms (only the edited body is checked again; the rest comes from per-body caches) |
 | Diagnostics of the current file after changing a method signature or a field type | p50 about 5–7 ms, p95 about 40 ms (only the bodies that use the changed member are inferred and checked again) |
-| Peak memory | 4.0 GB (inference results for every file are kept in memory; in an editor only open files are computed) |
+| Peak memory | 4.0 GB for this full-corpus analysis |
 
 Single-file parsing benchmark (`cargo bench -p syntax`): about 25 MiB/s for a whole file, about
 50 µs for an incremental reparse inside a method body.
 
 ## Application projects
 
-Open-source Maven and Gradle projects that compile with JDK 25 (so every error-level diagnostic
-would be a false positive), analyzed with `java-analyzer analysis-stats` after clearing the
-analyzer's class index cache, on the same machine. For the Gradle projects the exported Gradle
-model was cached, so the import time does not include running Gradle:
+The recorded application benchmark used Maven and Gradle projects that compile with JDK 25.
+It ran `java-analyzer analysis-stats` after clearing the analyzer's class index cache on
+the same machine. The Gradle projects reused a cached export, so their import times exclude
+running Gradle.
 
 | Project | Modules / libraries | Files (lines) | Import | Class path | Index | Inference + diagnostics | Known types | Peak memory | Errors |
 |---|---|---|---|---|---|---|---|---|---|
@@ -41,25 +41,22 @@ model was cached, so the import time does not include running Gradle:
 
 Peak memory covers the whole run, including the sampled completion and request latencies.
 
-## Evals
+## Evaluation baseline
 
-`ja-eval` (see [evals/README.md](../evals/README.md)) checks correctness against a real JDK. Results
-are recorded in `evals/baseline.json`, and CI compares against it to prevent regressions:
+`ja-eval` checks IDE scenarios and compares analyzer diagnostics with javac. These are the
+reference counts in the checked-in baseline. Scenario coverage can grow between baseline
+updates. See the [evaluation guide](../evals/README.md) and [baseline](../evals/baseline.json).
 
 | Item | Result |
 |---|---|
-| Scenario suite | 274 scenarios, all 2085 expectations pass (navigation, references, hover, type inference, completion, signature help, diagnostics, flow analysis, nullness analysis, rename, code actions, formatting, inlay hints, Lombok, web endpoints, Spring bean injection, project layout with test roots and library scopes, browsing library sources, modules, compact source files, language levels) |
-| javac differential: false positives | 0 (on the 18 corpus files as written and on the mutants javac still accepts; this includes `unchecked` warnings, which must fall on lines where `javac -Xlint:unchecked` warns) |
-| javac differential: detection rate | Across 23 mutation operators and 1130 mutants, javac reports 1086 errors of supported kinds; 1056 are detected (97%), 1055 with the matching category. Of the 48 lines in the unmodified corpus where javac reports `unchecked` warnings, 45 are detected |
-| Error-level diagnostics on the full JDK sources | 0 (every newly added kind of type check was confirmed to produce no false positives on these 5.15 million lines) |
-| Formatting | For each of the 15,227 JDK files the token sequence is unchanged after formatting, formatting a second time changes nothing, and no closing brace that was aligned with its statement is moved out of alignment |
+| Scenario baseline | 290 of 290 scenarios passed |
+| javac differential, supported errors | 1,056 of 1,086 detected (97%) |
+| javac differential, unchecked warnings | 760 of 809 detected (94%) |
 
-The categories with a lower detection rate are deliberately let through by the conservative strategy:
-unimplemented abstract methods and invalid overrides are not checked in anonymous classes created
-with a diamond (`new Comparator<>() {…}`; 87% and 97%); argument mismatches of generic methods (98% for
-all calls) are reported only for a violated bound, contradicting constraints on a type parameter from
-arguments of known type, or a lambda of the wrong shape. The 118 nullness warnings have no reference answer to compare against;
-9 were inspected by hand and all were real problems.
+CI also requires zero false positives on corpus files accepted by javac. For formatting,
+the recorded full-JDK corpus check preserved the token sequence in all 15,227 files.
+A second pass made no further changes, and closing braces that were aligned with their
+statements stayed aligned.
 
-These numbers describe this one corpus only: request latencies are sampled with warm caches and do
-not cover the first request after a cold start.
+The recorded request latencies are from warm caches. Cold-start latency was outside
+those measurements.

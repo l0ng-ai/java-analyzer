@@ -26,6 +26,31 @@ fn position(
     Ok((FilePosition { file_id, offset }, doc))
 }
 
+/// 光标所在行在光标前的行首缩进。
+fn line_indent(text: &str, pos: usize) -> &str {
+    let pos = pos.min(text.len());
+    let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line = &text[line_start..pos];
+    let len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    &line[..len]
+}
+
+/// 补全生成的多行文本每行都带着当前行的缩进，而客户端展开 snippet 时会再给后续行补上
+/// 当前行的缩进（VS Code、OpenIDEA 都这样，jdtls 等服务器的 snippet 也按此不带缩进），
+/// 所以 snippet 的后续行去掉这份缩进，免得缩进两遍。
+fn snippet_text(text: &str, indent: &str) -> String {
+    if indent.is_empty() || !text.contains('\n') {
+        return text.to_owned();
+    }
+    let mut lines = text.split('\n');
+    let mut out = lines.next().unwrap_or_default().to_owned();
+    for line in lines {
+        out.push('\n');
+        out.push_str(line.strip_prefix(indent).unwrap_or(line));
+    }
+    out
+}
+
 fn key_from_data(data: Option<&serde_json::Value>) -> anyhow::Result<ide::DefKey> {
     data.and_then(proto::def_key_from_json)
         .context(base_db::trs!(
@@ -45,6 +70,7 @@ pub fn completion(
     let (position, doc) = position(&snap, &params.text_document_position)?;
     let config = snap.config.completion();
     let list = snap.analysis.completions(position, &config)?;
+    let indent = line_indent(&doc.text, usize::from(position.offset));
 
     let items =
         list.items
@@ -76,8 +102,15 @@ pub fn completion(
                     }),
                     text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
                         range: doc.range(item.source_range),
-                        new_text: item.insert_text.clone(),
+                        new_text: if item.is_snippet {
+                            snippet_text(&item.insert_text, indent)
+                        } else {
+                            item.insert_text.clone()
+                        },
                     })),
+                    insert_text_mode: item
+                        .is_snippet
+                        .then_some(lsp::InsertTextMode::ADJUST_INDENTATION),
                     additional_text_edits: (!additional.is_empty()).then_some(additional),
                     tags: item
                         .deprecated
@@ -1113,6 +1146,128 @@ pub fn spring_bean_markers(
     Ok(lsp_ext::SpringBeanMarkersResult { markers })
 }
 
+/// AOP 目标常在别的文件：每个文件只取一次文本和行索引。
+type AopTargetDocs = std::collections::HashMap<FileId, Option<(Url, Doc)>>;
+
+/// 把分析层的 AOP 目标转成 LSP 位置，按 order / URI / 范围排序后去重。
+/// `springAopMarkers`（`toAdvice`）和 `springAopAdvised` 共用。
+fn aop_targets(
+    snap: &Snapshot,
+    docs: &mut AopTargetDocs,
+    targets: Vec<ide::AopMarkerTarget>,
+) -> anyhow::Result<Vec<lsp_ext::SpringAopTarget>> {
+    use lsp_ext::SpringAopAdviceKind;
+    let mut converted = Vec::with_capacity(targets.len());
+    for target in targets {
+        let entry = match docs.entry(target.file_id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let url = snap.url(target.file_id);
+                let target_doc = url.map(|url| snap.doc(target.file_id).map(|d| (url, d)));
+                e.insert(target_doc.transpose()?)
+            }
+        };
+        let Some((url, target_doc)) = entry else {
+            continue;
+        };
+        converted.push(lsp_ext::SpringAopTarget {
+            location: lsp::Location {
+                uri: url.clone(),
+                range: target_doc.range(target.range),
+            },
+            label: target.label,
+            advice_kind: target.advice_kind.map(|kind| match kind {
+                ide::AopAdviceKind::Before => SpringAopAdviceKind::Before,
+                ide::AopAdviceKind::After => SpringAopAdviceKind::After,
+                ide::AopAdviceKind::AfterReturning => SpringAopAdviceKind::AfterReturning,
+                ide::AopAdviceKind::AfterThrowing => SpringAopAdviceKind::AfterThrowing,
+                ide::AopAdviceKind::Around => SpringAopAdviceKind::Around,
+            }),
+            order: target.order,
+        });
+    }
+    // order 小的切面先执行；不知道 order 的排在最后，再按文件、位置
+    converted.sort_by(|a, b| {
+        let position = |t: &lsp_ext::SpringAopTarget| {
+            let r = t.location.range;
+            (r.start.line, r.start.character, r.end.line, r.end.character)
+        };
+        (
+            a.order.is_none(),
+            a.order.unwrap_or_default(),
+            a.location.uri.as_str(),
+            position(a),
+        )
+            .cmp(&(
+                b.order.is_none(),
+                b.order.unwrap_or_default(),
+                b.location.uri.as_str(),
+                position(b),
+            ))
+    });
+    // 同一个文件里重复声明的类会让同一条关系出现两次
+    converted.dedup_by(|a, b| {
+        a.location == b.location && a.advice_kind == b.advice_kind && a.order == b.order
+    });
+    Ok(converted)
+}
+
+pub fn spring_aop_markers(
+    snap: Snapshot,
+    params: lsp_ext::SpringAopMarkersParams,
+) -> anyhow::Result<lsp_ext::SpringAopMarkersResult> {
+    use lsp_ext::SpringAopDirection;
+    let file_id = snap.file_id(&params.text_document.uri)?;
+    let doc = snap.doc(file_id)?;
+    let found = snap.analysis.spring_aop_markers(file_id)?;
+    let mut docs = AopTargetDocs::default();
+    let mut markers = Vec::with_capacity(found.len());
+    for marker in found {
+        // 分析层已经不列出数量为 0 的标记；这里再挡一次，协议上 targetCount 总是大于 0
+        if marker.target_count == 0 {
+            continue;
+        }
+        let direction = match marker.direction {
+            ide::AopMarkerDirection::ToAdvice => SpringAopDirection::ToAdvice,
+            ide::AopMarkerDirection::ToAdvised => SpringAopDirection::ToAdvised,
+        };
+        // `toAdvice` 的目标受 advice 个数限制，内联；`toAdvised` 的目标可能有几万个，
+        // 只给数量，客户端点开标记时再发 `java-analyzer/springAopAdvised`
+        let targets = if marker.direction == ide::AopMarkerDirection::ToAdvice {
+            aop_targets(&snap, &mut docs, marker.targets)?
+        } else {
+            Vec::new()
+        };
+        markers.push(lsp_ext::SpringAopMarker {
+            range: doc.range(marker.range),
+            name: marker.name.to_string(),
+            direction,
+            target_count: marker.target_count as u32,
+            targets,
+        });
+    }
+    Ok(lsp_ext::SpringAopMarkersResult { markers })
+}
+
+/// `java-analyzer/springAopAdvised`：光标所在 advice 方法通知到的全部方法。
+pub fn spring_aop_advised(
+    snap: Snapshot,
+    params: lsp_ext::SpringAopAdvisedParams,
+) -> anyhow::Result<lsp_ext::SpringAopAdvisedResult> {
+    let (position, _) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let found = snap
+        .analysis
+        .spring_aop_advised(position.file_id, position.offset)?;
+    let targets = aop_targets(&snap, &mut AopTargetDocs::default(), found)?;
+    Ok(lsp_ext::SpringAopAdvisedResult { targets })
+}
+
 pub fn code_lens(
     snap: Snapshot,
     params: lsp::CodeLensParams,
@@ -2004,8 +2159,8 @@ mod path_tests {
     use std::path::Path;
 
     use super::{
-        entry_binary_name, new_file_skeleton, normalize_binary_name, package_for_new_file,
-        package_for_new_path,
+        entry_binary_name, line_indent, new_file_skeleton, normalize_binary_name,
+        package_for_new_file, package_for_new_path, snippet_text,
     };
 
     #[test]
@@ -2101,5 +2256,20 @@ mod path_tests {
         // 目录名不是合法的包名
         let bad = Path::new("/w/src/main/java/com/my-pkg/Foo.java");
         assert_eq!(package_for_new_file(bad, &roots), None);
+    }
+
+    #[test]
+    fn snippet_lines_leave_the_current_indentation_to_the_client() {
+        let text = "class A {\n    void f() {}\n    upd\n}";
+        let pos = text.find("upd").unwrap() + 3;
+        assert_eq!(line_indent(text, pos), "    ");
+        let generated = "@Override\n    public void update() {\n        $0\n    }";
+        assert_eq!(
+            snippet_text(generated, "    "),
+            "@Override\npublic void update() {\n    $0\n}"
+        );
+        assert_eq!(snippet_text("a\n\tb", "\t"), "a\nb");
+        assert_eq!(snippet_text(generated, ""), generated);
+        assert_eq!(line_indent("x", 1), "");
     }
 }

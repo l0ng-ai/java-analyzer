@@ -194,6 +194,12 @@ pub enum Expectation {
         to_bean: bool,
         expected: Vec<String>,
     },
+    /// Spring AOP 的行侧标记：`at` 所在的标记、方向和全部目标
+    AopMarkers {
+        at: String,
+        to_advice: bool,
+        expected: Vec<String>,
+    },
     Hover {
         at: String,
         contains: String,
@@ -450,6 +456,22 @@ fn parse_expectation(line: &str) -> Result<Option<Expectation>, String> {
             Expectation::BeanMarkers {
                 at,
                 to_bean,
+                expected: head[4..].to_vec(),
+            }
+        }
+        Some("aop") => {
+            let at = word(arg(1))?;
+            let to_advice = match arg(2).map(String::as_str) {
+                Some("toAdvice") => true,
+                Some("toAdvised") => false,
+                _ => return Err("格式: aop 标记 toAdvice|toAdvised = 标记...".to_owned()),
+            };
+            if arg(3).map(String::as_str) != Some("=") {
+                return Err("格式: aop 标记 toAdvice|toAdvised = 标记...".to_owned());
+            }
+            Expectation::AopMarkers {
+                at,
+                to_advice,
                 expected: head[4..].to_vec(),
             }
         }

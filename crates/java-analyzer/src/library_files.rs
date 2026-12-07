@@ -31,6 +31,19 @@ struct DirOrigin {
     /// 源码包（sources jar、JDK 的 `src.zip`）；桩代码目录在源码包下载好、桩被换成源码后才有
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sources: Option<PathBuf>,
+    /// 写下记录时 `binary` 的指纹（见 [`fingerprint`]）：jar 在原路径被换掉后对不上
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binary_fingerprint: Option<String>,
+}
+
+impl DirOrigin {
+    fn new(binary: Option<&Path>, sources: Option<PathBuf>) -> DirOrigin {
+        DirOrigin {
+            binary: binary.map(Path::to_path_buf),
+            sources,
+            binary_fingerprint: binary.map(fingerprint),
+        }
+    }
 }
 
 /// 物化出来的文件的来源：归档和其中的条目。
@@ -194,10 +207,7 @@ impl LibraryFiles {
             if replaced.len() > before {
                 write_origin(
                     &dir,
-                    &DirOrigin {
-                        binary: Some(jar.to_path_buf()),
-                        sources: Some(sources.to_path_buf()),
-                    },
+                    &DirOrigin::new(Some(jar), Some(sources.to_path_buf())),
                 );
             }
         }
@@ -218,24 +228,57 @@ impl LibraryFiles {
             .cloned()
     }
 
-    /// 物化出来的文件来自哪个归档的哪个条目；不是物化出来的文件、或者查不到来源时为 `None`。
-    pub fn origin(&self, path: &Path) -> Option<SourceOrigin> {
+    /// 物化出来的文件所在的缓存目录、种类（`src` / `stubs`）和目录里的条目名。
+    fn cache_entry(&self, path: &Path) -> Option<(PathBuf, String, String)> {
         let relative = path.strip_prefix(&self.cache_dir).ok()?;
         let mut parts = relative
             .components()
             .map(|c| c.as_os_str().to_string_lossy());
-        let kind = parts.next()?;
+        let kind = parts.next()?.into_owned();
         let hash = parts.next()?;
         let entry = parts.collect::<Vec<_>>().join("/");
-        if !matches!(kind.as_ref(), "src" | "stubs") || !entry.ends_with(".java") {
+        if !matches!(kind.as_str(), "src" | "stubs") || !entry.ends_with(".java") {
             return None;
         }
-        let dir = self.cache_dir.join(kind.as_ref()).join(hash.as_ref());
+        Some((self.cache_dir.join(&kind).join(hash.as_ref()), kind, entry))
+    }
+
+    /// `.origin.json` 记下的类所在的 jar，以及文件对应的类（例如 `api/Same`）。
+    /// 只读这个文件、不打开源码包，打开每个库文件时都可以调用。`sources_of` 给出工程现在给 jar 配的源码包。
+    ///
+    /// 只有目录正好是现在物化这个 jar 的类会用的那个、而且是为 jar 的当前版本写的，才返回记录：
+    /// 否则里面是 jar 或源码包换掉之前的旧内容，或者是上次手动挂的另一个源码包。
+    pub fn recorded_class(
+        &self,
+        path: &Path,
+        sources_of: impl FnOnce(&Path) -> Option<PathBuf>,
+    ) -> Option<(PathBuf, String)> {
+        let (dir, kind, entry) = self.cache_entry(path)?;
+        let origin = read_origin(&dir)?;
+        let jar = origin.binary?;
+        let hash = dir.file_name()?;
+        let current = if kind == "stubs" {
+            [true, false]
+                .into_iter()
+                .any(|decompile| hash == stub_fingerprint(&jar, decompile).as_str())
+        } else {
+            origin.binary_fingerprint.as_deref() == Some(fingerprint(&jar).as_str())
+                && sources_of(&jar).is_some_and(|sources| hash == fingerprint(&sources).as_str())
+        };
+        if !current {
+            return None;
+        }
+        Some((jar, entry.strip_suffix(".java")?.to_owned()))
+    }
+
+    /// 物化出来的文件来自哪个归档的哪个条目；不是物化出来的文件、或者查不到来源时为 `None`。
+    pub fn origin(&self, path: &Path) -> Option<SourceOrigin> {
+        let (dir, kind, entry) = self.cache_entry(path)?;
         let origin = read_origin(&dir).or_else(|| {
             // 这个版本之前生成、还没重新物化过的目录：只知道本次运行里记下的 jar
             Some(DirOrigin {
                 binary: Some(self.container_of(path)?),
-                sources: None,
+                ..DirOrigin::default()
             })
         })?;
         if let Some(sources) = &origin.sources {
@@ -311,10 +354,7 @@ impl LibraryFiles {
             if result.is_some() {
                 write_origin(
                     &dir,
-                    &DirOrigin {
-                        binary: info.container.clone(),
-                        sources: Some(sources.clone()),
-                    },
+                    &DirOrigin::new(info.container.as_deref(), Some(sources.clone())),
                 );
             }
         }
@@ -337,10 +377,7 @@ impl LibraryFiles {
                 let origin = read_origin(&dir).unwrap_or_default();
                 write_origin(
                     &dir,
-                    &DirOrigin {
-                        binary: info.container.clone(),
-                        sources: origin.sources,
-                    },
+                    &DirOrigin::new(info.container.as_deref(), origin.sources),
                 );
             }
         }

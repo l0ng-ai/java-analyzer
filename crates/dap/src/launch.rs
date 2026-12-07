@@ -47,8 +47,69 @@ pub struct LaunchArgs {
     pub env: HashMap<String, Option<String>>,
     pub java_exec: Option<PathBuf>,
     pub source_paths: Vec<PathBuf>,
+    /// `internalConsole`（默认）：输出转成 `output` 事件，标准输入为空；`integratedTerminal` /
+    /// `externalTerminal`：客户端支持时用 `runInTerminal` 让客户端启动 JVM，程序能读到用户的输入。
+    pub console: Option<String>,
     #[serde(flatten)]
     pub settings: ProjectSettings,
+    #[serde(flatten)]
+    pub step: StepFilterSettings,
+}
+
+impl LaunchArgs {
+    /// `runInTerminal` 的 `kind`：要在终端里运行时为 `integrated` / `external`。
+    pub fn terminal_kind(&self) -> Option<&'static str> {
+        match self.console.as_deref() {
+            Some("integratedTerminal") => Some("integrated"),
+            Some("externalTerminal") => Some("external"),
+            _ => None,
+        }
+    }
+
+    pub fn parse(args: &Value) -> anyhow::Result<LaunchArgs> {
+        let parsed: LaunchArgs = serde_json::from_value(args.clone())
+            .context(trs!("launch 参数格式不对", "Malformed launch arguments"))?;
+        parsed.step.validate()?;
+        Ok(parsed)
+    }
+}
+
+/// 单步过滤设置：`launch` 和 `attach` 共用。
+#[derive(Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StepFilterSettings {
+    /// 额外跳过的类名模式（JDWP `ClassExclude` 语义：完整类名，或开头/结尾的单个 `*`）
+    pub step_filters: Vec<String>,
+    /// 单步停在合成方法（`ACC_SYNTHETIC`）里时自动继续单步
+    pub skip_synthetics: bool,
+}
+
+impl StepFilterSettings {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for pattern in &self.step_filters {
+            validate_step_filter(pattern)?;
+        }
+        Ok(())
+    }
+}
+
+/// 检查单条 `stepFilters` 模式是否符合 JDWP `ClassExclude` 语义：
+/// 非空，最多一个 `*`，且只能在开头或结尾（允许单独的 `*`）。
+pub fn validate_step_filter(pattern: &str) -> anyhow::Result<()> {
+    let valid = !pattern.is_empty()
+        && match pattern.matches('*').count() {
+            0 => true,
+            1 => pattern.starts_with('*') || pattern.ends_with('*'),
+            _ => false,
+        };
+    anyhow::ensure!(
+        valid,
+        tr!(
+            "无效的 stepFilters 模式 `{pattern}`：只支持完整类名，或开头/结尾的单个 `*`",
+            "Invalid stepFilters pattern `{pattern}`: expected an exact class name or a single leading or trailing `*`"
+        )
+    );
+    Ok(())
 }
 
 /// 导入工程用的设置：调试适配器是单独的进程，看不到语言服务器收到的编辑器配置，
@@ -73,6 +134,7 @@ pub struct AttachArgs {
     pub source_paths: Vec<PathBuf>,
     pub timeout: Duration,
     pub settings: ProjectSettings,
+    pub step: StepFilterSettings,
 }
 
 impl AttachArgs {
@@ -113,6 +175,9 @@ impl AttachArgs {
             .unwrap_or(Duration::from_secs(10));
         let settings = serde_json::from_value(args.clone())
             .context(trs!("attach 参数格式不对", "Malformed attach arguments"))?;
+        let step: StepFilterSettings = serde_json::from_value(args.clone())
+            .context(trs!("attach 参数格式不对", "Malformed attach arguments"))?;
+        step.validate()?;
         Ok(AttachArgs {
             host_name,
             port,
@@ -120,6 +185,7 @@ impl AttachArgs {
             source_paths,
             timeout,
             settings,
+            step,
         })
     }
 }
@@ -428,7 +494,7 @@ fn forward(
 /// 等调试目标 JVM 连回来。进程提前退出或超时都报错。
 pub fn accept_debuggee(
     listener: &TcpListener,
-    debuggee: &mut Debuggee,
+    mut debuggee: Option<&mut Debuggee>,
     timeout: Duration,
 ) -> anyhow::Result<TcpStream> {
     listener.set_nonblocking(true)?;
@@ -447,7 +513,7 @@ pub fn accept_debuggee(
                 ))
             }
         }
-        if let Some(code) = debuggee.try_exit_code() {
+        if let Some(code) = debuggee.as_mut().and_then(|d| d.try_exit_code()) {
             anyhow::bail!(tr!(
                 "JVM 在连上调试器之前就退出了（退出码 {code}），详见输出",
                 "The JVM exited before connecting to the debugger (exit code {code}); see the output"
@@ -497,6 +563,30 @@ impl Drop for ArgFile {
 pub struct JavaCommand {
     pub command: Command,
     pub arg_file: Option<ArgFile>,
+}
+
+impl JavaCommand {
+    /// `runInTerminal` 请求的参数：由客户端在终端里运行这条命令。
+    pub fn run_in_terminal(&self, kind: &str, title: &str) -> Value {
+        let command = &self.command;
+        let mut args = vec![command.get_program().to_string_lossy().into_owned()];
+        args.extend(command.get_args().map(|a| a.to_string_lossy().into_owned()));
+        let env: serde_json::Map<String, Value> = command
+            .get_envs()
+            .map(|(k, v)| {
+                let value = v.map_or(Value::Null, |v| {
+                    Value::from(v.to_string_lossy().into_owned())
+                });
+                (k.to_string_lossy().into_owned(), value)
+            })
+            .collect();
+        let mut arguments =
+            serde_json::json!({ "kind": kind, "title": title, "args": args, "env": env });
+        if let Some(cwd) = command.get_current_dir() {
+            arguments["cwd"] = Value::from(cwd.to_string_lossy().into_owned());
+        }
+        arguments
+    }
 }
 
 /// `java` 可执行文件所在 JDK 的特性版本号：读 `bin/` 上一级的 `release` 文件。
@@ -1140,5 +1230,129 @@ mod tests {
             assert!(!path.exists());
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validates_step_filter_patterns() {
+        for valid in [
+            "demo.Main",
+            "demo.Outer$Inner",
+            "Main",
+            "*",
+            "demo.filtered.*",
+            "*.Proxy",
+            "*Proxy",
+            " ",
+            " demo.filtered.*",
+            "*Proxy ",
+            "demo.foo bar",
+        ] {
+            assert!(
+                validate_step_filter(valid).is_ok(),
+                "expected valid pattern `{valid}`"
+            );
+        }
+        for invalid in [
+            "",
+            "**",
+            "a*b",
+            "*a*",
+            "demo.*.Helper",
+            "demo.**",
+            "**.Helper",
+            "*a*b",
+            "a*b*",
+            "demo.filtered.* ",
+        ] {
+            assert!(
+                validate_step_filter(invalid).is_err(),
+                "expected invalid pattern `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_step_filters_for_launch_and_attach() {
+        let launch = LaunchArgs::parse(&serde_json::json!({
+            "mainClass": "demo.Main",
+            "jdkHome": "/opt/jdk21",
+            "stepFilters": ["demo.filtered.*", "*Proxy", "demo.Exact"],
+            "skipSynthetics": true,
+        }))
+        .unwrap();
+        assert_eq!(launch.settings.jdk_home, Some(PathBuf::from("/opt/jdk21")));
+        assert_eq!(
+            launch.step,
+            StepFilterSettings {
+                step_filters: vec![
+                    "demo.filtered.*".to_owned(),
+                    "*Proxy".to_owned(),
+                    "demo.Exact".to_owned(),
+                ],
+                skip_synthetics: true,
+            }
+        );
+
+        let default_launch = LaunchArgs::parse(&serde_json::json!({
+            "mainClass": "demo.Main",
+        }))
+        .unwrap();
+        assert_eq!(default_launch.step, StepFilterSettings::default());
+        assert!(!default_launch.step.skip_synthetics);
+
+        assert!(LaunchArgs::parse(&serde_json::json!({
+            "mainClass": "demo.Main",
+            "stepFilters": ["a*b"],
+        }))
+        .is_err());
+        assert!(LaunchArgs::parse(&serde_json::json!({
+            "mainClass": "demo.Main",
+            "stepFilters": ["*a*"],
+        }))
+        .is_err());
+        assert!(LaunchArgs::parse(&serde_json::json!({
+            "mainClass": "demo.Main",
+            "stepFilters": "demo.filtered.*",
+        }))
+        .is_err());
+
+        let attach = AttachArgs::parse(&serde_json::json!({
+            "port": 5005,
+            "mavenLocalRepository": "/data/m2",
+            "stepFilters": ["demo.filtered.*"],
+            "skipSynthetics": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            attach.settings.maven_local_repository,
+            Some(PathBuf::from("/data/m2"))
+        );
+        assert_eq!(
+            attach.step,
+            StepFilterSettings {
+                step_filters: vec!["demo.filtered.*".to_owned()],
+                skip_synthetics: true,
+            }
+        );
+
+        let default_attach = AttachArgs::parse(&serde_json::json!({"port": 5005})).unwrap();
+        assert_eq!(default_attach.step, StepFilterSettings::default());
+        assert!(!default_attach.step.skip_synthetics);
+
+        assert!(AttachArgs::parse(&serde_json::json!({
+            "port": 5005,
+            "stepFilters": ["a*b"],
+        }))
+        .is_err());
+        assert!(AttachArgs::parse(&serde_json::json!({
+            "port": 5005,
+            "stepFilters": ["*a*"],
+        }))
+        .is_err());
+        assert!(AttachArgs::parse(&serde_json::json!({
+            "port": 5005,
+            "skipSynthetics": "true",
+        }))
+        .is_err());
     }
 }

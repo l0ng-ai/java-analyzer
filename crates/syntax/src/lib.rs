@@ -646,6 +646,37 @@ class A {
         assert!(declared, "注释里的转义换行之后应当出现 `int x = 1;` 声明");
     }
 
+    /// JLS 14.14.2：增强 `for` 的头部是 `LocalVariableDeclaration`，变量是
+    /// `VariableDeclaratorId`（`Identifier [Dims]`），所以名字后可以带数组括号
+    /// （JLS 10.2）。四种拼写 javac 都能编译，不应有语法错误。
+    #[test]
+    fn enhanced_for_accepts_dims_after_the_variable_name() {
+        // 1. 一对括号（issue 里的原始复现）
+        let text = "class Probe {\n    void f(String[][] a) {\n        for (String s[] : a) {\n            System.out.println(s.length);\n        }\n    }\n}\n";
+        let parse = CompilationUnit::parse(text);
+        assert_eq!(parse.syntax_node().text().to_string(), text);
+        assert!(parse.errors().is_empty(), "{:#?}", parse.errors());
+        let foreach = parse
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::FOREACH_STMT);
+        assert!(foreach.is_some(), "应该解析出 FOREACH_STMT");
+
+        // 2. 多对括号、两侧都有、带 `final`：同样合法
+        for header in ["int s[][]", "int[] s[]", "final String s[]"] {
+            let text = format!(
+                "class Probe {{\n    void f(int[] b, String[][] a) {{\n        for ({header} : b) {{ }}\n    }}\n}}\n"
+            );
+            let parse = CompilationUnit::parse(&text);
+            assert_eq!(parse.syntax_node().text().to_string(), text);
+            assert!(
+                parse.errors().is_empty(),
+                "头 `{header}` 不应有语法错误: {:#?}",
+                parse.errors()
+            );
+        }
+    }
+
     #[test]
     fn diff_range_finds_minimal_edit() {
         assert_eq!(diff_range("abc", "abc"), None);

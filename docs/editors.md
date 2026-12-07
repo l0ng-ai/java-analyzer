@@ -1,38 +1,40 @@
-# 编辑器接入
+# Editor integration
 
-java-analyzer 只说标准 LSP，通过标准输入输出通信。任何支持 LSP 的编辑器都可以接入：
-把 `java-analyzer` 放到 `PATH` 里，让编辑器在打开 `.java` 文件时启动它即可。
+java-analyzer communicates over LSP on standard input and output. Put the executable on
+`PATH` and configure your editor to start it for Java files. Pass server options in
+`initializationOptions`. See [Configuration](configuration.md).
 
-配置项通过 `initializationOptions` 传入（见 [configuration.md](configuration.md)）。
-
-调试用的是另一个子命令 `java-analyzer dap`（Debug Adapter Protocol），见[调试](#调试debug-adapter-protocol)。
+The debugger runs as a separate subcommand, `java-analyzer dap`. See
+[Debugging](#debugging).
 
 ## VS Code
 
-仓库里的 [`editors/code`](../editors/code) 是一个薄的 VS Code 扩展：启动 `java-analyzer`，把设置传给它，
-其余都走标准 LSP。打包安装：
+The extension in [editors/code](../editors/code) starts the server and passes editor settings
+to it. Build and install the extension from the repository root.
 
 ```sh
 cd editors/code
 npm ci
-npm run package                                   # 生成 java-analyzer-<版本>.vsix
+npm run package                                   # Build java-analyzer-<version>.vsix
 code --install-extension java-analyzer-*.vsix
 ```
 
-- 服务器默认从 `PATH` 里找，也可以用 `java-analyzer.server.path` 指定；改了路径会自动重启服务器。
-- [配置](configuration.md)里的选项都写成 `java-analyzer.*` 设置（如 `java-analyzer.jdkHome`、
-  `java-analyzer.completion.autoImport`），修改后立即生效，不用重启。
-- 除 `.java` 文件外，Spring Boot 的 `application*` / `bootstrap*` 配置文件（`.properties` / `.yml` / `.yaml`）
-  也交给服务器。
-- 点击声明上方的引用数 / 实现数，在 peek 视图里列出它们。
-- 调试类型 `java-analyzer`（`launch` / `attach`，参数见[调试](#调试debug-adapter-protocol)），
-  `launch.json` 里有现成的片段。
-- 命令：**java-analyzer: Restart Server**、**java-analyzer: Show Output**（服务器日志在 *java-analyzer*
-  输出面板，用 `java-analyzer.server.extraEnv` 设置 `JA_LOG` 调整日志级别）。
+- Set `java-analyzer.server.path` to use an executable outside `PATH`. Changing it or
+  `java-analyzer.server.extraEnv` restarts the server.
+- Set server options under `java-analyzer.*`, such as `java-analyzer.jdkHome` or
+  `java-analyzer.completion.autoImport`. Changes are sent to the running server.
+- The extension handles Java and Spring Boot `application*` / `bootstrap*` configuration
+  files with `.properties`, `.yml` or `.yaml` extensions.
+- Click a reference or implementation count above a declaration to open the list in a peek view.
+- Use debug type `java-analyzer` for `launch` or `attach`. VS Code offers snippets in
+  `launch.json`. See [Debugging](#debugging).
+- Use **java-analyzer: Restart Server** or **java-analyzer: Show Output** from the command
+  palette. The *java-analyzer* output channel has the server logs. Set `JA_LOG` via
+  `java-analyzer.server.extraEnv` to change the log level.
 
-工作区里请停用其他 Java 语言扩展（如 Red Hat 的 Language Support for Java），否则两个服务器会同时响应。
+Disable other Java language extensions in this workspace to avoid duplicate responses.
 
-## Neovim（0.11+，内置 LSP）
+## Neovim 0.11 and later
 
 ```lua
 -- ~/.config/nvim/lsp/java_analyzer.lua
@@ -57,8 +59,9 @@ return {
 vim.lsp.enable("java_analyzer")
 ```
 
-点击 code lens 列出引用 / 实现：在 `init_options` 里加 `codeLens = { command = "java-analyzer.showLocations" }`，
-再注册这个命令，把位置放进 quickfix 列表：
+To open references and implementations from a code lens, add
+`codeLens = { command = "java-analyzer.showLocations" }` to `init_options` and register
+the command below. It puts the locations in the quickfix list.
 
 ```lua
 vim.lsp.commands["java-analyzer.showLocations"] = function(command, ctx)
@@ -69,14 +72,14 @@ vim.lsp.commands["java-analyzer.showLocations"] = function(command, ctx)
 end
 ```
 
-Neovim 0.10 及更早版本可以用 `vim.lsp.start`：
+For Neovim 0.10, start the server with `vim.lsp.start`.
 
 ```lua
 vim.api.nvim_create_autocmd("FileType", {
   pattern = "java",
   callback = function(args)
     vim.lsp.start({
-      name = "java-analyzer",
+      name = "java_analyzer",
       cmd = { "java-analyzer" },
       root_dir = vim.fs.root(args.buf, { "pom.xml", "settings.gradle", "build.gradle", ".git" }),
     })
@@ -101,13 +104,13 @@ language-servers = ["java-analyzer"]
 roots = ["java-analyzer.toml", "settings.gradle", "settings.gradle.kts", "pom.xml", "build.gradle"]
 ```
 
-`hx --health java` 可以确认服务器是否被找到。
+Run `hx --health java` to check that Helix can find the server.
 
 ## Zed
 
-Zed 里语言服务器由扩展注册，不能只靠设置文件接入一个全新的服务器。
-本仓库不包含 Zed 扩展；需要在 Zed 里使用时，写一个最小的扩展，在
-`language_server_command` 里返回 `java-analyzer` 的路径，然后在 `settings.json` 里启用它：
+Register the server in a Zed extension's `extension.toml` and have
+`language_server_command` return the `java-analyzer` executable. Then enable it in
+`settings.json`. See the [Zed language extension guide](https://zed.dev/docs/extensions/languages#language-servers).
 
 ```json
 {
@@ -124,23 +127,43 @@ Zed 里语言服务器由扩展注册，不能只靠设置文件接入一个全�
 }
 ```
 
-## Spring Boot 配置文件
+## Claude Code
 
-服务器也能处理 `application*.properties` / `application*.yml` / `application*.yaml`
-（以及 `bootstrap*`）：补全键（properties 里是完整的点分键，YAML 里是当前缩进层次下的下一段，
-选中后带上 `key: ` 或换行缩进）和值（布尔、枚举、元数据里的提示值），悬停显示类型、默认值和说明，
-跳转到绑定它的 `@ConfigurationProperties` 字段（依赖库里的配置项跳到声明它的类），
-并对已弃用的键、已知分组下不存在的键给出警告（完全自定义的键不报）。
+The repository root is a Claude Code plugin marketplace. The plugin in
+[editors/claude-code](../editors/claude-code) registers the language server. Make
+`java-analyzer` available on `PATH` before installing it.
 
-已知的键来自依赖 jar 和构建输出（`target/classes`、`build/...`）里的
-`META-INF/spring-configuration-metadata.json`、手写的 `additional-spring-configuration-metadata.json`，
-以及工作区里 `@ConfigurationProperties` 标注的类。
+```sh
+claude plugin marketplace add l0ng-ai/java-analyzer
+claude plugin install java-analyzer@java-analyzer
+```
 
-要用上这些功能，编辑器需要把这些文件也交给 java-analyzer。服务器只分析 Spring 配置文件，
-其他 YAML / properties 文件即使被交过来也会被忽略，所以按文件类型整体挂上也没有副作用。
+Claude receives diagnostics after editing Java files and can use its `LSP` tool for
+definitions and references. Diagnostics and navigation results depend on project import
+finishing. Disable other Java LSP plugins, such as `jdtls-lsp`, to avoid duplicate responses.
 
-Neovim：在 `filetypes` 里加上 `yaml` 和 `jproperties`，并用 `root_dir` 只在
-`application*` / `bootstrap*` 文件上启动（其他 YAML 文件不挂这个服务器）：
+To set options, copy `editors/claude-code`, add `initializationOptions` in the copy's
+`.lsp.json` and load it with `claude --plugin-dir <directory>`. Use nested objects such as
+`{ "gradle": { "enabled": false } }` for server settings.
+
+## Spring Boot configuration files
+
+The server handles `application*.properties`, `application*.yml`, `application*.yaml`
+and their `bootstrap*` equivalents. Completion offers full dotted keys in properties
+files and the next key segment at the current YAML indent, with the separator and
+indentation to insert. Value completions include booleans, enum constants and metadata
+hints. Hover shows the type, default and documentation. Go to definition opens the
+corresponding `@ConfigurationProperties` field or the library class declaring the
+property. Diagnostics flag deprecated keys and unknown keys in known groups.
+
+Known keys come from `@ConfigurationProperties` in workspace sources and from
+`META-INF/spring-configuration-metadata.json` and
+`META-INF/additional-spring-configuration-metadata.json` in dependencies and build output.
+The editor must send these files to java-analyzer. The server filters unrelated YAML
+and properties files.
+
+In Neovim, add the `yaml` and `jproperties` file types and use `root_dir` to restrict
+activation to the intended files.
 
 ```lua
 -- ~/.config/nvim/lsp/java_analyzer.lua
@@ -158,8 +181,8 @@ return {
 }
 ```
 
-Helix：给 `yaml` 和 `properties`（Helix 内置的 Java properties 语言名）加上这个服务器。
-Helix 不能按文件名挑选语言服务器，YAML 文件会和原有的 YAML 服务器一起挂上 java-analyzer：
+In Helix, add the server to the `yaml` and `properties` languages. Helix attaches servers
+by language, so you can keep the existing YAML server in the list.
 
 ```toml
 # ~/.config/helix/languages.toml
@@ -172,8 +195,8 @@ name = "properties"
 language-servers = ["java-analyzer"]
 ```
 
-Zed：在 `settings.json` 里给 YAML 和 Java Properties 语言加上这个服务器
-（扩展需要在 `language_servers` 里声明这两种语言）：
+In Zed, declare YAML and Java Properties in the extension's `language_servers` entry
+and configure those languages in `settings.json`.
 
 ```json
 {
@@ -184,40 +207,76 @@ Zed：在 `settings.json` 里给 YAML 和 Java Properties 语言加上这个服�
 }
 ```
 
-## 修改签名
+## Change signature
 
-直接在编辑器里改方法或构造器的声明（增删、重排、改名形参，改形参类型、方法名或返回类型），
-然后在声明上打开代码操作，选"Update usages to the new signature"（中文界面为"按新签名更新用法"）：
-调用处、覆写链上的其它声明、方法引用和 `@param` 一起改过来。服务器记得的旧签名是这个声明在
-第一次被改动之前的样子，中间存盘、格式化、改别处的代码都不影响；改完用法之后客户端会执行
-`java-analyzer.acceptSignature` 命令（随代码操作一起下发，各编辑器自动执行），旧签名就此作废。
-不能安全完成时（要删掉的实参有副作用、方法引用和新的形参对不上等），支持 `disabled` 的客户端
-会把这个操作显示成不可用并给出原因和位置。
+Edit a method or constructor declaration in place and choose **Update usages to the new
+signature** in the code actions on the declaration. The refactoring handles parameter
+changes, edits to the name or return type, and updates to callers, the override chain,
+compatible method references and Javadoc. The server tracks the original signature
+through saves, formatting and unrelated edits. Upon applying the refactoring, the client
+runs the accompanying `java-analyzer.acceptSignature` command to clear that state.
+Clients supporting disabled code actions display the reason and location when an edit
+is unsafe, for example when it would remove an argument with side effects.
 
-## 保存时整理代码
+## Source actions on save
 
-服务器提供两个 source 类代码操作，可以在保存时自动执行：
+`source.organizeImports` removes unused imports, sorts them and adds unambiguous missing
+imports. `source.fixAll` applies behavior-preserving fixes, such as simplifying redundant
+calls, avoiding unnecessary boxing, using a diamond or removing unused labels.
 
-- `source.organizeImports`：整理 import（删掉没用到的、排序、补上缺少的）；
-- `source.fixAll`：一次应用文件里所有不改变行为的修复，包括多余的写法（`int a[]`、多余的
-  `toString()` / `new String(...)` / `String.valueOf(...)`）、可以简化的 Stream / 集合调用、
-  不必要的装箱拆箱、可以用 `<>` 的类型实参、可以改成模式变量的强制转换、没用到的标签等。
-  会改变行为的修复（比如给没抛出的异常补上 `throw`）不会自动应用。
+In VS Code, enable these actions with `editor.codeActionsOnSave`.
+See [VS Code's save action settings](https://code.visualstudio.com/updates/v1_85#_code-actions-on-save-and-auto).
 
-Neovim：
+```json
+{
+  "[java]": {
+    "editor.codeActionsOnSave": {
+      "source.organizeImports": "explicit",
+      "source.fixAll": "explicit"
+    }
+  }
+}
+```
+
+In Neovim, a save hook must wait for the code actions and any resolution requests before
+the buffer is written. The example below requests each action from java-analyzer in turn.
+See the [Neovim LSP reference](https://neovim.io/doc/user/lsp.html).
 
 ```lua
-vim.api.nvim_create_autocmd('BufWritePre', {
-  pattern = '*.java',
-  callback = function()
-    for _, kind in ipairs({ 'source.organizeImports', 'source.fixAll' }) do
-      vim.lsp.buf.code_action({ context = { only = { kind } }, apply = true })
+vim.api.nvim_create_autocmd("BufWritePre", {
+  pattern = "*.java",
+  callback = function(event)
+    local clients = vim.lsp.get_clients({ bufnr = event.buf, name = "java_analyzer" })
+    local client = clients[1]
+    if not client then
+      return
+    end
+    for _, kind in ipairs({ "source.organizeImports", "source.fixAll" }) do
+      local params = {
+        textDocument = vim.lsp.util.make_text_document_params(event.buf),
+        range = {
+          start = { line = 0, character = 0 },
+          ["end"] = { line = 0, character = 0 },
+        },
+        context = { diagnostics = {}, only = { kind } },
+      }
+      local response = client:request_sync("textDocument/codeAction", params, 2000, event.buf)
+      for _, action in ipairs((response and response.result) or {}) do
+        if action.data and not action.edit then
+          local resolved = client:request_sync("codeAction/resolve", action, 2000, event.buf)
+          action = (resolved and resolved.result) or action
+        end
+        if action.edit then
+          vim.lsp.util.apply_workspace_edit(action.edit, client.offset_encoding)
+        end
+      end
     end
   end,
 })
 ```
 
-Zed（`settings.json`）：
+In Zed, set `code_actions_on_format` and enable format on save if you want the actions
+to run on save.
 
 ```json
 {
@@ -229,84 +288,95 @@ Zed（`settings.json`）：
 }
 ```
 
-## 扩展请求
+## Extension requests
 
-LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experimental` 里以方法名为键
-（值为 `true`）声明支持哪些，客户端可以据此探测。
+The server advertises custom requests as method-name keys with the value `true` in
+`initialize` response `capabilities.experimental`.
 
 ### `java-analyzer/classFile`
 
-按 class 文件的位置或类名找到可以打开的源码文件，用于调试栈帧、异常堆栈里的链接、从 jar
-浏览器打开类等只知道 class 文件的场景。参数是下面两种形式之一：
+Find a source file to open given a binary class name or class file location. This is
+useful for stack frames, stack trace links and jar browsers.
 
 ```jsonc
-// class 文件所在的容器（路径或 file: URI）和条目名
+// Container path or file URI and class entry name
 { "archive": "/home/u/.m2/.../guava-33.jar", "entry": "com/google/common/collect/ImmutableList.class" }
-// 类的二进制名
+// Binary class name
 { "binaryName": "java.util.ArrayList$Itr" }
 ```
 
-结果是 `{ "uri": "file:///..." }`，找不到时为 `null`。
+The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be found.
 
-- 依赖库和 JDK 的类和跳转定义一样物化成缓存目录下的文件：有源码包（sources jar、JDK 的
-  `src.zip`）时解压源码，否则生成桩代码；没有源码包的 jar 会在后台下载 sources jar，下载好后
-  桩文件就地换成源码（受 `downloadSources`、`decompiler` 配置控制）。
-- 工作区里的类返回它的源文件。`archive` 是某个模块的编译输出目录（`target/classes`、
-  `build/classes/java/main` 等）时，多个模块里有同名类的情况下取这个模块的那一份。
-- 内部类、匿名类、局部类（`Outer$Inner`、`Outer$1`）对应外层类所在的文件；多版本 jar 的
-  `META-INF/versions/N/` 前缀、jmod 的 `classes/` 前缀、JDK 运行时镜像（`lib/modules`）条目
-  开头的模块名都会去掉。
-- 工程还在导入时，请求等导入完成再回答；可以用 `$/cancelRequest` 取消。
+- Library and JDK files are materialized in the cache, just as for Go to Definition.
+  The server extracts sources when available or generates a stub. When a download
+  succeeds the stub is replaced in place. See `downloadSources` and `decompiler` in
+  [Configuration](configuration.md).
+- Workspace classes resolve to their source files. An `archive` that names a module's
+  output directory, such as `target/classes` or `build/classes/java/main`, selects that
+  module's copy of any duplicate class.
+- Nested, local and anonymous classes map to the outermost source file. The request
+  accepts archive entry prefixes for multi-release jars (`META-INF/versions/N/`), jmods
+  (`classes/`) and JDK images (the module name).
+- Requests wait for project import when required and can be canceled with `$/cancelRequest`.
 
 ### `java-analyzer/sourceOrigin`
 
-反过来，由跳转定义、`classFile` 等打开的依赖库 / JDK 缓存文件查它的来源，用于在库列表里定位当前文件、
-在标签页上显示来自哪个 jar。参数是 `{ "uri": "file:///..." }`，结果：
+Find the archive that provided a materialized library or JDK source file. Editors can use
+this to show the owning jar in a tab or select it in a library view. The parameter is
+`{ "uri": "file:///..." }`.
 
 ```jsonc
-// 从源码包解压出来的源码
+// Source extracted from an archive
 {
   "archive": "file:///usr/lib/jvm/jdk-21/lib/src.zip",
   "entry": "java.base/java/util/ArrayList.java",
   "binaryArchive": "file:///usr/lib/jvm/jdk-21/lib/modules",
   "decompiled": false
 }
-// 没有源码时生成的桩代码：来源是类文件
+// Stub generated from a class file
 { "archive": "file:///home/u/.m2/.../demo-1.0.jar", "entry": "org/demo/Bar.class", "decompiled": true }
 ```
 
-- `archive` 是文件内容所在的归档：源码包里的条目带着它在包里的完整路径（JDK 9+ 的 `src.zip` 带模块目录），
-  桩代码对应类所在的 jar（或类目录）里最外层类的 `.class`；`binaryArchive` 只在 `archive` 是源码包时给出
-  （JDK 的类是 `lib/modules`，工程的语言级别低于 JDK 版本时是 `lib/ct.sym`）。
-- 桩文件在下载到源码包后就地换成源码，之后查到的就是源码包。
-- 来源记在缓存目录里，服务器重启后恢复的标签页也能查到；工程里的文件和其他文件返回 `null`。
+`archive` identifies the container and `entry` gives the path inside it. For a source file,
+`entry` includes the full archive path, including the module directory in JDK 9+ source
+archives. `binaryArchive` identifies the corresponding binary container, such as
+`lib/modules` or `lib/ct.sym` for earlier platform APIs. For a generated stub, `archive`
+and `entry` identify the outermost class file and `decompiled` is `true`.
+
+If a download replaces a stub, subsequent requests report the source archive. Origin data
+is persisted in the cache and survives a server restart. Workspace files and files with
+no recorded origin return `null`.
 
 ### `java-analyzer/attachSources`
 
-给依赖库的 jar 挂上源码包，用于编辑器里「下载源码」「选择源码」之后让服务器用上它：
+Attach a sources jar or zip to a binary archive after a user chooses or downloads it.
 
 ```jsonc
-// 参数：jar（路径或 file: URI）；sources 是用户选的源码包（sources jar 或 zip，名字不限）
+// Parameters: binary jar and selected sources archive, as paths or file URIs
 { "archive": "file:///home/u/.m2/.../demo-1.0.jar", "sources": "file:///home/u/Downloads/demo-src.zip" }
-// 结果
+// Result
 { "attached": true, "sources": "file:///home/u/Downloads/demo-src.zip" }
 ```
 
-- 不给 `sources` 时在本地找：jar 同目录下的 `<名字>-sources.jar`（Maven 本地仓库），或 Gradle 缓存里
-  同一版本的另一个哈希目录下的；找不到时 `attached` 为 `false`，不会去下载。
-- 挂上后，已经生成的桩文件就地换成源码（打开着的编辑器会收到文件变化），之后的跳转、`classFile`
-  打开源码，悬停的文档和参数名也随之更新；已有源码包时换成这一个。
-- 挂上的源码包在工程重新导入后保留，服务器重启后不保留。
+With `sources` omitted, the server looks for a local sibling `<name>-sources.jar` in
+Maven's repository or a source archive in the same Gradle cache version under another
+hash directory. If none is found, it returns `attached: false`. The request itself
+does not trigger a download.
+
+Existing stubs are replaced in place on attachment. Future navigation and `classFile`
+open the sources, and hover documentation and parameter names update. An explicit
+attachment replaces the previous one and survives project reimport within the same
+server session.
 
 ### `java-analyzer/projectClasspath`
 
-模块运行或测试时的类路径和 JDK，用来拼 `java` 命令运行主类或测试。结果和调试器 `launch`
-不给 `classPaths` 时算出来的一样。
+Get a module's runtime or test class path and JDK to launch an application or tests.
+The debug adapter uses this project model when explicit paths are omitted.
 
 ```jsonc
-// 参数
+// Parameters
 { "uri": "file:///.../app/src/main/java/com/foo/App.java", "scope": "runtime" }
-// 结果
+// Result
 {
   "module": "app",
   "projectRoot": "/abs/app",
@@ -322,50 +392,54 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 }
 ```
 
-- `uri`：源文件，或者模块里的任意路径（模块目录本身也行），按所属的模块算。
-- `scope`：`runtime` 或 `test`。不写时看文件在不在测试源码根里。`test` 时测试输出目录排在
-  最前，并带上 test scope 的依赖；两种都带 provided scope 的依赖（从编辑器启动时没有容器
-  替它提供，和 `mvn spring-boot:run` 一样）。和 Maven 一样，依赖模块自己的 test、provided scope
-  依赖不传递。
-- `classPaths`：模块自己的输出目录、它（传递）依赖的模块的输出目录、依赖库的 jar，按这个顺序。
-  同一个构件（`groupId:artifactId` 和 classifier 相同）只出现一次，取模块自己仲裁出的版本；
-  工作区模块的 jar 在这个模块的输出目录已经列出时不再出现。
-  磁盘上还不存在的输出目录不列出：服务器不负责构建，运行前先编译。
-- `outputDirs`：模块自己的编译输出目录，按工程模型给出，不一定已经存在。
-- `modulePaths`：目前总是空的。
-- `jdkHome`：工程用的 JDK（`jdkHome` 设置、`java-analyzer.toml` 或自动发现的，见
-  [JDK 的选择](configuration.md#jdk-的选择)）；找不到时为 `null`。`jdkVersion` 是它的特性版本号。
-- `jdkWarning`：JDK 版本低于模块的语言级别（`test` 时看测试代码的级别）时的提示文字，
-  客户端可以展示给用户；没有问题时为 `null`。
-- `encoding`：模块的源文件编码，按构建文件里写的原样给出：Maven 取编译器插件的 `<encoding>`，
-  没有时取（可以继承自父 POM 的）`project.build.sourceEncoding` 属性；Gradle 取
-  `compileJava.options.encoding`。没有设置时为 `null`。拼 `java` 命令时可以据此加
-  `-Dfile.encoding=<encoding>`，调试器 `launch` 就是这样做的。
-- 工程还在导入时，请求等导入完成再回复，可以用 `$/cancelRequest` 取消。路径不属于任何模块时
-  返回错误 `RequestFailed`。
-- Gradle 工程的依赖取自编译类路径，只在 `runtimeOnly` 里声明的依赖不在其中。
+- `uri` can identify a source file or another path inside the module, including the
+  module directory. A path outside the project returns `RequestFailed`.
+- `scope` is `runtime` or `test`. When omitted, the source root determines the scope.
+  Test requests put test outputs first and include test-scoped dependencies. Both scopes
+  include the module's provided dependencies for launches outside a container.
+  Test and provided dependencies of Maven dependency modules do not propagate.
+- `classPaths` lists existing output directories for the module and its dependencies,
+  then dependency jars. The chosen version for each Maven group, artifact and classifier
+  appears once. A workspace module's output directory takes precedence over its jar.
+  Build the project first so the output directories exist.
+- `outputDirs` lists the module's output paths from the project model, including paths
+  that do not exist yet. `modulePaths` is currently empty.
+- `jdkHome` and `jdkVersion` come from the [selected JDK](configuration.md#jdk-selection).
+  They are `null` when a JDK is unavailable. `jdkWarning` reports an older JDK than the
+  requested language level and is otherwise `null`.
+- `encoding` is the declared source-file encoding, or `null`. Maven uses the compiler
+  plugin's `<encoding>` or the potentially inherited `project.build.sourceEncoding`.
+  Gradle uses `compileJava.options.encoding`. The debug adapter uses this value as
+  `-Dfile.encoding=<encoding>` if the client leaves that VM argument unset.
+- Requests wait for project import and can be canceled with `$/cancelRequest`.
+- Gradle dependency jars come from the compile class path. Dependencies declared only as
+  `runtimeOnly` are omitted.
 
 ### `java-analyzer/springBeanMarkers`
 
-一个已打开的 Java 文件里全部 Spring 注入关系，两个方向一次给出，供编辑器在行侧画图标：
-注入点（字段、形参）跳到它收到的 Bean，Bean 定义（类、`@Bean` 方法）跳到收到它的注入点。
-配对规则和注入点上的跳转到实现、Bean 上的查找引用相同，只是不用每个位置各发一次请求。
+Return both directions of Spring bean injection for an open Java file. An injection
+point points to its beans with `toBean`. A bean class or factory method points to
+its injection points with `toInjectionPoint`. The pairing rules are the same as for
+Go to Implementation on injection points and Find References on beans.
 
 ```jsonc
-// 参数
+// Parameters
 { "textDocument": { "uri": "file:///.../OwnerController.java" } }
-// 结果
+// Result
 {
   "markers": [
     {
       "range": { "start": { "line": 9, "character": 52 }, "end": { "line": 9, "character": 57 } },
       "name": "clock",
-      "direction": "toBean",            // 或 "toInjectionPoint"
+      "direction": "toBean",            // or "toInjectionPoint"
       "targets": [
         {
-          "location": { "uri": "file:///.../AppConfig.java", "range": { ... } },
+          "location": {
+            "uri": "file:///.../AppConfig.java",
+            "range": { "start": { "line": 6, "character": 10 }, "end": { "line": 6, "character": 15 } }
+          },
           "label": "clock · AppConfig.clock()",
-          "resolution": "resolved"      // 或 "candidate"
+          "resolution": "resolved"      // or "candidate"
         }
       ]
     }
@@ -373,36 +447,152 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 }
 ```
 
-- `range` 是本文件里字段名、形参名、类名或 `@Bean` 方法名的范围；目标的 `range` 是对方的名字。
-  位置用协商的编码。标记按 `range`、方向排序，目标按 URI 和范围排序；没有目标的标记不列出，
-  `markers` 为空表示这个文件没有注入关系。
-- `resolution`：单值注入点只配到一个 Bean（含 `@Qualifier`、`@Primary`、按名字决出的）、
-  以及 `List` / `Map` 等集合注入的每个成员是 `resolved`；单值注入点仍有多个可选 Bean 时每条都是
-  `candidate`。同一条关系两个方向的值相同。只看工作区里的定义：profile、条件装配和依赖库里
-  自动配置的 Bean 不在其中。
-- 构造器把形参赋给的字段（`this.clock = clock`）也是 `toBean` 标记；Bean 的
-  `toInjectionPoint` 只列形参。
-- 工程还在导入时，请求等导入完成再回答；可以用 `$/cancelRequest` 取消，执行中遇到新的编辑
-  回复 `ContentModified`。
+- A marker's `range` covers its field, parameter, class or method name. A target's
+  location covers the corresponding name. Positions use the negotiated encoding.
+  Markers sort by range and direction, targets by URI and range. Empty results use
+  an empty `markers` array.
+- `resolution` is `resolved` for unambiguous injection and all members of a collection
+  injection. If a single-value injection still has several matching beans, each is
+  a `candidate`. The value is the same in both directions. This matching considers
+  workspace definitions and omits profiles, conditional activation and library
+  auto-configuration.
+- A field assigned from an injected constructor parameter can also have a `toBean`
+  marker. The bean's reverse marker lists the constructor parameter only.
+- Requests wait for project import and support `$/cancelRequest`. A workspace change
+  that interrupts a request produces `ContentModified`.
 
-别的文件改了（例如另一个类的 `@Qualifier`）也会改变已打开文件的标记。客户端在 `initialize`
-的 `capabilities.experimental` 里声明 `"java-analyzer/springBeanMarkersChanged": true` 时，
-服务器应用了 Java 文件或构建文件的修改、以及导入完成之后发送通知
-`java-analyzer/springBeanMarkersChanged`（参数为空对象），客户端据此重新请求可见文件的标记。
-通知会合并：第一次修改之后约 300 毫秒才发，这期间的修改只算一次，连续输入时最多每 300 毫秒一次。
-没有声明的客户端不会收到它。
+To refresh visible files after a Java or build-file edit or after project import, declare
+`"java-analyzer/springBeanMarkersChanged": true` in the client's
+`initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springBeanMarkersChanged` with an empty object. Updates within about
+300 milliseconds are batched into one notification.
 
-### `java-analyzer/extractInterfaceInfo` / `java-analyzer/extractInterface`
+### `java-analyzer/springAopMarkers`
 
-给有对话框的客户端分两步做提取接口。两个请求都在 `capabilities.experimental` 里声明；
-服务器不保存状态，`extractInterface` 用当前文档内容重新计算，不依赖 Info 是否被调用过。
-
-`Info` 的参数和结果：
+Return Spring AOP markers for an open Java file. An advised method points to its advice
+with `toAdvice`, and an advice method points to the methods it advises with `toAdvised`.
+Both directions use the same pointcut matching rules.
 
 ```jsonc
-// 参数：光标放在顶层类、枚举或记录的名字上
+// Parameters
+{ "textDocument": { "uri": "file:///.../Checkout.java" } }
+// Result
+{
+  "markers": [
+    {
+      "range": { "start": { "line": 4, "character": 18 }, "end": { "line": 4, "character": 26 } },
+      "name": "checkout",
+      "direction": "toAdvice",          // or "toAdvised"
+      "targetCount": 1,                 // Number of distinct targets, always positive
+      "targets": [                      // Inline for toAdvice; empty for toAdvised
+        {
+          "location": { "uri": "file:///.../AuditAspect.java", "range": { "start": { "line": 12, "character": 16 }, "end": { "line": 12, "character": 21 } } },
+          "label": "AuditAspect.audit",
+          "adviceKind": "before",       // before | after | afterReturning | afterThrowing | around
+          "order": 1                    // Spring order, or null if unknown
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `range` covers the declaring method name, and target ranges cover the corresponding
+  names. Positions use the negotiated encoding. Markers sort by range and direction.
+  `toAdvice` targets sort by Spring order, lowest first with unknown order last,
+  then by URI and range. `toAdvised` has an empty `targets` array. Use
+  [springAopAdvised](#java-analyzerspringaopadvised) to fetch those targets on demand.
+  `targetCount` counts distinct methods and is always positive. When there are no
+  matches, the server omits the marker.
+- Aspects are concrete bean classes directly annotated with `@Aspect`. They can be
+  registered by a stereotype or by a `@Bean` method's declared return type. The first
+  AspectJ annotation on each method wins in the order used by Spring
+  (`@Pointcut`, `@Around`, `@Before`, `@After`, `@AfterReturning`, `@AfterThrowing`).
+  `@Pointcut` declares a reusable pointcut. A method that is both advice and advised
+  can have one marker in each direction.
+- Pointcut text comes from `value`, with the first nonempty `pointcut` attribute taking
+  precedence for `@AfterReturning` and `@AfterThrowing`. The text must be a string
+  literal or a concatenation of literals. The `returning` and `throwing` bindings
+  do not affect matching. Named pointcuts can be referenced as `Type.name()` or with
+  a fully qualified type.
+- Unqualified types, including patterns such as `*Service`, are looked up in the
+  pointcut's package and `java.lang`. Imports do not participate. `*` matches any type.
+  If a non-wildcard type in `@annotation` or `@within` cannot be resolved, the advice
+  does not produce markers.
+- `adviceKind` and `order` describe an advice target and are `null` for advised
+  method targets. For aspects implementing `org.springframework.core.Ordered`,
+  `getOrder()` is read if its body is a single return of a constant. Otherwise an
+  aspect that does not implement `Ordered` can supply a constant `@Order` on the
+  class. Unknown values are `null`.
+- Requests wait for project import and support `$/cancelRequest`. A workspace change
+  that interrupts a request produces `ContentModified`.
+
+For refreshes, declare `"java-analyzer/springAopMarkersChanged": true` in the client's
+`initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springAopMarkersChanged` with an empty object after Java or build-file
+changes or project import. Refresh visible files on receipt. The server batches updates
+within about 300 milliseconds.
+
+Supported pointcut expressions include `execution`, `within`, `@annotation`, `@within`,
+named pointcut references, `&&`, `||`, `!` and parentheses. Parameter and return type
+patterns allow arrays and varargs, including multiple array dimensions. Annotation
+designators examine directly declared annotations. `execution` requires the specified
+modifiers and matches the erased return type. It accepts a `throws` clause syntactically
+without using it for matching. For `com.x..*(..)`, the declaring type pattern is
+`com.x..*`.
+
+Join points are concrete, proxyable instance methods on workspace bean classes other
+than the aspects themselves. Static, private, final and abstract methods, constructors
+and static initializers are excluded. Interface-to-implementation dispatch is outside
+this model, so to match an implementation use `CacheService+` or its concrete type in
+place of `CacheService` in `execution(* app.CacheService.get(..))`. Named pointcuts are
+looked up in their declaring type, without an inheritance search. XML `<aop:config>`,
+introductions such as `@DeclareParents`, `bean(...)`, runtime designators (`args`,
+`target`, `this`), Kotlin aspects, profiles, conditional activation and library classes
+are outside this analysis. An unsupported designator makes the advice yield no markers.
+
+### `java-analyzer/springAopAdvised`
+
+Fetch the targets of a `toAdvised` marker when the user opens it. Send the marker's
+`range.start` as `position`, using the negotiated position encoding.
+
+```jsonc
+// Parameters
+{
+  "textDocument": { "uri": "file:///.../AuditAspect.java" },
+  "position": { "line": 12, "character": 16 }
+}
+// Result
+{
+  "targets": [
+    {
+      "location": {
+        "uri": "file:///.../OrderService.java",
+        "range": { "start": { "line": 8, "character": 16 }, "end": { "line": 8, "character": 21 } }
+      },
+      "label": "OrderService.place",
+      "adviceKind": null,
+      "order": null
+    }
+  ]
+}
+```
+
+Targets are sorted and deduplicated by URI and range. Their `adviceKind` and `order`
+are always `null`. The target count matches the corresponding marker. If the position
+does not identify an advice method name in the open file, the response is empty.
+The request has the same import, cancellation and content modification behavior as
+`springAopMarkers`.
+
+### `java-analyzer/extractInterfaceInfo` and `java-analyzer/extractInterface`
+
+Clients with refactoring dialogs can use these requests to inspect candidates and compute
+an edit. Each request uses the current document independently.
+
+```jsonc
+// Parameters: position on a top-level class, enum or record name
 { "textDocument": { "uri": "file:///w/src/app/MainImpl.java" }, "position": { "line": 1, "character": 16 } }
-// 结果：建议的接口名、可以提取的方法（handleIdentifier 是方法名加形参类型，原样传回）、可以放置接口的包
+// Result: suggested name, extractable members and available packages
 {
   "interfaceName": "Main",
   "members": [{ "name": "hello", "typeName": "void", "parameters": [], "handleIdentifier": "hello()" }],
@@ -410,8 +600,10 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 }
 ```
 
-`Edit` 的参数是上面的光标加上 `name`、`package` 和选中的 `members`（空数组表示全部）。`package`
-可以省略，表示类所在的包；目前接口只能放在这个包里，传别的包会得到一个 error：
+Send the same position to `extractInterface` along with `name`, optional `package`,
+and the selected `members` as the returned handle identifiers. An empty member list
+selects all supported members. The interface is created in the class's package, which
+is also the default. Requests for another package return a problem with severity `error`.
 
 ```jsonc
 {
@@ -423,29 +615,26 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 }
 ```
 
-结果里的 `edit` 是普通的 LSP `WorkspaceEdit`，新接口用 `CreateFile` 加随后的
-`TextDocumentEdit` 表示（客户端需要在 `capabilities.workspace.workspaceEdit.resourceOperations`
-里声明 `create`，没有声明时只返回一个 error）。`problems` 里的 `severity` 是 `error` 或 `warning`，可选的 `location`
-指向冲突代码。只有问题使重构完全不可行时 `edit` 才是 `null`；文档在两步之间被改动时，
-客户端应重新调用 `Edit`。
+The response's `edit` is an LSP `WorkspaceEdit` and uses `CreateFile` followed by
+`TextDocumentEdit` for the interface. The client must advertise the `create` option in
+`capabilities.workspace.workspaceEdit.resourceOperations`. Problems have severity
+`error` or `warning` and may have a `location`. Blocking problems return a null edit.
+The edit request computes the refactoring against the current document.
 
-### `java-analyzer/changeSignatureInfo` / `java-analyzer/changeSignature`
+### `java-analyzer/changeSignatureInfo` and `java-analyzer/changeSignature`
 
-给有对话框的客户端分两步修改方法或构造器的签名。两个请求都在 `capabilities.experimental`
-里声明；服务器不保存状态，`changeSignature` 用当前文档内容重新计算，不依赖 Info 是否
-被调用过。
-
-`Info` 的参数和结果：
+Use the information request to populate a method or constructor refactoring dialog. The
+edit request works independently of the information request.
 
 ```jsonc
-// 参数：光标放在方法或构造器的声明上（方法体里不算）
+// Parameters: position on the method or constructor header
 { "textDocument": { "uri": "file:///w/src/app/Shape.java" }, "position": { "line": 4, "character": 18 } }
-// 结果：对话框要显示的当前签名；光标不在声明上时为 null
+// Result: current signature, or null outside a declaration header
 {
   "isConstructor": false,
   "modifier": "public",              // public | protected | private | ""
-  "returnType": "void",              // 构造器为空
-  "methodName": "scale",             // 构造器是类名
+  "returnType": "void",              // Empty for constructors
+  "methodName": "scale",             // Class name for constructors
   "parameters": [
     { "name": "label", "type": "String" },
     { "name": "args", "type": "Object..." }
@@ -454,8 +643,9 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 }
 ```
 
-`Edit` 的参数是上面的光标加上新的签名。`defaultValue` 只对对话框新增的形参发送；已有的
-形参不传。服务器先按名字、再按位置把请求里的形参对应到当前声明上，所以 Edit 是幂等的：
+Send the position and new signature to `changeSignature`. Include `defaultValue` only
+on newly added parameters. The server matches existing parameters by name and then
+position.
 
 ```jsonc
 {
@@ -473,23 +663,25 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 }
 ```
 
-结果里的 `edit` 是普通的 LSP `WorkspaceEdit`；`problems` 的格式和 Extract Interface 相同。
-新增形参在调用处优先用 `defaultValue`，没有时用作用域里同名且类型相容的变量，最后用类型的
-默认值（`null`、`0`、`false` …）。重构会一起改覆写链上的声明、调用处（包括 `super(...)` /
-`this(...)`、`new`、枚举常量的实参）、子类构造器里隐式的 `super()`、实现函数式接口方法的
-lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方法不再是泛型时，调用处的显式
-类型实参一并去掉。
+The response contains an LSP `WorkspaceEdit` and problems in the Extract Interface
+format. A new parameter at a call site receives the supplied `defaultValue`, an in-scope
+variable of the same name and a compatible type, or the language default such as
+`null`, `0` or `false`, in that order. The edit updates the override chain, calls including
+`super(...)`, `this(...)` and `new`, enum constant arguments, implicit `super()` calls
+in declared constructors, affected lambdas, and Javadoc `@param` and link references.
+When a method becomes non-generic, explicit type arguments are removed at call sites.
 
-以下情况只返回 error，不返回编辑：删除的实参有副作用、调换顺序会改变副作用的先后、方法引用
-和新的形参列表对不上、方法仍是泛型但类型形参个数变了、子类没有声明构造器因而无法给隐式的
-`super()` 补实参。增加受检异常时声明会更新，但调用处需要手动加 `throws` 或 `try`。
+The server returns only errors if the edit would drop an argument with side effects or
+reorder side effects, invalidate a method reference, leave explicit type arguments
+incompatible with a still-generic method, or require arguments for an implicit
+`super()` in a subclass that declares no constructor. After adding a checked exception,
+update callers with `try` or `throws` as needed.
 
-### `java-analyzer/pullUpInfo` / `pullUp` 和 `pushDownInfo` / `pushDown`
+### `java-analyzer/pullUpInfo`, `java-analyzer/pullUp`, `java-analyzer/pushDownInfo` and `java-analyzer/pushDown`
 
-给有对话框的客户端做 Pull Members Up / Push Members Down。两个方向的 Info/Edit 形状相同，
-都在 `capabilities.experimental` 里声明；服务器不保存状态。
-
-`Info` 的参数是类和成员所在的光标，结果：
+The pull-up and push-down refactorings use the same stateless information and edit
+formats. Send a text document and position on the class or member to the information
+request.
 
 ```jsonc
 {
@@ -505,54 +697,64 @@ lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方
 }
 ```
 
-`selected` 是光标所在的成员；`abstractable` 表示上移时能否在目标里声明为抽象，或下移时能否
-在基类里保留抽象声明。目标只列工作区源码里的类/接口；push down 列直接子类。
+The member at the cursor has `selected: true`. `abstractable` indicates whether pull-up
+can declare the method abstract in the target, or push-down can leave an abstract
+declaration in the base class. Targets come from workspace source. Push-down lists
+direct subclasses.
 
-`Edit` 的参数：
+Send the selected member IDs to the edit request.
 
 ```jsonc
 {
   "textDocument": { "uri": "file:///w/src/app/Dog.java" },
   "position": { "line": 1, "character": 13 },
-  "target": "app.Animal",                 // pullUp；pushDown 省略
+  "target": "app.Animal",                 // For pullUp only
   "members": [{ "id": "method:bark()", "makeAbstract": false }]
 }
 ```
 
-结果里的 `edit` 是普通的 LSP `WorkspaceEdit`，`problems` 的格式和 Extract Interface 相同。
-上移一个会移动方法体的方法时，它用到的本类字段/方法会递归地一起上移；用到中间类的成员时
-返回 error。上移到接口、或者 `makeAbstract` 为 true 时，目标里生成抽象声明，原方法的实现留在
-子类。下移把成员复制到每个直接子类并从基类删除；`makeAbstract` 为 true 时基类保留抽象声明
-并把类改成 abstract。下移后编译不过的用法（通过基类类型的变量访问、基类里剩下的成员使用它）
-各返回一条带 `location` 的 warning，`edit` 照常返回。
+The response uses the same `WorkspaceEdit` and problem format as Extract Interface.
+When pull-up moves a method body it also moves members of the class used by the body,
+recursively. Uses of members from an intermediate class can block the move. Pulling a
+method up to an interface or setting `makeAbstract` leaves its implementation in the
+subclass and adds an abstract declaration to the target. Push-down copies selected
+members into each direct subclass and removes them from the base class. With
+`makeAbstract`, it keeps an abstract declaration and marks the base class abstract.
+Uses that would fail after push-down produce warnings with locations alongside the edit.
 
-### `java-analyzer/moveInfo` / `move`
+### `java-analyzer/moveInfo` and `java-analyzer/move`
 
-给有对话框的客户端做 Move（F6）。两个请求都在 `capabilities.experimental` 里声明；服务器
-不保存状态，`move` 用当前文档内容重新计算，不依赖 Info 是否被调用过。支持类型、静态成员
-和文件到另一个包的移动。
+Clients with a Move (F6) dialog use these requests. Both are declared in
+`capabilities.experimental`; the server is stateless and `move` recomputes against the
+current document, so it does not depend on `moveInfo` having been called. It supports
+moving a type, a static member, or a file to another package.
 
-`Info` 的参数是元素所在的光标（声明或引用处都可以），结果只给出本地能直接给出的目标，
-不枚举工作区：
+Send a position on the element (its declaration or a reference) to `moveInfo`. The
+result contains only destinations the server can derive locally; it does not enumerate
+the workspace.
 
 ```jsonc
 {
   "kind": "type",                 // type | staticMember
-  "label": "app.Dog",             // 类型用全限定名；静态方法用 app.Dog.bark(int)
-  "topLevel": true,               // 文件的主顶层类型（与文件同名或唯一的顶层类型）为 true；
-                                  // 次顶层类型、嵌套类型和静态成员为 false
+  "label": "app.Dog",             // Qualified name for a type; app.Dog.bark(int) for a member
+  "topLevel": true,               // The file's primary top-level type; false for secondary/nested types and members
   "destinations": [
     { "kind": "newFile", "id": "newFile", "name": "Dog" }
   ]
 }
 ```
 
-类型的 `newFile` 建议：当移动的类型已经是文件里唯一的顶层类型且文件名和它相同时不给出。
-静态成员的 `destinations` 总是空数组；Info 仍返回结果。类目标由客户端用 `workspace/symbol`
-搜索后填入类的全限定名；包目标是用户输入的点分包名（可以是还不存在的包）。Info 不返回
-`class` 或 `package` 条目。客户端用 `topLevel` 决定是否提供“移到包”。
+A type gets a `newFile` destination unless it is already the file's only top-level type
+with its own file name. A static member's `destinations` is always empty; `moveInfo`
+still returns a result. The client fills a class destination by searching with
+`workspace/symbol` and sends the qualified class name. A package destination is a
+dotted package name typed by the user, which may not exist yet. `moveInfo` never returns
+`class` or `package` entries. The client uses `topLevel` to decide whether to offer
+"Move to Package"; it is true only for the file's primary top-level type, the one named
+after the file or the only top-level type in it.
 
-`Edit` 的参数是光标、元素种类（必填，作为检查）和选中的目标：
+Send the position, the element kind (required as a check) and the selected destination
+to `move`:
 
 ```jsonc
 {
@@ -563,127 +765,188 @@ lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方
 }
 ```
 
-目标种类：`class`（`id` 是类的全限定名，`name` 为空）、`package`（`id` 是点分包名，空串是
-默认包，`name` 为空）、`newFile`（`id` 是 `newFile`，`name` 是新文件名，不含 `.java`）。
-`kind` 必须和光标处的元素一致，否则返回 error（例如光标处已经不是类型）。`newFile` 的
-`name` 必须是合法的 Java 标识符，且不能和同包的类或同目录的文件重名；改名时类型不能是
-public、也不能被包外的引用使用，声明保持包私有。移到另一个类时类型作为嵌套类型、
-静态成员作为静态成员加入目标；移动到自己或后代、枚举/注解、泛型目标、名字冲突等被拒绝。
+Destination kinds are `class` (`id` is the qualified class name, `name` is empty),
+`package` (`id` is the dotted package name, empty for the default package, `name` is
+empty) and `newFile` (`id` is `newFile`, `name` is the new file name without `.java`).
+`kind` must match the element at the caret, otherwise the response is an error. A
+`newFile` name must be a valid Java identifier and must not collide with a type in the
+package or a file in the directory; when the file is renamed, the type must not be
+public or used from another package, and the declaration stays package-private. Moving
+a type into another class adds it as a nested type, and a static member as a static
+member. Moving a type to itself or a descendant, an enum or annotation, a generic
+destination, or a destination with a name conflict is refused.
 
-结果里的 `edit` 是普通的 LSP `WorkspaceEdit`，`problems` 的格式和 Extract Interface 相同。
-移到包复用移动文件的逻辑：包声明/import 改写加一个 `RenameFile` 操作（客户端需要在
-`capabilities.workspace.workspaceEdit.resourceOperations` 里声明 `rename`）；移到新文件用
-`CreateFile` 加随后的 `TextDocumentEdit`（需要 `create`）；不支持资源操作时只返回 error。
-对话框的移到包会检查全限定名引用、跨文件的包私有类型使用和移到默认包的外部引用，无法安全
-改写时返回 error；`import old.*` 的使用者会补上新类的显式 import。编辑器的
-`workspace/willRenameFiles` 使用同一套改写但不做这些检查（客户端无论如何都会移动文件），
-只尽力更新 package 声明和 import。
+The result's `edit` is an LSP `WorkspaceEdit`; `problems` uses the Extract Interface
+format. A package move reuses the file-move logic and adds a `RenameFile` operation, so
+the client must advertise `rename` in
+`capabilities.workspace.workspaceEdit.resourceOperations`. A new file uses `CreateFile`
+followed by `TextDocumentEdit` and requires `create`; without the resource operation
+the response contains only an error. The dialog's package move refuses fully-qualified
+references to the moved file's types, package-private types used from other files, and
+uses from other files when moving into the default package; it returns an error when a
+move cannot be rewritten safely. Users of `import old.*` receive an explicit import of
+the new class. The editor's `workspace/willRenameFiles` applies the same package and
+import rewrites without those checks, because the client moves the file regardless; it
+is best-effort and can leave a fully-qualified reference unchanged.
 
-引用在同一编辑里改写：静态成员的限定符和静态 import、类型的限定符。目标不可达、
-同步方法等拒绝原因以及无法安全改写的用法以带 `location` 的 warning 返回。
+References are rewritten in the same edit: static member qualifiers and static imports,
+and type qualifiers. Unreachable destinations, synchronized methods and other refusal
+reasons, plus uses that cannot be rewritten safely, are returned as warnings with
+locations.
 
-## 调试（Debug Adapter Protocol）
+## Debugging
 
-`java-analyzer dap` 在标准输入输出上运行一个调试适配器（DAP，分帧方式和 LSP 一样）。
-它直接用 JDWP 协议经 socket 连接目标 JVM，不需要额外的 Java 程序或 jar。
+`java-analyzer dap` runs a Debug Adapter Protocol (DAP) adapter over standard input
+and output. It connects directly to the target JVM over JDWP.
 
-**调试器不负责构建**：启动前先编译好工程（`mvn compile` / `mvn test-compile`、`gradle classes`、
-IDE 或脚本里的 `javac -g`）。要看到局部变量，编译时需要带调试信息（Maven 和 Gradle 默认带；
-手动用 `javac` 时加 `-g`）。
+Build the project before launching, for example with `mvn compile`, `mvn test-compile`
+or `gradle classes`. If you compile with `javac` directly, use `-g` to include local
+variable information.
 
-支持的功能：行断点（类还没加载时先挂起，加载后生效；行上没有代码时挪到下一行代码）、条件断点、
-命中次数条件（`5`、`>= 5`、`% 5` 等）、日志断点（`{表达式}` 会被替换成求值结果）、
-异常断点（`caught` / `uncaught` 两个过滤器）、继续 / 单步跳过 / 单步进入 / 单步跳出 / 暂停
-（单步会跳过 JDK 自己的代码）、线程列表、调用栈（工程源码根下的文件直接打开，依赖库的 `-sources.jar`
-和 JDK 的 `src.zip` 里的源码按 `sourceReference` 提供）、局部变量和 `this`、静态字段、对象字段、数组、
-字符串和包装类型直接显示值、修改变量（新值可以是表达式），以及表达式求值。
+The adapter supports line, conditional, hit-count and exception breakpoints and logpoints.
+Breakpoints can wait for class loading or move to the next executable line. Hit conditions
+include `5`, `>= 5` and `% 5`. A logpoint interpolates expressions inside braces. The
+adapter supports continue, step over, step in, step out and pause, with source for
+workspace files and `sourceReference` for source archives. It shows threads, stack frames,
+locals, `this`, static and instance fields, arrays, and string and boxed values. You can
+set variables from an expression.
 
-监视、调试控制台、条件断点和日志断点用同一套求值，支持的 Java 表达式：
+Watches, the debug console, conditional breakpoints and logpoints share an expression
+evaluator. It supports the following Java constructs.
 
-- 局部变量、`this` 和外层实例的字段（`Outer.this`）、静态字段、字段访问链、数组下标和 `length`、
-  `Foo.class`；类型名按源文件的 import、同一个包、`java.lang` 找，没加载的类会让目标 JVM 加载；
-- 方法调用：实例方法（按运行时类型分派）、静态方法、`super.m()`、静态 import 的方法；按实参的运行时
-  类型选重载，支持装箱拆箱和变长参数；
-- `new` 对象和数组（`new int[3]`、`new String[] {"a"}`）；
-- 算术、位运算、移位、比较、`&& || !`（短路）、三元、`instanceof`、强制转换；字符串连接时对象调用
-  `toString()`，`null` 连成 `"null"`。字符串之间的 `==` 比较内容。
+- Locals, fields of `this` or an enclosing instance such as `Outer.this`, static fields,
+  field chains, array access and length, and class literals. Names resolve through the
+  source file's imports, package and `java.lang`. Evaluation can load classes in the JVM.
+- Instance methods with runtime dispatch, static methods, `super.m()` and statically
+  imported methods. Runtime argument types drive overload selection, including boxing
+  and varargs.
+- New objects and arrays, such as `new int[3]` or `new String[] {"a"}`.
+- Arithmetic, bitwise and shift operators, comparisons, short-circuit operators, ternaries,
+  casts and `instanceof`. String concatenation calls an object's `toString()` and converts
+  null references to `"null"`. The evaluator compares two strings by content for `==`.
 
-方法在当前停下的线程上执行（只恢复这一个线程），被调用的方法碰到断点不会停。方法抛出异常时求值报错，
-带上异常类型和消息；5 秒内没返回的调用会被中止（在被调用的方法里抛出异常），会话照常可用。
-只能在因断点、单步或异常停下的线程上调用方法，手动暂停的线程只能读变量和字段。鼠标悬停求值不调用
-方法、不新建对象。不支持赋值、自增自减、lambda、方法引用和匿名类。
+Method calls resume just the stopped thread and suppress breakpoints within the call.
+Thrown exceptions produce an evaluation error with the exception type and message.
+The adapter attempts to abort a call after five seconds. Invocations require a thread
+stopped by a breakpoint, step or exception. A manually paused thread supports read-only
+evaluation. Hover evaluation avoids method calls and object creation. Assignment,
+increment and decrement, lambdas, method references and anonymous classes are unsupported.
 
-求值输入框、监视和调试控制台里有补全（`completions` 请求，输入 `.` 时触发）：局部变量和参数、`this`
-和外层实例的成员、静态成员、能直接引用的类型和关键字；`值.` 后是值的运行时类型的字段和方法，`类型.`
-后是静态成员和成员类，`包.` 后是子包和类型（只列目标 JVM 已经加载的类）。补全和悬停一样不调用方法，
-`a.b().` 这样的接收者按方法的返回类型补全。
+The DAP `completions` request supports the evaluation input, watches and debug console.
+After typing `.`, it can show fields and methods for a value, static members and nested
+types for a type, or loaded types and subpackages for a package. Other completions include
+locals, parameters, members of `this` and enclosing instances, visible types and keywords.
+Completion does not invoke methods. It uses the declared return type for a receiver
+like `a.b().`.
 
-另外支持把重新编译过的类热替换进运行中的 JVM（见[热替换](#热替换redefineclasses)）。
+### Launch arguments
 
-### launch 参数
+| Argument | Description |
+|---|---|
+| `mainClass` | Required fully qualified main class. Use `module/main.class` to launch a JPMS module with `-m`. |
+| `projectRoot` | Root for project import and source lookup. Falls back to `cwd`, then the adapter's working directory. |
+| `cwd` | JVM working directory. Defaults to the project root. |
+| `classPaths` | Array of class path entries. By default the adapter uses existing compilation outputs and dependency jars for the module containing the main class, including test outputs for a test main class. When only `modulePaths` is supplied, the class path is empty. See below for long paths. |
+| `modulePaths` | Array of module path entries, passed as `--module-path`. |
+| `vmArgs` | JVM arguments as an array or a whitespace-separated string with quoting. If the project declares an encoding and `-Dfile.encoding` is absent, the adapter sets it for the main class's module. It also defaults the `stdout.encoding`, `stderr.encoding`, `sun.stdout.encoding` and `sun.stderr.encoding` system properties to UTF-8 unless supplied. |
+| `args` | Application arguments as an array or string. |
+| `env` | Environment variables as an object. A `null` value removes the variable. |
+| `javaExec` | Java executable. Defaults to Java from the selected project JDK or available system Java. |
+| `console` | `internalConsole` by default, with output forwarded as DAP events and no standard input. `integratedTerminal` and `externalTerminal` use `runInTerminal` if the client advertises `supportsRunInTerminalRequest`. Input and output then go through that terminal. Otherwise the adapter uses the internal console. |
+| `sourcePaths` | Array of additional source directories for stack frames. |
+| `stepFilters` | Array of additional JDWP class exclusion patterns for stepping, beyond `java.*`, `javax.*`, `jdk.*`, `sun.*` and `com.sun.*`. Each pattern is nonempty and permits at most one `*` at the start or end. Invalid patterns fail the launch. |
+| `skipSynthetics` | Defaults to `false`. When enabled, stepping skips synthetic methods such as bridge methods unless the step started in one. |
+| `jdkHome` | JDK used for project import and, without `javaExec`, launch. Corresponds to the server's `jdkHome`. |
+| `mavenSettings` | Maven settings file override, equivalent to server option `maven.settings`. |
+| `mavenLocalRepository` | Local Maven repository override, equivalent to server option `maven.localRepository`. |
 
-| 参数 | 说明 |
-| --- | --- |
-| `mainClass` | 主类的全限定名（必填）；写成 `模块/主类` 时按模块启动（`-m`） |
-| `projectRoot` | 工程根目录，用来导入工程模型、找源码；默认取 `cwd`，再默认取适配器的当前目录 |
-| `cwd` | JVM 的工作目录，默认是 `projectRoot` |
-| `classPaths` | 类路径（字符串数组）。不给时从工程模型算：主类所在模块的编译输出目录（Maven 的 `target/classes`，主类在测试代码里时加上 `target/test-classes`；Gradle 的 `build/classes/java/main` 等）、它依赖的模块的输出目录和依赖库的 jar。类路径很长（超过 16 KiB，依赖多的 Spring Cloud 模块常见）时不放在命令行上，免得超过 Windows 32767 个字符的命令行长度上限：JDK 9 及以后的版本写进临时的参数文件、以 `@文件` 传给 `java`；JDK 8 及更早的版本写进一个只在清单 `Class-Path` 里列出类路径的临时 jar，这时程序里的 `java.class.path` 只有这个 jar |
-| `modulePaths` | 模块路径（字符串数组），作为 `--module-path` 传给 JVM |
-| `vmArgs` | JVM 参数，字符串（按空白拆分，支持引号）或字符串数组。工程设置了源文件编码（Maven 的 `project.build.sourceEncoding` 或编译器插件的 `<encoding>`，Gradle 的 `compileJava.options.encoding`）而这里没有 `-Dfile.encoding=` 时，自动加上 `-Dfile.encoding=<工程编码>`（取主类所在模块的），免得 JVM 用平台默认编码（例如中文 Windows 上 JDK 17 及以前的 GBK）。另外总是加上 `-Dstdout.encoding=UTF-8`、`-Dstderr.encoding=UTF-8` 和对应的 `sun.stdout.encoding` / `sun.stderr.encoding`（这里自己写了的除外）：调试器按 UTF-8 读程序的输出，否则中文 Windows 上或者 `file.encoding` 是 GBK 时调试控制台里的中文是乱码 |
-| `args` | 程序参数，字符串或字符串数组 |
-| `env` | 环境变量（对象）；值为 `null` 时删掉这个变量 |
-| `javaExec` | `java` 可执行文件；默认用工程配置的 JDK、`JAVA_HOME`，或在系统里找到的 JDK |
-| `sourcePaths` | 额外的源码目录（字符串数组），显示调用栈时在这些目录里找源文件 |
-| `jdkHome` | JDK 的安装目录：导入工程、启动 JVM（没有 `javaExec` 时）都用它，相当于[配置](configuration.md)里的 `jdkHome` |
-| `mavenSettings` | Maven 设置文件，代替 `~/.m2/settings.xml`，相当于配置里的 `maven.settings` |
-| `mavenLocalRepository` | Maven 本地仓库的目录，相当于配置里的 `maven.localRepository` |
+Class paths longer than 16 KiB are moved off the command line to stay within platform
+limits. JDK 9 and later use a temporary `@argfile`. Earlier JDKs use a temporary jar
+with the manifest's `Class-Path`, so the debuggee's `java.class.path` contains only
+that jar.
 
-调试适配器是单独的进程，看不到语言服务器收到的编辑器配置，只读工作区的 `java-analyzer.toml`。
-`jdkHome`、`mavenSettings`、`mavenLocalRepository` 就是用来把这些设置传给它的；和语言服务器一样，
-`java-analyzer.toml` 里的 `[jdk]` / `[maven]` 优先于它们。VS Code 扩展在调试配置没写这几项时，
-自动从 `java-analyzer.jdkHome`、`java-analyzer.maven.settings`、`java-analyzer.maven.localRepository`
-设置里填上。
+The adapter runs in its own process. It reads `java-analyzer.toml` and accepts editor
+settings through the launch or attach arguments. Project `[jdk]` and `[maven]` settings
+take precedence over the corresponding arguments. VS Code fills missing `jdkHome`,
+`mavenSettings` and `mavenLocalRepository` from the extension's settings.
 
-JVM 的标准输出和标准错误以 `output` 事件转发给编辑器；断开调试（`disconnect`）或 `terminate`
-时结束这个 JVM。
+Disconnecting from a launched JVM terminates it by default. Use
+`terminateDebuggee: false` to request detachment instead.
 
-### 热替换（`redefineClasses`）
+### Hot swap with `redefineClasses`
 
-调试过程中改了代码并重新编译后，可以把变化了的类换进正在运行的 JVM，不用重启调试会话。
-这是一个自定义请求 `redefineClasses`，`initialize` 的响应里用 `supportsRedefineClasses: true` 声明。
+Recompile the project, then use the custom `redefineClasses` request to reload changed
+classes in the running JVM. The adapter advertises `supportsRedefineClasses: true`
+in its `initialize` response.
 
-- 不带参数时，检查会话的编译输出目录（launch 时是类路径和模块路径里的目录，attach 时是工程模型里各模块的
-  输出目录）里会话开始或上次热替换之后变化了的 class 文件；`outputDirs`（字符串数组）指定别的目录，
-  `classFiles`（字符串数组）直接指定要替换的 class 文件。调试器不负责编译，先用构建工具或 IDE 编译。
-- 只替换 JVM 已经加载了的类（嵌套类、匿名类各是一个 class 文件，分别处理）；还没加载的类以后加载时
-  直接用新版本，只计入结果里的 `notLoaded`。
-- 结果 `classes` 里每个类一项：`{ name, file, status: "redefined" | "failed", message? }`。JVM 一般只允许
-  修改方法体：增删方法或字段、改父类和接口、改修饰符时替换失败，`message` 说明原因
-  （例如“增加了方法；热替换只能修改方法体，需要重启调试会话”），同时以 `output` 事件输出，会话照常继续。
-  一批里有替换不了的类时，其余的类照样换上。
-- 替换后，已设的断点在新版本的类上重新生效（会发 `breakpoint` 事件更新状态）。正在执行的方法调用
-  仍然跑完旧代码，之后的调用走新代码。
+- With no arguments, the adapter scans the session's output directories for class files
+  changed since launch, attach or the previous hot swap. For launches it uses directories
+  on the class and module paths. For attaches it uses project model outputs. Specify
+  `outputDirs` to scan other directories or `classFiles` to supply exact files.
+- Reloading affects classes already loaded, including nested and anonymous classes.
+  Changed files for classes yet to load are counted in `notLoaded`.
+- `classes` contains records with `name`, `file`, and `status` of `redefined` or
+  `failed`. Failures can include a `message` and also produce an `output` event.
+  Hot swap generally allows method body changes. Adding or removing members or
+  changing supertypes or modifiers requires restarting the program. A failed class
+  can coexist with successful replacements in the same request.
+- Breakpoints are rebound, with `breakpoint` events updating their status. Active
+  calls finish using the old code, and later calls use the new version.
 
-VS Code 扩展里是命令 **java-analyzer: Hot Swap Changed Classes**（调试工具栏上也有按钮）；
-nvim-dap 里可以用 `require("dap").session():request("redefineClasses", {}, function(err, result) ... end)`。
+In VS Code use **java-analyzer: Hot Swap Changed Classes**, also available from the
+debug toolbar. In nvim-dap, send
+`require("dap").session():request("redefineClasses", {}, function(err, result) ... end)`.
 
-### attach 参数
+### Exception breakpoints
 
-先以调试模式启动目标 JVM，例如
-`java -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=*:5005 -cp ... Main`。
+The adapter advertises `supportsExceptionOptions: true`. In addition to the global
+`caught` and `uncaught` filters, `setExceptionBreakpoints` accepts standard DAP
+`exceptionOptions` for filtering by class in the JVM.
 
-| 参数 | 说明 |
-| --- | --- |
-| `hostName` | 目标 JVM 所在的主机，默认 `localhost` |
-| `port` | JDWP 端口（必填；数字或字符串） |
-| `projectRoot` | 工程根目录，用来找源码；默认取适配器的当前目录 |
-| `sourcePaths` | 额外的源码目录 |
-| `timeout` | 连接超时（毫秒），默认 10000 |
-| `jdkHome`、`mavenSettings`、`mavenLocalRepository` | 同 launch，用来找 JDK 和依赖的源码 |
+```jsonc
+{
+  "filters": [],
+  "exceptionOptions": [
+    {
+      "path": [{ "names": ["com.example.AppException", "java.lang.IllegalStateException"] }],
+      "breakMode": "always"
+    }
+  ]
+}
+```
 
-断开时默认让目标 JVM 继续运行（`disconnect` 带 `terminateDebuggee: true` 时结束它）。
+| Field | Description |
+|---|---|
+| `path` | Put fully qualified names in `path[].names` and use `$` for nested classes, as in `com.example.Outer$AppException`. An absent or empty path matches all exceptions. JDWP includes subclasses automatically. `negate: true` is unsupported. |
+| `breakMode` | `always` stops on caught and uncaught exceptions, `unhandled` and `userUnhandled` stop on uncaught exceptions, and `never` does not stop. |
 
-### Neovim（nvim-dap）
+A class that is already loaded gets a verified breakpoint immediately. A class awaiting
+load is reported with `verified: false` and `reason: "pending"`. When it loads, the
+adapter sends a `breakpoint` event. Each request gives the complete desired filter and
+option set. The adapter removes obsolete requests and preserves unchanged requests.
+
+### Attach arguments
+
+Start the target JVM with JDWP enabled. For example, on JDK 9 or later:
+
+```sh
+java -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:5005 -cp out com.example.Main
+```
+
+| Argument | Description |
+|---|---|
+| `hostName` | Target JVM host. Defaults to `localhost`. |
+| `port` | Required JDWP port, as a number or a string. |
+| `projectRoot` | Root for project import and source lookup. Falls back to `cwd`, then the adapter's working directory. |
+| `sourcePaths` | Additional source directories. |
+| `stepFilters`, `skipSynthetics` | Same as launch. Invalid patterns fail the attach request. |
+| `timeout` | Connection timeout in milliseconds. Defaults to 10,000. |
+| `jdkHome`, `mavenSettings`, `mavenLocalRepository` | Same as launch, used for project and source lookup. |
+
+Disconnecting leaves an attached JVM running by default. Send
+`terminateDebuggee: true` to terminate it.
+
+### Neovim with nvim-dap
 
 ```lua
 local dap = require("dap")
@@ -718,7 +981,7 @@ dap.configurations.java = {
 }
 ```
 
-### Helix
+### Helix debugger
 
 ```toml
 # ~/.config/helix/languages.toml
@@ -745,12 +1008,15 @@ completion = [{ name = "port", completion = "_", default = "5005" }]
 args = { hostName = "127.0.0.1", port = "{0}", projectRoot = "." }
 ```
 
-在 Helix 里用 `:debug-start launch`（或空格 `g` 打开调试菜单）开始调试。
+Run `:debug-start launch` or open the debug menu with Space then `G`.
+See [Helix commands](https://docs.helix-editor.com/commands.html#debug-start).
 
-### Zed
+### Zed debugger
 
-Zed 的调试适配器同样由扩展注册：在扩展的 `get_dap_binary` 里返回命令 `java-analyzer`、参数 `["dap"]`，
-然后在工程的 `.zed/debug.json` 里写调试配置：
+Register a debug adapter in a Zed extension. Have its `get_dap_binary` launch
+`java-analyzer` with the `dap` argument, then add a configuration under
+`.zed/debug.json`. See the [Zed debugger extension guide](https://zed.dev/docs/extensions/debugger-extensions)
+and [debug task configuration](https://zed.dev/docs/debugger#configuration).
 
 ```json
 [
@@ -764,10 +1030,12 @@ Zed 的调试适配器同样由扩展注册：在扩展的 `get_dap_binary` 里�
 ]
 ```
 
-## 排查问题
+## Troubleshooting
 
-- 日志写到标准错误，用环境变量 `JA_LOG` 控制，例如 `JA_LOG=info` 或 `JA_LOG=java_analyzer=debug`。
-  调试适配器也一样（`JA_LOG=dap=debug`），启动 JVM 的完整命令行在 `info` 级别输出。
-- `java-analyzer analysis-stats <工程目录>` 不经过编辑器直接导入并分析工程，
-  会打印识别到的构建系统、JDK、依赖个数和导入过程中的问题。
-- 标准库类型全部无法解析时，多半是没有找到 JDK：设置 `JAVA_HOME`，或配置 `jdkHome`。
+- Logs go to standard error. Set `JA_LOG=info` or `JA_LOG=java_analyzer=debug` for
+  the language server. For the debugger use `JA_LOG=dap=debug`. The adapter logs the
+  JVM command at info level.
+- Use `java-analyzer analysis-stats <project-directory>` to import a project without an
+  editor and see its detected build system, JDK, dependency count and import issues.
+- If standard-library types do not resolve, ensure a JDK is discoverable or set
+  `JAVA_HOME` or `jdkHome`.

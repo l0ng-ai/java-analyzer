@@ -531,6 +531,8 @@ pub(crate) struct InferCtx<'a> {
     frame_scope_base: Vec<usize>,
     /// 下一次重载决议失败时可以报"实参不匹配"的方法名（由调用方在确认候选完整之后设置）
     pub(crate) report_inapplicable: Option<Name>,
+    /// 下一次 `finish_call` 的构造器候选里访问得到的那些（由 `infer_constructor_call` 设置）
+    pub(crate) accessible_ctors: Option<Vec<crate::members::MethodCandidate>>,
     /// 当前函数体（方法或 lambda）里各 `return` 的类型
     return_tys: Vec<Vec<Ty>>,
     /// 当前函数体期望的返回类型
@@ -601,6 +603,7 @@ impl<'a> InferCtx<'a> {
             scopes: vec![FxHashMap::default()],
             frame_scope_base: vec![0],
             report_inapplicable: None,
+            accessible_ctors: None,
             return_tys: Vec::new(),
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
@@ -681,6 +684,7 @@ impl<'a> InferCtx<'a> {
                             &args,
                             None,
                             key,
+                            false,
                         );
                     }
                     if let Some(body) = constant.body() {
@@ -1613,15 +1617,39 @@ impl<'a> InferCtx<'a> {
                     self.check_iterable(&iter_expr, &iterable);
                 }
                 if let Some(param) = it.param() {
+                    // JLS 10.2：名字后的数组括号也算进变量类型
+                    let extra_dims = param.extra_dims();
                     let ty = match param.ty() {
                         Some(t) if !self.is_inferred_local_type(&t) => {
-                            let declared = self.lower_ty(&t);
+                            let mut declared = self.lower_ty(&t);
+                            for _ in 0..extra_dims {
+                                declared = Ty::array(declared);
+                            }
                             if let Some(iter_expr) = it.iterable() {
                                 self.check_element_type(&iter_expr, &iterable, &declared);
                             }
                             declared
                         }
-                        _ => self.iterable_element(&iterable),
+                        _ => {
+                            // JLS 14.14.2 禁止 `var` 带数组括号：`for (var s[] : a)`
+                            if extra_dims > 0
+                                && param.ty().is_some_and(|t| self.is_inferred_local_type(&t))
+                            {
+                                if let Some(name) = param.name() {
+                                    self.diagnostic(
+                                        name.syntax().text_range(),
+                                        InferDiagnosticKind::CannotInferVar {
+                                            name: name.text(),
+                                            reason: base_db::tr!(
+                                                "`var` 声明的变量不能带数组维度",
+                                                "'var' is not allowed as an element type of an array"
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+                            self.iterable_element(&iterable)
+                        }
                     };
                     let inferred = param.ty().is_none_or(|t| self.is_inferred_local_type(&t));
                     if let Some(name) = param.name() {

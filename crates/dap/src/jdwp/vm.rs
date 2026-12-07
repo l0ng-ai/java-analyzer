@@ -73,6 +73,9 @@ const ACC_STATIC: i32 = 0x0008;
 const ACC_BRIDGE: i32 = 0x0040;
 const ACC_VARARGS: i32 = 0x0080;
 const ACC_INTERFACE: i32 = 0x0200;
+const ACC_SYNTHETIC: i32 = 0x1000;
+/// JDWP 用高 4 位表示通过 `Synthetic` 属性标记的合成成员（早于 `ACC_SYNTHETIC` 的类文件）
+const MODBITS_SYNTHETIC: i32 = 0xF000_0000u32 as i32;
 
 #[derive(Debug, Clone)]
 pub struct MethodInfo {
@@ -94,6 +97,11 @@ impl MethodInfo {
 
     pub fn is_varargs(&self) -> bool {
         self.modifiers & ACC_VARARGS != 0
+    }
+
+    /// 编译器生成的方法（桥接方法、访问器、lambda 方法等）
+    pub fn is_synthetic(&self) -> bool {
+        self.modifiers & (ACC_SYNTHETIC | MODBITS_SYNTHETIC) != 0
     }
 }
 
@@ -141,7 +149,7 @@ impl FieldInfo {
 
     /// 编译器生成的字段（`this$0`、`val$x` 等）
     pub fn is_synthetic(&self) -> bool {
-        self.modifiers & 0x1000 != 0 || self.modifiers & 0xF000_0000u32 as i32 != 0
+        self.modifiers & (ACC_SYNTHETIC | MODBITS_SYNTHETIC) != 0
     }
 }
 
@@ -204,7 +212,7 @@ pub enum StepDepth {
 }
 
 /// `EventRequest.Set` 的修饰条件。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modifier {
     Count(i32),
     ThreadOnly(u64),
@@ -1138,5 +1146,24 @@ impl Vm {
             w.untagged_value(value);
         }
         self.send(cmd::AR_SET_VALUES, w.finish()).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_is_synthetic_checks_acc_and_legacy_bits() {
+        let method = |modifiers: i32| MethodInfo {
+            id: 1,
+            name: "m".to_owned(),
+            signature: "()V".to_owned(),
+            modifiers,
+        };
+        assert!(!method(0x0001).is_synthetic());
+        assert!(method(ACC_SYNTHETIC).is_synthetic());
+        assert!(method(ACC_BRIDGE | ACC_SYNTHETIC).is_synthetic());
+        assert!(method(MODBITS_SYNTHETIC).is_synthetic());
     }
 }

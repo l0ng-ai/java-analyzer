@@ -272,7 +272,99 @@ class Circle implements Shape {
 "#,
     );
     let result = hover::hover(&fx.db, position(&fx)).unwrap();
-    assert_eq!(result.info.docs.as_deref(), Some("The area."));
+    assert_eq!(
+        result.info.docs.as_deref(),
+        Some("指定者：Shape 中的 area\n\nThe area."),
+    );
+    // 文档来自父类时注明覆写
+    let fx = fixture(
+        r#"
+class Base {
+    /** Runs the job. */
+    void run() {}
+}
+class Sub extends Base {
+    void ru$0n() {}
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(
+        result.info.docs.as_deref(),
+        Some("覆写：Base 中的 run\n\nRuns the job."),
+    );
+}
+
+/// 声明上的注解列在签名前面，一个注解一行，保留参数。
+#[test]
+fn hover_lists_annotations_on_the_declaration() {
+    let cases = [
+        (
+            "@Service\n@Transactional(rollbackFor = Exception.class)\nclass Order$0Service {}",
+            "@Service\n@Transactional(rollbackFor = Exception.class)\nclass OrderService",
+        ),
+        (
+            "class Main {\n    @Override\n    public String to$0String() { return \"x\"; }\n}",
+            "@Override\npublic String toString()",
+        ),
+        (
+            "class Main {\n    @Autowired(required = false)\n    private int cou$0nt;\n}",
+            "@Autowired(required = false)\nprivate int count",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fx = fixture(source);
+        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.signature, expected, "{source}");
+    }
+}
+
+/// 枚举常量带上构造参数的原文，有类体时加 `{...}`，另起一行显示序数。
+#[test]
+fn hover_shows_enum_constant_arguments_and_ordinal() {
+    let cases = [
+        (
+            "enum OperationType {\n    CREATE(\"1\", \"提交订单\"),\n    UPDATE(\"2\", \"修改订单\");\n}\nclass Main { void f() { OperationType c = OperationType.CR$0EATE; } }",
+            "OperationType CREATE(\"1\", \"提交订单\")\n// 枚举常量序数: 0",
+        ),
+        (
+            "enum OperationType {\n    CREATE(\"1\", \"提交订单\"),\n    UPDATE(\"2\", \"修改订单\");\n}\nclass Main { void f() { OperationType c = OperationType.UP$0DATE; } }",
+            "OperationType UPDATE(\"2\", \"修改订单\")\n// 枚举常量序数: 1",
+        ),
+        (
+            "enum E {\n    WITH_BODY(\"3\") { void m() {} },\n    PLAIN;\n}\nclass Main { void f() { E e = E.WI$0TH_BODY; } }",
+            "E WITH_BODY(\"3\") {...}\n// 枚举常量序数: 0",
+        ),
+        (
+            "enum Code {\n    LONG(\n        \"a\",\n        2\n    );\n    Code(String s, int n) {}\n}\nclass Main { void f() { Code c = Code.LO$0NG; } }",
+            "Code LONG(\"a\", 2)\n// 枚举常量序数: 0",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fx = fixture(source);
+        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.signature, expected, "{source}");
+    }
+}
+
+/// 注解元素带上默认值：`String value() default ""`。
+#[test]
+fn hover_shows_annotation_element_default_value() {
+    let cases = [
+        (
+            "@interface Marker {\n    String va$0lue() default \"\";\n}",
+            "String value() default \"\"",
+        ),
+        (
+            "@interface Marker {\n    int cou$0nt() default 3;\n}",
+            "int count() default 3",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fx = fixture(source);
+        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.signature, expected, "{source}");
+    }
 }
 
 /// 字段的文档注释挂在 FIELD_DECL 上：没有初始值、`final`、注解、数组、一行声明多个变量
@@ -301,6 +393,102 @@ fn hover_shows_field_docs_without_initializer() {
             "{field} / {use_site}"
         );
     }
+}
+
+/// 悬停的最后一行是定义所在的模块；不属于任何模块的文件没有这一行，补全项的文档也没有。
+#[test]
+fn hover_ends_with_the_module_of_the_definition() {
+    use base_db::{
+        salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind, ModuleData,
+        ModuleId, ProjectGraph, Scope, SourceRootKind,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut fx = fixture(
+        r#"
+//- /common/src/com/example/OperationType.java
+package com.example;
+/** Order operations. */
+public enum OperationType { CREATE, UPDATE }
+//- /app/src/com/example/Main.java
+package com.example;
+class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
+"#,
+    );
+    let before = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(before.info.docs, None, "不属于模块的文件没有这一行");
+
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for (module, path) in [
+        (0, "/common/src/com/example/OperationType.java"),
+        (1, "/app/src/com/example/Main.java"),
+    ] {
+        let file = fx.file_by_path(path);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(module)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+    }
+    let module = |name: &str, dependencies: Vec<Dependency>| ModuleData {
+        name: name.to_owned(),
+        root: PathBuf::from(format!("/{name}")),
+        source_roots: Vec::new(),
+        language_level: None,
+        test_language_level: None,
+        api_release: None,
+        preview: false,
+        dependencies,
+        output_dirs: Vec::new(),
+        encoding: None,
+        transitive_dependencies: false,
+    };
+    let project = ProjectGraph {
+        modules: vec![
+            module("common", Vec::new()),
+            module(
+                "app",
+                vec![Dependency {
+                    target: DependencyTarget::Module(ModuleId(0)),
+                    scope: Scope::Compile,
+                }],
+            ),
+        ],
+        ..ProjectGraph::default()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+
+    // 枚举常量没有自己的文档：这一行就是文档
+    let constant = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(constant.info.docs.as_deref(), Some("模块：`common`"));
+    // 类型有文档：接在后面，中间一条分隔线
+    let main = fx.file_by_path("/app/src/com/example/Main.java");
+    let offset = main.source.text(&fx.db).find("OperationType t").unwrap() as u32;
+    let ty = hover::hover(
+        &fx.db,
+        crate::FilePosition {
+            file_id: main.file_id,
+            offset: offset.into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ty.info.docs.as_deref(),
+        Some("Order operations.\n\n---\n\n模块：`common`"),
+    );
+    // 补全项的文档不带这一行
+    let (_, def) = crate::navigation::definition_at(&fx.db, main.source, offset.into()).unwrap();
+    assert_eq!(
+        hover::hover_for_definition(&fx.db, &def).docs.as_deref(),
+        Some("Order operations."),
+    );
 }
 
 #[test]
@@ -506,6 +694,39 @@ class Outer {
     let kind = &nodes[0].children[4];
     assert_eq!(kind.kind, SymbolKind::Enum);
     assert_eq!(kind.children.len(), 2);
+}
+
+#[test]
+fn file_structure_keeps_c_style_array_dims() {
+    let fx = fixture(
+        r#"
+class Legacy {
+    int plain, legacy[], matrix[][];
+    String[] names, grid[];
+    int row()[] { return null; }
+    int[] table()[] { return null; }
+}
+"#,
+    );
+    let cu = base_db::parse(&fx.db, fx.file().source).tree();
+    let nodes = structure::file_structure(&cu);
+    let details: Vec<(&str, Option<&str>)> = nodes[0]
+        .children
+        .iter()
+        .map(|n| (n.name.as_str(), n.detail.as_deref()))
+        .collect();
+    assert_eq!(
+        details,
+        [
+            ("plain", Some("int")),
+            ("legacy", Some("int[]")),
+            ("matrix", Some("int[][]")),
+            ("names", Some("String[]")),
+            ("grid", Some("String[][]")),
+            ("row", Some("(): int[]")),
+            ("table", Some("(): int[][]")),
+        ]
+    );
 }
 
 #[test]
@@ -1581,6 +1802,31 @@ fn assist_equals_hash_code_follows_language_level() {
 }
 
 #[test]
+fn assist_implement_methods_in_an_abstract_class_is_generate_not_a_fix() {
+    let source = "interface Listener<T> { void on(T value); boolean ready(); }\nabstract class Base imp$0lements Listener<String> {\n}\n";
+    let fx = fixture(source);
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    let found = crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .find(|a| a.id == "implement_methods")
+        .expect("an abstract class can implement its interfaces' methods");
+    assert_eq!(found.kind, crate::assists::AssistKind::Generate);
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert!(
+        text.contains("    @Override\n    public void on(String value) {\n    }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    public boolean ready() {\n        return false;\n    }\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn assist_implement_methods_and_add_override() {
     let fx = fixture(
         "interface Shape { double area(); String name(); }\nclass Circle imp$0lements Shape {\n    public String name() { return \"c\"; }\n}\n",
@@ -1627,6 +1873,41 @@ fn assist_extract_variable() {
 }
 
 #[test]
+fn assist_extract_variable_from_a_whole_statement() {
+    // `holder.getNames();` on its own (also what the `.var` postfix template selects): the
+    // statement becomes the declaration.
+    let source = "import java.util.List;\nclass Main {\n    List<String> getNames() { return null; }\n    void f(Object o) {\n        Main holder = (Main) o;\n        holder.getNames();\n        new StringBuilder();\n    }\n}\n";
+    let text = assist_on_selection(source, "holder.getNames()", "extract_variable").unwrap();
+    assert!(
+        text.contains("        Main holder = (Main) o;\n        List<String> names = holder.getNames();\n        new StringBuilder();\n"),
+        "{text}"
+    );
+    let text = assist_on_selection(source, "new StringBuilder()", "extract_variable").unwrap();
+    assert!(
+        text.contains("        StringBuilder stringBuilder = new StringBuilder();\n"),
+        "{text}"
+    );
+
+    // A statement that is an assignment or an increment, or that is not in a block, has no value
+    // worth declaring or no place for the declaration.
+    for (body, needle) in [
+        ("int x = 0;\n        x = 1;", "x = 1"),
+        ("int x = 0;\n        x++;", "x++"),
+        ("if (o != null) toString();", "toString()"),
+    ] {
+        let source =
+            format!("class Main {{\n    void f(Object o) {{\n        {body}\n    }}\n}}\n");
+        assert!(
+            assist_on_selection(&source, needle, "extract_variable").is_none(),
+            "{body}"
+        );
+    }
+    // A void call has nothing to declare.
+    let source = "class Main {\n    void g() {}\n    void f() {\n        g();\n    }\n}\n";
+    assert!(assist_on_selection(source, "g()", "extract_variable").is_none());
+}
+
+#[test]
 fn inlay_hints_for_var_and_literal_arguments() {
     let fx = fixture(
         r#"
@@ -1663,6 +1944,42 @@ class Main {
             (String::new(), "limit:"),
         ],
         "`new` 的类型显而易见、变量实参不需要提示"
+    );
+}
+
+#[test]
+fn inlay_hints_for_var_try_resources() {
+    let fx = fixture(
+        r#"
+class Res implements AutoCloseable { public void close() {} }
+class Main {
+    static Res open() { return new Res(); }
+    void f(Res held) throws Exception {
+        try (var r = open(); var fresh = new Res(); held) {}
+        try (var v = nothing(); var n = (null)) {}
+    }
+    static void nothing() {}
+}
+"#,
+    );
+    let file = fx.file().source;
+    let text: &str = file.text(&fx.db);
+    let hints = crate::inlay_hints::inlay_hints(&fx.db, file, None);
+    let rendered: Vec<(&str, &str)> = hints
+        .iter()
+        .map(|hint| {
+            let offset = usize::from(hint.offset);
+            let before = text[..offset]
+                .rsplit(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or("");
+            (before, hint.label.as_str())
+        })
+        .collect();
+    assert_eq!(
+        rendered,
+        [("r", ": Res")],
+        "`new` 的资源类型显而易见，`void` / `null` 不提示"
     );
 }
 

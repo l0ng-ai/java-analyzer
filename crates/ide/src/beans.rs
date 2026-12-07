@@ -351,6 +351,21 @@ fn workspace_beans(db: &dyn Db) -> Arc<Vec<Bean>> {
     Arc::new(res)
 }
 
+/// 作为 Bean 实例化的类：带 stereotype 的类，以及 `@Bean` 方法声明的返回类型正好是的类。
+/// `@Bean` 方法返回接口时不知道实际的实现类，实现类不算。
+#[salsa::tracked]
+pub(crate) fn bean_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
+    let mut classes: Vec<ClassId> = workspace_beans(db)
+        .iter()
+        .filter_map(|bean| match &bean.ty {
+            Ty::Class(class, _) => Some(*class),
+            _ => None,
+        })
+        .collect();
+    classes.dedup();
+    Arc::new(classes)
+}
+
 /// 生成构造器的 Lombok 注解。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LombokConstructor {

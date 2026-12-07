@@ -408,8 +408,18 @@ struct Checker<'a> {
     analysis: ide::Analysis,
 }
 
+/// 标记（`/*@name*/`）是否落在 `range` 里。评测的标记可以紧贴在文本末尾（例如
+/// `app.ma/*@pkey*/` 是为了在半截键上请求补全），所以这里把 `end` 也算作命中。
+/// 模拟服务器按位置过滤时用 [`contains_position`]。
 fn contains(range: TextRange, offset: u32) -> bool {
     u32::from(range.start()) <= offset && offset <= u32::from(range.end())
+}
+
+/// 和服务器用的 `TextRange::contains` 完全一致的左闭右开判断：`offset == range.end()`
+/// 不算命中。`spring_aop_advised` 等按范围过滤 advice 方法名的请求用这条语义，评测不能
+/// 比服务器宽。
+fn contains_position(range: TextRange, offset: u32) -> bool {
+    range.contains(TextSize::from(offset))
 }
 
 fn describe_target(scenario: &Scenario, target: &NavigationTarget) -> String {
@@ -808,6 +818,80 @@ impl Checker<'_> {
                     } else {
                         format!("{name}?")
                     });
+                }
+                let mut wanted = expected.clone();
+                actual.sort();
+                wanted.sort();
+                if actual != wanted {
+                    return Err(format!("应当是 {wanted:?}，实际: {actual:?}"));
+                }
+                Ok(())
+            }
+            Expectation::AopMarkers {
+                at,
+                to_advice,
+                expected,
+            } => {
+                let position = self.position(at)?;
+                let direction = if *to_advice {
+                    ide::AopMarkerDirection::ToAdvice
+                } else {
+                    ide::AopMarkerDirection::ToAdvised
+                };
+                let markers = self
+                    .analysis
+                    .spring_aop_markers(position.file_id)
+                    .map_err(|_| CANCELLED)?;
+                let marker = markers.iter().find(|m| {
+                    m.direction == direction
+                        && contains_position(m.range, u32::from(position.offset))
+                });
+                // toAdvised 的标记只带数量，目标从懒加载请求取
+                let targets: Vec<ide::AopMarkerTarget> = if *to_advice {
+                    let marker = marker.ok_or("没有找到 toAdvice 标记")?;
+                    if marker.target_count != marker.targets.len() {
+                        return Err(format!(
+                            "targetCount 是 {}，内联目标有 {} 个",
+                            marker.target_count,
+                            marker.targets.len()
+                        ));
+                    }
+                    marker.targets.clone()
+                } else {
+                    let Some(marker) = marker else {
+                        return Err(format!("没有找到 toAdvised 标记 {at}"));
+                    };
+                    if !marker.targets.is_empty() {
+                        return Err(format!(
+                            "toAdvised 标记不应带内联目标，实际有 {} 个",
+                            marker.targets.len()
+                        ));
+                    }
+                    let targets = self
+                        .analysis
+                        .spring_aop_advised(position.file_id, position.offset)
+                        .map_err(|_| CANCELLED)?;
+                    if marker.target_count != targets.len() {
+                        return Err(format!(
+                            "targetCount 是 {}，懒加载返回 {} 个目标",
+                            marker.target_count,
+                            targets.len()
+                        ));
+                    }
+                    targets
+                };
+                let mut actual: Vec<String> = Vec::new();
+                for target in &targets {
+                    let name = self
+                        .scenario
+                        .markers
+                        .iter()
+                        .find(|(_, m)| {
+                            target.file_id == FileId(m.file as u32)
+                                && contains_position(target.range, m.offset)
+                        })
+                        .map_or_else(|| format!("?{:?}", target.range), |(name, _)| name.clone());
+                    actual.push(name);
                 }
                 let mut wanted = expected.clone();
                 actual.sort();
@@ -1305,5 +1389,37 @@ pub fn run_scenario(env: &Env, scenario: &Scenario) -> ScenarioResult {
         checks: scenario.expectations.len(),
         failures,
         xfail: scenario.xfail.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{contains, contains_position};
+    use syntax::{TextRange, TextSize};
+
+    /// 服务器按位置过滤时是左闭右开；评测自己的标记可以贴在文本末尾，仍然算命中。
+    #[test]
+    fn position_boundary_matches_the_server() {
+        let range = TextRange::new(TextSize::from(10), TextSize::from(20));
+        assert_eq!(
+            contains_position(range, 9),
+            range.contains(TextSize::from(9))
+        );
+        assert_eq!(
+            contains_position(range, 10),
+            range.contains(TextSize::from(10))
+        );
+        assert_eq!(
+            contains_position(range, 19),
+            range.contains(TextSize::from(19))
+        );
+        // `offset == range.end()`：服务器（`TextRange::contains`）不算命中
+        assert!(range.contains(TextSize::from(19)));
+        assert!(!range.contains(TextSize::from(20)));
+        assert!(!contains_position(range, 20));
+        assert!(!contains_position(range, 21));
+        // 评测的标记紧贴在文本末尾（`app.ma/*@pkey*/`）时仍算命中
+        assert!(contains(range, 20));
+        assert!(!contains(range, 21));
     }
 }

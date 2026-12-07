@@ -3,6 +3,8 @@
 //! 支持：元素、文本、属性、自闭合标签、注释、CDATA、处理指令、DOCTYPE、
 //! 五个预定义实体和数字字符引用。不支持命名空间处理和 DTD 实体——POM 用不到。
 
+use std::path::Path;
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct XmlNode {
     /// 去掉命名空间前缀的元素名
@@ -45,6 +47,40 @@ impl XmlNode {
         }
         Some(node)
     }
+}
+
+/// 读 XML 文件：合法的 UTF-8 照读，否则按 `<?xml … encoding="…"?>` 声明的编码解码。
+/// 国内不少 POM 是 GBK 的，按 UTF-8 读会整个读不进来，工程就当成没有构建文件。
+/// 没有声明、或者按声明的编码也解不了的，仍然读不进来：换成替换字符会把路径之类的值解成乱码。
+pub fn read(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            let bytes = err.into_bytes();
+            let encoding = declared_encoding(&bytes)?;
+            let text = encoding.decode_without_bom_handling_and_without_replacement(&bytes)?;
+            Some(text.into_owned())
+        }
+    }
+}
+
+/// XML 声明里的编码。声明在文件开头、只有 ASCII，解码前就能读。
+fn declared_encoding(bytes: &[u8]) -> Option<&'static vfs::Encoding> {
+    // `<?xml-stylesheet …?>` 之类的处理指令不算
+    let rest = bytes
+        .strip_prefix(b"<?xml")
+        .filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace))?;
+    let end = rest.windows(2).position(|w| w == b"?>")?;
+    let decl = std::str::from_utf8(&rest[..end]).ok()?;
+    let value = decl
+        .split_once("encoding")?
+        .1
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start();
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    vfs::encoding_for_label(value[1..].split(quote).next()?)
 }
 
 pub fn parse(input: &str) -> Option<XmlNode> {

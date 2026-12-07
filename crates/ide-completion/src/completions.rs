@@ -17,7 +17,7 @@ use syntax::{
 };
 
 use crate::{
-    context::{CompletionContext, ContextKind, TypeLocation},
+    context::{CompletionContext, ContextKind, Following, TypeLocation},
     item::{score, CompletionItemKind, Completions},
 };
 
@@ -887,20 +887,25 @@ pub(crate) fn complete_expr(
     types_in_scope(acc, ctx, TypeLocation::Other);
 }
 
-/// `@Foo(|)`：注解的元素名。
+/// `@Foo(|)`：注解的元素名，排在表达式候选前面；其他参数已经写了的不再给。
 pub(crate) fn complete_annotation_arg(
     acc: &mut Completions,
     ctx: &CompletionContext<'_>,
     annotation: ClassId,
+    used: &[SmolStr],
 ) {
     let Some(data) = class_data(ctx.db, annotation) else {
         return;
     };
-    for method in data
-        .methods
-        .iter()
-        .filter(|m| !m.is_constructor && m.params.is_empty())
-    {
+    // 改已有的 `na|me = 1` 时不再补 `= `
+    let assign = if ctx.following == Following::Assign {
+        ""
+    } else {
+        " = "
+    };
+    for method in data.methods.iter().filter(|m| {
+        !m.is_constructor && !m.flags.is_static() && m.params.is_empty() && !used.contains(&m.name)
+    }) {
         if !Completions::matches(ctx, &method.name) {
             continue;
         }
@@ -910,12 +915,12 @@ pub(crate) fn complete_annotation_arg(
             label_detail: None,
             detail: None,
             lookup: method.name.to_string(),
-            insert_text: format!("{} = ", method.name),
+            insert_text: format!("{}{assign}", method.name),
             is_snippet: false,
             source_range: ctx.source_range,
             additional_edits: Vec::new(),
             deprecated: method.flags.is_deprecated(),
-            score: score::MEMBER,
+            score: score::ANNOTATION_ELEMENT,
             resolve: None,
         };
         acc.add(item);

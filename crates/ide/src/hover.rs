@@ -42,7 +42,7 @@ impl HoverResult {
     }
 }
 
-/// 定义自己的文档；方法没有文档时沿覆写链向上找。
+/// 定义自己的文档；方法没有文档时沿覆写链向上找，并注明文档来自哪个方法。
 fn docs_of(db: &dyn Db, def: &Definition) -> Option<String> {
     if let Some(raw) = def.doc_comment(db) {
         let markdown = javadoc_to_markdown(&raw);
@@ -51,16 +51,40 @@ fn docs_of(db: &dyn Db, def: &Definition) -> Option<String> {
         }
     }
     if let Definition::Method(method) = def {
-        return inherited_docs(db, *method);
+        let (note, markdown) = inherited_docs(db, *method)?;
+        return Some(format!("{note}\n\n{markdown}"));
     }
     None
 }
 
-fn inherited_docs(db: &dyn Db, method: MethodId) -> Option<String> {
+/// 覆写链上第一个带文档的方法，和注明来源的一行：父类是 `覆写：Base 中的 run`，
+/// 接口是 `指定者：Shape 中的 area`。
+fn inherited_docs(db: &dyn Db, method: MethodId) -> Option<(String, String)> {
     super_methods(db, method).into_iter().find_map(|sup| {
         let raw = Definition::Method(sup).doc_comment(db)?;
         let markdown = javadoc_to_markdown(&raw);
-        (!markdown.is_empty()).then_some(markdown)
+        if markdown.is_empty() {
+            return None;
+        }
+        let data = class_data(db, sup.class);
+        let name = data
+            .as_ref()
+            .and_then(|d| d.methods.get(sup.idx as usize))
+            .map(|m| m.name.to_string())
+            .unwrap_or_default();
+        let owner = data
+            .as_ref()
+            .map(|d| d.name.to_string())
+            .unwrap_or_default();
+        let note = if data.is_some_and(|d| d.is_interface()) {
+            base_db::tr!(
+                "指定者：{owner} 中的 {name}",
+                "Specified by: {name} in {owner}"
+            )
+        } else {
+            base_db::tr!("覆写：{owner} 中的 {name}", "Overrides: {name} in {owner}")
+        };
+        Some((note, markdown))
     })
 }
 
@@ -94,6 +118,34 @@ pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult
         signature.push_str(" = ");
         signature.push_str(&constant.render());
     }
+    // 枚举常量另起一行显示序数：`// 枚举常量序数: 0`
+    let ordinal = match def {
+        Definition::Field(field) => class_data(db, field.class).and_then(|data| {
+            let idx = field.idx as usize;
+            data.fields
+                .get(idx)
+                .filter(|f| f.is_enum_constant())
+                .map(|_| {
+                    data.fields[..idx]
+                        .iter()
+                        .filter(|f| f.is_enum_constant())
+                        .count()
+                })
+        }),
+        _ => None,
+    };
+    if let Some(ordinal) = ordinal.filter(|_| !signature.is_empty()) {
+        signature.push('\n');
+        signature.push_str(&base_db::tr!(
+            "// 枚举常量序数: {ordinal}",
+            "// Enum constant ordinal: {ordinal}"
+        ));
+    }
+    // 声明上的注解列在签名前面，一个注解一行
+    let annotations = ide_db::render::annotations_of(db, def);
+    if !annotations.is_empty() && !signature.is_empty() {
+        signature = format!("{}\n{signature}", annotations.join("\n"));
+    }
     if let Definition::Method(method) = def {
         // 注解元素等没有类数据时签名为空，退回名字
         if signature.is_empty() {
@@ -114,7 +166,7 @@ pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult
 }
 
 /// 光标在方法调用的名字上时，代入接收者的类型实参（`Map<String, Integer>` 上的 `get` 返回
-/// `Integer`）和从调用结果反推出来的方法类型参数之后的签名。
+/// `Integer`）和从调用结果反推出来的方法类型参数之后的签名。构造器调用代入 `new` 写出的类型实参。
 fn instantiated_signature(
     db: &dyn Db,
     file: base_db::SourceFile,
@@ -125,12 +177,28 @@ fn instantiated_signature(
     let root = base_db::parse(db, file).syntax_node();
     let token = pick_ident_token(&root, offset)?;
     let name_ref = ast::NameRef::cast(token.parent()?)?;
-    let call = ast::MethodCall::cast(name_ref.syntax().parent()?)?;
-    if call.name_ref().as_ref() != Some(&name_ref) {
-        return None;
-    }
-    let arg_list = call.arg_list()?;
-    let body = sema.body_of(file, call.syntax())?;
+    // 构造器调用时是 `new` 写出的类型实参个数
+    let (call, arg_list, ctor_type_args) = match ast::MethodCall::cast(name_ref.syntax().parent()?)
+    {
+        Some(call) => {
+            if call.name_ref().as_ref() != Some(&name_ref) {
+                return None;
+            }
+            (call.syntax().clone(), call.arg_list()?, None)
+        }
+        // `new ArrayList<String>(src)`：光标在构造器调用的类名上。只认写出了类型实参、没有
+        // `outer.` 限定的：raw 和 `outer.new` 推断出的类型实参是 `Object`，diamond 没有代入
+        None => {
+            let ty = ast::ClassType::cast(name_ref.syntax().parent()?)?;
+            let new = ast::NewExpr::cast(ty.syntax().parent()?)?;
+            let n = ty.type_arg_list()?.args().count();
+            if new.qualifier().is_some() || n == 0 {
+                return None;
+            }
+            (new.syntax().clone(), new.arg_list()?, Some(n))
+        }
+    };
+    let body = sema.body_of(file, &call)?;
     let result = hir::infer(db, body);
     let info = result.call_info(arg_list.syntax().text_range())?;
     let candidate = info
@@ -139,9 +207,25 @@ fn instantiated_signature(
         .find(|c| info.chosen == Some(c.id) && c.id == method)?;
     let mut subst = candidate.subst.clone();
     let sig = hir::method_sig(db, method);
+    if let Some(n) = ctor_type_args {
+        // 只显示可靠的代入：个数不符时类型参数被擦除成 `Object`；泛型外层类的内部类、泛型构造器
+        // 的类型参数没有代入；解析不了的实参显示成 `?`
+        let n_class = class_data(db, method.class).map_or(0, |d| d.type_params.len());
+        let unbound = |id: hir::TypeParamId| !subst.contains(id);
+        if sig.n_type_params > 0
+            || n != n_class
+            || sig
+                .params
+                .iter()
+                .chain(&sig.throws)
+                .any(|ty| ty.mentions_params_where(&unbound) || ty.subst(&subst).contains_unknown())
+        {
+            return None;
+        }
+    }
     let mut all_bound = sig.n_type_params == 0;
     if sig.n_type_params > 0 {
-        if let Some(actual) = result.type_of(call.syntax().text_range()) {
+        if let Some(actual) = result.type_of(call.text_range()) {
             let declared = sig.ret.subst(&subst);
             bind_method_params(&declared, actual, method, &mut subst);
             all_bound = (0..sig.n_type_params).all(|idx| {
@@ -194,6 +278,73 @@ fn bind_method_params(
     }
 }
 
+/// 定义所在的模块名，或者所在的 jar 的库名（通常是 `group:artifact:version`）。
+/// 按定义自己的类来源找容器，多个 jar 里有同名类时和跳转打开的是同一个。JDK、不属于模块的
+/// 文件、局部变量等没有这一行。
+fn location_line(db: &dyn Db, file: base_db::SourceFile, def: &Definition) -> Option<String> {
+    let class = match def {
+        Definition::Class(class) => *class,
+        Definition::Field(_) | Definition::Method(_) => def.container_class()?,
+        _ => return None,
+    };
+    let ws = base_db::workspace(db);
+    let project = ws.project(db);
+    let container = match hir::class_origin(db, class)? {
+        hir::ClassOrigin::Source { file, .. } => match ws.files(db).get(file.file_id(db))?.kind {
+            base_db::FileKind::Workspace {
+                module: Some(module),
+                ..
+            } => {
+                let name = &project.module(module).name;
+                return Some(format!("{}`{name}`", base_db::trs!("模块：", "Module: ")));
+            }
+            base_db::FileKind::Library { container } => container?,
+            _ => return None,
+        },
+        hir::ClassOrigin::Binary { container } => {
+            // 不知道来自哪个 jar 的库源码文件（重启后重新打开的）里，同名类有多个副本时解析退回
+            // 第一个副本，不一定是这个文件所在的 jar：不显示，免得标错
+            let unknown_jar = matches!(
+                ws.files(db).get(file.file_id(db)).map(|entry| entry.kind),
+                Some(base_db::FileKind::Library { container: None })
+            );
+            if unknown_jar && ws.class_path(db).is_shadowed(&class.binary_name(db)) {
+                return None;
+            }
+            container
+        }
+    };
+    let jar = ws.class_path(db).container_path_at(container as usize)?;
+    // JDK 自己的 jar 也可能被列成依赖，路径里可能带 `..`（手动配置的相对 classpath）
+    if project
+        .jdk
+        .as_ref()
+        .is_some_and(|jdk| lexically_normal(jar).starts_with(lexically_normal(&jdk.home)))
+    {
+        return None;
+    }
+    let name = &project.library_by_jar(jar)?.name;
+    Some(format!("{}`{name}`", base_db::trs!("库：", "Library: ")))
+}
+
+/// 按字面化简 `.` 和 `..`，不访问文件系统。
+fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut res = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !res.pop() {
+                    res.push("..");
+                }
+            }
+            other => res.push(other.as_os_str()),
+        }
+    }
+    res
+}
+
 pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<HoverResult>> {
     let file = position_file(db, position)?;
     if let Some((placeholder, module)) =
@@ -244,6 +395,13 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
             info.docs = Some(match info.docs.take() {
                 Some(docs) => format!("{lines}\n\n---\n\n{docs}"),
                 None => lines,
+            });
+        }
+        // 末尾一行：定义所在的模块或库。不放进 `hover_for_definition`，补全项的文档不要这一行
+        if let Some(line) = location_line(db, file, &def) {
+            info.docs = Some(match info.docs.take() {
+                Some(docs) => format!("{docs}\n\n---\n\n{line}"),
+                None => line,
             });
         }
         return Some(RangeInfo { range, info });

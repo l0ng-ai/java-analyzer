@@ -47,7 +47,8 @@ fn type_hint(sema: &Semantics<'_>, file: SourceFile, name: &ast::Name, out: &mut
         return;
     };
     let ty = hir::infer(sema.db, local.body).local(local.id).ty.clone();
-    if ty.contains_unknown() {
+    // 资源的 `var` 推断不会像局部变量那样把 `void` / `null` 转成未知
+    if ty.contains_unknown() || matches!(ty, hir::Ty::Void | hir::Ty::Null) {
         return;
     }
     out.push(InlayHint {
@@ -238,7 +239,25 @@ pub(crate) fn inlay_hints(
                     }
                 }
             }
-            // `for (var x : xs)`、`try (var r = ...)`
+            // `try (var r = ...)`
+            SyntaxKind::RESOURCE => {
+                let Some(resource) = ast::Resource::cast(node) else {
+                    continue;
+                };
+                if !resource.ty().is_some_and(|ty| is_var(&ty)) {
+                    continue;
+                }
+                let Some(declarator) = resource.declarator() else {
+                    continue;
+                };
+                if type_is_obvious(declarator.initializer()) {
+                    continue;
+                }
+                if let Some(name) = declarator.name() {
+                    type_hint(&sema, file, &name, &mut out);
+                }
+            }
+            // `for (var x : xs)`
             SyntaxKind::PARAM => {
                 let Some(param) = ast::Param::cast(node.clone()) else {
                     continue;

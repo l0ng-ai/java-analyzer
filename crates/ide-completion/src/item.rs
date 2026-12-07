@@ -125,6 +125,8 @@ pub struct CompletionItem {
 
 /// 各类候选的基础分。
 pub(crate) mod score {
+    /// 注解参数位置的元素名：这里最可能写的就是它
+    pub(crate) const ANNOTATION_ELEMENT: i32 = 130;
     pub(crate) const ENUM_CASE: i32 = 120;
     pub(crate) const LOCAL: i32 = 100;
     pub(crate) const MEMBER: i32 = 85;

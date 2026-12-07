@@ -738,8 +738,9 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         let on_demand = hir::on_demand_import_candidates(db, file, &name);
         // 外围各层类的继承链必须完整，否则名字可能是没解析出来的父类型的成员类型。
-        // 类头里的歧义本身可能使继承链不完整，但类自己的成员类型在头部不参与解析。
-        let mut enclosing = if on_demand.len() > 1 && scope.in_class_header {
+        // 类自己的成员类型在类头里不参与解析，所以类头里的名字从外层类查起：否则类头里
+        // 解析不了的父类型（`implements Missing`）让自己的继承链不完整，从而永远不报。
+        let mut enclosing = if scope.in_class_header {
             scope.class.and_then(|class| hir::outer_class(db, class))
         } else {
             scope.class
@@ -2036,6 +2037,60 @@ public class Main {
             })
             .collect();
         assert!(wrong.is_empty(), "{diags:?}");
+    }
+
+    /// 增强 `for` 的变量名后带数组括号（JLS 14.14.2 VariableDeclaratorId）：javac 编译的
+    /// 各种拼写都不该有诊断，变量类型按 JLS 10.2 算上括号（`for (String s[] : a)` 里
+    /// `s` 是 `String[]`）；`var` 带括号 javac 拒绝，诊断要保留。
+    #[test]
+    fn enhanced_for_dims_after_the_name() {
+        // 合法拼写：头和体内都不报
+        let diags = check(
+            r#"
+public class Main {
+    void f(String[][] a, int[][][] c, java.util.List<String> list) {
+        for (String s[] : a) {
+            System.out.println(s.length);
+        }
+        for (final String s[] : a) { }
+        for (int s[][] : c) { }
+        for (int[] s[] : c) { }
+        for (String item : list) {
+            System.out.println(item.isEmpty());
+        }
+    }
+}
+"#,
+        );
+        let problems: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::UnresolvedName
+                )
+            })
+            .collect();
+        assert!(problems.is_empty(), "{diags:?}");
+
+        // `var` 带括号仍然拒绝（javac: "'var' is not allowed as an element type of an array"）
+        let diags = check(
+            r#"
+public class Main {
+    void f(String[][] a) {
+        for (var s[] : a) {
+            System.out.println(s.length);
+        }
+    }
+}
+"#,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|(code, text)| *code == DiagnosticCode::TypeMismatch && text == "s"),
+            "{diags:?}"
+        );
     }
 
     /// 多重 catch 的形参按各备选的最小上界参与重载决议（JLS 14.20）：`A | B` 是 `Base`，

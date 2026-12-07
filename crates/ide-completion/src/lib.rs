@@ -169,8 +169,19 @@ pub fn completions(
                 templates::statement_templates(&mut acc, &ctx);
             }
         }
-        ContextKind::AnnotationArg { annotation } => {
-            completions::complete_annotation_arg(&mut acc, &ctx, *annotation);
+        ContextKind::AnnotationArg {
+            annotation,
+            used,
+            value_expr,
+        } => {
+            completions::complete_annotation_arg(&mut acc, &ctx, *annotation, used);
+            if *value_expr {
+                // `@Foo(CONST)`：第一个参数也可以直接是 `value` 的值
+                prefix_dependent = true;
+                smart::constants_of_expected(&mut acc, &ctx);
+                completions::complete_expr(&mut acc, &ctx, None);
+                extras::expr_keywords(&mut acc, &ctx, false);
+            }
         }
         ContextKind::JavadocTag { inline, owner } => {
             javadoc::javadoc_tags(&mut acc, &ctx, *inline, *owner)

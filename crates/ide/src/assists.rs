@@ -720,7 +720,7 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(data) = class_data(db, class) else {
         return;
     };
-    if data.is_interface() || data.flags.is_abstract() {
+    if data.is_interface() {
         return;
     }
     let mut members: Vec<Vec<String>> = Vec::new();
@@ -793,13 +793,20 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(edit) = ctx.insert_members(&decl, &members) else {
         return;
     };
+    // 抽象类不必实现它们：不作为修复（灯泡）提供，只在 Generate / Implement Methods 里出现，
+    // 和 IDEA 一样
+    let kind = if data.flags.is_abstract() {
+        AssistKind::Generate
+    } else {
+        AssistKind::QuickFix
+    };
     out.push(ctx.assist(
         "implement_methods",
         base_db::tr!(
             "实现 {count} 个抽象方法",
             "Implement {count} abstract method(s)"
         ),
-        AssistKind::QuickFix,
+        kind,
         vec![edit],
     ));
 }
@@ -830,11 +837,20 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if expr.syntax().text_range() != range {
         return;
     }
-    // 赋值的左侧、语句级的调用提取出来没有意义
+    // 赋值的左侧提取出来没有意义
     let Some(parent) = expr.syntax().parent() else {
         return;
     };
-    if matches!(parent.kind(), SyntaxKind::EXPR_STMT) {
+    // 整条语句就是这个调用 / `new`（`a.b();`，也是后缀模板 `.var`）：像 IDEA 一样把语句本身变成
+    // 声明 `T name = a.b();`。语句级的赋值、`i++` 不是值，不提取；不在块里（`if (c) a.b();`）
+    // 的语句放不下声明。
+    let whole_statement = parent.kind() == SyntaxKind::EXPR_STMT;
+    if whole_statement
+        && (!matches!(expr, ast::Expr::MethodCall(_) | ast::Expr::NewExpr(_))
+            || parent
+                .parent()
+                .is_none_or(|p| p.kind() != SyntaxKind::BLOCK))
+    {
         return;
     }
     if parent.kind() == SyntaxKind::ASSIGN_EXPR
@@ -886,13 +902,20 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let stmt_start = stmt_range.start();
     let indent = ctx.indent_at(stmt_start);
     let expr_text = expr.syntax().text().to_string();
-    let edits = vec![
-        TextEdit::insert(
-            stmt_start,
-            format!("{ty_text} {name} = {expr_text};\n{indent}"),
-        ),
-        TextEdit::replace(range, name.as_str()),
-    ];
+    let edits = if whole_statement {
+        vec![TextEdit::insert(
+            range.start(),
+            format!("{ty_text} {name} = "),
+        )]
+    } else {
+        vec![
+            TextEdit::insert(
+                stmt_start,
+                format!("{ty_text} {name} = {expr_text};\n{indent}"),
+            ),
+            TextEdit::replace(range, name.as_str()),
+        ]
+    };
     out.push(ctx.assist(
         "extract_variable",
         base_db::trs!("提取为局部变量", "Extract local variable"),

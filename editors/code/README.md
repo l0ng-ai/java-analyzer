@@ -15,11 +15,13 @@ workspace, or both servers will answer every request.
 - Everything the server offers through LSP on `.java` files, and on Spring Boot configuration
   files (`application*.properties` / `.yml` / `.yaml`, `bootstrap*`).
 - Clicking a reference or implementation count above a declaration opens a peek view listing them.
-- Settings under `java-analyzer.*` are passed to the server and applied without a restart (see
-  [configuration](https://github.com/l0ng-ai/java-analyzer/blob/main/docs/configuration.md)).
+- Analyzer settings under `java-analyzer.*` are passed to the running server. Changing
+  `java-analyzer.server.path` or `java-analyzer.server.extraEnv` restarts it. See
+  [Configuration](https://github.com/l0ng-ai/java-analyzer/blob/main/docs/configuration.md).
 - Debugging through `java-analyzer dap`: debug type `java-analyzer` with `launch` (`mainClass`,
-  `projectRoot`, `classPaths`, `vmArgs`, `args`, …) and `attach` (`hostName`, `port`). The debugger
-  does not build the project; compile it first.
+  `projectRoot`, `classPaths`, `vmArgs`, `args`, …) and `attach` (`hostName`, `port`).
+  Compile the project first. Use `"console": "integratedTerminal"` to run a launch that
+  reads input. See [Debugging](https://github.com/l0ng-ai/java-analyzer/blob/main/docs/editors.md#debugging).
 - Hot swap: after recompiling, **java-analyzer: Hot Swap Changed Classes** (also on the debug toolbar)
   replaces the changed classes in the running JVM. Only method bodies can change; adding or removing
   methods or fields is reported as a failure and needs a restart.
@@ -31,6 +33,8 @@ The server log goes to the *java-analyzer* output channel; set
 `java-analyzer.trace.server` to trace the LSP messages.
 
 ## Building
+
+CI uses Node.js 22 for the extension build.
 
 ```sh
 npm ci

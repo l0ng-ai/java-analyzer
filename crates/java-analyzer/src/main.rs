@@ -92,6 +92,47 @@ fn lang_from_env(fallback: base_db::Lang) -> base_db::Lang {
     }
 }
 
+/// 放宽文件描述符上限。
+///
+/// 语言服务器会长期持有 Maven 依赖里的 jar 句柄；图形界面启动的进程在 macOS 上
+/// 软上限默认只有 256 个，用满后连读取依赖源码都会失败（`Too many open files`）。
+/// 这里把软上限提到硬上限（通常为 unlimited），避免大工程下库类跳转/反编译失败。
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    // SAFETY: `getrlimit`/`setrlimit` 只读写本进程自己的 rlimit 结构体。
+    unsafe {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 || limit.rlim_cur >= limit.rlim_max
+        {
+            return;
+        }
+        // macOS 不接受把软上限设成 unlimited（硬上限常常就是它）：那时退到 `OPEN_MAX`（10240）
+        let fallback = limit.rlim_max.min(10240);
+        for cur in [limit.rlim_max, fallback] {
+            if cur <= limit.rlim_cur {
+                return;
+            }
+            let wanted = libc::rlimit {
+                rlim_cur: cur,
+                rlim_max: limit.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) == 0 {
+                return;
+            }
+        }
+        tracing::warn!(
+            "提高文件描述符上限失败：{}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() {}
+
 fn main() {
     // 日志只能写到 stderr：stdout 是 LSP / DAP 的传输通道
     let filter = std::env::var("JA_LOG").unwrap_or_else(|_| "warn".to_owned());
@@ -100,6 +141,8 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
+
+    raise_open_file_limit();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     // 调试适配器多半由图形界面的编辑器启动，拿不到 locale 环境变量：这时在 `initialize` 之前用英文
@@ -320,6 +363,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
             [
                 <lsp_ext::ClassFile as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringBeanMarkers as lsp::request::Request>::METHOD,
+                <lsp_ext::SpringAopMarkers as lsp::request::Request>::METHOD,
+                <lsp_ext::SpringAopAdvised as lsp::request::Request>::METHOD,
                 <lsp_ext::SourceOrigin as lsp::request::Request>::METHOD,
                 <lsp_ext::AttachSources as lsp::request::Request>::METHOD,
                 <lsp_ext::ExtractInterfaceInfo as lsp::request::Request>::METHOD,

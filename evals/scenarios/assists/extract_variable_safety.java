@@ -28,6 +28,12 @@ class ExtractCases {
     String getName() { return "n"; }
 
     Class<?> kind(Object o) { return /*@q1*/o.getClass()/*@q2*/; }
+
+    void statement(List<String> xs, Object o) {
+        /*@s1*/xs.subList(0, 1)/*@s2*/;
+        if (o != null) /*@u1*/o.toString()/*@u2*/;
+        xs.clear();
+    }
 }
 //? assist extract_variable c1 c2 ; has "int extracted2 = a + 2;" ; has "return extracted2 + extracted;"
 //? noassist extract_variable g1 g2
@@ -42,3 +48,5 @@ class ExtractCases {
 //? assist extract_variable n1 n2 ; has "String trim = s.trim();" ; has "return trim + getName() + name;"
 //? assist extract_variable m1 m2 ; has "String name2 = getName();" ; has "return s.trim() + name2 + name;"
 //? assist extract_variable q1 q2 ; has " extracted = o.getClass();" ; has "return extracted;"
+//? assist extract_variable s1 s2 ; has "List<String> subList = xs.subList(0, 1);"
+//? noassist extract_variable u1 u2

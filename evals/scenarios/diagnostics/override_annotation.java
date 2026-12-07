@@ -95,7 +95,7 @@ class Custom {
     @interface Override {}
     @Override void notAnOverride() {}
 }
-abstract class Unknown extends Missing {
+abstract class Unknown extends /*@missing*/Missing {
     @Override public void maybe() {}
 }
 //? diag invalid-override interfaceTypo
@@ -112,4 +112,5 @@ abstract class Unknown extends Missing {
 //? diag invalid-override recordTypo
 //? diag invalid-override constantTypo
 //? diag invalid-override enumTypo
+//? diag unresolved-type missing
 //? diag exact

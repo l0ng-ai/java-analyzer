@@ -9,7 +9,12 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use crate::{jimage::JImage, reader::parse_module_info, ModuleDescriptor};
+use crate::{
+    jimage::JImage,
+    reader::parse_module_info,
+    zip_file::{CachedZip, Reopening},
+    ModuleDescriptor,
+};
 
 pub trait ClassContainer: Send + Sync {
     /// 用于日志和界面展示的名字。
@@ -23,6 +28,14 @@ pub trait ClassContainer: Send + Sync {
     /// 所有类的二进制名（`java/util/Map$Entry`）。
     fn class_names(&self) -> Vec<String>;
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>>;
+    /// 依次把每个类（[`Self::class_names`] 的顺序）的字节交给 `f`；建索引时一次读完整个容器。
+    fn for_each_class(&self, f: &mut dyn FnMut(&str, &[u8])) {
+        for name in self.class_names() {
+            if let Some(bytes) = self.read_class(&name) {
+                f(&name, &bytes);
+            }
+        }
+    }
     /// 容器里的模块声明：JDK 镜像里的各个模块、模块化 jar 的 `module-info.class`，
     /// 普通 jar 则是一个导出全部包的自动模块。
     fn modules(&self) -> Vec<ModuleDescriptor> {
@@ -85,15 +98,15 @@ fn is_indexable_class(binary_name: &str) -> bool {
 
 pub struct JarContainer {
     path: PathBuf,
-    archive: Mutex<Option<zip::ZipArchive<File>>>,
+    archive: CachedZip,
     jdk: bool,
 }
 
 impl JarContainer {
     pub fn new(path: PathBuf) -> JarContainer {
         JarContainer {
+            archive: CachedZip::new(path.clone()),
             path,
-            archive: Mutex::new(None),
             jdk: false,
         }
     }
@@ -106,19 +119,8 @@ impl JarContainer {
         }
     }
 
-    fn with_archive<T>(&self, f: impl FnOnce(&mut zip::ZipArchive<File>) -> T) -> Option<T> {
-        let mut guard = self.archive.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            let file = File::open(&self.path).ok()?;
-            match zip::ZipArchive::new(file) {
-                Ok(archive) => *guard = Some(archive),
-                Err(err) => {
-                    tracing::warn!("无法打开 {}: {err}", self.path.display());
-                    return None;
-                }
-            }
-        }
-        guard.as_mut().map(f)
+    fn with_archive<T>(&self, f: impl FnOnce(&mut zip::ZipArchive<Reopening>) -> T) -> Option<T> {
+        self.archive.with(|archive, _| f(archive))
     }
 }
 
@@ -154,6 +156,29 @@ impl ClassContainer for JarContainer {
 
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
         self.read_entry(&format!("{binary_name}.class"))
+    }
+
+    fn for_each_class(&self, f: &mut dyn FnMut(&str, &[u8])) {
+        // 一次打开读完整个 jar，而不是每个类各开一次文件。
+        self.with_archive(|archive| {
+            let mut buf = Vec::new();
+            for index in 0..archive.len() {
+                let Ok(mut file) = archive.by_index(index) else {
+                    continue;
+                };
+                let name = file.name().to_owned();
+                let Some(binary_name) = name
+                    .strip_suffix(".class")
+                    .filter(|n| !name.starts_with("META-INF/") && is_indexable_class(n))
+                else {
+                    continue;
+                };
+                buf.clear();
+                if file.read_to_end(&mut buf).is_ok() {
+                    f(binary_name, &buf);
+                }
+            }
+        });
     }
 
     fn read_resource(&self, entry: &str) -> Option<Vec<u8>> {

@@ -88,6 +88,7 @@ struct Client {
     output: String,
     /// 收到的全部消息
     transcript: Vec<Value>,
+    caps: Value,
     thread: Option<JoinHandle<()>>,
     _shared_lang: Option<RwLockReadGuard<'static, ()>>,
     _exclusive_lang: Option<RwLockWriteGuard<'static, ()>>,
@@ -100,6 +101,11 @@ impl Client {
 
     /// `locale`：`initialize` 里客户端声明的界面语言。
     fn start_with_locale(locale: Option<&str>) -> Client {
+        Client::start_with(locale, false)
+    }
+
+    /// `run_in_terminal`：客户端声明支持 `runInTerminal`。
+    fn start_with(locale: Option<&str>, run_in_terminal: bool) -> Client {
         let english = locale.is_none_or(|locale| !locale.starts_with("zh"));
         let (shared_lang, exclusive_lang) = if english {
             let guard = LANG_LOCK.read().unwrap_or_else(PoisonError::into_inner);
@@ -122,6 +128,7 @@ impl Client {
             backlog: Vec::new(),
             output: String::new(),
             transcript: Vec::new(),
+            caps: Value::Null,
             thread: Some(thread),
             _shared_lang: shared_lang,
             _exclusive_lang: exclusive_lang,
@@ -133,11 +140,13 @@ impl Client {
                 "linesStartAt1": true,
                 "columnsStartAt1": true,
                 "locale": locale,
+                "supportsRunInTerminalRequest": run_in_terminal,
             }),
         );
         assert_eq!(caps["supportsConfigurationDoneRequest"], json!(true));
         assert_eq!(caps["supportsCompletionsRequest"], json!(true));
         assert_eq!(caps["completionTriggerCharacters"], json!(["."]));
+        client.caps = caps;
         client
     }
 
@@ -1093,6 +1102,85 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `console: integratedTerminal`：客户端用 `runInTerminal` 启动 JVM，程序读得到终端里的输入。
+#[test]
+fn launch_in_the_client_terminal_reads_standard_input() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("run-in-terminal");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        System.out.print("> ");
+        String line = new java.io.BufferedReader(new java.io.InputStreamReader(System.in)).readLine();
+        System.out.println("read: " + line);
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start_with(None, true);
+    let launch = client.send(
+        "launch",
+        json!({"mainClass": "demo.Main", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk), "console": "integratedTerminal"}),
+    );
+    let request = loop {
+        let message = client.next();
+        if message["type"] == "request" {
+            break message;
+        }
+        client.backlog.push(message);
+    };
+    assert_eq!(request["command"], json!("runInTerminal"));
+    let arguments = &request["arguments"];
+    assert_eq!(arguments["kind"], json!("integrated"));
+    assert_eq!(arguments["title"], json!("Main"));
+    let argv: Vec<String> = arguments["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect();
+    let mut program = Command::new(&argv[0]);
+    program
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    if let Some(cwd) = arguments["cwd"].as_str() {
+        program.current_dir(cwd);
+    }
+    let mut program = program.spawn().unwrap();
+    use std::io::Write as _;
+    program.stdin.take().unwrap().write_all(b"typed\n").unwrap();
+
+    let response = loop {
+        let message = client.next();
+        if message["type"] == "response" && message["request_seq"] == json!(launch) {
+            break message;
+        }
+        client.backlog.push(message);
+    };
+    assert_eq!(response["success"], json!(true), "{response}");
+    client.wait_event("initialized");
+    client.request("configurationDone", json!({}));
+    let output = program.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("> read: typed"), "{stdout}");
+    assert!(
+        !client.output.contains("read: typed"),
+        "the program's output stays in the terminal: {}",
+        client.output
+    );
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn launch_without_compiled_output_reports_an_error() {
     let _jdk = require_jdk!();
@@ -1574,6 +1662,551 @@ fn completions_in_debug_console() {
     // 程序没有停下：空列表，不报错
     assert!(client.complete(frame, "ar").is_empty());
     assert!(client.output.contains("later=1"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const STEP_FILTER_TARGET_JAVA: &str = r#"package demo;
+
+public class Target {
+    public static int work(int x) {
+        int doubled = x * 2;
+        return doubled + 1;
+    }
+}
+"#;
+
+const STEP_FILTER_HELPER_JAVA: &str = r#"package demo.filtered;
+
+import demo.Target;
+
+public class Helper {
+    public static int forward(int x) {
+        return Target.work(x + 1);
+    }
+}
+"#;
+
+const STEP_FILTER_MAIN_JAVA: &str = r#"package demo;
+
+import demo.filtered.Helper;
+
+public class StepFilterMain {
+    public static void main(String[] args) {
+        int a = Helper.forward(5);
+        System.out.println("result=" + a);
+    }
+}
+"#;
+
+#[test]
+fn step_filters_skip_matching_classes() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("step-filters");
+    let target = dir.join("src/demo/Target.java");
+    let helper = dir.join("src/demo/filtered/Helper.java");
+    let main = dir.join("src/demo/StepFilterMain.java");
+    write(&target, STEP_FILTER_TARGET_JAVA);
+    write(&helper, STEP_FILTER_HELPER_JAVA);
+    write(&main, STEP_FILTER_MAIN_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&target, &helper, &main]);
+
+    // 不带 stepFilters 时，步入会先停在 Helper.forward
+    let run_launch = |filters: Option<Value>| -> (String, i64) {
+        let mut launch_args = json!({
+            "mainClass": "demo.StepFilterMain",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        });
+        if let Some(filters) = filters {
+            launch_args["stepFilters"] = filters;
+        }
+        let mut client = Client::start();
+        client.request("launch", launch_args);
+        client.wait_event("initialized");
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": main}, "breakpoints": [{"line": 7}]}),
+        );
+        client.request("configurationDone", json!({}));
+        let thread = client.wait_stopped("breakpoint");
+        assert_eq!(client.top_frame(thread).1, "StepFilterMain.main");
+        client.request("stepIn", json!({"threadId": thread}));
+        let thread = client.wait_stopped("step");
+        let (_, name, line, _) = client.top_frame(thread);
+        client.request("continue", json!({"threadId": thread}));
+        client.wait_event("terminated");
+        assert!(client.output.contains("result=13"), "{}", client.output);
+        client.finish();
+        (name, line)
+    };
+
+    assert_eq!(run_launch(None), ("Helper.forward".to_owned(), 7));
+    assert_eq!(
+        run_launch(Some(json!(["demo.filtered.*"]))),
+        ("Target.work".to_owned(), 5)
+    );
+    assert_eq!(
+        run_launch(Some(json!(["demo.filtered.Helper"]))),
+        ("Target.work".to_owned(), 5)
+    );
+
+    // attach 时同样生效（测试前导 `*`）
+    let mut child = Command::new(tool(&jdk, "java"))
+        .arg("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0")
+        .arg("-cp")
+        .arg(&out)
+        .arg("demo.StepFilterMain")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let port: u16 = line
+        .trim()
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or_else(|| panic!("无法从 `{line}` 读出端口"));
+
+    let mut client = Client::start();
+    client.request(
+        "attach",
+        json!({
+            "hostName": "127.0.0.1",
+            "port": port,
+            "projectRoot": dir,
+            "stepFilters": ["*Helper"],
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": main}, "breakpoints": [{"line": 7}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    client.request("stepIn", json!({"threadId": thread}));
+    let thread = client.wait_stopped("step");
+    let (_, name, line, _) = client.top_frame(thread);
+    assert_eq!((name.as_str(), line), ("Target.work", 5));
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(child.wait().unwrap().success());
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const BRIDGE_MAIN_JAVA: &str = r#"package demo;
+
+public class BridgeMain {
+    static class Base<T> {
+        T apply(T value) {
+            return value;
+        }
+    }
+
+    static class Sub extends Base<String> {
+        @Override
+        String apply(String value) {
+            String upper = value.toUpperCase();
+            return upper;
+        }
+    }
+
+    public static void main(String[] args) {
+        Base<String> box = new Sub();
+        String out = box.apply("hello");
+        System.out.println("out=" + out);
+    }
+}
+"#;
+
+#[test]
+fn skip_synthetics_controls_stepping_into_bridge_methods() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("skip-synthetics");
+    let source = dir.join("src/demo/BridgeMain.java");
+    write(&source, BRIDGE_MAIN_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let run = |skip_synthetics: Option<bool>| {
+        let mut launch_args = json!({
+            "mainClass": "demo.BridgeMain",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        });
+        if let Some(flag) = skip_synthetics {
+            launch_args["skipSynthetics"] = json!(flag);
+        }
+        let mut client = Client::start();
+        client.request("launch", launch_args);
+        client.wait_event("initialized");
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": source}, "breakpoints": [{"line": 20}]}),
+        );
+        client.request("configurationDone", json!({}));
+        let thread = client.wait_stopped("breakpoint");
+        assert_eq!(client.top_frame(thread).1, "BridgeMain.main");
+
+        client.request("stepIn", json!({"threadId": thread}));
+        let thread = client.wait_stopped("step");
+        let first_step = client.top_frame(thread);
+
+        let after_step_out = if skip_synthetics == Some(true) {
+            client.request("stepOut", json!({"threadId": thread}));
+            let thread = client.wait_stopped("step");
+            let frame = client.top_frame(thread);
+            client.request("continue", json!({"threadId": thread}));
+            frame
+        } else {
+            // 默认停在桥接方法上，再步入一次才进入真实重写的方法体
+            client.request("stepIn", json!({"threadId": thread}));
+            let thread = client.wait_stopped("step");
+            let second_step = client.top_frame(thread);
+            client.request("continue", json!({"threadId": thread}));
+            second_step
+        };
+
+        client.wait_event("terminated");
+        assert!(client.output.contains("out=HELLO"), "{}", client.output);
+        client.finish();
+        (
+            (first_step.1, first_step.2),
+            (after_step_out.1, after_step_out.2),
+        )
+    };
+
+    // 默认（false）：先停在合成桥接方法（第 10 行），再步入才到真实方法体（第 13 行）
+    let (first, second) = run(None);
+    assert_eq!((first.0.as_str(), first.1), ("BridgeMain$Sub.apply", 10));
+    assert_eq!((second.0.as_str(), second.1), ("BridgeMain$Sub.apply", 13));
+
+    // skipSynthetics: true：一步跳过桥接方法直达第 13 行；步出也跳过桥接方法回到 main
+    let (first, out_frame) = run(Some(true));
+    assert_eq!((first.0.as_str(), first.1), ("BridgeMain$Sub.apply", 13));
+    assert_eq!((out_frame.0.as_str(), out_frame.1), ("BridgeMain.main", 20));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const LAMBDA_MAIN_JAVA: &str = r#"package demo;
+
+import java.util.function.IntUnaryOperator;
+
+public class LambdaMain {
+    public static void main(String[] args) {
+        IntUnaryOperator op = x -> {
+            int a = x + 1;
+            int b = a * 2;
+            return b;
+        };
+        int result = op.applyAsInt(5);
+        System.out.println("result=" + result);
+    }
+}
+"#;
+
+#[test]
+fn skip_synthetics_steps_within_lambda_body_from_breakpoint() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("skip-synthetics-lambda");
+    let source = dir.join("src/demo/LambdaMain.java");
+    write(&source, LAMBDA_MAIN_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.LambdaMain",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+            "skipSynthetics": true,
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 8}]}),
+    );
+    client.request("configurationDone", json!({}));
+
+    let thread = client.wait_stopped("breakpoint");
+    let (_, name, line, _) = client.top_frame(thread);
+    assert_eq!(line, 8);
+    assert!(name.starts_with("LambdaMain.lambda$"), "{name}");
+
+    // 单步起点已经在合成的 lambda 方法里：Next 必须停在 lambda 里的下一行
+    client.request("next", json!({"threadId": thread}));
+    let thread = client.wait_stopped("step");
+    let (_, next_name, next_line, _) = client.top_frame(thread);
+    assert_eq!((next_name.as_str(), next_line), (name.as_str(), 9));
+
+    client.request("next", json!({"threadId": thread}));
+    let thread = client.wait_stopped("step");
+    let (_, third_name, third_line, _) = client.top_frame(thread);
+    assert_eq!((third_name.as_str(), third_line), (name.as_str(), 10));
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("result=12"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn step_filters_reject_invalid_patterns() {
+    let mut client = Client::start();
+    for bad in ["a*b", "*a*", "", "**", "demo.**"] {
+        let response = client.response(
+            "launch",
+            json!({
+                "mainClass": "demo.Main",
+                "stepFilters": [bad],
+            }),
+        );
+        assert_eq!(response["success"], json!(false), "{bad}: {response}");
+        let message = response["message"].as_str().unwrap();
+        assert!(
+            message.contains("stepFilters") && message.contains(&format!("`{bad}`")),
+            "{bad}: {message}"
+        );
+
+        let response = client.response(
+            "attach",
+            json!({
+                "port": 5005,
+                "stepFilters": [bad],
+            }),
+        );
+        assert_eq!(response["success"], json!(false), "{bad}: {response}");
+        let message = response["message"].as_str().unwrap();
+        assert!(
+            message.contains("stepFilters") && message.contains(&format!("`{bad}`")),
+            "{bad}: {message}"
+        );
+    }
+    client.finish();
+}
+
+const EXCEPTION_FILTER_JAVA: &str = r#"package demo;
+
+public class ExceptionFilter {
+    static class NoiseException extends RuntimeException {
+        NoiseException(String msg) { super(msg); }
+    }
+
+    static class CustomBaseException extends RuntimeException {
+        CustomBaseException(String msg) { super(msg); }
+    }
+
+    static class CustomSubException extends CustomBaseException {
+        CustomSubException(String msg) { super(msg); }
+    }
+
+    static class UnhandledTargetException extends RuntimeException {
+        UnhandledTargetException(String msg) { super(msg); }
+    }
+
+    public static void main(String[] args) {
+        try {
+            throw new NoiseException("ignore-1");
+        } catch (NoiseException ignored) {}
+
+        try {
+            throw new CustomSubException("caught-sub");
+        } catch (CustomBaseException ignored) {}
+
+        try {
+            throw new CustomBaseException("after-replace");
+        } catch (CustomBaseException ignored) {}
+
+        try {
+            throw new UnhandledTargetException("caught-target");
+        } catch (UnhandledTargetException ignored) {}
+
+        throw new UnhandledTargetException("uncaught-target");
+    }
+}
+"#;
+
+#[test]
+fn exception_options_filter_by_class_and_defer_unloaded() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("exception-options");
+    let source = dir.join("src/demo/ExceptionFilter.java");
+    write(&source, EXCEPTION_FILTER_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    assert_eq!(client.caps["supportsExceptionOptions"], json!(true));
+
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.ExceptionFilter",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+
+    // 类还没加载：通过 ClassPrepare 推迟装上，先报告 pending
+    let set = client.request(
+        "setExceptionBreakpoints",
+        json!({
+            "filters": [],
+            "exceptionOptions": [
+                {
+                    "path": [{ "names": ["demo.ExceptionFilter$CustomBaseException"] }],
+                    "breakMode": "always",
+                }
+            ],
+        }),
+    );
+    let bps = set["breakpoints"].as_array().unwrap();
+    assert_eq!(bps.len(), 1, "{set}");
+    assert_eq!(bps[0]["verified"], json!(false), "{set}");
+    assert_eq!(bps[0]["reason"], json!("pending"), "{set}");
+    let base_bp_id = bps[0]["id"].as_i64().unwrap();
+    client.request("configurationDone", json!({}));
+
+    // NoiseException 被跳过；CustomBaseException 准备就绪后断点生效
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["id"], json!(base_bp_id), "{changed}");
+    assert_eq!(changed["breakpoint"]["verified"], json!(true), "{changed}");
+
+    // 子类 CustomSubException 被捕获抛出时按 breakMode=always 停下
+    let thread = client.wait_stopped("exception");
+    let info = client.request("exceptionInfo", json!({"threadId": thread}));
+    assert_eq!(
+        info["exceptionId"],
+        json!("demo.ExceptionFilter$CustomSubException")
+    );
+    assert_eq!(info["description"], json!("caught-sub"));
+    assert_eq!(info["breakMode"], json!("always"));
+
+    // CustomBaseException 已经加载：再次设置立即 verified: true
+    let already_loaded = client.request(
+        "setExceptionBreakpoints",
+        json!({
+            "filters": [],
+            "exceptionOptions": [
+                {
+                    "path": [{ "names": ["demo.ExceptionFilter$CustomBaseException"] }],
+                    "breakMode": "always",
+                }
+            ],
+        }),
+    );
+    assert_eq!(
+        already_loaded["breakpoints"][0]["verified"],
+        json!(true),
+        "{already_loaded}"
+    );
+
+    // 替换掉先前的 exceptionOptions：清掉旧的 JDWP 请求，改成 CustomBaseException=never
+    // 和 UnhandledTargetException=unhandled
+    let replaced = client.request(
+        "setExceptionBreakpoints",
+        json!({
+            "filters": [],
+            "exceptionOptions": [
+                {
+                    "path": [{ "names": ["demo.ExceptionFilter$CustomBaseException"] }],
+                    "breakMode": "never",
+                },
+                {
+                    "path": [{ "names": ["demo.ExceptionFilter$UnhandledTargetException"] }],
+                    "breakMode": "unhandled",
+                },
+            ],
+        }),
+    );
+    let bps = replaced["breakpoints"].as_array().unwrap();
+    assert_eq!(bps.len(), 2, "{replaced}");
+    assert_eq!(bps[0]["verified"], json!(true), "{replaced}");
+    assert_eq!(bps[1]["verified"], json!(false), "{replaced}");
+    let target_bp_id = bps[1]["id"].as_i64().unwrap();
+
+    client.request("continue", json!({"threadId": thread}));
+
+    // after-replace（已替换）和 caught-target（unhandled 模式）都不停，只在 uncaught-target 停
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(
+        changed["breakpoint"]["id"],
+        json!(target_bp_id),
+        "{changed}"
+    );
+    assert_eq!(changed["breakpoint"]["verified"], json!(true), "{changed}");
+
+    let thread = client.wait_stopped("exception");
+    let info = client.request("exceptionInfo", json!({"threadId": thread}));
+    assert_eq!(
+        info["exceptionId"],
+        json!("demo.ExceptionFilter$UnhandledTargetException")
+    );
+    assert_eq!(info["description"], json!("uncaught-target"));
+    assert_eq!(info["breakMode"], json!("unhandled"));
+
+    client.request("continue", json!({"threadId": thread}));
+    let exited = client.wait_event("exited");
+    assert_eq!(exited["exitCode"], json!(1));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn resending_unchanged_exception_filters_keeps_stopping() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("exception-filters-resend");
+    let source = dir.join("src/demo/ExceptionFilter.java");
+    write(&source, EXCEPTION_FILTER_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.ExceptionFilter",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request("setExceptionBreakpoints", json!({ "filters": ["caught"] }));
+    client.request("configurationDone", json!({}));
+
+    let thread = client.wait_stopped("exception");
+    let info = client.request("exceptionInfo", json!({"threadId": thread}));
+    assert_eq!(info["description"], json!("ignore-1"), "{info}");
+    // 过滤器没变：留着原来的请求，之后照样停，而且只停一次
+    let set = client.request("setExceptionBreakpoints", json!({ "filters": ["caught"] }));
+    assert_eq!(set["breakpoints"], json!([{ "verified": true }]), "{set}");
+    client.request("continue", json!({"threadId": thread}));
+    let thread = client.wait_stopped("exception");
+    let info = client.request("exceptionInfo", json!({"threadId": thread}));
+    assert_eq!(info["description"], json!("caught-sub"), "{info}");
+
+    // 过滤器改了：换掉请求，之后不再停
+    client.request("setExceptionBreakpoints", json!({ "filters": [] }));
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -23,7 +23,8 @@ scripts/real-projects/run.sh classpath launch
 JA_REALPROJ_ONLY=mall,eladmin scripts/real-projects/run.sh
 ```
 
-Linux only. Needs `git`, `curl`, `python3` and network access for the first run. `run.sh`
+Runs on x86-64 and ARM64 Linux. It needs `git`, `curl`, `tar`, `python3`, network access
+for the first run and stable Rust when building the analyzer. `run.sh`
 downloads Maven 3.9.9 and Temurin JDKs 8, 11, 17, 21, 25, builds `java-analyzer` in release mode,
 clones the projects and lets Maven fill an isolated local repository. Everything goes under
 `$JA_REALPROJ_WORK` (default `~/.cache/ja-realproj`, a few GB); the real `~/.m2` and user
