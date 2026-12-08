@@ -22,7 +22,10 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use crate::{flow::DefiniteAssignment, view::View, Diagnostic, DiagnosticCode, Severity};
+use crate::{
+    blank_final::MaybeAssigned, flow::DefiniteAssignment, view::View, Diagnostic, DiagnosticCode,
+    Severity,
+};
 
 fn has_modifier(node: &SyntaxNode, kind: SyntaxKind) -> bool {
     node.children()
@@ -174,6 +177,8 @@ struct FieldUses {
     simple: bool,
     /// 在字段初值里赋值过
     in_field_initializer: bool,
+    /// 赋值到该字段的名字引用（简单名或 `this.x`）
+    assignments: FxHashSet<TextRange>,
     /// 解析到这个字段、按确定赋值规则算作读取它的名字引用：简单名，实例字段还有 `this.x`
     reads: FxHashSet<TextRange>,
 }
@@ -296,6 +301,9 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
             let Some(uses) = fields.get_mut(field) else {
                 continue;
             };
+            if simple {
+                uses.assignments.insert(name.syntax().text_range());
+            }
             let field_static = field_is_static(db, *field);
             match context_of(sema, file, &target) {
                 Context::Initializer(Some(class), is_static)
@@ -346,14 +354,9 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
         };
         // 构造器在 `super(...)` / `this(...)` 之前有语句（JDK 22 起的构造器序言）时，序言里可以
         // 给字段赋值，赋值发生在初始化块之前：这种类不检查读取
-        let has_prologue = ctors.iter().any(|ctor| {
-            ctor.body().is_some_and(|block| {
-                block.statements().skip(1).any(|stmt| {
-                    matches!(&stmt, ast::Stmt::ExprStmt(it)
-                        if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
-                })
-            })
-        });
+        let has_prologue = ctors
+            .iter()
+            .any(|ctor| ctor.body().is_some_and(|block| block_has_prologue(&block)));
         // 只在普通类里检查静态字段的读取（枚举常量的实参、类体先于静态初始化执行）
         let check_static_reads = data.kind == ClassKind::Class;
         for (id, uses) in &fields {
@@ -431,12 +434,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                     continue;
                 };
                 // `this(...)` 委托给别的构造器，由那个构造器负责
-                let delegates = block.statements().any(|stmt| {
-                    matches!(&stmt, ast::Stmt::ExprStmt(it)
-                        if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(call))
-                            if call.syntax().first_child().is_some_and(|c| c.kind() == SyntaxKind::THIS_EXPR)))
-                });
-                if delegates {
+                if block_delegates(&block) {
                     continue;
                 }
                 analysis.assigned = after_initializers;
@@ -464,7 +462,69 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 report_reads(&analysis.bad_reads, field_name, out);
             }
         }
+
+        // blank final 字段的重复赋值：初始化块 / 字段初值按书写顺序执行，然后每个不委托
+        // 的构造器都从同样的状态开始。
+        for (id, uses) in &fields {
+            if id.class != class || !uses.simple || uses.assignments.is_empty() {
+                continue;
+            }
+            let Some(field) = data.fields.get(id.idx as usize) else {
+                continue;
+            };
+            let is_static = field.flags.is_static();
+            let mut analysis = MaybeAssigned::new(&uses.assignments);
+            let mut assigned = false;
+            for (init_static, node) in &initializers {
+                if *init_static != is_static {
+                    continue;
+                }
+                assigned = analysis.run(node, assigned);
+            }
+            if !is_static {
+                for ctor in &ctors {
+                    let Some(block) = ctor.body() else {
+                        continue;
+                    };
+                    // `this(...)` 委托给别的构造器；构造器序言里的赋值顺序不同：都不判断
+                    if block_delegates(&block) || block_has_prologue(&block) {
+                        continue;
+                    }
+                    analysis.run(block.syntax(), assigned);
+                }
+            }
+            for &range in analysis.reports() {
+                out.push(Diagnostic {
+                    range,
+                    message: base_db::tr!(
+                        "final 字段 `{}` 可能已经被赋值",
+                        "Variable `{}` might already have been assigned",
+                        field.name
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::AssignToFinal,
+                    unused: false,
+                });
+            }
+        }
     }
+}
+
+/// 构造器以 `this(...)` 开头：初始化交给被委托的构造器。
+fn block_delegates(block: &ast::Block) -> bool {
+    block.statements().any(|stmt| {
+        matches!(&stmt, ast::Stmt::ExprStmt(it)
+            if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(call))
+                if call.syntax().first_child().is_some_and(|c| c.kind() == SyntaxKind::THIS_EXPR)))
+    })
+}
+
+/// `super(...)` / `this(...)` 之前还有语句（JDK 22 起的构造器序言）。
+fn block_has_prologue(block: &ast::Block) -> bool {
+    block.statements().skip(1).any(|stmt| {
+        matches!(&stmt, ast::Stmt::ExprStmt(it)
+            if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
+    })
 }
 
 fn field_is_static(db: &dyn Db, field: FieldId) -> bool {

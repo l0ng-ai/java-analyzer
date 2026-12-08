@@ -25,6 +25,7 @@ pub use spring::config_file_diagnostics;
 pub use suppress::suppression_key;
 mod annotation_targets;
 mod arrays;
+mod blank_final;
 mod boxing;
 mod bug_patterns;
 mod collections;
@@ -2722,6 +2723,71 @@ class Main {
             .collect();
         // 字段初值、实例初始化块（`this.a`）、构造器、静态初始化块；`other.b` 和 `this(...)` 之后的不算
         assert_eq!(reads, ["a", "a", "a", "S"], "{diags:?}");
+    }
+
+    #[test]
+    fn repeated_assignment_to_blank_finals() {
+        let diags = check(
+            r#"
+class Main {
+    void local() { final int f; f = 1; f = 2; }
+
+    void legalBranches(boolean b) {
+        final int f;
+        if (b) f = 1; else f = 2;
+        System.out.println(f);
+    }
+
+    void legalReturn(boolean b) {
+        final int f;
+        if (b) { f = 1; return; }
+        f = 2;
+        System.out.println(f);
+    }
+
+    static class Ctor {
+        final int f;
+        Ctor() { f = 1; f = 2; }
+    }
+
+    static class InitThenCtor {
+        final int f;
+        InitThenCtor() { f = 1; }
+        { f = 2; }
+    }
+
+    static class EveryCtor {
+        final int f;
+        EveryCtor(boolean b) { if (b) f = 1; else f = 2; }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["f", "f", "f"], "{diags:?}");
+    }
+
+    #[test]
+    fn blank_finals_in_loops() {
+        let diags = check(
+            r#"
+class Main {
+    void repeated(boolean b) { final int f; while (b) { f = 1; } }
+    void repeatedDo(boolean b) { final int f; do { f = 1; } while (b); }
+    void returnsInLoop(boolean b) { final int f; while (b) { if (b) { f = 1; return; } } f = 2; System.out.println(f); }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["f", "f"], "{diags:?}");
     }
 
     #[test]
