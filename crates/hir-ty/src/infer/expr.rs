@@ -2855,8 +2855,36 @@ impl InferCtx<'_> {
             ast::Expr::ParenExpr(paren) => {
                 paren.expr().is_some_and(|e| self.has_target_free_type(&e))
             }
+            ast::Expr::ConditionalExpr(cond) => self.conditional_has_target_free_type(cond),
             _ => has_declared_type(expr) || self.is_certain_call(expr),
         }
+    }
+
+    /// 条件表达式的类型是否确定：数值 / 布尔条件表达式是独立表达式（JLS §15.25），只要两个
+    /// 分支的类型都已知就是确定的。引用类型的条件表达式可能是 poly 表达式，合并类型也有已知
+    /// 问题，只在两个分支都是确定的表达式且类型相同时才当作确定。
+    fn conditional_has_target_free_type(&self, cond: &ast::ConditionalExpr) -> bool {
+        let branch_ty = |branch: Option<ast::Expr>| {
+            branch.and_then(|e| self.result.type_of(e.syntax().text_range()))
+        };
+        let (Some(then_ty), Some(else_ty)) =
+            (branch_ty(cond.then_expr()), branch_ty(cond.else_expr()))
+        else {
+            return false;
+        };
+        if then_ty.contains_unknown() || else_ty.contains_unknown() {
+            return false;
+        }
+        let Some(ty) = self.result.type_of(cond.syntax().text_range()) else {
+            return false;
+        };
+        if ty.contains_unknown() {
+            return false;
+        }
+        ty.is_primitive()
+            || (then_ty == else_ty
+                && cond.then_expr().is_some_and(|e| self.type_is_certain(&e))
+                && cond.else_expr().is_some_and(|e| self.type_is_certain(&e)))
     }
 
     /// 非泛型方法的调用，并且参数个数合得上的候选只有一个：返回类型不取决于重载决议的细节。
