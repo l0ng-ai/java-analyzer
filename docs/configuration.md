@@ -10,6 +10,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | Key | Default | Description |
 |---|---|---|
 | `jdkHome` | Auto-detected | JDK installation directory. See [JDK selection](#jdk-selection). |
+| `encoding` | Unset | Encoding for reading sources of modules whose build declares none (for example `"GBK"`; Java aliases such as `MS936` and `Cp1252` are accepted, spelled as in the build file). Modules with a declared encoding still use it, and valid UTF-8 files are still read as UTF-8. For legacy projects stored in an encoding such as GBK; the equivalent of IntelliJ's project encoding. |
 | `maven.useCli` | `true` | Allow Maven to fetch missing artifacts and POMs during import. The importer prefers the wrapper, tries exact coordinates first, and falls back to exporting the reactor's class paths if needed. Modules in the reactor do not require a separate `mvn install`. Failed fetches are remembered for the life of the server. |
 | `maven.localRepository` | Auto-detected | Local Maven repository directory. The lookup order is described below. |
 | `maven.settings` | Unset | Override the user settings file at `~/.m2/settings.xml`. The importer reads the local repository and mirrors from this file and passes it to Maven with `-s`. For a settings file under a Maven installation's `conf/`, `${maven.home}` resolves to that installation. |
@@ -31,7 +32,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | `diagnostics.inspections` | `true` | Enable flow analysis and inspections such as unreachable code, unhandled checked exceptions, string equality with `==` and self-assignment. |
 | `format` | Unset | Object containing [code style](#code-style-with-editorconfig) keys and string, number or boolean values, for example `{ "indent_size": 2, "ij_java_brace_style": "next_line" }`. Import layout comes from `.editorconfig`. |
 
-Changes to `jdkHome`, `maven.*` or `gradle.*` trigger a project reimport.
+Changes to `jdkHome`, `encoding`, `maven.*` or `gradle.*` trigger a project reimport.
 
 Maven local repository lookup starts with the explicit `maven.localRepository` option, then checks
 `-Dmaven.repo.local` in `MAVEN_OPTS`, `<localRepository>` in the user settings file, and
