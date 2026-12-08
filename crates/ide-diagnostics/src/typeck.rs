@@ -752,6 +752,7 @@ fn missing_implementation(
 
 /// 类自己和父类型里声明的一个方法，父类型的类型实参已经代换进去。
 struct InheritedMethod {
+    id: MethodId,
     owner: ClassId,
     owner_is_interface: bool,
     name: hir::Name,
@@ -813,6 +814,7 @@ fn inherited_methods(db: &dyn Db, class: ClassId) -> Option<Vec<InheritedMethod>
             };
             let sig = method_sig(db, id);
             res.push(InheritedMethod {
+                id,
                 owner,
                 owner_is_interface: owner_data.is_interface(),
                 name: method.name.clone(),
@@ -858,6 +860,64 @@ fn param_keys_match(a: &[Option<String>], b: &[Option<String>]) -> bool {
         })
 }
 
+/// 父类里的具体方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
+/// direct implementation，按方法所在类看到的签名判断）。`B<E extends Number>` 的
+/// `on(Number)` 靠擦除覆写 `A<E>.on(E)`，到 `C extends B<Integer>` 里代换成 `on(Integer)` 后
+/// 形参就对不上了，仍然算实现。
+///
+/// 和 javac 一样只看沿父类链最近的那个覆写方法，在它自己的类里连返回类型一起检查，到子类里
+/// 再查一遍（`Check.checkOverride`）：静态、访问级别更窄、返回类型不兼容的都不算。在子类里
+/// 形参已经对得上的、类自己的方法、泛型方法（还要比类型参数的上界）、接口的默认方法（javac
+/// 不这样算）都照原来的判断。
+fn implemented_in_superclass(
+    db: &dyn Db,
+    class: ClassId,
+    methods: &[InheritedMethod],
+    abstract_method: &InheritedMethod,
+) -> bool {
+    let nearest = methods.iter().find_map(|c| {
+        if c.owner_is_interface
+            || c.owner == abstract_method.owner
+            || c.name != abstract_method.name
+            || c.keys.len() != abstract_method.keys.len()
+        {
+            return None;
+        }
+        overridden_methods(db, c.id)
+            .methods
+            .into_iter()
+            .find(|o| o.method == abstract_method.id)
+            .map(|o| (c, o))
+    });
+    let Some((concrete, overridden)) = nearest else {
+        return false;
+    };
+    if concrete.owner == class
+        || concrete.is_abstract()
+        || concrete.flags.is_static()
+        || param_keys_match(&concrete.keys, &abstract_method.keys)
+        || concrete.rank() < abstract_method.rank()
+        || !hir::method_data(db, concrete.id).is_some_and(|d| d.type_params.is_empty())
+    {
+        return false;
+    }
+    let own_ret = method_sig(db, concrete.id).ret.clone();
+    let super_ret = erase_if(
+        db,
+        method_sig(db, abstract_method.id)
+            .ret
+            .subst(&overridden.subst),
+        overridden.erase,
+    );
+    return_type_compatible(db, &own_ret, &super_ret, overridden.exact)
+        && return_type_compatible(
+            db,
+            &concrete.ret,
+            &abstract_method.ret,
+            concrete.same_params(db, abstract_method),
+        )
+}
+
 fn unimplemented_abstract_methods(
     db: &dyn Db,
     class: ClassId,
@@ -894,6 +954,7 @@ fn unimplemented_abstract_methods(
             !is_object_method(&m.name, m.keys.len())
                 && is_accessible(db, m.flags, m.owner, Some(class))
                 && !methods.iter().any(|c| !c.is_abstract() && implements(c, m))
+                && !implemented_in_superclass(db, class, methods, m)
         })
         .map(|m| m.name.to_string())
         .collect();
