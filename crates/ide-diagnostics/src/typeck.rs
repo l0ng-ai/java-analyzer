@@ -21,12 +21,16 @@ use hir::{
     ClassId, ClassKind, GenericOwner, InferenceResult, MethodId, Modifiers, PrimitiveType,
     Resolution, Semantics, Subst, Ty, Visibility,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use crate::{hierarchy_is_resolved, view::View, Diagnostic, DiagnosticCode, Severity};
+use crate::{
+    blank_final::MaybeAssigned, hierarchy_is_resolved, view::View, Diagnostic, DiagnosticCode,
+    Severity,
+};
 use ide_db::overrides::{
     erase_if, is_raw, overridden_methods, raw_inherited_classes, same_ty, visibility_rank,
 };
@@ -126,6 +130,8 @@ fn final_assignments(
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
+    // 先按被赋值的变量收集赋值位置
+    let mut local_targets: FxHashMap<usize, FxHashSet<TextRange>> = FxHashMap::default();
     for target in assignment_targets(body) {
         let Some((name, _)) = referenced_name(&target) else {
             continue;
@@ -133,51 +139,7 @@ fn final_assignments(
         let range = name.text_range();
         match result.resolution(range) {
             Some(Resolution::Local(id)) => {
-                let local = result.local(*id);
-                if !body.text_range().contains_range(local.decl_range) {
-                    continue;
-                }
-                let decl = match body.covering_element(local.decl_range) {
-                    syntax::NodeOrToken::Node(node) => Some(node),
-                    syntax::NodeOrToken::Token(token) => token.parent(),
-                };
-                let Some(declarator) = decl.and_then(|n| {
-                    n.ancestors().find(|a| {
-                        matches!(
-                            a.kind(),
-                            SyntaxKind::VARIABLE_DECLARATOR
-                                | SyntaxKind::PARAM
-                                | SyntaxKind::RESOURCE
-                        )
-                    })
-                }) else {
-                    continue;
-                };
-                let is_final = match declarator.kind() {
-                    // try-with-resources 的资源隐含 final
-                    SyntaxKind::RESOURCE => true,
-                    SyntaxKind::PARAM => has_final(&declarator) || is_lombok_val(db, &declarator),
-                    // `final int x;` 之后的第一次赋值是合法的，需要"确定未赋值"分析，这里只看带初值的
-                    _ => {
-                        let has_initializer = ast::VariableDeclarator::cast(declarator.clone())
-                            .is_some_and(|d| d.initializer().is_some());
-                        has_initializer
-                            && declarator
-                                .parent()
-                                .is_some_and(|p| has_final(&p) || is_lombok_val(db, &p))
-                    }
-                };
-                if is_final {
-                    out.push(error(
-                        range,
-                        DiagnosticCode::AssignToFinal,
-                        base_db::tr!(
-                            "不能给 final 变量 `{}` 赋值",
-                            "Cannot assign a value to final variable `{}`",
-                            local.name
-                        ),
-                    ));
-                }
+                local_targets.entry(*id as usize).or_default().insert(range);
             }
             Some(Resolution::Field(field)) => {
                 if !field_flags(db, *field).is_some_and(|f| f.contains(Modifiers::FINAL)) {
@@ -200,6 +162,83 @@ fn final_assignments(
                 ));
             }
             _ => {}
+        }
+    }
+
+    for (idx, local) in result.locals().iter().enumerate() {
+        if !body.text_range().contains_range(local.decl_range) {
+            continue;
+        }
+        let decl = match body.covering_element(local.decl_range) {
+            syntax::NodeOrToken::Node(node) => Some(node),
+            syntax::NodeOrToken::Token(token) => token.parent(),
+        };
+        let Some(declarator) = decl.and_then(|n| {
+            n.ancestors().find(|a| {
+                matches!(
+                    a.kind(),
+                    SyntaxKind::VARIABLE_DECLARATOR | SyntaxKind::PARAM | SyntaxKind::RESOURCE
+                )
+            })
+        }) else {
+            continue;
+        };
+        let (is_final, initial) = match declarator.kind() {
+            // try-with-resources 的资源隐含 final，进入体时已经赋值
+            SyntaxKind::RESOURCE => (true, true),
+            // 形参（包括 catch、lambda、foreach 的）进入体时已经赋值
+            SyntaxKind::PARAM => (
+                has_final(&declarator) || is_lombok_val(db, &declarator),
+                true,
+            ),
+            _ => {
+                let has_initializer = ast::VariableDeclarator::cast(declarator.clone())
+                    .is_some_and(|d| d.initializer().is_some());
+                (
+                    declarator
+                        .parent()
+                        .is_some_and(|p| has_final(&p) || is_lombok_val(db, &p)),
+                    has_initializer,
+                )
+            }
+        };
+        if !is_final {
+            continue;
+        }
+        let empty = FxHashSet::default();
+        let targets = local_targets.get(&idx).unwrap_or(&empty);
+        if targets.is_empty() {
+            continue;
+        }
+        // 已经有初值（或进入体时已经赋值）的 final：任何赋值都非法
+        if initial {
+            for &range in targets {
+                out.push(error(
+                    range,
+                    DiagnosticCode::AssignToFinal,
+                    base_db::tr!(
+                        "不能给 final 变量 `{}` 赋值",
+                        "Cannot assign a value to final variable `{}`",
+                        local.name
+                    ),
+                ));
+            }
+            continue;
+        }
+        // 没有初值的 final：只有可能重复赋值时才报
+        let mut analysis = MaybeAssigned::new(targets);
+        analysis.reset_at(local.decl_range, initial);
+        analysis.run(body, initial);
+        for &range in analysis.reports() {
+            out.push(error(
+                range,
+                DiagnosticCode::AssignToFinal,
+                base_db::tr!(
+                    "变量 `{}` 可能已经被赋值",
+                    "Variable `{}` might already have been assigned",
+                    local.name
+                ),
+            ));
         }
     }
 }
