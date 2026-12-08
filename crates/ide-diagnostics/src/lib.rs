@@ -3670,4 +3670,32 @@ class Main {
             "{diags:?}"
         );
     }
+
+    /// switch 选择器：`long` / `float` / `double` / `boolean` 需要基本类型模式的预览，
+    /// 可转换为 int 的类型、包装类、`String` 不报。
+    #[test]
+    fn switch_selector_types() {
+        let diags = check(
+            r#"
+class Main {
+    void m(long l, float f, double d, boolean z, int i, char c, Integer boxed, String s) {
+        switch (l) {}
+        switch (f) {}
+        switch (d) {}
+        switch (z) {}
+        switch (i) {}
+        switch (c) {}
+        switch (boxed) {}
+        switch (s) {}
+    }
+}
+"#,
+        );
+        let selectors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::FeatureNotAvailable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(selectors, ["l", "f", "d", "z"], "{diags:?}");
+    }
 }

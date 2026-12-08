@@ -1628,6 +1628,56 @@ fn switch_dominance(
     }
 }
 
+/// switch 选择器的类型（JLS 14.11）：`long` / `float` / `double` / `boolean` 需要基本类型模式，
+/// 而它是预览特性；开启预览（并且语言级别等于 JDK 版本）时不报。
+fn switch_selector(
+    db: &dyn Db,
+    file: SourceFile,
+    node: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    if crate::language_level::primitive_patterns_enabled(db, file) {
+        return;
+    }
+    for switch in node.descendants() {
+        if !matches!(
+            switch.kind(),
+            SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_EXPR
+        ) {
+            continue;
+        }
+        let Some(scrutinee) = switch.children().find_map(ast::Expr::cast) else {
+            continue;
+        };
+        let Some(ty) = result.type_of(scrutinee.syntax().text_range()) else {
+            continue;
+        };
+        let Ty::Primitive(primitive) = ty else {
+            continue;
+        };
+        let primitive = *primitive;
+        if !matches!(
+            primitive,
+            PrimitiveType::Long
+                | PrimitiveType::Float
+                | PrimitiveType::Double
+                | PrimitiveType::Boolean
+        ) {
+            continue;
+        }
+        out.push(error(
+            scrutinee.syntax().text_range(),
+            DiagnosticCode::FeatureNotAvailable,
+            base_db::tr!(
+                "switch 选择器的类型 `{}` 需要基本类型模式，而它是预览特性：需要开启预览（--enable-preview），并且语言级别等于 JDK 版本",
+                "A switch selector of type `{}` requires primitive patterns, which are a preview feature: enable preview (--enable-preview) and use the JDK's language level",
+                primitive.name()
+            ),
+        ));
+    }
+}
+
 /// 涉及基本类型的模式（`instanceof` 和 switch 的标签）：值的类型和模式的类型必须可以互相转换。
 fn primitive_pattern_applicability(
     db: &dyn Db,
@@ -2265,6 +2315,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         duplicate_case_labels(&node, out);
         switch_exhaustiveness(db, sema, file, &node, &result, out);
         switch_dominance(db, sema, file, &node, &result, out);
+        switch_selector(db, file, &node, &result, out);
         primitive_pattern_applicability(db, sema, file, &node, &result, out);
     }
 }
