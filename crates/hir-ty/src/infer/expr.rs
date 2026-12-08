@@ -694,6 +694,9 @@ impl InferCtx<'_> {
                     self.infer_switch_block(&block, &scrutinee, true);
                 }
                 let results = self.yield_tys.pop().unwrap_or_default();
+                if let Some(boxed) = self.boxed_switch_result(&results) {
+                    return Value::Ty(boxed);
+                }
                 // 各分支结果按条件表达式的规则合并（`1` 和 `2L` 得到 long）
                 results
                     .into_iter()
@@ -708,6 +711,21 @@ impl InferCtx<'_> {
 
     // 下面几种表达式单独成函数（不内联）：`infer_value_inner` 随表达式的嵌套层层递归，
     // 它的栈帧要尽量小
+
+    /// 有 `null` 结果时不是数值 switch：各结果装箱后取最小上界（JLS §15.28.1），
+    /// `l` 和 `null` 得到 Long。只处理装箱后都相同的情况，其余照条件表达式的规则合并
+    #[inline(never)]
+    fn boxed_switch_result(&self, results: &[Ty]) -> Option<Ty> {
+        if !results.contains(&Ty::Null) || results.contains(&Ty::Unknown) {
+            return None;
+        }
+        let mut boxed = results
+            .iter()
+            .filter(|ty| **ty != Ty::Null)
+            .map(|ty| ty.boxed(self.db));
+        let first = boxed.next()?;
+        boxed.all(|ty| ty == first).then_some(first)
+    }
 
     #[inline(never)]
     fn infer_array_access(&mut self, it: &ast::ArrayAccess) -> Ty {
