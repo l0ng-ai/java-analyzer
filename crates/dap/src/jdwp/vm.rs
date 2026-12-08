@@ -52,7 +52,9 @@ mod cmd {
     pub const TR_RESUME: (u8, u8) = (11, 3);
     pub const TR_STOP: (u8, u8) = (11, 10);
     pub const TR_FRAMES: (u8, u8) = (11, 6);
+    pub const TR_FRAME_COUNT: (u8, u8) = (11, 7);
     pub const TR_SUSPEND_COUNT: (u8, u8) = (11, 12);
+    pub const TR_IS_VIRTUAL: (u8, u8) = (11, 15);
     pub const AR_LENGTH: (u8, u8) = (13, 1);
     pub const AR_GET_VALUES: (u8, u8) = (13, 2);
     pub const AR_SET_VALUES: (u8, u8) = (13, 3);
@@ -303,6 +305,8 @@ pub struct Vm {
     classes: RefCell<HashMap<u64, ClassInfo>>,
     line_tables: RefCell<HashMap<(u64, u64), Rc<LineTable>>>,
     variable_tables: RefCell<HashMap<MethodKey, Rc<Vec<Variable>>>>,
+    /// 线程是不是虚拟线程：线程创建后不会变，问过一次就记下
+    virtual_threads: RefCell<HashMap<u64, bool>>,
 }
 
 impl Vm {
@@ -330,6 +334,7 @@ impl Vm {
             classes: RefCell::default(),
             line_tables: RefCell::default(),
             variable_tables: RefCell::default(),
+            virtual_threads: RefCell::default(),
         })
     }
 
@@ -621,6 +626,30 @@ impl Vm {
         w.object(thread);
         let data = self.send(cmd::TR_SUSPEND_COUNT, w.finish())?;
         Reader::new(&data, self.sizes).i32()
+    }
+
+    /// 是否虚拟线程。JDK 21 之前没有这个命令，也没有虚拟线程。别的错误不记，下次再问。
+    pub fn thread_is_virtual(&self, thread: u64) -> anyhow::Result<bool> {
+        if let Some(known) = self.virtual_threads.borrow().get(&thread) {
+            return Ok(*known);
+        }
+        let mut w = self.writer();
+        w.object(thread);
+        let is_virtual = match self.send(cmd::TR_IS_VIRTUAL, w.finish()) {
+            Ok(data) => Reader::new(&data, self.sizes).bool()?,
+            Err(err) if super::is_error(&err, super::error_code::NOT_IMPLEMENTED) => false,
+            Err(err) => return Err(err),
+        };
+        self.virtual_threads.borrow_mut().insert(thread, is_virtual);
+        Ok(is_virtual)
+    }
+
+    /// 线程的栈帧数。线程必须已挂起。
+    pub fn frame_count(&self, thread: u64) -> anyhow::Result<usize> {
+        let mut w = self.writer();
+        w.object(thread);
+        let data = self.send(cmd::TR_FRAME_COUNT, w.finish())?;
+        Ok(Reader::new(&data, self.sizes).i32()?.max(0) as usize)
     }
 
     /// 线程的栈帧 `(帧 ID, 位置)`；`length` 为 -1 时取到栈底。线程必须已挂起。
@@ -1007,6 +1036,20 @@ impl Vm {
     }
 
     pub fn line_table(&self, class: u64, method: u64) -> anyhow::Result<Rc<LineTable>> {
+        self.query_line_table(class, method, true)
+    }
+
+    /// 同 `line_table`，但查询失败时返回错误，也不把空表记进缓存
+    pub fn known_line_table(&self, class: u64, method: u64) -> anyhow::Result<Rc<LineTable>> {
+        self.query_line_table(class, method, false)
+    }
+
+    fn query_line_table(
+        &self,
+        class: u64,
+        method: u64,
+        empty_on_error: bool,
+    ) -> anyhow::Result<Rc<LineTable>> {
         if let Some(table) = self.line_tables.borrow().get(&(class, method)) {
             return Ok(table.clone());
         }
@@ -1025,7 +1068,14 @@ impl Vm {
                 LineTable { lines }
             }
             // 没有行号信息、native / abstract 方法：当作空表
-            Err(_) => LineTable::default(),
+            Err(err)
+                if empty_on_error
+                    || super::is_error(&err, error_code::ABSENT_INFORMATION)
+                    || super::is_error(&err, error_code::NATIVE_METHOD) =>
+            {
+                LineTable::default()
+            }
+            Err(err) => return Err(err),
         };
         let table = Rc::new(table);
         self.line_tables
