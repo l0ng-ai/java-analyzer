@@ -82,32 +82,38 @@ pub fn member_type(db: &dyn Db, class: ClassId, name: &str) -> Option<ClassId> {
     }
     let mut seen = FxHashSet::default();
     seen.insert(class);
+    let package = class_header(db, class).map(|data| SmolStr::new(data.package()));
     direct_supers(db, class)
         .iter()
-        .find_map(|sup| inherited_member_type(db, *sup, name, &mut seen))
+        .find_map(|sup| inherited_member_type(db, *sup, name, package.as_deref(), &mut seen))
 }
 
-/// 子类能从 `class` 继承到的成员类型 `name`。
+/// 包 `package` 里的子类能从 `class` 继承到的成员类型 `name`。
 ///
-/// 父类型自己声明了同名的成员类型时，它隐藏更上层的同名类型：如果这个声明是私有的，
-/// 沿这条路径就什么也继承不到（`WeakHashMap` 的私有 `Entry` 挡住了 `Map.Entry`）。
+/// 父类型自己声明了同名的成员类型时，它隐藏更上层的同名类型：如果这个声明继承不到（私有的，
+/// 或者包私有而子类在别的包），沿这条路径就什么也继承不到（`WeakHashMap` 的私有 `Entry`
+/// 挡住了 `Map.Entry`）。
 fn inherited_member_type(
     db: &dyn Db,
     class: ClassId,
     name: &str,
+    package: Option<&str>,
     seen: &mut FxHashSet<ClassId>,
 ) -> Option<ClassId> {
     if !seen.insert(class) {
         return None;
     }
     if let Some(found) = nested_class(db, class, name) {
-        let private = class_header(db, found)
-            .is_some_and(|data| data.flags.visibility() == crate::Visibility::Private);
-        return (!private).then_some(found);
+        let hidden = class_header(db, found).is_some_and(|data| match data.flags.visibility() {
+            crate::Visibility::Private => true,
+            crate::Visibility::Package => package.is_some_and(|p| p != data.package()),
+            _ => false,
+        });
+        return (!hidden).then_some(found);
     }
     direct_supers(db, class)
         .iter()
-        .find_map(|sup| inherited_member_type(db, *sup, name, seen))
+        .find_map(|sup| inherited_member_type(db, *sup, name, package, seen))
 }
 
 /// 只在类型参数里找（方法的 → 各层类的）。
