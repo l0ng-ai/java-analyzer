@@ -47,6 +47,16 @@ class Main {
     assert!(own < inherited);
 }
 
+/// `p‿q` 里的 `‿` 是标识符字符（Pc），补全替换整个名字，而不是只替换 `q`。
+#[test]
+fn prefix_spans_connector_punctuation() {
+    let text = "class Main {\n    int p\u{203F}q;\n    int f() { return p\u{203F}q$0; }\n}\n";
+    let items = complete(text);
+    let item = find(&items, "p\u{203F}q");
+    let start = text.find("return ").unwrap() + "return ".len();
+    assert_eq!(u32::from(item.source_range.start()) as usize, start);
+}
+
 #[test]
 fn member_prefix_filters() {
     let items = complete(
