@@ -202,28 +202,24 @@ fn render_class(
         out.push_str(";\n");
     }
     if !is_interface && !is_enum {
-        stats.methods += usize::from(
-            class
+        let has_static_init = env.decompile_bodies()
+            && class
                 .methods
                 .iter()
-                .any(|m| m.name == "<clinit>" && m.code.is_some()),
-        );
-        match d.static_init(names, env, indent + 1) {
-            Some(Ok(text)) => {
-                stats.decompiled += 1;
-                out.push('\n');
-                out.push_str(&inner_pad);
-                out.push_str("static ");
-                out.push_str(&text);
-                out.push('\n');
-            }
-            Some(Err(e)) => *stats.failures.entry(e.0).or_default() += 1,
-            None => {
-                if class
-                    .methods
-                    .iter()
-                    .any(|m| m.name == "<clinit>" && m.code.is_some())
-                {
+                .any(|m| m.name == "<clinit>" && m.code.is_some());
+        stats.methods += usize::from(has_static_init);
+        if has_static_init {
+            match d.static_init(names, env, indent + 1) {
+                Some(Ok(text)) => {
+                    stats.decompiled += 1;
+                    out.push('\n');
+                    out.push_str(&inner_pad);
+                    out.push_str("static ");
+                    out.push_str(&text);
+                    out.push('\n');
+                }
+                Some(Err(e)) => *stats.failures.entry(e.0).or_default() += 1,
+                None => {
                     stats.decompiled += 1;
                 }
             }
@@ -241,7 +237,7 @@ fn render_class(
         out.push('\n');
         out.push_str(&inner_pad);
         out.push_str(&method_header(names, env, class, m, &param_names));
-        if m.code.is_none() {
+        if m.code.is_none() || !env.decompile_bodies() {
             out.push_str(";\n");
             continue;
         }

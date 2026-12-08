@@ -75,6 +75,10 @@ pub struct LibraryFiles {
     path_containers: Mutex<FxHashMap<PathBuf, PathBuf>>,
     /// 等着下载源码包的 jar，以及请求过的全部 jar（每个 jar 只请求一次）
     wanted_sources: Mutex<(Vec<PathBuf>, rustc_hash::FxHashSet<PathBuf>)>,
+    /// 磁盘上不在工程里、也不在类路径上的单个 class 文件：最外层类的二进制名 → 文件路径。
+    /// `classFile` 请求用 `archive` 读到一个这样的文件后就记下来，
+    /// 之后只给了 `binaryName` 的同一个类也能找到它（见 [`LibraryFiles::materialize_loose`]）。
+    loose_classes: Mutex<FxHashMap<String, PathBuf>>,
 }
 
 /// 桩代码的格式版本：生成规则（`ide::class_stub`）有变化时加一，让旧的缓存文件失效。
@@ -152,6 +156,7 @@ impl LibraryFiles {
             materialized: Mutex::new(FxHashMap::default()),
             path_containers: Mutex::new(FxHashMap::default()),
             wanted_sources: Mutex::default(),
+            loose_classes: Mutex::default(),
         }
     }
 
@@ -297,6 +302,68 @@ impl LibraryFiles {
             binary_archive: None,
             decompiled: kind == "stubs",
         })
+    }
+
+    /// 之前从磁盘上读到过的单个 class 文件（不在工程里、也不在类路径上）：
+    /// 最外层类的二进制名 → 文件路径；没读到过时为 `None`。
+    pub fn loose_class_file(&self, binary_name: &str) -> Option<PathBuf> {
+        let outermost = outermost_name(binary_name);
+        self.loose_classes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(outermost)
+            .cloned()
+    }
+
+    /// 把磁盘上的单个 class 文件（不在工程里、也不在类路径上，比如桌面上的）物化成可以打开的
+    /// `.java` 文件：反编译（或 `decompile` 关掉时生成签名桩），和依赖里没有源码包的类一致。
+    ///
+    /// 顺带记下文件位置，之后只给 `binaryName` 的同一个类也能找到。
+    pub fn materialize_loose(
+        &self,
+        class_file: &Path,
+        decompile: bool,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Ok(bytes) = fs::read(class_file) else {
+            return Ok(None);
+        };
+        let Ok(header) = classfile::parse_header(&bytes) else {
+            return Ok(None);
+        };
+        let outermost = outermost_name(&header.name).to_owned();
+        self.loose_classes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(outermost.clone(), class_file.to_path_buf());
+
+        let dir = self
+            .cache_dir
+            .join("stubs")
+            .join(stub_fingerprint(class_file, decompile));
+        let entry = format!("{outermost}.java");
+        let mut target = dir.clone();
+        for part in entry.split('/') {
+            target.push(part);
+        }
+        if target.is_file() {
+            return Ok(Some(target));
+        }
+        let env = LooseClassEnv {
+            dir: class_file
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+            decompile,
+        };
+        let mut stats = decompiler::DecompileStats::default();
+        let Ok(text) = decompiler::decompile_class_text(&bytes, &env, &mut stats) else {
+            return Ok(None);
+        };
+        if !write_file(&target, &text) {
+            return Ok(None);
+        }
+        write_origin(&dir, &DirOrigin::new(Some(class_file), None));
+        Ok(Some(target))
     }
 
     /// 工程重新导入后类路径可能变了，之前的结论作废。
@@ -448,6 +515,48 @@ fn write_file(path: &Path, text: &str) -> bool {
             tracing::warn!("无法写入 {}: {err}", path.display());
             false
         }
+    }
+}
+
+/// 最外层类的二进制名：`com/example/Tool$Helper` → `com/example/Tool`。
+fn outermost_name(binary_name: &str) -> &str {
+    let simple_start = binary_name.rfind('/').map_or(0, |i| i + 1);
+    match binary_name[simple_start..].find('$') {
+        Some(idx) => &binary_name[..simple_start + idx],
+        None => binary_name,
+    }
+}
+
+/// 单个 class 文件所在的目录当作类路径：嵌套类、匿名类从同目录的同名文件读，
+/// 其他类型查不到（引用它们时按全限定名写出）。
+struct LooseClassEnv {
+    dir: PathBuf,
+    decompile: bool,
+}
+
+impl LooseClassEnv {
+    /// `com/example/Tool$Helper` → 目录下的 `com/example/Tool$Helper.class`。
+    fn class_file(&self, binary_name: &str) -> Option<PathBuf> {
+        let mut path = self.dir.clone();
+        for part in binary_name.split('/') {
+            path.push(part);
+        }
+        path.set_extension("class");
+        path.is_file().then_some(path)
+    }
+}
+
+impl decompiler::ClassEnv for LooseClassEnv {
+    fn class_bytes(&self, binary_name: &str) -> Option<Vec<u8>> {
+        fs::read(self.class_file(binary_name)?).ok()
+    }
+
+    fn class_exists(&self, binary_name: &str) -> bool {
+        self.class_file(binary_name).is_some()
+    }
+
+    fn decompile_bodies(&self) -> bool {
+        self.decompile
     }
 }
 

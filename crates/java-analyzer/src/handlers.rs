@@ -1630,59 +1630,117 @@ pub fn class_file(
     params: lsp_ext::ClassFileParams,
 ) -> anyhow::Result<Option<lsp_ext::ClassFileResult>> {
     let archive = params.archive.as_deref().map(archive_path).transpose()?;
+    // `archive` 也可以直接是一个 class 文件：编辑器打开磁盘上的单个 `.class`（不在工程里、
+    // 也不在类路径上）时按名字找不到，直接读这个文件（l0ng-ai/java-analyzer#178）
+    let loose_file = archive.as_deref().filter(|path| is_class_file(path));
     let binary_name = match (&params.binary_name, &params.entry) {
         (Some(name), _) => normalize_binary_name(name),
         (None, Some(entry)) => entry_binary_name(archive.as_deref(), entry),
-        (None, None) => {
-            return Err(UserError(
-                base_db::trs!(
-                    "需要 archive 和 entry，或者 binaryName",
-                    "Either archive and entry, or binaryName, is required"
-                )
-                .to_owned(),
+        (None, None) => None,
+    };
+    if binary_name.is_none() && loose_file.is_none() {
+        return Err(UserError(
+            base_db::trs!(
+                "需要 archive 和 entry，或者 binaryName",
+                "Either archive and entry, or binaryName, is required"
             )
-            .into())
-        }
-    };
-    let Some(binary_name) = binary_name else {
-        return Ok(None);
-    };
+            .to_owned(),
+        )
+        .into());
+    }
+    let decompile = snap.config.user.decompiler.unwrap_or(true);
     // 目录里的类多半是工作区模块的编译输出，先找源码；jar 里的先当依赖库
     let output_dir = archive.as_deref().filter(|a| a.is_dir());
     let workspace_first = archive.is_none() || output_dir.is_some();
-    let workspace = |snap: &Snapshot| -> anyhow::Result<Option<Url>> {
+    let workspace = |snap: &Snapshot, name: &str| -> anyhow::Result<Option<Url>> {
         Ok(snap
             .analysis
-            .source_class_file(&binary_name, output_dir)?
+            .source_class_file(name, output_dir)?
             .and_then(|file_id| snap.url(file_id)))
     };
-    if workspace_first {
-        if let Some(uri) = workspace(&snap)? {
-            return Ok(Some(lsp_ext::ClassFileResult { uri }));
+    if let Some(name) = &binary_name {
+        if workspace_first {
+            if let Some(uri) = workspace(&snap, name)? {
+                return Ok(Some(lsp_ext::ClassFileResult { uri }));
+            }
+        }
+        let materialized = snap
+            .libraries
+            .materialize(&snap.analysis, name, None, decompile)?;
+        if let Some(path) = materialized {
+            // 没有源码包的库类：和跳转定义一样，后台去下载 sources jar，下载好后就地换掉桩文件
+            if snap.config.user.download_sources.unwrap_or(true) {
+                snap.libraries.want_sources(&snap.analysis, name, None)?;
+            }
+            return Ok(Some(lsp_ext::ClassFileResult {
+                uri: proto::path_to_url(&path)?,
+            }));
+        }
+        if !workspace_first {
+            if let Some(uri) = workspace(&snap, name)? {
+                return Ok(Some(lsp_ext::ClassFileResult { uri }));
+            }
         }
     }
-    let materialized = snap.libraries.materialize(
-        &snap.analysis,
-        &binary_name,
-        None,
-        snap.config.user.decompiler.unwrap_or(true),
-    )?;
-    if let Some(path) = materialized {
-        // 没有源码包的库类：和跳转定义一样，后台去下载 sources jar，下载好后就地换掉桩文件
-        if snap.config.user.download_sources.unwrap_or(true) {
-            snap.libraries
-                .want_sources(&snap.analysis, &binary_name, None)?;
-        }
-        return Ok(Some(lsp_ext::ClassFileResult {
-            uri: proto::path_to_url(&path)?,
-        }));
-    }
-    if !workspace_first {
-        if let Some(uri) = workspace(&snap)? {
-            return Ok(Some(lsp_ext::ClassFileResult { uri }));
+    // 按名字找不到的类：读磁盘上的 class 文件——`archive` 自己是 class 文件，
+    // 或者目录里有对应的条目；之前读到过的单个 class 文件也记得位置，只给
+    // `binaryName` 的请求同样能打开
+    if let Some(class_file) = loose_class_candidate(
+        &snap,
+        archive.as_deref(),
+        params.entry.as_deref(),
+        binary_name.as_deref(),
+    ) {
+        if let Some(path) = snap.libraries.materialize_loose(&class_file, decompile)? {
+            return Ok(Some(lsp_ext::ClassFileResult {
+                uri: proto::path_to_url(&path)?,
+            }));
         }
     }
     Ok(None)
+}
+
+/// 路径是不是一个 `.class` 文件。
+fn is_class_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
+}
+
+/// 磁盘上、按名字找不到的类对应的单个 class 文件：`archive` 自己是 class 文件，
+/// 或者目录里有 `entry` / 二进制名对应的条目；没有 `archive` 时是之前从磁盘
+/// 读到过的文件（见 `LibraryFiles::materialize_loose`）。
+fn loose_class_candidate(
+    snap: &Snapshot,
+    archive: Option<&std::path::Path>,
+    entry: Option<&str>,
+    binary_name: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let Some(archive) = archive else {
+        return binary_name.and_then(|name| snap.libraries.loose_class_file(name));
+    };
+    if archive.is_file() {
+        return is_class_file(archive).then(|| archive.to_path_buf());
+    }
+    if let Some(entry) = entry {
+        let entry = entry.replace('\\', "/");
+        let path = archive.join(entry.trim_start_matches('/'));
+        if is_class_file(&path) {
+            return Some(path);
+        }
+    }
+    if let Some(name) = binary_name {
+        let mut path = archive.to_path_buf();
+        for part in name.split('/') {
+            path.push(part);
+        }
+        path.set_extension("class");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// `archive` 参数：文件系统路径或 `file:` URI。

@@ -68,6 +68,10 @@ pub trait ClassEnv {
     fn is_generic(&self, _binary_name: &str) -> bool {
         false
     }
+    /// 方法体要不要反编译：`false` 时只输出声明（签名桩）。
+    fn decompile_bodies(&self) -> bool {
+        true
+    }
 }
 
 /// 工作量计数，用完就放弃，保证不会卡住。

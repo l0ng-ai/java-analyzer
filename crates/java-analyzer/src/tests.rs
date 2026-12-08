@@ -1894,6 +1894,62 @@ fn class_files_map_to_source_files() {
     client.shutdown();
 }
 
+/// 磁盘上、不在工程里也不在类路径上的单个 class 文件也能打开（l0ng-ai/java-analyzer#178）。
+#[test]
+fn class_file_off_the_class_path_opens_decompiled() {
+    let project = TempProject::new(&[
+        (
+            "java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\n",
+        ),
+        ("app/src/app/Main.java", "package app;\nclass Main {}\n"),
+    ]);
+    // 工程外的目录，比如桌面
+    let outside = TempProject::new(&[("notes.txt", "")]);
+    std::fs::create_dir_all(outside.path("com/example")).unwrap();
+    std::fs::write(outside.path("Server.class"), class_bytes("Server")).unwrap();
+    std::fs::write(
+        outside.path("com/example/Tool.class"),
+        class_bytes("com/example/Tool"),
+    )
+    .unwrap();
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let path_of = |result: &Value| -> PathBuf {
+        let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+        uri.to_file_path().unwrap()
+    };
+    let requests = [
+        json!({ "archive": outside.url(""), "entry": "Server.class" }),
+        json!({ "archive": outside.url(""), "entry": "com/example/Tool.class" }),
+        json!({ "binaryName": "com.example.Tool" }),
+    ];
+    let results: Vec<Value> = requests
+        .iter()
+        .map(|params| client.request_raw("java-analyzer/classFile", params.clone()))
+        .collect();
+    for result in &results {
+        assert!(!result.is_null(), "{results:?}");
+    }
+    // 打开的是物化出来的反编译文档
+    let server = path_of(&results[0]);
+    assert!(server.ends_with("Server.java"), "{results:?}");
+    let server_text = std::fs::read_to_string(&server).unwrap();
+    assert!(server_text.contains("class Server"), "{server_text}");
+    // class 文件本身也可以直接作为 `archive`
+    let direct = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "archive": outside.url("com/example/Tool.class") }),
+    );
+    assert!(!direct.is_null(), "{direct:?}");
+    let tool = path_of(&direct);
+    assert!(tool.ends_with("Tool.java"), "{direct:?}");
+    client.shutdown();
+}
+
 #[test]
 fn opening_an_unmodified_file_publishes_its_diagnostics() {
     // 磁盘上的 Main.java 本身有一处错误

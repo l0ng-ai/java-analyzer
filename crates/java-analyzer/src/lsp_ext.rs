@@ -3,9 +3,11 @@
 use lsp_types::{Location, Position, TextDocumentIdentifier, Url, WorkspaceEdit};
 use serde::{Deserialize, Serialize};
 
-/// `java-analyzer/classFile`：按 class 文件的位置（jar / jmod / 目录 + 条目名）或类的二进制名，
-/// 找到可以打开的源码文件。依赖库和 JDK 的类物化成磁盘上的文件（和跳转定义一样），
-/// 工作区里的类返回它的源文件。无法物化时结果为 `null`。
+/// `java-analyzer/classFile`：按 class 文件的位置（jar / jmod / 目录 + 条目名、单个 class 文件）
+/// 或类的二进制名，找到可以打开的源码文件。依赖库和 JDK 的类物化成磁盘上的文件（和跳转定义
+/// 一样），工作区里的类返回它的源文件。不在工程里、也不在类路径上的单个 class 文件
+/// （`archive` 直接是 class 文件，或目录里的条目）同样读出来物化；只给 `binaryName` 的
+/// 类，如果之前从磁盘读到过，也能打开。无法解析时结果为 `null`。
 pub enum ClassFile {}
 
 impl lsp_types::request::Request for ClassFile {
@@ -17,7 +19,7 @@ impl lsp_types::request::Request for ClassFile {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassFileParams {
-    /// jar、jmod、JDK 的 `lib/modules` 或 class 文件目录（路径或 `file:` URI）
+    /// jar、jmod、JDK 的 `lib/modules`、class 文件目录或单个 class 文件（路径或 `file:` URI）
     #[serde(default)]
     pub archive: Option<String>,
     /// 容器里的条目，例如 `com/google/common/collect/ImmutableList.class`
