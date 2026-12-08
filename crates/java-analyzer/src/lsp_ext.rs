@@ -583,3 +583,73 @@ pub struct MoveResult {
     pub edit: Option<WorkspaceEdit>,
     pub problems: Vec<RefactorProblem>,
 }
+
+/// `java-analyzer/findUsages`：语义查找用法，带上访问方式和用法种类。
+pub enum FindUsages {}
+
+impl lsp_types::request::Request for FindUsages {
+    type Params = FindUsagesParams;
+    type Result = Option<FindUsagesResult>;
+    const METHOD: &'static str = "java-analyzer/findUsages";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindUsagesParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    /// 搜索范围，默认只搜工作区源码。
+    #[serde(default)]
+    pub scope: UsagesScope,
+    #[serde(default)]
+    pub include_declaration: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsagesScope {
+    /// 工作区源码。
+    #[default]
+    Sources,
+    /// 再加上打开的依赖库源码。
+    All,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindUsagesResult {
+    pub usages: Vec<Usage>,
+    /// `false`：还有没打开、因而没搜到的库源码，结果可能不完整。
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub location: Location,
+    pub access: UsageAccess,
+    pub kind: UsageKind,
+    #[serde(default)]
+    pub declaration: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageAccess {
+    Read,
+    Write,
+    ReadWrite,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageKind {
+    Field,
+    Getter,
+    Setter,
+    Builder,
+    Method,
+    Type,
+    Unknown,
+}

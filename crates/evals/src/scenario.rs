@@ -35,6 +35,11 @@
 //! //? typedef m -> a | lib ...   跳转到类型定义
 //! //? impl m -> a b              跳转到实现，恰好是这些位置
 //! //? refs m = a b c             查找引用（不含声明），恰好是这些位置；`refs m =` 表示没有引用
+//! //? usages [all] [declare] m [complete:true|false] = a[:access[:kind]]...
+//!                                查找用法（`all` 也搜打开的库源码，`declare` 含声明）；
+//!                                `:` 后是期望的访问方式（read / write / readWrite / unknown）
+//!                                和用法种类（field / getter / setter / builder / method /
+//!                                type / unknown），`-` 表示不检查
 //! //? hover m ~ "文本"           悬停的签名里包含这段文本（`!~`：签名里不包含）
 //! //? complete m has a b         补全候选里有这些标签
 //! //? complete m lacks a b       补全候选里没有这些标签
@@ -177,6 +182,21 @@ pub enum TextCheck {
     Lacks(String),
 }
 
+/// `usages` 的搜索范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagesScope {
+    Sources,
+    All,
+}
+
+/// 一处期望的用法：标记，以及可选的访问方式和用法种类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageExpectation {
+    pub marker: String,
+    pub access: Option<String>,
+    pub kind: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expectation {
     Navigate {
@@ -187,6 +207,14 @@ pub enum Expectation {
     Refs {
         at: String,
         expected: Vec<String>,
+    },
+    /// 语义查找用法：`at` 处的符号、范围 / 声明 / 完整性选项和每个标记的访问方式与种类
+    Usages {
+        at: String,
+        scope: UsagesScope,
+        include_declaration: bool,
+        complete: Option<bool>,
+        expected: Vec<UsageExpectation>,
     },
     /// Spring 注入关系的行侧标记：`at` 所在的标记、方向和全部目标（`?` 结尾表示候选）
     BeanMarkers {
@@ -441,6 +469,63 @@ fn parse_expectation(line: &str) -> Result<Option<Expectation>, String> {
             Expectation::Refs {
                 at,
                 expected: head[3..].to_vec(),
+            }
+        }
+        Some("usages") => {
+            let mut scope = UsagesScope::Sources;
+            let mut include_declaration = false;
+            let mut complete = None;
+            let mut at = None;
+            let mut equals = None;
+            let mut index = 1;
+            while let Some(token) = arg(index) {
+                match token.as_str() {
+                    "=" => {
+                        equals = Some(index);
+                        break;
+                    }
+                    "all" => scope = UsagesScope::All,
+                    "declare" => include_declaration = true,
+                    _ if token.starts_with("complete:") => {
+                        complete = Some(match &token["complete:".len()..] {
+                            "true" => true,
+                            "false" => false,
+                            other => return Err(format!("complete 只能是 true 或 false: {other}")),
+                        });
+                    }
+                    _ => at = Some(word(arg(index))?),
+                }
+                index += 1;
+            }
+            let (Some(at), Some(equals)) = (at, equals) else {
+                return Err(
+                    "格式: usages [all] [declare] 标记 [complete:true|false] = 标记[:访问方式[:种类]]..."
+                        .to_owned(),
+                );
+            };
+            let mut expected = Vec::new();
+            for token in &head[equals + 1..] {
+                let mut parts = token.split(':');
+                let marker = parts.next().unwrap_or_default().to_owned();
+                if marker.is_empty() {
+                    return Err("用法标记不能为空".to_owned());
+                }
+                let field = |part: Option<&str>| {
+                    part.filter(|part| !part.is_empty() && *part != "-")
+                        .map(str::to_owned)
+                };
+                expected.push(UsageExpectation {
+                    marker,
+                    access: field(parts.next()),
+                    kind: field(parts.next()),
+                });
+            }
+            Expectation::Usages {
+                at,
+                scope,
+                include_declaration,
+                complete,
+                expected,
             }
         }
         Some("beans") => {

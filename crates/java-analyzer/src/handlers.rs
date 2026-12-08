@@ -340,6 +340,73 @@ pub fn references(
     Ok(Some(res))
 }
 
+/// `java-analyzer/findUsages`：带访问方式和用法种类的引用，`scope` 可选工作区源码或库源码。
+pub fn find_usages(
+    snap: Snapshot,
+    params: lsp_ext::FindUsagesParams,
+) -> anyhow::Result<Option<lsp_ext::FindUsagesResult>> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let scope = match params.scope {
+        lsp_ext::UsagesScope::Sources => ide::UsagesScope::Sources,
+        lsp_ext::UsagesScope::All => ide::UsagesScope::All,
+    };
+    let Some(result) = snap
+        .analysis
+        .find_usages(position, scope, params.include_declaration)?
+    else {
+        return Ok(None);
+    };
+    let mut usages = Vec::with_capacity(result.usages.len());
+    // 用法按文件排好了序：同一个文件只取一次文本和行索引
+    let mut current: Option<(FileId, Url, Doc)> = None;
+    for item in result.usages {
+        if current
+            .as_ref()
+            .is_none_or(|(file_id, _, _)| *file_id != item.file_id)
+        {
+            let Some(url) = snap.url(item.file_id) else {
+                continue;
+            };
+            current = Some((item.file_id, url, snap.doc(item.file_id)?));
+        }
+        let Some((_, url, doc)) = &current else {
+            continue;
+        };
+        usages.push(lsp_ext::Usage {
+            location: lsp::Location {
+                uri: url.clone(),
+                range: doc.range(item.range),
+            },
+            access: match item.access {
+                ide::AccessKind::Read => lsp_ext::UsageAccess::Read,
+                ide::AccessKind::Write => lsp_ext::UsageAccess::Write,
+                ide::AccessKind::ReadWrite => lsp_ext::UsageAccess::ReadWrite,
+                ide::AccessKind::Unknown => lsp_ext::UsageAccess::Unknown,
+            },
+            kind: match item.kind {
+                ide::UsageKind::Field => lsp_ext::UsageKind::Field,
+                ide::UsageKind::Getter => lsp_ext::UsageKind::Getter,
+                ide::UsageKind::Setter => lsp_ext::UsageKind::Setter,
+                ide::UsageKind::Builder => lsp_ext::UsageKind::Builder,
+                ide::UsageKind::Method => lsp_ext::UsageKind::Method,
+                ide::UsageKind::Type => lsp_ext::UsageKind::Type,
+                ide::UsageKind::Unknown => lsp_ext::UsageKind::Unknown,
+            },
+            declaration: item.is_declaration,
+        });
+    }
+    Ok(Some(lsp_ext::FindUsagesResult {
+        usages,
+        complete: result.complete,
+    }))
+}
+
 pub fn document_highlight(
     snap: Snapshot,
     params: lsp::DocumentHighlightParams,
