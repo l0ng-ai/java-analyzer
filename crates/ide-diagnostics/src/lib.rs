@@ -2637,6 +2637,40 @@ class Main {
     }
 
     #[test]
+    fn checked_exceptions_in_initializer_blocks() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+
+    static void thrower() throws E1 {}
+    static <T extends Exception> void generic(T t) throws T { throw t; }
+
+    static { thrower(); }
+    static { if (System.nanoTime() > 0) throw new E1(); }
+    static { try { thrower(); } catch (Exception e) { if (System.nanoTime() > 0) throw e; } }
+
+    static { try { thrower(); } catch (E1 e) { } }
+    static { if (System.nanoTime() > 0) throw new IllegalStateException(); }
+    static { generic(new IllegalStateException()); }
+
+    class Instance {
+        Instance() throws E1 {}
+        { if (System.nanoTime() > 0) throw new E1(); }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 静态初始化块报未处理的异常；实例初始化块由构造器的 throws 决定，不判断
+        assert_eq!(unhandled, ["thrower", "E1", "e"], "{diags:?}");
+    }
+
+    #[test]
     fn throw_of_call_and_cast_uses_the_static_type() {
         let diags = check(
             r#"
