@@ -257,48 +257,158 @@ fn private_access(
     }
 }
 
-/// 静态上下文里用简单名引用实例字段 / 实例方法。
+/// 声明上的 `static` 修饰符。
+fn has_static_modifier(node: &SyntaxNode) -> bool {
+    node.children()
+        .find_map(ast::ModifierList::cast)
+        .is_some_and(|list| list.has(SyntaxKind::STATIC_KW))
+}
+
+/// 静态初始化块 `static { .. }`。
+fn is_static_initializer(node: &SyntaxNode) -> bool {
+    has_static_modifier(node)
+        || node
+            .children_with_tokens()
+            .any(|e| e.kind() == SyntaxKind::STATIC_KW)
+}
+
+/// 类体对应的类：具名类、局部类和匿名类（体的语法树里也能找到后两者的声明）。
+fn class_of_body_scope(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+) -> Option<ClassId> {
+    if let Some(decl) = body.parent().and_then(ast::TypeDecl::cast) {
+        sema.class_of_decl(file, &decl)
+            .or_else(|| sema.local_class_of_decl(file, &decl))
+    } else {
+        sema.anonymous_class_of_body(file, body)
+    }
+}
+
+/// 在 `node` 处能不能拿到 `target`（`exact` 为 false 时也可以是它的子类）的实例。
+///
+/// 从里往外走：静态方法、静态初始化块、静态字段初值和静态嵌套类都会切断和外层实例的
+/// 联系；切断之前遇到的类如果是 `target` 或它的子类，它的实例就能当接收者。`None` 表示
+/// 判断不了（不报）。
+fn instance_available(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    target: ClassId,
+    exact: bool,
+) -> Option<bool> {
+    let mut barrier = false;
+    // 切断之前有类的继承关系没解析全：它可能就是 target 的子类，不能确定报错
+    let mut uncertain = false;
+    for ancestor in node.ancestors().skip(1) {
+        match ancestor.kind() {
+            SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {
+                barrier |= has_static_modifier(&ancestor);
+            }
+            SyntaxKind::INITIALIZER_BLOCK => barrier |= is_static_initializer(&ancestor),
+            SyntaxKind::FIELD_DECL => barrier |= has_static_modifier(&ancestor),
+            // 枚举常量的实参在静态上下文里；类体自己的实例由里面的匿名类提供
+            SyntaxKind::ENUM_CONSTANT => barrier = true,
+            SyntaxKind::CLASS_BODY => {
+                let class = class_of_body_scope(sema, file, &ancestor)?;
+                let related = class == target
+                    || (!exact && is_subtype(db, &Ty::class(class), &Ty::class(target)));
+                if related {
+                    if !barrier {
+                        return Some(true);
+                    }
+                    return if uncertain { None } else { Some(false) };
+                }
+                if !barrier && !hierarchy_is_resolved(db, class) {
+                    uncertain = true;
+                }
+                if class_header(db, class).is_some_and(|data| data.flags.is_static()) {
+                    barrier = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 不带限定符的 `this` / `super`：最内层类有实例就能用。
+fn innermost_instance_available(node: &SyntaxNode) -> bool {
+    for ancestor in node.ancestors().skip(1) {
+        match ancestor.kind() {
+            SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {
+                if has_static_modifier(&ancestor) {
+                    return false;
+                }
+            }
+            SyntaxKind::INITIALIZER_BLOCK => {
+                if is_static_initializer(&ancestor) {
+                    return false;
+                }
+            }
+            SyntaxKind::FIELD_DECL => {
+                if has_static_modifier(&ancestor) {
+                    return false;
+                }
+            }
+            // 枚举常量的实参在静态上下文里；类体自己的实例由里面的匿名类提供
+            SyntaxKind::ENUM_CONSTANT => return false,
+            SyntaxKind::CLASS_BODY => return true,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// 静态上下文里用简单名引用实例字段 / 实例方法，或使用 `this` / `super`。
 fn static_context(
     db: &dyn Db,
-    body: BodyId,
+    sema: &Semantics<'_>,
+    file: SourceFile,
     node: &SyntaxNode,
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let is_static = match body {
-        BodyId::Method(method) => {
-            method_flags(db, method).is_some_and(|(flags, ctor)| flags.is_static() && !ctor)
+    for this in node
+        .descendants()
+        .filter(|n| matches!(n.kind(), SyntaxKind::THIS_EXPR | SyntaxKind::SUPER_EXPR))
+    {
+        let qualifier = this.children().next();
+        match qualifier {
+            None => {
+                if innermost_instance_available(&this) {
+                    continue;
+                }
+            }
+            Some(qualifier) if this.kind() == SyntaxKind::THIS_EXPR => {
+                // `Outer.this`：Outer 是外层类时它必须有可用的实例
+                let name = qualifier
+                    .children()
+                    .find(|c| c.kind() == SyntaxKind::NAME_REF);
+                let Some(class) = name.and_then(|n| match result.resolution(n.text_range()) {
+                    Some(Resolution::Class(class)) => Some(class),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                if instance_available(db, sema, file, &this, *class, true) != Some(false) {
+                    continue;
+                }
+            }
+            // `Iface.super` 不在这个检查里
+            Some(_) => continue,
         }
-        BodyId::Field(field) => field_flags(db, field).is_some_and(|f| f.is_static()),
-        BodyId::Initializer { .. } => node
-            .children_with_tokens()
-            .any(|e| e.kind() == SyntaxKind::STATIC_KW),
-    };
-    if !is_static {
-        return;
-    }
-    // 匿名类 / 局部类的类体有自己的 this
-    let in_nested_class = |n: &SyntaxNode| {
-        n.ancestors()
-            .take_while(|a| a != node)
-            .any(|a| a.kind() == SyntaxKind::CLASS_BODY || ast::TypeDecl::can_cast(a.kind()))
-    };
-    for this in node.descendants().filter(|n| {
-        matches!(n.kind(), SyntaxKind::THIS_EXPR | SyntaxKind::SUPER_EXPR)
-            // `Outer.this` / `Iface.super` 带限定符的形式不在这里判断
-            && n.children().next().is_none()
-    }) {
-        if !in_nested_class(&this) {
-            out.push(error(
-                this.text_range(),
-                DiagnosticCode::StaticContext,
-                base_db::tr!(
-                    "不能在静态上下文里使用 `{}`",
-                    "Cannot use `{}` in a static context",
-                    this.text()
-                ),
-            ));
-        }
+        out.push(error(
+            this.text_range(),
+            DiagnosticCode::StaticContext,
+            base_db::tr!(
+                "不能在静态上下文里使用 `{}`",
+                "Cannot use `{}` in a static context",
+                this.text()
+            ),
+        ));
     }
     for name in node
         .descendants()
@@ -317,9 +427,6 @@ fn static_context(
         if !unqualified {
             continue;
         }
-        if in_nested_class(&name) {
-            continue;
-        }
         let (flags, declaring, what) = match result.resolution(name.text_range()) {
             Some(Resolution::Field(field)) => match field_flags(db, *field) {
                 Some(flags) => (flags, field.class, base_db::trs!("字段", "field")),
@@ -336,6 +443,9 @@ fn static_context(
             continue;
         };
         if flags.is_static() || (what == base_db::trs!("字段", "field") && owner.is_interface()) {
+            continue;
+        }
+        if instance_available(db, sema, file, &name, declaring, false) != Some(false) {
             continue;
         }
         out.push(error(
@@ -2308,7 +2418,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let result = file_body.result(view);
         final_assignments(db, sema, file, &node, &result, out);
         private_access(db, body, &node, &result, out);
-        static_context(db, body, &node, &result, out);
+        static_context(db, sema, file, &node, &result, out);
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
         misplaced_jumps(&node, out);
