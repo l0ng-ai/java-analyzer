@@ -1232,6 +1232,20 @@ impl Resolver {
         for (key, value) in &raw.properties {
             eff.properties.insert(key.clone(), value.clone());
         }
+        if let Some(p) = &raw.parent {
+            let (parent_group, parent_artifact, parent_version) = match &parent {
+                Some(parent) => (&parent.group, &parent.artifact, &parent.version),
+                None => (&p.group, &p.artifact, &p.version),
+            };
+            for prefix in ["project.parent", "pom.parent", "parent"] {
+                eff.properties
+                    .insert(format!("{prefix}.groupId"), parent_group.clone());
+                eff.properties
+                    .insert(format!("{prefix}.artifactId"), parent_artifact.clone());
+                eff.properties
+                    .insert(format!("{prefix}.version"), parent_version.clone());
+            }
+        }
         eff.version = interpolate(&eff.version, &eff.properties);
         eff.group = interpolate(&eff.group, &eff.properties);
         for prefix in ["project", "pom"] {
@@ -1241,12 +1255,6 @@ impl Resolver {
                 .insert(format!("{prefix}.artifactId"), eff.artifact.clone());
             eff.properties
                 .insert(format!("{prefix}.version"), eff.version.clone());
-        }
-        if let Some(p) = &raw.parent {
-            eff.properties
-                .insert("project.parent.version".into(), p.version.clone());
-            eff.properties
-                .insert("project.parent.groupId".into(), p.group.clone());
         }
         let basedir = eff.dir.to_string_lossy().into_owned();
         eff.properties
@@ -4625,5 +4633,86 @@ The following files have been resolved:\n\
                 artifact: "a".into()
             }
         ));
+    }
+
+    #[test]
+    fn parent_properties_interpolate_own_and_dependency_versions() {
+        let dir = temp_dir("parent-props");
+        let repo = dir.join("repo");
+        install_version(&repo, "parent", "2.11.2", "<packaging>pom</packaging>");
+        install_version(&repo, "child-a", "2.11.2", "");
+        install_version(&repo, "child-b", "2.11.2", "");
+        write(
+            &repo.join("g/bundle/2.11.2/bundle-2.11.2.pom"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>2.11.2</version></parent><groupId>${parent.groupId}</groupId>\
+             <artifactId>bundle</artifactId><version>${parent.version}</version>\
+             <properties><b.ver>${project.parent.version}</b.ver></properties>\
+             <dependencies>\
+             <dependency><groupId>g</groupId><artifactId>child-a</artifactId><version>${project.version}</version></dependency>\
+             <dependency><groupId>g</groupId><artifactId>child-b</artifactId><version>${b.ver}</version></dependency>\
+             </dependencies></project>",
+        );
+        write(&repo.join("g/bundle/2.11.2/bundle-2.11.2.jar"), "");
+
+        // 再测父 POM 用 ${revision} 时，子模块通过 ${project.parent.version} / ${pom.parent.version} 引用
+        write(
+            &dir.join("ci/pom.xml"),
+            "<project><groupId>g</groupId><artifactId>ci-parent</artifactId>\
+             <version>${revision}</version><packaging>pom</packaging>\
+             <properties><revision>3.0</revision></properties>\
+             <modules><module>child</module></modules></project>",
+        );
+        install_version(&repo, "ci-dep", "3.0", "");
+        let ci_child_pom = dir.join("ci/child/pom.xml");
+        write(
+            &ci_child_pom,
+            "<project><parent><groupId>g</groupId><artifactId>ci-parent</artifactId>\
+             <version>${revision}</version></parent><artifactId>ci-child</artifactId>\
+             <version>${project.parent.version}</version>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>ci-dep</artifactId>\
+             <version>${pom.parent.version}</version></dependency></dependencies></project>",
+        );
+
+        let (libs, first_resolver) = resolve_root(
+            &dir,
+            repo.clone(),
+            "<dependencies>\
+             <dependency><groupId>g</groupId><artifactId>bundle</artifactId><version>2.11.2</version></dependency>\
+             </dependencies>",
+        );
+        assert_eq!(
+            libs,
+            ["g:bundle:2.11.2", "g:child-a:2.11.2", "g:child-b:2.11.2"]
+        );
+        assert!(
+            first_resolver.missing.is_empty(),
+            "{:?}",
+            first_resolver.missing
+        );
+        assert!(
+            first_resolver.messages.is_empty(),
+            "{:?}",
+            first_resolver.messages
+        );
+
+        let mut ci_resolver = resolver(repo);
+        let eff = ci_resolver.effective(&ci_child_pom, 0).unwrap();
+        let ci_libs: Vec<String> = ci_resolver
+            .resolve_dependencies(&eff)
+            .into_iter()
+            .filter_map(|dep| match dep {
+                ResolvedDep::Library { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ci_libs, ["g:ci-dep:3.0"]);
+        assert!(ci_resolver.missing.is_empty(), "{:?}", ci_resolver.missing);
+        assert!(
+            ci_resolver.messages.is_empty(),
+            "{:?}",
+            ci_resolver.messages
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
