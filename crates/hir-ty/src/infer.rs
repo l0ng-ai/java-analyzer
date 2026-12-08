@@ -84,6 +84,21 @@ fn int_fits(value: i64, target: hir_def::PrimitiveType) -> bool {
     }
 }
 
+/// 强制转换目标里的基本类型（只认 int 和更窄的整型，别的类型不求值）。
+fn cast_primitive(ty: &ast::Type) -> Option<hir_def::PrimitiveType> {
+    use hir_def::PrimitiveType as P;
+    let ast::Type::PrimitiveType(prim) = ty else {
+        return None;
+    };
+    match prim.keyword()?.kind() {
+        SyntaxKind::BYTE_KW => Some(P::Byte),
+        SyntaxKind::SHORT_KW => Some(P::Short),
+        SyntaxKind::CHAR_KW => Some(P::Char),
+        SyntaxKind::INT_KW => Some(P::Int),
+        _ => None,
+    }
+}
+
 /// `new Foo<A>(..)`：写明了类型实参，既不是菱形 `new Foo<>()`，也不是匿名类。
 fn has_explicit_type_args(new: &ast::NewExpr) -> bool {
     new.body().is_none()
@@ -1099,9 +1114,9 @@ impl<'a> InferCtx<'a> {
             )
         );
         if from_small_int && to_small_int {
-            // 只有常量表达式的值在范围内时才能这样收窄：字面量看值，其它表达式确定不是常量才报
+            // 只有常量表达式的值在范围内时才能这样收窄：常量表达式看值，其它表达式确定不是常量才报
             let lossy = !self.suppress_unresolved
-                && match (int_literal_value(expr), to.unboxed(self.db)) {
+                && match (self.int_constant_value(expr), to.unboxed(self.db)) {
                     (Some(value), Some(target)) => !int_fits(value, target),
                     // 方法调用的类型要确定（重载决议不影响返回类型）
                     _ => {
@@ -1243,6 +1258,98 @@ impl<'a> InferCtx<'a> {
         }
         for (branch, ty) in [(then, a), (otherwise, b)] {
             self.check_assignable(branch.syntax().text_range(), &ty, to, &branch);
+        }
+    }
+
+    /// 整型常量表达式（JLS §15.29）的值：只有整个表达式确定是 int 常量时才返回。
+    /// 支持括号、一元 `+ - ~`、二元算术 / 位运算 / 移位、转换成 int 及更窄整型的强制转换，
+    /// 以及 final 局部变量。浮点、字符串拼接、条件表达式、方法调用等一律放弃求值。
+    fn int_constant_value(&self, expr: &ast::Expr) -> Option<i64> {
+        self.int_constant_value_at(expr, 0)
+    }
+
+    fn int_constant_value_at(&self, expr: &ast::Expr, depth: u32) -> Option<i64> {
+        // 引用 final 局部变量时会展开它的初始化式，深度限制防止循环
+        if depth > 16 {
+            return None;
+        }
+        match expr {
+            ast::Expr::ParenExpr(it) => self.int_constant_value_at(&it.expr()?, depth),
+            ast::Expr::Literal(_) => int_literal_value(expr),
+            ast::Expr::UnaryExpr(it) => {
+                let value = self.int_constant_value_at(&it.operand()?, depth)? as i32;
+                let value = match it.op_token()?.kind() {
+                    SyntaxKind::PLUS => value,
+                    SyntaxKind::MINUS => value.wrapping_neg(),
+                    SyntaxKind::TILDE => !value,
+                    _ => return None,
+                };
+                Some(i64::from(value))
+            }
+            ast::Expr::BinaryExpr(it) => {
+                let lhs = self.int_constant_value_at(&it.lhs()?, depth)? as i32;
+                let rhs = self.int_constant_value_at(&it.rhs()?, depth)? as i32;
+                // Java 的 int 运算按 32 位补码回绕，移位距离只取低 5 位
+                let value = match it.op_kind()? {
+                    SyntaxKind::PLUS => lhs.wrapping_add(rhs),
+                    SyntaxKind::MINUS => lhs.wrapping_sub(rhs),
+                    SyntaxKind::STAR => lhs.wrapping_mul(rhs),
+                    SyntaxKind::SLASH => lhs.checked_div(rhs)?,
+                    SyntaxKind::PERCENT => lhs.checked_rem(rhs)?,
+                    SyntaxKind::AMP => lhs & rhs,
+                    SyntaxKind::PIPE => lhs | rhs,
+                    SyntaxKind::CARET => lhs ^ rhs,
+                    SyntaxKind::SHL => lhs.wrapping_shl(rhs as u32),
+                    SyntaxKind::SHR => lhs.wrapping_shr(rhs as u32),
+                    SyntaxKind::USHR => (lhs as u32).wrapping_shr(rhs as u32) as i32,
+                    _ => return None,
+                };
+                Some(i64::from(value))
+            }
+            ast::Expr::CastExpr(it) => {
+                let target = cast_primitive(&it.ty()?)?;
+                let value = self.int_constant_value_at(&it.expr()?, depth)? as i32;
+                let value = match target {
+                    hir_def::PrimitiveType::Byte => i32::from(value as i8),
+                    hir_def::PrimitiveType::Short => i32::from(value as i16),
+                    hir_def::PrimitiveType::Char => i32::from(value as u16),
+                    hir_def::PrimitiveType::Int => value,
+                    _ => return None,
+                };
+                Some(i64::from(value))
+            }
+            ast::Expr::NameExpr(it) => {
+                let name = it.name_ref()?;
+                let Resolution::Local(local) =
+                    self.result.resolution(name.syntax().text_range())?
+                else {
+                    return None;
+                };
+                let data = &self.result.locals[*local as usize];
+                if data.kind != LocalKind::Local {
+                    return None;
+                }
+                let root = expr.syntax().ancestors().last()?;
+                let decl = root
+                    .covering_element(data.decl_range)
+                    .ancestors()
+                    .find_map(ast::LocalVarDecl::cast)?;
+                if !decl
+                    .modifier_list()
+                    .is_some_and(|list| list.has(SyntaxKind::FINAL_KW))
+                {
+                    return None;
+                }
+                let init = decl
+                    .declarators()
+                    .find(|d| {
+                        d.name()
+                            .is_some_and(|n| n.syntax().text_range() == data.decl_range)
+                    })?
+                    .initializer()?;
+                self.int_constant_value_at(&init, depth + 1)
+            }
+            _ => None,
         }
     }
 
