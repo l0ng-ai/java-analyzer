@@ -216,6 +216,26 @@ pub(crate) fn parse_exception_options(args: &Value) -> anyhow::Result<Vec<Except
     Ok(out)
 }
 
+/// 每个旧项对应新设置里第一个还没被对应、完全相同（目标、caught、uncaught）的有效项，返回它的 ID。
+fn pair_identical_entries(
+    old: &[ExceptionBreakpoint],
+    new: &[ExceptionBreakpoint],
+) -> Vec<Option<i64>> {
+    let mut taken = vec![false; new.len()];
+    old.iter()
+        .map(|bp| {
+            let i = (0..new.len()).find(|&i| {
+                !taken[i]
+                    && new[i].is_active()
+                    && (&new[i].target, new[i].caught, new[i].uncaught)
+                        == (&bp.target, bp.caught, bp.uncaught)
+            })?;
+            taken[i] = true;
+            Some(new[i].id)
+        })
+        .collect()
+}
+
 /// 给一个已准备好的异常类装上 JDWP `ExceptionOnly` 请求。
 fn install_exception_class(vm: &Vm, bp: &mut ExceptionBreakpoint, class: u64) -> bool {
     if !bp.is_active() || bp.examined.contains(&class) {
@@ -694,17 +714,18 @@ impl Session {
         }
         let mut exception_breakpoints = parse_exception_options(args)?;
 
+        for bp in &mut exception_breakpoints {
+            self.next_breakpoint_id += 1;
+            bp.id = self.next_breakpoint_id;
+        }
+
         let caught = filters.iter().any(|f| f == "caught");
         let uncaught = filters.iter().any(|f| f == "uncaught");
         // 过滤器没变就留着原来的请求：换成新请求会让它已经发出的事件被当成过期事件丢掉
         let keep_filter_request =
             self.exception_filters == (caught, uncaught) && self.exception_request.is_some();
-        self.clear_exception_requests(keep_filter_request);
+        self.clear_exception_requests(keep_filter_request, &exception_breakpoints);
         self.exception_filters = (caught, uncaught);
-        for bp in &mut exception_breakpoints {
-            self.next_breakpoint_id += 1;
-            bp.id = self.next_breakpoint_id;
-        }
         self.exception_breakpoints = exception_breakpoints;
         if self.vm.is_some() {
             if !keep_filter_request {
@@ -731,6 +752,7 @@ impl Session {
     pub(crate) fn apply_exception_requests(&mut self) -> anyhow::Result<()> {
         // 新连接：上一个连接留下的请求 ID 在这里没有意义
         self.retired_filter_requests.clear();
+        self.retired_option_requests.clear();
         self.apply_filter_request()?;
         self.install_exception_breakpoints()
     }
@@ -765,10 +787,12 @@ impl Session {
         Ok(())
     }
 
-    fn clear_exception_requests(&mut self, keep_filter_request: bool) {
+    /// `new` 是接下来要装的设置（已分配 ID）。
+    fn clear_exception_requests(&mut self, keep_filter_request: bool, new: &[ExceptionBreakpoint]) {
         let Some(vm) = &self.vm else {
             self.exception_request = None;
             self.retired_filter_requests.clear();
+            self.retired_option_requests.clear();
             for bp in &mut self.exception_breakpoints {
                 bp.reset();
             }
@@ -782,15 +806,31 @@ impl Session {
                 }
             }
         }
-        for bp in &mut self.exception_breakpoints {
+        // 新设置里有完全相同的一项时，清除成功的请求记为换掉的请求、归到那一项，之前换掉的也改归那一项；
+        // 换掉之前 JVM 已经发出的事件可以照新设置补停。和过滤器一样，假定同一连接里清掉的请求 ID 不会再分配
+        let pairs = pair_identical_entries(&self.exception_breakpoints, new);
+        let mut retired_options = Vec::new();
+        for (bp, same) in self.exception_breakpoints.iter_mut().zip(pairs) {
             for request in bp.prepare_requests.drain(..) {
                 let _ = vm.clear_event(event_kind::CLASS_PREPARE, request);
             }
             for request in bp.requests.drain(..) {
-                let _ = vm.clear_event(event_kind::EXCEPTION, request);
+                let cleared = vm.clear_event(event_kind::EXCEPTION, request).is_ok();
+                if let (true, Some(id)) = (cleared, same) {
+                    retired_options.push((request, id));
+                }
+            }
+            if let Some(id) = same {
+                retired_options.extend(
+                    self.retired_option_requests
+                        .iter()
+                        .filter(|(_, owner)| *owner == bp.id)
+                        .map(|(request, _)| (*request, id)),
+                );
             }
             bp.examined.clear();
         }
+        self.retired_option_requests = retired_options;
     }
 
     pub(crate) fn exception_breakpoint_json(&self, bp: &ExceptionBreakpoint) -> Value {
@@ -837,6 +877,18 @@ impl Session {
         let (want_caught, want_uncaught) = self.exception_filters;
         self.retired_filter_requests.contains(&request)
             && if caught { want_caught } else { want_uncaught }
+    }
+
+    /// 换掉的选项请求发出的事件：对应的新项已经装上请求时返回它的断点 ID。
+    pub(crate) fn retired_option_hit(&self, request: i32) -> Option<i64> {
+        let (_, id) = self
+            .retired_option_requests
+            .iter()
+            .find(|(retired, _)| *retired == request)?;
+        self.exception_breakpoints
+            .iter()
+            .any(|bp| bp.id == *id && !bp.requests.is_empty())
+            .then_some(*id)
     }
 
     pub(crate) fn exception_hit_ids(&self, request: i32) -> Vec<i64> {
@@ -1043,7 +1095,53 @@ mod tests {
         assert!(!session.retired_filter_matches(7, true));
         assert!(session.retired_filter_matches(7, false));
         // 没有连接时清掉，之后的连接不会认错
-        session.clear_exception_requests(false);
+        session.clear_exception_requests(false, &[]);
         assert!(!session.retired_filter_matches(7, false));
+    }
+
+    #[test]
+    fn pairs_each_old_entry_with_one_identical_new_entry() {
+        let parse = |options: Value, first_id: i64| {
+            let mut bps = parse_exception_options(&json!({ "exceptionOptions": options })).unwrap();
+            for (i, bp) in bps.iter_mut().enumerate() {
+                bp.id = first_id + i as i64;
+            }
+            bps
+        };
+        let rt = json!({ "path": [{ "names": ["demo.E"] }], "breakMode": "always" });
+        let old = parse(
+            json!([rt, rt, { "breakMode": "always" }, { "breakMode": "never" }, { "breakMode": "unhandled" }]),
+            1,
+        );
+        let new = parse(
+            json!([{ "breakMode": "never" }, { "breakMode": "always" }, rt, { "path": [{ "names": ["demo.F"] }], "breakMode": "always" }]),
+            10,
+        );
+        // 重复的旧项只有第一个配上；不生效的项、目标或停法不同的项都不配
+        assert_eq!(
+            pair_identical_entries(&old, &new),
+            vec![Some(12), None, Some(11), None, None]
+        );
+    }
+
+    #[test]
+    fn retired_option_events_follow_the_installed_entry() {
+        let mut session = Session::new(crate::protocol::Output::new(Box::new(|_| {})));
+        let mut bp = parse_exception_options(&json!({
+            "exceptionOptions": [{ "path": [{ "names": ["demo.E"] }], "breakMode": "always" }]
+        }))
+        .unwrap()
+        .remove(0);
+        bp.id = 3;
+        session.exception_breakpoints = vec![bp];
+        session.retired_option_requests.push((7, 3));
+        // 新项还没装上请求：不停
+        assert_eq!(session.retired_option_hit(7), None);
+        session.exception_breakpoints[0].requests.push(9);
+        assert_eq!(session.retired_option_hit(7), Some(3));
+        assert_eq!(session.retired_option_hit(8), None);
+        // 没有连接时清掉，之后的连接不会认错
+        session.clear_exception_requests(false, &[]);
+        assert!(session.retired_option_requests.is_empty());
     }
 }

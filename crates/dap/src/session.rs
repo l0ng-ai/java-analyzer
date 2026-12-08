@@ -146,6 +146,8 @@ pub struct Session {
     pub(crate) exception_request: Option<i32>,
     /// 当前连接里换掉的过滤器请求：换掉之前 JVM 已经发出的事件，仍符合当前过滤器时作为补停候选
     pub(crate) retired_filter_requests: Vec<i32>,
+    /// 当前连接里清掉的选项请求和新设置里完全相同的那一项：(JDWP 请求, 那一项的断点 ID)
+    pub(crate) retired_option_requests: Vec<(i32, i64)>,
     pub(crate) exception_breakpoints: Vec<ExceptionBreakpoint>,
     step_filters: StepFilterSettings,
     step_request: Option<ActiveStep>,
@@ -196,6 +198,7 @@ impl Session {
             exception_filters: (false, false),
             exception_request: None,
             retired_filter_requests: Vec::new(),
+            retired_option_requests: Vec::new(),
             exception_breakpoints: Vec::new(),
             step_filters: StepFilterSettings::default(),
             step_request: None,
@@ -675,6 +678,7 @@ impl Session {
     /// 连接断开：JVM 退出了（或者网络断了）。
     fn on_vm_closed(&mut self) {
         self.retired_filter_requests.clear();
+        self.retired_option_requests.clear();
         if self.vm.take().is_none() && self.terminated_sent {
             return;
         }
@@ -720,8 +724,9 @@ impl Session {
         let mut stop: Option<Stop> = None;
         let mut hold = false;
         let mut continue_step: Option<(u64, StepDepth)> = None;
-        // 换掉的过滤器请求发出的异常事件：(线程, 异常对象, 是否被捕获)
-        let mut retired: Option<(u64, u64, bool)> = None;
+        // 换掉的过滤器请求或选项请求发出的异常事件：(线程, 异常对象, 是否被捕获, 命中的断点)；
+        // 过滤器的优先，不看事件在事件集里的顺序
+        let mut retired: Option<(u64, u64, bool, Vec<i64>)> = None;
         let merge = |stop: &mut Option<Stop>, new: Stop| {
             if stop.as_ref().is_none_or(|s| new.priority() > s.priority()) {
                 *stop = Some(new);
@@ -812,8 +817,17 @@ impl Session {
                 } => {
                     let caught = catch_location.is_some();
                     if !self.owns_exception_request(*request) {
-                        if retired.is_none() && self.retired_filter_matches(*request, caught) {
-                            retired = exception.object_id().map(|id| (*thread, id, caught));
+                        let filter_chosen = retired.as_ref().is_some_and(|r| r.3.is_empty());
+                        if !filter_chosen && self.retired_filter_matches(*request, caught) {
+                            retired = exception
+                                .object_id()
+                                .map(|id| (*thread, id, caught, Vec::new()));
+                        } else if retired.is_none() {
+                            if let Some(hit) = self.retired_option_hit(*request) {
+                                retired = exception
+                                    .object_id()
+                                    .map(|id| (*thread, id, caught, vec![hit]));
+                            }
                         }
                         continue;
                     }
@@ -838,10 +852,10 @@ impl Session {
             && self.suspends == 0
             && !vm.connection().is_closed()
         {
-            if let Some((thread, id, caught)) = retired {
+            if let Some((thread, id, caught, hit_breakpoints)) = retired {
                 // 客户端可能已经让 JVM 继续运行，这个事件的挂起已被抵掉：线程没挂起就不停
                 if vm.thread_suspend_count(thread).is_ok_and(|count| count > 0) {
-                    stop = self.exception_stop(vm, thread, id, caught, Vec::new(), true);
+                    stop = self.exception_stop(vm, thread, id, caught, hit_breakpoints, true);
                 }
             }
         }
