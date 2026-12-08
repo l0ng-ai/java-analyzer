@@ -3071,6 +3071,59 @@ class Main {
         assert!(errors.is_empty(), "{errors:#?}");
     }
 
+    /// 菱形匿名类没有登记成类，但它的方法仍要按推断出的父类型检查覆写，类仍要检查抽象方法
+    /// 是否实现（#187）。
+    #[test]
+    fn diamond_anonymous_class_members_are_checked() {
+        let diags = check(
+            r#"
+interface Cmp<T> {
+    int compare(T a, T b);
+}
+
+class Main {
+    void m() {
+        Cmp<String> weaker = new Cmp<>() {
+            int compare(String a, String b) { return 0; }
+        };
+        Cmp<String> staticOverride = new Cmp<>() {
+            static int compare(String a, String b) { return 0; }
+        };
+        Cmp<String> badReturn = new Cmp<>() {
+            public Object compare(String a, String b) { return 0; }
+        };
+        Cmp<String> missing = new Cmp<>() {};
+        Cmp<String> ok = new Cmp<>() {
+            public int compare(String a, String b) { return 0; }
+        };
+    }
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidOverride | DiagnosticCode::MissingImplementation
+                )
+            })
+            .collect();
+        let compare = "compare".to_owned();
+        let anon = "Cmp<>".to_owned();
+        assert_eq!(
+            found,
+            [
+                (DiagnosticCode::InvalidOverride, compare.clone()),
+                (DiagnosticCode::InvalidOverride, compare.clone()),
+                (DiagnosticCode::MissingImplementation, anon.clone()),
+                (DiagnosticCode::InvalidOverride, compare),
+                (DiagnosticCode::MissingImplementation, anon),
+            ],
+            "{found:?}"
+        );
+    }
+
     #[test]
     fn no_false_errors_from_type_name_lookup() {
         let errors = errors_in_all_files(

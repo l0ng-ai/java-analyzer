@@ -44,8 +44,8 @@ pub use crate::{
     },
     lombok::AccessorKind,
     lower::{
-        is_compact_source, lower_file, lower_file_with, lower_param_type, lower_type,
-        param_null_annotation, SourceMap,
+        is_compact_source, lower_file, lower_file_with, lower_modifiers, lower_param_type,
+        lower_type, param_null_annotation, SourceMap,
     },
     modules::{module_graph, module_import_candidates, module_imports, ModuleGraph, ModuleInfo},
     resolver::{
