@@ -10,7 +10,7 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution};
+use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution, ResultTy};
 use crate::{
     lower::{class_supertypes, method_sig, this_ty},
     members::{
@@ -18,7 +18,7 @@ use crate::{
         MethodCandidate,
     },
     method_resolution::{certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call},
-    subtype::{binary_numeric_promotion, is_subtype},
+    subtype::{binary_numeric_promotion, is_subtype, primitive_widens},
     ty::{Subst, Ty},
 };
 
@@ -662,18 +662,11 @@ impl InferCtx<'_> {
                 });
                 // `flag ? b : 0`：一边是 byte / short / char（或它的包装类），另一边是能用它表示的
                 // int 常量时，结果是这个窄类型（JLS §15.25）
-                let narrowed = |ty: &Ty, other: Option<&ast::Expr>| {
-                    let narrow = ty.unboxed(db).filter(|p| {
-                        matches!(
-                            p,
-                            PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
-                        )
-                    })?;
-                    let value = super::int_literal_value(other?)?;
-                    super::int_fits(value, narrow).then_some(Ty::Primitive(narrow))
-                };
-                narrowed(&then, else_expr.as_ref())
-                    .or_else(|| narrowed(&otherwise, then_expr.as_ref()))
+                let choices = [
+                    (then.clone(), then_expr.as_ref()),
+                    (otherwise.clone(), else_expr.as_ref()),
+                ];
+                self.numeric_choice(&choices)
                     .unwrap_or_else(|| self.merge_branches(&then, &otherwise))
             }
             ast::Expr::InstanceofExpr(it) => self.infer_instanceof(it),
@@ -714,11 +707,9 @@ impl InferCtx<'_> {
                 if let Some(boxed) = self.boxed_switch_result(&results) {
                     return Value::Ty(boxed);
                 }
-                // 各分支结果按条件表达式的规则合并（`1` 和 `2L` 得到 long）
-                results
-                    .into_iter()
-                    .filter(|ty| !matches!(ty, Ty::Unknown | Ty::Null))
-                    .reduce(|a, b| self.merge_branches(&a, &b))
+                // 各分支结果按条件表达式 / 数值选择上下文的规则合并（`1` 和 `2L` 得到 long，
+                // byte 和放得下的 int 常量得到 byte）
+                self.merge_switch_results(&results)
                     .or_else(|| expected.cloned())
                     .unwrap_or(Ty::Unknown)
             }
@@ -732,16 +723,76 @@ impl InferCtx<'_> {
     /// 有 `null` 结果时不是数值 switch：各结果装箱后取最小上界（JLS §15.28.1），
     /// `l` 和 `null` 得到 Long。只处理装箱后都相同的情况，其余照条件表达式的规则合并
     #[inline(never)]
-    fn boxed_switch_result(&self, results: &[Ty]) -> Option<Ty> {
-        if !results.contains(&Ty::Null) || results.contains(&Ty::Unknown) {
+    fn boxed_switch_result(&self, results: &[ResultTy]) -> Option<Ty> {
+        if !results.iter().any(|r| r.ty == Ty::Null) || results.iter().any(|r| r.ty == Ty::Unknown)
+        {
             return None;
         }
         let mut boxed = results
             .iter()
-            .filter(|ty| **ty != Ty::Null)
-            .map(|ty| ty.boxed(self.db));
+            .filter(|r| r.ty != Ty::Null)
+            .map(|r| r.ty.boxed(self.db));
         let first = boxed.next()?;
         boxed.all(|ty| ty == first).then_some(first)
+    }
+
+    /// switch 表达式各分支结果的合并类型：数值时按数值选择上下文（含窄类型规则），
+    /// 否则沿用原来的分支合并。
+    fn merge_switch_results(&self, results: &[ResultTy]) -> Option<Ty> {
+        let choices: Vec<(Ty, Option<&ast::Expr>)> = results
+            .iter()
+            .map(|r| (r.ty.clone(), r.expr.as_ref()))
+            .collect();
+        if let Some(ty) = self.numeric_choice(&choices) {
+            return Some(ty);
+        }
+        results
+            .iter()
+            .filter(|r| !matches!(r.ty, Ty::Unknown | Ty::Null))
+            .map(|r| r.ty.clone())
+            .reduce(|a, b| self.merge_branches(&a, &b))
+    }
+
+    /// 数值选择上下文（条件表达式、switch 表达式的结果，JLS §15.25 / §5.6）的类型：
+    /// 一个分支是 byte / short / char，其余都是能放进它的 int 常量表达式时取这个窄类型；
+    /// 否则按基本类型提升取第一个所有类型都能拓宽到的类型。不是数值时返回 `None`。
+    fn numeric_choice(&self, choices: &[(Ty, Option<&ast::Expr>)]) -> Option<Ty> {
+        use PrimitiveType as P;
+        let unboxed = choices
+            .iter()
+            .map(|(ty, _)| ty.unboxed(self.db))
+            .collect::<Option<Vec<_>>>()?;
+        // 窄类型 + 其余都是放得下的 int 常量（JLS §15.25）
+        for target in [P::Byte, P::Short, P::Char] {
+            if !unboxed.contains(&target) {
+                continue;
+            }
+            let fits = unboxed.iter().enumerate().all(|(i, ty)| {
+                *ty == target
+                    || (*ty == P::Int
+                        && choices[i]
+                            .1
+                            .and_then(|e| self.int_constant_value(e))
+                            .is_some_and(|v| super::int_fits(v, target)))
+            });
+            if fits {
+                return Some(Ty::Primitive(target));
+            }
+        }
+        // 基本类型提升，顺序和 javac 一致
+        [
+            P::Byte,
+            P::Char,
+            P::Short,
+            P::Int,
+            P::Long,
+            P::Float,
+            P::Double,
+            P::Boolean,
+        ]
+        .into_iter()
+        .find(|&candidate| unboxed.iter().all(|ty| primitive_widens(*ty, candidate)))
+        .map(Ty::Primitive)
     }
 
     #[inline(never)]
