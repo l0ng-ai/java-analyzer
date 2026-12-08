@@ -2,7 +2,11 @@
 
 use base_db::Db;
 use hir::{class_data, Definition, MethodId, Semantics};
-use ide_db::{javadoc::javadoc_to_markdown, render::definition_signature};
+use ide_db::{
+    javadoc::{javadoc_inheriting, javadoc_to_markdown, join_parts},
+    overrides::overridden_methods,
+    render::definition_signature,
+};
 use syntax::{
     algo::pick_ident_token,
     ast::{self, AstNode},
@@ -44,11 +48,12 @@ impl HoverResult {
 
 /// 定义自己的文档；方法没有文档时沿覆写链向上找，并注明文档来自哪个方法。
 fn docs_of(db: &dyn Db, def: &Definition) -> Option<String> {
-    if let Some(raw) = def.doc_comment(db) {
-        let markdown = javadoc_to_markdown(&raw);
-        if !markdown.is_empty() {
-            return Some(markdown);
-        }
+    let markdown = match def {
+        Definition::Method(method) => method_docs(db, *method),
+        _ => def.doc_comment(db).map(|raw| javadoc_to_markdown(&raw)),
+    };
+    if let Some(markdown) = markdown.filter(|m| !m.is_empty()) {
+        return Some(markdown);
     }
     if let Definition::Method(method) = def {
         let (note, markdown) = inherited_docs(db, *method)?;
@@ -86,6 +91,72 @@ fn inherited_docs(db: &dyn Db, method: MethodId) -> Option<(String, String)> {
         };
         Some((note, markdown))
     })
+}
+
+/// 方法自己的文档；正文缺失或含 `{@inheritDoc}` 时用被覆写方法的正文补上。整份文档渲染成空串
+/// 时原样返回，由 [`inherited_docs`] 连同块标签一起继承。
+fn method_docs(db: &dyn Db, method: MethodId) -> Option<String> {
+    let raw = Definition::Method(method).doc_comment(db)?;
+    let markdown = javadoc_to_markdown(&raw);
+    if markdown.is_empty() {
+        return Some(markdown);
+    }
+    let (description, sections) = javadoc_inheriting(&raw, || inherited_description(db, method));
+    Some(join_parts(&description, &sections))
+}
+
+/// 被覆写方法（父类型广度优先）中第一个有正文的方法的正文。刻意保守：只展开一层，且只接受能放进
+/// 一句话中间的单一纯段落；那段正文不合格时返回空串（与没有继承时相同），不再往后找。
+fn inherited_description(db: &dyn Db, method: MethodId) -> String {
+    let is_static = |m: MethodId| hir::method_flags(db, m).is_some_and(|f| f.is_static());
+    if is_static(method) {
+        return String::new();
+    }
+    // 没有正文时是 None；有正文但不合格时是空串
+    let description = |sup: MethodId| {
+        if is_static(sup) {
+            return None;
+        }
+        let raw = Definition::Method(sup).doc_comment(db)?;
+        let mut nested = false;
+        let (description, _) = javadoc_inheriting(&raw, || {
+            nested = true;
+            String::new()
+        });
+        if nested && description.is_empty() {
+            return None;
+        }
+        Some(if nested || !plain_paragraph(&description) {
+            String::new()
+        } else {
+            description
+        })
+    };
+    overridden_methods(db, method)
+        .methods
+        .iter()
+        .find_map(|s| description(s.method))
+        .unwrap_or_default()
+}
+
+/// 单一段落、没有代码块／清单／标题／表格／引用、反引号和星号成对、不超过 2 KB 的 Markdown。
+fn plain_paragraph(markdown: &str) -> bool {
+    let block_start = |line: &str| {
+        let t = line.trim_start();
+        line.starts_with("    ")
+            || line.starts_with('\t')
+            || ["- ", "* ", "+ ", "#", ">", "|", "```", "~~~"]
+                .iter()
+                .any(|p| t.starts_with(p))
+            || t.split_once(". ")
+                .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    markdown.len() <= 2048
+        && !markdown.contains("\n\n")
+        && !markdown.contains("```")
+        && markdown.matches('`').count().is_multiple_of(2)
+        && markdown.matches('*').count().is_multiple_of(2)
+        && !markdown.lines().any(block_start)
 }
 
 pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult {

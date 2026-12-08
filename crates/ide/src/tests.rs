@@ -295,6 +295,114 @@ class Sub extends Base {
     );
 }
 
+/// `{@inheritDoc}` 或缺失的正文用最近的被覆写方法的正文补上，块标签保留自己的。只接受单一纯段落，
+/// 其余照旧。
+#[test]
+fn hover_fills_main_description_from_overridden_method() {
+    let docs = |text: &str| {
+        let fx = fixture(text);
+        hover::hover(&fx.db, position(&fx))
+            .unwrap()
+            .info
+            .docs
+            .unwrap_or_default()
+    };
+    // `parent` 是父类方法的整段注释，`child` 是子类方法的
+    let pair = |parent: &str, child: &str| {
+        docs(&format!(
+            "class Base {{\n    {parent}\n    int size() {{ return 1; }}\n}}\nclass Child extends Base {{\n    {child}\n    public int si$0ze() {{ return 2; }}\n}}\n"
+        ))
+    };
+    let base = "/**\n     * Returns the size of {@code this}.\n     * @return the size\n     */";
+    let ret = "**返回**\n\n- n";
+
+    // 就地展开，前后文字保留；正文缺失时整段补上
+    assert_eq!(
+        pair(base, "/** {@inheritDoc}\n     * @return n */"),
+        format!("Returns the size of `this`.\n\n{ret}")
+    );
+    assert_eq!(
+        pair(base, "/** Before. {@inheritDoc} After. */"),
+        "Before. Returns the size of `this`. After."
+    );
+    assert_eq!(
+        pair(base, "/** @return n */"),
+        format!("Returns the size of `this`.\n\n{ret}")
+    );
+    // 接口方法同样
+    let fx = docs(
+        "interface Seq {\n    /** Returns the element at {@code index}. */\n    Object get(int index);\n}\nabstract class AbstractSeq implements Seq {\n    /**\n     * {@inheritDoc}\n     *\n     * @throws IndexOutOfBoundsException {@inheritDoc}\n     */\n    public abstract Object g$0et(int index);\n}\n",
+    );
+    assert_eq!(
+        fx,
+        "Returns the element at `index`.\n\n**抛出**\n\n- `IndexOutOfBoundsException`"
+    );
+
+    // 以下都照旧（与 main 相同）
+    let unchanged = [
+        // 父类正文不是单一纯段落：代码块、未闭合的反引号、清单、多段
+        "/** <pre>example();</pre> */",
+        "/** {@code `} */",
+        "/** <ul><li>Read.</li><li>Write.</li></ul> */",
+        "/** One.\n     * <p>Two. */",
+        // 父类正文自己也是 {@inheritDoc}：只展开一层
+        "/** {@inheritDoc} Base. */",
+        // 渲染成空串的正文不算缺失
+        "/** <img src=\"d.png\"> */",
+    ];
+    for parent in unchanged {
+        assert_eq!(
+            pair(
+                parent,
+                "/** Supported: {@inheritDoc} Done.\n     * @return n */"
+            ),
+            format!("Supported:  Done.\n\n{ret}"),
+            "{parent}"
+        );
+    }
+    // 父类方法没有文档时用接口的；都有时取被覆写方法顺序里的第一个（父类在接口之前）
+    let both = |class_doc: &str| {
+        docs(&format!(
+            "interface Sized {{\n    /** Interface doc. */\n    int size();\n}}\nclass Base {{\n    {class_doc}\n    public int size() {{ return 1; }}\n}}\nclass Child extends Base implements Sized {{\n    /** @return n */\n    public int si$0ze() {{ return 2; }}\n}}\n"
+        ))
+    };
+    assert_eq!(both(""), format!("Interface doc.\n\n{ret}"));
+    assert_eq!(both("/** Class doc. */"), format!("Class doc.\n\n{ret}"));
+    // 较近的方法有正文但不合格时照旧，不用更远的祖先的
+    assert_eq!(both("/** One.\n     * <p>Two. */"), ret);
+    // 超过 2 KB 的正文
+    let long = format!("/** {} */", "word ".repeat(500));
+    assert_eq!(pair(&long, "/** @return n */"), ret);
+    // 子类自己的字面 {@inheritDoc}、渲染成空串的正文
+    assert_eq!(
+        pair(base, "/** Write {@code {@inheritDoc}} in source. */"),
+        "Write `{@inheritDoc}` in source."
+    );
+    assert_eq!(
+        pair(base, "/** <img src=\"d.png\">\n     * @return n */"),
+        ret
+    );
+    // 只从真正被覆写的方法继承：私有方法、静态方法不算
+    assert_eq!(
+        docs("class Base {\n    /** Base private. */\n    private int size() { return 1; }\n}\nclass Child extends Base {\n    /** @return n */\n    public int si$0ze() { return 2; }\n}\n"),
+        ret
+    );
+    assert_eq!(
+        docs("class Base {\n    /** Static utility. */\n    static int size() { return 1; }\n}\nclass Child extends Base {\n    /** @return n */\n    int si$0ze() { return 2; }\n}\n"),
+        ret
+    );
+    // 没有文档：照旧整份继承最近带文档的方法
+    assert_eq!(
+        pair(base, "public int unused() { return 0; }"),
+        "覆写：Base 中的 size\n\nReturns the size of `this`.\n\n**返回**\n\n- the size"
+    );
+    // 循环继承不会卡住
+    let cycle = docs(
+        "class A extends B {\n    /** {@inheritDoc} A. */\n    void r$0un() {}\n}\nclass B extends A {\n    /** {@inheritDoc} B. */\n    void run() {}\n}\n",
+    );
+    assert!(cycle.contains("A."), "{cycle}");
+}
+
 /// 声明上的注解列在签名前面，一个注解一行，保留参数。
 #[test]
 fn hover_lists_annotations_on_the_declaration() {
