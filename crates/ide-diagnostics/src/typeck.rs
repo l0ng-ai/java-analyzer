@@ -2248,6 +2248,9 @@ fn constructor_invocations(
     let Some(Resolution::Method(next)) = result.resolution(target.syntax().text_range()) else {
         return;
     };
+    if !call_resolution_is_certain(db, result, first, *next) {
+        return;
+    }
     let Some(chain) = constructor_cycle(db, method, *next) else {
         return;
     };
@@ -2297,9 +2300,32 @@ fn constructor_cycle(db: &dyn Db, start: MethodId, next: MethodId) -> Option<Vec
         let Resolution::Method(next) = result.resolution(target.syntax().text_range())? else {
             return None;
         };
+        if !call_resolution_is_certain(db, &result, &call, *next) {
+            return None;
+        }
         current = *next;
     }
     (current == start).then_some(chain)
+}
+
+/// 显式构造器调用解析到的构造器是确定的：实参类型都已知，个数和形参个数相同。实参类型
+/// 未知时重载决议可能退到变参构造器上，由此得到的环不可信。
+fn call_resolution_is_certain(
+    db: &dyn Db,
+    result: &InferenceResult,
+    call: &ast::ExplicitConstructorCall,
+    target: MethodId,
+) -> bool {
+    let args: Vec<ast::Expr> = call
+        .arg_list()
+        .map(|list| list.args().collect())
+        .unwrap_or_default();
+    args.len() == method_sig(db, target).params.len()
+        && args.iter().all(|arg| {
+            result
+                .type_of(arg.syntax().text_range())
+                .is_some_and(|ty| !ty.contains_unknown())
+        })
 }
 
 pub(crate) fn typeck_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
