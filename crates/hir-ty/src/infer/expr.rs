@@ -849,18 +849,13 @@ impl InferCtx<'_> {
             .collect()
     }
 
-    /// 简单名能看到的 `receiver` 的字段 `name`：别的顶层类的私有字段不被继承，看不到；
-    /// `strict` 时别的包里的包私有字段也看不到。
-    fn visible_field(&self, receiver: &Ty, name: &str, strict: bool) -> Option<FieldCandidate> {
+    /// 简单名能看到的 `receiver` 的字段 `name`：父类型里继承不到的字段看不到；静态导入的类
+    /// 自己声明的私有字段，在别的顶层类里也看不到。
+    fn visible_field(&self, receiver: &Ty, name: &str) -> Option<FieldCandidate> {
         let db = self.db;
-        lookup_field(db, receiver, name).filter(|field| {
+        crate::members::inherited_field(db, receiver, name).filter(|field| {
             crate::lower::field_flags(db, field.id).is_none_or(|flags| {
-                let checked = match flags.visibility() {
-                    hir_def::Visibility::Private => true,
-                    hir_def::Visibility::Package => strict,
-                    _ => false,
-                };
-                !checked
+                flags.visibility() != hir_def::Visibility::Private
                     || crate::members::is_accessible(db, flags, field.id.class, Some(self.class))
             })
         })
@@ -888,7 +883,7 @@ impl InferCtx<'_> {
             }
             let receiver = self.frames[depth].this_ty.clone();
             // 内层类继承不到的字段（别的包里包私有的）不遮蔽外层的局部变量
-            if let Some(field) = self.visible_field(&receiver, &name, depth > 0) {
+            if let Some(field) = self.visible_field(&receiver, &name) {
                 self.result
                     .resolutions
                     .insert(range, Resolution::Field(field.id));
@@ -905,7 +900,7 @@ impl InferCtx<'_> {
         }
         receivers.extend(self.static_import_classes(&name).into_iter().map(Ty::class));
         for receiver in &receivers {
-            if let Some(field) = self.visible_field(receiver, &name, false) {
+            if let Some(field) = self.visible_field(receiver, &name) {
                 self.result
                     .resolutions
                     .insert(range, Resolution::Field(field.id));

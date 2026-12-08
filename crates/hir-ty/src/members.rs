@@ -1,10 +1,14 @@
 //! 成员查找：字段、方法（含继承）、构造器、函数式接口的抽象方法。
 
+use std::collections::VecDeque;
+
 use base_db::Db;
 use hir_def::{
     class_data, class_header, constructor_indices, field_named, methods_named, ClassId, ClassKind,
     FieldId, GenericOwner, MethodId, Modifiers, Name, TypeParamId,
 };
+
+use rustc_hash::FxHashSet;
 
 use crate::{
     lower::{field_ty, method_data, method_sig, type_param_bounds},
@@ -54,6 +58,56 @@ pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandi
                 id,
                 ty: field_ty(db, id).subst(&subst),
             });
+        }
+    }
+    None
+}
+
+/// 类 `receiver` 的类体里用简单名能看到的字段 `name`（JLS §8.3）：自己声明的，或者继承来的。
+///
+/// 父类型自己声明了同名字段时，它隐藏更上层的同名字段：如果这个声明继承不到（私有的，
+/// 或者包私有而这条路径上有别的包的类），沿这条路径就什么也继承不到，接口常量可以从别的
+/// 路径继承来（`C extends P implements I`，`P` 的私有 `x` 不挡 `I.x`）。拿不到修饰符的照常继承。
+pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandidate> {
+    let Ty::Class(class, _) = receiver else {
+        return lookup_field(db, receiver, name);
+    };
+    let class = *class;
+    // (类型, 路径上的类是否都和 `class` 同包)
+    let mut queue: VecDeque<(Ty, bool)> = VecDeque::new();
+    queue.push_back((Subst::capture_receiver(db, receiver), true));
+    let mut seen: FxHashSet<(ClassId, bool)> = FxHashSet::default();
+    while let Some((ty, same_path)) = queue.pop_front() {
+        let Ty::Class(current, args) = &ty else {
+            continue;
+        };
+        if !seen.insert((*current, same_path)) {
+            continue;
+        }
+        if let Some(idx) = field_named(db, *current, name) {
+            let id = FieldId {
+                class: *current,
+                idx,
+            };
+            let inherited = *current == class
+                || crate::lower::field_flags(db, id).is_none_or(|flags| match flags.visibility() {
+                    hir_def::Visibility::Private => false,
+                    hir_def::Visibility::Package => same_path && same_package(db, *current, class),
+                    _ => true,
+                });
+            if inherited {
+                let subst = Subst::for_member_access(db, *current, args);
+                return Some(FieldCandidate {
+                    id,
+                    ty: field_ty(db, id).subst(&subst),
+                });
+            }
+            continue;
+        }
+        let same_path = same_path && same_package(db, *current, class);
+        let subst = Subst::for_class(db, *current, args);
+        for sup in crate::lower::class_supertypes(db, *current).iter() {
+            queue.push_back((sup.subst(&subst), same_path));
         }
     }
     None
