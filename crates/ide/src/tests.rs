@@ -2,8 +2,9 @@ use syntax::TextRange;
 use test_fixture::{fixture, fixture_with_level, Fixture};
 
 use crate::{
-    hierarchy, highlight, hover, navigation, references, signature_help, structure, FilePosition,
-    HlTag, NavFile, SymbolKind,
+    hierarchy, highlight, hover, navigation,
+    references::{self, AccessKind, UsageKind},
+    signature_help, structure, FilePosition, HlTag, NavFile, SymbolKind,
 };
 
 fn position(fx: &Fixture) -> FilePosition {
@@ -18,6 +19,22 @@ fn slice<'a>(fx: &'a Fixture, file: &NavFile, range: TextRange) -> &'a str {
     let source = base_db::source_file(&fx.db, *file_id).unwrap();
     let text: &str = source.text(&fx.db);
     &text[usize::from(range.start())..usize::from(range.end())]
+}
+
+/// 引用（不含声明）的（文本，访问方式，用法种类），按 `find_all_refs` 返回的顺序。
+fn classified(
+    fx: &Fixture,
+    refs: &[references::ReferenceItem],
+) -> Vec<(String, references::AccessKind, references::UsageKind)> {
+    refs.iter()
+        .filter(|r| !r.is_declaration)
+        .map(|r| {
+            let source = base_db::source_file(&fx.db, r.file_id).unwrap();
+            let text =
+                &source.text(&fx.db)[usize::from(r.range.start())..usize::from(r.range.end())];
+            (text.to_owned(), r.access, r.kind)
+        })
+        .collect()
 }
 
 #[test]
@@ -179,6 +196,59 @@ class User {
 }
 
 #[test]
+fn references_classify_field_access() {
+    let fx = fixture(
+        r#"
+class Foo {
+    int val$0ue;
+    void f() {
+        int a = value;
+        value = 1;
+        value += 2;
+        value++;
+    }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![
+            ("value".to_owned(), AccessKind::Read, UsageKind::Field),
+            ("value".to_owned(), AccessKind::Write, UsageKind::Field),
+            ("value".to_owned(), AccessKind::ReadWrite, UsageKind::Field),
+            ("value".to_owned(), AccessKind::ReadWrite, UsageKind::Field),
+        ]
+    );
+    // `is_write` 保持旧含义：写入或读写
+    assert_eq!(refs.iter().filter(|r| r.is_write).count(), 3);
+}
+
+#[test]
+fn references_classify_assignment_receiver_as_read() {
+    let fx = fixture(
+        r#"
+class Holder { int b; }
+class Main {
+    Holder a$0 = new Holder();
+    void f() {
+        a.b = 1;
+        a.b += 2;
+    }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![
+            ("a".to_owned(), AccessKind::Read, UsageKind::Field),
+            ("a".to_owned(), AccessKind::Read, UsageKind::Field),
+        ]
+    );
+}
+
+#[test]
 fn highlight_related_stays_in_file() {
     let fx = fixture(
         r#"
@@ -186,13 +256,15 @@ class Main {
     void f() {
         int x$0 = 1;
         x = x + 1;
+        x += 2;
     }
 }
 "#,
     );
     let highlights = references::highlight_related(&fx.db, position(&fx)).unwrap();
-    assert_eq!(highlights.len(), 3);
-    assert_eq!(highlights.iter().filter(|h| h.is_write).count(), 2);
+    assert_eq!(highlights.len(), 4);
+    // 声明、简单赋值的左侧、复合赋值都算写入
+    assert_eq!(highlights.iter().filter(|h| h.is_write).count(), 3);
 }
 
 #[test]
@@ -3315,6 +3387,125 @@ public class Bar {{
         );
         assert_eq!(refs.iter().filter(|r| r.is_declaration).count(), 1);
     }
+}
+
+#[test]
+fn references_classify_lombok_accessors() {
+    let fx = fixture(
+        r#"
+//- /demo/Foo.java
+package demo;
+import lombok.Data;
+@Data
+public class Foo {
+    private String ti$0tle;
+    String raw() { return title; }
+}
+//- /demo/Bar.java
+package demo;
+public class Bar {
+    void run(Foo foo) {
+        String t = foo.getTitle();
+        foo.setTitle("x");
+    }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![
+            ("title".to_owned(), AccessKind::Read, UsageKind::Field),
+            ("getTitle".to_owned(), AccessKind::Read, UsageKind::Getter),
+            ("setTitle".to_owned(), AccessKind::Write, UsageKind::Setter),
+        ]
+    );
+    assert_eq!(refs.iter().filter(|r| r.is_write).count(), 1);
+}
+
+#[test]
+fn references_classify_lombok_builder_and_wither() {
+    let fx = fixture(
+        r#"
+//- /demo/Foo.java
+package demo;
+import lombok.Builder;
+import lombok.With;
+@Builder
+public class Foo {
+    @With
+    private String ti$0tle;
+}
+//- /demo/Bar.java
+package demo;
+public class Bar {
+    Foo run(Foo foo) {
+        Foo built = Foo.builder().title("x").build();
+        return foo.withTitle("y");
+    }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![
+            ("title".to_owned(), AccessKind::Write, UsageKind::Builder),
+            (
+                "withTitle".to_owned(),
+                AccessKind::Write,
+                UsageKind::Builder
+            ),
+        ]
+    );
+}
+
+#[test]
+fn references_classify_setter_method_reference_as_unknown() {
+    let fx = fixture(
+        r#"
+//- /demo/Foo.java
+package demo;
+import lombok.Data;
+@Data
+public class Foo {
+    private String ti$0tle;
+}
+//- /demo/Bar.java
+package demo;
+public class Bar {
+    interface Setter { void set(Foo foo, String value); }
+    Setter setter = Foo::setTitle;
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![(
+            "setTitle".to_owned(),
+            AccessKind::Unknown,
+            UsageKind::Setter
+        )]
+    );
+    assert!(!refs.iter().any(|r| r.is_write));
+}
+
+#[test]
+fn references_classify_record_accessor() {
+    let fx = fixture(
+        r#"
+record R(int x) {}
+class Main {
+    int f(R r) { return r.x$0(); }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![("x".to_owned(), AccessKind::Read, UsageKind::Getter)]
+    );
 }
 
 #[test]
