@@ -164,6 +164,10 @@ pub enum DiagnosticCode {
     AbstractInstantiation,
     MisplacedJump,
     DuplicateCaseLabel,
+    /// `case` 标签不是常量表达式
+    NonConstantCaseLabel,
+    /// `this(...)` / `super(...)` 在构造器里重复出现
+    RedundantConstructorCall,
     EmptyBlock,
     EmptyStatementBody,
     UnresolvedConfigProperty,
@@ -274,6 +278,8 @@ impl DiagnosticCode {
             DiagnosticCode::AbstractInstantiation => "abstract-instantiation",
             DiagnosticCode::MisplacedJump => "misplaced-jump",
             DiagnosticCode::DuplicateCaseLabel => "duplicate-case-label",
+            DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
+            DiagnosticCode::RedundantConstructorCall => "redundant-constructor-call",
             DiagnosticCode::EmptyBlock => "empty-block",
             DiagnosticCode::EmptyStatementBody => "empty-statement-body",
             DiagnosticCode::UnresolvedConfigProperty => "unresolved-config-property",

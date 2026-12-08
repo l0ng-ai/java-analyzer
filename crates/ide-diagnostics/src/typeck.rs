@@ -687,6 +687,108 @@ fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `case` 标签必须是常量表达式（JLS 14.11）：确定不是常量的才报。
+fn constant_case_labels(
+    db: &dyn Db,
+    node: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    for block in node
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
+    {
+        for label in block
+            .children()
+            .filter_map(ast::SwitchCase::cast)
+            .filter_map(|c| c.label())
+            .filter(|label| !label.is_default())
+        {
+            for expr in label.exprs() {
+                if certainly_not_constant(db, result, node, &expr) {
+                    out.push(error(
+                        expr.syntax().text_range(),
+                        DiagnosticCode::NonConstantCaseLabel,
+                        base_db::tr!("case 标签必须是常量表达式", "constant expression required")
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// 表达式确定不是编译期常量（JLS §15.29）：含方法调用、数组访问、自增自减、赋值，或者
+/// 引用了形参、没有 `final` 的局部变量、非 final 字段。和推断里的判断一样保守，拿不准的不报。
+fn certainly_not_constant(
+    db: &dyn Db,
+    result: &InferenceResult,
+    body: &SyntaxNode,
+    expr: &ast::Expr,
+) -> bool {
+    let any = |exprs: Vec<ast::Expr>| {
+        exprs
+            .iter()
+            .any(|e| certainly_not_constant(db, result, body, e))
+    };
+    match expr {
+        ast::Expr::MethodCall(_)
+        | ast::Expr::ArrayAccess(_)
+        | ast::Expr::AssignExpr(_)
+        | ast::Expr::PostfixExpr(_) => true,
+        ast::Expr::ParenExpr(it) => any(it.expr().into_iter().collect()),
+        ast::Expr::CastExpr(it) => any(it.expr().into_iter().collect()),
+        ast::Expr::UnaryExpr(it) => {
+            it.op_token().is_some_and(|op| {
+                matches!(op.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)
+            }) || any(it.operand().into_iter().collect())
+        }
+        ast::Expr::BinaryExpr(it) => any(it.lhs().into_iter().chain(it.rhs()).collect()),
+        ast::Expr::ConditionalExpr(it) => any(it
+            .condition()
+            .into_iter()
+            .chain(it.then_expr())
+            .chain(it.else_expr())
+            .collect()),
+        ast::Expr::NameExpr(it) => it
+            .name_ref()
+            .is_some_and(|name| names_non_constant(db, result, body, name.syntax().text_range())),
+        ast::Expr::FieldAccess(it) => it
+            .name_ref()
+            .is_some_and(|name| names_non_constant(db, result, body, name.syntax().text_range())),
+        _ => false,
+    }
+}
+
+/// 名字引用指向的变量确定不是常量变量（JLS §4.12.4）。
+fn names_non_constant(
+    db: &dyn Db,
+    result: &InferenceResult,
+    body: &SyntaxNode,
+    name_range: TextRange,
+) -> bool {
+    match result.resolution(name_range) {
+        Some(Resolution::ArrayLength) => true,
+        Some(Resolution::Field(field)) => {
+            field_flags(db, *field).is_some_and(|flags| !flags.is_final())
+        }
+        Some(Resolution::Local(local)) => {
+            let data = result.local(*local);
+            match data.kind {
+                hir::LocalKind::Local => {
+                    let decl = body
+                        .covering_element(data.decl_range)
+                        .ancestors()
+                        .find(|n| n.kind() == SyntaxKind::LOCAL_VAR_DECL);
+                    decl.is_some_and(|decl| !has_final(&decl))
+                }
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// 用类名限定的实例成员：`List.size()`、`Main.helper()`、`Point.x`。
 fn type_qualified_instance_members(
     db: &dyn Db,
@@ -2279,6 +2381,126 @@ fn implicit_super_calls(
     }
 }
 
+/// 构造器里重复的显式调用 `this(...)` / `super(...)`（`super(); this();` 里的第二条）；
+/// `this(...)` 链也不能回到自己（javac 的 recursive constructor invocation）。
+fn constructor_invocations(
+    db: &dyn Db,
+    body: BodyId,
+    node: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    let BodyId::Method(method) = body else {
+        return;
+    };
+    if method_flags(db, method).is_none_or(|(_, is_constructor)| !is_constructor) {
+        return;
+    }
+    let Some(block) = ast::ConstructorDecl::cast(node.clone()).and_then(|c| c.body()) else {
+        return;
+    };
+    let calls: Vec<(usize, ast::ExplicitConstructorCall)> = block
+        .statements()
+        .enumerate()
+        .filter_map(|(idx, stmt)| {
+            let ast::Stmt::ExprStmt(stmt) = stmt else {
+                return None;
+            };
+            match stmt.expr() {
+                Some(ast::Expr::ExplicitConstructorCall(call)) => Some((idx, call)),
+                _ => None,
+            }
+        })
+        .collect();
+    for (idx, call) in &calls {
+        if *idx == 0 {
+            continue;
+        }
+        // 只有前面已经有显式调用时才报：`super(); this();` 里的第二条是多余的。
+        // 第一条调用之前有别的语句是 Java 25 的灵活构造器，由语言级别检查处理。
+        if !calls.iter().any(|(before, _)| before < idx) {
+            continue;
+        }
+        let Some(target) = call.target() else {
+            continue;
+        };
+        out.push(error(
+            target.syntax().text_range(),
+            DiagnosticCode::RedundantConstructorCall,
+            base_db::tr!(
+                "冗余的显式构造器调用",
+                "redundant explicit constructor invocation"
+            )
+            .to_owned(),
+        ));
+    }
+    // 递归只从第一条显式调用（必须是 this）开始沿链找
+    let Some((_, first)) = calls.first() else {
+        return;
+    };
+    if first.is_super() {
+        return;
+    }
+    let Some(target) = first.target() else {
+        return;
+    };
+    let Some(Resolution::Method(next)) = result.resolution(target.syntax().text_range()) else {
+        return;
+    };
+    let Some(chain) = constructor_cycle(db, method, *next) else {
+        return;
+    };
+    // 和 javac 一样，只在环里最后声明的构造器上报
+    let start = |m: MethodId| {
+        hir::body_syntax(db, BodyId::Method(m)).map(|(_, node)| node.text_range().start())
+    };
+    let Some(own_start) = start(method) else {
+        return;
+    };
+    if chain.iter().filter_map(|m| start(*m)).max() == Some(own_start) {
+        out.push(error(
+            target.syntax().text_range(),
+            DiagnosticCode::InfiniteRecursion,
+            base_db::tr!("递归的构造器调用", "recursive constructor invocation").to_owned(),
+        ));
+    }
+}
+
+/// 构造器体里第一条顶层显式构造器调用。
+fn first_explicit_call(block: &ast::Block) -> Option<ast::ExplicitConstructorCall> {
+    block.statements().find_map(|stmt| {
+        let ast::Stmt::ExprStmt(stmt) = stmt else {
+            return None;
+        };
+        match stmt.expr() {
+            Some(ast::Expr::ExplicitConstructorCall(call)) => Some(call),
+            _ => None,
+        }
+    })
+}
+
+/// 沿着构造器的第一条 `this(...)` 调用走；回到 `start` 时返回环上的构造器。
+fn constructor_cycle(db: &dyn Db, start: MethodId, next: MethodId) -> Option<Vec<MethodId>> {
+    let mut chain = vec![start];
+    let mut current = next;
+    while !chain.contains(&current) {
+        chain.push(current);
+        let (_, node) = hir::body_syntax(db, BodyId::Method(current))?;
+        let block = ast::ConstructorDecl::cast(node)?.body()?;
+        let call = first_explicit_call(&block)?;
+        if call.is_super() {
+            return None;
+        }
+        let target = call.target()?;
+        let result = hir::infer(db, BodyId::Method(current));
+        let Resolution::Method(next) = result.resolution(target.syntax().text_range())? else {
+            return None;
+        };
+        current = *next;
+    }
+    (current == start).then_some(chain)
+}
+
 pub(crate) fn typeck_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     crate::timing::timed("typeck::return_values", || return_values(view, out));
     crate::timing::timed("typeck::declarations", || declaration_checks(view, out));
@@ -2462,6 +2684,8 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         abstract_instantiations(db, &node, &result, out);
         misplaced_jumps(&node, out);
         duplicate_case_labels(&node, out);
+        constant_case_labels(db, &node, &result, out);
+        constructor_invocations(db, body, &node, &result, out);
         switch_exhaustiveness(db, sema, file, &node, &result, out);
         switch_dominance(db, sema, file, &node, &result, out);
         switch_selector(db, file, &node, &result, out);
