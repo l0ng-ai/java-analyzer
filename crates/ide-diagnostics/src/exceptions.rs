@@ -873,6 +873,37 @@ impl Checker<'_> {
             }
         }
     }
+
+    /// 前面某个 catch 已经接住了的 catch 形参类型（JLS §14.20）：javac 报
+    /// `except.already.caught`，受检异常和运行时异常都一样。多 catch 的每个备选分别判断。
+    /// 只在类型解析清楚、继承链完全解析且两边都是 `Throwable` 时报告。
+    fn already_caught_catches(&self, body: &FileBody, out: &mut Vec<(TextRange, Ty)>) {
+        for try_stmt in body.node.descendants().filter_map(ast::TryStmt::cast) {
+            let mut earlier: Vec<Ty> = Vec::new();
+            'catches: for catch in try_stmt.catch_clauses() {
+                let Some(ty) = catch.param().and_then(|p| p.ty()) else {
+                    break;
+                };
+                let mut current: Vec<Ty> = Vec::new();
+                for alt in union_alternatives(&ty) {
+                    let exc = self.resolve_type(&alt);
+                    // 类型未知、不是类类型或继承链不全：后面的判断都不可靠
+                    if self.checkedness(&exc).is_none() {
+                        break 'catches;
+                    }
+                    // 不是 Throwable 的 catch 参数，javac 报的是类型错误，不是 already caught
+                    if !is_subtype(self.db, &exc, &self.throwable) {
+                        continue;
+                    }
+                    if earlier.iter().any(|c| is_subtype(self.db, &exc, c)) {
+                        out.push((alt.syntax().text_range(), exc.clone()));
+                    }
+                    current.push(exc);
+                }
+                earlier.extend(current);
+            }
+        }
+    }
 }
 
 fn has_sneaky_throws(callable: &SyntaxNode) -> bool {
@@ -932,6 +963,22 @@ pub(crate) fn exception_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                 ),
                 severity: Severity::Error,
                 code: DiagnosticCode::ExceptionNeverThrown,
+                unused: false,
+            });
+        }
+
+        let mut already = Vec::new();
+        checker.already_caught_catches(body, &mut already);
+        for (range, ty) in already {
+            out.push(Diagnostic {
+                range,
+                message: base_db::tr!(
+                    "异常 `{}` 已经被前面的 catch 接住",
+                    "Exception `{}` has already been caught",
+                    ty.display(db)
+                ),
+                severity: Severity::Error,
+                code: DiagnosticCode::UnreachableCatch,
                 unused: false,
             });
         }
