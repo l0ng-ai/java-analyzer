@@ -77,7 +77,7 @@ struct ClassEntry {
 }
 
 /// 合并后的类路径索引。靠前的容器优先（同名类取第一个）。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ClassPath {
     containers: Vec<Arc<dyn ClassContainer>>,
     classes: FxHashMap<SmolStr, ClassEntry>,
@@ -131,42 +131,61 @@ impl ClassPath {
             ..ClassPath::default()
         };
         for (container_idx, summaries) in indexed.into_iter().enumerate() {
-            for summary in summaries {
-                if res.classes.contains_key(&summary.name) {
-                    res.shadowed
-                        .entry(summary.name)
-                        .or_default()
-                        .push(container_idx as u32);
-                    continue;
-                }
-                let summary_idx = res.summaries.len() as u32;
-                res.classes.insert(
-                    summary.name.clone(),
-                    ClassEntry {
-                        container: container_idx as u32,
-                        summary: summary_idx,
-                    },
-                );
-                res.register_package(&summary.name);
-                if !summary.is_anonymous_or_local() {
-                    for parent in summary.super_name.iter().chain(summary.interfaces.iter()) {
-                        res.subtypes
-                            .entry(parent.clone())
-                            .or_default()
-                            .push(summary_idx);
-                    }
-                }
-                res.summaries.push(summary);
-            }
+            res.add_summaries(container_idx as u32, summaries);
         }
-        for names in res.package_classes.values_mut() {
+        res.sort_names();
+        res
+    }
+
+    /// 复制一份类路径，在所有容器之后加上 `container`：它里面的类不遮蔽已有的同名类。
+    pub fn with_container(&self, container: Arc<dyn ClassContainer>) -> ClassPath {
+        let summaries = index_container(container.as_ref());
+        let mut res = self.clone();
+        res.containers.push(container);
+        res.modules = OnceLock::new();
+        res.add_summaries(res.containers.len() as u32 - 1, summaries);
+        res.sort_names();
+        res
+    }
+
+    fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {
+        for summary in summaries {
+            if self.classes.contains_key(&summary.name) {
+                self.shadowed
+                    .entry(summary.name)
+                    .or_default()
+                    .push(container_idx);
+                continue;
+            }
+            let summary_idx = self.summaries.len() as u32;
+            self.classes.insert(
+                summary.name.clone(),
+                ClassEntry {
+                    container: container_idx,
+                    summary: summary_idx,
+                },
+            );
+            self.register_package(&summary.name);
+            if !summary.is_anonymous_or_local() {
+                for parent in summary.super_name.iter().chain(summary.interfaces.iter()) {
+                    self.subtypes
+                        .entry(parent.clone())
+                        .or_default()
+                        .push(summary_idx);
+                }
+            }
+            self.summaries.push(summary);
+        }
+    }
+
+    fn sort_names(&mut self) {
+        for names in self.package_classes.values_mut() {
             names.sort_unstable();
         }
-        for names in res.subpackages.values_mut() {
+        for names in self.subpackages.values_mut() {
             names.sort_unstable();
             names.dedup();
         }
-        res
     }
 
     fn register_package(&mut self, binary_name: &str) {
