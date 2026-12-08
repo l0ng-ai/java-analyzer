@@ -1228,7 +1228,9 @@ fn anonymous_body_checks(
     // 父类型的类型实参还没定下来时不检查：目标类型是通配符
     // （`names.sort(new Comparator<>() {...})` 的 `Comparator<? super String>`）时，
     // 推断结果只是目标类型，不一定是匿名类真正的父类型实例。
-    if super_ty.contains_unknown() || contains_wildcard(super_ty) {
+    // 推断没能定出类型实参时结果是原始类型（构造器实参位置上的 `new Function<>() {..}`
+    // 等），擦除后的父类型方法和匿名类里的签名对不上，同样不检查。
+    if super_ty.contains_unknown() || contains_wildcard(super_ty) || is_raw(db, super_ty) {
         return;
     }
     let Ty::Class(super_class, _) = super_ty else {
