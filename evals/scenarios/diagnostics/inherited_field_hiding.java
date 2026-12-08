@@ -67,7 +67,9 @@ public class Back extends q.Middle implements Named {
     }
 }
 
-interface Named {
+interface Named extends Deep {}
+
+interface Deep {
     String x = "";
 }
 //? diag none
