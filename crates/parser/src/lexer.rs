@@ -77,7 +77,7 @@ impl Translated {
 ///
 /// 只用于不含裸 `\` 的 token 文本（标识符里的转义已随翻译消耗掉，token 范围
 /// 内转义前的反斜杠数只会是 0），单独翻译与全文翻译的结果一致。
-pub(crate) fn translate_span(text: &str) -> String {
+pub fn translate_span(text: &str) -> String {
     let mut chars = Vec::new();
     let mut raw = Vec::new();
     translate_into(text, &mut chars, &mut raw);
