@@ -190,6 +190,64 @@ fn container_data_is_interface(db: &dyn Db, def: &Definition) -> bool {
         && matches!(def, Definition::Method(_) | Definition::Field(_))
 }
 
+/// Whether a member stays reachable from inside `from` through a reference of type
+/// `receiver` (through any reference when `None`). On top of [`accessible`], a protected
+/// member seen from outside its package may only be reached through a reference of the
+/// accessing class or of one of its subclasses (JLS 6.6.2.1).
+fn accessible_through(db: &dyn Db, def: &Definition, from: ClassId, receiver: Option<&Ty>) -> bool {
+    if !accessible(db, def, from) {
+        return false;
+    }
+    let flags = definition_flags(db, def);
+    let declared_in = def.container_class();
+    if flags.visibility() != Visibility::Protected
+        || flags.is_static()
+        || container_data_is_interface(db, def)
+        || declared_in.is_none_or(|class| package_of(db, class) == package_of(db, from))
+    {
+        return true;
+    }
+    let Some(Ty::Class(receiver_class, _)) = receiver else {
+        return true;
+    };
+    [from, outermost_class(db, from)]
+        .into_iter()
+        .any(|class| *receiver_class == class || is_subclass_of(db, *receiver_class, class))
+}
+
+fn declared_field_name(db: &dyn Db, field: hir::FieldId) -> Option<String> {
+    Some(
+        class_data(db, field.class)?
+            .fields
+            .get(field.idx as usize)?
+            .name
+            .to_string(),
+    )
+}
+
+/// The receiver of the call or field access whose member name is `name_ref`.
+fn member_receiver(name_ref: &ast::NameRef) -> Option<ast::Expr> {
+    let range = name_ref.syntax().text_range();
+    let parent = name_ref.syntax().parent()?;
+    if let Some(call) = ast::MethodCall::cast(parent.clone()) {
+        if call
+            .name_ref()
+            .is_some_and(|found| found.syntax().text_range() == range)
+        {
+            return call.receiver();
+        }
+    }
+    if let Some(access) = ast::FieldAccess::cast(parent.clone()) {
+        if access
+            .name_ref()
+            .is_some_and(|found| found.syntax().text_range() == range)
+        {
+            return access.receiver();
+        }
+    }
+    None
+}
+
 fn decl_with_doc(text: &str, decl: &SyntaxNode) -> (String, TextRange) {
     let mut start = decl.text_range().start();
     if let Some(parent) = decl.parent() {
@@ -1323,28 +1381,75 @@ fn is_class_receiver(
 // Static member -> class
 // ---------------------------------------------------------------------------
 
-fn erased_params(db: &dyn Db, params: &[Ty]) -> Vec<String> {
-    params.iter().map(|ty| ty.erasure(db).display(db)).collect()
+fn erased_params(db: &dyn Db, params: &[Ty]) -> Vec<Ty> {
+    params.iter().map(|ty| ty.erasure(db)).collect()
 }
 
-fn declares_erased(db: &dyn Db, class: ClassId, name: &str, erased: &[String]) -> bool {
+/// Two parameter lists with the same erasure, compared the way override checks compare
+/// signatures (two copies of one class are the same type).
+fn same_erased_params(db: &dyn Db, a: &[Ty], b: &[Ty]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| ide_db::overrides::same_ty(db, x, y))
+}
+
+fn declares_erased(db: &dyn Db, class: ClassId, name: &str, erased: &[Ty]) -> bool {
     class_data(db, class).is_some_and(|data| {
         data.methods.iter().enumerate().any(|(idx, candidate)| {
             !candidate.is_constructor
                 && candidate.name.as_str() == name
-                && erased_params(
+                && same_erased_params(
                     db,
-                    &method_sig(
+                    &erased_params(
                         db,
-                        hir::MethodId {
-                            class,
-                            idx: idx as u32,
-                        },
-                    )
-                    .params,
-                ) == erased
+                        &method_sig(
+                            db,
+                            hir::MethodId {
+                                class,
+                                idx: idx as u32,
+                            },
+                        )
+                        .params,
+                    ),
+                    erased,
+                )
         })
     })
+}
+
+/// The parameter lists of the methods named `name` that `class` has, with the type arguments
+/// it gives its supertypes applied: the ones it declares and the ones it inherits.
+fn visible_method_params(db: &dyn Db, class: ClassId, name: &str) -> Vec<Vec<Ty>> {
+    hir::lookup_methods(db, &hir::this_ty(db, class), name)
+        .iter()
+        .filter(|candidate| {
+            let owner = candidate.id.class;
+            owner == class
+                || inherited_member(
+                    db,
+                    class,
+                    owner,
+                    definition_flags(db, &Definition::Method(candidate.id)),
+                )
+        })
+        .map(|candidate| erased_params(db, &candidate.param_tys(db)))
+        .collect()
+}
+
+/// Whether `class` inherits a member declared in `owner`: a private one is not inherited,
+/// nor a package-private one across packages, nor an interface's static methods.
+fn inherited_member(db: &dyn Db, class: ClassId, owner: ClassId, flags: Modifiers) -> bool {
+    let Some(data) = class_data(db, owner) else {
+        return true;
+    };
+    match flags.visibility() {
+        Visibility::Private => false,
+        Visibility::Package => {
+            data.is_interface() || package_of(db, owner) == package_of(db, class)
+        }
+        _ => !(data.is_interface() && flags.is_static()),
+    }
 }
 
 fn target_has_static_method(db: &dyn Db, target: ClassId, method: hir::MethodId) -> bool {
@@ -1364,17 +1469,21 @@ fn target_has_static_method(db: &dyn Db, target: ClassId, method: hir::MethodId)
                     !candidate.is_constructor
                         && !candidate.flags.is_static()
                         && candidate.name == source_method.name
-                        && erased_params(
+                        && same_erased_params(
                             db,
-                            &method_sig(
+                            &erased_params(
                                 db,
-                                hir::MethodId {
-                                    class: *sup,
-                                    idx: idx as u32,
-                                },
-                            )
-                            .params,
-                        ) == source_params
+                                &method_sig(
+                                    db,
+                                    hir::MethodId {
+                                        class: *sup,
+                                        idx: idx as u32,
+                                    },
+                                )
+                                .params,
+                            ),
+                            &source_params,
+                        )
                 })
             })
         })
@@ -2695,6 +2804,56 @@ fn type_to_new_file_edit(
 // Instance method -> field / parameter
 // ---------------------------------------------------------------------------
 
+/// The body of an anonymous class (`new T() { ... }`, an enum constant body).
+fn is_anonymous_class_body(node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::CLASS_BODY
+        && node.parent().is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT
+            )
+        })
+}
+
+/// Whether the type declared in the moved body that contains `name_ref` has the member
+/// `found` of its own (inherited included), so that the reference does not reach out to the
+/// enclosing instance.
+fn nested_type_has_member(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    name_ref: &ast::NameRef,
+    found: &Definition,
+) -> bool {
+    let Some(owner) = found.container_class() else {
+        return false;
+    };
+    let nested = name_ref.syntax().ancestors().skip(1).find_map(|ancestor| {
+        if is_anonymous_class_body(&ancestor) {
+            return sema.anonymous_class_of_body(file, &ancestor);
+        }
+        let decl = ast::TypeDecl::cast(ancestor)?;
+        sema.local_class_of_decl(file, &decl)
+            .or_else(|| sema.class_of_decl(file, &decl))
+    });
+    let Some(nested) = nested else {
+        // A class whose members are unknown still has those of `Object`.
+        return owner.binary_name(db) == "java/lang/Object";
+    };
+    let receiver = hir::this_ty(db, nested);
+    let name = name_ref.text().to_string();
+    match found {
+        Definition::Method(_) => hir::lookup_methods(db, &receiver, &name)
+            .iter()
+            .any(|candidate| accessible(db, &Definition::Method(candidate.id), nested)),
+        Definition::Field(_) => hir::lookup_field(db, &receiver, &name).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether `node`, inside the body of `method_decl`, is written inside a local class
+/// declared in that body: it has its own `this`, and does not see the enclosing instance's
+/// members by simple name.
 fn inside_nested_type(
     node: &SyntaxNode,
     method_decl: &SyntaxNode,
@@ -2711,6 +2870,136 @@ fn inside_nested_type(
     false
 }
 
+/// Whether `node`, inside the body of `method_decl`, is written inside an anonymous class
+/// declared in that body. Its `this` is its own instance, but the method's parameters and
+/// variables stay in scope, so the origin and the destination are still reachable by name.
+fn inside_anonymous_class(node: &SyntaxNode, method_decl: &SyntaxNode) -> bool {
+    for ancestor in node.ancestors().skip(1) {
+        if &ancestor == method_decl || ast::TypeDecl::cast(ancestor.clone()).is_some() {
+            return false;
+        }
+        if is_anonymous_class_body(&ancestor) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The class that a `this` qualifies the static member of (`this.helper()`, `this.K`): the
+/// `this` is only a way of naming that class.
+fn static_owner_of_this(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    this: &SyntaxNode,
+) -> Option<ClassId> {
+    let parent = this.parent()?;
+    let name_ref = if let Some(call) = ast::MethodCall::cast(parent.clone()) {
+        call.name_ref()
+    } else if let Some(access) = ast::FieldAccess::cast(parent.clone()) {
+        access.name_ref()
+    } else {
+        None
+    }?;
+    let found = sema.classify_name_ref(file, &name_ref)?;
+    if definition_flags(db, &found).is_static() {
+        found.container_class()
+    } else {
+        None
+    }
+}
+
+/// Whether the name is what an assignment assigns to (`b = ...`).
+fn is_assignment_target(name_ref: &ast::NameRef) -> bool {
+    let Some(name_expr) = name_ref.syntax().parent() else {
+        return false;
+    };
+    name_expr
+        .parent()
+        .and_then(ast::AssignExpr::cast)
+        .is_some_and(|assign| {
+            assign
+                .lhs()
+                .is_some_and(|lhs| lhs.syntax().text_range() == name_expr.text_range())
+        })
+}
+
+/// Whether the name is an operand of an identity comparison (`b == null`, `other != b`).
+fn is_compared(name_ref: &ast::NameRef) -> bool {
+    let Some(name_expr) = name_ref.syntax().parent() else {
+        return false;
+    };
+    name_expr
+        .parent()
+        .and_then(ast::BinaryExpr::cast)
+        .is_some_and(|binary| {
+            matches!(binary.op_kind(), Some(SyntaxKind::EQ_EQ | SyntaxKind::NEQ))
+                && [binary.lhs(), binary.rhs()]
+                    .into_iter()
+                    .flatten()
+                    .any(|operand| operand.syntax().text_range() == name_expr.text_range())
+        })
+}
+
+/// The instance to hand over as the origin where a call is written without a receiver, or
+/// with `this` or `super`: `this` while the innermost enclosing instance is the source class
+/// or a subclass of it, otherwise the nearest enclosing named one of them (`Outer.this`).
+/// `None` when no enclosing instance is, or when only a local or anonymous one is (that
+/// instance cannot be named).
+fn this_for_origin(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    source_class: ClassId,
+) -> Option<String> {
+    let mut innermost = true;
+    for ancestor in node.ancestors().skip(1) {
+        let at_unit = ancestor.kind() == SyntaxKind::COMPILATION_UNIT;
+        let anonymous = is_anonymous_class_body(&ancestor);
+        let (named, class) = if let Some(decl) = ast::TypeDecl::cast(ancestor.clone()) {
+            match sema.class_of_decl(file, &decl) {
+                Some(class) => (true, Some(class)),
+                None => (false, sema.local_class_of_decl(file, &decl)),
+            }
+        } else if at_unit {
+            (false, sema.implicit_class(file))
+        } else if anonymous {
+            (false, sema.anonymous_class_of_body(file, &ancestor))
+        } else {
+            continue;
+        };
+        let is_origin = class
+            .is_some_and(|class| class == source_class || is_subclass_of(db, class, source_class));
+        if is_origin {
+            let class = class?;
+            if innermost {
+                return Some("this".to_owned());
+            }
+            if !named {
+                return None;
+            }
+            let simple = class_data(db, class)?.name.to_string();
+            let names_it = matches!(
+                resolve_simple_type(db, &sema.type_scope(file, node), &simple),
+                Some(TypeNs::Class(found)) if found == class
+            );
+            return names_it.then(|| format!("{simple}.this"));
+        }
+        if at_unit {
+            return None;
+        }
+        // An anonymous class of unknown type may hold the instance the call dispatches on.
+        if anonymous && class.is_none() && innermost {
+            return None;
+        }
+        if class.is_some() || anonymous {
+            innermost = false;
+        }
+    }
+    None
+}
+
 fn receiver_text(expr: &ast::Expr) -> String {
     let text = expr.syntax().text().to_string();
     match expr {
@@ -2722,6 +3011,17 @@ fn receiver_text(expr: &ast::Expr) -> String {
         | ast::Expr::NewExpr(_)
         | ast::Expr::ClassLiteral(_) => text,
         _ => format!("({text})"),
+    }
+}
+
+/// Whether a call runs on the `this` of where it is written: it has no receiver, or `this`
+/// or `super` for one.
+fn uses_implicit_this(receiver: Option<&ast::Expr>) -> bool {
+    match receiver {
+        None => true,
+        Some(ast::Expr::ThisExpr(this_expr)) => this_expr.qualifier().is_none(),
+        Some(ast::Expr::SuperExpr(_)) => true,
+        Some(_) => false,
     }
 }
 
@@ -2807,14 +3107,16 @@ fn instance_method_edit(
         )));
     }
     // `super` of the declaring class (or a qualified `Outer.super`) would change
-    // meaning; a `super` inside a nested type declared in the body moves with it.
+    // meaning; a `super` inside a type declared in the body moves with it.
     let bad_super = decl.syntax().descendants().any(|node| {
         if node.kind() != SyntaxKind::SUPER_EXPR {
             return false;
         }
         let qualified = ast::SuperExpr::cast(node.clone())
             .is_some_and(|super_expr| super_expr.qualifier().is_some());
-        qualified || !inside_nested_type(&node, decl.syntax(), source.decl.syntax())
+        qualified
+            || !(inside_nested_type(&node, decl.syntax(), source.decl.syntax())
+                || inside_anonymous_class(&node, decl.syntax()))
     });
     if bad_super {
         return Err(fail(base_db::trs!(
@@ -2956,20 +3258,28 @@ fn instance_method_edit(
     // Overriding/overridden methods dispatch through the source hierarchy; moving them
     // would change which implementation runs.
     {
+        // Compared with the type arguments the source class gives its supertypes
+        // (`Visitor<B>` declares `visit(B)`, not `visit(Object)`).
+        let overridden = ide_db::overrides::overridden_methods(db, method);
+        let overriding = base_db::trs!(
+            "覆写方法不能移动（会改变分发）",
+            "An overriding method cannot be moved (dispatch would change)"
+        );
+        if !overridden.methods.is_empty() {
+            return Err(fail(overriding));
+        }
+        if overridden.undecided {
+            return Err(fail(base_db::trs!(
+                "无法确定这个方法是否覆写了父类型的方法，不能移动",
+                "Cannot tell whether the method overrides an inherited one, so it cannot be moved"
+            )));
+        }
         let params = erased_params(db, &method_sig(db, method).params);
-        let shares =
-            |class: ClassId| -> bool { declares_erased(db, class, &method_data.name, &params) };
-        let overridden = hir::all_supers(db, source.class)
-            .iter()
-            .any(|sup| shares(*sup));
         let overrides = crate::navigation::all_subclasses(db, source.class)
             .iter()
-            .any(|sub| shares(*sub));
-        if overridden || overrides {
-            return Err(fail(base_db::trs!(
-                "覆写方法不能移动（会改变分发）",
-                "An overriding method cannot be moved (dispatch would change)"
-            )));
+            .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
+        if overrides {
+            return Err(fail(overriding));
         }
     }
     // Recursive calls keep this from being a plain move.
@@ -3003,39 +3313,71 @@ fn instance_method_edit(
                 id: idx as u32,
             })
     });
+    // A use of the destination itself: the parameter, or the field the method moves to.
     let is_dest_ref = |found: &Definition| -> bool {
-        dest_local.is_some_and(|local| matches!(found, Definition::Local(found) if *found == local))
+        matches!(found, Definition::Field(field) if Some(*field) == dest_field)
+            || dest_local
+                .is_some_and(|local| matches!(found, Definition::Local(found) if *found == local))
     };
 
-    // Does the body use the origin instance?
+    // Does the body use the origin instance? A `this` that only names a static member
+    // (`this.helper()`) is rewritten to the class and needs no instance.
     let mut origin_used = false;
     for node in body.syntax().descendants() {
-        if node.kind() == SyntaxKind::THIS_EXPR {
-            if let Some(this_expr) = ast::ThisExpr::cast(node.clone()) {
-                if this_expr.qualifier().is_some() {
-                    return Err(fail(base_db::trs!(
-                        "用到了限定 this 的方法不能移动",
-                        "A method that uses a qualified this cannot be moved"
-                    )));
-                }
-                if inside_nested_type(&node, decl.syntax(), source.decl.syntax()) {
-                    continue;
-                }
-                origin_used = true;
-            }
+        if node.kind() != SyntaxKind::THIS_EXPR {
+            continue;
+        }
+        let Some(this_expr) = ast::ThisExpr::cast(node.clone()) else {
+            continue;
+        };
+        if this_expr.qualifier().is_some() {
+            return Err(fail(base_db::trs!(
+                "用到了限定 this 的方法不能移动",
+                "A method that uses a qualified this cannot be moved"
+            )));
+        }
+        if inside_nested_type(&node, decl.syntax(), source.decl.syntax())
+            || inside_anonymous_class(&node, decl.syntax())
+        {
+            continue;
+        }
+        if static_owner_of_this(db, &sema, source.file, &node).is_none() {
+            origin_used = true;
         }
     }
     let source_supers: FxHashSet<ClassId> =
         hir::all_supers(db, source.class).iter().copied().collect();
+    let not_accessible = |name_ref: &ast::NameRef| -> Vec<String> {
+        fail(base_db::tr!(
+            "移动后无法访问 `{}`",
+            "`{}` will not be accessible after the move",
+            name_ref.text()
+        ))
+    };
     for name_ref in body.syntax().descendants().filter_map(ast::NameRef::cast) {
         let Some(found) = sema.classify_name_ref(source.file, &name_ref) else {
             continue;
         };
         if is_dest_ref(&found) {
+            // In a local class declared in the body a bare use would become `this`, which
+            // there is that class's instance.
             if inside_nested_type(name_ref.syntax(), decl.syntax(), source.decl.syntax()) {
                 return Err(fail(base_db::trs!(
-                    "目标形参在嵌套类里被使用，不能移动",
-                    "The destination parameter is used in a nested class and cannot move"
+                    "目标字段或形参在嵌套类里被使用，不能移动",
+                    "The destination field or parameter is used in a nested class and cannot move"
+                )));
+            }
+            if is_assignment_target(&name_ref) {
+                return Err(fail(base_db::trs!(
+                    "目标字段或形参在方法体里被重新赋值，不能移动",
+                    "The destination field or parameter is assigned in the body and cannot move"
+                )));
+            }
+            // Rewritten to `this`, a comparison would no longer tell null from a value.
+            if is_compared(&name_ref) {
+                return Err(fail(base_db::trs!(
+                    "目标字段或形参在方法体里被比较，不能移动",
+                    "The destination field or parameter is compared in the body and cannot move"
                 )));
             }
             continue;
@@ -3046,37 +3388,61 @@ fn instance_method_edit(
         let Some(container) = found.container_class() else {
             continue;
         };
-        let flags = definition_flags(db, &found);
-        if flags.is_static() {
+        // A member of a class declared in the body moves with it.
+        if is_local_or_anonymous(db, container) {
             continue;
         }
-        if container != source.class
-            && source
+        let flags = definition_flags(db, &found);
+        let of_origin = container == source.class || source_supers.contains(&container);
+        if flags.is_static() {
+            // Read as `Owner.member` from inside the target.
+            if !accessible(db, &found, target_class) {
+                return Err(not_accessible(&name_ref));
+            }
+            continue;
+        }
+        if !of_origin {
+            if source
                 .class
                 .binary_name(db)
                 .to_string()
                 .starts_with(&format!("{}$", container.binary_name(db)))
-        {
-            return Err(fail(base_db::trs!(
-                "嵌套类捕获了外层实例，不能移动",
-                "A nested class captures the enclosing instance and cannot move"
-            )));
-        }
-        if container != source.class && !source_supers.contains(&container) {
+            {
+                return Err(fail(base_db::trs!(
+                    "嵌套类捕获了外层实例，不能移动",
+                    "A nested class captures the enclosing instance and cannot move"
+                )));
+            }
+            // Reached through a receiver of its own class, which stays as it is.
+            let receiver =
+                member_receiver(&name_ref).and_then(|expr| sema.type_of_expr(source.file, &expr));
+            if !accessible_through(db, &found, target_class, receiver.as_ref()) {
+                return Err(not_accessible(&name_ref));
+            }
             continue;
         }
+        // In a local class declared in the body this reaches out to the enclosing instance.
         if inside_nested_type(name_ref.syntax(), decl.syntax(), source.decl.syntax()) {
             return Err(fail(base_db::trs!(
                 "嵌套类捕获了外层实例，不能移动",
                 "A nested class captures the enclosing instance and cannot move"
             )));
         }
-        if !accessible(db, &found, target_class) {
-            return Err(fail(base_db::tr!(
-                "移动后无法访问 `{}`",
-                "`{}` will not be accessible after the move",
-                name_ref.text()
-            )));
+        // In an anonymous class declared in the body, a member that class has of its own
+        // (`getClass()`, `toString()`) is its own; anything else is the origin's.
+        if inside_anonymous_class(name_ref.syntax(), decl.syntax())
+            && nested_type_has_member(db, &sema, source.file, &name_ref, &found)
+        {
+            continue;
+        }
+        // Read as `origin.member` from inside the target.
+        if !accessible_through(
+            db,
+            &found,
+            target_class,
+            Some(&hir::this_ty(db, source.class)),
+        ) {
+            return Err(not_accessible(&name_ref));
         }
         origin_used = true;
     }
@@ -3113,11 +3479,12 @@ fn instance_method_edit(
             );
         }
         taken.extend(inferred.locals().iter().map(|local| local.name.to_string()));
+        // The target's fields, the inherited ones included: `b.a` in the body becomes a
+        // bare `a` there, which a parameter named `a` would capture.
         taken.extend(
-            target_data
-                .fields
+            hir::all_fields(db, &hir::this_ty(db, target_class))
                 .iter()
-                .map(|field| field.name.to_string()),
+                .filter_map(|field| declared_field_name(db, field.id)),
         );
         let base = {
             let simple = source_data.name.to_string();
@@ -3144,42 +3511,24 @@ fn instance_method_edit(
         if let Some(index) = dest_index {
             params.remove(index);
             if origin_used {
-                params.insert(index, qualified(source.class, db));
+                params.insert(index, hir::this_ty(db, source.class));
             }
         } else if origin_used {
-            params.insert(0, qualified(source.class, db));
+            params.insert(0, hir::this_ty(db, source.class));
         }
-        // Declared in the target, inherited as a static (which an instance method may
-        // not override), or declared by a target subclass (which would override the
-        // moved method and change dispatch at rewritten call sites).
-        let clash = declares_erased(db, target_class, &method_data.name, &params)
-            || hir::all_supers(db, target_class).iter().any(|sup| {
-                class_data(db, *sup).is_some_and(|data| {
-                    data.methods.iter().enumerate().any(|(idx, candidate)| {
-                        !candidate.is_constructor
-                            && candidate.flags.is_static()
-                            && candidate.name == method_data.name
-                            && erased_params(
-                                db,
-                                &method_sig(
-                                    db,
-                                    hir::MethodId {
-                                        class: *sup,
-                                        idx: idx as u32,
-                                    },
-                                )
-                                .params,
-                            ) == params
-                    })
-                })
-            })
+        // A method the target has (its own, or one it inherits: the moved method would
+        // override it, or fail to), or one a target subclass declares (it would override the
+        // moved method). Either way, dispatch at the rewritten call sites would change.
+        let clash = visible_method_params(db, target_class, &method_data.name)
+            .iter()
+            .any(|seen| same_erased_params(db, seen, &params))
             || crate::navigation::all_subclasses(db, target_class)
                 .iter()
                 .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if clash {
             return Err(fail(base_db::trs!(
-                "目标类已经声明了同名方法",
-                "The destination already declares a method with this name and parameters"
+                "目标类已经有同名同参数的方法（自己声明的或继承的）",
+                "The destination already has a method with this name and parameters, declared or inherited"
             )));
         }
     }
@@ -3272,6 +3621,22 @@ fn instance_method_edit(
         source.class,
         &mut builder,
     );
+    // The variables of the moved body: its parameters after the move, locals, lambda and
+    // catch parameters. A field of the destination whose name one of them has must be read
+    // as `this.name` once its receiver is gone.
+    let mut captures: FxHashSet<String> = inferred
+        .locals()
+        .iter()
+        .map(|local| local.name.to_string())
+        .collect();
+    if !origin_name.is_empty() {
+        captures.insert(origin_name.clone());
+    }
+    // Receivers removed so far (`this.` in `this.target.v`): a `this` inside one goes with it.
+    let mut stripped: Vec<TextRange> = Vec::new();
+    // How the destination is named inside an anonymous class declared in the body: there
+    // `this` is that class's instance, and a bare name may be captured.
+    let target_this = format!("{}.this", target_data.name);
     for name_ref in body.syntax().descendants().filter_map(ast::NameRef::cast) {
         let Some(found) = sema.classify_name_ref(source.file, &name_ref) else {
             continue;
@@ -3279,53 +3644,57 @@ fn instance_method_edit(
         let range = name_ref.syntax().text_range();
         if is_dest_ref(&found) {
             // `b.foo` / `b.m()` -> `foo` / `m()`; a bare `b` -> `this`.
+            let anonymous = inside_anonymous_class(name_ref.syntax(), decl.syntax());
             let expr_node = name_ref.syntax().parent();
             let parent = expr_node.as_ref().and_then(|node| node.parent());
             let mut handled = false;
             if let Some(parent) = parent.as_ref() {
-                if let Some(access) = ast::FieldAccess::cast(parent.clone()) {
-                    if let Some(receiver) = access.receiver() {
-                        if receiver.syntax().text_range()
-                            == expr_node.as_ref().map(|n| n.text_range()).unwrap_or(range)
-                        {
-                            if let Some(dot) = access.dot_token() {
-                                replacements.push((
-                                    TextRange::new(
-                                        receiver.syntax().text_range().start(),
-                                        dot.text_range().end(),
-                                    ),
-                                    String::new(),
-                                ));
-                                handled = true;
-                            }
-                        }
-                    }
+                let member = if let Some(access) = ast::FieldAccess::cast(parent.clone()) {
+                    access.dot_token().zip(access.name_ref())
                 } else if let Some(call) = ast::MethodCall::cast(parent.clone()) {
-                    if let Some(receiver) = call.receiver() {
-                        if receiver.syntax().text_range()
-                            == expr_node.as_ref().map(|n| n.text_range()).unwrap_or(range)
-                        {
-                            if let Some(dot) = call
-                                .syntax()
-                                .children_with_tokens()
-                                .filter_map(|e| e.into_token())
-                                .find(|token| token.kind() == SyntaxKind::DOT)
-                            {
-                                replacements.push((
-                                    TextRange::new(
-                                        receiver.syntax().text_range().start(),
-                                        dot.text_range().end(),
-                                    ),
-                                    String::new(),
-                                ));
-                                handled = true;
-                            }
-                        }
+                    call.syntax()
+                        .children_with_tokens()
+                        .filter_map(|e| e.into_token())
+                        .find(|token| token.kind() == SyntaxKind::DOT)
+                        .zip(call.name_ref())
+                } else {
+                    None
+                };
+                if let Some((dot, member)) = member {
+                    let name_expr = expr_node
+                        .as_ref()
+                        .map(|node| node.text_range())
+                        .unwrap_or(range);
+                    if member_receiver(&member)
+                        .is_some_and(|receiver| receiver.syntax().text_range() == name_expr)
+                    {
+                        let captured = matches!(
+                            sema.classify_name_ref(source.file, &member),
+                            Some(Definition::Field(_))
+                        ) && captures.contains(&member.text().to_string());
+                        let removed = TextRange::new(name_expr.start(), dot.text_range().end());
+                        let replacement = if anonymous {
+                            format!("{target_this}.")
+                        } else if captured {
+                            "this.".to_owned()
+                        } else {
+                            String::new()
+                        };
+                        replacements.push((removed, replacement));
+                        stripped.push(removed);
+                        handled = true;
                     }
                 }
             }
             if !handled {
-                replacements.push((range, "this".to_owned()));
+                replacements.push((
+                    range,
+                    if anonymous {
+                        target_this.clone()
+                    } else {
+                        "this".to_owned()
+                    },
+                ));
             }
             continue;
         }
@@ -3337,26 +3706,7 @@ fn instance_method_edit(
         };
         let flags = definition_flags(db, &found);
         // The receiver, when this name is the member name of a call/access.
-        let parent = name_ref.syntax().parent();
-        let receiver: Option<ast::Expr> = parent.as_ref().and_then(|node| {
-            if let Some(call) = ast::MethodCall::cast(node.clone()) {
-                if call
-                    .name_ref()
-                    .is_some_and(|found| found.syntax().text_range() == range)
-                {
-                    return call.receiver();
-                }
-            }
-            if let Some(access) = ast::FieldAccess::cast(node.clone()) {
-                if access
-                    .name_ref()
-                    .is_some_and(|found| found.syntax().text_range() == range)
-                {
-                    return access.receiver();
-                }
-            }
-            None
-        });
+        let receiver = member_receiver(&name_ref);
         let has_receiver = receiver.is_some();
         if flags.is_static() {
             if !has_receiver {
@@ -3373,7 +3723,11 @@ fn instance_method_edit(
                 };
                 replacements.push((range, format!("{owner_expr}.{}", name_ref.text())));
             }
-        } else if !has_receiver && (container == source.class || source_supers.contains(&container))
+        } else if !has_receiver
+            && (container == source.class || source_supers.contains(&container))
+            // In an anonymous class declared in the body, a member it has of its own is its own.
+            && !(inside_anonymous_class(name_ref.syntax(), decl.syntax())
+                && nested_type_has_member(db, &sema, source.file, &name_ref, &found))
         {
             replacements.push((range, format!("{origin_name}.{}", name_ref.text())));
         }
@@ -3385,31 +3739,18 @@ fn instance_method_edit(
         let Some(this_expr) = ast::ThisExpr::cast(node.clone()) else {
             continue;
         };
+        let node_range = node.text_range();
         if this_expr.qualifier().is_some()
             || inside_nested_type(&node, decl.syntax(), source.decl.syntax())
+            || inside_anonymous_class(&node, decl.syntax())
+            || stripped
+                .iter()
+                .any(|removed| removed.contains_range(node_range))
         {
             continue;
         }
-        // `this.staticMember` keeps the static via the source class.
-        let parent = node.parent();
-        let static_owner = parent.as_ref().and_then(|parent| {
-            let name_ref = if let Some(call) = ast::MethodCall::cast(parent.clone()) {
-                call.name_ref()
-            } else if let Some(access) = ast::FieldAccess::cast(parent.clone()) {
-                access.name_ref()
-            } else {
-                None
-            };
-            name_ref.and_then(|name_ref| {
-                let found = sema.classify_name_ref(source.file, &name_ref)?;
-                if definition_flags(db, &found).is_static() {
-                    found.container_class()
-                } else {
-                    None
-                }
-            })
-        });
-        let this_text = match static_owner {
+        // `this.staticMember` keeps the static via its class.
+        let this_text = match static_owner_of_this(db, &sema, source.file, &node) {
             Some(owner) if owner == source.class => source_expr.clone(),
             Some(owner) => expr_for_class_in_scope(
                 db,
@@ -3420,7 +3761,7 @@ fn instance_method_edit(
             ),
             None => origin_name.clone(),
         };
-        replacements.push((node.text_range(), this_text));
+        replacements.push((node_range, this_text));
     }
     // Javadoc @param tags follow the new list.
     {
@@ -3478,7 +3819,13 @@ fn instance_method_edit(
                 format!("{s} ")
             }
         };
-        if method_needs_public {
+        // In an interface a method with a body is either private or `default`; a `default`
+        // one is public, and neither may be final.
+        let effective_private = definition_flags(db, &Definition::Method(method))
+            .contains(Modifiers::PRIVATE)
+            && !method_needs_public;
+        let interface_default = target_interface && !effective_private;
+        if method_needs_public || interface_default {
             match find_keyword(
                 decl.syntax(),
                 slice_start,
@@ -3499,12 +3846,9 @@ fn instance_method_edit(
                 }
             }
         }
-        let effective_private = definition_flags(db, &Definition::Method(method))
-            .contains(Modifiers::PRIVATE)
-            && !method_needs_public;
         let has_default =
             find_keyword(decl.syntax(), slice_start, &[SyntaxKind::DEFAULT_KW]).is_some();
-        if target_interface && !effective_private && !has_default {
+        if interface_default && !has_default {
             let inserted = spaced("default");
             replacements.push((TextRange::empty(abs(insert_at)), inserted));
         }
@@ -3516,6 +3860,13 @@ fn instance_method_edit(
                     end += 1;
                 }
                 replacements.push((TextRange::new(abs(start), abs(end)), String::new()));
+            }
+        }
+        if target_interface {
+            if let Some((range, removed)) =
+                modifier_removal(&text, decl.syntax(), slice_start, SyntaxKind::FINAL_KW)
+            {
+                replacements.push((range, removed));
             }
         }
     }
@@ -3688,31 +4039,32 @@ fn instance_method_edit(
                 .map(|arg| arg.syntax().text().to_string().trim().to_owned())
                 .collect();
             let receiver = call.receiver();
-            let enclosing = sema.enclosing_class(file, &node);
-            let nested_in_source = enclosing.is_some_and(|enclosing| {
-                enclosing != source.class && is_descendant_of(db, enclosing, source.class)
-            });
-            let (origin_text, origin_is_this): (String, bool) = match &receiver {
-                None => {
-                    if nested_in_source {
-                        let source_expr =
-                            expr_for_class(db, &sema, file, &node, source.class, &mut builder);
-                        (format!("{source_expr}.this"), true)
-                    } else {
-                        ("this".to_owned(), true)
-                    }
+            // A call without a receiver of its own (`m(b)`, `this.m(b)`, `super.m(b)`) uses
+            // the `this` of where it is written: the source class's instance, or an
+            // enclosing one (`A.this` inside a nested, local or anonymous class).
+            let implicit = uses_implicit_this(receiver.as_ref());
+            let origin_this = implicit
+                .then(|| this_for_origin(db, &sema, file, name_ref.syntax(), source.class))
+                .flatten();
+            let (origin_text, origin_is_this): (String, bool) = match receiver.as_ref() {
+                Some(expr) if !implicit => {
+                    (expr.syntax().text().to_string().trim().to_owned(), false)
                 }
-                Some(ast::Expr::ThisExpr(this_expr)) if this_expr.qualifier().is_none() => {
-                    if nested_in_source {
-                        let source_expr =
-                            expr_for_class(db, &sema, file, &node, source.class, &mut builder);
-                        (format!("{source_expr}.this"), true)
-                    } else {
-                        ("this".to_owned(), true)
+                _ => match origin_this {
+                    Some(text) => (text, true),
+                    None => {
+                        warnings.push(warning(
+                            base_db::tr!(
+                                "这里对 `{}` 的调用没有可以传过去的实例，需要手动更新",
+                                "This call to `{}` has no enclosing instance to pass as the origin and needs a manual update",
+                                method_name
+                            ),
+                            reference.file_id,
+                            reference.range,
+                        ));
+                        continue;
                     }
-                }
-                Some(ast::Expr::SuperExpr(_)) => ("this".to_owned(), true),
-                Some(expr) => (expr.syntax().text().to_string().trim().to_owned(), false),
+                },
             };
             let rewritten: Option<(String, Vec<String>)> = if let Some(index) = dest_index {
                 match args.get(index) {
@@ -3749,18 +4101,16 @@ fn instance_method_edit(
                         None
                     }
                 } else {
-                    let dest_receiver = match &receiver {
-                        None | Some(ast::Expr::ThisExpr(_)) | Some(ast::Expr::SuperExpr(_)) => {
-                            if nested_in_source {
-                                format!("{origin_text}.{field_name}")
-                            } else if enclosing == Some(source.class) {
-                                field_name.clone()
-                            } else {
-                                format!("this.{field_name}")
-                            }
-                        }
-                        Some(expr) => format!("{}.{}", receiver_text(expr), field_name),
-                    };
+                    let dest_receiver =
+                        if let Some(expr) = receiver.as_ref().filter(|_| !origin_is_this) {
+                            format!("{}.{}", receiver_text(expr), field_name)
+                        } else if origin_text == "this" {
+                            // `this.target`, not a bare `target`: a local where the call is
+                            // written may carry the field's name.
+                            format!("this.{field_name}")
+                        } else {
+                            format!("{origin_text}.{field_name}")
+                        };
                     let mut new_args = Vec::new();
                     if origin_used {
                         new_args.push(origin_text.clone());

@@ -91,6 +91,35 @@ fn named_choice(kind: &str, id: &str, name: &str) -> crate::MoveChoice {
     }
 }
 
+/// Moves the instance method at `needle` to a field or parameter and applies the edit. Nothing
+/// may be left for the user to update by hand.
+fn instance_move(fx: &test_fixture::Fixture, needle: &str, kind: &str, id: &str) -> Applied {
+    let (change, warnings) = crate::move_refactoring::move_edit(
+        &fx.db,
+        at(fx, needle),
+        &choice(kind, id),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    apply(fx, &change)
+}
+
+fn instance_move_error(
+    fx: &test_fixture::Fixture,
+    needle: &str,
+    kind: &str,
+    id: &str,
+) -> Vec<String> {
+    crate::move_refactoring::move_edit(
+        &fx.db,
+        at(fx, needle),
+        &choice(kind, id),
+        crate::MoveKind::InstanceMethod,
+    )
+    .unwrap_err()
+}
+
 #[test]
 fn static_method_moves_and_rewrites_calls() {
     let fx = fixture(
@@ -274,6 +303,62 @@ class Target {
     let applied = apply(&fx, &change);
     let main = text(&applied, "/Main.java");
     assert!(main.contains("static class Inner"), "{main}");
+}
+
+#[test]
+fn public_nested_type_gets_one_public_static() {
+    let fx = fixture(
+        r#"
+class Outer {
+    public static class Inner {
+    }
+}
+class Target {
+}
+"#,
+    );
+    let position = at(&fx, "class Inner");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("class", "Target"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let main = text(&applied, "/Main.java");
+    assert!(main.contains("public static class Inner"), "{main}");
+    assert!(!main.contains("public public"), "{main}");
+    assert!(!main.contains("static public"), "{main}");
+}
+
+#[test]
+fn public_top_level_type_gets_one_public_static_when_moved_into_a_class() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+public class Dog {
+}
+//- /app/Target.java
+package app;
+public class Target {
+}
+"#,
+    );
+    let position = at_in(&fx, "/app/Dog.java", "class Dog");
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        position,
+        &choice("class", "app.Target"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let target = text(&applied, "/app/Target.java");
+    assert!(target.contains("public static class Dog"), "{target}");
+    assert!(!target.contains("public public"), "{target}");
+    assert!(!target.contains("static public"), "{target}");
 }
 
 #[test]
@@ -1546,4 +1631,701 @@ class B {
             "{error:?}"
         );
     }
+}
+
+// Review findings on the instance-method move (PR #135).
+
+#[test]
+fn instance_method_stripped_field_is_qualified_when_a_variable_captures_its_name() {
+    let fx = fixture(
+        r#"
+class A {
+    int byParameter(B b, int count) { return b.count * 10 + count; }
+    int byLocal(B b) { int count = 1; return b.count + count; }
+    int byLambdaParameter(B b) { F f = (count) -> b.count + count; return f.get(0); }
+    int unshadowed(B b) { return b.count; }
+}
+interface F {
+    int get(int count);
+}
+class B {
+    int count = 7;
+}
+"#,
+    );
+    let applied = instance_move(
+        &fx,
+        "int byParameter(B b, int count)",
+        "parameter",
+        "parameter:b",
+    );
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int byParameter(int count) { return this.count * 10 + count; }"),
+        "{main}"
+    );
+    let applied = instance_move(&fx, "int byLocal(B b)", "parameter", "parameter:b");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int byLocal() { int count = 1; return this.count + count; }"),
+        "{main}"
+    );
+    let applied = instance_move(
+        &fx,
+        "int byLambdaParameter(B b)",
+        "parameter",
+        "parameter:b",
+    );
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains(
+            "int byLambdaParameter() { F f = (count) -> this.count + count; return f.get(0); }"
+        ),
+        "{main}"
+    );
+    let applied = instance_move(&fx, "int unshadowed(B b)", "parameter", "parameter:b");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int unshadowed() { return count; }"),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_calls_in_anonymous_and_local_classes_pass_a_qualified_this() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    int m(B b) { return value + b.v; }
+    int call() {
+        Runnable r = new Runnable() { public void run() { m(new B()); } };
+        class Local { int go() { return m(new B()); } }
+        return new Local().go();
+    }
+    int viaLambda() {
+        Supplier<B> s = () -> new B();
+        return m(s.get());
+    }
+    int plain() { return m(new B()); }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let applied = instance_move(&fx, "int m(B b)", "parameter", "parameter:b");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("public void run() { new B().m(A.this); }"),
+        "{main}"
+    );
+    assert!(
+        main.contains("int go() { return new B().m(A.this); }"),
+        "{main}"
+    );
+    assert!(main.contains("return s.get().m(this);"), "{main}");
+    assert!(
+        main.contains("int plain() { return new B().m(this); }"),
+        "{main}"
+    );
+    assert!(
+        main.contains("int m(A a) { return a.value + v; }"),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_field_destination_names_a_qualified_this_in_a_nested_class() {
+    let fx = fixture(
+        r#"
+class A {
+    B target = new B();
+    int value;
+    int m() { return target.v + value; }
+    int call() {
+        Runnable r = new Runnable() { public void run() { m(); } };
+        return 1;
+    }
+    int plain() { return m(); }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let applied = instance_move(
+        &fx,
+        "int m() { return target.v + value; }",
+        "field",
+        "field:target",
+    );
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int m(A a) { return v + a.value; }"),
+        "{main}"
+    );
+    assert!(
+        main.contains("public void run() { A.this.target.m(A.this); }"),
+        "{main}"
+    );
+    assert!(
+        main.contains("int plain() { return this.target.m(this); }"),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_field_destination_does_not_shadow_a_call_site_local() {
+    let fx = fixture(
+        r#"
+class A {
+    B target = new B();
+    int m() { return target.v + 1; }
+    int call(B target) { return m(); }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let applied = instance_move(
+        &fx,
+        "int m() { return target.v + 1; }",
+        "field",
+        "field:target",
+    );
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int call(B target) { return this.target.m(); }"),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_call_in_a_nested_class_of_a_subclass_qualifies_that_subclass() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    int m(B b) { return value + b.v; }
+}
+class C extends A {
+    class Inner {
+        int go(B b) { return m(b); }
+    }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let applied = instance_move(&fx, "int m(B b)", "parameter", "parameter:b");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int go(B b) { return b.m(C.this); }"),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_using_private_static_members_of_the_source_is_refused() {
+    let fx = fixture(
+        r#"
+class A {
+    private static final int K = 3;
+    private static int helper() { return 1; }
+    int m(B b) { return helper() + K + b.v; }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "int m(B b)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("accessible") || m.contains("无法访问")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_using_package_private_static_members_across_packages_is_refused() {
+    let fx = fixture(
+        r#"
+//- /p1/A.java
+package p1;
+public class A {
+    static int helper() { return 1; }
+    public int m(p2.B b) { return helper() + b.v; }
+}
+//- /p2/B.java
+package p2;
+public class B {
+    public int v;
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "public int m(p2.B b)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("accessible") || m.contains("无法访问")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_using_public_static_members_across_packages_qualifies_them() {
+    let fx = fixture(
+        r#"
+//- /p1/A.java
+package p1;
+public class A {
+    public static int helper() { return 1; }
+    public int m(p2.B b) { return helper() + b.v; }
+}
+//- /p2/B.java
+package p2;
+public class B {
+    public int v;
+}
+"#,
+    );
+    let applied = instance_move(&fx, "public int m(p2.B b)", "parameter", "parameter:b");
+    let b = text(&applied, "/p2/B.java");
+    assert!(b.contains("import p1.A;"), "{b}");
+    assert!(b.contains("int m() { return A.helper() + v; }"), "{b}");
+}
+
+#[test]
+fn instance_method_clashing_with_a_method_the_target_inherits_is_refused() {
+    let fx = fixture(
+        r#"
+class Base {
+    public int m() { return 1; }
+}
+class B extends Base {
+    int v;
+}
+class A {
+    int m(B b) { return b.v; }
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "int m(B b)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("name and parameters") || m.contains("同名")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_that_would_override_an_object_method_is_refused() {
+    let fx = fixture(
+        r#"
+class A {
+    String toString(B b) { return "x"; }
+}
+class B {
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "toString(B b)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("name and parameters") || m.contains("同名")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_clashing_with_a_generic_supertypes_method_is_refused() {
+    let fx = fixture(
+        r#"
+interface Vis<T> {
+    void visit(T t);
+}
+class B implements Vis<String> {
+}
+class A {
+    void visit(B b, String s) { }
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "void visit(B b, String s)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("name and parameters") || m.contains("同名")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_overriding_through_a_generic_interface_is_refused() {
+    let fx = fixture(
+        r#"
+interface Visitor<T> {
+    void visit(T t);
+}
+class A implements Visitor<B> {
+    public void visit(B b) { }
+}
+class B {
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "public void visit(B b)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("overriding") || m.contains("覆写")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_moved_to_an_interface_drops_protected_and_final() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    protected final int m(I i) { return value; }
+}
+interface I {
+}
+class Main {
+    int run(A a, I i) { return a.m(i); }
+}
+"#,
+    );
+    let applied = instance_move(
+        &fx,
+        "protected final int m(I i)",
+        "parameter",
+        "parameter:i",
+    );
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("default public int m(A a) { return a.value; }"),
+        "{main}"
+    );
+    assert!(!main.contains("protected"), "{main}");
+    assert!(!main.contains("final"), "{main}");
+    assert!(main.contains("return i.m(a);"), "{main}");
+}
+
+#[test]
+fn instance_method_that_reassigns_the_destination_parameter_is_refused() {
+    let fx = fixture(
+        r#"
+class A {
+    int m(B b) { b = new B(); return b.v; }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "int m(B b)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("assigned") || m.contains("赋值")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_reading_a_protected_member_across_packages_is_refused() {
+    let fx = fixture(
+        r#"
+//- /p1/A.java
+package p1;
+public class A {
+    protected int v;
+    public int m(p2.B b) { return v + b.w; }
+}
+//- /p2/B.java
+package p2;
+public class B extends p1.A {
+    public int w;
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "public int m(p2.B b)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("accessible") || m.contains("无法访问")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_method_reading_a_public_member_across_packages_moves() {
+    let fx = fixture(
+        r#"
+//- /p1/A.java
+package p1;
+public class A {
+    public int v;
+    public int m(p2.B b) { return v + b.w; }
+}
+//- /p2/B.java
+package p2;
+public class B extends p1.A {
+    public int w;
+}
+"#,
+    );
+    let applied = instance_move(&fx, "public int m(p2.B b)", "parameter", "parameter:b");
+    let b = text(&applied, "/p2/B.java");
+    assert!(b.contains("int m(A a) { return a.v + w; }"), "{b}");
+}
+
+#[test]
+fn instance_method_origin_name_avoids_fields_the_target_inherits() {
+    let fx = fixture(
+        r#"
+class Base {
+    int a;
+}
+class B extends Base {
+    int v;
+}
+class A {
+    int value;
+    int m(B b) { return value + b.v + b.a; }
+}
+"#,
+    );
+    let applied = instance_move(&fx, "int m(B b)", "parameter", "parameter:b");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int m(A a2) { return a2.value + v + a; }"),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_moves_to_a_private_field() {
+    let fx = fixture(
+        r#"
+class A {
+    private B target = new B();
+    int value;
+    int m() { return this.target.v + value; }
+    int bare() { Object locked = target; return value + locked.hashCode(); }
+}
+class B {
+    int v;
+}
+class Main {
+    int run(A a) { return a.m(); }
+}
+"#,
+    );
+    let applied = instance_move(
+        &fx,
+        "int m() { return this.target.v + value; }",
+        "field",
+        "field:target",
+    );
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int m(A a) { return v + a.value; }"),
+        "{main}"
+    );
+    assert!(main.contains("public B target = new B();"), "{main}");
+    assert!(main.contains("return a.target.m(a);"), "{main}");
+
+    let applied = instance_move(
+        &fx,
+        "int bare() { Object locked = target; return value + locked.hashCode(); }",
+        "field",
+        "field:target",
+    );
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains(
+            "int bare(A a) { Object locked = this; return a.value + locked.hashCode(); }"
+        ),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_that_compares_the_destination_is_refused() {
+    let fx = fixture(
+        r#"
+class A {
+    B target;
+    int m(B b) { return b == null ? 0 : b.v; }
+    int n() { return target != null ? target.v : 0; }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    for (needle, kind, id) in [
+        ("int m(B b)", "parameter", "parameter:b"),
+        (
+            "int n() { return target != null ? target.v : 0; }",
+            "field",
+            "field:target",
+        ),
+    ] {
+        let error = instance_move_error(&fx, needle, kind, id);
+        assert!(
+            error
+                .iter()
+                .any(|m| m.contains("compared") || m.contains("比较")),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn instance_method_field_destination_strips_the_receiver_from_calls_too() {
+    let fx = fixture(
+        r#"
+class A {
+    B target = new B();
+    int m() { return target.v + target.w(); }
+}
+class B {
+    int v;
+    int w() { return 2; }
+}
+"#,
+    );
+    let applied = instance_move(
+        &fx,
+        "int m() { return target.v + target.w(); }",
+        "field",
+        "field:target",
+    );
+    let main = text(&applied, "/Main.java");
+    assert!(main.contains("int m() { return v + w(); }"), "{main}");
+}
+
+#[test]
+fn instance_method_whose_this_only_names_static_members_needs_no_origin() {
+    let fx = fixture(
+        r#"
+class A {
+    static final int K = 3;
+    static int helper() { return 1; }
+    int m(B b) { return this.helper() + this.K + b.v; }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let applied = instance_move(&fx, "int m(B b)", "parameter", "parameter:b");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("int m() { return A.helper() + A.K + v; }"),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_body_anonymous_class_keeps_its_own_this_and_members() {
+    let fx = fixture(
+        r#"
+class A {
+    int value;
+    String seen;
+    int m(B b) {
+        Runnable r = new Runnable() { public void run() { seen = getClass().getSimpleName() + value + (this instanceof Runnable); } };
+        r.run();
+        return b.v;
+    }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let applied = instance_move(&fx, "int m(B b)", "parameter", "parameter:b");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("seen = getClass().getSimpleName() + a.value + (this instanceof Runnable);"),
+        "{main}"
+    );
+    assert!(main.contains("return v;"), "{main}");
+    assert!(!main.contains("a.getClass()"), "{main}");
+}
+
+#[test]
+fn instance_method_destination_in_an_anonymous_class_is_named_through_the_target() {
+    let fx = fixture(
+        r#"
+class A {
+    String log;
+    int describe(B x) { return x.v; }
+    int m(B b) {
+        Runnable r = new Runnable() { int v; public void run() { describe(b); log = b.v; } };
+        r.run();
+        return 0;
+    }
+    int viaField() {
+        Runnable r = new Runnable() { public void run() { log = target.v; } };
+        r.run();
+        return 0;
+    }
+    B target = new B();
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let applied = instance_move(&fx, "int m(B b)", "parameter", "parameter:b");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("a.describe(B.this); a.log = B.this.v;"),
+        "{main}"
+    );
+
+    let applied = instance_move(&fx, "int viaField() {", "field", "field:target");
+    let main = text(&applied, "/Main.java");
+    assert!(
+        main.contains("public void run() { a.log = B.this.v; }"),
+        "{main}"
+    );
+}
+
+#[test]
+fn instance_method_destination_in_a_local_class_is_refused() {
+    let fx = fixture(
+        r#"
+class A {
+    int m(B b) {
+        class Local { int go() { return b.v; } }
+        return new Local().go();
+    }
+}
+class B {
+    int v;
+}
+"#,
+    );
+    let error = instance_move_error(&fx, "int m(B b)", "parameter", "parameter:b");
+    assert!(
+        error
+            .iter()
+            .any(|m| m.contains("nested class") || m.contains("嵌套类")),
+        "{error:?}"
+    );
 }
