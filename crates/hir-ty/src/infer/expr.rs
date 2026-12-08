@@ -1103,8 +1103,49 @@ impl InferCtx<'_> {
             Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
             // 数组的成员是确定的：`length`、`clone()` 和 `Object` 的方法
             Ty::Array(_) => true,
+            // 类型变量的成员就是上界链上的类的成员：上界全部解析成可靠的类时才是完整的
+            Ty::TypeParam(param) => self.type_param_bounds_are_certain(*param),
             _ => false,
         }
+    }
+
+    /// 类型参数的上界是否完全确定：类型参数在当前作用域里，每个上界都是层次结构可靠的类。
+    /// 上界里有别的类型变量、通配符或者未知类型时不下结论；没写上界（即 `Object`）时和以前
+    /// 一样不报。
+    fn type_param_bounds_are_certain(&self, param: hir_def::TypeParamId) -> bool {
+        // 别的泛型方法推断出来的类型变量实例化后可能比声明的上界更具体，不拿上界下结论
+        if !self.type_param_in_scope(param) {
+            return false;
+        }
+        let object = Ty::object(self.db);
+        let class_certain = |ty: &Ty| match ty {
+            Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
+            _ => false,
+        };
+        let mut any = false;
+        for bound in crate::lower::type_param_bounds(self.db, param).iter() {
+            if *bound == object {
+                // class 文件里没写上界的类型参数记着 `Object`，和源码里的空上界一样
+                continue;
+            }
+            match bound {
+                Ty::Intersection(parts) => {
+                    for part in parts.iter().filter(|part| **part != object) {
+                        if !class_certain(part) {
+                            return false;
+                        }
+                        any = true;
+                    }
+                }
+                other => {
+                    if !class_certain(other) {
+                        return false;
+                    }
+                    any = true;
+                }
+            }
+        }
+        any
     }
 
     /// 不带限定符的名字或调用找不到时能否报错：所有可能提供它的地方都必须是确定的。
