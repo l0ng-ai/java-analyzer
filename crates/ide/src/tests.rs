@@ -3287,3 +3287,56 @@ public class Bar {{
         assert_eq!(refs.iter().filter(|r| r.is_declaration).count(), 1);
     }
 }
+
+#[test]
+fn parenthesized_lambda_argument_types_its_parameters() {
+    let fx = fixture(
+        r#"
+interface Fn<T, R> { R apply(T t); }
+class Main {
+    static void use(Fn<String, Integer> f) {}
+    void f() {
+        use((s$0 -> s.length()));
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "String s");
+}
+
+#[test]
+fn doubly_parenthesized_lambda_argument_of_a_generic_method_types_its_parameters() {
+    let fx = fixture(
+        r#"
+interface Fn<T, R> { R apply(T t); }
+class Main {
+    static <T> void use(Fn<T, Integer> f, T t) {}
+    void f() {
+        use(((s$0 -> s.length())), "x");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "String s");
+}
+
+#[test]
+fn parenthesized_lambda_constructor_argument_types_its_parameters() {
+    let fx = fixture(
+        r#"
+interface Fn<T, R> { R apply(T t); }
+class Box {
+    Box(Fn<String, Integer> f) {}
+}
+class Main {
+    void f() {
+        new Box((s$0 -> { return s.length(); }));
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "String s");
+}

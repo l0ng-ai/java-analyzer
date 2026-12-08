@@ -295,8 +295,13 @@ fn strip_parens(expr: ast::Expr) -> Option<ast::Expr> {
 impl Checker<'_> {
     /// lambda 的目标函数式接口方法声明的 `throws`。确定不了目标时返回 `None`。
     fn lambda_throws(&self, lambda: &SyntaxNode, result: &InferenceResult) -> Option<Vec<Ty>> {
-        // 作为实参的 lambda：同名、实参个数相同的候选只有一个时，目标类型才是确定的
-        if let Some(arg_list) = lambda.parent().filter(|p| p.kind() == SyntaxKind::ARG_LIST) {
+        // 作为实参的 lambda（可以带括号）：同名、实参个数相同的候选只有一个时，目标类型才是确定的
+        let arg_list = lambda
+            .ancestors()
+            .skip(1)
+            .find(|n| n.kind() != SyntaxKind::PAREN_EXPR)
+            .filter(|p| p.kind() == SyntaxKind::ARG_LIST);
+        if let Some(arg_list) = arg_list {
             let n_args = arg_list
                 .children()
                 .filter(|c| ast::Expr::can_cast(c.kind()))

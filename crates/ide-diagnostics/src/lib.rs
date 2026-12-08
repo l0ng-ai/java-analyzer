@@ -3644,4 +3644,30 @@ public class Custom {
             "{errors:?}"
         );
     }
+
+    /// 括号里的 lambda 实参和不带括号的一样：同参数个数的重载不止一个时目标类型不确定，
+    /// 不按选中的那个函数式接口报未处理的异常。javac 编译通过（选 `Throwing`）。
+    #[test]
+    fn parenthesized_lambda_with_competing_overloads_reports_no_unhandled_exception() {
+        let diags = check(
+            r#"
+import java.io.IOException;
+
+class Main {
+    interface Plain { Object f(String s); }
+    interface Throwing { String f(String s) throws IOException; }
+    static void use(Plain other) {}
+    static void use(Throwing fn) {}
+    static String read(String s) throws IOException { return s; }
+    void test() { use(((String s) -> { return read(s); })); }
+}
+"#,
+        );
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::UnhandledException),
+            "{diags:?}"
+        );
+    }
 }
