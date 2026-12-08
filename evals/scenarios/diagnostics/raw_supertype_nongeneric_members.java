@@ -70,14 +70,16 @@ abstract class GenericStringHolder<S> extends StringHolder {}
 
 // 非泛型类上面的泛型父类型照样擦除：`hold(List<String>)` 不覆写擦除后的 `hold(List)`
 abstract class RawHolder extends GenericStringHolder {
-    @/*@bad_hold*/Override protected void hold(List<String> x) {}
+    @/*@bad_hold*/Override protected void /*@clash_hold*/hold(List<String> x) {}
 }
 
 abstract class BadDecoder extends GenericDecoder {
-    @/*@bad_decode*/Override protected void decode(List<String> out) {}
+    @/*@bad_decode*/Override protected void /*@clash_decode*/decode(List<String> out) {}
     @Override protected List<String> names() { return null; }
     @Override protected <X> X pick(List<X> xs) { return null; }
 }
 //? diag invalid-override bad_hold
 //? diag invalid-override bad_decode
+//? diag name-clash clash_hold
+//? diag name-clash clash_decode
 //? diag exact

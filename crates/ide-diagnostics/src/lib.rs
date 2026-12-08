@@ -96,6 +96,8 @@ pub enum DiagnosticCode {
     StaticContext,
     MissingImplementation,
     InvalidOverride,
+    /// 两个方法的形参擦除之后相同，但互不覆写
+    NameClash,
     SealedSubtype,
     NonExhaustiveSwitch,
     DominatedCase,
@@ -214,6 +216,7 @@ impl DiagnosticCode {
             DiagnosticCode::StaticContext => "static-context",
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
+            DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
             DiagnosticCode::NonExhaustiveSwitch => "non-exhaustive-switch",
             DiagnosticCode::DominatedCase => "dominated-case",
@@ -3829,5 +3832,47 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(selectors, ["l", "f", "d", "z"], "{diags:?}");
+    }
+
+    /// 名字、形参个数相同，形参擦除之后也相同、又互不覆写的方法是 javac 的 name clash：
+    /// 原始类型对参数化类型、静态方法、返回类型不同都算，真正的覆写（返回类型协变）不算。
+    #[test]
+    fn methods_clashing_after_erasure() {
+        let diags = check(
+            r#"
+import java.util.Collection;
+import java.util.List;
+
+class Main {
+    void f(List<String> l) {}
+    void f(List<Integer> l) {}
+
+    void g(List l) {}
+    void g(List<String> l) {}
+
+    static void h(List<String> l) {}
+    static void h(List<Integer> l) {}
+
+    List<String> k(List<String> l) { return null; }
+    List<Integer> k(List<Integer> l) { return null; }
+
+    void legal(List<String> l) {}
+    void legal(List<Integer> l, int times) {}
+    void legal(Collection<String> c) {}
+
+    List<String> covariant() { return null; }
+}
+
+class Sub extends Main {
+    @Override java.util.ArrayList<String> covariant() { return null; }
+}
+"#,
+        );
+        let clashes: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NameClash)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(clashes, ["f", "g", "h", "k"], "{diags:?}");
     }
 }
