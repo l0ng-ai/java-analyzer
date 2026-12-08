@@ -4520,3 +4520,178 @@ fn move_refuses_a_kind_mismatch() {
     );
     client.shutdown();
 }
+
+/// 引用分类（#181）只改内部元数据：`textDocument/references` 仍以普通 `Location` 返回
+/// 读、写、复合赋值和 `++` 的全部位置，顺序按位置。
+#[test]
+fn references_locations_are_unchanged_for_classified_field_accesses() {
+    let foo = "package app;\n\nclass Foo {\n    int value;\n\n    int read() {\n        return value;\n    }\n\n    void write() {\n        value = 1;\n    }\n\n    void compound() {\n        value += 2;\n    }\n\n    void increment() {\n        value++;\n    }\n\n    void receiver(Foo other) {\n        other.value = 3;\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Foo.java", foo)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Foo.java");
+    client.open(&url, foo);
+
+    let request = |client: &mut Client, include_declaration: bool| {
+        client.request_raw(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(foo, "value;", 0, 4),
+                "context": { "includeDeclaration": include_declaration },
+            }),
+        )
+    };
+    let locations = |result: &Value| -> Vec<(String, Value)> {
+        result
+            .as_array()
+            .expect("references 应当返回数组")
+            .iter()
+            .map(|location| {
+                // 线上格式仍是 `Location`：只有 `uri` 和 `range`
+                assert_eq!(
+                    location.as_object().map(|object| object.len()),
+                    Some(2),
+                    "{location}"
+                );
+                (
+                    location["uri"].as_str().unwrap_or_default().to_owned(),
+                    location["range"]["start"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    let without_declaration = request(&mut client, false);
+    assert_eq!(
+        locations(&without_declaration),
+        vec![
+            (url.to_string(), position_of(foo, "return value", 0, 7)),
+            (url.to_string(), position_of(foo, "value = 1", 0, 0)),
+            (url.to_string(), position_of(foo, "value += 2", 0, 0)),
+            (url.to_string(), position_of(foo, "value++", 0, 0)),
+            (url.to_string(), position_of(foo, "other.value", 0, 6)),
+        ],
+        "{without_declaration}"
+    );
+
+    let with_declaration = request(&mut client, true);
+    let mut expected = vec![(url.to_string(), position_of(foo, "int value;", 0, 4))];
+    expected.extend(locations(&without_declaration));
+    assert_eq!(locations(&with_declaration), expected, "{with_declaration}");
+    client.shutdown();
+}
+
+/// 方法引用会记为 `Unknown`，但 `textDocument/references` 仍把调用点和 `::` 一起返回。
+#[test]
+fn references_locations_are_unchanged_for_calls_and_method_references() {
+    let handler = "package app;\n\ninterface Consumer {\n    void accept(int n);\n}\n\nclass Handler {\n    private int total;\n\n    void setTotal(int total) {\n        this.total = total;\n    }\n\n    void call(Handler handler) {\n        handler.setTotal(1);\n    }\n\n    void reference(Handler handler) {\n        Consumer consumer = handler::setTotal;\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Handler.java", handler)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Handler.java");
+    client.open(&url, handler);
+
+    let request = |client: &mut Client, include_declaration: bool| {
+        client.request_raw(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(handler, "void setTotal", 0, 5),
+                "context": { "includeDeclaration": include_declaration },
+            }),
+        )
+    };
+    let starts = |result: &Value| -> Vec<(String, Value)> {
+        result
+            .as_array()
+            .expect("references 应当返回数组")
+            .iter()
+            .map(|location| {
+                (
+                    location["uri"].as_str().unwrap_or_default().to_owned(),
+                    location["range"]["start"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    let without_declaration = request(&mut client, false);
+    assert_eq!(
+        starts(&without_declaration),
+        vec![
+            (
+                url.to_string(),
+                position_of(handler, "handler.setTotal(1)", 0, 8)
+            ),
+            (
+                url.to_string(),
+                position_of(handler, "handler::setTotal", 0, 9)
+            ),
+        ],
+        "{without_declaration}"
+    );
+
+    let with_declaration = request(&mut client, true);
+    let mut expected = vec![(url.to_string(), position_of(handler, "void setTotal", 0, 5))];
+    expected.extend(starts(&without_declaration));
+    assert_eq!(starts(&with_declaration), expected, "{with_declaration}");
+    client.shutdown();
+}
+
+/// Lombok 生成的访问器、构建器方法和 wither 仍作为字段引用的位置返回，尽管它们的
+/// 访问方式和用法种类现在单独分类。
+#[test]
+fn references_locations_are_unchanged_for_lombok_accessors() {
+    let bean = "package app;\n\nimport lombok.Builder;\nimport lombok.Data;\nimport lombok.With;\n\n@Data\n@Builder\nclass Bean {\n    @With\n    private String title;\n}\n\nclass Main {\n    Bean run(Bean bean) {\n        Bean built = Bean.builder().title(\"x\").build();\n        bean.setTitle(\"y\");\n        String read = bean.getTitle();\n        return bean.withTitle(\"z\");\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Bean.java", bean)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Bean.java");
+    client.open(&url, bean);
+
+    let request = |client: &mut Client, include_declaration: bool| {
+        client.request_raw(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(bean, "private String title;", 0, 15),
+                "context": { "includeDeclaration": include_declaration },
+            }),
+        )
+    };
+    let starts = |result: &Value| -> Vec<(String, Value)> {
+        result
+            .as_array()
+            .expect("references 应当返回数组")
+            .iter()
+            .map(|location| {
+                (
+                    location["uri"].as_str().unwrap_or_default().to_owned(),
+                    location["range"]["start"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    let without_declaration = request(&mut client, false);
+    assert_eq!(
+        starts(&without_declaration),
+        vec![
+            (
+                url.to_string(),
+                position_of(bean, "Bean.builder().title", 0, 15)
+            ),
+            (url.to_string(), position_of(bean, "bean.setTitle", 0, 5)),
+            (url.to_string(), position_of(bean, "bean.getTitle", 0, 5)),
+            (url.to_string(), position_of(bean, "bean.withTitle", 0, 5)),
+        ],
+        "{without_declaration}"
+    );
+
+    let with_declaration = request(&mut client, true);
+    let mut expected = vec![(
+        url.to_string(),
+        position_of(bean, "private String title;", 0, 15),
+    )];
+    expected.extend(starts(&without_declaration));
+    assert_eq!(starts(&with_declaration), expected, "{with_declaration}");
+    client.shutdown();
+}
