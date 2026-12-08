@@ -2210,3 +2210,46 @@ fn resending_unchanged_exception_filters_keeps_stopping() {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn changing_exception_filters_follows_the_new_filters() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("exception-filters-change");
+    let source = dir.join("src/demo/ExceptionFilter.java");
+    write(&source, EXCEPTION_FILTER_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.ExceptionFilter",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request("setExceptionBreakpoints", json!({ "filters": ["caught"] }));
+    client.request("configurationDone", json!({}));
+
+    let thread = client.wait_stopped("exception");
+    let info = client.request("exceptionInfo", json!({"threadId": thread}));
+    assert_eq!(info["description"], json!("ignore-1"), "{info}");
+    // 过滤器改了：换掉请求，被捕获的异常不再停，只停未捕获的那个
+    let set = client.request(
+        "setExceptionBreakpoints",
+        json!({ "filters": ["uncaught"] }),
+    );
+    assert_eq!(set["breakpoints"], json!([{ "verified": true }]), "{set}");
+    client.request("continue", json!({"threadId": thread}));
+    let thread = client.wait_stopped("exception");
+    let info = client.request("exceptionInfo", json!({"threadId": thread}));
+    assert_eq!(info["description"], json!("uncaught-target"), "{info}");
+    assert_eq!(info["breakMode"], json!("unhandled"), "{info}");
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}

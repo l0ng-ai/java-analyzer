@@ -729,6 +729,8 @@ impl Session {
     }
 
     pub(crate) fn apply_exception_requests(&mut self) -> anyhow::Result<()> {
+        // 新连接：上一个连接留下的请求 ID 在这里没有意义
+        self.retired_filter_requests.clear();
         self.apply_filter_request()?;
         self.install_exception_breakpoints()
     }
@@ -766,6 +768,7 @@ impl Session {
     fn clear_exception_requests(&mut self, keep_filter_request: bool) {
         let Some(vm) = &self.vm else {
             self.exception_request = None;
+            self.retired_filter_requests.clear();
             for bp in &mut self.exception_breakpoints {
                 bp.reset();
             }
@@ -773,7 +776,10 @@ impl Session {
         };
         if !keep_filter_request {
             if let Some(request) = self.exception_request.take() {
-                let _ = vm.clear_event(event_kind::EXCEPTION, request);
+                // 清除失败时旧请求可能还在，之后发出的事件不算换掉之前的
+                if vm.clear_event(event_kind::EXCEPTION, request).is_ok() {
+                    self.retired_filter_requests.push(request);
+                }
             }
         }
         for bp in &mut self.exception_breakpoints {
@@ -824,6 +830,13 @@ impl Session {
                 .exception_breakpoints
                 .iter()
                 .any(|bp| bp.requests.contains(&request))
+    }
+
+    /// 换掉的过滤器请求发出的事件是否仍符合当前过滤器。
+    pub(crate) fn retired_filter_matches(&self, request: i32, caught: bool) -> bool {
+        let (want_caught, want_uncaught) = self.exception_filters;
+        self.retired_filter_requests.contains(&request)
+            && if caught { want_caught } else { want_uncaught }
     }
 
     pub(crate) fn exception_hit_ids(&self, request: i32) -> Vec<i64> {
@@ -1016,5 +1029,21 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("negate"), "{err}");
+    }
+
+    #[test]
+    fn retired_filter_events_follow_current_filters() {
+        let mut session = Session::new(crate::protocol::Output::new(Box::new(|_| {})));
+        session.retired_filter_requests.push(7);
+        session.exception_filters = (true, false);
+        assert!(session.retired_filter_matches(7, true));
+        assert!(!session.retired_filter_matches(7, false));
+        assert!(!session.retired_filter_matches(8, true));
+        session.exception_filters = (false, true);
+        assert!(!session.retired_filter_matches(7, true));
+        assert!(session.retired_filter_matches(7, false));
+        // 没有连接时清掉，之后的连接不会认错
+        session.clear_exception_requests(false);
+        assert!(!session.retired_filter_matches(7, false));
     }
 }
