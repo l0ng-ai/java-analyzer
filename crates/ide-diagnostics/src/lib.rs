@@ -562,6 +562,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
+                InferDiagnosticKind::PrimitiveLock { ty } => (
+                    base_db::tr!(
+                        "`{ty}` 不是引用类型，不能作为 synchronized 的锁",
+                        "Unexpected type for synchronized: `{ty}` is not a reference type"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
                 InferDiagnosticKind::CannotInferVar { name, reason } => (
                     base_db::tr!(
                         "无法推断局部变量 `{name}` 的类型：{reason}",

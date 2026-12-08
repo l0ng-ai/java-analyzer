@@ -226,6 +226,10 @@ pub enum InferDiagnosticKind {
     NotIterable {
         ty: String,
     },
+    /// `synchronized` 的锁表达式是基本类型（`synchronized (1)`）
+    PrimitiveLock {
+        ty: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1385,6 +1389,21 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// `synchronized` 的锁确定是基本类型（`synchronized (1)`）。类型变量、未知类型不报。
+    fn check_lock(&mut self, expr: &ast::Expr, ty: &Ty) {
+        if self.suppress_unresolved || !self.has_target_free_type(expr) {
+            return;
+        }
+        if ty.is_primitive() {
+            self.diagnostic(
+                expr.syntax().text_range(),
+                InferDiagnosticKind::PrimitiveLock {
+                    ty: ty.display(self.db),
+                },
+            );
+        }
+    }
+
     /// `for (int s : names)`：元素类型确定不能赋给循环变量时报错（被遍历的表达式的类型要是
     /// 声明出来的，判断方式和 `check_assignable` 里一边是非泛型类型的情形一样）。
     fn check_element_type(&mut self, iter_expr: &ast::Expr, iterable: &Ty, declared: &Ty) {
@@ -1701,7 +1720,8 @@ impl<'a> InferCtx<'a> {
             }
             ast::Stmt::SynchronizedStmt(it) => {
                 if let Some(lock) = it.lock() {
-                    self.infer_expr(&lock, None);
+                    let ty = self.infer_expr(&lock, None);
+                    self.check_lock(&lock, &ty);
                 }
                 if let Some(body) = it.body() {
                     self.infer_block(&body);
