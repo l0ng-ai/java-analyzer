@@ -17,9 +17,9 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, class_data, class_header, is_accessible, is_subtype, method_sig, BodyId,
-    ClassId, ClassKind, GenericOwner, InferenceResult, MethodId, Modifiers, PrimitiveType,
-    Resolution, Semantics, Subst, Ty, Visibility,
+    all_super_tys, class_data, class_header, is_accessible, is_subtype, lower_modifiers,
+    method_sig, BodyId, ClassId, ClassKind, GenericOwner, InferenceResult, MethodId, Modifiers,
+    Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -32,7 +32,8 @@ use crate::{
     Severity,
 };
 use ide_db::overrides::{
-    erase_if, is_raw, overridden_methods, raw_inherited_classes, same_ty, visibility_rank,
+    erase_if, is_raw, overridden_methods, overridden_methods_of, raw_inherited_from_ty, same_ty,
+    visibility_rank, OverrideSource,
 };
 
 fn error(range: TextRange, code: DiagnosticCode, message: String) -> Diagnostic {
@@ -1042,9 +1043,14 @@ impl InheritedMethod {
 /// 类和它所有父类型（广度优先，自己在最前）里声明的方法（不含构造器）。父类型解析不全、
 /// 用了 Lombok 时返回 `None`。
 fn inherited_methods(db: &dyn Db, class: ClassId) -> Option<Vec<InheritedMethod>> {
+    inherited_methods_from_ty(db, &hir::this_ty(db, class))
+}
+
+/// 从 `root` 开始的继承链（`root` 自己也在最前）里声明的方法。菱形匿名类传推断出的父类型。
+fn inherited_methods_from_ty(db: &dyn Db, root: &Ty) -> Option<Vec<InheritedMethod>> {
     let mut res = Vec::new();
-    let raw = raw_inherited_classes(db, class);
-    for ty in all_super_tys(db, &hir::this_ty(db, class)) {
+    let raw = raw_inherited_from_ty(db, root);
+    for ty in all_super_tys(db, root) {
         let Ty::Class(owner, args) = &ty else {
             continue;
         };
@@ -1083,6 +1089,261 @@ fn inherited_methods(db: &dyn Db, class: ClassId) -> Option<Vec<InheritedMethod>
     Some(res)
 }
 
+/// 类型里（含类型实参）有通配符。
+fn contains_wildcard(ty: &Ty) -> bool {
+    match ty {
+        Ty::Wildcard(_) => true,
+        Ty::Class(_, args) | Ty::Intersection(args) => args.iter().any(contains_wildcard),
+        Ty::Array(element) => contains_wildcard(element),
+        _ => false,
+    }
+}
+
+/// 菱形匿名类里直接声明的一个方法：没有 `MethodId`，签名从语法树和推断出的父类型来。
+struct AnonymousMethod {
+    name: Name,
+    name_range: TextRange,
+    flags: Modifiers,
+    params: Vec<Ty>,
+    ret: Ty,
+    n_type_params: usize,
+    /// 擦除后的形参类型，见 [`erased_param_key`]
+    keys: Vec<Option<String>>,
+    override_range: Option<TextRange>,
+}
+
+impl AnonymousMethod {
+    /// 两个方法的形参类型完全相同（不只是擦除后相同）。
+    fn same_params(&self, db: &dyn Db, other: &InheritedMethod) -> bool {
+        self.params.len() == other.params.len()
+            && self
+                .params
+                .iter()
+                .zip(&other.params)
+                .all(|(a, b)| same_ty(db, a, b))
+    }
+}
+
+/// 菱形匿名类的类体里直接声明的方法。
+fn anonymous_methods(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &ast::ClassBody,
+) -> Vec<AnonymousMethod> {
+    let subst = Subst::empty();
+    body.members()
+        .filter_map(|member| {
+            let ast::Member::MethodDecl(method) = member else {
+                return None;
+            };
+            let name = method.name()?;
+            let params: Vec<Ty> = method
+                .param_list()
+                .into_iter()
+                .flat_map(|list| list.params())
+                // 接收者参数 `Foo this` 没有名字节点，不算形参
+                .filter(|p| p.name().is_some())
+                .map(|p| {
+                    let mut ty = p.ty().map_or(Ty::Unknown, |t| sema.resolve_type(file, &t));
+                    for _ in 0..(p.extra_dims() + usize::from(p.is_varargs())) {
+                        ty = Ty::array(ty);
+                    }
+                    ty
+                })
+                .collect();
+            let ret = method
+                .return_type()
+                .map_or(Ty::Unknown, |t| sema.resolve_type(file, &t));
+            let (flags, _) = lower_modifiers(method.modifier_list());
+            let keys = params
+                .iter()
+                .map(|param| erased_param_key(db, param, &subst))
+                .collect();
+            Some(AnonymousMethod {
+                name: name.text(),
+                name_range: name.syntax().text_range(),
+                flags,
+                params,
+                ret,
+                n_type_params: method
+                    .type_param_list()
+                    .map_or(0, |list| list.type_params().count()),
+                keys,
+                override_range: override_annotation_range(db, sema, file, &method),
+            })
+        })
+        .collect()
+}
+
+/// 方法上（修饰符列表里，或泛型方法的返回类型前面）的 `@Override` 注解的范围。
+fn override_annotation_range(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    method: &ast::MethodDecl,
+) -> Option<TextRange> {
+    method
+        .modifier_list()
+        .into_iter()
+        .flat_map(|mods| mods.annotations())
+        .chain(
+            method
+                .type_param_list()
+                .and_then(|_| method.return_type())
+                .into_iter()
+                .flat_map(|ty| ty.syntax().descendants().filter_map(ast::Annotation::cast)),
+        )
+        .filter_map(|a| a.name())
+        .find(|ann| {
+            ann.name_ref().is_some_and(|n| n.text() == "Override")
+                && matches!(
+                    hir::resolve_type_path(db, &sema.type_scope(file, ann.syntax()), &ann.segments()),
+                    Some(hir::TypeNs::Class(class)) if class.binary_name(db) == "java/lang/Override"
+                )
+        })
+        .map(|ann| ann.syntax().text_range())
+}
+
+/// `new T<>()`：类型实参列表是空的。
+fn is_diamond_type(ty: &ast::Type) -> bool {
+    matches!(
+        ty,
+        ast::Type::ClassType(class_ty)
+            if class_ty.type_arg_list().is_some_and(|list| list.args().next().is_none())
+    )
+}
+
+/// 菱形匿名类的类体检查。它没有登记成类，用推断出的父类型代替 `ClassId`：方法按父类型的
+/// 成员检查覆写，类按父类型的抽象方法检查实现。
+fn anonymous_body_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &ast::ClassBody,
+    super_ty: &Ty,
+    range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 父类型的类型实参还没定下来时不检查：目标类型是通配符
+    // （`names.sort(new Comparator<>() {...})` 的 `Comparator<? super String>`）时，
+    // 推断结果只是目标类型，不一定是匿名类真正的父类型实例。
+    if super_ty.contains_unknown() || contains_wildcard(super_ty) {
+        return;
+    }
+    let Ty::Class(super_class, _) = super_ty else {
+        return;
+    };
+    let Some(context) = sema.type_scope(file, body.syntax()).class else {
+        return;
+    };
+    let methods = anonymous_methods(db, sema, file, body);
+    for method in &methods {
+        override_checks_of(
+            db,
+            &OwnMethod {
+                class: context,
+                root: super_ty.clone(),
+                root_is_self: false,
+                hierarchy: *super_class,
+                name: method.name.clone(),
+                flags: method.flags,
+                params: method.params.clone(),
+                ret: method.ret.clone(),
+                n_type_params: method.n_type_params,
+                is_constructor: false,
+                is_interface: false,
+                kind: ClassKind::Class,
+                is_anonymous: true,
+                method: None,
+            },
+            method.name_range,
+            method.override_range,
+            out,
+        );
+    }
+    missing_implementation_in_anonymous(db, context, super_ty, &methods, range, out);
+}
+
+/// 菱形匿名类（`new T<>() { ... }`）有没有实现父类型的抽象方法。父类型的类型实参已按推断
+/// 结果代换；类体自己声明的方法算实现。
+fn missing_implementation_in_anonymous(
+    db: &dyn Db,
+    context: ClassId,
+    super_ty: &Ty,
+    own: &[AnonymousMethod],
+    range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Ty::Class(super_class, _) = super_ty else {
+        return;
+    };
+    if uses_lombok(db, *super_class) || !hierarchy_is_resolved(db, *super_class) {
+        return;
+    }
+    let Some(methods) = inherited_methods_from_ty(db, super_ty) else {
+        return;
+    };
+    // 直接父类型是具体类时，它的继承链上的抽象方法由它负责（javac 也只在它上报）
+    if class_header(db, *super_class).is_some_and(|data| {
+        !data.is_interface() && !data.flags.is_abstract() && data.kind != ClassKind::Enum
+    }) {
+        return;
+    }
+    let mut missing: Vec<String> = methods
+        .iter()
+        .filter(|m| m.is_abstract())
+        .filter(|m| {
+            !is_object_method(&m.name, m.keys.len())
+                && is_accessible(db, m.flags, m.owner, Some(context))
+                && !methods
+                    .iter()
+                    .any(|c| !c.is_abstract() && inherited_implements(db, c, m))
+                && !own
+                    .iter()
+                    .any(|c| !c.flags.is_abstract() && anonymous_implements(db, c, m))
+                && !implemented_in_superclass(db, context, &methods, m)
+        })
+        .map(|m| m.name.to_string())
+        .collect();
+    missing.sort();
+    missing.dedup();
+    let Some(first) = missing.first() else {
+        return;
+    };
+    let name = format!("<anonymous {}>", super_ty.display(db));
+    out.push(error(
+        range,
+        DiagnosticCode::MissingImplementation,
+        base_db::tr!(
+            "`{name}` 不是抽象类，却没有实现抽象方法 `{first}`{}",
+            "`{name}` is not abstract and does not implement abstract method `{first}`{}",
+            if missing.len() > 1 {
+                base_db::tr!(" 等 {} 个方法", " and {} more", missing.len())
+            } else {
+                String::new()
+            }
+        ),
+    ));
+}
+
+/// 菱形匿名类自己声明的方法 `concrete` 是否实现了抽象方法 `abstract_method`。
+fn anonymous_implements(
+    db: &dyn Db,
+    concrete: &AnonymousMethod,
+    abstract_method: &InheritedMethod,
+) -> bool {
+    concrete.name == abstract_method.name
+        && param_keys_match(&concrete.keys, &abstract_method.keys)
+        && (concrete.flags.is_static()
+            || return_type_compatible(
+                db,
+                &concrete.ret,
+                &abstract_method.ret,
+                concrete.same_params(db, abstract_method),
+            ))
+}
+
 /// 方法在某个父类型里看到的形参类型（父类型的类型实参代换之后再擦除），用于判断覆写等价。
 /// 说不准的形参是 `None`：类型里有未知部分，或者代换后还提到类的类型参数（外层类的类型参数
 /// 等没法可靠代换的情形），这样的形参和任何类型都算匹配。
@@ -1090,17 +1351,19 @@ fn erased_param_keys(db: &dyn Db, method: MethodId, subst: &Subst) -> Vec<Option
     method_sig(db, method)
         .params
         .iter()
-        .map(|param| {
-            let ty = param.subst(subst);
-            let mentions_class_param =
-                ty.mentions_params_where(&|p| matches!(p.owner, GenericOwner::Class(_)));
-            let erased = ty.erasure(db);
-            if mentions_class_param || ty.contains_unknown() || erased.contains_unknown() {
-                return None;
-            }
-            Some(erased.display_qualified(db))
-        })
+        .map(|param| erased_param_key(db, param, subst))
         .collect()
+}
+
+fn erased_param_key(db: &dyn Db, param: &Ty, subst: &Subst) -> Option<String> {
+    let ty = param.subst(subst);
+    let mentions_class_param =
+        ty.mentions_params_where(&|p| matches!(p.owner, GenericOwner::Class(_)));
+    let erased = ty.erasure(db);
+    if mentions_class_param || ty.contains_unknown() || erased.contains_unknown() {
+        return None;
+    }
+    Some(erased.display_qualified(db))
 }
 
 fn param_keys_match(a: &[Option<String>], b: &[Option<String>]) -> bool {
@@ -1169,6 +1432,24 @@ fn implemented_in_superclass(
         )
 }
 
+/// 具体方法 `concrete` 是否实现了抽象方法 `abstract_method`：同名、形参覆写等价、返回类型
+/// 兼容。同名的静态方法也算（静态方法不能隐藏实例方法是另一条检查）。
+fn inherited_implements(
+    db: &dyn Db,
+    concrete: &InheritedMethod,
+    abstract_method: &InheritedMethod,
+) -> bool {
+    concrete.name == abstract_method.name
+        && param_keys_match(&concrete.keys, &abstract_method.keys)
+        && (concrete.flags.is_static()
+            || return_type_compatible(
+                db,
+                &concrete.ret,
+                &abstract_method.ret,
+                concrete.same_params(db, abstract_method),
+            ))
+}
+
 fn unimplemented_abstract_methods(
     db: &dyn Db,
     class: ClassId,
@@ -1187,24 +1468,15 @@ fn unimplemented_abstract_methods(
     }
     // 继承链上任何地方有非抽象的、同名且形参类型覆写等价、返回类型兼容的方法，就认为实现了。
     // 同名的静态方法是另一种错误（静态方法不能隐藏实例方法），这里按"有实现"处理
-    let implements = |concrete: &InheritedMethod, abstract_method: &InheritedMethod| {
-        concrete.name == abstract_method.name
-            && param_keys_match(&concrete.keys, &abstract_method.keys)
-            && (concrete.flags.is_static()
-                || return_type_compatible(
-                    db,
-                    &concrete.ret,
-                    &abstract_method.ret,
-                    concrete.same_params(db, abstract_method),
-                ))
-    };
     let mut missing: Vec<String> = methods
         .iter()
         .filter(|m| m.is_abstract() && !settled_by_superclass.contains(&m.owner))
         .filter(|m| {
             !is_object_method(&m.name, m.keys.len())
                 && is_accessible(db, m.flags, m.owner, Some(class))
-                && !methods.iter().any(|c| !c.is_abstract() && implements(c, m))
+                && !methods
+                    .iter()
+                    .any(|c| !c.is_abstract() && inherited_implements(db, c, m))
                 && !implemented_in_superclass(db, class, methods, m)
         })
         .map(|m| m.name.to_string())
@@ -1322,6 +1594,29 @@ fn return_type_compatible(db: &dyn Db, own: &Ty, sup: &Ty, exact: bool) -> bool 
     !(plain(own) && plain(sup) && !own.type_args().is_empty() && !sup.type_args().is_empty())
 }
 
+/// 要检查的一个方法声明。普通方法有 `MethodId`；菱形匿名类的方法没有，签名从语法树和
+/// 推断出的父类型来。
+struct OwnMethod {
+    /// 方法所在（匿名类：所属外层）的类
+    class: ClassId,
+    /// 解析被覆写方法时的起点类型
+    root: Ty,
+    /// `root` 就是 `class` 自己的类型
+    root_is_self: bool,
+    /// 查继承链、判断 `@Override` 是否匹配时用的类（匿名类是它的父类型）
+    hierarchy: ClassId,
+    name: hir::Name,
+    flags: Modifiers,
+    params: Vec<Ty>,
+    ret: Ty,
+    n_type_params: usize,
+    is_constructor: bool,
+    is_interface: bool,
+    kind: ClassKind,
+    is_anonymous: bool,
+    method: Option<MethodId>,
+}
+
 fn override_checks(
     db: &dyn Db,
     method: MethodId,
@@ -1339,16 +1634,62 @@ fn override_checks(
         return;
     }
     let sig = method_sig(db, method);
-    if sig.params.iter().any(Ty::contains_unknown) {
+    override_checks_of(
+        db,
+        &OwnMethod {
+            class: method.class,
+            root: hir::this_ty(db, method.class),
+            root_is_self: true,
+            hierarchy: method.class,
+            name: decl.name.clone(),
+            flags: decl.flags,
+            params: sig.params.clone(),
+            ret: sig.ret.clone(),
+            n_type_params: decl.type_params.len(),
+            is_constructor: decl.is_constructor,
+            is_interface: data.is_interface(),
+            kind: data.kind,
+            is_anonymous: data.flags.contains(Modifiers::ANONYMOUS),
+            method: Some(method),
+        },
+        name_range,
+        override_range,
+        out,
+    );
+}
+
+fn override_checks_of(
+    db: &dyn Db,
+    own: &OwnMethod,
+    name_range: TextRange,
+    override_range: Option<TextRange>,
+    out: &mut Vec<Diagnostic>,
+) {
+    if own.is_constructor || uses_lombok(db, own.class) {
+        return;
+    }
+    if own.params.iter().any(Ty::contains_unknown) {
         return;
     }
     // 接口里的方法隐含 public
-    let own_rank = if data.is_interface() {
+    let own_rank = if own.is_interface {
         3
     } else {
-        visibility_rank(decl.flags.visibility())
+        visibility_rank(own.flags.visibility())
     };
-    let overridden = overridden_methods(db, method);
+    let overridden = overridden_methods_of(
+        db,
+        &OverrideSource {
+            root: &own.root,
+            class: own.class,
+            root_is_self: own.root_is_self,
+            name: &own.name,
+            params: &own.params,
+            n_type_params: own.n_type_params,
+            method: own.method,
+            is_anonymous: own.is_anonymous,
+        },
+    );
     // 有判断不了的同名方法时，不能断定 @Override 没有覆写任何方法
     let mut unmatched_annotation =
         override_range.filter(|_| !overridden.undecided && !overridden.uncertain);
@@ -1368,9 +1709,9 @@ fn override_checks(
             visibility_rank(candidate.flags.visibility())
         };
         if !candidate.flags.is_static()
-            && !decl.flags.is_static()
-            && decl.flags.visibility() != Visibility::Private
-            && (!data.is_interface()
+            && !own.flags.is_static()
+            && own.flags.visibility() != Visibility::Private
+            && (!own.is_interface
                 || owner_data.binary_name != "java/lang/Object"
                 // 接口上标注 @Override 只能重声明 Object 的 public（级别 3）方法。
                 || super_rank == 3)
@@ -1379,18 +1720,18 @@ fn override_checks(
         }
         let super_sig = method_sig(db, candidate_id);
         let owner_name = &owner_data.name;
-        if candidate.flags.is_static() != decl.flags.is_static() {
-            let message = if decl.flags.is_static() {
+        if candidate.flags.is_static() != own.flags.is_static() {
+            let message = if own.flags.is_static() {
                 base_db::tr!(
                     "静态方法 `{}` 不能隐藏 `{owner_name}` 里的实例方法",
                     "Static method `{}` cannot hide the instance method in `{owner_name}`",
-                    decl.name
+                    own.name
                 )
             } else {
                 base_db::tr!(
                     "实例方法 `{}` 不能覆写 `{owner_name}` 里的静态方法",
                     "Instance method `{}` cannot override the static method in `{owner_name}`",
-                    decl.name
+                    own.name
                 )
             };
             out.push(error(name_range, DiagnosticCode::InvalidOverride, message));
@@ -1403,7 +1744,7 @@ fn override_checks(
                 base_db::tr!(
                     "不能覆写 `{owner_name}` 里的 final 方法 `{}`",
                     "Cannot override final method `{}` in `{owner_name}`",
-                    decl.name
+                    own.name
                 ),
             ));
             return;
@@ -1415,20 +1756,20 @@ fn override_checks(
                 base_db::tr!(
                     "覆写 `{owner_name}.{}` 时不能收窄访问级别",
                     "Cannot reduce the visibility when overriding `{owner_name}.{}`",
-                    decl.name
+                    own.name
                 ),
             ));
             return;
         }
         let super_ret = erase_if(db, super_sig.ret.subst(&subst), erase);
-        if !return_type_compatible(db, &sig.ret, &super_ret, exact) {
+        if !return_type_compatible(db, &own.ret, &super_ret, exact) {
             out.push(error(
                 name_range,
                 DiagnosticCode::InvalidOverride,
                 base_db::tr!(
                     "返回类型 `{}` 和被覆写的 `{owner_name}.{}` 的返回类型 `{}` 不兼容", "Return type `{}` is incompatible with overridden `{owner_name}.{}`, which returns `{}`",
-                    sig.ret.display(db),
-                    decl.name,
+                    own.ret.display(db),
+                    own.name,
                     super_ret.display(db)
                 ),
             ));
@@ -1436,17 +1777,17 @@ fn override_checks(
         }
     }
     if let Some(range) = unmatched_annotation.filter(|_| {
-        hierarchy_is_resolved(db, method.class)
+        hierarchy_is_resolved(db, own.hierarchy)
             && hir::lookup_class(db, "java/lang/Object").is_some()
-            && !std::iter::once(method.class)
-                .chain(hir::all_supers(db, method.class).iter().copied())
+            && !std::iter::once(own.hierarchy)
+                .chain(hir::all_supers(db, own.hierarchy).iter().copied())
                 .any(|class| lombok_involved(db, class))
             // JLS 9.6.4.4 也允许显式声明的记录组件访问器标注 @Override。
-            && !(data.kind == ClassKind::Record
-                && decl.params.is_empty()
-                && !decl.flags.is_static()
-                && class_data(db, method.class).is_some_and(|data| {
-                    data.fields.iter().any(|field| !field.flags.is_static() && field.name == decl.name)
+            && !(own.kind == ClassKind::Record
+                && own.params.is_empty()
+                && !own.flags.is_static()
+                && class_data(db, own.hierarchy).is_some_and(|data| {
+                    data.fields.iter().any(|field| !field.flags.is_static() && field.name == own.name)
                 }))
     }) {
         out.push(error(
@@ -2532,12 +2873,29 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                             ));
                         }
                     }
-                    let anonymous = new_expr
-                        .body()
+                    let body = new_expr.body();
+                    let anonymous = body
+                        .as_ref()
                         .and_then(|body| sema.anonymous_class_of_body(file, body.syntax()));
                     if let Some(class) = anonymous {
                         let name = Ty::class(class).display(db);
                         missing_implementation(db, class, &name, ty.syntax().text_range(), out);
+                    } else if is_diamond_type(&ty) {
+                        // 菱形匿名类的父类型要推断：用推断结果做类层面和方法层面的检查
+                        if let Some(body) = body {
+                            let expr = ast::Expr::NewExpr(new_expr.clone());
+                            if let Some(super_ty) = sema.type_of_expr(file, &expr) {
+                                anonymous_body_checks(
+                                    db,
+                                    sema,
+                                    file,
+                                    &body,
+                                    &super_ty,
+                                    ty.syntax().text_range(),
+                                    out,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2620,26 +2978,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 sema.method_of_decl(file, &node)
             };
             if let (Some(id), Some(name)) = (id, method.name()) {
-                let override_range = method
-                    .modifier_list()
-                    .into_iter()
-                    .flat_map(|mods| mods.annotations())
-                    .chain(
-                        method
-                            .type_param_list()
-                            .and_then(|_| method.return_type())
-                            .into_iter()
-                            .flat_map(|ty| ty.syntax().descendants().filter_map(ast::Annotation::cast)),
-                    )
-                    .filter_map(|a| a.name())
-                    .find(|ann| {
-                        ann.name_ref().is_some_and(|n| n.text() == "Override")
-                            && matches!(
-                                hir::resolve_type_path(db, &sema.type_scope(file, ann.syntax()), &ann.segments()),
-                                Some(hir::TypeNs::Class(class)) if class.binary_name(db) == "java/lang/Override"
-                            )
-                    })
-                    .map(|ann| ann.syntax().text_range());
+                let override_range = override_annotation_range(db, sema, file, &method);
                 override_checks(db, id, name.syntax().text_range(), override_range, out);
             }
         }

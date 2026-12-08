@@ -7,7 +7,7 @@
 use base_db::Db;
 use hir::{
     all_super_tys, class_data, class_header, method_sig, ClassId, GenericOwner, MethodId,
-    Modifiers, Subst, Ty, Visibility, Wildcard,
+    Modifiers, Name, Subst, Ty, Visibility, Wildcard,
 };
 
 /// `method` 覆写（或者以静态方法隐藏）的一个祖先方法。
@@ -30,32 +30,82 @@ pub struct Overridden {
     pub uncertain: bool,
 }
 
+/// 要检查的一个方法声明。普通方法来自 [`MethodId`]；菱形匿名类的方法没有 `MethodId`，
+/// 由调用方给出签名和推断出的父类型。
+pub struct OverrideSource<'a> {
+    /// 解析祖先方法时的起点类型：普通方法是所在类的 `this_ty`，匿名类是推断出的父类型。
+    pub root: &'a Ty,
+    /// 声明所在的类（匿名类用外层类）：包名和是否匿名的上下文。
+    pub class: ClassId,
+    /// `root` 就是 `class` 自己的类型：遍历祖先时跳过它。
+    pub root_is_self: bool,
+    pub name: &'a Name,
+    pub params: &'a [Ty],
+    pub n_type_params: usize,
+    /// 泛型方法自己的 id：把父类型方法的类型参数按位置换成自己的。
+    /// 匿名类的方法没有 id，泛型时不做这个对应（比较会因含类型参数而判为不确定）。
+    pub method: Option<MethodId>,
+    /// 方法声明在匿名类里。
+    pub is_anonymous: bool,
+}
+
 /// `method` 覆写（或者以静态方法隐藏）的祖先方法，按父类型的广度优先顺序。
 pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
+    let Some(decl) = hir::method_data(db, method) else {
+        return Overridden {
+            methods: Vec::new(),
+            undecided: false,
+            uncertain: false,
+        };
+    };
+    if decl.is_constructor {
+        return Overridden {
+            methods: Vec::new(),
+            undecided: false,
+            uncertain: false,
+        };
+    }
+    let sig = method_sig(db, method);
+    let root = hir::this_ty(db, method.class);
+    let is_anonymous = class_header(db, method.class)
+        .is_some_and(|data| data.flags.contains(Modifiers::ANONYMOUS));
+    overridden_methods_of(
+        db,
+        &OverrideSource {
+            root: &root,
+            class: method.class,
+            root_is_self: true,
+            name: &decl.name,
+            params: &sig.params,
+            n_type_params: decl.type_params.len(),
+            method: Some(method),
+            is_anonymous,
+        },
+    )
+}
+
+/// 按 [`OverrideSource`] 描述的方法声明找它覆写的祖先方法。匿名类用它：起点是推断出来的
+/// 父类型，方法本身没有 `MethodId`。
+pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridden {
     let mut res = Overridden {
         methods: Vec::new(),
         undecided: false,
         uncertain: false,
     };
-    let (Some(decl), Some(data)) = (hir::method_data(db, method), class_header(db, method.class))
-    else {
+    let Some(data) = class_header(db, src.class) else {
         return res;
     };
-    if decl.is_constructor {
-        return res;
-    }
-    let sig = method_sig(db, method);
     // 自己的形参解析不出来时不比较签名，只记下有没有可能被覆写的同名同参数个数的方法
-    let own_unknown = sig.params.iter().any(Ty::contains_unknown);
-    let own_generic = !decl.type_params.is_empty();
-    let raw = raw_inherited_classes(db, method.class);
+    let own_unknown = src.params.iter().any(Ty::contains_unknown);
+    let own_generic = src.n_type_params > 0;
+    let raw = raw_inherited_from_ty(db, src.root);
 
-    for super_ty in all_super_tys(db, &hir::this_ty(db, method.class)) {
+    for super_ty in all_super_tys(db, src.root) {
         let Ty::Class(owner, args) = &super_ty else {
             continue;
         };
         let owner = *owner;
-        if owner == method.class {
+        if src.root_is_self && owner == src.class {
             continue;
         }
         let erase = raw.contains(&owner);
@@ -66,14 +116,14 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
         let class_subst = Subst::for_class(db, owner, args);
         for (idx, candidate) in owner_data.methods.iter().enumerate() {
             if candidate.is_constructor
-                || candidate.name != decl.name
-                || candidate.params.len() != decl.params.len()
+                || candidate.name != *src.name
+                || candidate.params.len() != src.params.len()
             {
                 continue;
             }
             // 泛型方法只和类型参数个数相同的泛型方法比较（类型参数按位置对应）；非泛型方法
             // 可以靠擦除覆写泛型方法
-            if own_generic && candidate.type_params.len() != decl.type_params.len() {
+            if own_generic && candidate.type_params.len() != src.n_type_params {
                 continue;
             }
             // 接口的静态方法和私有方法不被继承
@@ -102,17 +152,19 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
             };
             let mut subst = class_subst.clone();
             if own_generic {
-                for i in 0..decl.type_params.len() as u32 {
-                    subst.set(
-                        hir::TypeParamId {
-                            owner: GenericOwner::Method(candidate_id),
-                            idx: i,
-                        },
-                        Ty::TypeParam(hir::TypeParamId {
-                            owner: GenericOwner::Method(method),
-                            idx: i,
-                        }),
-                    );
+                if let Some(method) = src.method {
+                    for i in 0..src.n_type_params as u32 {
+                        subst.set(
+                            hir::TypeParamId {
+                                owner: GenericOwner::Method(candidate_id),
+                                idx: i,
+                            },
+                            Ty::TypeParam(hir::TypeParamId {
+                                owner: GenericOwner::Method(method),
+                                idx: i,
+                            }),
+                        );
+                    }
                 }
             }
             let super_sig = method_sig(db, candidate_id);
@@ -126,14 +178,14 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
                 continue;
             }
             // 签名相同，或者（非泛型的）覆写方法的签名等于被覆写方法签名的擦除
-            let exact = sig
+            let exact = src
                 .params
                 .iter()
                 .zip(&super_params)
                 .all(|(own, sup)| same_ty(db, own, sup));
             let by_erasure = !exact
                 && !own_generic
-                && sig.params.iter().zip(&super_params).all(|(own, sup)| {
+                && src.params.iter().zip(&super_params).all(|(own, sup)| {
                     let erased = sup.erasure(db);
                     !erased.contains_unknown() && same_ty(db, own, &erased)
                 });
@@ -147,7 +199,7 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
                 && candidate.type_params.is_empty()
                 && owner_data.type_params.is_empty()
                 && owner_data.outer.is_none()
-                && sig
+                && src
                     .params
                     .iter()
                     .zip(&super_sig.params)
@@ -160,12 +212,12 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
                     exact,
                 });
             } else if !candidate.flags.is_static()
-                && (sig
+                && (src
                     .params
                     .iter()
                     .chain(&super_params)
                     .any(|p| p.mentions_params_where(&|_| true))
-                    || (data.flags.contains(Modifiers::ANONYMOUS)
+                    || (src.is_anonymous
                         && erase
                         && super_sig
                             .params
@@ -184,6 +236,28 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
 /// `implements Foo` 时 `Supplier<Optional<T>> get()` 的签名是 `Supplier get()`。
 pub fn raw_inherited_classes(db: &dyn Db, class: ClassId) -> rustc_hash::FxHashSet<ClassId> {
     let mut raw = rustc_hash::FxHashSet::default();
+    raw_supertypes_of_chain(db, class, &mut raw);
+    raw
+}
+
+/// 从一个（可能带类型实参的）类型出发的原始继承：根类型自己是原始类型时它也算，
+/// 之后和 [`raw_inherited_classes`] 一样看继承链上的声明。
+pub fn raw_inherited_from_ty(db: &dyn Db, root: &Ty) -> rustc_hash::FxHashSet<ClassId> {
+    let mut raw = rustc_hash::FxHashSet::default();
+    let Ty::Class(class, args) = root else {
+        return raw;
+    };
+    if args.is_empty()
+        && class_header(db, *class).is_some_and(|data| !data.type_params.is_empty())
+        && raw.insert(*class)
+    {
+        raw.extend(hir::all_supers(db, *class).iter().copied());
+    }
+    raw_supertypes_of_chain(db, *class, &mut raw);
+    raw
+}
+
+fn raw_supertypes_of_chain(db: &dyn Db, class: ClassId, raw: &mut rustc_hash::FxHashSet<ClassId>) {
     for current in std::iter::once(class).chain(hir::all_supers(db, class).iter().copied()) {
         for sup in hir::class_supertypes(db, current).iter() {
             if let Ty::Class(id, _) = sup {
@@ -193,7 +267,6 @@ pub fn raw_inherited_classes(db: &dyn Db, class: ClassId) -> rustc_hash::FxHashS
             }
         }
     }
-    raw
 }
 
 pub fn erase_if(db: &dyn Db, ty: Ty, erase: bool) -> Ty {
