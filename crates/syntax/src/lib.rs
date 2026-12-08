@@ -350,14 +350,17 @@ public final class Str {
 }
 "#,
         );
-        let class = CompilationUnit::cast(node).unwrap().type_decls().next().unwrap();
+        let class = CompilationUnit::cast(node)
+            .unwrap()
+            .type_decls()
+            .next()
+            .unwrap();
         let doc = class.doc_comment().unwrap();
         assert!(
             doc.text().contains("A string is a sequence of characters."),
             "javadoc did not attach to the class: {doc}"
         );
     }
-
 
     #[test]
     fn statements_and_expressions() {
