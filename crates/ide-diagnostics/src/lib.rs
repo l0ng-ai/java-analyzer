@@ -96,6 +96,8 @@ pub enum DiagnosticCode {
     StaticContext,
     MissingImplementation,
     InvalidOverride,
+    /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
+    InvalidRecordField,
     SealedSubtype,
     NonExhaustiveSwitch,
     DominatedCase,
@@ -214,6 +216,7 @@ impl DiagnosticCode {
             DiagnosticCode::StaticContext => "static-context",
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
+            DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
             DiagnosticCode::NonExhaustiveSwitch => "non-exhaustive-switch",
             DiagnosticCode::DominatedCase => "dominated-case",
@@ -1939,6 +1942,44 @@ interface I { int K = 1; int K = 2; }
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(duplicates, ["x", "a", "y", "K"], "{diags:?}");
+    }
+
+    /// 记录体里的字段必须是 static、不能和组件同名；同名无参方法的返回类型要和组件一致。
+    #[test]
+    fn record_declaration_rules() {
+        let diags = check(
+            r#"
+record Ok(int x) {
+    static int count;
+    Ok { count++; }
+    public int x() { return x; }
+}
+record Instance(int x) { int y; }
+record Accessor(int x) { public String x() { return ""; } }
+record Conflict(int x) { static int x = 1; }
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidRecordField
+                        | DiagnosticCode::DuplicateVariable
+                        | DiagnosticCode::TypeMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            relevant,
+            [
+                (DiagnosticCode::InvalidRecordField, "y"),
+                (DiagnosticCode::TypeMismatch, "x"),
+                (DiagnosticCode::DuplicateVariable, "x"),
+            ],
+            "{diags:?}"
+        );
     }
 
     /// `null` 赋给基本类型（不是数组），javac 报 `prob.found.req`：字段和局部变量的初始值、赋值、

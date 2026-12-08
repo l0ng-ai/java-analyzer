@@ -2882,6 +2882,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for node in view.nodes() {
         if node.kind() == SyntaxKind::CLASS_BODY {
             duplicate_fields(&node, out);
+            record_declaration_checks(db, sema, file, &node, out);
             continue;
         }
         if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
@@ -3033,6 +3034,125 @@ fn duplicate_fields(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                 ),
             ));
         }
+    }
+}
+
+/// 记录体里的声明规则（JLS 8.10）：
+///
+/// - 字段必须是 static（实例字段要改成记录组件）；
+/// - 字段不能和记录组件同名；
+/// - 同名、无参的方法就是访问器，返回类型必须和组件类型兼容。
+///
+/// 类型解析不出来、或者涉及比较不了的类型变量时跳过。
+fn record_declaration_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(record) = body.parent().and_then(ast::RecordDecl::cast) else {
+        return;
+    };
+    let components: Vec<(String, Ty)> = ast::TypeDecl::RecordDecl(record)
+        .record_components()
+        .into_iter()
+        .flat_map(|list| list.params())
+        .filter_map(|param| {
+            let name = param.name()?.text().to_string();
+            let ty = param.ty().map(|ty| {
+                let mut ty = sema.resolve_type(file, &ty);
+                let dims = param.extra_dims() + usize::from(param.is_varargs());
+                for _ in 0..dims {
+                    ty = Ty::array(ty);
+                }
+                ty
+            })?;
+            Some((name, ty))
+        })
+        .collect();
+
+    for field in body.children().filter_map(ast::FieldDecl::cast) {
+        let is_static = field
+            .modifier_list()
+            .is_some_and(|modifiers| modifiers.has(SyntaxKind::STATIC_KW));
+        for declarator in field.declarators() {
+            let Some(name) = declarator.name() else {
+                continue;
+            };
+            let range = name.syntax().text_range();
+            let text = name.text();
+            if !is_static {
+                out.push(error(
+                    range,
+                    DiagnosticCode::InvalidRecordField,
+                    base_db::tr!(
+                        "记录里的字段 `{text}` 必须是 static",
+                        "Field `{text}` in a record must be static",
+                    ),
+                ));
+            }
+            if components.iter().any(|(component, _)| *component == text) {
+                out.push(error(
+                    range,
+                    DiagnosticCode::DuplicateVariable,
+                    base_db::tr!(
+                        "记录组件 `{text}` 已经在这个记录里定义过",
+                        "Record component `{text}` is already defined in this record",
+                    ),
+                ));
+            }
+        }
+    }
+
+    for method in body.children().filter_map(ast::MethodDecl::cast) {
+        // 方法自己的类型参数没法拿来和组件的类型比较
+        if method.type_param_list().is_some() {
+            continue;
+        }
+        let Some(name) = method.name() else {
+            continue;
+        };
+        let name_text = name.text();
+        let Some((_, component_ty)) = components
+            .iter()
+            .find(|(component, _)| component.as_str() == name_text.as_str())
+        else {
+            continue;
+        };
+        let Some(params) = method.param_list() else {
+            continue;
+        };
+        if params.params().next().is_some() {
+            continue;
+        }
+        let Some(ret) = method.return_type() else {
+            continue;
+        };
+        let mut ret_ty = sema.resolve_type(file, &ret);
+        for _ in 0..method.extra_dims() {
+            ret_ty = Ty::array(ret_ty);
+        }
+        if ret_ty.contains_unknown() || component_ty.contains_unknown() {
+            continue;
+        }
+        let mentions_params = |ty: &Ty| ty.mentions_params_where(&|_| true);
+        if (mentions_params(&ret_ty) || mentions_params(component_ty)) && ret_ty != *component_ty {
+            continue;
+        }
+        if return_type_compatible(db, &ret_ty, component_ty, false) {
+            continue;
+        }
+        out.push(error(
+            name.syntax().text_range(),
+            DiagnosticCode::TypeMismatch,
+            base_db::tr!(
+                "访问器 `{name_text}` 的返回类型 `{}` 和记录组件 `{name_text}` 的类型 `{}` 不兼容",
+                "Return type `{}` of accessor `{name_text}` is incompatible with record component `{name_text}` of type `{}`",
+                ret_ty.display(db),
+                component_ty.display(db),
+            ),
+        ));
     }
 }
 
