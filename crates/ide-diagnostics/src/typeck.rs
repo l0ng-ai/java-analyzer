@@ -2379,6 +2379,175 @@ fn sealed_violation(db: &dyn Db, sup: ClassId, sub: Option<ClassId>) -> Option<S
     })
 }
 
+/// 类型声明上的 sealed 修饰符规则：
+///
+/// - 允许的直接子类型必须是 final、sealed 或 non-sealed（记录和枚举隐含 final）；
+/// - `non-sealed` 要求直接父类型里有 sealed 的（间接的不算）；sealed 本身可以是层次的根，
+///   不需要 sealed 父类型（javac 接受 `sealed class Root permits ...`）；
+/// - 只有 sealed 类型才能写 `permits`；
+/// - `final` 不能和 sealed / non-sealed 同时出现，sealed 和 non-sealed 也不能同时出现。
+///
+/// 语言级别低于 17 时由 `language_level` 报特性不可用，这里不重复。父类型解析不全或
+/// 涉及 Lombok 的地方不下结论。
+fn sealed_modifier_checks(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    decl: &ast::TypeDecl,
+    out: &mut Vec<Diagnostic>,
+) {
+    if crate::language_level::language_level(db, file).is_some_and(|level| level < 17) {
+        return;
+    }
+    let Some(data) = class_header(db, class) else {
+        return;
+    };
+    if uses_lombok(db, class) {
+        return;
+    }
+    let modifier = |kind: SyntaxKind| {
+        decl.modifier_list()
+            .into_iter()
+            .flat_map(|list| list.keywords())
+            .find(|token| token.kind() == kind)
+            .map(|token| token.text_range())
+    };
+    let final_mod = modifier(SyntaxKind::FINAL_KW);
+    let sealed_mod = modifier(SyntaxKind::SEALED_KW);
+    let non_sealed_mod = modifier(SyntaxKind::NON_SEALED_KW);
+
+    // javac 对同时出现的多个矛盾只报一个，这里按同样的顺序。
+    let conflict = match (final_mod, sealed_mod, non_sealed_mod) {
+        (Some(_), Some(sealed), _) => Some((
+            sealed,
+            base_db::trs!(
+                "非法的修饰符组合：`final` 和 `sealed`",
+                "Illegal combination of modifiers: `final` and `sealed`"
+            ),
+        )),
+        (Some(_), None, Some(non_sealed)) => Some((
+            non_sealed,
+            base_db::trs!(
+                "非法的修饰符组合：`final` 和 `non-sealed`",
+                "Illegal combination of modifiers: `final` and `non-sealed`"
+            ),
+        )),
+        (None, Some(_), Some(non_sealed)) => Some((
+            non_sealed,
+            base_db::trs!(
+                "非法的修饰符组合：`sealed` 和 `non-sealed`",
+                "Illegal combination of modifiers: `sealed` and `non-sealed`"
+            ),
+        )),
+        _ => None,
+    };
+    if let Some((range, message)) = conflict {
+        out.push(error(
+            range,
+            DiagnosticCode::SealedSubtype,
+            message.to_owned(),
+        ));
+        return;
+    }
+
+    if let Some(permits) = decl.permits_clause() {
+        if !data.flags.contains(Modifiers::SEALED) {
+            out.push(error(
+                permits.syntax().text_range(),
+                DiagnosticCode::SealedSubtype,
+                base_db::tr!(
+                    "只有 sealed 类型才能写 `permits` 子句",
+                    "`permits` clause is only allowed on a sealed type"
+                ),
+            ));
+        }
+    }
+
+    if data.flags.contains(Modifiers::NON_SEALED)
+        && has_sealed_direct_super(db, class) == Some(false)
+    {
+        let range = non_sealed_mod.unwrap_or_else(|| {
+            decl.name().map_or_else(
+                || decl.syntax().text_range(),
+                |name| name.syntax().text_range(),
+            )
+        });
+        out.push(error(
+            range,
+            DiagnosticCode::SealedSubtype,
+            base_db::tr!(
+                "这里不能用 `non-sealed`：`{}` 没有 sealed 直接父类型",
+                "`non-sealed` is not allowed here: `{}` has no sealed direct supertype",
+                data.name
+            ),
+        ));
+    }
+}
+
+/// `class` 的直接父类型里有没有 sealed 的。父类型解析不全或涉及 Lombok 时返回 `None`。
+fn has_sealed_direct_super(db: &dyn Db, class: ClassId) -> Option<bool> {
+    if !hierarchy_is_resolved(db, class) {
+        return None;
+    }
+    for sup in hir::direct_supers(db, class).iter() {
+        if uses_lombok(db, *sup) {
+            return None;
+        }
+        let data = class_header(db, *sup)?;
+        if data.flags.contains(Modifiers::SEALED) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// `class` 是 sealed 类型允许的直接子类型、却没写 final / sealed / non-sealed 时的诊断文本。
+fn sealed_subclass_modifier_violation(db: &dyn Db, class: ClassId) -> Option<String> {
+    let data = class_header(db, class)?;
+    if !hierarchy_is_resolved(db, class) || uses_lombok(db, class)
+        || data.flags.contains(Modifiers::FINAL)
+        || data.flags.contains(Modifiers::SEALED)
+        || data.flags.contains(Modifiers::NON_SEALED)
+        // 记录和枚举隐含 final，可以作为允许的直接子类型
+        || matches!(data.kind, ClassKind::Enum | ClassKind::Record)
+    {
+        return None;
+    }
+    for sup in hir::direct_supers(db, class).iter() {
+        if uses_lombok(db, *sup) {
+            return None;
+        }
+        let Some(sup_data) = class_header(db, *sup) else {
+            continue;
+        };
+        if !sup_data.flags.contains(Modifiers::SEALED) {
+            continue;
+        }
+        // 不在允许的子类型里是 `sealed_violation` 的事；解析不全时也不下结论
+        let permitted = hir::permitted_subclasses(db, *sup)?;
+        if !permitted.contains(&class) {
+            continue;
+        }
+        return Some(if data.is_interface() {
+            base_db::tr!(
+                "`{}` 必须声明为 sealed 或 non-sealed：它直接继承 sealed 接口 `{}`",
+                "`{}` must be declared sealed or non-sealed: it directly extends the sealed interface `{}`",
+                data.name,
+                sup_data.name
+            )
+        } else {
+            base_db::tr!(
+                "`{}` 必须声明为 final、sealed 或 non-sealed：它直接继承 sealed {} `{}`",
+                "`{}` must be declared final, sealed or non-sealed: it directly extends the sealed {} `{}`",
+                data.name,
+                base_db::trs!("类", "class"),
+                sup_data.name
+            )
+        });
+    }
+    None
+}
+
 fn mentions_type_param(ty: &Ty) -> bool {
     match ty {
         Ty::TypeParam(_) => true,
@@ -2967,7 +3136,15 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             let Some(class) = sema.class_of_decl(file, &decl) else {
                 continue;
             };
+            sealed_modifier_checks(db, file, class, &decl, out);
             if let Some(name) = node.children().find_map(ast::Name::cast) {
+                if let Some(message) = sealed_subclass_modifier_violation(db, class) {
+                    out.push(error(
+                        name.syntax().text_range(),
+                        DiagnosticCode::SealedSubtype,
+                        message,
+                    ));
+                }
                 for sup in hir::direct_supers(db, class).iter() {
                     if let Some(message) = sealed_violation(db, *sup, Some(class)) {
                         out.push(error(
