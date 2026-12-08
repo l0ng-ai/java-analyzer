@@ -129,30 +129,67 @@ pub fn select_jdk(configured: Option<&Path>, wanted: Option<u32>) -> Option<JdkI
     chosen
 }
 
-/// 运行只支持到 Java `max` 的工具（旧版 Gradle）时用的 JDK：默认的 JDK（`JAVA_HOME`，没有设置时
-/// `PATH` 上的 `java` 所在的 JDK）不超过 `max` 时为 `None`，不用换；否则在装着的 JDK 里取不超过 `max`
-/// 的最高版本（完整的 JDK 优先），一个都没有时也为 `None`。认不出默认的 JDK 时不换。
-pub fn jdk_at_most(max: u32) -> Option<JdkInfo> {
-    let default = match std::env::var_os("JAVA_HOME") {
+/// 不加干预时命令行工具会用的 JDK：`JAVA_HOME`，没有设置时 `PATH` 上的 `java` 所在的 JDK。
+/// 认不出来（目录无效、`java` 是个转发的小程序）或者都没有时为 `None`。
+pub fn default_jdk() -> Option<JdkInfo> {
+    match std::env::var_os("JAVA_HOME") {
         Some(home) => inspect(Path::new(&home)),
         None => path_java_home().and_then(|home| inspect(&home)),
-    }?;
-    if default.version <= max {
+    }
+}
+
+/// 不加干预时命令行工具能不能找到 `java`：`JAVA_HOME` 指向的目录里有 `bin/java`，或者没有设置
+/// `JAVA_HOME` 时 `PATH` 上有 `java`（和 `gradlew` 的判断一致）。
+pub fn env_has_java() -> bool {
+    match std::env::var_os("JAVA_HOME") {
+        Some(home) => java_executable(Path::new(&home)).is_file(),
+        None => java_on_path().is_some(),
+    }
+}
+
+/// JDK 目录里的 `java` 可执行文件。
+pub fn java_executable(home: &Path) -> PathBuf {
+    home.join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" })
+}
+
+/// 运行只支持到 Java `max` 的工具（旧版 Gradle）时要换用的 JDK。`default` 是不换时会用的 JDK：
+/// 它不超过 `max` 时为 `None`，不用换；否则（或者没有默认的 JDK）在装着的 JDK 里取不超过 `max`
+/// 的最高版本（完整的 JDK 优先），一个都没有时也为 `None`。
+pub fn jdk_at_most(max: u32, default: Option<&JdkInfo>) -> Option<JdkInfo> {
+    pick_at_most(default, max, || {
+        candidate_homes()
+            .iter()
+            .filter_map(|home| inspect(home))
+            .collect()
+    })
+}
+
+fn pick_at_most(
+    default: Option<&JdkInfo>,
+    max: u32,
+    installed: impl FnOnce() -> Vec<JdkInfo>,
+) -> Option<JdkInfo> {
+    if default.is_some_and(|jdk| jdk.version <= max) {
         return None;
     }
-    candidate_homes()
-        .iter()
-        .filter_map(|home| inspect(home))
+    installed()
+        .into_iter()
         .filter(|jdk| jdk.version <= max)
         .max_by_key(|jdk| (jdk.version, has_javac(&jdk.home)))
 }
 
+/// `PATH` 上的 `java` 可执行文件。
+pub fn java_on_path() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "java.exe" } else { "java" };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
 /// `PATH` 上的 `java` 所在的 JDK 目录（解开符号链接后 `bin/` 的上一级）。
 fn path_java_home() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "java.exe" } else { "java" };
-    let java = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(name))
-        .find(|path| path.is_file())?;
+    let java = java_on_path()?;
     Some(java.canonicalize().ok()?.parent()?.parent()?.to_path_buf())
 }
 
@@ -395,6 +432,36 @@ mod tests {
             pick_jdk(None, with_jre, Some(7)).map(|jdk| jdk.home),
             Some(jdk8.home.clone())
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn older_jdk_for_tools_that_cannot_run_on_the_default() {
+        let root = temp_root("at-most");
+        let jdk8 = fake_jdk(&root, "jdk8", "1.8.0_392", true);
+        let jre11 = fake_jdk(&root, "jre11", "11.0.2", false);
+        let jdk11 = fake_jdk(&root, "jdk11", "11.0.20", true);
+        let jdk17 = fake_jdk(&root, "jdk17", "17.0.9", true);
+        let jdk21 = fake_jdk(&root, "jdk21", "21.0.2", true);
+        let installed = || vec![jdk21.clone(), jre11.clone(), jdk8.clone(), jdk11.clone()];
+        let at_most = |default: Option<&JdkInfo>, max| {
+            pick_at_most(default, max, installed).map(|jdk| jdk.home)
+        };
+
+        // 默认的 JDK 能用：不换，也不必扫描
+        assert_eq!(at_most(Some(&jdk17), 17), None);
+        assert_eq!(
+            pick_at_most(Some(&jdk11), 17, || unreachable!("不该扫描")),
+            None
+        );
+        // 默认的太新：取不超过上限的最高版本，完整的 JDK 优先于 JRE
+        assert_eq!(at_most(Some(&jdk21), 17), Some(jdk11.home.clone()));
+        assert_eq!(at_most(Some(&jdk21), 9), Some(jdk8.home.clone()));
+        assert_eq!(at_most(Some(&jdk21), 7), None);
+        // 没有默认的 JDK（没有 JAVA_HOME，PATH 上也没有 java）：照样在装着的 JDK 里找
+        assert_eq!(at_most(None, 17), Some(jdk11.home.clone()));
+        assert_eq!(at_most(None, 25), Some(jdk21.home.clone()));
+        assert_eq!(pick_at_most(None, 17, Vec::new), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
