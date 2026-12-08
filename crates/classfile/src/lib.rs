@@ -95,6 +95,20 @@ pub struct ClassPath {
     shadowed: FxHashMap<SmolStr, Vec<u32>>,
 }
 
+/// 对每个容器求 `f`（按容器顺序），给在查询里调用的方法用。
+///
+/// 当前线程是 rayon 线程时按顺序读：它等待并行任务时会去偷别的任务，偷到用另一个数据库
+/// 句柄的查询时 salsa 报 `Cannot change database mid-query`。
+fn map_containers<T: Send>(
+    containers: &[Arc<dyn ClassContainer>],
+    f: impl Fn(&dyn ClassContainer) -> T + Sync + Send,
+) -> Vec<T> {
+    if rayon::current_thread_index().is_some() {
+        return containers.iter().map(|c| f(c.as_ref())).collect();
+    }
+    containers.par_iter().map(|c| f(c.as_ref())).collect()
+}
+
 impl std::fmt::Debug for ClassPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClassPath")
@@ -253,10 +267,12 @@ impl ClassPath {
 
     /// 每个容器里名为 `entry` 的资源（按容器顺序），附带容器的磁盘路径。
     pub fn read_resources(&self, entry: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        self.containers
-            .par_iter()
-            .filter_map(|c| Some((c.path().to_path_buf(), c.read_resource(entry)?)))
-            .collect()
+        map_containers(&self.containers, |c| {
+            Some((c.path().to_path_buf(), c.read_resource(entry)?))
+        })
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// 类所在容器对应的磁盘路径（jar 文件等）。
@@ -323,8 +339,7 @@ impl ClassPath {
     pub fn modules(&self) -> &[ModuleDescriptor] {
         self.modules.get_or_init(|| {
             let mut res: Vec<ModuleDescriptor> = Vec::new();
-            let per_container: Vec<Vec<ModuleDescriptor>> =
-                self.containers.par_iter().map(|c| c.modules()).collect();
+            let per_container = map_containers(&self.containers, |c| c.modules());
             for module in per_container.into_iter().flatten() {
                 if !res.iter().any(|m| m.name == module.name) {
                     res.push(module);

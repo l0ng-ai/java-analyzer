@@ -18,4 +18,5 @@ smol_str.workspace = true
 syntax.workspace = true
 
 [dev-dependencies]
+rayon.workspace = true
 test-fixture.workspace = true

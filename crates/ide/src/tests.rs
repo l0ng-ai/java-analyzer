@@ -3601,3 +3601,130 @@ public class Dog {
         "{error:?}"
     );
 }
+
+/// 在 rayon 线程上的查询里读类路径（模块声明、jar 里的资源）不能再排 rayon 任务：等这些任务
+/// 时线程会去偷别的任务，偷到用另一个数据库句柄的查询时 salsa 报
+/// `Cannot change database mid-query`。单线程的池里没人偷，留在队列里的任务读的时候一定还在，
+/// 让出一次（`yield_local`）就会执行它。
+mod class_path_reads_in_queries {
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex},
+    };
+
+    use base_db::{ResourceFile, SourceRootKind};
+    use classfile::{ClassContainer, ClassPath, ModuleDescriptor};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    /// 读的时候让出一次，记下当前 rayon 线程的队列里有没有任务被执行。
+    struct Probe {
+        /// 记资源读取（否则记模块声明）
+        resources: bool,
+        pending: Arc<Mutex<Vec<Option<rayon::Yield>>>>,
+    }
+
+    impl Probe {
+        fn record(&self) {
+            let yielded = rayon::yield_local();
+            self.pending.lock().unwrap().push(yielded);
+        }
+    }
+
+    impl ClassContainer for Probe {
+        fn display_name(&self) -> String {
+            "probe".into()
+        }
+        fn path(&self) -> &Path {
+            Path::new("/nonexistent/probe.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn modules(&self) -> Vec<ModuleDescriptor> {
+            if !self.resources {
+                self.record();
+            }
+            Vec::new()
+        }
+        fn read_resource(&self, _: &str) -> Option<Vec<u8>> {
+            if self.resources {
+                self.record();
+            }
+            None
+        }
+    }
+
+    fn check(resources: bool) {
+        let kind = FileKind::Workspace {
+            module: None,
+            root: SourceRootKind::Main,
+        };
+        // 有 JDK（minicore）时才做语义诊断
+        let files: Vec<_> = [(
+            "/p/A.java".to_string(),
+            "package p;\nclass A {}\n".to_string(),
+        )]
+        .into_iter()
+        .chain(test_fixture::split_fixture(test_fixture::MINICORE))
+        .enumerate()
+        .map(|(i, (path, text))| {
+            let change = FileChange::at_path(&path, Arc::from(text.as_str()), kind);
+            (FileId(i as u32), Some(change))
+        })
+        .collect();
+        let config_id = FileId(files.len() as u32);
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let probe = || {
+            Arc::new(Probe {
+                resources,
+                pending: pending.clone(),
+            }) as Arc<dyn ClassContainer>
+        };
+        let mut host = AnalysisHost::new();
+        host.apply_change(Change {
+            files,
+            class_path: Some(Arc::new(ClassPath::build(vec![probe(), probe()]))),
+            resources: Some(Arc::new(vec![ResourceFile {
+                file_id: config_id,
+                name: "application.properties".into(),
+                dir: "/p".into(),
+                module: None,
+                text: Arc::from("server.port=8080\n"),
+            }])),
+            ..Change::default()
+        });
+        // 设置文件的诊断要读 jar 里的元数据，Java 文件的诊断要读模块声明
+        let file = if resources { config_id } else { FileId(0) };
+        let analysis = host.analysis();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(move || {
+            analysis
+                .diagnostics(file, &DiagnosticsConfig::default())
+                .unwrap()
+        });
+        let pending = pending.lock().unwrap();
+        assert!(pending.len() >= 2, "{pending:?}");
+        assert!(
+            pending.iter().all(|p| *p == Some(rayon::Yield::Idle)),
+            "{pending:?}"
+        );
+    }
+
+    #[test]
+    fn modules() {
+        check(false);
+    }
+
+    #[test]
+    fn resources() {
+        check(true);
+    }
+}
