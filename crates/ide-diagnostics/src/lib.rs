@@ -2350,6 +2350,9 @@ import java.lang.annotation.Target;
 @Target(ElementType.LOCAL_VARIABLE)
 @interface Tmp {}
 
+@Target(ElementType.PARAMETER)
+@interface Par {}
+
 @Override
 class Main {
     @Col int x;
@@ -2358,7 +2361,7 @@ class Main {
     @Override public String toString() { return ""; }
     void f(@Col String s) {
         @Tmp int a = 0;
-        try {} catch (@Tmp RuntimeException e) {}
+        try {} catch (@Par Exception e) {} catch (@Tmp RuntimeException e) {}
     }
     @FunctionalInterface int y;
 }
@@ -2369,10 +2372,11 @@ class Main {
             .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
             .map(|(_, text)| text.as_str())
             .collect();
-        // 类上的 `@Override`、void 方法上的类型注解、字段上的 `@FunctionalInterface`
+        // 类上的 `@Override`、void 方法上的类型注解、catch 形参上的 `@Tmp`、
+        // 字段上的 `@FunctionalInterface`
         assert_eq!(
             found,
-            ["Override", "Col", "FunctionalInterface"],
+            ["Override", "Col", "Tmp", "FunctionalInterface"],
             "{diags:?}"
         );
     }
