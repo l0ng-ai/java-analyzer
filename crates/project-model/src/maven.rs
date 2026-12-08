@@ -1251,6 +1251,7 @@ impl Resolver {
         let basedir = eff.dir.to_string_lossy().into_owned();
         eff.properties
             .insert("project.basedir".into(), basedir.clone());
+        eff.properties.insert("pom.basedir".into(), basedir.clone());
         eff.properties.insert("basedir".into(), basedir);
 
         // 自己声明的 dependencyManagement 覆盖继承来的；BOM 只补缺（先导入的优先，子模块的在前）
@@ -3536,7 +3537,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 父 POM 的 `<build>` 里用 `${project.basedir}` / `${basedir}` 写的目录对子模块是子模块下的目录
+    /// 父 POM 的 `<build>` 里用 basedir 别名写的目录对子模块是子模块下的目录
     /// （Maven 先继承、再按子模块插值），不是父 POM 所在的目录。
     #[test]
     fn inherited_build_directories_use_the_child_basedir() {
@@ -3545,7 +3546,8 @@ mod tests {
             &dir.join("pom.xml"),
             "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
              <packaging>pom</packaging><modules><module>child</module></modules>\
-             <build><sourceDirectory>${basedir}/src/java</sourceDirectory>\
+             <build><sourceDirectory>${pom.basedir}/src/java</sourceDirectory>\
+             <testSourceDirectory>${pom.basedir}/src/test/java</testSourceDirectory>\
              <directory>${project.basedir}/custom</directory>\
              <testOutputDirectory>${basedir}/tests-out</testOutputDirectory>\
              </build></project>",
@@ -3557,6 +3559,7 @@ mod tests {
              <version>1</version></parent><artifactId>child</artifactId></project>",
         );
         std::fs::create_dir_all(child.join("src/java")).unwrap();
+        std::fs::create_dir_all(child.join("src/test/java")).unwrap();
         let mut resolver = resolver(dir.join("repo"));
         let eff = resolver.effective(&child.join("pom.xml"), 0).unwrap();
         assert_eq!(
@@ -3569,9 +3572,12 @@ mod tests {
         assert_eq!(
             source_roots(&eff)
                 .into_iter()
-                .map(|r| r.path)
+                .map(|r| (r.path, r.kind))
                 .collect::<Vec<_>>(),
-            [child.join("src/java")]
+            [
+                (child.join("src/java"), SourceRootKind::Main),
+                (child.join("src/test/java"), SourceRootKind::Test)
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
