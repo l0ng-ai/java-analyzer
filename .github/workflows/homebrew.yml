@@ -1,0 +1,73 @@
+name: Homebrew
+
+# 把 l0ng-ai/homebrew-tap 的 Formula/java-analyzer.rb 更新到指定的 release，让
+# `brew install l0ng-ai/tap/java-analyzer` / `brew upgrade` 拿到新版。release.yml 发布后自动调用；
+# 也可以手动运行，为已发布的标签重新写入 formula。预发布标签（与 release.yml 相同，带 -）与未配置
+# HOMEBREW_TAP_DEPLOY_KEY（tap 上可写 deploy key 的私钥）时跳过。
+on:
+  workflow_call:
+    inputs:
+      tag: { type: string, required: true }
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已发布的正式版标签（如 v0.3.16）
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-tap
+
+jobs:
+  formula:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ inputs.tag }}
+      TAP: l0ng-ai/homebrew-tap
+      HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check tag and deploy key
+        id: check
+        run: |
+          if [[ "$TAG" == *-* ]]; then
+            echo "::notice::$TAG is a prerelease: the formula stays as is"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
+            echo "::notice::HOMEBREW_TAP_DEPLOY_KEY unset: not updating the formula for $TAG"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          sparse-checkout: scripts
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          repository: ${{ env.TAP }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+      - name: Write the formula
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.gz.sha256' -D sums
+          mkdir -p tap/Formula
+          scripts/homebrew-formula.sh "$TAG" sums > tap/Formula/java-analyzer.rb
+      - name: Push to the tap
+        if: steps.check.outputs.skip != 'true'
+        working-directory: tap
+        run: |
+          git add Formula/java-analyzer.rb
+          if git diff --cached --quiet; then
+            echo "the formula is already at ${TAG#v}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "java-analyzer ${TAG#v}"
+          # OpenIDEA 的 release 也会推这个 tap（Casks/openidea.rb）
+          git pull --rebase
+          git push

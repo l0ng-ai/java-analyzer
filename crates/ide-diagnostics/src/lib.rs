@@ -2093,6 +2093,44 @@ public class Main {
         );
     }
 
+    /// switch 表达式有 `null` 结果时不是数值 switch，`long` 结果装箱成 `Long`
+    /// （JLS 15.28.1），可以和 `null` 比较，也只有 `take(Object)` 适用。`Integer`、`long`
+    /// 和 `null` 的结果是 `Integer` 和 `Long` 的最小上界，不是 `Long`。javac 编译无错误。
+    #[test]
+    fn switch_expression_with_a_null_result_is_boxed() {
+        let diags = check(
+            r#"
+public class Main {
+    static String take(long x) { return ""; }
+    static int take(Object x) { return 0; }
+    boolean arrow(int k, long l) {
+        var v = switch (k) { case 0 -> l; default -> null; };
+        return v == null;
+    }
+    boolean colon(int k, long l) {
+        var v = switch (k) {
+            case 0: yield l;
+            default: yield null;
+        };
+        return v == null;
+    }
+    int overload(int k, long l) {
+        return take(switch (k) { case 0 -> l; default -> null; });
+    }
+    boolean bool(int k, boolean b) {
+        var v = switch (k) { case 0 -> b; default -> null; };
+        return v == null;
+    }
+    boolean mixed(int k, Integer i, long l) {
+        var v = switch (k) { case 0 -> i; case 1 -> l; default -> null; };
+        return v == i;
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
     /// 多重 catch 的形参按各备选的最小上界参与重载决议（JLS 14.20）：`A | B` 是 `Base`，
     /// 选 `f(Base)`。javac 编译无错误。
     #[test]
@@ -3604,6 +3642,32 @@ public class Custom {
                 ("/app/Custom.java", "undefinedInCustom"),
             ],
             "{errors:?}"
+        );
+    }
+
+    /// 括号里的 lambda 实参和不带括号的一样：同参数个数的重载不止一个时目标类型不确定，
+    /// 不按选中的那个函数式接口报未处理的异常。javac 编译通过（选 `Throwing`）。
+    #[test]
+    fn parenthesized_lambda_with_competing_overloads_reports_no_unhandled_exception() {
+        let diags = check(
+            r#"
+import java.io.IOException;
+
+class Main {
+    interface Plain { Object f(String s); }
+    interface Throwing { String f(String s) throws IOException; }
+    static void use(Plain other) {}
+    static void use(Throwing fn) {}
+    static String read(String s) throws IOException { return s; }
+    void test() { use(((String s) -> { return read(s); })); }
+}
+"#,
+        );
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::UnhandledException),
+            "{diags:?}"
         );
     }
 }

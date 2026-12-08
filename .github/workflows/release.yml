@@ -87,3 +87,10 @@ jobs:
             [[ "$TAG" == *-* ]] && prerelease="--prerelease"
             gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag $prerelease
           fi
+
+  # 更新 l0ng-ai/homebrew-tap 的 formula；预发布标签与未配置 HOMEBREW_TAP_DEPLOY_KEY 时跳过
+  homebrew:
+    needs: release
+    uses: ./.github/workflows/homebrew.yml
+    with: { tag: "${{ inputs.tag || github.ref_name }}" }
+    secrets: inherit

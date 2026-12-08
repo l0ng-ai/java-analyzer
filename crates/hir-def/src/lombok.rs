@@ -273,12 +273,14 @@ fn is_boolean(ty: &TypeRef) -> bool {
 }
 
 /// `isActive` 这种已经带 `is` 前缀的 boolean 字段，去掉前缀后的属性名。Lombok 的条件是 `is`
-/// 后面不是小写字母，所以 `is1`、`is_x`、`is$x` 也算；其余非 ASCII 字符的大小写分类和 Java 的
-/// `Character.isLowerCase` 不完全一致，名字里也可能还是没转译的 `\uXXXX`，只认大写。
+/// 后面不是小写字母，所以 `is1`、`is_x`、`is‿x`（连接标点）、`is$x` 也算；其余非 ASCII 字符的大小写
+/// 分类和 Java 的 `Character.isLowerCase` 不完全一致，名字里也可能还是没转译的 `\uXXXX`，只认大写。
 fn boolean_property(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("is")?;
-    rest.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit() || c == '_' || c == '$')
-        .then_some(rest)
+    rest.starts_with(|c: char| {
+        c.is_uppercase() || c.is_ascii_digit() || c == '$' || syntax::is_connector_punctuation(c)
+    })
+    .then_some(rest)
 }
 
 pub(crate) fn getter_name(field: &FieldData) -> Name {
@@ -1848,6 +1850,16 @@ mod tests {
                 "set$y/1", "set1/1", "setIs/1", "setIs2/1", "setIsx/1", "set_x/1",
             ]
         );
+    }
+
+    #[test]
+    fn is_prefix_followed_by_connector_punctuation() {
+        // Lombok 1.18.46 生成 `is‿x()` 和 `set‿x(boolean)`（javap）。
+        let methods = methods_of(
+            "@lombok.Getter @lombok.Setter class M { boolean is\u{203F}x; }",
+            "M",
+        );
+        assert_eq!(methods, ["<init>/0", "is\u{203F}x/0", "set\u{203F}x/1"]);
     }
 
     #[test]

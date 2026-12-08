@@ -1091,13 +1091,15 @@ impl GlobalState {
 
         let roots = self.roots.clone();
         let options = self.config.load_options();
+        let fallback_encoding = self.config.fallback_encoding();
         let tx = self.task_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("ja-project-load".to_owned())
             .spawn(move || {
                 let project = project_model::load_projects(&roots, &options);
                 let class_path = project_model::build_class_path(&project.graph);
-                let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings());
+                let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
+                    .with_fallback(fallback_encoding);
                 let files = vfs::load_java_files(&project.graph.all_source_roots(), &encodings);
                 let module_roots: Vec<PathBuf> = project
                     .graph
@@ -1270,7 +1272,8 @@ impl GlobalState {
             files.len(),
             class_path.len(),
         );
-        self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings());
+        self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
+            .with_fallback(self.config.fallback_encoding());
         let mut graph = project.graph;
         for library in &mut graph.libraries {
             if let Some(sources) = self.attached_sources.get(&library.jar) {

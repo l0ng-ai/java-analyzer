@@ -231,7 +231,7 @@ pub(crate) struct CompletionContext<'a> {
 }
 
 fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
+    c.is_alphanumeric() || c == '$' || syntax::is_connector_punctuation(c)
 }
 
 impl<'a> CompletionContext<'a> {

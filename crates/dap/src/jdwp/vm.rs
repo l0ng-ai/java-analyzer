@@ -52,6 +52,7 @@ mod cmd {
     pub const TR_RESUME: (u8, u8) = (11, 3);
     pub const TR_STOP: (u8, u8) = (11, 10);
     pub const TR_FRAMES: (u8, u8) = (11, 6);
+    pub const TR_SUSPEND_COUNT: (u8, u8) = (11, 12);
     pub const AR_LENGTH: (u8, u8) = (13, 1);
     pub const AR_GET_VALUES: (u8, u8) = (13, 2);
     pub const AR_SET_VALUES: (u8, u8) = (13, 3);
@@ -612,6 +613,14 @@ impl Vm {
         let mut w = self.writer();
         w.object(thread);
         self.send(cmd::TR_RESUME, w.finish()).map(drop)
+    }
+
+    /// 线程当前被挂起的次数；0 表示正在运行。
+    pub fn thread_suspend_count(&self, thread: u64) -> anyhow::Result<i32> {
+        let mut w = self.writer();
+        w.object(thread);
+        let data = self.send(cmd::TR_SUSPEND_COUNT, w.finish())?;
+        Reader::new(&data, self.sizes).i32()
     }
 
     /// 线程的栈帧 `(帧 ID, 位置)`；`length` 为 -1 时取到栈底。线程必须已挂起。

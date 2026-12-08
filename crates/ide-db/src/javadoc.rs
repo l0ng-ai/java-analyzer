@@ -50,7 +50,7 @@ fn render_link_target(content: &str) -> String {
 }
 
 /// 把 `{@tag ...}` 形式的行内标签换成 Markdown。
-fn render_inline_tags(text: &str) -> String {
+fn render_inline_tags(text: &str, inherit_doc: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("{@") {
@@ -92,7 +92,7 @@ fn render_inline_tags(text: &str) -> String {
                 out.push_str(&render_link_target(content));
                 out.push('`');
             }
-            "inheritDoc" => {}
+            "inheritDoc" => out.push_str(inherit_doc),
             _ => out.push_str(content),
         }
         rest = &after[end + 1..];
@@ -169,6 +169,41 @@ fn render_html(text: &str) -> String {
 
 /// 把一段 Javadoc 注释（含 `/** */`）转成 Markdown。
 pub fn javadoc_to_markdown(raw: &str) -> String {
+    let (_, description, sections) = javadoc_parts(raw, "");
+    join_parts(&description, &sections)
+}
+
+/// [`javadoc_inheriting`] 渲染正文时代替 `{@inheritDoc}` 的字符。
+const INHERIT_DOC: char = '\u{E000}';
+
+/// 分开渲染的正文和块标签部分。正文缺失或含 `{@inheritDoc}` 时调用一次 `inherited`（被覆写方法
+/// 的正文），补上缺失的正文、就地展开 `{@inheritDoc}`；块标签里的 `{@inheritDoc}` 照旧去掉。
+pub fn javadoc_inheriting(raw: &str, inherited: impl FnOnce() -> String) -> (String, String) {
+    // 注释里本来就有这个字符时分不清，照不继承处理
+    if raw.contains(INHERIT_DOC) {
+        let (_, description, sections) = javadoc_parts(raw, "");
+        return (description, sections);
+    }
+    let (missing, description, sections) = javadoc_parts(raw, &INHERIT_DOC.to_string());
+    if !missing && !description.contains(INHERIT_DOC) {
+        return (description, sections);
+    }
+    let inherited = inherited();
+    let description = if missing {
+        inherited
+    } else {
+        description.replace(INHERIT_DOC, &inherited)
+    };
+    (description.trim().to_owned(), sections)
+}
+
+/// 正文和块标签部分拼成一份 Markdown。
+pub fn join_parts(description: &str, sections: &str) -> String {
+    format!("{description}{sections}").trim().to_owned()
+}
+
+/// 正文是否缺失（按原文判断，渲染成空串的图片之类不算缺失）、渲染后的正文、块标签部分。
+fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
     let content = strip_comment_markers(raw);
 
     // 正文与块标签分开：块标签从行首的 `@` 开始
@@ -196,8 +231,12 @@ pub fn javadoc_to_markdown(raw: &str) -> String {
         }
     }
 
-    let render = |text: &str| render_html(&render_inline_tags(text)).trim().to_owned();
-    let mut out = render(&description);
+    let render = |text: &str| render_html(&render_inline_tags(text, "")).trim().to_owned();
+    let missing = description.trim().is_empty();
+    let description = render_html(&render_inline_tags(&description, inherit_doc))
+        .trim()
+        .to_owned();
+    let mut out = String::new();
 
     let section = |title: &str, tag_names: &[&str], named: bool, out: &mut String| {
         let items: Vec<&(String, String)> = tags
@@ -255,7 +294,7 @@ pub fn javadoc_to_markdown(raw: &str) -> String {
         false,
         &mut out,
     );
-    out.trim().to_owned()
+    (missing, description, out)
 }
 
 #[cfg(test)]

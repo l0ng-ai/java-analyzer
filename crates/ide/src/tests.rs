@@ -295,6 +295,114 @@ class Sub extends Base {
     );
 }
 
+/// `{@inheritDoc}` 或缺失的正文用最近的被覆写方法的正文补上，块标签保留自己的。只接受单一纯段落，
+/// 其余照旧。
+#[test]
+fn hover_fills_main_description_from_overridden_method() {
+    let docs = |text: &str| {
+        let fx = fixture(text);
+        hover::hover(&fx.db, position(&fx))
+            .unwrap()
+            .info
+            .docs
+            .unwrap_or_default()
+    };
+    // `parent` 是父类方法的整段注释，`child` 是子类方法的
+    let pair = |parent: &str, child: &str| {
+        docs(&format!(
+            "class Base {{\n    {parent}\n    int size() {{ return 1; }}\n}}\nclass Child extends Base {{\n    {child}\n    public int si$0ze() {{ return 2; }}\n}}\n"
+        ))
+    };
+    let base = "/**\n     * Returns the size of {@code this}.\n     * @return the size\n     */";
+    let ret = "**返回**\n\n- n";
+
+    // 就地展开，前后文字保留；正文缺失时整段补上
+    assert_eq!(
+        pair(base, "/** {@inheritDoc}\n     * @return n */"),
+        format!("Returns the size of `this`.\n\n{ret}")
+    );
+    assert_eq!(
+        pair(base, "/** Before. {@inheritDoc} After. */"),
+        "Before. Returns the size of `this`. After."
+    );
+    assert_eq!(
+        pair(base, "/** @return n */"),
+        format!("Returns the size of `this`.\n\n{ret}")
+    );
+    // 接口方法同样
+    let fx = docs(
+        "interface Seq {\n    /** Returns the element at {@code index}. */\n    Object get(int index);\n}\nabstract class AbstractSeq implements Seq {\n    /**\n     * {@inheritDoc}\n     *\n     * @throws IndexOutOfBoundsException {@inheritDoc}\n     */\n    public abstract Object g$0et(int index);\n}\n",
+    );
+    assert_eq!(
+        fx,
+        "Returns the element at `index`.\n\n**抛出**\n\n- `IndexOutOfBoundsException`"
+    );
+
+    // 以下都照旧（与 main 相同）
+    let unchanged = [
+        // 父类正文不是单一纯段落：代码块、未闭合的反引号、清单、多段
+        "/** <pre>example();</pre> */",
+        "/** {@code `} */",
+        "/** <ul><li>Read.</li><li>Write.</li></ul> */",
+        "/** One.\n     * <p>Two. */",
+        // 父类正文自己也是 {@inheritDoc}：只展开一层
+        "/** {@inheritDoc} Base. */",
+        // 渲染成空串的正文不算缺失
+        "/** <img src=\"d.png\"> */",
+    ];
+    for parent in unchanged {
+        assert_eq!(
+            pair(
+                parent,
+                "/** Supported: {@inheritDoc} Done.\n     * @return n */"
+            ),
+            format!("Supported:  Done.\n\n{ret}"),
+            "{parent}"
+        );
+    }
+    // 父类方法没有文档时用接口的；都有时取被覆写方法顺序里的第一个（父类在接口之前）
+    let both = |class_doc: &str| {
+        docs(&format!(
+            "interface Sized {{\n    /** Interface doc. */\n    int size();\n}}\nclass Base {{\n    {class_doc}\n    public int size() {{ return 1; }}\n}}\nclass Child extends Base implements Sized {{\n    /** @return n */\n    public int si$0ze() {{ return 2; }}\n}}\n"
+        ))
+    };
+    assert_eq!(both(""), format!("Interface doc.\n\n{ret}"));
+    assert_eq!(both("/** Class doc. */"), format!("Class doc.\n\n{ret}"));
+    // 较近的方法有正文但不合格时照旧，不用更远的祖先的
+    assert_eq!(both("/** One.\n     * <p>Two. */"), ret);
+    // 超过 2 KB 的正文
+    let long = format!("/** {} */", "word ".repeat(500));
+    assert_eq!(pair(&long, "/** @return n */"), ret);
+    // 子类自己的字面 {@inheritDoc}、渲染成空串的正文
+    assert_eq!(
+        pair(base, "/** Write {@code {@inheritDoc}} in source. */"),
+        "Write `{@inheritDoc}` in source."
+    );
+    assert_eq!(
+        pair(base, "/** <img src=\"d.png\">\n     * @return n */"),
+        ret
+    );
+    // 只从真正被覆写的方法继承：私有方法、静态方法不算
+    assert_eq!(
+        docs("class Base {\n    /** Base private. */\n    private int size() { return 1; }\n}\nclass Child extends Base {\n    /** @return n */\n    public int si$0ze() { return 2; }\n}\n"),
+        ret
+    );
+    assert_eq!(
+        docs("class Base {\n    /** Static utility. */\n    static int size() { return 1; }\n}\nclass Child extends Base {\n    /** @return n */\n    int si$0ze() { return 2; }\n}\n"),
+        ret
+    );
+    // 没有文档：照旧整份继承最近带文档的方法
+    assert_eq!(
+        pair(base, "public int unused() { return 0; }"),
+        "覆写：Base 中的 size\n\nReturns the size of `this`.\n\n**返回**\n\n- the size"
+    );
+    // 循环继承不会卡住
+    let cycle = docs(
+        "class A extends B {\n    /** {@inheritDoc} A. */\n    void r$0un() {}\n}\nclass B extends A {\n    /** {@inheritDoc} B. */\n    void run() {}\n}\n",
+    );
+    assert!(cycle.contains("A."), "{cycle}");
+}
+
 /// 声明上的注解列在签名前面，一个注解一行，保留参数。
 #[test]
 fn hover_lists_annotations_on_the_declaration() {
@@ -1908,6 +2016,35 @@ fn assist_extract_variable_from_a_whole_statement() {
 }
 
 #[test]
+fn assist_assign_statement_at_caret_to_a_new_local() {
+    // Without a selection, a call or `new` statement under the caret (or right after its `;`)
+    // becomes a declaration.
+    for source in [
+        "class Main {\n    void f() {\n        System.currentTimeMillis();$0\n    }\n}\n",
+        "class Main {\n    void f() {\n        System.currentTi$0meMillis();\n    }\n}\n",
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "extract_variable").unwrap();
+        assert!(
+            text.contains("        long currentTimeMillis = System.currentTimeMillis();\n"),
+            "{text}"
+        );
+    }
+    // Assignments, void calls and statements outside a block are left alone.
+    for body in [
+        "int x = 0;\n        x = 1$0;",
+        "System.out.println()$0;",
+        "if (o != null) o.toString()$0;",
+        "o.toString();\n        $0",
+    ] {
+        let fx = fixture(&format!(
+            "class Main {{\n    void f(Object o) {{\n        {body}\n    }}\n}}\n"
+        ));
+        assert!(assist(&fx, "extract_variable").is_none(), "{body}");
+    }
+}
+
+#[test]
 fn inlay_hints_for_var_and_literal_arguments() {
     let fx = fixture(
         r#"
@@ -3178,6 +3315,59 @@ public class Bar {{
         );
         assert_eq!(refs.iter().filter(|r| r.is_declaration).count(), 1);
     }
+}
+
+#[test]
+fn parenthesized_lambda_argument_types_its_parameters() {
+    let fx = fixture(
+        r#"
+interface Fn<T, R> { R apply(T t); }
+class Main {
+    static void use(Fn<String, Integer> f) {}
+    void f() {
+        use((s$0 -> s.length()));
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "String s");
+}
+
+#[test]
+fn doubly_parenthesized_lambda_argument_of_a_generic_method_types_its_parameters() {
+    let fx = fixture(
+        r#"
+interface Fn<T, R> { R apply(T t); }
+class Main {
+    static <T> void use(Fn<T, Integer> f, T t) {}
+    void f() {
+        use(((s$0 -> s.length())), "x");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "String s");
+}
+
+#[test]
+fn parenthesized_lambda_constructor_argument_types_its_parameters() {
+    let fx = fixture(
+        r#"
+interface Fn<T, R> { R apply(T t); }
+class Box {
+    Box(Fn<String, Integer> f) {}
+}
+class Main {
+    void f() {
+        new Box((s$0 -> { return s.length(); }));
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "String s");
 }
 
 #[test]

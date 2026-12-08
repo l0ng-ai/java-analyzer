@@ -220,8 +220,15 @@ impl Builder<'_> {
             let start = end - token.len as usize;
             match token.kind {
                 WHITESPACE => {
-                    // 空行把注释和声明隔开了
-                    if self.text[start..end].matches('\n').count() >= 2 {
+                    // A blank line may separate ordinary comments from the
+                    // declaration, but a doc comment still attaches across.
+                    // the javadoc tool does this and JDK sources (e.g. java.lang.String)
+                    // put a blank line between the javadoc and the class.
+                    if self.text[start..end].matches('\n').count() >= 2
+                        && !trivias[..trivias.len() - i - 1]
+                            .iter()
+                            .any(|t| t.kind == DOC_COMMENT)
+                    {
                         break;
                     }
                 }

@@ -198,11 +198,27 @@ fn is_java_whitespace(c: char) -> bool {
 }
 
 fn is_ident_start(c: char) -> bool {
-    c == '_' || c == '$' || c.is_alphabetic()
+    c == '$' || is_connector_punctuation(c) || c.is_alphabetic()
 }
 
 fn is_ident_continue(c: char) -> bool {
-    c == '_' || c == '$' || c.is_alphanumeric()
+    c == '$' || is_connector_punctuation(c) || c.is_alphanumeric()
+}
+
+/// JLS 3.8 按 `Character.isJavaIdentifierStart`，除字母外也接受 Unicode 连接标点（Pc，`_` 是其中之一）。
+pub fn is_connector_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '_' | '\u{203F}'
+            | '\u{2040}'
+            | '\u{2054}'
+            | '\u{FE33}'
+            | '\u{FE34}'
+            | '\u{FE4D}'
+            | '\u{FE4E}'
+            | '\u{FE4F}'
+            | '\u{FF3F}'
+    )
 }
 
 impl Lexer<'_> {
@@ -687,6 +703,20 @@ mod tests {
     fn unterminated_string_reports_error() {
         let (_, errors) = tokenize("\"abc\nint");
         assert_eq!(errors.len(), 1);
+    }
+
+    /// `prop‿`、`⁀x` 这类以连接标点（Pc）组成的名字 javac 接受。
+    #[test]
+    fn connector_punctuation_in_identifiers() {
+        let text = "int prop\u{203F} = a\u{2054}b + \u{2040}x + \u{FF3F} + y\u{FE4F};";
+        let (_, errors) = tokenize(text);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            kinds(text),
+            vec![INT_KW, IDENT, EQ, IDENT, PLUS, IDENT, PLUS, IDENT, PLUS, IDENT, SEMICOLON]
+        );
+        let (_, errors) = tokenize("int a\\u203Fb = 1;");
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     /// JLS 3.3：`\u0020` 是空格，在分词之前就应该翻译掉。

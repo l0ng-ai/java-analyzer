@@ -50,7 +50,13 @@ The full list is in [docs/features.md](docs/features.md).
 
 A JDK must be installed; the server finds it on its own, or set `jdkHome`.
 
-**macOS and Linux**
+**macOS and Linux:** install with [Homebrew](https://brew.sh) and update with `brew upgrade`:
+
+```sh
+brew install l0ng-ai/tap/java-analyzer
+```
+
+or download the binary into `~/.local/bin`:
 
 ```sh
 os=$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/'); arch=$(uname -m | sed 's/arm64/aarch64/')

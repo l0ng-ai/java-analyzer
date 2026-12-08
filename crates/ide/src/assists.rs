@@ -815,28 +815,43 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 // 重构
 // ---------------------------------------------------------------------------
 
-/// 选中的表达式提取成局部变量。
+/// 光标所在的表达式语句（光标在语句里或紧跟在 `;` 后面）的表达式。
+fn statement_expr_at_caret(ctx: &AssistCtx<'_>) -> Option<ast::Expr> {
+    ctx.root
+        .token_at_offset(ctx.range.start())
+        .find_map(|token| token.parent_ancestors().find_map(ast::ExprStmt::cast))
+        .and_then(|stmt| stmt.expr())
+}
+
+/// 选中的表达式提取成局部变量；没有选区时，光标所在的整条调用 / `new` 语句赋值给新的局部变量。
 fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
-    if ctx.range.is_empty() {
-        return;
-    }
-    // 选区去掉两端空白后必须正好是一个表达式
-    let selected = &ctx.text[usize::from(ctx.range.start())..usize::from(ctx.range.end())];
-    let leading = selected.len() - selected.trim_start().len();
-    let trailing = selected.len() - selected.trim_end().len();
-    let range = TextRange::new(
-        ctx.range.start() + TextSize::from(leading as u32),
-        ctx.range.end() - TextSize::from(trailing as u32),
-    );
-    if range.is_empty() {
-        return;
-    }
-    let Some(expr) = syntax::algo::find_node_at_range::<ast::Expr>(&ctx.root, range) else {
-        return;
+    let from_caret = ctx.range.is_empty();
+    let (expr, range) = if from_caret {
+        let Some(expr) = statement_expr_at_caret(ctx) else {
+            return;
+        };
+        let range = expr.syntax().text_range();
+        (expr, range)
+    } else {
+        // 选区去掉两端空白后必须正好是一个表达式
+        let selected = &ctx.text[usize::from(ctx.range.start())..usize::from(ctx.range.end())];
+        let leading = selected.len() - selected.trim_start().len();
+        let trailing = selected.len() - selected.trim_end().len();
+        let range = TextRange::new(
+            ctx.range.start() + TextSize::from(leading as u32),
+            ctx.range.end() - TextSize::from(trailing as u32),
+        );
+        if range.is_empty() {
+            return;
+        }
+        let Some(expr) = syntax::algo::find_node_at_range::<ast::Expr>(&ctx.root, range) else {
+            return;
+        };
+        if expr.syntax().text_range() != range {
+            return;
+        }
+        (expr, range)
     };
-    if expr.syntax().text_range() != range {
-        return;
-    }
     // 赋值的左侧提取出来没有意义
     let Some(parent) = expr.syntax().parent() else {
         return;
@@ -916,9 +931,17 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             TextEdit::replace(range, name.as_str()),
         ]
     };
+    let label = if from_caret {
+        base_db::trs!(
+            "将语句赋值给新的局部变量",
+            "Assign statement to new local variable"
+        )
+    } else {
+        base_db::trs!("提取为局部变量", "Extract local variable")
+    };
     out.push(ctx.assist(
         "extract_variable",
-        base_db::trs!("提取为局部变量", "Extract local variable"),
+        label,
         AssistKind::RefactorExtract,
         edits,
     ));

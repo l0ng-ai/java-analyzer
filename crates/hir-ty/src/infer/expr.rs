@@ -132,6 +132,23 @@ fn contains_lambda(arg: &ast::Expr) -> bool {
         .any(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
 }
 
+/// 括号里的 lambda 实参仍然是 lambda（JLS 15.12.2.1），照样参与重载决议、按形参类型推断：
+/// 返回括号里的 lambda，不是 lambda 时原样返回。
+fn unparen_lambda(arg: ast::Expr) -> ast::Expr {
+    let mut inner = arg.clone();
+    while let ast::Expr::ParenExpr(paren) = &inner {
+        match paren.expr() {
+            Some(e) => inner = e,
+            None => return arg,
+        }
+    }
+    if matches!(inner, ast::Expr::LambdaExpr(_)) {
+        inner
+    } else {
+        arg
+    }
+}
+
 /// 把类型实参里只给出上界的通配符（`?`、`? extends X`）换成未知，`? super X` 和具体的类型保留。
 fn lower_bounds_only(ty: &Ty) -> Ty {
     match ty {
@@ -694,6 +711,9 @@ impl InferCtx<'_> {
                     self.infer_switch_block(&block, &scrutinee, true);
                 }
                 let results = self.yield_tys.pop().unwrap_or_default();
+                if let Some(boxed) = self.boxed_switch_result(&results) {
+                    return Value::Ty(boxed);
+                }
                 // 各分支结果按条件表达式的规则合并（`1` 和 `2L` 得到 long）
                 results
                     .into_iter()
@@ -708,6 +728,21 @@ impl InferCtx<'_> {
 
     // 下面几种表达式单独成函数（不内联）：`infer_value_inner` 随表达式的嵌套层层递归，
     // 它的栈帧要尽量小
+
+    /// 有 `null` 结果时不是数值 switch：各结果装箱后取最小上界（JLS §15.28.1），
+    /// `l` 和 `null` 得到 Long。只处理装箱后都相同的情况，其余照条件表达式的规则合并
+    #[inline(never)]
+    fn boxed_switch_result(&self, results: &[Ty]) -> Option<Ty> {
+        if !results.contains(&Ty::Null) || results.contains(&Ty::Unknown) {
+            return None;
+        }
+        let mut boxed = results
+            .iter()
+            .filter(|ty| **ty != Ty::Null)
+            .map(|ty| ty.boxed(self.db));
+        let first = boxed.next()?;
+        boxed.all(|ty| ty == first).then_some(first)
+    }
 
     #[inline(never)]
     fn infer_array_access(&mut self, it: &ast::ArrayAccess) -> Ty {
@@ -1557,7 +1592,7 @@ impl InferCtx<'_> {
         if target.is_empty() {
             return;
         }
-        let arg_exprs: Vec<ast::Expr> = arg_list.args().collect();
+        let arg_exprs: Vec<ast::Expr> = arg_list.args().map(unparen_lambda).collect();
         let arg_ty = |this: &Self, arg: &ast::Expr| {
             this.result
                 .expr_types
@@ -1630,7 +1665,7 @@ impl InferCtx<'_> {
         if self.suppress_unresolved || !self.choice_is_certain(call.method, arg_list, receiver) {
             return;
         }
-        for (idx, arg) in arg_list.args().enumerate() {
+        for (idx, arg) in arg_list.args().map(unparen_lambda).enumerate() {
             let ast::Expr::LambdaExpr(lambda) = &arg else {
                 continue;
             };
@@ -1790,7 +1825,7 @@ impl InferCtx<'_> {
         let report_inapplicable = self.report_inapplicable.take();
         let accessible_ctors = self.accessible_ctors.take();
         let call_receiver = std::mem::take(&mut self.call_receiver);
-        let arg_exprs: Vec<ast::Expr> = arg_list.args().collect();
+        let arg_exprs: Vec<ast::Expr> = arg_list.args().map(unparen_lambda).collect();
         let args: Vec<Arg> = arg_exprs
             .iter()
             .map(|arg| match arg {
@@ -1903,7 +1938,8 @@ impl InferCtx<'_> {
         let Some(mut call) = resolved else {
             for arg in &arg_exprs {
                 if matches!(arg, ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_)) {
-                    self.infer_expr(arg, None);
+                    let ty = self.infer_expr(arg, None);
+                    self.record_arg_ty(arg, ty);
                 }
             }
             return None;
@@ -2005,9 +2041,7 @@ impl InferCtx<'_> {
                     }
                 }
                 let arg_ty = call.finish_ty(db, &target, None);
-                self.result
-                    .expr_types
-                    .insert(arg.syntax().text_range(), arg_ty);
+                self.record_arg_ty(arg, arg_ty);
             }
         }
         // lambda / 方法引用推出了新的类型参数之后，还没定下来的泛型调用实参再按形参类型推一遍
@@ -2058,6 +2092,22 @@ impl InferCtx<'_> {
             }
         }
         Some(call)
+    }
+
+    /// 记下实参的类型。[`unparen_lambda`] 剥掉的括号和以前一样是未知类型：提取字段、提取方法
+    /// 按表达式的类型判断能不能处理，整个括号 lambda 不该被提取。
+    fn record_arg_ty(&mut self, arg: &ast::Expr, ty: Ty) {
+        self.result.expr_types.insert(arg.syntax().text_range(), ty);
+        for paren in arg
+            .syntax()
+            .ancestors()
+            .skip(1)
+            .take_while(|n| n.kind() == SyntaxKind::PAREN_EXPR)
+        {
+            self.result
+                .expr_types
+                .insert(paren.text_range(), Ty::Unknown);
+        }
     }
 
     /// 类型里还有推断不出来的部分的泛型调用实参，按（目前推断出来的）形参类型重新推断一遍，
@@ -2432,8 +2482,8 @@ impl InferCtx<'_> {
             .collect();
         let explicit = arg_exprs
             .first()
-            .and_then(|arg| arg.syntax().parent()?.parent())
-            .and_then(ast::MethodCall::cast)
+            .and_then(|arg| arg.syntax().ancestors().find_map(ast::ArgList::cast))
+            .and_then(|list| ast::MethodCall::cast(list.syntax().parent()?))
             .is_some_and(|call| call.type_arg_list().is_some());
         // 方法的类型变量没有显式写出、在所有形参里只出现一次时只由那个实参推断，给出它代换后
         // 不提到方法自己类型变量的声明上界（见 `Incompatibility::with_inferred`）。出现在别处时
@@ -2589,7 +2639,7 @@ impl InferCtx<'_> {
         let Some(info) = self.result.calls.get(&arg_list.syntax().text_range()) else {
             return false;
         };
-        let arg_exprs: Vec<ast::Expr> = arg_list.args().collect();
+        let arg_exprs: Vec<ast::Expr> = arg_list.args().map(unparen_lambda).collect();
         let args: Vec<Arg> = arg_exprs
             .iter()
             .map(|arg| match arg {
