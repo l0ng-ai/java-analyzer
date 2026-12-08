@@ -21,7 +21,7 @@ struct Flow<'a> {
     out: &'a mut Vec<Diagnostic>,
     /// 遇到了不精确建模的结构
     uncertain: bool,
-    /// 值为布尔的常量字段引用
+    /// 已知取值的布尔常量表达式（见 [`BoolConstants`]）
     constants: &'a BoolConstants,
 }
 
@@ -86,15 +86,25 @@ fn constant_bool(expr: Option<ast::Expr>, constants: &BoolConstants) -> Option<b
                     })
                 }
                 SyntaxKind::EQ_EQ | SyntaxKind::NEQ => {
-                    let equal = match (
-                        constant_bool(binary.lhs(), constants),
-                        constant_bool(binary.rhs(), constants),
+                    let lhs_expr = binary.lhs();
+                    let rhs_expr = binary.rhs();
+                    let equal = if let (Some(lhs), Some(rhs)) = (
+                        constant_bool(lhs_expr.clone(), constants),
+                        constant_bool(rhs_expr.clone(), constants),
                     ) {
                         // 两边都是布尔常量：直接比较
-                        (Some(lhs), Some(rhs)) => lhs == rhs,
-                        // 非布尔的常量写法（`1 == 1`）：只在两边相同时认为相等
-                        _ if same_constant_form(binary.lhs()?, binary.rhs()?, constants) => true,
-                        _ => return None,
+                        lhs == rhs
+                    } else if let (Some(lhs), Some(rhs)) = (
+                        constant_int(lhs_expr.clone()),
+                        constant_int(rhs_expr.clone()),
+                    ) {
+                        // 整数字面量（`1 == 2`）：按值比较
+                        lhs == rhs
+                    } else if same_constant_form(lhs_expr?, rhs_expr?, constants) {
+                        // 非布尔的常量写法（`FLAG == FLAG`）：只在两边相同时认为相等
+                        true
+                    } else {
+                        return None;
                     };
                     Some(if op == SyntaxKind::EQ_EQ {
                         equal
@@ -107,6 +117,20 @@ fn constant_bool(expr: Option<ast::Expr>, constants: &BoolConstants) -> Option<b
         }
         _ => None,
     }
+}
+
+/// 十进制整数字面量的值（`1_000` 也认）。其它写法不解析。
+fn constant_int(expr: Option<ast::Expr>) -> Option<i64> {
+    let expr = strip_parens(expr?);
+    let ast::Expr::Literal(literal) = expr else {
+        return None;
+    };
+    if literal.kind()? != SyntaxKind::INT_LITERAL {
+        return None;
+    }
+    let text = literal.syntax().text().to_string();
+    let digits: String = text.chars().filter(|c| *c != '_').collect();
+    digits.parse::<i32>().ok().map(i64::from)
 }
 
 /// 两个表达式是不是同一种不会变的常量写法。只认基本字面量和已知的布尔常量，避免把
@@ -289,7 +313,11 @@ impl Flow<'_> {
 
     /// 块能否正常结束；顺带报告块里第一条不可达的语句。
     fn block(&mut self, block: &ast::Block) -> bool {
-        let mut reachable = true;
+        self.block_entry(block, true)
+    }
+
+    /// 同 [`Self::block`]，但可以指定进入块时是否可达（常量条件为假的循环体不可达）。
+    fn block_entry(&mut self, block: &ast::Block, mut reachable: bool) -> bool {
         for stmt in block.statements() {
             if !reachable {
                 // 局部类声明、空语句跟在后面不算错
@@ -325,6 +353,30 @@ impl Flow<'_> {
         stmt.is_none_or(|s| self.stmt(&s))
     }
 
+    fn opt_unreachable_body(&mut self, body: Option<ast::Stmt>) {
+        if let Some(body) = body {
+            self.unreachable_body(&body);
+        }
+    }
+
+    /// 常量条件为假的循环体不可达（JLS §14.22）：报告体里第一条不可达的语句。
+    fn unreachable_body(&mut self, body: &ast::Stmt) {
+        match body {
+            ast::Stmt::Block(block) => {
+                self.block_entry(block, false);
+            }
+            stmt => {
+                self.out.push(Diagnostic {
+                    range: first_line_range(stmt.syntax()),
+                    message: base_db::tr!("不可达的语句", "Unreachable statement"),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnreachableCode,
+                    unused: true,
+                });
+            }
+        }
+    }
+
     /// 语句能否正常结束。
     fn stmt(&mut self, stmt: &ast::Stmt) -> bool {
         match stmt {
@@ -351,7 +403,11 @@ impl Flow<'_> {
                 let breaks = body
                     .as_ref()
                     .is_some_and(|b| self.jumps_to(b.syntax(), &labels, false, false));
-                self.opt_stmt(body);
+                if constant_bool(while_stmt.condition(), self.constants) == Some(false) {
+                    self.opt_unreachable_body(body);
+                } else {
+                    self.opt_stmt(body);
+                }
                 !is_constant_true(while_stmt.condition(), self.constants) || breaks
             }
             ast::Stmt::DoWhileStmt(do_while) => {
@@ -375,7 +431,11 @@ impl Flow<'_> {
                 let breaks = body
                     .as_ref()
                     .is_some_and(|b| self.jumps_to(b.syntax(), &labels, false, false));
-                self.opt_stmt(body);
+                if constant_bool(for_stmt.condition(), self.constants) == Some(false) {
+                    self.opt_unreachable_body(body);
+                } else {
+                    self.opt_stmt(body);
+                }
                 let endless = match for_stmt.condition() {
                     None => true,
                     condition => is_constant_true(condition, self.constants),
@@ -1276,6 +1336,43 @@ mod tests {
     #[test]
     fn void_methods_and_lambdas_need_no_return() {
         let ok = flow("class A { void f() { Runnable r = () -> { g(); }; r.run(); } void g() {} A() { g(); } }");
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
+    fn constant_false_loop_body_is_unreachable() {
+        let diags = flow("class A { void f() { while (false) { g(); } } void g() {} }");
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "g();".to_owned())]
+        );
+
+        let diags = flow("class A { void f() { for (; false; ) { g(); } } void g() {} }");
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "g();".to_owned())]
+        );
+
+        // 条件不是常量：循环体照常分析
+        let ok = flow(
+            "class A { void f(boolean c) { while (c) { g(); } for (; c; ) { g(); } } void g() {} }",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        // 短路的一边是常量、另一边不是：不是常量表达式，javac 也不报
+        let ok = flow(
+            "class A { boolean h() { return true; } void f() { while (false && h()) { g(); } } void g() {} }",
+        );
+        assert!(ok.is_empty(), "and: {ok:?}");
+        let ok = flow(
+            "class A { boolean h() { return true; } void f() { while (true || h()) { g(); } } void g() {} }",
+        );
+        assert!(ok.is_empty(), "or: {ok:?}");
+
+        // `if (false)` 是 JLS 特意允许的，`do-while` 的体至少执行一次
+        let ok = flow(
+            "class A { void f() { if (false) { g(); } do { g(); } while (false); } void g() {} }",
+        );
         assert!(ok.is_empty(), "{ok:?}");
     }
 }
