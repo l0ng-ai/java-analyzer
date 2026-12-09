@@ -234,6 +234,9 @@ pub enum DiagnosticCode {
     InvalidCaseLabel,
     /// 多 catch 的备选类型有子类关系（JLS 14.20）
     MulticatchSubclass,
+    /// `extends` / `implements` 里的类型类别不对：类写在 `implements` 里、类写在接口的
+    /// `extends` 里、接口写在类的 `extends` 里、继承枚举
+    InvalidSupertype,
 }
 
 impl DiagnosticCode {
@@ -361,6 +364,7 @@ impl DiagnosticCode {
             DiagnosticCode::InvalidSwitch => "invalid-switch",
             DiagnosticCode::InvalidCaseLabel => "invalid-case-label",
             DiagnosticCode::MulticatchSubclass => "multicatch-subclass",
+            DiagnosticCode::InvalidSupertype => "invalid-supertype",
         }
     }
 }
@@ -3363,6 +3367,64 @@ class Util {
             .filter(|(code, _, _)| *code == DiagnosticCode::IllegalModifiers)
             .collect();
         assert!(illegal.is_empty(), "{diags:?}");
+    }
+
+    /// `extends` / `implements` 里的类型类别（#264）：`implements` 里写类、接口的 `extends`
+    /// 里写类、类的 `extends` 里写接口都要报（javac：`interface expected here` /
+    /// `no interface expected here`），继承枚举也要报（javac：`enum classes are not
+    /// extensible`），final 类在 `extends` 里还是原来的那条；一个类型至多一条。
+    /// 注解类型算接口。minicore 里没有 `java.lang.annotation.Annotation`，
+    /// `implements` 注解类型缺 `annotationType()` 的那条靠真 JDK 查（评测场景覆盖）。
+    #[test]
+    fn supertype_kind_rules() {
+        let diags = check(
+            r#"
+class A { }
+final class FA { }
+enum E { X }
+@interface Ann { }
+interface Empty { }
+class B implements A { }
+interface I extends A { }
+class D extends E { }
+class G extends Empty { }
+class H extends FA { }
+class I2 extends java.lang.Runnable { }
+class B2 implements String { }
+class C2 implements Ann { }
+interface J2 extends Ann { }
+class G2 implements java.lang.Comparable<G2> { public int compareTo(G2 o) { return 0; } }
+class W {
+    void f() {
+        class L implements A { }
+    }
+}
+"#,
+        );
+        let relevant: Vec<(&DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidSupertype | DiagnosticCode::IllegalModifiers
+                )
+            })
+            .map(|(code, text)| (code, text.as_str()))
+            .collect();
+        assert_eq!(
+            relevant,
+            [
+                (&DiagnosticCode::InvalidSupertype, "A"),
+                (&DiagnosticCode::InvalidSupertype, "A"),
+                (&DiagnosticCode::InvalidSupertype, "E"),
+                (&DiagnosticCode::InvalidSupertype, "Empty"),
+                (&DiagnosticCode::IllegalModifiers, "FA"),
+                (&DiagnosticCode::InvalidSupertype, "java.lang.Runnable"),
+                (&DiagnosticCode::InvalidSupertype, "String"),
+                (&DiagnosticCode::InvalidSupertype, "A"),
+            ],
+            "{diags:?}"
+        );
     }
 
     #[test]

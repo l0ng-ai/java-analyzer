@@ -4666,7 +4666,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 .skip(1)
                 .any(|a| a.kind() == SyntaxKind::BLOCK);
             if is_local {
-                final_supertype_checks(db, sema, file, &decl, out);
+                supertype_checks(db, sema, file, &decl, out);
                 // 局部类不可能是 sealed 类型允许的子类型
                 let supertypes = node
                     .children()
@@ -4696,7 +4696,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
                 continue;
             }
-            final_supertype_checks(db, sema, file, &decl, out);
+            supertype_checks(db, sema, file, &decl, out);
             let Some(class) = sema.class_of_decl(file, &decl) else {
                 continue;
             };
@@ -5047,27 +5047,42 @@ fn modifier_not_allowed_message(modifier: &str) -> String {
     )
 }
 
-/// 显式的 `extends` / `implements` 类型是 final 类时不能继承。类型解析不了就跳过。
-fn final_supertype_checks(
+/// 显式的 `extends` / `implements` 类型（JLS 8.1.4、9.1.2）：
+///
+/// - `implements` 里的和接口 `extends` 里的必须是接口（javac：`interface expected here`）；
+/// - 类的 `extends` 里必须是类：接口不行（javac：`no interface expected here`），枚举不可
+///   扩展（javac：`enum classes are not extensible`）；
+/// - final 类不能继承。一个类型至多一条诊断：类别不对的优先，javac 对 `implements` 里的
+///   final 类也只报类别（`implements String` 只报 `interface expected here`）。
+///
+/// 类型解析不了就跳过。
+fn supertype_checks(
     db: &dyn Db,
     sema: &Semantics<'_>,
     file: SourceFile,
     decl: &ast::TypeDecl,
     out: &mut Vec<Diagnostic>,
 ) {
-    let types = decl
+    let owner_is_interface = matches!(
+        decl,
+        ast::TypeDecl::InterfaceDecl(_) | ast::TypeDecl::AnnotationTypeDecl(_)
+    );
+    for ty in decl
         .extends_clause()
         .into_iter()
         .flat_map(|clause| clause.types())
-        .chain(
-            decl.implements_clause()
-                .into_iter()
-                .flat_map(|clause| clause.types()),
-        );
-    for ty in types {
+    {
         let Ty::Class(sup, _) = sema.resolve_type(file, &ty) else {
             continue;
         };
+        if let Some(message) = extends_kind_violation(db, sup, owner_is_interface) {
+            out.push(error(
+                ty.syntax().text_range(),
+                DiagnosticCode::InvalidSupertype,
+                message,
+            ));
+            continue;
+        }
         if let Some(message) = final_supertype_violation(db, sup) {
             out.push(error(
                 ty.syntax().text_range(),
@@ -5075,6 +5090,43 @@ fn final_supertype_checks(
                 message,
             ));
         }
+    }
+    for ty in decl
+        .implements_clause()
+        .into_iter()
+        .flat_map(|clause| clause.types())
+    {
+        let Ty::Class(sup, _) = sema.resolve_type(file, &ty) else {
+            continue;
+        };
+        if class_header(db, sup).is_some_and(|data| !data.is_interface()) {
+            out.push(error(
+                ty.syntax().text_range(),
+                DiagnosticCode::InvalidSupertype,
+                base_db::trs!("此处应为接口", "interface expected here").to_owned(),
+            ));
+        }
+    }
+}
+
+/// `extends` 里的类型类别：接口的父类型也必须是接口（注解类型算接口），类的父类型必须是
+/// 类，枚举不可扩展。父类型解析不出来时不下结论。
+fn extends_kind_violation(db: &dyn Db, sup: ClassId, owner_is_interface: bool) -> Option<String> {
+    let data = class_header(db, sup)?;
+    if owner_is_interface {
+        if data.is_interface() {
+            return None;
+        }
+        return Some(base_db::trs!("此处应为接口", "interface expected here").to_owned());
+    }
+    match data.kind {
+        ClassKind::Class => None,
+        ClassKind::Enum => Some(base_db::tr!(
+            "不能继承枚举类型 `{}`：枚举类不可扩展",
+            "cannot inherit from enum type `{}`; enum classes are not extensible",
+            data.name
+        )),
+        _ => Some(base_db::trs!("此处不能是接口", "no interface expected here").to_owned()),
     }
 }
 

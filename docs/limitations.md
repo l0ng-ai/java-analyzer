@@ -9,7 +9,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters, generic
   array creation and varargs declarations. Module visibility is checked only for imports in main
   sources of modules with a `module-info.java`, not against automatic modules. Blank `final`
-  fields read inside lambdas and local / anonymous classes are not checked.
+  fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
+  `extends` / `implements` are checked (a class in `implements`, a class in an interface's
+  `extends`, an interface in a class's `extends`, extending an enum or a final class), but
+  `implements` with an annotation type has no dedicated diagnostic: javac requires the missing
+  `annotationType()` of `java.lang.annotation.Annotation`, which the existing missing-implementation
+  check reports only when that interface resolves from the JDK; with no resolvable JDK nothing is
+  reported.
 - **Generic inference**: type parameters that cannot be inferred stay unknown (no error, but some
   completions may be missing).
 - **Explicit constructor invocations** outside a constructor body (in a method, initializer block

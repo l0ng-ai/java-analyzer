@@ -52,7 +52,7 @@ class AnonymousFinal {
 
 class UnresolvedSuper extends /*@unresolved*/MissingType {}
 //? diag illegal-modifiers extends_final
-//? diag illegal-modifiers implements_final
+//? diag invalid-supertype implements_final
 //? diag illegal-modifiers abstract_body
 //? diag illegal-modifiers abstract_final_class
 //? diag illegal-modifiers private_abstract
