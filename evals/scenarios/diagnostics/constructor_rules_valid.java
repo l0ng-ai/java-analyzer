@@ -53,5 +53,16 @@ class Main {
             this(a);
         }
     }
+
+    static void use(Object o) {}
+
+    Main(char c) {
+        record Local(int a) {
+            Local {
+                use(this);
+            }
+        }
+        super();
+    }
 }
 //? diag none
