@@ -5494,6 +5494,7 @@ class T {
 class Main {
     Main(boolean b) { if (b) super(); }
     Main(int i) { if (i > 0) return; this(true); }
+    Main(Object o) { this(this == o); }
     Main() { Runnable r = () -> { return; }; class L { L() { super(); } } super(); }
     void f() { this = null; }
     enum E { A; E() { super(); } }
@@ -5507,6 +5508,7 @@ class Main {
                     code,
                     DiagnosticCode::MisplacedConstructorCall
                         | DiagnosticCode::MisplacedJump
+                        | DiagnosticCode::StaticContext
                         | DiagnosticCode::AssignToFinal
                 )
             })
@@ -5517,6 +5519,7 @@ class Main {
             [
                 "misplaced-constructor-call",
                 "misplaced-jump",
+                "static-context",
                 "assign-to-final",
                 "misplaced-constructor-call"
             ],

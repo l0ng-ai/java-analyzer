@@ -1,7 +1,7 @@
 //! 构造器调用的位置：`this(...)` / `super(...)` 只能是构造器体的顶层语句（javac 的
 //! `ctor.calls.not.allowed.here`），枚举的构造器不能调用 `super(...)`，显式调用之前不能
-//! `return`；另外 `this` 不能被赋值。只看语法。方法、初始化块、lambda 里的显式调用是
-//! javac 的另一种错误，这里不管。
+//! `return`，显式调用和它之前的语句里不能引用 `this` / `super`；另外 `this` 不能被赋值。
+//! 只看语法。方法、初始化块、lambda 里的显式调用是 javac 的另一种错误，这里不管。
 
 use base_db::{Db, SourceFile};
 use syntax::{
@@ -52,13 +52,10 @@ fn constructor_body(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL && owner_is(n, node))
     {
-        let (code, message) = if !top_level(&call) {
-            (
-                DiagnosticCode::MisplacedConstructorCall,
-                base_db::trs!(
-                    "显式构造器调用只能是构造器体的顶层语句",
-                    "An explicit constructor invocation must be a statement of the constructor body itself"
-                ),
+        let message = if !top_level(&call) {
+            base_db::trs!(
+                "显式构造器调用只能是构造器体的顶层语句",
+                "An explicit constructor invocation must be a statement of the constructor body itself"
             )
         } else {
             first_call.get_or_insert(call.text_range());
@@ -67,15 +64,16 @@ fn constructor_body(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             {
                 continue;
             }
-            (
-                DiagnosticCode::MisplacedConstructorCall,
-                base_db::trs!(
-                    "枚举的构造器不能调用 `super(...)`",
-                    "An enum constructor cannot call `super(...)`"
-                ),
+            base_db::trs!(
+                "枚举的构造器不能调用 `super(...)`",
+                "An enum constructor cannot call `super(...)`"
             )
         };
-        out.push(error(call.text_range(), code, message));
+        out.push(error(
+            call.text_range(),
+            DiagnosticCode::MisplacedConstructorCall,
+            message,
+        ));
     }
     let Some(first_call) = first_call else {
         return;
