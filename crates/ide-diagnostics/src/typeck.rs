@@ -253,6 +253,27 @@ fn class_at(sema: &Semantics<'_>, file: SourceFile, node: &SyntaxNode) -> Option
         .or_else(|| sema.enclosing_class(file, node))
 }
 
+/// 访问处由内到外的各层类：`from`（最内层），局部类和匿名类，具名类及其外层类。
+fn enclosing_classes(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    from: ClassId,
+) -> Vec<ClassId> {
+    let mut res = vec![from];
+    res.extend(sema.local_classes_at(file, node));
+    let mut named = sema.enclosing_class(file, node);
+    while let Some(class) = named {
+        if res.contains(&class) {
+            break;
+        }
+        res.push(class);
+        named = hir::outer_class(db, class);
+    }
+    res
+}
+
 /// 两个类的包信息都可靠时才能比较。二进制名里的 Unicode 转义保留原样
 /// （`package \u0070;` 和 `package p;` 比不上），这时不报。
 fn package_is_certain(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
@@ -323,10 +344,14 @@ fn member_access(
             Some(expr) => result.type_of(expr.syntax().text_range()).cloned(),
             None => None,
         };
-        let accessible = match &receiver {
-            Some(receiver) => is_accessible_via(db, flags, declaring, Some(from), receiver),
-            None => is_accessible(db, flags, declaring, Some(from)),
-        };
+        // 访问处的每一层外层类都算（JLS 6.6.2.1："在子类 S 的类体里"）：匿名类里调用外层子类
+        // 继承来的 protected 方法是可以的
+        let accessible = enclosing_classes(db, sema, file, &access, from)
+            .into_iter()
+            .any(|class| match &receiver {
+                Some(receiver) => is_accessible_via(db, flags, declaring, Some(class), receiver),
+                None => is_accessible(db, flags, declaring, Some(class)),
+            });
         if accessible {
             continue;
         }

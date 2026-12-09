@@ -112,4 +112,22 @@ public class Sub extends B {
         s.ownProtected();
     }
 }
+//- /p3/Holder.java
+package p3;
+
+class Holder {
+    // 子类是中间一层的成员类：它里面的匿名类也在子类的类体里
+    class Reader extends p1.A {
+        void install() {
+            Runnable r = new Runnable() {
+                @Override
+                public void run() {
+                    protectedMethod();
+                    int n = protectedField;
+                }
+            };
+            r.run();
+        }
+    }
+}
 //? diag none
