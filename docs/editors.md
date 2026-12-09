@@ -303,6 +303,8 @@ useful for stack frames, stack trace links and jar browsers.
 { "archive": "/home/u/.m2/.../guava-33.jar", "entry": "com/google/common/collect/ImmutableList.class" }
 // Binary class name
 { "binaryName": "java.util.ArrayList$Itr" }
+// A class file
+{ "archive": "file:///home/u/Desktop/Tool.class" }
 ```
 
 The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be found.
@@ -314,6 +316,10 @@ The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be fou
 - Workspace classes resolve to their source files. An `archive` that names a module's
   output directory, such as `target/classes` or `build/classes/java/main`, selects that
   module's copy of any duplicate class.
+- A class file outside the workspace and the class path, given as a directory `archive`
+  with an `entry` or as the `archive` itself, gets a stub like a library class without
+  sources. Only that file is read, so `binaryName` alone does not find it, and nested
+  classes in other files are left out.
 - Nested, local and anonymous classes map to the outermost source file. The request
   accepts archive entry prefixes for multi-release jars (`META-INF/versions/N/`), jmods
   (`classes/`) and JDK images (the module name).
@@ -803,6 +809,49 @@ References are rewritten in the same edit: static member qualifiers and static i
 type qualifiers, and instance-method receivers and arguments (the target field or
 parameter). Unreachable destinations, synchronized methods and other refusal reasons,
 plus uses that cannot be rewritten safely, are returned as warnings with locations.
+
+### `java-analyzer/findUsages`
+
+Semantic Find Usages for clients that need more than `textDocument/references`. It is
+declared in `capabilities.experimental`; `textDocument/references` keeps its plain
+`Location` output. Send a position on a symbol, optionally a scope and the declaration
+flag:
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Dog.java" },
+  "position": { "line": 4, "character": 16 },
+  "scope": "sources",              // "sources" | "all"; default "sources"
+  "includeDeclaration": false
+}
+```
+
+The result lists every usage with its location, how the target is accessed and which
+member the usage goes through:
+
+```jsonc
+{
+  "usages": [
+    {
+      "location": { "uri": "file:///w/src/app/Main.java", "range": { /* LSP Range */ } },
+      "access": "read",            // read | write | readWrite | unknown
+      "kind": "field",             // field | getter | setter | builder | method | type | unknown
+      "declaration": false
+    }
+  ],
+  "complete": true                 // false when unopened library sources may hold more
+}
+```
+
+A simple field assignment is `write`; a compound assignment and `++` / `--` are
+`readWrite`; an ordinary use is `read`; method references and declarations are
+`unknown`. Getter calls are `read`; setter, builder and wither calls are `write`. A
+field query groups the field with its Lombok accessors and builder methods, and a
+record component with its accessor, so `kind` tells them apart. `scope: "sources"`
+searches workspace sources only; `"all"` also searches dependency source files that are
+open. The result is incomplete when the symbol lives in a dependency and `scope` is
+`"all"`, because other dependency sources may not be attached. A position without a
+resolvable symbol returns `null`.
 
 ## Debugging
 

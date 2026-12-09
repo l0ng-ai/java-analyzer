@@ -14,7 +14,7 @@ use syntax::TextSize;
 use crate::{
     hover::HoverResult,
     navigation::{to_nav, NavigationTarget},
-    references::ReferenceItem,
+    references::{AccessKind, ReferenceItem, UsageKind},
     RangeInfo,
 };
 
@@ -224,6 +224,8 @@ pub(crate) fn find_all_refs(
                 .map(|range| ReferenceItem {
                     file_id,
                     range,
+                    access: AccessKind::Read,
+                    kind: UsageKind::Unknown,
                     is_write: false,
                     is_declaration: false,
                 }),
@@ -233,6 +235,8 @@ pub(crate) fn find_all_refs(
         res.push(ReferenceItem {
             file_id: resource.file_id,
             range: property.key_range,
+            access: AccessKind::Unknown,
+            kind: UsageKind::Unknown,
             is_write: false,
             is_declaration: true,
         });

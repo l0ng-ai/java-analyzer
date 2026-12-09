@@ -2,8 +2,9 @@ use syntax::TextRange;
 use test_fixture::{fixture, fixture_with_level, Fixture};
 
 use crate::{
-    hierarchy, highlight, hover, navigation, references, signature_help, structure, FilePosition,
-    HlTag, NavFile, SymbolKind,
+    hierarchy, highlight, hover, navigation,
+    references::{self, AccessKind, UsageKind},
+    signature_help, structure, FilePosition, HlTag, NavFile, SymbolKind,
 };
 
 fn position(fx: &Fixture) -> FilePosition {
@@ -18,6 +19,22 @@ fn slice<'a>(fx: &'a Fixture, file: &NavFile, range: TextRange) -> &'a str {
     let source = base_db::source_file(&fx.db, *file_id).unwrap();
     let text: &str = source.text(&fx.db);
     &text[usize::from(range.start())..usize::from(range.end())]
+}
+
+/// 引用（不含声明）的（文本，访问方式，用法种类），按 `find_all_refs` 返回的顺序。
+fn classified(
+    fx: &Fixture,
+    refs: &[references::ReferenceItem],
+) -> Vec<(String, references::AccessKind, references::UsageKind)> {
+    refs.iter()
+        .filter(|r| !r.is_declaration)
+        .map(|r| {
+            let source = base_db::source_file(&fx.db, r.file_id).unwrap();
+            let text =
+                &source.text(&fx.db)[usize::from(r.range.start())..usize::from(r.range.end())];
+            (text.to_owned(), r.access, r.kind)
+        })
+        .collect()
 }
 
 #[test]
@@ -179,6 +196,59 @@ class User {
 }
 
 #[test]
+fn references_classify_field_access() {
+    let fx = fixture(
+        r#"
+class Foo {
+    int val$0ue;
+    void f() {
+        int a = value;
+        value = 1;
+        value += 2;
+        value++;
+    }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![
+            ("value".to_owned(), AccessKind::Read, UsageKind::Field),
+            ("value".to_owned(), AccessKind::Write, UsageKind::Field),
+            ("value".to_owned(), AccessKind::ReadWrite, UsageKind::Field),
+            ("value".to_owned(), AccessKind::ReadWrite, UsageKind::Field),
+        ]
+    );
+    // `is_write` 保持旧含义：写入或读写
+    assert_eq!(refs.iter().filter(|r| r.is_write).count(), 3);
+}
+
+#[test]
+fn references_classify_assignment_receiver_as_read() {
+    let fx = fixture(
+        r#"
+class Holder { int b; }
+class Main {
+    Holder a$0 = new Holder();
+    void f() {
+        a.b = 1;
+        a.b += 2;
+    }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![
+            ("a".to_owned(), AccessKind::Read, UsageKind::Field),
+            ("a".to_owned(), AccessKind::Read, UsageKind::Field),
+        ]
+    );
+}
+
+#[test]
 fn highlight_related_stays_in_file() {
     let fx = fixture(
         r#"
@@ -186,13 +256,15 @@ class Main {
     void f() {
         int x$0 = 1;
         x = x + 1;
+        x += 2;
     }
 }
 "#,
     );
     let highlights = references::highlight_related(&fx.db, position(&fx)).unwrap();
-    assert_eq!(highlights.len(), 3);
-    assert_eq!(highlights.iter().filter(|h| h.is_write).count(), 2);
+    assert_eq!(highlights.len(), 4);
+    // 声明、简单赋值的左侧、复合赋值都算写入
+    assert_eq!(highlights.iter().filter(|h| h.is_write).count(), 3);
 }
 
 #[test]
@@ -3318,6 +3390,125 @@ public class Bar {{
 }
 
 #[test]
+fn references_classify_lombok_accessors() {
+    let fx = fixture(
+        r#"
+//- /demo/Foo.java
+package demo;
+import lombok.Data;
+@Data
+public class Foo {
+    private String ti$0tle;
+    String raw() { return title; }
+}
+//- /demo/Bar.java
+package demo;
+public class Bar {
+    void run(Foo foo) {
+        String t = foo.getTitle();
+        foo.setTitle("x");
+    }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![
+            ("title".to_owned(), AccessKind::Read, UsageKind::Field),
+            ("getTitle".to_owned(), AccessKind::Read, UsageKind::Getter),
+            ("setTitle".to_owned(), AccessKind::Write, UsageKind::Setter),
+        ]
+    );
+    assert_eq!(refs.iter().filter(|r| r.is_write).count(), 1);
+}
+
+#[test]
+fn references_classify_lombok_builder_and_wither() {
+    let fx = fixture(
+        r#"
+//- /demo/Foo.java
+package demo;
+import lombok.Builder;
+import lombok.With;
+@Builder
+public class Foo {
+    @With
+    private String ti$0tle;
+}
+//- /demo/Bar.java
+package demo;
+public class Bar {
+    Foo run(Foo foo) {
+        Foo built = Foo.builder().title("x").build();
+        return foo.withTitle("y");
+    }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![
+            ("title".to_owned(), AccessKind::Write, UsageKind::Builder),
+            (
+                "withTitle".to_owned(),
+                AccessKind::Write,
+                UsageKind::Builder
+            ),
+        ]
+    );
+}
+
+#[test]
+fn references_classify_setter_method_reference_as_unknown() {
+    let fx = fixture(
+        r#"
+//- /demo/Foo.java
+package demo;
+import lombok.Data;
+@Data
+public class Foo {
+    private String ti$0tle;
+}
+//- /demo/Bar.java
+package demo;
+public class Bar {
+    interface Setter { void set(Foo foo, String value); }
+    Setter setter = Foo::setTitle;
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![(
+            "setTitle".to_owned(),
+            AccessKind::Unknown,
+            UsageKind::Setter
+        )]
+    );
+    assert!(!refs.iter().any(|r| r.is_write));
+}
+
+#[test]
+fn references_classify_record_accessor() {
+    let fx = fixture(
+        r#"
+record R(int x) {}
+class Main {
+    int f(R r) { return r.x$0(); }
+}
+"#,
+    );
+    let refs = references::find_all_refs(&fx.db, position(&fx), false).unwrap();
+    assert_eq!(
+        classified(&fx, &refs),
+        vec![("x".to_owned(), AccessKind::Read, UsageKind::Getter)]
+    );
+}
+
+#[test]
 fn parenthesized_lambda_argument_types_its_parameters() {
     let fx = fixture(
         r#"
@@ -3600,4 +3791,131 @@ public class Dog {
             .any(|m| m.contains("Fully-qualified") || m.contains("限定")),
         "{error:?}"
     );
+}
+
+/// 在 rayon 线程上的查询里读类路径（模块声明、jar 里的资源）不能再排 rayon 任务：等这些任务
+/// 时线程会去偷别的任务，偷到用另一个数据库句柄的查询时 salsa 报
+/// `Cannot change database mid-query`。单线程的池里没人偷，留在队列里的任务读的时候一定还在，
+/// 让出一次（`yield_local`）就会执行它。
+mod class_path_reads_in_queries {
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex},
+    };
+
+    use base_db::{ResourceFile, SourceRootKind};
+    use classfile::{ClassContainer, ClassPath, ModuleDescriptor};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    /// 读的时候让出一次，记下当前 rayon 线程的队列里有没有任务被执行。
+    struct Probe {
+        /// 记资源读取（否则记模块声明）
+        resources: bool,
+        pending: Arc<Mutex<Vec<Option<rayon::Yield>>>>,
+    }
+
+    impl Probe {
+        fn record(&self) {
+            let yielded = rayon::yield_local();
+            self.pending.lock().unwrap().push(yielded);
+        }
+    }
+
+    impl ClassContainer for Probe {
+        fn display_name(&self) -> String {
+            "probe".into()
+        }
+        fn path(&self) -> &Path {
+            Path::new("/nonexistent/probe.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn modules(&self) -> Vec<ModuleDescriptor> {
+            if !self.resources {
+                self.record();
+            }
+            Vec::new()
+        }
+        fn read_resource(&self, _: &str) -> Option<Vec<u8>> {
+            if self.resources {
+                self.record();
+            }
+            None
+        }
+    }
+
+    fn check(resources: bool) {
+        let kind = FileKind::Workspace {
+            module: None,
+            root: SourceRootKind::Main,
+        };
+        // 有 JDK（minicore）时才做语义诊断
+        let files: Vec<_> = [(
+            "/p/A.java".to_string(),
+            "package p;\nclass A {}\n".to_string(),
+        )]
+        .into_iter()
+        .chain(test_fixture::split_fixture(test_fixture::MINICORE))
+        .enumerate()
+        .map(|(i, (path, text))| {
+            let change = FileChange::at_path(&path, Arc::from(text.as_str()), kind);
+            (FileId(i as u32), Some(change))
+        })
+        .collect();
+        let config_id = FileId(files.len() as u32);
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let probe = || {
+            Arc::new(Probe {
+                resources,
+                pending: pending.clone(),
+            }) as Arc<dyn ClassContainer>
+        };
+        let mut host = AnalysisHost::new();
+        host.apply_change(Change {
+            files,
+            class_path: Some(Arc::new(ClassPath::build(vec![probe(), probe()]))),
+            resources: Some(Arc::new(vec![ResourceFile {
+                file_id: config_id,
+                name: "application.properties".into(),
+                dir: "/p".into(),
+                module: None,
+                text: Arc::from("server.port=8080\n"),
+            }])),
+            ..Change::default()
+        });
+        // 设置文件的诊断要读 jar 里的元数据，Java 文件的诊断要读模块声明
+        let file = if resources { config_id } else { FileId(0) };
+        let analysis = host.analysis();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(move || {
+            analysis
+                .diagnostics(file, &DiagnosticsConfig::default())
+                .unwrap()
+        });
+        let pending = pending.lock().unwrap();
+        assert!(pending.len() >= 2, "{pending:?}");
+        assert!(
+            pending.iter().all(|p| *p == Some(rayon::Yield::Idle)),
+            "{pending:?}"
+        );
+    }
+
+    #[test]
+    fn modules() {
+        check(false);
+    }
+
+    #[test]
+    fn resources() {
+        check(true);
+    }
 }

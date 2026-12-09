@@ -174,14 +174,26 @@ impl OpensDirective {
 // 名字
 // ===================================================================
 
+/// 标识符的语义名字：JLS 3.3 的 `\uXXXX` 在分词时已经翻译，所以
+/// `\u0061bc` 和 `abc` 必须得到同一个名字。语法树里的 token 仍保留原文。
+fn identifier_text(token: Option<SyntaxToken>) -> SmolStr {
+    let Some(token) = token else {
+        return SmolStr::default();
+    };
+    let text = token.text();
+    if text.contains('\\') {
+        SmolStr::new(parser::translate_span(text))
+    } else {
+        SmolStr::new(text)
+    }
+}
+
 impl Name {
     pub fn ident_token(&self) -> Option<SyntaxToken> {
         support::first_significant_token(&self.syntax)
     }
     pub fn text(&self) -> SmolStr {
-        self.ident_token()
-            .map(|t| SmolStr::new(t.text()))
-            .unwrap_or_default()
+        identifier_text(self.ident_token())
     }
 }
 
@@ -190,9 +202,7 @@ impl NameRef {
         support::first_significant_token(&self.syntax)
     }
     pub fn text(&self) -> SmolStr {
-        self.ident_token()
-            .map(|t| SmolStr::new(t.text()))
-            .unwrap_or_default()
+        identifier_text(self.ident_token())
     }
 }
 

@@ -879,7 +879,7 @@ fn declared_targets(list: Option<ast::ModifierList>) -> Option<AnnotationTargets
     ))
 }
 
-fn lower_modifiers(list: Option<ast::ModifierList>) -> (Modifiers, Vec<SmolStr>) {
+pub fn lower_modifiers(list: Option<ast::ModifierList>) -> (Modifiers, Vec<SmolStr>) {
     let mut flags = Modifiers::default();
     let mut annotations = Vec::new();
     let Some(list) = list else {
