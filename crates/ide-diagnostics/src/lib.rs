@@ -171,6 +171,8 @@ pub enum DiagnosticCode {
     TryWithResources,
     AbstractInstantiation,
     MisplacedJump,
+    /// `return` 不在方法、构造器或 lambda 体里（javac: return outside method）
+    MisplacedReturn,
     DuplicateCaseLabel,
     /// `case` 标签不是常量表达式
     NonConstantCaseLabel,
@@ -291,6 +293,7 @@ impl DiagnosticCode {
             DiagnosticCode::TryWithResources => "try-with-resources",
             DiagnosticCode::AbstractInstantiation => "abstract-instantiation",
             DiagnosticCode::MisplacedJump => "misplaced-jump",
+            DiagnosticCode::MisplacedReturn => "misplaced-return",
             DiagnosticCode::DuplicateCaseLabel => "duplicate-case-label",
             DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
             DiagnosticCode::RedundantConstructorCall => "redundant-constructor-call",
@@ -4289,6 +4292,92 @@ class Outer {
             cycles,
             ["A", "B", "Self", "I", "J", "C", "D", "Local"],
             "{diags:?}"
+        );
+    }
+
+    /// 指定代码的所有诊断文案（用来核对双语文案）。
+    fn messages_with_code(text: &str, code: DiagnosticCode) -> Vec<String> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+            .into_iter()
+            .filter(|d| d.code == code)
+            .map(|d| d.message)
+            .collect()
+    }
+
+    /// `return` 只能出现在方法、构造器或 lambda 体里。实例/静态初始化块和字段初值里的
+    /// 匿名类初始化块直接落在类体里，javac 报 `return outside method`（见 #293）。
+    #[test]
+    fn reports_return_outside_method() {
+        let diags = check(
+            r#"
+class T {
+    { return; }
+    static { return; }
+    static { return 1; }
+    Object anon = new Object() { { return; } };
+}
+"#,
+        );
+        let returns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::MisplacedReturn)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            returns,
+            ["return;", "return;", "return 1;", "return;"],
+            "{diags:?}"
+        );
+        // 带值的 `return` 现在只报 MisplacedReturn，不再叠加 return_values 的 TypeMismatch
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+    }
+
+    /// 方法、构造器、lambda 以及局部类方法里的 `return` 都是合法的，不能被误报。
+    #[test]
+    fn accepts_return_inside_callables() {
+        let diags = check(
+            r#"
+class T {
+    int method(int x) { return x; }
+    void bare() { return; }
+    T() { return; }
+    Runnable lambda = () -> { return; };
+    void local() {
+        class Local { int value() { return 1; } }
+        System.out.println(new Local().value() + lambda.hashCode());
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::MisplacedReturn),
+            "{diags:?}"
+        );
+    }
+
+    /// 报错文案是双语文案，且和 javac 的 `return outside method` 一致。
+    #[test]
+    fn return_outside_method_message() {
+        let messages = messages_with_code(
+            "class T { { return; } static { return 1; } }",
+            DiagnosticCode::MisplacedReturn,
+        );
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages.iter().all(|m| {
+                m == "`return` 不在方法、构造器或 lambda 里"
+                    || m == "`return` outside method, constructor or lambda"
+            }),
+            "{messages:?}"
         );
     }
 }

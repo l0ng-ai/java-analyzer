@@ -797,6 +797,44 @@ fn misplaced_jumps(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `return` 不在方法、构造器或 lambda 体里（javac: return outside method）。
+/// 实例/静态初始化块、字段初值里的匿名类初始化块都直接落在类体里，要报错；
+/// 局部类的方法和 lambda 各自是边界，里面的 `return` 是合法的。
+fn misplaced_returns(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for ret in node
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::RETURN_STMT)
+    {
+        let mut in_callable = false;
+        for ancestor in ret.ancestors().skip(1) {
+            match ancestor.kind() {
+                SyntaxKind::METHOD_DECL
+                | SyntaxKind::CONSTRUCTOR_DECL
+                | SyntaxKind::LAMBDA_EXPR => {
+                    in_callable = true;
+                    break;
+                }
+                // 类体/文件是边界：越过它还没找到方法、构造器或 lambda，
+                // 说明 `return` 直接写在初始化块或字段初值里
+                SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT => break,
+                _ => {}
+            }
+        }
+        if in_callable {
+            continue;
+        }
+        out.push(error(
+            ret.text_range(),
+            DiagnosticCode::MisplacedReturn,
+            base_db::trs!(
+                "`return` 不在方法、构造器或 lambda 里",
+                "`return` outside method, constructor or lambda"
+            )
+            .to_owned(),
+        ));
+    }
+}
+
 /// 同一个 switch 里重复的常量标签（字面量、枚举常量、`default`）。
 fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     for block in node
@@ -1062,7 +1100,9 @@ fn return_values(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     None => continue,
                 }
             }
-            SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::INITIALIZER_BLOCK => false,
+            // 初始化块不是方法：里面的 `return`（带不带值）都由 `misplaced_returns`
+            // 统一报 `return outside method`，不在这里当成"方法没有返回类型"误报
+            SyntaxKind::CONSTRUCTOR_DECL => false,
             _ => continue,
         };
         for ret in own_returns(&node) {
@@ -4183,6 +4223,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
         misplaced_jumps(&node, out);
+        misplaced_returns(&node, out);
         duplicate_case_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
