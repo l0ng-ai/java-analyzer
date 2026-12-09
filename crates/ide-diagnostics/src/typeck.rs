@@ -193,7 +193,10 @@ fn final_assignments(
             n.ancestors().find(|a| {
                 matches!(
                     a.kind(),
-                    SyntaxKind::VARIABLE_DECLARATOR | SyntaxKind::PARAM | SyntaxKind::RESOURCE
+                    SyntaxKind::VARIABLE_DECLARATOR
+                        | SyntaxKind::PARAM
+                        | SyntaxKind::RESOURCE
+                        | SyntaxKind::TYPE_PATTERN
                 )
             })
         }) else {
@@ -207,6 +210,9 @@ fn final_assignments(
                 has_final(&declarator) || is_lombok_val(db, &declarator),
                 true,
             ),
+            // 模式变量（`o instanceof final String s`）：只有显式写了 final 才不能赋值；
+            // 匹配成功引入变量时它已经有一个值，所以任何赋值都非法
+            SyntaxKind::TYPE_PATTERN => (has_final(&declarator), true),
             _ => {
                 let has_initializer = ast::VariableDeclarator::cast(declarator.clone())
                     .is_some_and(|d| d.initializer().is_some());

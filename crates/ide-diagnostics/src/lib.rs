@@ -3896,6 +3896,71 @@ class Main {
     }
 
     #[test]
+    fn final_pattern_variable_assignments_are_reported() {
+        let diags = check(
+            r#"
+class Main {
+    void plain(Object o) {
+        if (o instanceof final String s) { s = "a"; }
+    }
+    void compound(Object o) {
+        if (o instanceof final String s) { s += "b"; }
+    }
+    void increment(Object o) {
+        if (o instanceof final Integer n) { n++; }
+    }
+    void decrement(Object o) {
+        if (o instanceof final Integer n) { --n; }
+    }
+    void switchCase(Object o) {
+        switch (o) {
+            case final String s -> s = "a";
+            default -> {}
+        }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 赋值、+=、++、--、switch case 都算给 final 模式变量赋值，范围落在变量名上
+        assert_eq!(assigns, ["s", "s", "n", "n", "s"], "{diags:?}");
+    }
+
+    #[test]
+    fn non_final_pattern_variable_and_final_local() {
+        let diags = check(
+            r#"
+class Main {
+    void nonFinalInstanceof(Object o) {
+        if (o instanceof String s) { s = "a"; }
+    }
+    void nonFinalSwitch(Object o) {
+        switch (o) {
+            case String s -> s = "a";
+            default -> {}
+        }
+    }
+    void finalLocal() {
+        final String t = "a";
+        t = "b";
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 非 final 模式变量可以赋值；final 局部变量依旧要报
+        assert_eq!(assigns, ["t"], "{diags:?}");
+    }
+
+    #[test]
     fn unchecked_conversions_calls_and_casts() {
         let diags = check(
             r#"
