@@ -45,6 +45,24 @@ fn in_switch_expr(node: &SyntaxNode) -> bool {
     innermost_owner(node).is_some_and(|o| o.kind() == SyntaxKind::SWITCH_EXPR)
 }
 
+/// `return` 外面有方法、构造器或 lambda。没有时 javac 只报 `return outside method`（`misplaced_returns`）。
+fn in_callable(node: &SyntaxNode) -> bool {
+    node.ancestors()
+        .skip(1)
+        .take_while(|a| {
+            !matches!(
+                a.kind(),
+                SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT
+            )
+        })
+        .any(|a| {
+            matches!(
+                a.kind(),
+                SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::LAMBDA_EXPR
+            )
+        })
+}
+
 pub(crate) fn switch_rules(
     db: &dyn Db,
     file: SourceFile,
@@ -65,7 +83,7 @@ pub(crate) fn switch_rules(
                 switch_expression(&n, out);
             }
             SyntaxKind::YIELD_STMT => yield_outside(&n, out),
-            SyntaxKind::RETURN_STMT if in_switch_expr(&n) => out.push(error(
+            SyntaxKind::RETURN_STMT if in_switch_expr(&n) && in_callable(&n) => out.push(error(
                 n.text_range(),
                 DiagnosticCode::MisplacedJump,
                 base_db::trs!(

@@ -5485,6 +5485,46 @@ class T {
         );
     }
 
+    /// 初始化块里没有外层方法：javac 只报 `return outside method`，不再叠加跳出 switch 表达式。
+    #[test]
+    fn return_in_switch_expression_outside_method() {
+        let diags = check(
+            r#"
+class R {
+    static {
+        int v = switch (1) {
+            default -> { return; }
+        };
+    }
+    int f(int i) {
+        return switch (i) {
+            default -> { return 1; }
+        };
+    }
+}
+"#,
+        );
+        let mut returns: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::MisplacedReturn | DiagnosticCode::MisplacedJump
+                )
+            })
+            .map(|(code, text)| (code.as_str(), text.as_str()))
+            .collect();
+        returns.sort();
+        assert_eq!(
+            returns,
+            [
+                ("misplaced-jump", "return 1;"),
+                ("misplaced-return", "return;")
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// switch 表达式、箭头标签和 `yield` 从 Java 14 开始才有：之前的语言级别不按它们的规则报错。
     #[test]
     fn switch_rules_need_java_14() {
