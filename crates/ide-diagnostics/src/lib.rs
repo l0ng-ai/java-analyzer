@@ -195,6 +195,8 @@ pub enum DiagnosticCode {
     DuplicateLabel,
     /// `this(...)` / `super(...)` 在构造器里重复出现
     RedundantConstructorCall,
+    /// 显式构造器调用不在构造器体里
+    MisplacedConstructorCall,
     EmptyBlock,
     EmptyStatementBody,
     UnresolvedConfigProperty,
@@ -327,6 +329,7 @@ impl DiagnosticCode {
             DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
             DiagnosticCode::DuplicateLabel => "duplicate-label",
             DiagnosticCode::RedundantConstructorCall => "redundant-constructor-call",
+            DiagnosticCode::MisplacedConstructorCall => "misplaced-constructor-call",
             DiagnosticCode::EmptyBlock => "empty-block",
             DiagnosticCode::EmptyStatementBody => "empty-statement-body",
             DiagnosticCode::UnresolvedConfigProperty => "unresolved-config-property",
@@ -4384,6 +4387,101 @@ class Duplicate { Item item; Object value; java.lang.String text; }
                 )
             }),
             "{errors:#?}"
+        );
+    }
+
+    /// 显式构造器调用不在构造器体里：方法、构造器里的 lambda、初始化块、匿名类初始化块
+    /// 和局部/匿名类的方法里都报。
+    #[test]
+    fn misplaced_constructor_calls() {
+        let diags = check(
+            r#"
+class Main {
+    Main() {}
+    Main(int x) {}
+
+    void thisInMethod() { this(); }
+    void superInMethod() { super(); }
+
+    Main(String s) {
+        Runnable r = () -> this();
+    }
+
+    { this(); }
+
+    void anon() {
+        Runnable r = new Runnable() {
+            { super(); }
+            public void run() { this(); }
+        };
+    }
+
+    void local() {
+        class Local {
+            void m() { this(); }
+        }
+        new Local();
+    }
+}
+"#,
+        );
+        let misplaced: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::MisplacedConstructorCall)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            misplaced,
+            ["this()", "super()", "this()", "this()", "super()", "this()", "this()"],
+            "{diags:?}"
+        );
+    }
+
+    /// 构造器里的显式调用、灵活构造器体里语句之后的 `super()`、局部/匿名类相关场景都不报。
+    #[test]
+    fn legal_constructor_calls_are_clean() {
+        let diags = check(
+            r#"
+class Main {
+    Main() { this(1); }
+    Main(int x) { super(); }
+
+    Main(String s) {
+        int n = 1;
+        super();
+    }
+
+    void localClass() {
+        class Local {
+            Local() { this(1); }
+            Local(int x) {}
+        }
+        new Local();
+    }
+
+    Main(double d) {
+        super();
+        Object o = new Object() {
+            void g() {}
+        };
+    }
+
+    Main(char c) {
+        super();
+        class Local {
+            Local() { this(1); }
+            Local(int x) {}
+        }
+        new Local();
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::MisplacedConstructorCall),
+            "{diags:?}"
         );
     }
 

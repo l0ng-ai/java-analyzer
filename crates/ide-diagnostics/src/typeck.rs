@@ -1696,6 +1696,46 @@ fn misplaced_returns(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// 显式构造器调用 `this(...)` / `super(...)` 只能直接出现在构造器体里（JLS 8.8.7.1）。
+/// 从调用往上找最近的声明/体边界：先碰到 `CONSTRUCTOR_DECL` 才合法，先碰到方法、lambda、
+/// 初始化块、类体或编译单元都说明它落在了别处。lambda 或局部/匿名类体是边界，但局部类
+/// 自己的构造器里的调用合法（先碰到它自己的 `CONSTRUCTOR_DECL`）。
+/// 不检查是不是第一条语句：JDK 25（JEP 513）允许 `super(...)` 前有别的语句。
+fn misplaced_constructor_calls(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for call in node
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+    {
+        let in_constructor = call
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| {
+                matches!(
+                    ancestor.kind(),
+                    SyntaxKind::CONSTRUCTOR_DECL
+                        | SyntaxKind::METHOD_DECL
+                        | SyntaxKind::LAMBDA_EXPR
+                        | SyntaxKind::INITIALIZER_BLOCK
+                        | SyntaxKind::CLASS_BODY
+                        | SyntaxKind::COMPILATION_UNIT
+                )
+            })
+            .is_some_and(|ancestor| ancestor.kind() == SyntaxKind::CONSTRUCTOR_DECL);
+        if in_constructor {
+            continue;
+        }
+        out.push(error(
+            call.text_range(),
+            DiagnosticCode::MisplacedConstructorCall,
+            base_db::trs!(
+                "显式构造器调用只能出现在构造器体里",
+                "explicit constructor invocation may only appear within a constructor body"
+            )
+            .to_owned(),
+        ));
+    }
+}
+
 /// 同一个 switch 里重复的常量标签（字面量、枚举常量、`default`）。
 fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     for block in node
@@ -5315,6 +5355,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         abstract_instantiations(db, &node, &result, out);
         misplaced_jumps(&node, out);
         misplaced_returns(&node, out);
+        misplaced_constructor_calls(&node, out);
         crate::switch_rules::switch_rules(db, file, &node, out);
         duplicate_case_labels(&node, out);
         duplicate_labels(&node, out);

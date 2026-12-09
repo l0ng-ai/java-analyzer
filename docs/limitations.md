@@ -12,6 +12,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   fields read inside lambdas and local / anonymous classes are not checked.
 - **Generic inference**: type parameters that cannot be inferred stay unknown (no error, but some
   completions may be missing).
+- **Explicit constructor invocations** outside a constructor body (in a method, initializer block
+  or lambda, including nested classes) are reported, but a call nested inside a statement of a
+  constructor body (`if (cond) this();`, a `switch` expression arm, a field initializer like
+  `Object o = this();`) is not; javac rejects those with a separate diagnostic.
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
   fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
   cover only parameters and return values. For library classes, the checker reads defaults from
