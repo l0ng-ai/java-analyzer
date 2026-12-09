@@ -24,6 +24,14 @@ class Main {
         this(s.length());
     }
 
+    Main(double d) {
+        this.x = 1;
+        Runnable r = () -> {};
+        this(new Object() {
+            public String toString() { return this.getClass().getName() + super.toString(); }
+        }.hashCode());
+    }
+
     void f(Main other) {
         this.x = 1;
         this.x++;

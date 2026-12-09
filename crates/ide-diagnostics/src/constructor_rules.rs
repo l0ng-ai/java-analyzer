@@ -80,6 +80,7 @@ fn constructor_body(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     let Some(first_call) = first_call else {
         return;
     };
+    early_references(node, first_call, out);
     for ret in node.descendants().filter(|n| {
         n.kind() == SyntaxKind::RETURN_STMT
             && n.text_range().end() <= first_call.start()
@@ -94,6 +95,78 @@ fn constructor_body(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             ),
         ));
     }
+}
+
+/// 显式构造器调用和它之前的语句里（lambda 里也算），不带限定的 `this` / `super` 引用了还没构造好的
+/// 对象（javac 的 `cant.ref.before.ctor.called`）。Java 25 允许在调用之前用 `this.x = ...` 给字段
+/// 赋值，不报；只用简单名的字段和方法要解析名字，这里不管。
+fn early_references(node: &SyntaxNode, call: TextRange, out: &mut Vec<Diagnostic>) {
+    for reference in node.descendants().filter(|n| {
+        n.text_range().end() <= call.end()
+            // 显式调用自己的 `this` / `super` 关键字也是这两种节点
+            && n.parent().is_some_and(|p| p.kind() != SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+            && match n.kind() {
+                SyntaxKind::THIS_EXPR => {
+                    ast::ThisExpr::cast(n.clone()).is_some_and(|t| t.qualifier().is_none())
+                }
+                SyntaxKind::SUPER_EXPR => {
+                    ast::SuperExpr::cast(n.clone()).is_some_and(|t| t.qualifier().is_none())
+                }
+                _ => false,
+            }
+    }) {
+        let owner = reference.ancestors().skip(1).find(|a| {
+            matches!(
+                a.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::INITIALIZER_BLOCK
+                    | SyntaxKind::CLASS_BODY
+                    | SyntaxKind::FIELD_DECL
+            )
+        });
+        // 给 `this` 赋值已经在 assignments_to_this 报过
+        if owner.as_ref() != Some(node)
+            || field_assignment(&reference)
+            || out.iter().any(|d| d.range == reference.text_range())
+        {
+            continue;
+        }
+        out.push(error(
+            reference.text_range(),
+            DiagnosticCode::StaticContext,
+            base_db::trs!(
+                "显式构造器调用完成之前不能引用 `this` / `super`",
+                "Cannot reference `this` or `super` before the explicit constructor invocation completes"
+            ),
+        ));
+    }
+}
+
+/// `this.x = ...`（可以套括号）。
+fn field_assignment(this: &SyntaxNode) -> bool {
+    let up = |n: SyntaxNode| {
+        let mut n = n;
+        while let Some(p) = n.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+            n = p;
+        }
+        n
+    };
+    let operand = up(this.clone());
+    let Some(access) = operand.parent().and_then(ast::FieldAccess::cast) else {
+        return false;
+    };
+    if access.receiver().map(|r| r.syntax().clone()) != Some(operand) {
+        return false;
+    }
+    let target = up(access.syntax().clone());
+    target
+        .parent()
+        .and_then(ast::AssignExpr::cast)
+        .is_some_and(|a| {
+            a.lhs().map(|l| l.syntax().clone()) == Some(target.clone())
+                && a.op_token().is_some_and(|t| t.kind() == SyntaxKind::EQ)
+        })
 }
 
 /// `this = ...`、`this += ...`、`this++`，`this` 可以带限定、套括号。

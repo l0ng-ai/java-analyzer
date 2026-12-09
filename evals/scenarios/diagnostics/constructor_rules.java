@@ -24,6 +24,11 @@ class Main {
         }
     }
 
+    Main(Object o) {
+        System.out.println(/*@early*/this);
+        this(/*@arg*/super.hashCode() > 0);
+    }
+
     void assign(Main other) {
         /*@assign*/this = other;
         (/*@paren*/this) = other;
@@ -49,4 +54,6 @@ class Main {
 //? diag assign-to-final paren
 //? diag assign-to-final qualified
 //? diag misplaced-constructor-call enum
+//? diag static-context early
+//? diag static-context arg
 //? diag exact
