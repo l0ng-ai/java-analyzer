@@ -138,9 +138,9 @@ fn param_site(param: &SyntaxNode) -> Option<AnnotationSite> {
     if list.kind() == SyntaxKind::FOREACH_STMT {
         return AnnotationSite::new(T::LOCAL_VARIABLE | DECL_TYPE_USE, true);
     }
-    // catch 的形参：JLS 算形参，javac 当局部变量，两种都接受
+    // catch 的形参：javac 按 PARAMETER / TYPE_USE 处理，不接受 LOCAL_VARIABLE
     if list.kind() == SyntaxKind::CATCH_CLAUSE {
-        return AnnotationSite::new(T::PARAMETER | T::LOCAL_VARIABLE | DECL_TYPE_USE, true);
+        return AnnotationSite::new(T::PARAMETER | DECL_TYPE_USE, true);
     }
     AnnotationSite::new(T::PARAMETER | DECL_TYPE_USE, true)
 }
@@ -169,6 +169,7 @@ mod tests {
     @Ctor A() {}
     @Void void f(@Param String s) {
         @Local int y = 0;
+        try {} catch (@Catch RuntimeException e) {}
         for (@Each String e : list) {}
         List<@Use String> l;
     }
@@ -204,6 +205,7 @@ mod tests {
             T::LOCAL_VARIABLE | T::TYPE | T::TYPE_USE
         );
         assert_eq!(site("Each").accepts, T::LOCAL_VARIABLE | T::TYPE_USE);
+        assert_eq!(site("Catch").accepts, T::PARAMETER | T::TYPE_USE);
         assert_eq!(
             site("Use"),
             AnnotationSite {

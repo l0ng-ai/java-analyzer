@@ -303,6 +303,8 @@ useful for stack frames, stack trace links and jar browsers.
 { "archive": "/home/u/.m2/.../guava-33.jar", "entry": "com/google/common/collect/ImmutableList.class" }
 // Binary class name
 { "binaryName": "java.util.ArrayList$Itr" }
+// A class file
+{ "archive": "file:///home/u/Desktop/Tool.class" }
 ```
 
 The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be found.
@@ -314,6 +316,10 @@ The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be fou
 - Workspace classes resolve to their source files. An `archive` that names a module's
   output directory, such as `target/classes` or `build/classes/java/main`, selects that
   module's copy of any duplicate class.
+- A class file outside the workspace and the class path, given as a directory `archive`
+  with an `entry` or as the `archive` itself, gets a stub like a library class without
+  sources. Only that file is read, so `binaryName` alone does not find it, and nested
+  classes in other files are left out.
 - Nested, local and anonymous classes map to the outermost source file. The request
   accepts archive entry prefixes for multi-release jars (`META-INF/versions/N/`), jmods
   (`classes/`) and JDK images (the module name).

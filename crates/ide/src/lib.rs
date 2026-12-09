@@ -1052,6 +1052,25 @@ impl Analysis {
         self.with_db(|db| library::class_stub(db, binary_name, container, decompile))
     }
 
+    /// 不在类路径上的 class 文件的桩代码（同 [`Analysis::class_stub`]）：`container` 接在类路径
+    /// 最后，放进一个单独的数据库，工作区的数据库不受影响。
+    pub fn class_stub_outside_class_path(
+        &self,
+        container: Arc<dyn classfile::ClassContainer>,
+        binary_name: &str,
+        decompile: bool,
+    ) -> Cancellable<Option<String>> {
+        let class_path = self.with_db(|db| workspace(db).class_path(db).clone())?;
+        let index = class_path.container_count() as u32;
+        let mut host = AnalysisHost::new();
+        host.apply_change(Change {
+            class_path: Some(Arc::new(class_path.with_container(container))),
+            ..Change::default()
+        });
+        host.analysis()
+            .class_stub(binary_name, Some(index), decompile)
+    }
+
     /// 工作区源码里声明了二进制名为 `binary_name`（`a/b/Outer$Inner`）的类的文件。
     /// 匿名类、局部类（`Outer$1`、`Outer$1Local`）落到外层类所在的文件。
     /// 多个模块里都有这个类时，优先编译输出目录是 `output_dir` 的那个模块里的。
