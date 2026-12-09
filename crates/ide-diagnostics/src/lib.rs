@@ -2451,6 +2451,55 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    /// 允许的直接子类型必须写 final / sealed / non-sealed；non-sealed 要有 sealed 直接父类型；
+    /// 只有 sealed 类型能写 permits；final + sealed、final + non-sealed、sealed + non-sealed
+    /// 都是非法组合。
+    #[test]
+    fn sealed_modifier_rules() {
+        let diags = check(
+            r#"
+class Main {
+    sealed interface Shape permits Final, Sealed, Open, Rec, En, Plain, Abs, Iface, Orphan,
+            OpenPermits, FinalSealed, FinalNonSealed, SealedNonSealed {}
+    final class Final implements Shape {}
+    sealed class Sealed implements Shape permits Leaf {}
+    final class Leaf extends Sealed {}
+    non-sealed class Open implements Shape {}
+    record Rec(int x) implements Shape {}
+    enum En implements Shape { A }
+    class Plain implements Shape {}
+    abstract class Abs implements Shape {}
+    interface Iface extends Shape {}
+    non-sealed class Orphan {}
+    sealed class Base permits OpenPermits {}
+    non-sealed class OpenPermits extends Base permits Free {}
+    class Free extends OpenPermits {}
+    final sealed class FinalSealed {}
+    final non-sealed class FinalNonSealed {}
+    sealed non-sealed class SealedNonSealed {}
+}
+"#,
+        );
+        let sealed: Vec<(&DiagnosticCode, &str)> = diags
+            .iter()
+            .map(|(code, text)| (code, text.as_str()))
+            .collect();
+        assert_eq!(
+            sealed,
+            [
+                (&DiagnosticCode::SealedSubtype, "Plain"),
+                (&DiagnosticCode::SealedSubtype, "Abs"),
+                (&DiagnosticCode::SealedSubtype, "Iface"),
+                (&DiagnosticCode::SealedSubtype, "non-sealed"),
+                (&DiagnosticCode::SealedSubtype, "permits Free"),
+                (&DiagnosticCode::SealedSubtype, "sealed"),
+                (&DiagnosticCode::SealedSubtype, "non-sealed"),
+                (&DiagnosticCode::SealedSubtype, "non-sealed"),
+            ],
+            "{diags:?}"
+        );
+    }
+
     #[test]
     fn reports_syntax_errors() {
         let diags = check("class Main { void f() { int x = ; } }");
