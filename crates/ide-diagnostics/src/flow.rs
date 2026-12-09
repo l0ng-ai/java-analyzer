@@ -9,7 +9,7 @@
 //! 结构时，结论标记为"不确定"，此时不报告缺少 `return`。
 
 use base_db::Db;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     SmolStr, SyntaxKind, SyntaxNode, TextRange,
@@ -21,14 +21,127 @@ struct Flow<'a> {
     out: &'a mut Vec<Diagnostic>,
     /// 遇到了不精确建模的结构
     uncertain: bool,
+    /// 值为布尔的常量字段引用
+    constants: &'a BoolConstants,
 }
 
-fn is_true_literal(expr: Option<ast::Expr>) -> bool {
+/// 值为布尔的常量表达式：`NAME_REF` 的范围 -> 值（`static final boolean` 字段等）。
+pub(crate) type BoolConstants = FxHashMap<TextRange, bool>;
+
+/// 视图里各个体解析到的布尔常量字段。
+pub(crate) fn view_bool_constants(view: &View<'_>) -> BoolConstants {
+    let mut constants = BoolConstants::default();
+    for body in &view.bodies {
+        let result = body.result(view);
+        for (range, resolution) in result.resolutions() {
+            let hir::Resolution::Field(field) = resolution else {
+                continue;
+            };
+            if !hir::field_flags(view.db, *field)
+                .is_some_and(|flags| flags.is_static() && flags.contains(hir::Modifiers::FINAL))
+            {
+                continue;
+            }
+            if let Some(hir::Constant::Bool(value)) = hir::field_constant(view.db, *field) {
+                constants.insert(range, value);
+            }
+        }
+    }
+    constants
+}
+
+/// 保守的布尔常量求值：只在能确定时返回 `Some`。
+///
+/// 支持 `true` / `false` 字面量、值为布尔的常量字段引用、`!`、两边的常量都已知的
+/// `&&` / `||`、两边是同一种常量写法的 `==` / `!=`（`1 == 1`、`FLAG == FLAG`）和括号。
+/// 其它表达式一律当作不确定。
+fn constant_bool(expr: Option<ast::Expr>, constants: &BoolConstants) -> Option<bool> {
+    let expr = strip_parens(expr?);
     match expr {
-        Some(ast::Expr::Literal(literal)) => literal.kind() == Some(SyntaxKind::TRUE_KW),
-        Some(ast::Expr::ParenExpr(paren)) => is_true_literal(paren.expr()),
+        ast::Expr::Literal(literal) => match literal.kind()? {
+            SyntaxKind::TRUE_KW => Some(true),
+            SyntaxKind::FALSE_KW => Some(false),
+            _ => None,
+        },
+        ast::Expr::NameExpr(name) => name
+            .name_ref()
+            .and_then(|name| constants.get(&name.syntax().text_range()).copied()),
+        ast::Expr::FieldAccess(access) => access
+            .name_ref()
+            .and_then(|name| constants.get(&name.syntax().text_range()).copied()),
+        ast::Expr::UnaryExpr(unary) => match unary.op_token()?.kind() {
+            SyntaxKind::BANG => Some(!constant_bool(unary.operand(), constants)?),
+            _ => None,
+        },
+        ast::Expr::BinaryExpr(binary) => {
+            let op = binary.op_kind()?;
+            match op {
+                SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE => {
+                    let lhs = constant_bool(binary.lhs(), constants)?;
+                    let rhs = constant_bool(binary.rhs(), constants)?;
+                    Some(if op == SyntaxKind::AMP_AMP {
+                        lhs && rhs
+                    } else {
+                        lhs || rhs
+                    })
+                }
+                SyntaxKind::EQ_EQ | SyntaxKind::NEQ => {
+                    let equal = match (
+                        constant_bool(binary.lhs(), constants),
+                        constant_bool(binary.rhs(), constants),
+                    ) {
+                        // 两边都是布尔常量：直接比较
+                        (Some(lhs), Some(rhs)) => lhs == rhs,
+                        // 非布尔的常量写法（`1 == 1`）：只在两边相同时认为相等
+                        _ if same_constant_form(binary.lhs()?, binary.rhs()?, constants) => true,
+                        _ => return None,
+                    };
+                    Some(if op == SyntaxKind::EQ_EQ {
+                        equal
+                    } else {
+                        !equal
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 两个表达式是不是同一种不会变的常量写法。只认基本字面量和已知的布尔常量，避免把
+/// `NaN == NaN` 之类不成立的比较当成相等。
+fn same_constant_form(lhs: ast::Expr, rhs: ast::Expr, constants: &BoolConstants) -> bool {
+    let lhs = strip_parens(lhs);
+    let rhs = strip_parens(rhs);
+    if lhs.syntax().text() != rhs.syntax().text() {
+        return false;
+    }
+    match lhs {
+        ast::Expr::Literal(literal) => matches!(
+            literal.kind(),
+            Some(
+                SyntaxKind::TRUE_KW
+                    | SyntaxKind::FALSE_KW
+                    | SyntaxKind::INT_LITERAL
+                    | SyntaxKind::LONG_LITERAL
+                    | SyntaxKind::FLOAT_LITERAL
+                    | SyntaxKind::DOUBLE_LITERAL
+                    | SyntaxKind::CHAR_LITERAL
+            )
+        ),
+        ast::Expr::NameExpr(name) => name
+            .name_ref()
+            .is_some_and(|name| constants.contains_key(&name.syntax().text_range())),
+        ast::Expr::FieldAccess(access) => access
+            .name_ref()
+            .is_some_and(|name| constants.contains_key(&name.syntax().text_range())),
         _ => false,
     }
+}
+
+fn is_constant_true(expr: Option<ast::Expr>, constants: &BoolConstants) -> bool {
+    constant_bool(expr, constants) == Some(true)
 }
 
 const LOOPS: &[SyntaxKind] = &[
@@ -83,9 +196,11 @@ fn own_labels(stmt: &SyntaxNode) -> Vec<SmolStr> {
 /// 结构时为 `None`。
 pub(crate) fn block_completes(block: &ast::Block) -> Option<bool> {
     let mut scratch = Vec::new();
+    let constants = BoolConstants::default();
     let mut flow = Flow {
         out: &mut scratch,
         uncertain: false,
+        constants: &constants,
     };
     match flow.block(block) {
         false => Some(false),
@@ -237,7 +352,7 @@ impl Flow<'_> {
                     .as_ref()
                     .is_some_and(|b| self.jumps_to(b.syntax(), &labels, false, false));
                 self.opt_stmt(body);
-                !is_true_literal(while_stmt.condition()) || breaks
+                !is_constant_true(while_stmt.condition(), self.constants) || breaks
             }
             ast::Stmt::DoWhileStmt(do_while) => {
                 let body = do_while.body();
@@ -250,7 +365,9 @@ impl Flow<'_> {
                     .is_some_and(|b| self.jumps_to(b.syntax(), &labels, true, false));
                 let body_completes = self.opt_stmt(body);
                 let reaches_condition = body_completes || continues;
-                breaks || (reaches_condition && !is_true_literal(do_while.condition()))
+                breaks
+                    || (reaches_condition
+                        && !is_constant_true(do_while.condition(), self.constants))
             }
             ast::Stmt::ForStmt(for_stmt) => {
                 let body = for_stmt.body();
@@ -261,7 +378,7 @@ impl Flow<'_> {
                 self.opt_stmt(body);
                 let endless = match for_stmt.condition() {
                     None => true,
-                    condition => is_true_literal(condition),
+                    condition => is_constant_true(condition, self.constants),
                 };
                 !endless || breaks
             }
@@ -343,7 +460,7 @@ fn first_line_range(node: &SyntaxNode) -> TextRange {
     }
 }
 
-fn check_callable(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+fn check_callable(node: &SyntaxNode, constants: &BoolConstants, out: &mut Vec<Diagnostic>) {
     let (body, needs_value, name_range) = if let Some(method) = ast::MethodDecl::cast(node.clone())
     {
         let returns_value = method
@@ -366,6 +483,7 @@ fn check_callable(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     let mut flow = Flow {
         out,
         uncertain: false,
+        constants,
     };
     let completes = flow.block(&body);
     if completes && needs_value && !flow.uncertain {
@@ -385,7 +503,11 @@ fn check_callable(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
 }
 
 /// 不可达语句与缺少 `return`。调用方要保证文件没有语法错误。
-pub(crate) fn flow_diagnostics(nodes: impl Iterator<Item = SyntaxNode>, out: &mut Vec<Diagnostic>) {
+pub(crate) fn flow_diagnostics(
+    nodes: impl Iterator<Item = SyntaxNode>,
+    constants: &BoolConstants,
+    out: &mut Vec<Diagnostic>,
+) {
     for node in nodes {
         if matches!(
             node.kind(),
@@ -394,7 +516,7 @@ pub(crate) fn flow_diagnostics(nodes: impl Iterator<Item = SyntaxNode>, out: &mu
                 | SyntaxKind::LAMBDA_EXPR
                 | SyntaxKind::INITIALIZER_BLOCK
         ) {
-            check_callable(&node, out);
+            check_callable(&node, constants, out);
         }
     }
 }
@@ -437,6 +559,8 @@ pub(crate) struct DefiniteAssignment<'a> {
     pub(crate) refs: &'a FxHashSet<TextRange>,
     /// 解析到 `static final` 字段的名字引用：`if (FLAG)` 的条件是它时可能是常量
     pub(crate) field_refs: &'a FxHashSet<TextRange>,
+    /// 值为布尔的常量字段引用（循环条件是否为常量 `true`）
+    pub(crate) bool_constants: &'a BoolConstants,
     pub(crate) assigned: bool,
     /// 只有这些名字引用处的读取才记进 `bad_reads`（`None` 表示 `refs` 里的都算）。别的引用处的
     /// 读取照样让变量算作已赋值
@@ -622,7 +746,7 @@ impl DefiniteAssignment<'_> {
                 let Some(while_stmt) = ast::WhileStmt::cast(node.clone()) else {
                     return;
                 };
-                let endless = is_true_literal(while_stmt.condition());
+                let endless = is_constant_true(while_stmt.condition(), self.bool_constants);
                 if let Some(condition) = while_stmt.condition() {
                     self.expr(condition.syntax());
                 }
@@ -651,7 +775,7 @@ impl DefiniteAssignment<'_> {
                 }
                 let endless = match for_stmt.condition() {
                     None => true,
-                    condition => is_true_literal(condition),
+                    condition => is_constant_true(condition, self.bool_constants),
                 };
                 if let Some(condition) = for_stmt.condition() {
                     self.expr(condition.syntax());
@@ -821,15 +945,22 @@ fn uninitialized_reads(
     result: &hir::InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let field_refs: FxHashSet<TextRange> = result
-        .resolutions()
-        .filter(|(_, resolution)| match resolution {
-            hir::Resolution::Field(field) => hir::field_flags(db, *field)
-                .is_some_and(|flags| flags.is_static() && flags.contains(hir::Modifiers::FINAL)),
-            _ => false,
-        })
-        .map(|(range, _)| range)
-        .collect();
+    let mut field_refs = FxHashSet::default();
+    let mut bool_constants = BoolConstants::default();
+    for (range, resolution) in result.resolutions() {
+        let hir::Resolution::Field(field) = resolution else {
+            continue;
+        };
+        if !hir::field_flags(db, *field)
+            .is_some_and(|flags| flags.is_static() && flags.contains(hir::Modifiers::FINAL))
+        {
+            continue;
+        }
+        field_refs.insert(range);
+        if let Some(hir::Constant::Bool(value)) = hir::field_constant(db, *field) {
+            bool_constants.insert(range, value);
+        }
+    }
     for (idx, local) in result.locals().iter().enumerate() {
         if local.kind != hir::LocalKind::Local
             || !body.text_range().contains_range(local.decl_range)
@@ -870,6 +1001,7 @@ fn uninitialized_reads(
         let mut analysis = DefiniteAssignment {
             refs: &refs,
             field_refs: &field_refs,
+            bool_constants: &bool_constants,
             assigned: false,
             reportable: None,
             bad_reads: Vec::new(),
@@ -1041,7 +1173,11 @@ mod tests {
         let parse = ast::CompilationUnit::parse(text);
         assert!(parse.errors().is_empty(), "{:?}", parse.errors());
         let mut out = Vec::new();
-        flow_diagnostics(parse.syntax_node().descendants(), &mut out);
+        flow_diagnostics(
+            parse.syntax_node().descendants(),
+            &BoolConstants::default(),
+            &mut out,
+        );
         out.into_iter()
             .map(|d| {
                 (

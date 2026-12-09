@@ -1144,10 +1144,9 @@ pub fn missing_returns(db: &dyn Db, file: SourceFile) -> Vec<TextRange> {
         return Vec::new();
     }
     let mut res = Vec::new();
-    flow::flow_diagnostics(
-        base_db::parse(db, file).syntax_node().descendants(),
-        &mut res,
-    );
+    let view = View::file(db, file);
+    let constants = flow::view_bool_constants(&view);
+    flow::flow_diagnostics(view.nodes(), &constants, &mut res);
     res.into_iter()
         .filter(|d| d.code == DiagnosticCode::MissingReturn)
         .map(|d| d.range)
@@ -1708,7 +1707,8 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
-        flow::flow_diagnostics(view.nodes(), out)
+        let constants = flow::view_bool_constants(view);
+        flow::flow_diagnostics(view.nodes(), &constants, out)
     });
     timing::timed("flow::expression_inspections", || {
         flow::expression_inspections(view, out)
