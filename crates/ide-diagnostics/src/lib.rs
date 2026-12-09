@@ -4103,4 +4103,37 @@ class Sub extends Main {
             .collect();
         assert_eq!(clashes, ["f", "g", "h", "k"], "{diags:?}");
     }
+
+    /// 静态上下文里 `new` 非静态的成员类需要一个外层实例；静态成员类、局部类、
+    /// `outer.new Inner()` 和实例上下文都不报。
+    #[test]
+    fn inner_class_instantiation_needs_an_enclosing_instance() {
+        let diags = check(
+            r#"
+class Main {
+    class Inner {}
+    static class Nested {}
+
+    static Inner inStaticMethod() { return new Inner(); }
+    static Nested staticNested() { return new Nested(); }
+    Inner inInstanceMethod() { return new Inner(); }
+    void qualified(Main main) { main.new Inner(); }
+    static void locals() {
+        class Local {}
+        new Local();
+        class InStatic {
+            Inner nested() { return new Inner(); }
+        }
+        new InStatic().nested();
+    }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["Inner", "Inner"], "{diags:?}");
+    }
 }

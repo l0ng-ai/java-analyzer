@@ -568,6 +568,50 @@ fn static_context(
     }
 }
 
+/// 静态上下文里 `new` 非静态的成员类（内部类）：创建它需要一个外层类实例。
+fn inner_class_instantiation(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    for new in node.descendants().filter_map(ast::NewExpr::cast) {
+        // `outer.new Inner()` 自带外层实例
+        if new.qualifier().is_some() {
+            continue;
+        }
+        let Some(Ty::Class(class, _)) = result.type_of(new.syntax().text_range()) else {
+            continue;
+        };
+        let Some(data) = class_header(db, *class) else {
+            continue;
+        };
+        // 静态成员类、局部类和匿名类都不需要外层实例
+        if data.flags.is_static() || data.flags.contains(Modifiers::LOCAL_CLASS) {
+            continue;
+        }
+        // 子类的实例也能当外层实例（可以从实例方法里 new 继承来的内部类）
+        let Some(outer) = hir::outer_class(db, *class) else {
+            continue;
+        };
+        if instance_available(db, sema, file, new.syntax(), outer, false) != Some(false) {
+            continue;
+        }
+        let name = data.name.clone();
+        out.push(error(
+            new.ty()
+                .map_or_else(|| new.syntax().text_range(), |ty| ty.syntax().text_range()),
+            DiagnosticCode::StaticContext,
+            base_db::tr!(
+                "不能在静态上下文里创建内部类 `{name}` 的实例：没有外层类实例",
+                "Cannot instantiate inner class `{name}` from a static context: no enclosing instance",
+            ),
+        ));
+    }
+}
+
 /// `new` 一个抽象类或接口（不带类体）。
 fn abstract_instantiations(
     db: &dyn Db,
@@ -3677,6 +3721,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         final_assignments(db, sema, file, &node, &result, out);
         member_access(db, sema, file, &node, &result, out);
         static_context(db, sema, file, &node, &result, out);
+        inner_class_instantiation(db, sema, file, &node, &result, out);
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
         misplaced_jumps(&node, out);
