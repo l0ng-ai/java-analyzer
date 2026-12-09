@@ -24,20 +24,33 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Refactorings** have dialog requests for extract interface, change signature, pull up, push
   down and move. Pull up moves the members a method uses up with it; push down only targets direct
   source subclasses and refuses abstract methods. Move covers files to a package, types into a
-  class or a new file, and static members into a class. It refuses generic destination types and
-  synchronized static methods. The Move dialog refuses fully-qualified references to a moved
-  file's types, package-private types used from other files and uses from other files when moving
-  into the default package; `workspace/willRenameFiles` applies the same package and import
-  rewrites without those checks, because the client moves the file regardless. A new file name
-  must be a valid Java identifier and must not collide with a type or file; a public type or a
-  type with external references must keep its own file name. The dialog reports uses it cannot
-  rewrite as warnings.
+  class or a new file, static members into a class, and instance methods to a field or parameter
+  of the declaring class. It refuses generic destination types and synchronized static methods;
+  instance methods additionally refuse generic declaring classes, generic or non-source targets,
+  constructors, abstract / native / synchronized methods, recursive and overriding methods,
+  qualified `this` / `super`, and fields with more than one declarator; only non-generic
+  class-typed fields (one declarator) and parameters are offered as destinations. An instance
+  method is also refused when the body reassigns or compares the destination, when it reads a
+  member of the declaring class that the destination cannot access (private, package-private
+  across packages, or protected reached through the origin from another package), or when the
+  destination already has a method of the same signature, declared or inherited. The Move
+  dialog refuses fully-qualified references to a moved file's types, package-private types used
+  from other files and uses from other files when moving into the default package;
+  `workspace/willRenameFiles` applies the same package and import rewrites without those checks,
+  because the client moves the file regardless. A new file name must be a valid Java identifier
+  and must not collide with a type or file; a public type or a type with external references must
+  keep its own file name. The dialog reports uses it cannot rewrite as warnings.
   - Moving a type into another class writes its references fully qualified, leaves an unused
     import and the emptied source file (no `DeleteFile`).
   - Moving a file to another package does not check its own uses of package-private members or
     types of the old package.
   - A file that only uses a static import gets an unused import after a move.
   - `Builder::finish` drops overlapping edits silently.
+  - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
+    method reference, an instance that cannot be named) as warnings for a manual update instead
+    of applying a wrong edit.
+  - Moving a type into a class of the default package imports the enclosing type, which Java does
+    not allow; the import then has to be removed by hand.
   Extract interface only creates the new interface in the class's own package. Change signature
   refuses method references that no longer fit and explicit type arguments when the method stays
   generic but its type parameter count changes; adding a checked exception updates the

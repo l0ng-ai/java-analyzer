@@ -5043,3 +5043,50 @@ fn find_usages_without_a_symbol_is_null() {
     assert_eq!(result, Value::Null);
     client.shutdown();
 }
+
+#[test]
+fn move_instance_method_to_a_parameter() {
+    let project = TempProject::new(&[
+        (
+            "src/app/A.java",
+            "package app;\nclass A {\n    int value;\n    int m(B b) { return value + b.other(); }\n}\n",
+        ),
+        (
+            "src/app/B.java",
+            "package app;\nclass B {\n    int other() { return 2; }\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/A.java");
+    let text = std::fs::read_to_string(project.path("src/app/A.java")).unwrap();
+    client.open(&url, &text);
+
+    let info = client.request_raw(
+        "java-analyzer/moveInfo",
+        json!({ "textDocument": { "uri": url }, "position": { "line": 3, "character": 8 } }),
+    );
+    assert_eq!(info["kind"], "instanceMethod");
+    assert_eq!(info["topLevel"], false);
+    assert!(info["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(
+            |destination| destination["kind"] == "parameter" && destination["id"] == "parameter:b"
+        ));
+
+    let result = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 3, "character": 8 },
+            "kind": "instanceMethod",
+            "destination": { "kind": "parameter", "id": "parameter:b", "name": "" },
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("int m(A a)"), "{json}");
+    assert!(json.contains("a.value"), "{json}");
+    client.shutdown();
+}
