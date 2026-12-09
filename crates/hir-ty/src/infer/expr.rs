@@ -2824,9 +2824,18 @@ impl InferCtx<'_> {
             );
         // `<null>` 不是"简单类型"，但 `null + null`、`1 <= null` 之类同样能确定地判错，
         // 而 `null + "a"`、`null == null` 由 `binary_operands_ok` 照常放过
+        // `==` / `!=` 两边都是引用类型、至少有一个是数组：数组不是"简单类型"，单独按
+        // 引用类型的可比较性（JLS 15.21.3）判断。含基本类型的一侧仍走上面的 primitive_ref，
+        // 数组和基本类型的比较保持原来的行为（不在这里下结论）。
+        let array_ref_eq = matches!(op.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+            && (matches!(lhs, Ty::Array(_)) || matches!(rhs, Ty::Array(_)))
+            && !lhs.is_primitive()
+            && !rhs.is_primitive();
         let operands_known = if primitive_ref {
             self.eq_operand_is_certain(lhs, expr.lhs())
                 && self.eq_operand_is_certain(rhs, expr.rhs())
+        } else if array_ref_eq {
+            self.eq_array_operand_is_certain(lhs) && self.eq_array_operand_is_certain(rhs)
         } else {
             (self.is_simple_ty(lhs) || matches!(lhs, Ty::Null))
                 && (self.is_simple_ty(rhs) || matches!(rhs, Ty::Null))
@@ -2861,6 +2870,16 @@ impl InferCtx<'_> {
         !ty.contains_unknown()
             && self.hierarchy_is_reliable(*class)
             && expr.is_some_and(|e| self.type_is_certain(&e))
+    }
+
+    /// `==` / `!=` 涉及数组时，操作数是否确定到可以判断引用类型的可比较性。
+    /// 数组按元素递归，元素和另一侧都必须是"简单类型"（基本类型或非泛型类）；
+    /// null、未知、类型变量、通配符、交叉类型和参数化类型都不下结论，避免误报。
+    fn eq_array_operand_is_certain(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array(elem) => self.eq_array_operand_is_certain(elem),
+            _ => self.is_simple_ty(ty),
+        }
     }
 
     /// 两边都是简单类型（或 `<null>`）时，二元运算符能否用在这对操作数上。
@@ -2905,12 +2924,49 @@ impl InferCtx<'_> {
                             None => class_header(db, *class).is_none(),
                         }
                     }
+                    // 数组参与的引用类型比较（`Integer == int[]`）：按 JLS 15.21.3 的可转换性判断
+                    (Ty::Array(..), _) | (_, Ty::Array(..)) => self.eq_ref_comparable(lhs, rhs),
                     _ if is_concrete_class(lhs) && is_concrete_class(rhs) => {
                         is_subtype(db, lhs, rhs) || is_subtype(db, rhs, lhs)
                     }
                     _ => true,
                 }
             }
+            _ => true,
+        }
+    }
+
+    /// `==` / `!=` 两边都是引用类型、至少有一个是数组时，是否可比较（JLS 15.21.3）：
+    /// 两边都不能互相强制转换时返回 `false`（报"不可比较"）。数组只以 Object、
+    /// Cloneable、Serializable 为父类型，类/接口也不能转换成数组，所以只在这三个类型
+    /// （或可转换的数组）时兼容；这里不依赖未知的继承层次，拿不准的组合一律认为可比较。
+    fn eq_ref_comparable(&self, a: &Ty, b: &Ty) -> bool {
+        let db = self.db;
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            // 两个数组：按元素类型递归判断
+            (Ty::Array(x), Ty::Array(y)) => self.eq_array_components_comparable(x, y),
+            // 数组和类/接口：复用 is_subtype，它对数组 -> Object / Cloneable /
+            // Serializable 返回 true，其它类/接口都不行；反方向永远不成立
+            (Ty::Array(..), Ty::Class(..)) | (Ty::Class(..), Ty::Array(..)) => {
+                is_subtype(db, a, b) || is_subtype(db, b, a)
+            }
+            _ => true,
+        }
+    }
+
+    /// 两个数组的元素在 `==` / `!=` 下是否可比较（JLS 10.8 / 15.21.3）。元素是基本类型时
+    /// 只有完全相同才可比较，和引用元素混在一起也不可比较；两个引用元素之间总能互相强制
+    /// 转换（类/接口之间的收窄转换），认为可比较；嵌套数组继续递归。
+    fn eq_array_components_comparable(&self, x: &Ty, y: &Ty) -> bool {
+        if x == y {
+            return true;
+        }
+        match (x, y) {
+            (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
+            (Ty::Array(a), Ty::Array(b)) => self.eq_array_components_comparable(a, b),
             _ => true,
         }
     }

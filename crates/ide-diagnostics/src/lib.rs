@@ -3496,6 +3496,136 @@ class Main {
         );
     }
 
+    /// JLS 15.21.3：数组和引用类型都不能互相强制转换时，`==` / `!=` 要报错。
+    /// 以前数组不是"简单类型"，这类比较直接放过，`Integer == int[]` 漏报。
+    #[test]
+    fn rejects_incomparable_array_reference_equality() {
+        let diags = check(
+            r#"
+class Main {
+    boolean f(Integer i, int[] p, String[] s, long[] l,
+              Object[] oa, int[][] grid, long[][] other, String text) {
+        boolean a = i == p;
+        boolean b = p == i;
+        boolean c = p == s;
+        boolean d = p == l;
+        boolean e = text == p;
+        boolean g = oa == p;
+        boolean h = grid == other;
+        return a | b | c | d | e | g | h;
+    }
+}
+"#,
+        );
+        let bad: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::BadOperand)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                "i == p",
+                "p == i",
+                "p == s",
+                "p == l",
+                "text == p",
+                "oa == p",
+                "grid == other",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 数组和可以互相强制转换的引用类型比较保持干净（不误报）：Object / Cloneable /
+    /// Serializable 是数组的父类型，元素可协变的数组、以及 null 都可以比较。
+    #[test]
+    fn keeps_comparable_array_reference_equality_clean() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.io.Serializable;
+class Main {
+    boolean f(Object o, int[] a, int[] b, Object[] oa, String[] sa,
+              Cloneable c, Serializable ser) {
+        boolean t1 = o == a;
+        boolean t2 = a == o;
+        boolean t3 = a == b;
+        boolean t4 = oa == sa;
+        boolean t5 = sa == o;
+        boolean t6 = c == a;
+        boolean t7 = ser == a;
+        boolean t8 = null == a;
+        boolean t9 = a == null;
+        boolean t10 = null != a;
+        return t1 | t2 | t3 | t4 | t5 | t6 | t7 | t8 | t9 | t10;
+    }
+}
+//- /java/lang/Cloneable.java
+package java.lang;
+public interface Cloneable {}
+//- /java/io/Serializable.java
+package java.io;
+public interface Serializable {}
+"#,
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::BadOperand)
+            .collect();
+        assert!(bad.is_empty(), "{diags:?}");
+    }
+
+    /// 拿不准的操作数不报：类型变量、通配符、参数化 / 原生类型、元素类型未知的数组都不下
+    /// 结论，避免在继承层次不可靠时误报（`<T extends Serializable>` 的 `t == p` javac 也接受）。
+    #[test]
+    fn keeps_uncertain_array_equality_operands_clean() {
+        let diags = check(
+            r#"
+class Main {
+    <T extends java.io.Serializable> boolean f(T t, T[] ts, java.util.List<String> list,
+                                               java.util.List<?> wild, java.util.List raw,
+                                               Missing[] marr, int[] p) {
+        boolean a = t == p;
+        boolean b = ts == p;
+        boolean c = list == p;
+        boolean d = wild == p;
+        boolean e = raw == p;
+        boolean g = marr == p;
+        return a | b | c | d | e | g;
+    }
+}
+"#,
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::BadOperand)
+            .collect();
+        assert!(bad.is_empty(), "{diags:?}");
+    }
+
+    /// 原来就会报的"无关类"比较（`String == Integer`、`Integer == Long`）不受这次改动影响。
+    #[test]
+    fn still_reports_unrelated_class_equality() {
+        let diags = check(
+            r#"
+class Main {
+    boolean f(String s, Integer i, Long l) {
+        boolean a = s == i;
+        boolean b = i == l;
+        return a | b;
+    }
+}
+"#,
+        );
+        let bad: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::BadOperand)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(bad, ["s == i", "i == l"], "{diags:?}");
+    }
+
     #[test]
     fn flow_checks_are_skipped_on_broken_code() {
         let diags = check("class Main { int f() { return 1; int x = ; } }");
