@@ -193,6 +193,8 @@ pub enum DiagnosticCode {
     AnnotationNotApplicable,
     /// 未经检查的转换、调用和强制转换（javac 的 `-Xlint:unchecked`）
     Unchecked,
+    /// 继承关系成环（`class A extends B`，而 `B extends A`）
+    CyclicInheritance,
 }
 
 impl DiagnosticCode {
@@ -301,6 +303,7 @@ impl DiagnosticCode {
             DiagnosticCode::DuplicateCondition => "duplicate-condition",
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
             DiagnosticCode::Unchecked => "unchecked",
+            DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
         }
     }
 }
@@ -3833,5 +3836,43 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(selectors, ["l", "f", "d", "z"], "{diags:?}");
+    }
+
+    /// 循环继承报在环上的每个类上；合法的菱形和多层继承不报。
+    #[test]
+    fn cyclic_inheritance_is_reported() {
+        let diags = check(
+            r#"
+class A extends B {}
+class B extends A {}
+class Self extends Self {}
+interface I extends J {}
+interface J extends I {}
+class C extends D {}
+class D extends C {}
+class Sub extends A {}
+interface Root {}
+interface Left extends Root {}
+interface Right extends Root {}
+class Diamond implements Left, Right {}
+class Middle extends Diamond {}
+class Leaf extends Middle {}
+class Outer {
+    void f() {
+        class Local extends Local {}
+    }
+}
+"#,
+        );
+        let cycles: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::CyclicInheritance)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            cycles,
+            ["A", "B", "Self", "I", "J", "C", "D", "Local"],
+            "{diags:?}"
+        );
     }
 }

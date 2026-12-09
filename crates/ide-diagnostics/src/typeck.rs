@@ -2729,6 +2729,65 @@ pub(crate) fn lombok_involved(db: &dyn Db, class: ClassId) -> bool {
             .is_some_and(|file| hir::file_scope(db, file).imports_lombok())
 }
 
+/// 继承关系成环：沿着已解析的直接父类型能从 `class` 回到它自己。
+///
+/// 只报确定的环：解析不了的父类型不在图里，合法的菱形（两条路径到同一个祖先）也不是环。
+/// `direct_supers` 去掉了指向自身的边（`class A extends A`），所以自继承另外从声明的
+/// `extends` / `implements` 类型检查。
+fn cyclic_inheritance(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    decl: &ast::TypeDecl,
+    class: ClassId,
+    out: &mut Vec<Diagnostic>,
+) {
+    let self_super = decl
+        .syntax()
+        .children()
+        .filter(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::EXTENDS_CLAUSE | SyntaxKind::IMPLEMENTS_CLAUSE
+            )
+        })
+        .flat_map(|clause| clause.children().filter_map(ast::Type::cast))
+        .any(|ty| matches!(sema.resolve_type(file, &ty), Ty::Class(sup, _) if sup == class));
+    if !self_super && !has_super_cycle(db, class) {
+        return;
+    }
+    let Some(name) = decl.name() else {
+        return;
+    };
+    let message = base_db::tr!(
+        "循环继承：`{}`",
+        "cyclic inheritance involving `{}`",
+        name.text()
+    );
+    out.push(error(
+        name.syntax().text_range(),
+        DiagnosticCode::CyclicInheritance,
+        message,
+    ));
+}
+
+/// 沿着已解析的直接父类型能否从 `class` 回到它自己。已见过的类不再展开，
+/// 所以不完整的继承链和合法的菱形都不会被当成环。
+fn has_super_cycle(db: &dyn Db, class: ClassId) -> bool {
+    let mut seen: FxHashSet<ClassId> = FxHashSet::default();
+    seen.insert(class);
+    let mut queue: Vec<ClassId> = hir::direct_supers(db, class).to_vec();
+    while let Some(current) = queue.pop() {
+        if current == class {
+            return true;
+        }
+        if seen.insert(current) {
+            queue.extend(hir::direct_supers(db, current).iter().copied());
+        }
+    }
+    false
+}
+
 /// 父类没有无参构造器时，子类的构造器必须显式调用 `super(...)`：没有声明构造器（默认构造器），
 /// 或者构造器体不以 `this(...)` / `super(...)` 开头，都会隐式调用 `super()`。
 fn implicit_super_calls(
@@ -3048,6 +3107,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 let local = sema.local_class_of_decl(file, &decl);
                 if let (Some(class), Some(name)) = (local, decl.name()) {
                     let range = name.syntax().text_range();
+                    cyclic_inheritance(db, sema, file, &decl, class, out);
                     missing_implementation(db, class, &name.text(), range, out);
                 }
                 continue;
@@ -3066,6 +3126,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     }
                 }
             }
+            cyclic_inheritance(db, sema, file, &decl, class, out);
             implicit_super_calls(db, class, &decl, out);
             // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
             if let Some(name) = node.children().find_map(ast::Name::cast) {
