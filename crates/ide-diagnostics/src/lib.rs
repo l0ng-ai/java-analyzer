@@ -126,6 +126,10 @@ pub enum DiagnosticCode {
     UnreachableCatch,
     /// `final` 字段没有被初值、初始化块或构造器赋值
     UninitializedFinalField,
+    /// 初始化式里读取后面才声明的字段，或者读取正在初始化的字段自己
+    IllegalForwardReference,
+    /// 枚举的构造器、实例初始化里引用它的静态字段（常量变量除外）
+    IllegalEnumStaticReference,
     NullDereference,
     /// 解引用可能为 null 的值（来自 `@Nullable`）
     NullableDereference,
@@ -248,6 +252,8 @@ impl DiagnosticCode {
             DiagnosticCode::ExceptionNeverThrown => "exception-never-thrown",
             DiagnosticCode::UnreachableCatch => "unreachable-catch",
             DiagnosticCode::UninitializedFinalField => "uninitialized-final-field",
+            DiagnosticCode::IllegalForwardReference => "illegal-forward-reference",
+            DiagnosticCode::IllegalEnumStaticReference => "illegal-enum-static-reference",
             DiagnosticCode::NullDereference => "null-dereference",
             DiagnosticCode::NullableDereference => "nullable-dereference",
             DiagnosticCode::NullabilityViolation => "nullability-violation",
@@ -1598,6 +1604,9 @@ fn compute_diagnostics(
             // 注解的 `@Target` 检查看的是声明，整文件做
             timing::timed("annotation_targets::annotation_target_diagnostics", || {
                 annotation_targets::annotation_target_diagnostics(db, file, &mut res)
+            });
+            timing::timed("typeck::initializer_references", || {
+                typeck::initializer_references(&View::file(db, file), &mut res)
             });
         }
         timing::timed("import_diagnostics", || {
