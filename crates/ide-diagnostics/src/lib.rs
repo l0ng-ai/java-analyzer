@@ -203,6 +203,8 @@ pub enum DiagnosticCode {
     Unchecked,
     /// 继承关系成环（`class A extends B`，而 `B extends A`）
     CyclicInheritance,
+    /// 字段初值或初始化块里用简单名引用声明在后面的本类字段（JLS 8.3.3）
+    IllegalForwardReference,
 }
 
 impl DiagnosticCode {
@@ -316,6 +318,7 @@ impl DiagnosticCode {
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
+            DiagnosticCode::IllegalForwardReference => "illegal-forward-reference",
         }
     }
 }
@@ -1591,6 +1594,10 @@ fn compute_diagnostics(
             // 注解的 `@Target` 检查看的是声明，整文件做
             timing::timed("annotation_targets::annotation_target_diagnostics", || {
                 annotation_targets::annotation_target_diagnostics(db, file, &mut res)
+            });
+            // 字段初值和初始化块里的前向引用（JLS 8.3.3）看的是声明在类体里的先后，整文件做
+            timing::timed("typeck::forward_field_references", || {
+                typeck::forward_field_references(db, file, &mut res)
             });
         }
         timing::timed("import_diagnostics", || {
@@ -4175,5 +4182,103 @@ class Outer {
             ["A", "B", "Self", "I", "J", "C", "D", "Local"],
             "{diags:?}"
         );
+    }
+
+    /// 字段初值、数组初值和初始化块里用简单名引用声明在后面的本类字段，javac 报
+    /// `illegal forward reference`（JLS 8.3.3）。
+    #[test]
+    fn illegal_forward_references_are_reported() {
+        let diags = check(
+            r#"
+class T {
+    int x = y;
+    int y = 1;
+}
+class U {
+    static int sx = sy;
+    static int sy = 2;
+}
+class Plus {
+    int x = y + 1;
+    int y = 1;
+}
+class Index {
+    int x = y[0];
+    int[] y = {1};
+}
+class Length {
+    int x = y.length;
+    int[] y = {1};
+}
+class ArrayInit {
+    int[] x = { y, 1 };
+    int y = 1;
+}
+class Block {
+    int x;
+    { x = y; }
+    int y = 1;
+}
+class StaticBlock {
+    static int sx;
+    static { sx = sy; }
+    static int sy = 2;
+}
+"#,
+        );
+        let forwards: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalForwardReference)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            forwards,
+            ["y", "sy", "y", "y", "y", "y", "y", "sy"],
+            "{diags:?}"
+        );
+    }
+
+    /// 限定名、赋值左边、方法体、更早的字段、嵌套类体和 lambda 体都不算前向引用；
+    /// 静态上下文里引用实例字段由 `static-context` 报，这里不重复报。
+    #[test]
+    fn legal_field_references_are_not_forward_references() {
+        let diags = check(
+            r#"
+interface Sup { int get(); }
+class T {
+    int earlier = 1;
+    int a = earlier;
+    int b = this.later;
+    T() { int i = later; }
+    int get() { return later; }
+    static int sa = T.sb;
+    static int sb = 2;
+    static int sc = 3;
+    static int sd = sc;
+    Sup lambda = () -> earlier;
+    Sup lambdaLater = () -> later;
+    class Nested { int n = earlier; }
+    int later = 4;
+}
+class Assign {
+    int x = (y = 1);
+    int y;
+}
+class StaticToInstance {
+    static int a = b;
+    int b = 1;
+}
+class Bodies {
+    int a = new Object() { int i = later; }.i;
+    void f() { class Local { int i = later; } }
+    int later = 1;
+}
+"#,
+        );
+        let forwards: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalForwardReference)
+            .collect();
+        assert!(forwards.is_empty(), "{forwards:?}");
     }
 }

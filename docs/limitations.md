@@ -9,7 +9,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters, generic
   array creation and varargs declarations. Module visibility is checked only for imports in main
   sources of modules with a `module-info.java`, not against automatic modules. Blank `final`
-  fields read inside lambdas and local / anonymous classes are not checked.
+  fields read inside lambdas and local / anonymous classes are not checked. Illegal forward
+  references to fields (JLS 8.3.3) are not reported for uses inside lambda bodies.
 - **Generic inference**: type parameters that cannot be inferred stay unknown (no error, but some
   completions may be missing).
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other

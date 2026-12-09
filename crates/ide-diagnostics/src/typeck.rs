@@ -11,7 +11,8 @@
 //! - 对枚举的 switch 表达式没有覆盖所有常量；
 //! - 泛型类的类型实参不在类型参数的上界之内（`Box<String>`，而 `Box<T extends Number>`）；
 //! - 类型实参是基本类型或个数不对，静态上下文里引用外层类的类型参数；
-//! - 父类没有无参构造器，子类却隐式调用 `super()`。
+//! - 父类没有无参构造器，子类却隐式调用 `super()`；
+//! - 字段初值和初始化块里用简单名引用声明在后面的本类字段（JLS 8.3.3）。
 //!
 //! 和其它语义诊断一样只报确定的：涉及泛型、解析不全的继承链、Lombok 的地方一律跳过。
 
@@ -25,7 +26,7 @@ use hir::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, SyntaxNode, TextRange,
+    SyntaxKind, SyntaxNode, TextRange, WalkEvent,
 };
 
 use crate::{
@@ -4149,6 +4150,166 @@ fn record_declaration_checks(
                 "Return type `{}` of accessor `{name_text}` is incompatible with record component `{name_text}` of type `{}`",
                 ret_ty.display(db),
                 component_ty.display(db),
+            ),
+        ));
+    }
+}
+
+/// 字段初值和初始化块里用简单名引用声明在后面的本类字段（JLS 8.3.3）。
+///
+/// 整个文件上做：声明和引用的先后就是文件里的位置。限定名（`this.y`、`T.y`）、赋值左边
+/// 的名字、方法体、lambda 体和嵌套类体里的引用都不算；静态上下文里引用实例字段由
+/// [`static_context`] 报，这里只在静态性一致（都 static 或都是实例）时报前向引用。
+pub(crate) fn forward_field_references(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
+    let sema = Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    for body in root
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::CLASS_BODY)
+    {
+        forward_references_in_class_body(db, &sema, file, &body, out);
+    }
+}
+
+/// 一个类体里的前向引用。类体对应的类可以是具名类、局部类、匿名类和枚举常量的类体，
+/// 每个类体只看直接声明在它里面的字段和初始化。
+fn forward_references_in_class_body(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(class) = class_of_body_scope(sema, file, body) else {
+        return;
+    };
+    let Some(data) = class_data(db, class) else {
+        return;
+    };
+    // 本类声明的字段：FieldId →（名字的范围，是否 static）。合成成员没有源码位置，
+    // 不在其中；外层类和继承来的字段本来就是别的 FieldId，引用不到这张表上。
+    let mut fields: FxHashMap<hir::FieldId, (TextRange, bool)> = FxHashMap::default();
+    // 声明符的范围 → FieldId：从初始化所在的声明符找到它自己的静态性
+    let mut declarators: FxHashMap<TextRange, hir::FieldId> = FxHashMap::default();
+    for (idx, _) in data.fields.iter().enumerate() {
+        let field = hir::FieldId {
+            class,
+            idx: idx as u32,
+        };
+        let Some(source) = Definition::Field(field).source(db) else {
+            continue;
+        };
+        if source.file != file {
+            continue;
+        }
+        let is_static = field_flags(db, field).is_some_and(|flags| flags.is_static());
+        fields.insert(field, (source.focus_range, is_static));
+        declarators.insert(source.full_range, field);
+    }
+    if fields.is_empty() {
+        return;
+    }
+
+    // 要检查的初始化：字段初值和初始化块，连同各自是不是静态上下文
+    let mut initializers: Vec<(SyntaxNode, bool)> = Vec::new();
+    for field_decl in body.children().filter_map(ast::FieldDecl::cast) {
+        for declarator in field_decl.declarators() {
+            let Some(init) = declarator.initializer() else {
+                continue;
+            };
+            let is_static = declarators
+                .get(&declarator.syntax().text_range())
+                .and_then(|field| fields.get(field))
+                .map(|(_, is_static)| *is_static)
+                .unwrap_or_else(|| has_static_modifier(field_decl.syntax()));
+            initializers.push((init.syntax().clone(), is_static));
+        }
+    }
+    for block in body
+        .children()
+        .filter(|node| node.kind() == SyntaxKind::INITIALIZER_BLOCK)
+    {
+        let is_static = is_static_initializer(&block);
+        initializers.push((block, is_static));
+    }
+    for (init, static_ctx) in initializers {
+        let Some(body_id) = sema.body_of(file, &init) else {
+            continue;
+        };
+        let result = sema.infer(body_id);
+        forward_references_in_init(&result, &init, static_ctx, &fields, out);
+    }
+}
+
+/// 一个初始化（字段初值或初始化块）里的前向引用。
+fn forward_references_in_init(
+    result: &InferenceResult,
+    init: &SyntaxNode,
+    static_ctx: bool,
+    fields: &FxHashMap<hir::FieldId, (TextRange, bool)>,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 先收集赋值左边的名字和要检查的简单名
+    let mut assigned: FxHashSet<TextRange> = FxHashSet::default();
+    let mut uses: Vec<SyntaxNode> = Vec::new();
+    let mut walk = init.preorder();
+    while let Some(event) = walk.next() {
+        let WalkEvent::Enter(node) = event else {
+            continue;
+        };
+        match node.kind() {
+            // 类体是另一个类的作用域：里面的引用由它自己的类体的这次检查处理；lambda 体
+            // 是另一个方法体，这个检查只管字段初值和初始化块本身
+            SyntaxKind::CLASS_BODY | SyntaxKind::LAMBDA_EXPR => {
+                walk.skip_subtree();
+            }
+            SyntaxKind::ASSIGN_EXPR => {
+                // 只有 `=` 的左边不算使用；`+=` 和 `++` 要先读值，照样报
+                if !node
+                    .children_with_tokens()
+                    .any(|element| element.kind() == SyntaxKind::EQ)
+                {
+                    continue;
+                }
+                let Some(target) = node.children().find(|c| ast::Expr::can_cast(c.kind())) else {
+                    continue;
+                };
+                if let Some((name, _)) = referenced_name(&strip_parens(target)) {
+                    assigned.insert(name.text_range());
+                }
+            }
+            SyntaxKind::NAME_EXPR => {
+                if let Some(name) = node.children().find(|c| c.kind() == SyntaxKind::NAME_REF) {
+                    uses.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    for name in uses {
+        let range = name.text_range();
+        if assigned.contains(&range) {
+            continue;
+        }
+        let Some(Resolution::Field(field)) = result.resolution(range) else {
+            continue;
+        };
+        // 不是本类声明的字段（外层类、继承来的）不归这个检查
+        let Some((decl_range, field_static)) = fields.get(field) else {
+            continue;
+        };
+        // 声明在引用之前的不算；静态性不一致的引用也不是前向引用（静态上下文里
+        // 引用实例字段由 `static_context` 报）
+        if decl_range.start() <= range.start() || *field_static != static_ctx {
+            continue;
+        }
+        out.push(error(
+            range,
+            DiagnosticCode::IllegalForwardReference,
+            base_db::tr!(
+                "非法的前向引用：字段 `{}`",
+                "illegal forward reference to field `{}`",
+                name.text()
             ),
         ));
     }
