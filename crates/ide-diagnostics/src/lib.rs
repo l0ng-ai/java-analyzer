@@ -3574,6 +3574,79 @@ class Main {
         );
     }
 
+    /// `catch` 形参不是 `Throwable` 的子类型时 javac 报 `cannot be converted to Throwable`，
+    /// 错误定位在类型上；`String`、`Object` 都要报，子类照旧接受。
+    #[test]
+    fn catch_parameter_that_is_not_throwable_is_reported() {
+        let diags = check(
+            r#"
+class Main {
+    void bad() {
+        try { } catch (String s) { }
+        try { } catch (Object o) { }
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["String", "Object"], "{diags:?}");
+    }
+
+    /// 多重 catch 逐个备选判断：不兼容的那个备选单独报出来，错误定位在该备选的类型上，
+    /// 其它备选和最小上界照旧参与成员查找。
+    #[test]
+    fn catch_union_alternative_that_is_not_throwable_is_reported() {
+        let diags = check(
+            r#"
+class Main {
+    void one() {
+        try { } catch (RuntimeException | String e) { }
+    }
+    void both() {
+        try { } catch (String | Integer e) { }
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["String", "String", "Integer"], "{diags:?}");
+    }
+
+    /// `Throwable` 子类、合法的多重 catch、含类型变量的上界、以及解析不了的类型都不能误报：
+    /// 这些情况下类型未知 / 含类型参数 / 层次结构不可靠，一律放过。
+    #[test]
+    fn catch_parameter_throwable_subtypes_are_accepted() {
+        let diags = check(
+            r#"
+class Main {
+    void io() throws java.io.IOException { }
+    <T extends Throwable> void bounded() {
+        try { } catch (T e) { }
+    }
+    void ok() {
+        try { } catch (Exception e) { }
+        try { io(); } catch (java.io.IOException e) { }
+        try { io(); } catch (RuntimeException | java.io.IOException e) { }
+        try { } catch (UnknownCatch e) { }
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert!(mismatches.is_empty(), "{diags:?}");
+    }
+
     #[test]
     fn reads_of_blank_finals_before_assignment() {
         let diags = check(

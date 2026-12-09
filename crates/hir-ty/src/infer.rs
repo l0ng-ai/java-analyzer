@@ -1636,9 +1636,26 @@ impl<'a> InferCtx<'a> {
         if self.suppress_unresolved || !self.has_target_free_type(expr) {
             return;
         }
-        let Some(throwable) = hir_def::lookup_class(self.db, "java/lang/Throwable") else {
-            return;
-        };
+        if let Some(throwable) = self.not_throwable(ty) {
+            self.diagnostic(
+                expr.syntax().text_range(),
+                InferDiagnosticKind::TypeMismatch {
+                    expected: Ty::class(throwable).display(self.db),
+                    actual: ty.display(self.db),
+                },
+            );
+        }
+    }
+
+    /// 类型确定不是 `Throwable` 的子类型时返回 `java/lang/Throwable` 的类 id（供诊断显示
+    /// 期望类型）。基本类型一定不是；类类型只在类型完全已知、不含类型变量、层次结构可靠时
+    /// 下结论。未知类型、含类型参数、层次结构不可靠，以及没有 JDK（Lombok 生成的成员等）
+    /// 一律放过，避免误报。
+    fn not_throwable(&self, ty: &Ty) -> Option<ClassId> {
+        if self.suppress_unresolved {
+            return None;
+        }
+        let throwable = hir_def::lookup_class(self.db, "java/lang/Throwable")?;
         let wrong = match ty {
             Ty::Primitive(_) => true,
             Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
@@ -1646,9 +1663,16 @@ impl<'a> InferCtx<'a> {
             }),
             _ => false,
         };
-        if wrong {
+        wrong.then_some(throwable)
+    }
+
+    /// `catch` 形参的类型确定不是 `Throwable` 的子类型时报错（`catch (String s)`）。
+    /// javac 把错误定位在类型上，所以按类型的范围上报；范围由调用方给出（单类型，或
+    /// 多重 catch 里某一个不兼容的备选）。
+    fn check_catch_type(&mut self, range: TextRange, ty: &Ty) {
+        if let Some(throwable) = self.not_throwable(ty) {
             self.diagnostic(
-                expr.syntax().text_range(),
+                range,
                 InferDiagnosticKind::TypeMismatch {
                     expected: Ty::class(throwable).display(self.db),
                     actual: ty.display(self.db),
@@ -2041,16 +2065,33 @@ impl<'a> InferCtx<'a> {
                             // 多重 catch 的形参按各备选的最小上界算（成员、可赋值性都由它决定）；
                             // 算不出单个类型（交集）时照旧用第一个备选，它的成员和重载多半也对
                             Some(ast::Type::UnionType(union)) => {
-                                let alternatives: Vec<Ty> =
-                                    union.types().map(|t| self.lower_ty(&t)).collect();
-                                let lub = lub(self.db, &alternatives);
+                                let alternatives: Vec<(ast::Type, Ty)> = union
+                                    .types()
+                                    .map(|t| {
+                                        let ty = self.lower_ty(&t);
+                                        (t, ty)
+                                    })
+                                    .collect();
+                                // 逐个备选检查是不是 Throwable 的子类型：javac 把不兼容的那个
+                                // 备选报出来，其它备选、LUB 的成员查找照旧不受影响
+                                for (t, ty) in &alternatives {
+                                    self.check_catch_type(t.syntax().text_range(), ty);
+                                }
+                                let tys: Vec<Ty> =
+                                    alternatives.into_iter().map(|(_, ty)| ty).collect();
+                                let lub = lub(self.db, &tys);
                                 if lub.is_unknown() || matches!(lub, Ty::Intersection(_)) {
-                                    alternatives.into_iter().next().unwrap_or(Ty::Unknown)
+                                    tys.into_iter().next().unwrap_or(Ty::Unknown)
                                 } else {
                                     lub
                                 }
                             }
-                            Some(t) => self.lower_ty(&t),
+                            Some(t) => {
+                                let ty = self.lower_ty(&t);
+                                // javac 把错误定位在形参类型上
+                                self.check_catch_type(t.syntax().text_range(), &ty);
+                                ty
+                            }
                             None => Ty::Unknown,
                         };
                         if let Some(name) = param.name() {
