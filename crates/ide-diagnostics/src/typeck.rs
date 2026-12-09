@@ -3425,8 +3425,20 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, sema, file) = (view.db, &view.sema, view.file);
     for node in view.nodes() {
         if node.kind() == SyntaxKind::CLASS_BODY {
-            duplicate_fields(&node, out);
             record_declaration_checks(db, sema, file, &node, out);
+            duplicate_declarations(db, sema, file, &node, out);
+            continue;
+        }
+        if node.kind() == SyntaxKind::TYPE_PARAM_LIST {
+            duplicate_type_params(&node, out);
+            continue;
+        }
+        if node.kind() == SyntaxKind::PARAM_LIST
+            && node
+                .parent()
+                .is_some_and(|p| p.kind() == SyntaxKind::RECORD_DECL)
+        {
+            duplicate_record_components(&node, out);
             continue;
         }
         if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
@@ -3549,23 +3561,28 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 missing_implementation(db, class, &name.text(), range, out);
             }
         } else if let Some(method) = ast::MethodDecl::cast(node.clone()) {
-            let in_local_class = node.ancestors().skip(1).any(|a| {
-                matches!(
-                    a.kind(),
-                    SyntaxKind::BLOCK | SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT
-                )
-            });
-            let id = if in_local_class {
-                sema.local_class_method(file, &node)
-            } else {
-                sema.method_of_decl(file, &node)
-            };
+            let id = member_method_id(sema, file, &node);
             if let (Some(id), Some(name)) = (id, method.name()) {
                 let override_range = override_annotation_range(db, sema, file, &method);
                 override_checks(db, id, name.syntax().text_range(), override_range, out);
             }
         }
     }
+}
+
+/// 同一个类体里直接声明的重复成员：字段、方法、成员类型、枚举常量。嵌套类、继承来的
+/// 和合成的成员不算。
+fn duplicate_declarations(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    duplicate_fields(body, out);
+    duplicate_member_types(body, out);
+    duplicate_enum_constants(body, out);
+    duplicate_methods(db, sema, file, body, out);
 }
 
 /// 同一个类体里直接声明的两个同名字段（JLS 8.3）。嵌套类、继承来的和合成的字段不算。
@@ -3707,6 +3724,221 @@ fn record_declaration_checks(
                 component_ty.display(db),
             ),
         ));
+    }
+}
+
+/// 同一个类体里同名的成员类型（JLS 8.5）。字段、方法和类型在不同的名字空间里。
+fn duplicate_member_types(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let owner = body.parent().and_then(ast::TypeDecl::cast);
+    let owner_kind = owner
+        .as_ref()
+        .map(type_decl_kind_label)
+        .unwrap_or(base_db::trs!("类", "class"));
+    let owner_name = owner.as_ref().and_then(|decl| decl.name());
+    for decl in body.children().filter_map(ast::TypeDecl::cast) {
+        let Some(name) = decl.name() else { continue };
+        if !seen.insert(name.text()) {
+            let owner = owner_name.as_ref().map(|n| n.text()).unwrap_or_default();
+            out.push(error(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateVariable,
+                base_db::tr!(
+                    "类型 `{}` 已经在{} `{}` 中定义过",
+                    "Type `{}` is already defined in {} `{}`",
+                    name.text(),
+                    owner_kind,
+                    owner
+                ),
+            ));
+        }
+    }
+}
+
+/// 同一个枚举里同名的常量（JLS 8.9）。
+fn duplicate_enum_constants(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let owner = body
+        .parent()
+        .and_then(ast::TypeDecl::cast)
+        .and_then(|decl| decl.name());
+    for constant in body.children().filter_map(ast::EnumConstant::cast) {
+        let Some(name) = constant.name() else {
+            continue;
+        };
+        if !seen.insert(name.text()) {
+            let owner = owner.as_ref().map(|n| n.text()).unwrap_or_default();
+            out.push(error(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateVariable,
+                base_db::tr!(
+                    "变量 `{}` 已经在枚举 `{}` 中定义过",
+                    "Variable `{}` is already defined in enum `{}`",
+                    name.text(),
+                    owner
+                ),
+            ));
+        }
+    }
+}
+
+/// 同一个类体里签名相同的方法（JLS 8.4.2）：名字相同，形参类型的擦除形式也相同。
+/// 重载（形参类型不同）合法；只比较这个类体里直接声明的，继承来的方法不算。
+fn duplicate_methods(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let mut seen: FxHashSet<(String, Vec<Ty>)> = FxHashSet::default();
+    for method in body.children().filter_map(ast::MethodDecl::cast) {
+        let Some(name) = method.name() else { continue };
+        let Some(id) = member_method_id(sema, file, method.syntax()) else {
+            continue;
+        };
+        let sig = method_sig(db, id);
+        let Some(params) = erased_signature(db, &sig.params) else {
+            continue;
+        };
+        if !seen.insert((name.text().to_string(), params)) {
+            let Some(data) = class_data(db, id.class) else {
+                continue;
+            };
+            out.push(error(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateVariable,
+                base_db::tr!(
+                    "方法 `{}` 已经在{} `{}` 中定义过",
+                    "Method `{}` is already defined in {} `{}`",
+                    name.text(),
+                    class_kind_label(data.kind),
+                    data.name
+                ),
+            ));
+        }
+    }
+}
+
+/// 类体里的方法（含局部类、匿名类和枚举常量类体里的）对应的 `MethodId`。
+fn member_method_id(sema: &Semantics<'_>, file: SourceFile, node: &SyntaxNode) -> Option<MethodId> {
+    let in_local_class = node.ancestors().skip(1).any(|a| {
+        matches!(
+            a.kind(),
+            SyntaxKind::BLOCK | SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT
+        )
+    });
+    if in_local_class {
+        sema.local_class_method(file, node)
+    } else {
+        sema.method_of_decl(file, node)
+    }
+}
+
+/// 同一张类型参数列表里同名的类型参数（JLS 8.1.2、8.4.4）。方法自己的类型参数
+/// 遮蔽类的同名类型参数是合法的，所以只看一张列表之内。
+fn duplicate_type_params(list: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let (kind, owner) = type_param_owner(list);
+    for param in list.children().filter_map(ast::TypeParam::cast) {
+        let Some(name) = param.name() else { continue };
+        if !seen.insert(name.text()) {
+            out.push(error(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateVariable,
+                base_db::tr!(
+                    "类型变量 `{}` 已经在{} `{}` 中定义过",
+                    "Type variable `{}` is already defined in {} `{}`",
+                    name.text(),
+                    kind,
+                    owner
+                ),
+            ));
+        }
+    }
+}
+
+/// 类型参数列表属于哪个声明：种类的本地化名字和声明的名字。
+fn type_param_owner(list: &SyntaxNode) -> (&'static str, String) {
+    let Some(parent) = list.parent() else {
+        return (base_db::trs!("类型", "type"), String::new());
+    };
+    if let Some(decl) = ast::TypeDecl::cast(parent.clone()) {
+        return (
+            type_decl_kind_label(&decl),
+            decl.name()
+                .map(|n| n.text().to_string())
+                .unwrap_or_default(),
+        );
+    }
+    if let Some(method) = ast::MethodDecl::cast(parent.clone()) {
+        return (
+            base_db::trs!("方法", "method"),
+            method
+                .name()
+                .map(|n| n.text().to_string())
+                .unwrap_or_default(),
+        );
+    }
+    if let Some(constructor) = ast::ConstructorDecl::cast(parent) {
+        return (
+            base_db::trs!("构造器", "constructor"),
+            constructor
+                .name()
+                .map(|n| n.text().to_string())
+                .unwrap_or_default(),
+        );
+    }
+    (base_db::trs!("类型", "type"), String::new())
+}
+
+/// 记录声明里同名的组件（JLS 8.10.1）。
+fn duplicate_record_components(list: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let owner = list
+        .parent()
+        .and_then(ast::TypeDecl::cast)
+        .and_then(|decl| decl.name());
+    for param in list.children().filter_map(ast::Param::cast) {
+        let Some(name) = param.name() else { continue };
+        if !seen.insert(name.text()) {
+            let owner = owner.as_ref().map(|n| n.text()).unwrap_or_default();
+            out.push(error(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateVariable,
+                base_db::tr!(
+                    "记录组件 `{}` 已经在记录 `{}` 中定义过",
+                    "Record component `{}` is already defined in record `{}`",
+                    name.text(),
+                    owner
+                ),
+            ));
+        }
+    }
+}
+
+/// 形参类型的擦除形式；有解析不出来的类型时返回 `None`（不比较，免得误报）。
+fn erased_signature(db: &dyn Db, params: &[Ty]) -> Option<Vec<Ty>> {
+    let erased: Vec<Ty> = params.iter().map(|p| p.erasure(db)).collect();
+    (!erased.iter().any(Ty::contains_unknown)).then_some(erased)
+}
+
+fn type_decl_kind_label(decl: &ast::TypeDecl) -> &'static str {
+    match decl {
+        ast::TypeDecl::InterfaceDecl(_) => base_db::trs!("接口", "interface"),
+        ast::TypeDecl::EnumDecl(_) => base_db::trs!("枚举", "enum"),
+        ast::TypeDecl::RecordDecl(_) => base_db::trs!("记录", "record"),
+        _ => base_db::trs!("类", "class"),
+    }
+}
+
+fn class_kind_label(kind: ClassKind) -> &'static str {
+    match kind {
+        ClassKind::Class => base_db::trs!("类", "class"),
+        ClassKind::Interface => base_db::trs!("接口", "interface"),
+        ClassKind::Enum => base_db::trs!("枚举", "enum"),
+        ClassKind::Record => base_db::trs!("记录", "record"),
+        ClassKind::Annotation => base_db::trs!("类", "class"),
     }
 }
 

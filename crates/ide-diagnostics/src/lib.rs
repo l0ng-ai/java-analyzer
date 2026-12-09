@@ -1991,6 +1991,36 @@ record Conflict(int x) { static int x = 1; }
         );
     }
 
+    /// 同一个类体里重复声明的方法、成员类型、类型参数、枚举常量和记录组件，javac 都报
+    /// `already.defined` / name clash；重载（形参类型不同）不算。
+    #[test]
+    fn duplicate_declarations_in_one_class_body() {
+        let diags = check(
+            r#"
+class Main {
+    void f() {}
+    void f() {}
+    void f(int x) {}
+    void f(java.util.List<String> x) {}
+    void f(java.util.List<Integer> x) {}
+    <T, T> void g() {}
+    class B {}
+    interface B {}
+    enum E { A, A }
+    record R(int x, int x) {}
+}
+class Generic<T, T> {}
+"#,
+        );
+        let mut duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        duplicates.sort_unstable();
+        assert_eq!(duplicates, ["A", "B", "T", "T", "f", "f", "x"], "{diags:?}");
+    }
+
     /// `null` 赋给基本类型（不是数组），javac 报 `prob.found.req`：字段和局部变量的初始值、赋值、
     /// `return` 都算；数组、包装类、同一个声明里带 `[]` 的变量照常接受，条件表达式的分支不报。
     #[test]
