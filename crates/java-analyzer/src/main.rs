@@ -10,6 +10,7 @@ mod cli;
 mod config;
 mod global_state;
 mod handlers;
+mod jsp_pages;
 mod library_files;
 mod lsp_ext;
 mod project_classpath;

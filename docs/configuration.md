@@ -31,6 +31,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | `diagnostics.workspace` | Automatic | Enable whole-project errors and warnings via `workspace/diagnostic`. By default this is enabled for workspaces with at most 3,000 source files. |
 | `diagnostics.inspections` | `true` | Enable flow analysis and inspections such as unreachable code, unhandled checked exceptions, string equality with `==` and self-assignment. |
 | `format` | Unset | Object containing [code style](#code-style-with-editorconfig) keys and string, number or boolean values, for example `{ "indent_size": 2, "ij_java_brace_style": "next_line" }`. Import layout comes from `.editorconfig`. |
+| `jsp.enable` | `true`（本分支；设 `false` 关闭） | Analyze the Java inside `.jsp` / `.jspx` / `.jspf` / `.tag` pages: each page is synthesized into one Java unit (the closure's `<%@ page import>`, its `<%! %>` declarations, the scriptlets at their original lines and one statement per `<%= %>` expression), written to `<module>/target/java-analyzer/jsp/` through the VFS, so definition, hover and the other Java requests work inside the page and results point back at the `.jsp`. Navigates and hover only; EL (`${}`) and page validation are not analyzed yet. |
 
 Changes to `jdkHome`, `encoding`, `maven.*` or `gradle.*` trigger a project reimport.
 

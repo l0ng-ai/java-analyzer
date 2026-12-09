@@ -22,6 +22,7 @@ decompiler = { path = "crates/decompiler" }
 project-model = { path = "crates/project-model" }
 hir-def = { path = "crates/hir-def" }
 hir-ty = { path = "crates/hir-ty" }
+jsp = { path = "crates/jsp" }
 hir = { path = "crates/hir" }
 ide-db = { path = "crates/ide-db" }
 ide-completion = { path = "crates/ide-completion" }

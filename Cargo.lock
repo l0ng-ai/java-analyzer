@@ -865,6 +865,7 @@ dependencies = [
  "decompiler",
  "dirs",
  "ide",
+ "jsp",
  "libc",
  "lsp-server",
  "lsp-types",
@@ -891,6 +892,13 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "jsp"
+version = "0.3.19"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
