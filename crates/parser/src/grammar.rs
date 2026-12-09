@@ -217,7 +217,12 @@ fn modifiers(p: &mut Parser<'_>) -> bool {
             // `default:` / `default ->` 是 switch 标签
             DEFAULT_KW if p.nth(1) != T![:] && p.nth(1) != T![->] => p.bump_any(),
             IDENT if p.at(NON_SEALED_KW) => p.bump(NON_SEALED_KW),
-            IDENT if p.at_contextual(SEALED_KW) && can_follow_sealed(p.nth(1)) => p.bump(SEALED_KW),
+            IDENT
+                if p.at_contextual(SEALED_KW)
+                    && (can_follow_sealed(p.nth(1)) || p.nth_at(1, NON_SEALED_KW)) =>
+            {
+                p.bump(SEALED_KW)
+            }
             _ => break,
         }
         any = true;

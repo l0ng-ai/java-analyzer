@@ -53,6 +53,7 @@ class Account {
 | `typedef m -> ...` | Go to type definition. Uses the same target syntax as `def`. |
 | `impl m -> a b` | Go to implementation and expect exactly these targets. |
 | `refs m = a b` | Find references and expect exactly these positions, excluding the declaration. |
+| `usages [all] [declare] m [complete:true\|false] = a[:access[:kind]]...` | Find usages and expect exactly these positions. `all` also searches open dependency sources; `declare` includes the declaration. Each expected marker may pin `access` (`read`, `write`, `readWrite`, `unknown`) and `kind` (`field`, `getter`, `setter`, `builder`, `method`, `type`, `unknown`); `-` skips one. |
 | `beans m toBean = a b?`, `beans m toInjectionPoint = a` | Check exact Spring injection marker targets in the given direction. A `?` suffix denotes a candidate. An empty list expects no marker. |
 | `aop m toAdvice = a b`, `aop m toAdvised = a` | Check exact Spring AOP marker targets in the given direction. An empty list expects no marker. |
 | `hover m ~ "text"`, `hover m !~ "text"` | Hover contains or omits the given text. This can also check a `var`'s inferred type. |

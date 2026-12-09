@@ -122,6 +122,7 @@ impl Client {
             "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
             "java-analyzer/extractInterface",
+            "java-analyzer/findUsages",
         ] {
             assert_eq!(result["capabilities"]["experimental"][method], true);
         }
@@ -1926,6 +1927,97 @@ fn opening_an_unmodified_file_publishes_its_diagnostics() {
         "{pushed}"
     );
     client.shutdown();
+}
+
+#[test]
+fn class_file_off_the_class_path_opens_the_same_stub_as_a_library_class() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\n";
+    let tool = class_bytes_with_static_method("com/example/Tool", "id", "()I");
+    // 同一个类放在类路径上没有源码包的 jar 里
+    let on_class_path = TempProject::new(&[
+        (
+            "java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/tool.jar\"]\n",
+        ),
+        ("app/src/app/Main.java", "package app;\nclass Main {}\n"),
+    ]);
+    write_jar(
+        &on_class_path.path("lib/tool.jar"),
+        &[("com/example/Tool.class", tool.clone())],
+    );
+    let mut client = Client::start_with_options(
+        &on_class_path.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let library = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "com.example.Tool" }),
+    );
+    client.shutdown();
+    let text_of = |result: &Value| -> String {
+        let uri: Url = serde_json::from_value(result["uri"].clone())
+            .unwrap_or_else(|_| panic!("expected a uri: {result}"));
+        std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap()
+    };
+    let library = text_of(&library);
+
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", "package app;\nclass Main {}\n"),
+    ]);
+    // 工程之外的文件夹，例如桌面
+    let outside = TempProject::new(&[("notes.txt", "")]);
+    std::fs::create_dir_all(outside.path("com/example")).unwrap();
+    std::fs::create_dir_all(outside.path("app")).unwrap();
+    std::fs::write(outside.path("Server.class"), class_bytes("Server")).unwrap();
+    std::fs::write(outside.path("com/example/Tool.class"), &tool).unwrap();
+    std::fs::write(outside.path("Copy.class"), &tool).unwrap();
+    std::fs::write(outside.path("app/Main.class"), class_bytes("app/Main")).unwrap();
+    std::fs::write(outside.path("Odd.class"), class_bytes("../../Odd")).unwrap();
+    std::fs::write(
+        outside.path("com/example/Tool$Part.class"),
+        class_bytes("com/example/Tool$Part"),
+    )
+    .unwrap();
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let mut request = |params: Value| client.request_raw("java-analyzer/classFile", params);
+    let in_folder =
+        request(json!({ "archive": outside.url(""), "entry": "com/example/Tool.class" }));
+    let as_file = request(json!({ "archive": outside.url("com/example/Tool.class") }));
+    let server = request(json!({ "archive": outside.url(""), "entry": "Server.class" }));
+    let workspace_class = request(json!({ "archive": outside.url(""), "entry": "app/Main.class" }));
+    let by_name = request(json!({ "binaryName": "com.example.Tool" }));
+    let wrong_name = request(json!({ "archive": outside.url(""), "entry": "Copy.class" }));
+    let nested =
+        request(json!({ "archive": outside.url(""), "entry": "com/example/Tool$Part.class" }));
+    let odd_name = request(json!({ "archive": outside.url("Odd.class") }));
+    let escaping = request(json!({
+        "archive": outside.url("com/example"),
+        "entry": "../../Server.class",
+    }));
+    client.shutdown();
+
+    assert_eq!(text_of(&in_folder), library);
+    assert_eq!(text_of(&as_file), library);
+    assert!(text_of(&server).contains("class Server"), "{server}");
+    // 工作区里也有的类照样打开源文件
+    let main: Url = serde_json::from_value(workspace_class["uri"].clone()).unwrap();
+    assert_eq!(
+        main.to_file_path().unwrap(),
+        project.path("app/src/app/Main.java")
+    );
+    // 只读 `archive` 和 `entry` 指定的那个文件
+    assert!(by_name.is_null(), "{by_name}");
+    assert!(wrong_name.is_null(), "{wrong_name}");
+    assert!(escaping.is_null(), "{escaping}");
+    assert!(odd_name.is_null(), "{odd_name}");
+    // 嵌套类在外层类的文件里，只给嵌套类的文件时生成不了
+    assert!(nested.is_null(), "{nested}");
 }
 
 /// 带一个 `public static` 方法的最小 class 文件（`descriptor` 如 `"()I"`、`"()J"`）。
@@ -4518,5 +4610,436 @@ fn move_refuses_a_kind_mismatch() {
         message.contains("no longer") || message.contains("不再是"),
         "{message}"
     );
+    client.shutdown();
+}
+
+/// 引用分类（#181）只改内部元数据：`textDocument/references` 仍以普通 `Location` 返回
+/// 读、写、复合赋值和 `++` 的全部位置，顺序按位置。
+#[test]
+fn references_locations_are_unchanged_for_classified_field_accesses() {
+    let foo = "package app;\n\nclass Foo {\n    int value;\n\n    int read() {\n        return value;\n    }\n\n    void write() {\n        value = 1;\n    }\n\n    void compound() {\n        value += 2;\n    }\n\n    void increment() {\n        value++;\n    }\n\n    void receiver(Foo other) {\n        other.value = 3;\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Foo.java", foo)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Foo.java");
+    client.open(&url, foo);
+
+    let request = |client: &mut Client, include_declaration: bool| {
+        client.request_raw(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(foo, "value;", 0, 4),
+                "context": { "includeDeclaration": include_declaration },
+            }),
+        )
+    };
+    let locations = |result: &Value| -> Vec<(String, Value)> {
+        result
+            .as_array()
+            .expect("references 应当返回数组")
+            .iter()
+            .map(|location| {
+                // 线上格式仍是 `Location`：只有 `uri` 和 `range`
+                assert_eq!(
+                    location.as_object().map(|object| object.len()),
+                    Some(2),
+                    "{location}"
+                );
+                (
+                    location["uri"].as_str().unwrap_or_default().to_owned(),
+                    location["range"]["start"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    let without_declaration = request(&mut client, false);
+    assert_eq!(
+        locations(&without_declaration),
+        vec![
+            (url.to_string(), position_of(foo, "return value", 0, 7)),
+            (url.to_string(), position_of(foo, "value = 1", 0, 0)),
+            (url.to_string(), position_of(foo, "value += 2", 0, 0)),
+            (url.to_string(), position_of(foo, "value++", 0, 0)),
+            (url.to_string(), position_of(foo, "other.value", 0, 6)),
+        ],
+        "{without_declaration}"
+    );
+
+    let with_declaration = request(&mut client, true);
+    let mut expected = vec![(url.to_string(), position_of(foo, "int value;", 0, 4))];
+    expected.extend(locations(&without_declaration));
+    assert_eq!(locations(&with_declaration), expected, "{with_declaration}");
+    client.shutdown();
+}
+
+/// 方法引用会记为 `Unknown`，但 `textDocument/references` 仍把调用点和 `::` 一起返回。
+#[test]
+fn references_locations_are_unchanged_for_calls_and_method_references() {
+    let handler = "package app;\n\ninterface Consumer {\n    void accept(int n);\n}\n\nclass Handler {\n    private int total;\n\n    void setTotal(int total) {\n        this.total = total;\n    }\n\n    void call(Handler handler) {\n        handler.setTotal(1);\n    }\n\n    void reference(Handler handler) {\n        Consumer consumer = handler::setTotal;\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Handler.java", handler)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Handler.java");
+    client.open(&url, handler);
+
+    let request = |client: &mut Client, include_declaration: bool| {
+        client.request_raw(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(handler, "void setTotal", 0, 5),
+                "context": { "includeDeclaration": include_declaration },
+            }),
+        )
+    };
+    let starts = |result: &Value| -> Vec<(String, Value)> {
+        result
+            .as_array()
+            .expect("references 应当返回数组")
+            .iter()
+            .map(|location| {
+                (
+                    location["uri"].as_str().unwrap_or_default().to_owned(),
+                    location["range"]["start"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    let without_declaration = request(&mut client, false);
+    assert_eq!(
+        starts(&without_declaration),
+        vec![
+            (
+                url.to_string(),
+                position_of(handler, "handler.setTotal(1)", 0, 8)
+            ),
+            (
+                url.to_string(),
+                position_of(handler, "handler::setTotal", 0, 9)
+            ),
+        ],
+        "{without_declaration}"
+    );
+
+    let with_declaration = request(&mut client, true);
+    let mut expected = vec![(url.to_string(), position_of(handler, "void setTotal", 0, 5))];
+    expected.extend(starts(&without_declaration));
+    assert_eq!(starts(&with_declaration), expected, "{with_declaration}");
+    client.shutdown();
+}
+
+/// Lombok 生成的访问器、构建器方法和 wither 仍作为字段引用的位置返回，尽管它们的
+/// 访问方式和用法种类现在单独分类。
+#[test]
+fn references_locations_are_unchanged_for_lombok_accessors() {
+    let bean = "package app;\n\nimport lombok.Builder;\nimport lombok.Data;\nimport lombok.With;\n\n@Data\n@Builder\nclass Bean {\n    @With\n    private String title;\n}\n\nclass Main {\n    Bean run(Bean bean) {\n        Bean built = Bean.builder().title(\"x\").build();\n        bean.setTitle(\"y\");\n        String read = bean.getTitle();\n        return bean.withTitle(\"z\");\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Bean.java", bean)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Bean.java");
+    client.open(&url, bean);
+
+    let request = |client: &mut Client, include_declaration: bool| {
+        client.request_raw(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(bean, "private String title;", 0, 15),
+                "context": { "includeDeclaration": include_declaration },
+            }),
+        )
+    };
+    let starts = |result: &Value| -> Vec<(String, Value)> {
+        result
+            .as_array()
+            .expect("references 应当返回数组")
+            .iter()
+            .map(|location| {
+                (
+                    location["uri"].as_str().unwrap_or_default().to_owned(),
+                    location["range"]["start"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    let without_declaration = request(&mut client, false);
+    assert_eq!(
+        starts(&without_declaration),
+        vec![
+            (
+                url.to_string(),
+                position_of(bean, "Bean.builder().title", 0, 15)
+            ),
+            (url.to_string(), position_of(bean, "bean.setTitle", 0, 5)),
+            (url.to_string(), position_of(bean, "bean.getTitle", 0, 5)),
+            (url.to_string(), position_of(bean, "bean.withTitle", 0, 5)),
+        ],
+        "{without_declaration}"
+    );
+
+    let with_declaration = request(&mut client, true);
+    let mut expected = vec![(
+        url.to_string(),
+        position_of(bean, "private String title;", 0, 15),
+    )];
+    expected.extend(starts(&without_declaration));
+    assert_eq!(starts(&with_declaration), expected, "{with_declaration}");
+    client.shutdown();
+}
+
+/// `java-analyzer/findUsages`：字段的读、写、复合赋值和 `++` 带上访问方式，
+/// 通过接收者写入也算写入。
+#[test]
+fn find_usages_classifies_field_accesses() {
+    let foo = "package app;\n\nclass Foo {\n    int value;\n\n    int read() {\n        return value;\n    }\n\n    void write() {\n        value = 1;\n    }\n\n    void compound() {\n        value += 2;\n    }\n\n    void increment() {\n        value++;\n    }\n\n    void receiver(Foo other) {\n        other.value = 3;\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Foo.java", foo)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Foo.java");
+    client.open(&url, foo);
+
+    let request = |client: &mut Client, include_declaration: bool, scope: &str| {
+        client.request_raw(
+            "java-analyzer/findUsages",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(foo, "value;", 0, 4),
+                "scope": scope,
+                "includeDeclaration": include_declaration,
+            }),
+        )
+    };
+    let usages = |result: &Value| -> Vec<(String, String, bool, Value)> {
+        result["usages"]
+            .as_array()
+            .expect("usages 应当返回数组")
+            .iter()
+            .map(|usage| {
+                (
+                    usage["access"].as_str().unwrap_or_default().to_owned(),
+                    usage["kind"].as_str().unwrap_or_default().to_owned(),
+                    usage["declaration"].as_bool().unwrap_or_default(),
+                    usage["location"]["range"]["start"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    let result = request(&mut client, false, "sources");
+    assert_eq!(result["complete"], true);
+    assert_eq!(
+        usages(&result),
+        vec![
+            (
+                "read".to_owned(),
+                "field".to_owned(),
+                false,
+                position_of(foo, "return value", 0, 7)
+            ),
+            (
+                "write".to_owned(),
+                "field".to_owned(),
+                false,
+                position_of(foo, "value = 1", 0, 0)
+            ),
+            (
+                "readWrite".to_owned(),
+                "field".to_owned(),
+                false,
+                position_of(foo, "value += 2", 0, 0)
+            ),
+            (
+                "readWrite".to_owned(),
+                "field".to_owned(),
+                false,
+                position_of(foo, "value++", 0, 0)
+            ),
+            (
+                "write".to_owned(),
+                "field".to_owned(),
+                false,
+                position_of(foo, "other.value", 0, 6)
+            ),
+        ],
+        "{result}"
+    );
+
+    // `all` 对工作区符号与 `sources` 相同，并且仍然完整
+    let all = request(&mut client, false, "all");
+    assert_eq!(usages(&all), usages(&result), "{all}");
+    assert_eq!(all["complete"], true);
+
+    // 声明带上 `declaration`，访问方式未知
+    let declared = request(&mut client, true, "sources");
+    let mut expected = vec![(
+        "unknown".to_owned(),
+        "field".to_owned(),
+        true,
+        position_of(foo, "int value;", 0, 4),
+    )];
+    expected.extend(usages(&result));
+    assert_eq!(usages(&declared), expected, "{declared}");
+    client.shutdown();
+}
+
+/// 方法的调用和覆写链上的调用都是用法，方法引用记为 `unknown`；类型记为 `type`。
+#[test]
+fn find_usages_classifies_methods_overrides_and_types() {
+    let app = "package app;\n\ninterface IntAction {\n    void run(int n);\n}\n\nclass Base {\n    void handle(int n) {\n    }\n}\n\nclass Handler extends Base {\n    @Override\n    void handle(int n) {\n    }\n\n    void call(Base base, Handler handler) {\n        base.handle(1);\n        handler.handle(2);\n        IntAction action = handler::handle;\n    }\n\n    Handler make() {\n        return new Handler();\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Handler.java", app)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Handler.java");
+    client.open(&url, app);
+
+    let result = client.request_raw(
+        "java-analyzer/findUsages",
+        json!({
+            "textDocument": { "uri": url },
+            // Handler.handle，第二个 `void handle`
+            "position": position_of(app, "    void handle", 1, 9),
+            "includeDeclaration": false,
+        }),
+    );
+    let usages: Vec<(String, String)> = result["usages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|usage| {
+            (
+                usage["access"].as_str().unwrap_or_default().to_owned(),
+                usage["kind"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        usages,
+        vec![
+            ("read".to_owned(), "method".to_owned()),
+            ("read".to_owned(), "method".to_owned()),
+            ("unknown".to_owned(), "method".to_owned()),
+        ],
+        "{result}"
+    );
+    assert_eq!(result["complete"], true);
+
+    // 类型：`new Handler()` 和 `Handler make()`
+    let types = client.request_raw(
+        "java-analyzer/findUsages",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(app, "class Handler", 0, 6),
+            "includeDeclaration": false,
+        }),
+    );
+    let kinds: Vec<&str> = types["usages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|usage| usage["kind"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        !kinds.is_empty() && kinds.iter().all(|kind| *kind == "type"),
+        "{types}"
+    );
+    client.shutdown();
+}
+
+/// Lombok 生成的 getter / setter / 构建器 / wither 作为字段用法返回，并带上用法种类。
+#[test]
+fn find_usages_classifies_lombok_accessors() {
+    let bean = "package app;\n\nimport lombok.Builder;\nimport lombok.Data;\nimport lombok.With;\n\n@Data\n@Builder\nclass Bean {\n    @With\n    private String title;\n}\n\nclass Main {\n    Bean run(Bean bean) {\n        Bean built = Bean.builder().title(\"x\").build();\n        bean.setTitle(\"y\");\n        String read = bean.getTitle();\n        return bean.withTitle(\"z\");\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Bean.java", bean)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Bean.java");
+    client.open(&url, bean);
+
+    let result = client.request_raw(
+        "java-analyzer/findUsages",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(bean, "private String title;", 0, 15),
+            "includeDeclaration": false,
+        }),
+    );
+    let usages: Vec<(String, String)> = result["usages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|usage| {
+            (
+                usage["access"].as_str().unwrap_or_default().to_owned(),
+                usage["kind"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        usages,
+        vec![
+            ("write".to_owned(), "builder".to_owned()),
+            ("write".to_owned(), "setter".to_owned()),
+            ("read".to_owned(), "getter".to_owned()),
+            ("write".to_owned(), "builder".to_owned()),
+        ],
+        "{result}"
+    );
+    client.shutdown();
+}
+
+/// 记录组件的访问器调用既是字段用法也是访问器用法，声明标记在组件上。
+#[test]
+fn find_usages_covers_record_accessors() {
+    let app = "package app;\n\nrecord Point(int x) {\n}\n\nclass Main {\n    int run(Point point) {\n        return point.x();\n    }\n}\n";
+    let project = TempProject::new(&[("src/app/Point.java", app)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Point.java");
+    client.open(&url, app);
+
+    let result = client.request_raw(
+        "java-analyzer/findUsages",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(app, "int x", 0, 4),
+            "includeDeclaration": true,
+        }),
+    );
+    let usages: Vec<(String, String, bool)> = result["usages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|usage| {
+            (
+                usage["access"].as_str().unwrap_or_default().to_owned(),
+                usage["kind"].as_str().unwrap_or_default().to_owned(),
+                usage["declaration"].as_bool().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        usages,
+        vec![
+            ("unknown".to_owned(), "field".to_owned(), true),
+            ("read".to_owned(), "getter".to_owned(), false),
+        ],
+        "{result}"
+    );
+    client.shutdown();
+}
+
+/// 光标下没有可解析的符号时结果为 `null`。
+#[test]
+fn find_usages_without_a_symbol_is_null() {
+    let foo = "package app;\n\nclass Foo {\n}\n";
+    let project = TempProject::new(&[("src/app/Foo.java", foo)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Foo.java");
+    client.open(&url, foo);
+    let result = client.request_raw(
+        "java-analyzer/findUsages",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(foo, "package", 0, 2),
+        }),
+    );
+    assert_eq!(result, Value::Null);
     client.shutdown();
 }
