@@ -15,10 +15,11 @@ class Main {
         for (String /*@loop_var*/name : names) {
             total += /*@use_loop*/name.length();
         }
+        int sum = total;
         names.forEach(/*@lambda_param*/item -> System.out.println(/*@use_lambda*/item.trim()));
         Function<String, Integer> k = (/*@typed_param*/text) -> {
             int /*@inner_local*/len = /*@use_typed*/text.length();
-            return /*@use_inner*/len + total;
+            return /*@use_inner*/len + sum;
         };
         return f.apply(1) + g.apply("a") + k.apply("b") + h.get().hashCode();
     }

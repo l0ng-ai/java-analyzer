@@ -97,6 +97,8 @@ pub enum DiagnosticCode {
     DuplicateVariable,
     InvalidPattern,
     AssignToFinal,
+    /// lambda、内部类、guard 里引用的局部变量或 try-with-resources 资源不是 effectively final
+    NotEffectivelyFinal,
     InaccessibleMember,
     StaticContext,
     MissingImplementation,
@@ -244,6 +246,7 @@ impl DiagnosticCode {
             DiagnosticCode::DuplicateVariable => "duplicate-variable",
             DiagnosticCode::InvalidPattern => "invalid-pattern",
             DiagnosticCode::AssignToFinal => "assign-to-final",
+            DiagnosticCode::NotEffectivelyFinal => "not-effectively-final",
             DiagnosticCode::InaccessibleMember => "inaccessible-member",
             DiagnosticCode::StaticContext => "static-context",
             DiagnosticCode::MissingImplementation => "missing-implementation",
