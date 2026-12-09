@@ -4,7 +4,7 @@
 
 use hir::{class_data, ClassId, Definition, LocalDef, LocalKind, Ty};
 use ide_db::{
-    search::{find_references, references_in_file, Reference, ReferenceKind},
+    search::{find_references, references_in_file, Reference},
     TextEdit,
 };
 use syntax::{
@@ -144,7 +144,7 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         &Definition::Local(local),
         data.name.as_str(),
     );
-    if refs.is_empty() || refs.iter().any(|r| r.kind == ReferenceKind::Write) {
+    if refs.is_empty() || refs.iter().any(|r| r.kind.is_write()) {
         return;
     }
 
@@ -183,7 +183,7 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             used_name.as_str(),
         )
         .iter()
-        .any(|r| r.kind == ReferenceKind::Write && r.range.start() >= after_decl);
+        .any(|r| r.kind.is_write() && r.range.start() >= after_decl);
         if rewritten {
             return;
         }
@@ -280,10 +280,7 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
             data.ty.display(ctx.db),
             data.name.to_string(),
         ));
-        let written_inside = refs
-            .iter()
-            .filter(inside)
-            .any(|r| r.kind == ReferenceKind::Write);
+        let written_inside = refs.iter().filter(inside).any(|r| r.kind.is_write());
         if written_inside && used_after {
             outputs.push((data.ty.clone(), data.name.to_string(), false));
         }
@@ -1198,7 +1195,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         };
         let Some(ty_node) = param.ty() else { return };
         let refs = references_in_file(db, ctx.file, &Definition::Local(local), &name.text());
-        if refs.iter().any(|r| r.kind == ReferenceKind::Write) {
+        if refs.iter().any(|r| r.kind.is_write()) {
             return;
         }
         param_uses.push(

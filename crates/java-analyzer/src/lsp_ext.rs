@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 /// `java-analyzer/classFile`：按 class 文件的位置（jar / jmod / 目录 + 条目名）或类的二进制名，
 /// 找到可以打开的源码文件。依赖库和 JDK 的类物化成磁盘上的文件（和跳转定义一样），
-/// 工作区里的类返回它的源文件。无法物化时结果为 `null`。
+/// 工作区里的类返回它的源文件。都找不到时，读 `archive`（加 `entry`）直接指定的 class 文件生成桩代码。
+/// 无法物化时结果为 `null`。
 pub enum ClassFile {}
 
 impl lsp_types::request::Request for ClassFile {
@@ -17,7 +18,7 @@ impl lsp_types::request::Request for ClassFile {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassFileParams {
-    /// jar、jmod、JDK 的 `lib/modules` 或 class 文件目录（路径或 `file:` URI）
+    /// jar、jmod、JDK 的 `lib/modules`、class 文件目录或单个 class 文件（路径或 `file:` URI）
     #[serde(default)]
     pub archive: Option<String>,
     /// 容器里的条目，例如 `com/google/common/collect/ImmutableList.class`
@@ -582,4 +583,74 @@ pub struct MoveDestinationChoice {
 pub struct MoveResult {
     pub edit: Option<WorkspaceEdit>,
     pub problems: Vec<RefactorProblem>,
+}
+
+/// `java-analyzer/findUsages`：语义查找用法，带上访问方式和用法种类。
+pub enum FindUsages {}
+
+impl lsp_types::request::Request for FindUsages {
+    type Params = FindUsagesParams;
+    type Result = Option<FindUsagesResult>;
+    const METHOD: &'static str = "java-analyzer/findUsages";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindUsagesParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    /// 搜索范围，默认只搜工作区源码。
+    #[serde(default)]
+    pub scope: UsagesScope,
+    #[serde(default)]
+    pub include_declaration: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsagesScope {
+    /// 工作区源码。
+    #[default]
+    Sources,
+    /// 再加上打开的依赖库源码。
+    All,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindUsagesResult {
+    pub usages: Vec<Usage>,
+    /// `false`：还有没打开、因而没搜到的库源码，结果可能不完整。
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub location: Location,
+    pub access: UsageAccess,
+    pub kind: UsageKind,
+    #[serde(default)]
+    pub declaration: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageAccess {
+    Read,
+    Write,
+    ReadWrite,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageKind {
+    Field,
+    Getter,
+    Setter,
+    Builder,
+    Method,
+    Type,
+    Unknown,
 }
