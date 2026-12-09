@@ -4468,5 +4468,6 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         switch_dominance(db, sema, file, &node, &result, out);
         switch_selector(db, file, &node, &result, out);
         primitive_pattern_applicability(db, sema, file, &node, &result, out);
+        crate::pattern_rules::pattern_rules(db, file, &node, out);
     }
 }
