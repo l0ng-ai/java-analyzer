@@ -583,6 +583,8 @@ impl InferCtx<'_> {
                         SyntaxKind::BANG => {
                             operand.unboxed(self.db) == Some(PrimitiveType::Boolean)
                         }
+                        // 一元 `~` 只接受整型（含包装类），浮点、布尔和引用类型都不行
+                        SyntaxKind::TILDE => self.is_integral(&operand),
                         _ => operand.unboxed(self.db).is_some_and(|p| p.is_numeric()),
                     };
                     if !ok && self.is_simple_ty(&operand) {
@@ -598,6 +600,15 @@ impl InferCtx<'_> {
                 match op.map(|t| t.kind()) {
                     Some(SyntaxKind::BANG) => Ty::BOOLEAN,
                     Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) => operand,
+                    // `~` 的结果是一元数值提升后的 int / long；操作数不合法时按未知类型处理，
+                    // 免得 javac 只报一次 bad operand 的地方再连带报出类型不匹配
+                    Some(SyntaxKind::TILDE) => {
+                        if self.is_integral(&operand) {
+                            self.unary_promote(&operand)
+                        } else {
+                            Ty::Unknown
+                        }
+                    }
                     _ => self.unary_promote(&operand),
                 }
             }

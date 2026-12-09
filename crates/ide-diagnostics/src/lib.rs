@@ -2431,6 +2431,136 @@ class Broken { void v = null; }
         assert_eq!(mismatches, ["null"; 6], "{diags:?}");
     }
 
+    /// 一元 `~` 只接受整型操作数（JLS §15.15.5），结果是一元数值提升后的 int / long。
+    /// javac 对 `~1.5`、`~true`、`~"x"` 只报 bad operand，不会再连带报类型不匹配；
+    /// `String s = ~0`、`int i = ~0L` 则是赋值类型错误（括号不改变结论）。
+    #[test]
+    fn unary_complement_rejects_bad_operands_and_assignments() {
+        let diags = check(
+            r#"
+class Main {
+    void f() {
+        String s = ~0;
+        int i = ~0L;
+        int j = ~1.5;
+        boolean k = ~true;
+        String l = ~"x";
+        float m = ~1.5f;
+        String n = (~0);
+    }
+}
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::BadOperand | DiagnosticCode::TypeMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            relevant,
+            [
+                (DiagnosticCode::TypeMismatch, "~0"),
+                (DiagnosticCode::TypeMismatch, "~0L"),
+                (DiagnosticCode::BadOperand, "~1.5"),
+                (DiagnosticCode::BadOperand, "~true"),
+                (DiagnosticCode::BadOperand, "~\"x\""),
+                (DiagnosticCode::BadOperand, "~1.5f"),
+                (DiagnosticCode::TypeMismatch, "(~0)"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// `~` 的结果类型：byte / short / char / int 提升成 int，long 提升成 long，包装类先拆箱；
+    /// 操作数不是整型时没有类型，避免连带误报。
+    #[test]
+    fn unary_complement_result_types() {
+        let fx = fixture(
+            r#"
+class Main {
+    void f(long l, byte b, short s, char c, Integer boxed, Long boxedLong, double d) {
+        int a = ~0;
+        long b1 = ~0L;
+        int c1 = ~b;
+        int d1 = ~s;
+        int e1 = ~c;
+        long f1 = ~l;
+        int g1 = ~boxed;
+        long h1 = ~boxedLong;
+        int bad = ~d;
+    }
+}
+"#,
+        );
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        let types: Vec<String> = root
+            .descendants()
+            .filter_map(ast::Expr::cast)
+            .filter(|e| matches!(e, ast::Expr::UnaryExpr(_)))
+            .map(|e| {
+                sema.type_of_expr(file, &e)
+                    .map(|ty| ty.display(&fx.db).to_string())
+                    .unwrap_or_else(|| "?".to_owned())
+            })
+            .collect();
+        assert_eq!(
+            types,
+            ["int", "long", "int", "int", "int", "long", "int", "long", "?"],
+            "{types:?}"
+        );
+    }
+
+    /// javac 接受的 `~` 写法：int / long 字面量、强制转换后的 byte、包装类、char / short /
+    /// byte / long 形参，结果装箱或常量表达式收窄到 byte，都不该有诊断。
+    #[test]
+    fn unary_complement_accepts_integral_operands() {
+        let diags = check(
+            r#"
+class Main {
+    void f(long l, char ch, short sh, byte by, Integer boxed, Long boxedLong) {
+        int a = ~0;
+        long b = ~0L;
+        int c = ~(byte) 1;
+        int d = ~Integer.valueOf(1);
+        long e = ~1L;
+        long f = ~boxedLong;
+        int g = ~boxed;
+        int h = ~ch;
+        int i = ~sh;
+        int j = ~by;
+        long k = ~l;
+        Object o = ~0;
+        Integer box = ~0;
+        Number num = ~0;
+        byte small = ~0;
+    }
+}
+"#,
+        );
+        let problems: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::BadOperand
+                        | DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::UnresolvedName
+                        | DiagnosticCode::UnresolvedMethod
+                        | DiagnosticCode::UnresolvedType
+                        | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert!(problems.is_empty(), "{diags:?}");
+    }
+
     /// 注释里的 `\u000A`（JLS 3.3 在分词前翻译）结束注释：后面的
     /// `int x = 1;` 是真代码，javac 能编译，不该报 Cannot resolve symbol。
     #[test]

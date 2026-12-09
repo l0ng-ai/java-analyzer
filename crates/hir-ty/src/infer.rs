@@ -1214,15 +1214,18 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
-        // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断
+        // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断；
+        // 括号不改变表达式的类型，看剥掉括号后的那个表达式。一元表达式（`~0`、`-1`）
+        // 的类型也是独立确定的，同样能下结论。
         if !matches!(
-            expr,
+            inner,
             ast::Expr::Literal(_)
                 | ast::Expr::NameExpr(_)
                 | ast::Expr::FieldAccess(_)
                 | ast::Expr::MethodCall(_)
                 | ast::Expr::NewExpr(_)
                 | ast::Expr::BinaryExpr(_)
+                | ast::Expr::UnaryExpr(_)
                 | ast::Expr::CastExpr(_)
                 | ast::Expr::ArrayAccess(_)
         ) {
