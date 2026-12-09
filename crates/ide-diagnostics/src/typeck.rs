@@ -4460,6 +4460,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         abstract_instantiations(db, &node, &result, out);
         misplaced_jumps(&node, out);
         misplaced_returns(&node, out);
+        crate::switch_rules::switch_rules(db, file, &node, out);
         duplicate_case_labels(&node, out);
         duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
