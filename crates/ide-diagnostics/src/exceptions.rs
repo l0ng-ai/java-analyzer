@@ -13,8 +13,8 @@
 //! 只报能确定的情形，下面这些一律跳过：
 //! - 目标函数式接口确定不了的 lambda（类型未知、重载里有多个个数相同的候选、
 //!   接口方法的 `throws` 是类型变量）；
-//! - 字段初值、初始化块里的代码（实例初始化块的异常由构造器的 `throws` 决定），
-//!   以及匿名类 / 局部类的字段初值和初始化块；
+//! - 字段初值、实例初始化块里的代码（实例初始化块的异常由构造器的 `throws` 决定），
+//!   以及匿名类 / 局部类的字段初值和初始化块；静态初始化块不能声明 `throws`，照常检查；
 //! - 抛出的类型是类型变量，或者任何一步解析不出来；
 //! - 标了 Lombok `@SneakyThrows` 的方法。
 
@@ -205,13 +205,18 @@ impl<'a> Checker<'a> {
         (!unsure).then_some(false)
     }
 
-    /// 方法 / 构造器的 `throws` 能否接住 `thrown`。不是方法 / 构造器（字段初值、初始化块）
-    /// 或者拿不准时为 `None`。
+    /// 方法 / 构造器的 `throws` 能否接住 `thrown`。静态初始化块不能声明 `throws`，一定接不住；
+    /// 实例初始化块（异常由构造器的 `throws` 决定）、字段初值或者拿不准时为 `None`。
     fn declared_covers(&self, callable: &SyntaxNode, thrown: &Ty) -> Option<bool> {
         let throws = if let Some(method) = ast::MethodDecl::cast(callable.clone()) {
             method.throws_clause()
+        } else if let Some(constructor) = ast::ConstructorDecl::cast(callable.clone()) {
+            constructor.throws_clause()
+        } else if ast::InitializerBlock::cast(callable.clone()).is_some_and(|b| b.is_static()) {
+            // 静态初始化块没有 `throws`，逃出来的受检异常一定是错误
+            return Some(false);
         } else {
-            ast::ConstructorDecl::cast(callable.clone())?.throws_clause()
+            return None;
         };
         let mut unsure = false;
         for ty in throws.iter().flat_map(|clause| clause.types()) {
@@ -236,7 +241,7 @@ impl<'a> Checker<'a> {
         for ancestor in site.ancestors().skip(1) {
             match ancestor.kind() {
                 // 匿名类 / 局部类里的方法和构造器看它自己的 `throws`；
-                // 它们的字段初值和初始化块不判断
+                // 它们的静态初始化块不能声明 `throws`，实例初始化块由构造器的 `throws` 决定
                 SyntaxKind::CLASS_BODY => {
                     return match inner.kind() {
                         SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
@@ -244,6 +249,7 @@ impl<'a> Checker<'a> {
                         {
                             self.declared_covers(&inner, thrown)
                         }
+                        SyntaxKind::INITIALIZER_BLOCK => self.declared_covers(&inner, thrown),
                         _ => None,
                     };
                 }
