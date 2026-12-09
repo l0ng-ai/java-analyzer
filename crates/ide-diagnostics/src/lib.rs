@@ -45,6 +45,7 @@ mod may_be_static;
 mod module_access;
 mod nullness;
 mod optionals;
+mod pattern_rules;
 mod pattern_vars;
 mod probable_bugs;
 mod raw_types;
@@ -94,6 +95,7 @@ pub enum DiagnosticCode {
     TypeArgOutOfBounds,
     BadOperand,
     DuplicateVariable,
+    InvalidPattern,
     AssignToFinal,
     InaccessibleMember,
     StaticContext,
@@ -236,6 +238,7 @@ impl DiagnosticCode {
             DiagnosticCode::TypeArgOutOfBounds => "type-arg-out-of-bounds",
             DiagnosticCode::BadOperand => "bad-operand",
             DiagnosticCode::DuplicateVariable => "duplicate-variable",
+            DiagnosticCode::InvalidPattern => "invalid-pattern",
             DiagnosticCode::AssignToFinal => "assign-to-final",
             DiagnosticCode::InaccessibleMember => "inaccessible-member",
             DiagnosticCode::StaticContext => "static-context",
@@ -5482,6 +5485,46 @@ class T {
                 .iter()
                 .any(|(code, _)| *code == DiagnosticCode::MisplacedReturn),
             "{diags:?}"
+        );
+    }
+
+    /// 记录模式从 Java 21、模式变量从 Java 16 开始才有：之前的语言级别不按它们的规则报错。
+    #[test]
+    fn pattern_rules_follow_language_level() {
+        let source = r#"
+class Main {
+    record Point(int x, int y) {}
+    void f(Object a, Object b) {
+        if (a instanceof var(var x, var y)) {}
+        if (a instanceof String k && b instanceof Integer k) {}
+    }
+}
+"#;
+        let codes_at = |level| {
+            let fx = test_fixture::fixture_with_level(source, level);
+            let file = fx.file().source;
+            let mut codes: Vec<DiagnosticCode> =
+                diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+                    .into_iter()
+                    .map(|d| d.code)
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            DiagnosticCode::InvalidPattern | DiagnosticCode::DuplicateVariable
+                        )
+                    })
+                    .collect();
+            codes.sort_by_key(|c| c.as_str());
+            codes
+        };
+        assert_eq!(codes_at(15), vec![]);
+        assert_eq!(codes_at(20), vec![DiagnosticCode::DuplicateVariable]);
+        assert_eq!(
+            codes_at(21),
+            vec![
+                DiagnosticCode::DuplicateVariable,
+                DiagnosticCode::InvalidPattern
+            ]
         );
     }
 

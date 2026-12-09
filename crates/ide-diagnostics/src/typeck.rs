@@ -4470,5 +4470,6 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         switch_selector(db, file, &node, &result, out);
         crate::case_labels::case_labels(db, file, &node, out);
         primitive_pattern_applicability(db, sema, file, &node, &result, out);
+        crate::pattern_rules::pattern_rules(db, file, &node, out);
     }
 }
