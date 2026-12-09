@@ -18,8 +18,7 @@
 use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, class_data, class_header, is_accessible, is_subtype, lower_modifiers,
-    method_sig, BodyId, ClassId, ClassKind, GenericOwner, InferenceResult, MethodId, Modifiers,
-    Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
+    method_sig, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -951,8 +950,9 @@ fn enum_has_constant_bodies(decl: &SyntaxNode) -> bool {
             .any(|constant| constant.body().is_some())
 }
 
-/// 类（名字是 `name`，诊断报在 `range` 上）和它继承来的抽象方法之间的检查：
+/// 类声明层面的检查：名字是 `name`，类上的诊断报在 `range` 上。
 ///
+/// - 擦除之后形参相同的两个方法互不覆写（javac 的 name clash）；
 /// - 具体类没有实现某个抽象方法（返回类型不兼容的同签名方法不算实现）；
 /// - 从父类继承来、用来实现抽象方法的方法不合格：静态方法、访问级别更窄、返回类型不兼容
 ///   （javac 报在类上："`A.m()` 不能实现 `I.m()`"）。
@@ -966,17 +966,19 @@ fn missing_implementation(
     let Some(data) = class_data(db, class) else {
         return;
     };
-    if !matches!(
-        data.kind,
-        ClassKind::Class | ClassKind::Record | ClassKind::Enum
-    ) || uses_lombok(db, class)
-        || !hierarchy_is_resolved(db, class)
-    {
+    if uses_lombok(db, class) || !hierarchy_is_resolved(db, class) {
         return;
     }
     let Some(methods) = inherited_methods(db, class) else {
         return;
     };
+    method_clashes(db, class, &methods, range, out);
+    if !matches!(
+        data.kind,
+        ClassKind::Class | ClassKind::Record | ClassKind::Enum
+    ) {
+        return;
+    }
     if let Some(message) = inherited_implementation_problem(db, class, &methods) {
         out.push(error(range, DiagnosticCode::InvalidOverride, message));
     }
@@ -1384,6 +1386,119 @@ fn param_keys_match(a: &[Option<String>], b: &[Option<String>]) -> bool {
             (Some(x), Some(y)) => x == y,
             _ => true,
         })
+}
+
+/// `method` 是否真的被 `class` 继承：私有方法、别的包的包私有方法、接口的静态方法不算。
+fn is_inherited(db: &dyn Db, class: ClassId, method: &InheritedMethod) -> bool {
+    if method.owner == class {
+        return true;
+    }
+    let rank = method.rank();
+    rank != 0
+        && (rank != 1 || same_package(db, class, method.owner))
+        && !(method.owner_is_interface && method.flags.is_static())
+}
+
+fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
+    let package = |name: &str| name.rsplit_once('/').map(|(p, _)| p.to_owned());
+    match (class_data(db, a), class_data(db, b)) {
+        (Some(a), Some(b)) => package(&a.binary_name) == package(&b.binary_name),
+        _ => false,
+    }
+}
+
+fn overrides(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
+    overridden_methods(db, method)
+        .methods
+        .iter()
+        .any(|o| o.method == other)
+}
+
+fn params_text(db: &dyn Db, params: &[Ty]) -> String {
+    params
+        .iter()
+        .map(|p| p.display(db))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// javac 的 name clash（JLS 8.4.8.3）：同一个类里声明的两个方法，或者声明的方法和继承来的
+/// 方法，名字、形参个数相同，形参擦除之后相同，又互不覆写。静态方法也算，返回类型不参与
+/// 判断（返回类型不同时覆写关系已经由 [`override_checks`] 检查）。
+///
+/// 签名里有任何不确定的部分（[`InheritedMethod::keys`] 是 `None`，或者还提到类型参数）时
+/// 不报：泛型方法、原始类型、解析不全的继承链都跳过。
+fn method_clashes(
+    db: &dyn Db,
+    class: ClassId,
+    methods: &[InheritedMethod],
+    fallback: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 同一个方法可能经由多条继承路径出现
+    let mut seen = rustc_hash::FxHashSet::default();
+    let methods: Vec<&InheritedMethod> = methods.iter().filter(|m| seen.insert(m.id)).collect();
+    let mut reported = rustc_hash::FxHashSet::default();
+    for i in 0..methods.len() {
+        for j in i + 1..methods.len() {
+            let (a, b) = (methods[i], methods[j]);
+            let (declared_a, declared_b) = (a.owner == class, b.owner == class);
+            // 两个都是继承来的方法时 javac 的规则更细（类里的方法压过接口的方法、默认方法和
+            // 抽象方法不冲突等），这里保守地不报。
+            if !declared_a && !declared_b {
+                continue;
+            }
+            if (!declared_a && !is_inherited(db, class, a))
+                || (!declared_b && !is_inherited(db, class, b))
+            {
+                continue;
+            }
+            if a.name != b.name || a.keys.len() != b.keys.len() {
+                continue;
+            }
+            // 两边都要完全确定，并且擦除之后相同
+            if !a
+                .keys
+                .iter()
+                .zip(&b.keys)
+                .all(|(x, y)| x.is_some() && x == y)
+            {
+                continue;
+            }
+            // 方法自己的类型参数还在签名里：覆写关系说不准
+            if a.params
+                .iter()
+                .chain(&b.params)
+                .any(|p| p.mentions_params_where(&|_| true))
+            {
+                continue;
+            }
+            if overrides(db, a.id, b.id) || overrides(db, b.id, a.id) {
+                continue;
+            }
+            // 报在声明的方法上；同一个类里的两个方法报在后面的那个上。
+            let target = if declared_b { b } else { a };
+            if !reported.insert(target.id) {
+                continue;
+            }
+            let range = Definition::Method(target.id)
+                .source(db)
+                .map(|s| s.focus_range)
+                .unwrap_or(fallback);
+            out.push(error(
+                range,
+                DiagnosticCode::NameClash,
+                base_db::tr!(
+                    "方法 `{}({})` 和 `{}({})` 擦除后形参相同，但互不覆写",
+                    "Method `{}({})` and `{}({})` have the same erasure, yet neither overrides the other",
+                    a.name,
+                    params_text(db, &a.params),
+                    b.name,
+                    params_text(db, &b.params)
+                ),
+            ));
+        }
+    }
 }
 
 /// 父类里的具体方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的

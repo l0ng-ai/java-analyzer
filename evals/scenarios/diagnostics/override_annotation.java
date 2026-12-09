@@ -76,7 +76,7 @@ class WildObject implements Wild<Object> {
     @Override public void consume(List<?> values) {}
 }
 abstract class WildMismatch implements Wild<Object> {
-    @/*@wildMismatch*/Override public void consume(List<? extends String> values) {}
+    @/*@wildMismatch*/Override public void /*@wildClash*/consume(List<? extends String> values) {}
 }
 record Value(int n) {
     @Override public int n() { return n; }
@@ -109,6 +109,7 @@ abstract class Unknown extends /*@missing*/Missing {
 //? diag invalid-override anonTypo
 //? diag invalid-override localTypo
 //? diag invalid-override wildMismatch
+//? diag name-clash wildClash
 //? diag invalid-override recordTypo
 //? diag invalid-override constantTypo
 //? diag invalid-override enumTypo
