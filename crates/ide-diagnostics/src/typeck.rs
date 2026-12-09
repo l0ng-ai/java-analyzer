@@ -266,6 +266,356 @@ fn final_assignments(
     }
 }
 
+/// 字段初始化顺序（JLS §8.3.3、§8.9.2）：
+///
+/// - 字段初值、初始化块、枚举常量的实参里用简单名读取本类后面才声明的字段（静态与否和所在的
+///   初始化相同）是非法前向引用，读取正在初始化的字段自己是自引用。简单 `=` 的左边不算；
+///   `this.x`、`C.x` 不算；中间隔着匿名类 / 局部类时最内层的类不是这个类，也不算。lambda 不隔开。
+/// - 枚举的构造器、实例初始化块、实例字段初值（包括枚举常量的类体里的）引用这个枚举的静态字段，
+///   除非它是常量变量。拿不准是不是常量变量的（基本类型或 `String` 的 static final）不报。
+///
+/// 只看字段初值、初始化块、枚举常量和枚举构造器；方法体里的局部类 / 匿名类不看。
+pub(crate) fn initializer_references(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    let (db, sema, file) = (view.db, &view.sema, view.file);
+    if crate::view::has_unusual_escape(db, file) {
+        return;
+    }
+    let source_map = hir::source_map(db, file);
+    for file_body in &view.bodies {
+        let node = &file_body.node;
+        let checked = match node.kind() {
+            SyntaxKind::VARIABLE_DECLARATOR
+            | SyntaxKind::INITIALIZER_BLOCK
+            | SyntaxKind::ENUM_CONSTANT => true,
+            SyntaxKind::CONSTRUCTOR_DECL => {
+                class_body_owner(node).is_some_and(|owner| owner.kind() == SyntaxKind::ENUM_DECL)
+            }
+            _ => false,
+        };
+        if !checked {
+            continue;
+        }
+        let result = file_body.result(view);
+        let declared = declared_names(node);
+        for name in node
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::NAME_REF)
+        {
+            let Some(Resolution::Field(field)) = result.resolution(name.text_range()) else {
+                continue;
+            };
+            let Some(member) = initializing_member(&name) else {
+                continue;
+            };
+            let Some(class_body) = member
+                .ancestors()
+                .skip(1)
+                .find(|a| a.kind() == SyntaxKind::CLASS_BODY)
+            else {
+                continue;
+            };
+            let Some(data) = class_data(db, field.class) else {
+                continue;
+            };
+            let Some(field_data) = data.fields.get(field.idx as usize) else {
+                continue;
+            };
+            let decl_range = field_data
+                .decl
+                .and_then(|idx| source_map.get(idx))
+                .map(|ptr| ptr.text_range());
+            if in_type_position(&name)
+                || declares_local(&declared, &name)
+                || lazy_getter(&member)
+                || !decl_range
+                    .is_some_and(|range| declared_in_class(view, field.class, field_data, range))
+            {
+                continue;
+            }
+            let field_static = field_data.flags.is_static();
+            let expr = name.parent();
+            let simple = expr
+                .as_ref()
+                .is_some_and(|e| e.kind() == SyntaxKind::NAME_EXPR);
+
+            // 前向引用 / 自引用：引用处最内层的成员就是这个体
+            if member == *node
+                && member.kind() != SyntaxKind::CONSTRUCTOR_DECL
+                && simple
+                && !is_assigned_to(expr.as_ref())
+            {
+                let member_static = match member.kind() {
+                    SyntaxKind::INITIALIZER_BLOCK => ast::InitializerBlock::cast(member.clone())
+                        .is_some_and(|block| block.is_static()),
+                    SyntaxKind::ENUM_CONSTANT => true,
+                    _ => {
+                        member.parent().is_some_and(|decl| {
+                            decl.children()
+                                .find_map(ast::ModifierList::cast)
+                                .is_some_and(|m| m.has(SyntaxKind::STATIC_KW))
+                        }) || data.is_interface()
+                    }
+                };
+                let in_this_class =
+                    class_of_class_body(sema, file, &class_body) == Some(field.class);
+                if let (true, true, Some(decl_range)) =
+                    (in_this_class, member_static == field_static, decl_range)
+                {
+                    let range = name.text_range();
+                    if decl_range.contains_range(range) {
+                        out.push(error(
+                            range,
+                            DiagnosticCode::IllegalForwardReference,
+                            base_db::tr!("初始化式里引用了自身", "Self-reference in initializer")
+                                .to_owned(),
+                        ));
+                        continue;
+                    }
+                    if decl_range.start() > range.start() {
+                        out.push(error(
+                            range,
+                            DiagnosticCode::IllegalForwardReference,
+                            base_db::tr!("非法前向引用", "Illegal forward reference").to_owned(),
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            // 枚举的实例初始化里引用它的静态字段
+            if data.kind != ClassKind::Enum || !field_static || maybe_constant_variable(field_data)
+            {
+                continue;
+            }
+            let instance_init = match member.kind() {
+                SyntaxKind::CONSTRUCTOR_DECL => true,
+                SyntaxKind::INITIALIZER_BLOCK => ast::InitializerBlock::cast(member.clone())
+                    .is_some_and(|block| !block.is_static()),
+                SyntaxKind::VARIABLE_DECLARATOR => member.parent().is_some_and(|decl| {
+                    !decl
+                        .children()
+                        .find_map(ast::ModifierList::cast)
+                        .is_some_and(|m| m.has(SyntaxKind::STATIC_KW))
+                }),
+                _ => false,
+            };
+            // 枚举自己的类体，或者它的枚举常量的类体
+            let enum_body = match class_body.parent().map(|p| p.kind()) {
+                Some(SyntaxKind::ENUM_CONSTANT) => {
+                    class_body.parent().and_then(|c| class_body_owner(&c))
+                }
+                _ => class_body.parent(),
+            };
+            let of_enum = enum_body
+                .and_then(ast::TypeDecl::cast)
+                .and_then(|decl| sema.class_of_decl(file, &decl))
+                == Some(field.class);
+            let qualified_by_enum = || {
+                expr.as_ref()
+                    .and_then(|e| ast::FieldAccess::cast(e.clone()))
+                    .and_then(|access| access.receiver())
+                    .and_then(|receiver| match receiver {
+                        ast::Expr::NameExpr(it) => it.name_ref(),
+                        _ => None,
+                    })
+                    .is_some_and(|qualifier| {
+                        result.resolution(qualifier.syntax().text_range())
+                            == Some(&Resolution::Class(field.class))
+                    })
+            };
+            if instance_init && of_enum && (simple || qualified_by_enum()) {
+                out.push(error(
+                    name.text_range(),
+                    DiagnosticCode::IllegalEnumStaticReference,
+                    base_db::tr!(
+                        "初始化式里不能引用枚举的静态字段",
+                        "Illegal reference to static field from initializer"
+                    )
+                    .to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+/// 名字所在的最内层成员（字段的变量声明符、初始化块、构造器、方法、枚举常量）。lambda 不算一层；
+/// `case` 标签里的名字（guard 除外）返回 `None`：javac 也会报那里的前向引用，但推断可能把枚举常量
+/// 的简单名错解析成字段，保守不报。
+fn initializing_member(name: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut child = name.clone();
+    for ancestor in name.ancestors().skip(1) {
+        match ancestor.kind() {
+            SyntaxKind::SWITCH_LABEL if child.kind() != SyntaxKind::GUARD => return None,
+            SyntaxKind::VARIABLE_DECLARATOR
+                if ancestor
+                    .parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::FIELD_DECL) =>
+            {
+                return Some(ancestor);
+            }
+            SyntaxKind::INITIALIZER_BLOCK
+            | SyntaxKind::CONSTRUCTOR_DECL
+            | SyntaxKind::METHOD_DECL
+            | SyntaxKind::ENUM_CONSTANT => return Some(ancestor),
+            SyntaxKind::CLASS_BODY => return None,
+            _ => {}
+        }
+        child = ancestor;
+    }
+    None
+}
+
+/// `T.class`、`T::new`、`T.this`、`T.super` 里的类型名可能被当成同名字段；方法引用的限定部分可能
+/// 是类型，也跳过。
+fn in_type_position(name: &SyntaxNode) -> bool {
+    name.ancestors()
+        .skip(1)
+        .find(|a| !matches!(a.kind(), SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS))
+        .is_some_and(|a| {
+            matches!(
+                a.kind(),
+                SyntaxKind::CLASS_LITERAL
+                    | SyntaxKind::METHOD_REF
+                    | SyntaxKind::THIS_EXPR
+                    | SyntaxKind::SUPER_EXPR
+            )
+        })
+}
+
+/// 字段带 Lombok 的 `@Getter(lazy = true)`：初值被挪进 getter，不再是字段初始化。拿不准就算：字段上
+/// 任何注解的文本里有 `lazy` 或 Unicode 转义。
+fn lazy_getter(declarator: &SyntaxNode) -> bool {
+    declarator.kind() == SyntaxKind::VARIABLE_DECLARATOR
+        && declarator.parent().is_some_and(|field_decl| {
+            field_decl
+                .children()
+                .filter(|n| n.kind() == SyntaxKind::MODIFIER_LIST)
+                .flat_map(|m| m.children())
+                .filter(|n| n.kind() == SyntaxKind::ANNOTATION)
+                .any(|a| {
+                    let text = a.text().to_string();
+                    // Unicode 转义拼出来的 lazy 也算
+                    text.contains("lazy") || text.contains("\\u")
+                })
+        })
+}
+
+/// 体里声明的名字（不含体自己的名字）：局部变量、形参、模式变量，也包括方法名、标签之类，宁可多算。
+fn declared_names(body: &SyntaxNode) -> FxHashSet<String> {
+    body.descendants()
+        .filter(|n| n.parent().as_ref() != Some(body))
+        .filter_map(ast::Name::cast)
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+/// 名字（限定名看限定部分）在体里另有声明：局部变量从自己的初值起就遮住字段，循环之后仍有效的
+/// 模式变量推断不记得，名字都可能错解析成字段或者类。
+fn declares_local(declared: &FxHashSet<String>, name: &SyntaxNode) -> bool {
+    let receiver = name
+        .parent()
+        .and_then(ast::FieldAccess::cast)
+        .and_then(|access| access.receiver());
+    let qualifier = match receiver {
+        Some(ast::Expr::NameExpr(it)) => it.name_ref(),
+        _ => None,
+    };
+    ast::NameRef::cast(name.clone())
+        .into_iter()
+        .chain(qualifier)
+        .any(|n| declared.contains(n.text().as_str()))
+}
+
+/// 字段在这个类的类体里有自己的同名声明。Lombok 生成的字段没有（声明指向注解所在的类或别的字段）。
+fn declared_in_class(
+    view: &View<'_>,
+    class: ClassId,
+    field: &hir::FieldData,
+    range: TextRange,
+) -> bool {
+    // 没有初值的声明符和它的名字 token 范围相同
+    let start = match view.root.covering_element(range) {
+        syntax::NodeOrToken::Node(node) => Some(node),
+        syntax::NodeOrToken::Token(token) => token.parent(),
+    };
+    let Some(decl) = start
+        .into_iter()
+        .flat_map(|n| n.ancestors())
+        .take_while(|n| n.text_range() == range)
+        .find(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::VARIABLE_DECLARATOR | SyntaxKind::ENUM_CONSTANT
+            )
+        })
+    else {
+        return false;
+    };
+    let name = match decl.kind() {
+        SyntaxKind::VARIABLE_DECLARATOR => {
+            ast::VariableDeclarator::cast(decl.clone()).and_then(|d| d.name())
+        }
+        SyntaxKind::ENUM_CONSTANT => ast::EnumConstant::cast(decl.clone()).and_then(|c| c.name()),
+        _ => None,
+    };
+    !lazy_getter(&decl)
+        && name.is_some_and(|n| n.syntax().text() == field.name.as_str())
+        && decl
+            .ancestors()
+            .skip(1)
+            .find(|a| a.kind() == SyntaxKind::CLASS_BODY)
+            .is_some_and(|body| class_of_class_body(&view.sema, view.file, &body) == Some(class))
+}
+
+/// 类体所属的类型声明节点（枚举常量的类体是枚举常量节点）。
+fn class_body_owner(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.ancestors()
+        .skip(1)
+        .find(|a| a.kind() == SyntaxKind::CLASS_BODY)?
+        .parent()
+}
+
+fn class_of_class_body(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+) -> Option<ClassId> {
+    match body.parent().and_then(ast::TypeDecl::cast) {
+        Some(decl) => sema.class_of_decl(file, &decl),
+        None => sema.anonymous_class_of_body(file, body),
+    }
+}
+
+/// 简单 `=` 的左边（去掉括号）。
+fn is_assigned_to(expr: Option<&SyntaxNode>) -> bool {
+    let Some(mut node) = expr.cloned() else {
+        return false;
+    };
+    while let Some(parent) = node.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+        node = parent;
+    }
+    node.parent()
+        .and_then(ast::AssignExpr::cast)
+        .is_some_and(|assign| {
+            assign.lhs().is_some_and(|lhs| *lhs.syntax() == node)
+                && assign
+                    .op_token()
+                    .is_some_and(|op| op.kind() == SyntaxKind::EQ)
+        })
+}
+
+/// 可能是常量变量（JLS §4.12.4）：基本类型或 `String` 的 final 字段。枚举常量不是。
+fn maybe_constant_variable(field: &hir::FieldData) -> bool {
+    if field.is_enum_constant() || !field.flags.is_final() {
+        return false;
+    }
+    match &field.ty {
+        hir::TypeRef::Primitive(_) => true,
+        hir::TypeRef::Path(segments) => segments.last().is_some_and(|s| s.name == "String"),
+        _ => false,
+    }
+}
+
 /// 访问发生处最内层的类：体内的局部类、匿名类优先，否则是包含它的具名类。
 fn class_at(sema: &Semantics<'_>, file: SourceFile, node: &SyntaxNode) -> Option<ClassId> {
     sema.local_classes_at(file, node)
