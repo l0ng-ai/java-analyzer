@@ -880,6 +880,48 @@ fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// JLS 14.7：标签的作用域是它所标注的语句，在嵌套的作用域里不能重新声明同名标签
+/// （javac：`label a already in use`）。lambda 体和 switch 表达式的规则块也在所标注的
+/// 语句里面，不算边界；遇到方法、构造器、初始化块、类体和字段声明才停下。
+fn duplicate_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for descendant in node.descendants() {
+        if descendant.kind() != SyntaxKind::LABELED_STMT {
+            continue;
+        }
+        let Some(labeled) = ast::LabeledStmt::cast(descendant.clone()) else {
+            continue;
+        };
+        let Some(label) = labeled.label() else {
+            continue;
+        };
+        let text = label.text();
+        for ancestor in descendant.ancestors().skip(1) {
+            // 方法、构造器、初始化块、类体和字段声明之外的作用域互不影响
+            if matches!(
+                ancestor.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::INITIALIZER_BLOCK
+                    | SyntaxKind::CLASS_BODY
+                    | SyntaxKind::FIELD_DECL
+            ) {
+                break;
+            }
+            let duplicate = ast::LabeledStmt::cast(ancestor.clone())
+                .and_then(|outer| outer.label())
+                .is_some_and(|outer| outer.text() == text);
+            if duplicate {
+                out.push(error(
+                    label.syntax().text_range(),
+                    DiagnosticCode::DuplicateLabel,
+                    base_db::tr!("标签 `{}` 已经被使用", "Label `{}` is already in use", text),
+                ));
+                break;
+            }
+        }
+    }
+}
+
 /// `case` 标签必须是常量表达式（JLS 14.11）：确定不是常量的才报。
 fn constant_case_labels(
     db: &dyn Db,
@@ -4225,6 +4267,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         misplaced_jumps(&node, out);
         misplaced_returns(&node, out);
         duplicate_case_labels(&node, out);
+        duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
         switch_exhaustiveness(db, sema, file, &node, &result, out);

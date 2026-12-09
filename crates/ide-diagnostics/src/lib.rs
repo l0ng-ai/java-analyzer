@@ -176,6 +176,8 @@ pub enum DiagnosticCode {
     DuplicateCaseLabel,
     /// `case` 标签不是常量表达式
     NonConstantCaseLabel,
+    /// JLS 14.7：嵌套作用域里重复声明的同名标签
+    DuplicateLabel,
     /// `this(...)` / `super(...)` 在构造器里重复出现
     RedundantConstructorCall,
     EmptyBlock,
@@ -296,6 +298,7 @@ impl DiagnosticCode {
             DiagnosticCode::MisplacedReturn => "misplaced-return",
             DiagnosticCode::DuplicateCaseLabel => "duplicate-case-label",
             DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
+            DiagnosticCode::DuplicateLabel => "duplicate-label",
             DiagnosticCode::RedundantConstructorCall => "redundant-constructor-call",
             DiagnosticCode::EmptyBlock => "empty-block",
             DiagnosticCode::EmptyStatementBody => "empty-statement-body",
@@ -1952,6 +1955,16 @@ mod tests {
         diags.into_iter().map(|d| (d.code, d.message)).collect()
     }
 
+    /// 和 `check` 一样，但返回诊断的文案，用来钉住双语提示。
+    fn label_messages(text: &str) -> Vec<(DiagnosticCode, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+            .into_iter()
+            .map(|d| (d.code, d.message))
+            .collect()
+    }
+
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
     /// 枚举常量的类体各是一个作用域，和外层同名不算。
     #[test]
@@ -2049,6 +2062,191 @@ record Conflict(int x) { static int x = 1; }
                 (DiagnosticCode::TypeMismatch, "x"),
                 (DiagnosticCode::DuplicateVariable, "x"),
             ],
+            "{diags:?}"
+        );
+    }
+
+    /// 嵌套的同名标签（javac：`label a already in use`）：内层标签上报错，隔着别的标签、
+    /// 跨 lambda 体和 switch 表达式的规则块也算嵌套。
+    const DUPLICATE_LABEL_CASES: &str = r#"
+class Main {
+    // issue #294 的原样复现
+    void issue() {
+        a: while (true) {
+            a: while (true) { }
+        }
+    }
+    void f(boolean b) {
+        a: while (b) {
+            a: while (b) {
+                break a;
+            }
+            break a;
+        }
+    }
+    void deep(boolean b) {
+        a: {
+            b: {
+                a: while (b) {
+                    break a;
+                }
+            }
+        }
+    }
+    Runnable lambda(boolean b) {
+        return () -> {
+            a: while (b) {
+                a: while (b) {
+                    break a;
+                }
+                break a;
+            }
+        };
+    }
+    // lambda 体在所标注的语句里面，同名标签照样重复
+    void lambdaAcross(boolean b) {
+        a: while (b) {
+            Runnable r = () -> {
+                a: while (b) { break a; }
+            };
+            break a;
+        }
+    }
+    // switch 表达式的规则块也在所标注的语句里面
+    void switchExprAcross(int x, boolean b) {
+        a: while (b) {
+            int y = switch (x) {
+                case 1 -> {
+                    a: while (b) { break a; }
+                    yield 1;
+                }
+                default -> 0;
+            };
+            break a;
+        }
+    }
+}
+"#;
+
+    #[test]
+    fn duplicate_labels_in_nested_statements() {
+        let diags = check(DUPLICATE_LABEL_CASES);
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["a", "a", "a", "a", "a", "a"], "{diags:?}");
+        let messages = label_messages(DUPLICATE_LABEL_CASES);
+        let messages: Vec<_> = messages
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateLabel)
+            .map(|(_, message)| message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 6);
+        assert!(
+            messages.iter().all(|message| {
+                *message == "标签 `a` 已经被使用" || *message == "Label `a` is already in use"
+            }),
+            "{messages:?}"
+        );
+    }
+
+    /// 兄弟标签、不同方法、构造器、初始化块和类体之外的同名标签都不算重复。lambda 体和
+    /// switch 表达式的规则块不是边界，但只要标签没有嵌在外层同名标签的语句里就照样接受。
+    #[test]
+    fn duplicate_labels_across_boundaries_and_siblings() {
+        let diags = check(
+            r#"
+class Main {
+    void siblings(boolean b) {
+        a: while (b) { break a; }
+        a: while (b) { break a; }
+    }
+    void other(boolean b) { a: while (b) { break a; } }
+    static { a: while (true) { break a; } }
+    Main() { a: while (true) { break a; } }
+    void lambdaSibling(boolean b) {
+        a: while (b) { break a; }
+        Runnable r = () -> { a: while (b) { break a; } };
+        r.run();
+    }
+    void switchExprSibling(int x, boolean b) {
+        a: while (b) { break a; }
+        int y = switch (x) {
+            case 1 -> {
+                a: while (b) { break a; }
+                yield 1;
+            }
+            default -> 0;
+        };
+        System.out.println(y);
+    }
+    void classBoundary(boolean b) {
+        a: while (b) {
+            class Local {
+                void g(boolean c) { a: while (c) { break a; } }
+            }
+            Runnable r = new Runnable() {
+                public void run() { a: while (b) { break a; } }
+            };
+            break a;
+        }
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::DuplicateLabel),
+            "{diags:?}"
+        );
+    }
+
+    /// 新检查不影响已有的 `break 标签` / `continue 标签` 解析：能找到标签的跳转不报，
+    /// 找不到标签、或者 `continue` 指向非循环标签的照旧报 `MisplacedJump`。
+    #[test]
+    fn duplicate_labels_keep_misplaced_jump_behavior() {
+        let diags = check(
+            r#"
+class Main {
+    void jumps(boolean b) {
+        outer:
+        for (int i = 0; i < 2; i++) {
+            if (b) continue outer;
+            break outer;
+        }
+        block:
+        {
+            break block;
+        }
+    }
+    void undefined(boolean b) {
+        outer: while (b) {
+            break missing;
+        }
+    }
+    void badContinue(boolean b) {
+        block: { continue block; }
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::DuplicateLabel),
+            "{diags:?}"
+        );
+        let misplaced: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::MisplacedJump)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            misplaced,
+            ["break missing;", "continue block;"],
             "{diags:?}"
         );
     }
