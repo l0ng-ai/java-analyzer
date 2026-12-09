@@ -46,7 +46,7 @@ class Main {
         Integer ok2 = flag ? 1 : null;
         Object ok3 = flag ? 1 : "x";
         Character ok4 = flag ? 'a' : 0;
-        byte ok5 = flag ? 1 : 2;
+        byte ok5 = flag ? (byte) 1 : (byte) 2;
         double ok6 = flag ? 1 : 2.0f;
         System.out.println("" + a + b + c + d + ok1 + ok2 + ok3 + ok4 + ok5 + ok6);
     }

@@ -1270,14 +1270,32 @@ impl<'a> InferCtx<'a> {
                 }
                 return;
             }
+            // 一个分支是 byte / short / char、另一个可能是 int 常量时，条件表达式的类型是
+            // 这个窄类型（JLS §15.25），而合并类型可能还不完整，不能按 int 报错
+            let narrow = |ty: &Ty| matches!(ty.unboxed(db), Some(P::Byte | P::Short | P::Char));
+            let maybe_narrowed = |narrow_ty: &Ty, other: &Ty, expr: &ast::Expr| {
+                narrow(narrow_ty)
+                    && other.unboxed(db) == Some(P::Int)
+                    && !self.certainly_not_constant(expr)
+            };
+            let narrowing_uncertain =
+                maybe_narrowed(&a, &b, &otherwise) || maybe_narrowed(&b, &a, &then);
             // 整型常量可以收窄（`char c = f ? 'a' : 0` 的类型是 char），只对确定的情形下结论：
-            // 目标类型不是数值，或者是基本类型而值是 long / float / double
+            // 目标类型不是数值，或者是基本类型而值是 long / float / double；
+            // 非恒定的条件表达式合并成 int 赋给更窄的 byte / short / char 时 javac 也报错
             let report = match to.unboxed(db) {
                 None | Some(P::Boolean) => true,
-                Some(_) => {
+                Some(target) => {
                     !both_numeric
                         || to.is_primitive()
                             && matches!(merged.as_primitive(), Some(P::Long | P::Float | P::Double))
+                        || matches!(target, P::Byte | P::Short | P::Char)
+                            && matches!(merged.as_primitive(), Some(P::Int))
+                            && !narrowing_uncertain
+                            && self.type_is_certain(&then)
+                            && self.type_is_certain(&otherwise)
+                            && self
+                                .certainly_not_constant(&ast::Expr::ConditionalExpr(cond.clone()))
                 }
             };
             if report {
