@@ -2114,6 +2114,74 @@ class Main {
             .collect()
     }
 
+    /// `<null>` 没有字符串 / 数值 / 布尔操作数时，算术、比较、位运算和逻辑运算都和 javac
+    /// 一样报 `bad operand types for binary operator`；字符串拼接（`null + "a"`）是唯一例外。
+    #[test]
+    fn null_operands_are_bad_for_binary_operators() {
+        let diags = check(
+            r#"
+class Main {
+    void f() {
+        String s = null + null;
+        boolean r = 1 <= null;
+        int m = null * 2;
+        int a = null & 1;
+        int sh = null << 1;
+        boolean and = null && true;
+    }
+}
+"#,
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::BadOperand)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                "null + null",
+                "1 <= null",
+                "null * 2",
+                "null & 1",
+                "null << 1",
+                "null && true",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// `null + "a"` 是字符串拼接，`null == null` / `null != obj` 是引用比较，`instanceof`
+    /// 和条件表达式里的 null 都合法，不该报操作数类型错误；`null == 1` 仍由原有的
+    /// primitive-vs-null 路径报 BadOperand，不受这次改动影响。
+    #[test]
+    fn legal_null_uses_and_existing_primitive_null_equality() {
+        let diags = check(
+            r#"
+class Main {
+    void f(Object obj) {
+        String s = null + "a";
+        boolean a = null == null;
+        boolean b = null != "x";
+        boolean c = "x" == null;
+        boolean d = null instanceof Object;
+        var e = null ? null : "a";
+        boolean g = obj == null;
+        boolean h = null != obj;
+        boolean i = null == 1;
+    }
+}
+"#,
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::BadOperand)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 只有 `null == 1` 这条原有的 primitive-vs-null 报错，其余合法用法都不报操作数错误
+        assert_eq!(bad, ["null == 1"], "{diags:?}");
+    }
+
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
     /// 枚举常量的类体各是一个作用域，和外层同名不算。
     #[test]

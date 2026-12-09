@@ -2787,7 +2787,9 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 二元运算符的操作数类型检查（只看两边都是简单类型的情形）。
+    /// 二元运算符的操作数类型检查（只看两边都是简单类型或 `null` 类型的情形）。
+    /// `<null>` 也要过一遍 `binary_operands_ok`：`null + null`、`1 <= null` 之类
+    /// 没有字符串 / 数值操作数，和 javac 一样要报操作数类型错误。
     #[inline(never)]
     fn check_operands(&mut self, expr: &ast::BinaryExpr, lhs: &Ty, rhs: &Ty) {
         let Some(op) = expr.op_token() else { return };
@@ -2810,11 +2812,14 @@ impl InferCtx<'_> {
                 (lhs, rhs),
                 (Ty::Primitive(_), Ty::Class(..)) | (Ty::Class(..), Ty::Primitive(_))
             );
+        // `<null>` 不是"简单类型"，但 `null + null`、`1 <= null` 之类同样能确定地判错，
+        // 而 `null + "a"`、`null == null` 由 `binary_operands_ok` 照常放过
         let operands_known = if primitive_ref {
             self.eq_operand_is_certain(lhs, expr.lhs())
                 && self.eq_operand_is_certain(rhs, expr.rhs())
         } else {
-            self.is_simple_ty(lhs) && self.is_simple_ty(rhs)
+            (self.is_simple_ty(lhs) || matches!(lhs, Ty::Null))
+                && (self.is_simple_ty(rhs) || matches!(rhs, Ty::Null))
         };
         let ok = if has_void || primitive_vs_null {
             false
@@ -2848,7 +2853,8 @@ impl InferCtx<'_> {
             && expr.is_some_and(|e| self.type_is_certain(&e))
     }
 
-    /// 两边都是简单类型时，二元运算符能否用在这对操作数上。
+    /// 两边都是简单类型（或 `<null>`）时，二元运算符能否用在这对操作数上。
+    /// `<null>` 只有在 `+` 碰到字符串操作数、`==` / `!=` 碰到引用 / `<null>` 时才合法。
     fn binary_operands_ok(&self, op: SyntaxKind, lhs: &Ty, rhs: &Ty) -> bool {
         use SyntaxKind::*;
         let db = self.db;
