@@ -24,7 +24,8 @@ pub enum Ty {
     Void,
     /// `null` 字面量的类型
     Null,
-    /// 类类型。实参为空表示非泛型类，或泛型类的原始类型（raw type）。
+    /// 类类型。实参的前 `n` 个（`n` 是类自己的类型参数个数）属于它自己，后面的依次是外层类的：
+    /// `Outer<String>.Inner` 是 `Inner` 带 `[String]`。实参为空表示非泛型类，或泛型类的原始类型。
     Class(ClassId, Arc<[Ty]>),
     TypeParam(TypeParamId),
     Array(Arc<Ty>),
@@ -310,26 +311,7 @@ impl Ty {
                 }
                 out.push('>');
             }
-            Ty::Class(id, args) => {
-                if qualified {
-                    out.push_str(&id.qualified_name(db));
-                } else {
-                    // 成员类显示成 `Map.Entry`
-                    let binary = id.binary_name(db);
-                    let tail = binary.rsplit('/').next().unwrap_or(&binary);
-                    out.push_str(&tail.replace('$', "."));
-                }
-                if !args.is_empty() {
-                    out.push('<');
-                    for (i, arg) in args.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        arg.render(db, qualified, out);
-                    }
-                    out.push('>');
-                }
-            }
+            Ty::Class(id, args) => render_class(db, *id, args, qualified, out),
             Ty::TypeParam(id) => out.push_str(&type_param_name(db, *id)),
             Ty::Array(element) => {
                 element.render(db, qualified, out);
@@ -365,6 +347,63 @@ impl Ty {
             }
         }
     }
+}
+
+/// 渲染类类型：本类的实参在前，外层类的在后面时写成 `Outer<String>.Inner`（见 [`Ty::Class`]）。
+fn render_class(db: &dyn Db, id: ClassId, args: &[Ty], qualified: bool, out: &mut String) {
+    let own = class_header(db, id).map_or(0, |data| data.type_params.len());
+    if args.len() <= own {
+        render_class_name(db, id, qualified, out);
+        render_type_args(db, args, qualified, out);
+        return;
+    }
+    // 从内到外收集每一层自己的实参
+    let mut chain: Vec<(ClassId, Vec<Ty>)> = Vec::new();
+    let mut offset = 0;
+    let mut current = Some(id);
+    while let Some(class) = current {
+        let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+        let end = (offset + n).min(args.len());
+        chain.push((class, args[offset.min(args.len())..end].to_vec()));
+        offset += n;
+        current = hir_def::outer_class(db, class);
+    }
+    for (i, (class, args)) in chain.iter().enumerate().rev() {
+        if i + 1 == chain.len() {
+            render_class_name(db, *class, qualified, out);
+        } else {
+            out.push('.');
+            if let Some(data) = class_header(db, *class) {
+                out.push_str(&data.name);
+            }
+        }
+        render_type_args(db, args, qualified, out);
+    }
+}
+
+fn render_class_name(db: &dyn Db, id: ClassId, qualified: bool, out: &mut String) {
+    if qualified {
+        out.push_str(&id.qualified_name(db));
+    } else {
+        // 成员类显示成 `Map.Entry`
+        let binary = id.binary_name(db);
+        let tail = binary.rsplit('/').next().unwrap_or(&binary);
+        out.push_str(&tail.replace('$', "."));
+    }
+}
+
+fn render_type_args(db: &dyn Db, args: &[Ty], qualified: bool, out: &mut String) {
+    if args.is_empty() {
+        return;
+    }
+    out.push('<');
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        arg.render(db, qualified, out);
+    }
+    out.push('>');
 }
 
 /// 源码里的匿名类（二进制名的最后一段是数字时才去查类）。
@@ -449,18 +488,18 @@ impl Subst {
         }
     }
 
-    /// 类的类型参数 → 给定的实参。实参个数不符（原始类型）时，参数擦除为 `Object`。
+    /// 类的类型参数 → 给定的实参。`args` 的前 `n` 个（`n` 是本类自己的类型参数个数）属于本类，
+    /// 后面的依次是外层类的（`Outer<String>.Inner` 是 `[String]`），见 [`Ty::Class`] 的约定。
+    /// 本类的实参个数不符（原始类型）时，本类的参数擦除为 `Object`；外层没有给出实参时保持原样
+    /// （在 `Outer<T>.Inner` 自己里面，`T` 就是作用域里的那个类型变量）。
     pub fn for_class(db: &dyn Db, class: ClassId, args: &[Ty]) -> Subst {
         let Some(data) = class_header(db, class) else {
             return Subst::empty();
         };
         let n = data.type_params.len();
-        if n == 0 {
-            return Subst::empty();
-        }
         // 原始类型：类型参数换成它的擦除（第一个上界的擦除，没有上界时是 `Object`）
-        let raw = args.len() != n;
-        let entries = (0..n)
+        let raw = args.len() < n;
+        let mut entries: Vec<(TypeParamId, Ty)> = (0..n)
             .map(|i| {
                 let id = TypeParamId {
                     owner: GenericOwner::Class(class),
@@ -474,6 +513,23 @@ impl Subst {
                 (id, ty)
             })
             .collect();
+        // 后面的是外层类的实参；没给外层实参时什么也不做（外层类型参数保持原样）
+        let mut offset = n;
+        let mut current = hir_def::outer_class(db, class);
+        while let Some(c) = current {
+            let m = class_header(db, c).map_or(0, |data| data.type_params.len());
+            if m > 0 && args.len() >= offset + m {
+                for i in 0..m {
+                    let id = TypeParamId {
+                        owner: GenericOwner::Class(c),
+                        idx: i as u32,
+                    };
+                    entries.push((id, args[offset + i].clone()));
+                }
+            }
+            offset += m;
+            current = hir_def::outer_class(db, c);
+        }
         Subst { entries }
     }
 
@@ -506,13 +562,13 @@ impl Subst {
             return receiver.clone();
         }
         let subst = Subst::for_member_access(db, *class, args);
-        if subst.entries.len() != args.len() {
+        // 原始类型时条目数是本类的类型参数个数，和写出的实参对不上：保持原样
+        if subst.entries.is_empty() || subst.entries.len() > args.len() {
             return receiver.clone();
         }
-        Ty::Class(
-            *class,
-            subst.entries.into_iter().map(|(_, ty)| ty).collect(),
-        )
+        let mut new_args: Vec<Ty> = subst.entries.into_iter().map(|(_, ty)| ty).collect();
+        new_args.extend(args[new_args.len()..].iter().cloned());
+        Ty::Class(*class, new_args.into())
     }
 
     /// 接收者类型对应的替换（非类类型为空）。

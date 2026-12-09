@@ -4,6 +4,7 @@ use hir_def::{
     all_supers, class_data, class_header, class_source_file, direct_supers, lookup_class,
     lower_type, member_type, package_exists, resolve_qualified_class_from, resolve_simple_type,
     ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name, PrimitiveType, TypeNs,
+    TypeParamId,
 };
 use syntax::{
     ast::{self, AstNode},
@@ -12,7 +13,7 @@ use syntax::{
 
 use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution, ResultTy};
 use crate::{
-    lower::{class_supertypes, method_sig, non_interface_components, this_ty},
+    lower::{class_supertypes, method_sig, non_interface_components, this_ty, type_param_bounds},
     members::{
         constructors, functional_method, lookup_field, lookup_methods, FieldCandidate,
         MethodCandidate,
@@ -21,7 +22,7 @@ use crate::{
         certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call, Inference,
     },
     subtype::{binary_numeric_promotion, is_subtype, lub, primitive_widens},
-    ty::{Subst, Ty},
+    ty::{Subst, Ty, Wildcard},
 };
 
 /// 表达式位置上的一个名字可能是值，也可能只是类型名或包名（作为限定符）。
@@ -449,13 +450,13 @@ impl InferCtx<'_> {
         // `outer.new Inner()`：`Inner` 是 `outer` 的类型的成员类，不按词法作用域解析
         let mut missing_member = None;
         let inner_of_qualifier = match (qualifier_ty, ty_node) {
-            (Some(receiver @ Ty::Class(outer, _)), ast::Type::ClassType(class_ty)) => {
+            (Some(receiver @ Ty::Class(outer, outer_args)), ast::Type::ClassType(class_ty)) => {
                 match class_ty
                     .name_ref()
                     .as_ref()
                     .and_then(|name| member_type(db, *outer, &name.text()))
                 {
-                    Some(inner) => Some(Ty::class(inner)),
+                    Some(inner) => Some(self.member_class_ty(inner, class_ty, outer_args)),
                     // 限定符的类型是已知的类、继承链可靠却没有这个成员类：javac 报
                     // cannot find symbol，不能再按词法作用域解析（外层类的同名成员类不算）
                     None => match class_ty.name_ref() {
@@ -1837,9 +1838,13 @@ impl InferCtx<'_> {
                     }
                 }
                 // 返回类型是代换进来的 `? extends X`（`List<? extends Number>` 上的 `get`）：
-                // 捕获出来的类型变量用作值时就是它的上界
+                // 捕获出来的类型变量用作值时就是它的上界。`? super X` 保留成捕获变量：
+                // 上界是 Object，下界是 X，能赋给 Object、不能赋给 X
                 let ty = match resolved.return_ty(db, expected) {
-                    Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => (*bound).clone(),
+                    Ty::Wildcard(Wildcard::Extends(bound)) => (*bound).clone(),
+                    Ty::Wildcard(Wildcard::Super(lower)) => {
+                        self.capture_lower_bound(&resolved, (*lower).clone())
+                    }
                     ty => ty,
                 };
                 // 实参里的菱形匿名类（`body(new ParameterizedTypeReference<>() {})`）：类型实参
@@ -1891,6 +1896,35 @@ impl InferCtx<'_> {
             }
             None => Ty::Unknown,
         }
+    }
+
+    /// 成员返回类型代换出来是 `? super X` 时，结果是一个捕获变量（JLS §5.1.10）：上界是类型
+    /// 参数声明的上界（没有时是 `Object`），下界是 `X`。
+    fn capture_lower_bound(&self, call: &Call, lower: Ty) -> Ty {
+        let db = self.db;
+        let mut parts: Vec<Ty> = Vec::new();
+        if let Ty::TypeParam(param) = &call.sig.ret {
+            if param.owner == GenericOwner::Class(call.method.class)
+                && self.hierarchy_is_reliable(call.method.class)
+                && matches!(
+                    call.receiver_subst.get(*param),
+                    Some(Ty::Wildcard(Wildcard::Super(_)))
+                )
+            {
+                for bound in type_param_bounds(db, *param).iter() {
+                    parts.push(bound.subst(&call.receiver_subst));
+                }
+            }
+        }
+        let upper = match parts.len() {
+            0 => Ty::object(db),
+            1 => parts.pop().unwrap_or_else(|| Ty::object(db)),
+            _ => Ty::Intersection(parts.into()),
+        };
+        Ty::Wildcard(Wildcard::Capture {
+            upper: std::sync::Arc::new(upper),
+            lower: Some(std::sync::Arc::new(lower)),
+        })
     }
 
     /// 表达式没有目标类型：它（可以隔着括号）是成员访问的接收者、表达式语句或者 `var` 的初始值。
@@ -2229,6 +2263,44 @@ impl InferCtx<'_> {
         is_final && !is_subtype(db, class_ty, iface_ty)
     }
 
+    /// `outer.new Inner(..)` 里 `Inner` 的类型：自己的类型实参在前，外层类型的实参在后面
+    /// （见 [`Ty::Class`](crate::ty::Ty::Class)）。菱形时自己的位置是待推断的类型参数。
+    fn member_class_ty(&self, inner: ClassId, class_ty: &ast::ClassType, outer_args: &[Ty]) -> Ty {
+        let n = class_header(self.db, inner).map_or(0, |data| data.type_params.len());
+        let written: Option<Vec<Ty>> = class_ty
+            .type_arg_list()
+            .map(|list| list.args().map(|ty| self.lower_ty(&ty)).collect());
+        let diamond = written.as_ref().is_some_and(|args| args.is_empty());
+        let mut args: Vec<Ty> = Vec::new();
+        if diamond {
+            for idx in 0..n {
+                args.push(Ty::TypeParam(TypeParamId {
+                    owner: GenericOwner::Class(inner),
+                    idx: idx as u32,
+                }));
+            }
+            args.extend(outer_args.iter().cloned());
+            return Ty::Class(inner, args.into());
+        }
+        let written = written.unwrap_or_default();
+        if outer_args.is_empty() {
+            args.extend(written);
+            return Ty::Class(inner, args.into());
+        }
+        // 写了外层实参：本类没写全的按原始类型擦除，后面的实参才对得上位置
+        let take = written.len().min(n);
+        args.extend(written.into_iter().take(take));
+        for idx in take..n {
+            let id = TypeParamId {
+                owner: GenericOwner::Class(inner),
+                idx: idx as u32,
+            };
+            args.push(Ty::TypeParam(id).erasure(self.db));
+        }
+        args.extend(outer_args.iter().cloned());
+        Ty::Class(inner, args.into())
+    }
+
     /// 构造器调用（`new`、`this(...)`、`super(...)`、枚举常量）。返回被构造对象的类型。
     /// `via_subclass`：经由 `super(...)` 或匿名类的实例创建表达式调用（见
     /// [`crate::members::is_constructor_accessible`]）。
@@ -2255,11 +2327,25 @@ impl InferCtx<'_> {
         };
 
         let is_interface = class_header(db, class).is_some_and(|d| d.is_interface());
-        let subst = if diamond {
-            Subst::empty()
+        // 菱形时自己的类型实参是待推断的类型参数，外层类型的实参（`outer.new Inner<>()`）是
+        // 确定的：代换后自己的仍是自己，外层的换成实际类型
+        let generic = if diamond {
+            let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+            let outer = class_ty.type_args().get(n..).unwrap_or(&[]);
+            let mut args: Vec<Ty> = (0..n)
+                .map(|idx| {
+                    Ty::TypeParam(TypeParamId {
+                        owner: GenericOwner::Class(class),
+                        idx: idx as u32,
+                    })
+                })
+                .collect();
+            args.extend(outer.iter().cloned());
+            Ty::Class(class, args.into())
         } else {
-            Subst::for_receiver(db, class_ty)
+            class_ty.clone()
         };
+        let subst = Subst::for_receiver(db, &generic);
         let candidates = if is_interface {
             Vec::new()
         } else {
@@ -2335,9 +2421,9 @@ impl InferCtx<'_> {
                 }
                 if standalone && expected.is_none() {
                     let n_args = args.args().count();
-                    return resolved.finish_standalone(db, &this_ty(db, class), n_args);
+                    return resolved.finish_standalone(db, &generic, n_args);
                 }
-                resolved.finish_ty(db, &this_ty(db, class), expected)
+                resolved.finish_ty(db, &generic, expected)
             }
             Some(_) => class_ty.clone(),
             None if diamond => diamond_fallback(),

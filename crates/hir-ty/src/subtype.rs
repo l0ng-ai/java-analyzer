@@ -81,9 +81,10 @@ pub fn find_super(db: &dyn Db, ty: &Ty, target: ClassId) -> Option<Ty> {
     })
 }
 
-/// 泛型类的原始类型（类型实参为空）。
+/// 泛型类的原始类型（本类自己的类型实参没写全）。
 fn is_raw(db: &dyn Db, class: ClassId, args: &[Ty]) -> bool {
-    args.is_empty() && hir_def::class_header(db, class).is_some_and(|d| !d.type_params.is_empty())
+    let n = hir_def::class_header(db, class).map_or(0, |d| d.type_params.len());
+    args.len() < n
 }
 
 /// 类型本身是原始类型，或者它的父类型链上经过了原始类型（`class TreeList extends AbstractList`）：
@@ -354,7 +355,7 @@ impl<'a> Incompatibility<'a> {
                 (self.reliable)(*class)
                     && !is_raw(self.db, *class, args)
                     && hir_def::class_header(self.db, *class)
-                        .is_some_and(|d| d.type_params.len() == args.len())
+                        .is_some_and(|d| args.len() >= d.type_params.len())
                     && args.iter().all(|a| self.plain(a, true))
             }
             Ty::Array(element) => match &**element {

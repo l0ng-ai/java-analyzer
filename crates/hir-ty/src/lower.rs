@@ -20,11 +20,7 @@ pub fn lower_type_ref(db: &dyn Db, scope: &TypeScope, ty: &TypeRef) -> Ty {
             let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
             match resolve_type_path(db, scope, &names) {
                 Some(TypeNs::Class(class)) => {
-                    let args = segments.last().map(|s| s.args.as_slice()).unwrap_or(&[]);
-                    Ty::Class(
-                        class,
-                        args.iter().map(|a| lower_type_ref(db, scope, a)).collect(),
-                    )
+                    Ty::Class(class, path_type_args(db, scope, class, segments).into())
                 }
                 Some(TypeNs::TypeParam(param)) => Ty::TypeParam(param),
                 None => Ty::Unknown,
@@ -50,6 +46,82 @@ pub fn lower_type_ref(db: &dyn Db, scope: &TypeScope, ty: &TypeRef) -> Ty {
             Ty::Intersection(parts.iter().map(|p| lower_type_ref(db, scope, p)).collect())
         }
     }
+}
+
+/// 类型路径里写出的实参。最后一段属于路径指向的那个类，前面的段依次属于它的外层类：
+/// `Outer<String>.Inner` 是 `[String]`。外层段没有写实参时保持原样（在 `Outer<T>.Inner`
+/// 自己里面，`T` 就是作用域里的类型变量）。
+fn path_type_args(
+    db: &dyn Db,
+    scope: &TypeScope,
+    class: ClassId,
+    segments: &[hir_def::PathSegment],
+) -> Vec<Ty> {
+    // 从内到外每一层写出的实参；None 表示路径里没有这一层
+    let mut written: Vec<Option<Vec<Ty>>> = Vec::new();
+    let mut current = Some(class);
+    let mut at = segments.len();
+    while let Some(c) = current {
+        let Some(idx) = at.checked_sub(1) else {
+            break;
+        };
+        let segment = &segments[idx];
+        let name_matches = idx + 1 == segments.len()
+            || class_header(db, c).is_some_and(|data| data.name == segment.name);
+        if !name_matches {
+            break;
+        }
+        written.push(Some(
+            segment
+                .args
+                .iter()
+                .map(|a| lower_type_ref(db, scope, a))
+                .collect(),
+        ));
+        at = idx;
+        current = hir_def::outer_class(db, c);
+    }
+
+    // 外层没有写出实参：保持原样（本类自己的实参就是路径最后一段的）
+    let has_outer = written
+        .iter()
+        .skip(1)
+        .any(|args| args.as_ref().is_some_and(|args| !args.is_empty()));
+    if !has_outer {
+        return written.into_iter().next().flatten().unwrap_or_default();
+    }
+
+    let mut args: Vec<Ty> = Vec::new();
+    for (level, outer) in written.into_iter().enumerate() {
+        let Some(class) = class_at(db, class, level) else {
+            break;
+        };
+        let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+        // 路径里没有这一层：外层实参到这里为止
+        let Some(outer) = outer else {
+            break;
+        };
+        // 写了外层实参、本层却没写全（原始类型或个数不符）：缺的按擦除补齐，让位置对得上
+        let take = outer.len().min(n);
+        args.extend(outer.into_iter().take(take));
+        for idx in take..n {
+            let id = TypeParamId {
+                owner: GenericOwner::Class(class),
+                idx: idx as u32,
+            };
+            args.push(Ty::TypeParam(id).erasure(db));
+        }
+    }
+    args
+}
+
+/// `class` 往上第 `level` 层的外层类（0 是它自己）。
+fn class_at(db: &dyn Db, class: ClassId, level: usize) -> Option<ClassId> {
+    let mut current = class;
+    for _ in 0..level {
+        current = hir_def::outer_class(db, current)?;
+    }
+    Some(current)
 }
 
 /// 类在自己内部看到的类型：实参就是它自己的类型参数（`List<E>`）。
