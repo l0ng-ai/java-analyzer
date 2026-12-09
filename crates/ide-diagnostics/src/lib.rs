@@ -987,7 +987,8 @@ fn unresolved_segment(path: &[ast::NameRef], name: &ast::NameRef) -> Diagnostic 
     }
 }
 
-/// 除 import 以外，文件里出现过的全部标识符（含注释里的词，Javadoc 的 `{@link Foo}` 也算使用）。
+/// 除 import 以外，文件里出现过的全部标识符，加上文档注释里引用的类型（`{@link Foo}`、
+/// `@see Foo`、`@throws Foo` 的第一段）。普通注释里的词不算：注释掉的代码不再用到它导入的类。
 pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     let mut used = FxHashSet::default();
     let tokens = cu
@@ -1004,13 +1005,19 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
                     used.insert(token.text().to_owned());
                 }
             }
-            kind if kind.is_trivia() && token.text().starts_with('/') => {
-                for word in token
-                    .text()
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                    .filter(|w| !w.is_empty())
-                {
-                    used.insert(word.to_owned());
+            kind if kind.is_trivia()
+                && token.text().starts_with("/**")
+                && token.text() != "/**/" =>
+            {
+                for segment in ide_db::doc_links::doc_segments(&token) {
+                    let ty = match &segment.target {
+                        ide_db::doc_links::DocTarget::Type(path) => path,
+                        ide_db::doc_links::DocTarget::Member { ty, .. } => ty,
+                        _ => continue,
+                    };
+                    if let Some(first) = ty.first() {
+                        used.insert(first.clone());
+                    }
                 }
             }
             _ => {}
@@ -2575,6 +2582,39 @@ class Main { Map<String, String> m; }
         )));
         assert!(
             !diags.iter().any(|(_, text)| text.contains("Map")),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn imports_named_only_in_comments_are_unused_unless_a_doc_comment_links_them() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.Optional;
+import java.util.Iterator;
+
+/**
+ * Keeps a {@link Map} of entries; see also {@link Set#add(Object)}.
+ * An Iterator in prose is not a link.
+ * @see Optional
+ */
+class Main {
+    // List<String> names = new ArrayList<>();
+    /* Iterator<String> it; */
+}
+"#,
+        );
+        let unused: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnusedImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unused,
+            ["import java.util.List;", "import java.util.Iterator;"],
             "{diags:?}"
         );
     }
