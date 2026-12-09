@@ -516,10 +516,35 @@ fn has_constant_condition(db: &dyn Db, result: &InferenceResult, body: &SyntaxNo
                 true,
             ),
             SyntaxKind::FOR_STMT => (ast::ForStmt::cast(node).and_then(|it| it.condition()), true),
-            SyntaxKind::CONDITIONAL_EXPR => (
-                ast::ConditionalExpr::cast(node).and_then(|it| it.condition()),
-                false,
-            ),
+            SyntaxKind::CONDITIONAL_EXPR => {
+                let Some(it) = ast::ConditionalExpr::cast(node) else {
+                    return false;
+                };
+                // boolean 的 `b ? 1 > 2 : 1 > 2` 两个分支也是条件：javac 分别追踪真假两条路径，
+                // 常量分支同样会造成走不到的路径
+                let boolean = match result.type_of(it.syntax().text_range()) {
+                    Some(Ty::Primitive(p)) => *p == PrimitiveType::Boolean,
+                    Some(Ty::Class(id, _)) => {
+                        hir::lookup_class(db, "java/lang/Boolean") == Some(*id)
+                    }
+                    Some(Ty::Array(_) | Ty::Null | Ty::Void) => false,
+                    _ => true,
+                };
+                if boolean
+                    && [it.then_expr(), it.else_expr()]
+                        .into_iter()
+                        .flatten()
+                        .any(|e| {
+                            !e.syntax()
+                                .descendants_with_tokens()
+                                .any(|t| t.kind() == SyntaxKind::NULL_KW)
+                                && !certainly_not_constant(db, result, body, &e)
+                        })
+                {
+                    return true;
+                }
+                (it.condition(), false)
+            }
             SyntaxKind::GUARD => (ast::Guard::cast(node).and_then(|it| it.expr()), false),
             SyntaxKind::BINARY_EXPR => {
                 let Some(it) = ast::BinaryExpr::cast(node.clone()).filter(|it| {

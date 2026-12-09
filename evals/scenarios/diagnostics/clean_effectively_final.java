@@ -421,6 +421,18 @@ class Main {
         };
     };
 
+    void constantConditionalBranches(boolean b) {
+        int x = 0;
+        if (b ? 1 > 2 : 1 > 2) x++;
+        Runnable r = () -> System.out.println(x);
+        int y = 0;
+        while (b ? 1 > 2 : 2 > 3) y++;
+        Runnable s = () -> System.out.println(y);
+        int z = 0;
+        if (!(b ? 1 < 2 : 1 < 2)) z++;
+        Runnable t = () -> System.out.println(z);
+    }
+
     enum Constant {
         A(switch (1) {
             default -> {

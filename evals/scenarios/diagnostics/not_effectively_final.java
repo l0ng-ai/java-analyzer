@@ -131,6 +131,13 @@ class Main {
         v++;
         Runnable r = () -> System.out.println(/*@field_lambda*/v);
     };
+
+    void nonBooleanConditional(boolean b) {
+        int x = 0;
+        int y = b ? 1 : 2;
+        x = y;
+        Runnable r = () -> System.out.println(/*@int_conditional*/x);
+    }
 }
 //? diag not-effectively-final anonymous
 //? diag not-effectively-final lambda_block
@@ -148,4 +155,5 @@ class Main {
 //? diag not-effectively-final long_method
 //? diag not-effectively-final reference_field_condition
 //? diag not-effectively-final field_lambda
+//? diag not-effectively-final int_conditional
 //? diag exact
