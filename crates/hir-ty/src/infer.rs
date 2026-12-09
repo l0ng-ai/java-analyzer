@@ -1721,6 +1721,30 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// `try` 的资源确定不是 `AutoCloseable`（JLS §14.20.3，`try (String s = "x")`）：
+    /// 只有类型完全已知、继承链可靠的类才下结论。未知类型、类型变量、数组、基本类型
+    /// 以及层次结构没解析全的类一律放过，宁可漏报也不误报。
+    fn check_closeable(&mut self, range: TextRange, ty: &Ty) {
+        if self.suppress_unresolved {
+            return;
+        }
+        let Some(auto_closeable) = hir_def::lookup_class(self.db, "java/lang/AutoCloseable") else {
+            return;
+        };
+        let Some(class) = self.reliable_class(ty) else {
+            return;
+        };
+        if !is_assignable(self.db, &Ty::class(class), &Ty::class(auto_closeable)) {
+            self.diagnostic(
+                range,
+                InferDiagnosticKind::TypeMismatch {
+                    expected: Ty::class(auto_closeable).display(self.db),
+                    actual: ty.display(self.db),
+                },
+            );
+        }
+    }
+
     /// `for (int s : names)`：元素类型确定不能赋给循环变量时报错（被遍历的表达式的类型要是
     /// 声明出来的，判断方式和 `check_assignable` 里一边是非泛型类型的情形一样）。
     fn check_element_type(&mut self, iter_expr: &ast::Expr, iterable: &Ty, declared: &Ty) {
@@ -2148,11 +2172,21 @@ impl<'a> InferCtx<'a> {
                 _ => Ty::Unknown,
             };
             let mut ty = declared.clone();
+            // 写出来的类型是确定的；`var` 的类型来自初值，只有初值的类型不依赖目标类型时才敢下结论
+            let mut certain = !is_var;
             if let Some(init) = declarator.initializer() {
                 let actual = self.infer_expr(&init, if is_var { None } else { Some(&declared) });
                 if is_var {
                     ty = actual;
+                    certain = self.has_target_free_type(&init);
                 }
+            }
+            let range = ty_node
+                .as_ref()
+                .map(|t| t.syntax().text_range())
+                .unwrap_or_else(|| resource.syntax().text_range());
+            if certain {
+                self.check_closeable(range, &ty);
             }
             if let Some(name) = declarator.name() {
                 let id = self.declare(&name, ty, LocalKind::Resource);
@@ -2161,7 +2195,10 @@ impl<'a> InferCtx<'a> {
                 }
             }
         } else if let Some(expr) = resource.expr() {
-            self.infer_expr(&expr, None);
+            let ty = self.infer_expr(&expr, None);
+            if self.has_target_free_type(&expr) {
+                self.check_closeable(expr.syntax().text_range(), &ty);
+            }
         }
     }
 

@@ -2682,6 +2682,86 @@ class Main<T> {
         assert!(mismatches.is_empty(), "{diags:?}");
     }
 
+    /// JLS 14.20.3：try-with-resources 的资源必须是 `AutoCloseable`。写出来的类型、
+    /// 只有 `close()` 但没实现接口的类、`var` 的初值、直接引用变量的资源表达式都要报。
+    #[test]
+    fn try_resource_must_be_auto_closeable() {
+        let diags = check(
+            r#"
+class Main {
+    static class OnlyClose { public void close() {} }
+    void bad() {
+        try (String s = "x") { }
+        try (final String s = "x") { }
+        try (OnlyClose r = new OnlyClose()) { }
+        try (var s = "x") { }
+        String s = "x";
+        try (s) { }
+        try (String a = "x"; String b = "y") { }
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        let expected = [
+            "String",
+            "String",
+            "OnlyClose",
+            "var",
+            "s",
+            "String",
+            "String",
+        ];
+        assert_eq!(mismatches, expected, "{diags:?}");
+    }
+
+    /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；未知类型、
+    /// 类型变量、数组、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
+    #[test]
+    fn try_resource_accepts_closeable_and_uncertain_types() {
+        let diags = check(
+            r#"
+class Main {
+    interface Closeable extends AutoCloseable {}
+    static class Impl implements AutoCloseable { public void close() {} }
+    static class Sub extends Impl {}
+    static class Direct implements Closeable { public void close() {} }
+    void ok() throws Exception {
+        try (AutoCloseable a = new Impl()) { }
+        try (final AutoCloseable a = new Impl()) { }
+        try (Closeable c = new Direct()) { }
+        try (Sub s = new Sub()) { }
+        try (var a = new Impl()) { }
+        try (Impl a = new Impl(); Impl b = new Impl()) { }
+        AutoCloseable a = new Impl();
+        try (a) { }
+        try (AutoCloseable n = null) { }
+        try (var n = null) { }
+    }
+    <T extends AutoCloseable> void generic(T t) throws Exception {
+        try (t) { }
+    }
+    void uncertain() {
+        try (Missing m = null) { }
+        try (var v = missing()) { }
+        String[] arr = {};
+        try (arr) { }
+        try (int i = 1) { }
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert!(mismatches.is_empty(), "{diags:?}");
+    }
+
     /// 注释里的 `\u000A`（JLS 3.3 在分词前翻译）结束注释：后面的
     /// `int x = 1;` 是真代码，javac 能编译，不该报 Cannot resolve symbol。
     #[test]
