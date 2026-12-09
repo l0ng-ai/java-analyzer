@@ -73,6 +73,71 @@ fn int_literal_value(expr: &ast::Expr) -> Option<i64> {
     }
 }
 
+/// 整数字面量（十进制 / 十六进制 / 八进制 / 二进制，含 `L`/`l` 后缀）的值是否超出
+/// `int` / `long` 能表示的范围（JLS 3.10.1）。
+///
+/// - 十进制 `int` 最大 2147483647，`long` 最大 9223372036854775807；唯一的例外是
+///   2147483648 / 9223372036854775808 作为一元负号的**直接**操作数（`-2147483648`、
+///   `-9223372036854775808L`，隔着括号的 `-(2147483648)` 不算）。
+/// - 十六进制 / 八进制 / 二进制是 32 / 64 位的位模式，可以占满全部位（`0xFFFFFFFF`、
+///   `0xFFFFFFFFFFFFFFFFL` 都合法），没有一元负号的例外。
+/// - 下划线不改变数值。
+fn int_literal_out_of_range(lit: &ast::Literal) -> bool {
+    let Some(token) = lit.token() else {
+        return false;
+    };
+    let long = match token.kind() {
+        SyntaxKind::INT_LITERAL => false,
+        SyntaxKind::LONG_LITERAL => true,
+        _ => return false,
+    };
+    let mut text: String = token.text().chars().filter(|c| *c != '_').collect();
+    if long {
+        text.pop(); // 去掉末尾的 L / l 后缀
+    }
+    let lower = text.to_ascii_lowercase();
+    let (digits, radix) = if let Some(hex) = lower.strip_prefix("0x") {
+        (hex, 16)
+    } else if let Some(bin) = lower.strip_prefix("0b") {
+        (bin, 2)
+    } else if lower.len() > 1 && lower.starts_with('0') {
+        (&lower[1..], 8)
+    } else {
+        (lower.as_str(), 10)
+    };
+    let value = match u128::from_str_radix(digits, radix) {
+        Ok(value) => value,
+        // 位数多到 u128 都放不下：一定是超出范围。数字本身不合法（比如八进制里的 8）
+        // 由别的检查处理，这里不误报「太大」。
+        Err(err) => return matches!(*err.kind(), std::num::IntErrorKind::PosOverflow),
+    };
+    let limit: u128 = match (long, radix) {
+        (false, 10) => 1 << 31,
+        (true, 10) => 1 << 63,
+        (false, _) => u128::from(u32::MAX),
+        (true, _) => u128::from(u64::MAX),
+    };
+    if radix == 10 {
+        // 十进制恰好等于 2^31 / 2^63 时，只有作为一元负号的直接操作数才合法
+        value > limit || (value == limit && !is_unary_minus_operand(lit))
+    } else {
+        value > limit
+    }
+}
+
+/// 字面量是不是一元负号的直接操作数（`-(2147483648)` 隔着括号不算，一元加号 / 按位取反
+/// 也不算）。
+fn is_unary_minus_operand(lit: &ast::Literal) -> bool {
+    lit.syntax()
+        .parent()
+        .and_then(ast::UnaryExpr::cast)
+        .is_some_and(|unary| {
+            unary
+                .op_token()
+                .is_some_and(|op| op.kind() == SyntaxKind::MINUS)
+        })
+}
+
 /// 常量值能否不丢失地收窄成 byte / short / char。
 fn int_fits(value: i64, target: hir_def::PrimitiveType) -> bool {
     use hir_def::PrimitiveType as P;
@@ -252,6 +317,8 @@ pub enum InferDiagnosticKind {
     PrimitiveLock {
         ty: String,
     },
+    /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
+    IntegerLiteralOutOfRange,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]

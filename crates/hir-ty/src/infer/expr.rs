@@ -399,17 +399,25 @@ impl InferCtx<'_> {
         // 期望类型是声明出来的目标类型：只传给方法调用本身和括号、条件表达式的分支
         let declared_target = std::mem::take(&mut self.declared_target);
         let ty = match expr {
-            ast::Expr::Literal(it) => match it.kind() {
-                Some(SyntaxKind::INT_LITERAL) => Ty::INT,
-                Some(SyntaxKind::LONG_LITERAL) => Ty::Primitive(PrimitiveType::Long),
-                Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
-                Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
-                Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
-                Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
-                Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
-                Some(SyntaxKind::NULL_KW) => Ty::Null,
-                _ => Ty::Unknown,
-            },
+            ast::Expr::Literal(it) => {
+                if super::int_literal_out_of_range(it) {
+                    self.diagnostic(
+                        expr.syntax().text_range(),
+                        InferDiagnosticKind::IntegerLiteralOutOfRange,
+                    );
+                }
+                match it.kind() {
+                    Some(SyntaxKind::INT_LITERAL) => Ty::INT,
+                    Some(SyntaxKind::LONG_LITERAL) => Ty::Primitive(PrimitiveType::Long),
+                    Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
+                    Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
+                    Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
+                    Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
+                    Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
+                    Some(SyntaxKind::NULL_KW) => Ty::Null,
+                    _ => Ty::Unknown,
+                }
+            }
             ast::Expr::NameExpr(it) => {
                 return match it.name_ref() {
                     Some(name_ref) => self.resolve_simple_name(&name_ref),

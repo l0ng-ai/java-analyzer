@@ -207,6 +207,8 @@ pub enum DiagnosticCode {
     Unchecked,
     /// 继承关系成环（`class A extends B`，而 `B extends A`）
     CyclicInheritance,
+    /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
+    IntegerLiteralOutOfRange,
 }
 
 impl DiagnosticCode {
@@ -322,6 +324,7 @@ impl DiagnosticCode {
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
+            DiagnosticCode::IntegerLiteralOutOfRange => "integer-literal-out-of-range",
         }
     }
 }
@@ -603,6 +606,10 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                         "Cannot infer type for local variable `{name}`: {reason}"
                     ),
                     DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::IntegerLiteralOutOfRange => (
+                    base_db::trs!("整数太大", "Integer number too large").to_owned(),
+                    DiagnosticCode::IntegerLiteralOutOfRange,
                 ),
             };
             out.push(Diagnostic {
@@ -1963,6 +1970,129 @@ mod tests {
             .into_iter()
             .map(|d| (d.code, d.message))
             .collect()
+    }
+
+    /// 同 [`check`]，但返回 (代码, 诊断文案)，用来断言消息的确切文本。
+    fn integer_literal_messages(text: &str) -> Vec<(DiagnosticCode, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let config = DiagnosticsConfig::default();
+        let diags = diagnostics(&fx.db, file, &config);
+        assert_eq!(diags, whole_file_diagnostics(&fx.db, file, &config));
+        diags.into_iter().map(|d| (d.code, d.message)).collect()
+    }
+
+    /// JLS 3.10.1：十进制 int / long 字面量超出范围，或边界值 2147483648 /
+    /// 9223372036854775808 不是一元负号的直接操作数；十六进制 / 八进制 / 二进制超过
+    /// 32 / 64 位。javac 一律报 `integer number too large`。
+    #[test]
+    fn reports_out_of_range_integer_literals() {
+        let diags = check(
+            r#"
+class Main {
+    // 十进制 int
+    int a = 2147483648;
+    long b = 2147483648;       // 字面量本身太大，赋给 long 也不行
+    int c = 2147483649;
+    int d = +2147483648;       // 一元加号不算
+    int e = ~2147483648;       // 按位取反不算
+    int f = -(2147483648);     // 隔着括号不算
+    int g = 1 + 2147483648;    // 不是一元负号的操作数
+    int h = -2147483649;       // 即便是一元负号的操作数，值仍然太大
+    // 十进制 long
+    long i = 9223372036854775808L;
+    long j = 9223372036854775809L;
+    long k = -9223372036854775809L;
+    // 十六进制 / 八进制 / 二进制超出 32 / 64 位
+    int l = 0x1_0000_0000;
+    int m = 040000000000;
+    int n = 0b100000000000000000000000000000000;
+    long o = 0x1_0000_0000_0000_0000L;
+    long p = 99999999999999999999999999999999999999999L;
+}
+"#,
+        );
+        let out_of_range: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IntegerLiteralOutOfRange)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            out_of_range,
+            [
+                "2147483648",
+                "2147483648",
+                "2147483649",
+                "2147483648",
+                "2147483648",
+                "2147483648",
+                "2147483648",
+                "2147483649",
+                "9223372036854775808L",
+                "9223372036854775809L",
+                "9223372036854775809L",
+                "0x1_0000_0000",
+                "040000000000",
+                "0b100000000000000000000000000000000",
+                "0x1_0000_0000_0000_0000L",
+                "99999999999999999999999999999999999999999L",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 这些边界值 javac 都接受，不能误报：int / long 的最大值、最小值的负号写法、
+    /// 十六进制 / 八进制 / 二进制占满 32 / 64 位的位模式、下划线、以及合法的长字面量。
+    #[test]
+    fn accepts_boundary_integer_literals() {
+        let diags = check(
+            r#"
+class Main {
+    int a = 2147483647;
+    int b = -2147483648;
+    int c = 0xFFFFFFFF;
+    int d = 0x80000000;
+    int e = 2_147_483_647;
+    int f = -2_147_483_648;
+    int g = 037777777777;
+    int h = 020000000000;
+    int i = 0b11111111111111111111111111111111;
+    int j = 1 + -2147483648;
+    long k = 9223372036854775807L;
+    long l = -9223372036854775808L;
+    long m = 0xFFFFFFFFFFFFFFFFL;
+    long n = 0x8000000000000000L;
+    long o = 2147483648L;
+    long p = 0xFFFFFFFFL;
+    long q = 01777777777777777777777L;
+}
+"#,
+        );
+        let out_of_range: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IntegerLiteralOutOfRange)
+            .collect();
+        assert!(out_of_range.is_empty(), "{diags:?}");
+    }
+
+    /// 诊断的文案两种语言都要有，且与 javac 的 `integer number too large` 对应。
+    #[test]
+    fn integer_literal_out_of_range_message() {
+        let diags = integer_literal_messages(
+            r#"class Main { int a = 2147483648; long b = 9223372036854775808L; }"#,
+        );
+        let messages: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IntegerLiteralOutOfRange)
+            .map(|(_, message)| message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 2, "{diags:?}");
+        for message in messages {
+            assert!(
+                message == "整数太大" || message == "Integer number too large",
+                "unexpected message: {message}"
+            );
+        }
     }
 
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
