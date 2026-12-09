@@ -19,7 +19,7 @@ use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, class_data, class_header, is_accessible, is_subtype, lower_modifiers,
     method_sig, BodyId, ClassId, ClassKind, GenericOwner, InferenceResult, MethodId, Modifiers,
-    Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility,
+    Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -1106,6 +1106,8 @@ struct AnonymousMethod {
     flags: Modifiers,
     params: Vec<Ty>,
     ret: Ty,
+    /// 声明的受检异常（`throws` 子句）
+    throws: Vec<Ty>,
     n_type_params: usize,
     /// 擦除后的形参类型，见 [`erased_param_key`]
     keys: Vec<Option<String>>,
@@ -1155,6 +1157,12 @@ fn anonymous_methods(
             let ret = method
                 .return_type()
                 .map_or(Ty::Unknown, |t| sema.resolve_type(file, &t));
+            let throws: Vec<Ty> = method
+                .throws_clause()
+                .into_iter()
+                .flat_map(|clause| clause.types())
+                .map(|t| sema.resolve_type(file, &t))
+                .collect();
             let (flags, _) = lower_modifiers(method.modifier_list());
             let keys = params
                 .iter()
@@ -1166,6 +1174,7 @@ fn anonymous_methods(
                 flags,
                 params,
                 ret,
+                throws,
                 n_type_params: method
                     .type_param_list()
                     .map_or(0, |list| list.type_params().count()),
@@ -1252,6 +1261,7 @@ fn anonymous_body_checks(
                 flags: method.flags,
                 params: method.params.clone(),
                 ret: method.ret.clone(),
+                throws: method.throws.clone(),
                 n_type_params: method.n_type_params,
                 is_constructor: false,
                 is_interface: false,
@@ -1611,12 +1621,70 @@ struct OwnMethod {
     flags: Modifiers,
     params: Vec<Ty>,
     ret: Ty,
+    /// 声明的受检异常（`throws` 子句）
+    throws: Vec<Ty>,
     n_type_params: usize,
     is_constructor: bool,
     is_interface: bool,
     kind: ClassKind,
     is_anonymous: bool,
     method: Option<MethodId>,
+}
+
+/// 类型里出现的所有类及其祖先是否都解析成功。
+fn ty_hierarchy_is_resolved(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Class(class, args) => {
+            hierarchy_is_resolved(db, *class)
+                && args.iter().all(|a| ty_hierarchy_is_resolved(db, a))
+        }
+        Ty::Array(element) => ty_hierarchy_is_resolved(db, element),
+        Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+            ty_hierarchy_is_resolved(db, bound)
+        }
+        Ty::Intersection(parts) => parts.iter().all(|p| ty_hierarchy_is_resolved(db, p)),
+        _ => true,
+    }
+}
+
+/// 覆写方法声明的 `throws` 里确定不合法的第一个受检异常（JLS §8.4.8.3）：每个受检异常都必须
+/// 是某个被覆写方法声明的异常（代换之后）的子类型，非受检异常不受限制。含有解析不出来的类型、
+/// 类型变量，或者继承链不完整时返回 `None`（说不准，不报）。
+fn wider_checked_exception(db: &dyn Db, own: &[Ty], sup: &[Ty]) -> Option<Ty> {
+    let uncertain = |tys: &[Ty]| {
+        tys.iter()
+            .any(|ty| ty.contains_unknown() || ty.mentions_params_where(&|_| true))
+    };
+    if uncertain(own) || uncertain(sup) {
+        return None;
+    }
+    let (Some(throwable), Some(runtime_exception), Some(error)) = (
+        hir::lookup_class(db, "java/lang/Throwable"),
+        hir::lookup_class(db, "java/lang/RuntimeException"),
+        hir::lookup_class(db, "java/lang/Error"),
+    ) else {
+        return None;
+    };
+    let unchecked = |ty: &Ty| {
+        is_subtype(db, ty, &Ty::class(runtime_exception)) || is_subtype(db, ty, &Ty::class(error))
+    };
+    for ty in own {
+        if !ty_hierarchy_is_resolved(db, ty) {
+            return None;
+        }
+        // 不是异常类型（javac 另报）：不在这里判断
+        if !is_subtype(db, ty, &Ty::class(throwable)) || unchecked(ty) {
+            continue;
+        }
+        if sup.iter().any(|s| is_subtype(db, ty, s)) {
+            continue;
+        }
+        if sup.iter().any(|s| !ty_hierarchy_is_resolved(db, s)) {
+            return None;
+        }
+        return Some(ty.clone());
+    }
+    None
 }
 
 fn override_checks(
@@ -1647,6 +1715,7 @@ fn override_checks(
             flags: decl.flags,
             params: sig.params.clone(),
             ret: sig.ret.clone(),
+            throws: sig.throws.clone(),
             n_type_params: decl.type_params.len(),
             is_constructor: decl.is_constructor,
             is_interface: data.is_interface(),
@@ -1773,6 +1842,25 @@ fn override_checks_of(
                     own.ret.display(db),
                     own.name,
                     super_ret.display(db)
+                ),
+            ));
+            return;
+        }
+        let super_throws: Vec<Ty> = super_sig
+            .throws
+            .iter()
+            .map(|t| erase_if(db, t.subst(&subst), erase))
+            .collect();
+        if let Some(ty) = wider_checked_exception(db, &own.throws, &super_throws) {
+            out.push(error(
+                name_range,
+                DiagnosticCode::InvalidOverride,
+                base_db::tr!(
+                    "`{}` 不能覆写 `{owner_name}.{}`：被覆写的方法没有声明异常 `{}`",
+                    "`{}` cannot override `{owner_name}.{}`: overridden method does not throw `{}`",
+                    own.name,
+                    own.name,
+                    ty.display(db)
                 ),
             ));
             return;
