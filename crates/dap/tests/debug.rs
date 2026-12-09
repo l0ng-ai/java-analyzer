@@ -1684,6 +1684,10 @@ public class Helper {
     public static int forward(int x) {
         return Target.work(x + 1);
     }
+
+    public static int id(int x) {
+        return x;
+    }
 }
 "#;
 
@@ -1798,6 +1802,289 @@ fn step_filters_skip_matching_classes() {
     client.wait_event("terminated");
     assert!(child.wait().unwrap().success());
     client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 以挂起方式启动等待调试器连接的 JVM，返回进程和它监听的端口。
+fn spawn_suspended(jdk: &Path, out: &Path, main_class: &str) -> (std::process::Child, u16) {
+    let mut child = Command::new(tool(jdk, "java"))
+        .arg("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0")
+        .arg("-cp")
+        .arg(out)
+        .arg(main_class)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port = line
+        .trim()
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or_else(|| panic!("无法从 `{line}` 读出端口"));
+    (child, port)
+}
+
+/// 过滤的类里有条件不成立的断点或日志点、表达式调用了没被过滤的方法：求值时那个方法里的单步事件
+/// 用掉了单步请求的计数，调用结束后要把单步重新装上，不能让这次步入丢掉、程序一直跑下去。
+#[test]
+fn step_filters_survive_conditions_that_call_methods() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("step-filters-eval");
+    let target = dir.join("src/demo/Target.java");
+    let helper = dir.join("src/demo/filtered/Helper.java");
+    let main = dir.join("src/demo/StepFilterMain.java");
+    write(&target, STEP_FILTER_TARGET_JAVA);
+    write(&helper, STEP_FILTER_HELPER_JAVA);
+    write(&main, STEP_FILTER_MAIN_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&target, &helper, &main]);
+
+    let condition = json!({"line": 7, "condition": "demo.Target.work(0) < 0"});
+    let logpoint = json!({"line": 7, "logMessage": "w={demo.Target.work(0)}"});
+    for attach in [false, true] {
+        for (breakpoint, skip_synthetics) in
+            [(&condition, false), (&logpoint, false), (&condition, true)]
+        {
+            let case = format!("attach={attach} skipSynthetics={skip_synthetics} {breakpoint}");
+            let mut client = Client::start();
+            let child = if attach {
+                let (child, port) = spawn_suspended(&jdk, &out, "demo.StepFilterMain");
+                client.request(
+                    "attach",
+                    json!({
+                        "hostName": "127.0.0.1",
+                        "port": port,
+                        "projectRoot": dir,
+                        "stepFilters": ["demo.filtered.*"],
+                        "skipSynthetics": skip_synthetics,
+                    }),
+                );
+                Some(child)
+            } else {
+                client.request(
+                    "launch",
+                    json!({
+                        "mainClass": "demo.StepFilterMain",
+                        "projectRoot": dir,
+                        "classPaths": [out],
+                        "javaExec": java(&jdk),
+                        "stepFilters": ["demo.filtered.*"],
+                        "skipSynthetics": skip_synthetics,
+                    }),
+                );
+                None
+            };
+            client.wait_event("initialized");
+            client.request(
+                "setBreakpoints",
+                json!({"source": {"path": main}, "breakpoints": [{"line": 7}]}),
+            );
+            client.request(
+                "setBreakpoints",
+                json!({"source": {"path": helper}, "breakpoints": [breakpoint]}),
+            );
+            client.request("configurationDone", json!({}));
+            let thread = client.wait_stopped("breakpoint");
+            // 起点取自客户端问到的调用栈；之后在监视里调用方法（线程恢复过一次）也不影响
+            let (frame, ..) = client.top_frame(thread);
+            client.request(
+                "evaluate",
+                json!({"expression": "demo.Target.work(0)", "frameId": frame}),
+            );
+            client.request("stepIn", json!({"threadId": thread}));
+            let thread = client.wait_stopped("step");
+            let (_, name, line, _) = client.top_frame(thread);
+            assert_eq!((name.as_str(), line), ("Target.work", 5), "{case}");
+            client.request("continue", json!({"threadId": thread}));
+            client.wait_event("terminated");
+            if breakpoint.get("logMessage").is_some() {
+                assert!(client.output.contains("w=1"), "{case}: {}", client.output);
+            }
+            match child {
+                Some(mut child) => assert!(child.wait().unwrap().success(), "{case}"),
+                None => assert!(
+                    client.output.contains("result=13"),
+                    "{case}: {}",
+                    client.output
+                ),
+            }
+            client.finish();
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const STEP_FILTER_SAME_LINE_JAVA: &str = r#"package demo;
+
+import demo.filtered.Helper;
+
+public class SameLineMain {
+    public static void main(String[] args) {
+        int a = Helper.id(5) + Target.work(1);
+        System.out.println("result=" + a);
+    }
+}
+"#;
+
+/// 同一行先调用过滤的类、再调用别的方法：求值用掉计数后重新安装的单步从过滤的方法里开始，
+/// 返回这一行时不能多停一次，要直接进入后面的方法。
+#[test]
+fn step_filters_resume_past_the_starting_line() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("step-filters-same-line");
+    let target = dir.join("src/demo/Target.java");
+    let helper = dir.join("src/demo/filtered/Helper.java");
+    let main = dir.join("src/demo/SameLineMain.java");
+    write(&target, STEP_FILTER_TARGET_JAVA);
+    write(&helper, STEP_FILTER_HELPER_JAVA);
+    write(&main, STEP_FILTER_SAME_LINE_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&target, &helper, &main]);
+
+    for breakpoint in [
+        json!({"line": 11, "condition": "demo.Target.work(0) < 0"}),
+        json!({"line": 11, "logMessage": "w={demo.Target.work(0)}"}),
+    ] {
+        let mut client = Client::start();
+        client.request(
+            "launch",
+            json!({
+                "mainClass": "demo.SameLineMain",
+                "projectRoot": dir,
+                "classPaths": [out],
+                "javaExec": java(&jdk),
+                "stepFilters": ["demo.filtered.*"],
+            }),
+        );
+        client.wait_event("initialized");
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": main}, "breakpoints": [{"line": 7}]}),
+        );
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": helper}, "breakpoints": [breakpoint]}),
+        );
+        client.request("configurationDone", json!({}));
+        let thread = client.wait_stopped("breakpoint");
+        client.top_frame(thread);
+        client.request("stepIn", json!({"threadId": thread}));
+        let thread = client.wait_stopped("step");
+        let (_, name, line, _) = client.top_frame(thread);
+        assert_eq!((name.as_str(), line), ("Target.work", 5), "{breakpoint}");
+        client.request("continue", json!({"threadId": thread}));
+        client.wait_event("terminated");
+        assert!(client.output.contains("result=8"), "{}", client.output);
+        client.finish();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const STEP_FILTER_RETRY_JAVA: &str = r#"package demo.filtered;
+
+import demo.RetryMain;
+
+public class Retry {
+    public static int run(int i) {
+        if (i == 0) {
+            throw new IllegalStateException();
+        }
+        return 1;
+    }
+
+    public static int twice() {
+        int calls = 0;
+        for (int i = 0; i < 2; i++) {
+            try {
+                calls += RetryMain.work(i);
+            } catch (IllegalStateException e) {
+                calls += 10;
+            }
+        }
+        return calls;
+    }
+}
+"#;
+
+const STEP_FILTER_RETRY_MAIN_JAVA: &str = r#"package demo;
+
+import demo.filtered.Retry;
+
+public class RetryMain {
+    public static int work(int i) {
+        return Retry.run(i);
+    }
+
+    public static void main(String[] args) {
+        System.out.println("calls=" + Retry.twice());
+    }
+}
+"#;
+
+/// 发起单步的那次调用抛异常退出、同一个方法又被调用了一次：栈深、方法、行号都和起点一样，
+/// 但这是新的调用，重新安装的单步要停在这里。
+#[test]
+fn step_filters_stop_when_the_starting_method_is_entered_again() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("step-filters-retry");
+    let target = dir.join("src/demo/Target.java");
+    let retry = dir.join("src/demo/filtered/Retry.java");
+    let main = dir.join("src/demo/RetryMain.java");
+    write(&target, STEP_FILTER_TARGET_JAVA);
+    write(&retry, STEP_FILTER_RETRY_JAVA);
+    write(&main, STEP_FILTER_RETRY_MAIN_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&target, &retry, &main]);
+
+    for breakpoint in [
+        json!({"line": 7, "condition": "demo.Target.work(0) < 0"}),
+        json!({"line": 7, "logMessage": "w={demo.Target.work(0)}"}),
+    ] {
+        let mut client = Client::start();
+        client.request(
+            "launch",
+            json!({
+                "mainClass": "demo.RetryMain",
+                "projectRoot": dir,
+                "classPaths": [out],
+                "javaExec": java(&jdk),
+                "stepFilters": ["demo.filtered.*"],
+            }),
+        );
+        client.wait_event("initialized");
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": main}, "breakpoints": [{"line": 7}]}),
+        );
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": retry}, "breakpoints": [breakpoint]}),
+        );
+        client.request("configurationDone", json!({}));
+        let thread = client.wait_stopped("breakpoint");
+        let (frame, ..) = client.top_frame(thread);
+        assert_eq!(client.evaluate(frame, "i"), "0");
+        // 去掉这个断点，第二次调用只能靠单步停下
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": main}, "breakpoints": []}),
+        );
+        client.top_frame(thread);
+        client.request("stepIn", json!({"threadId": thread}));
+        let thread = client.wait_stopped("step");
+        let (frame, name, line, _) = client.top_frame(thread);
+        assert_eq!((name.as_str(), line), ("RetryMain.work", 7), "{breakpoint}");
+        assert_eq!(client.evaluate(frame, "i"), "1", "{breakpoint}");
+        client.request("continue", json!({"threadId": thread}));
+        client.wait_event("terminated");
+        assert!(client.output.contains("calls=11"), "{}", client.output);
+        client.finish();
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -92,7 +92,7 @@ pub use crate::{
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
     move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
     navigation::{NavFile, NavigationTarget},
-    references::{HighlightedRange, ReferenceItem},
+    references::{AccessKind, FindUsages, HighlightedRange, ReferenceItem, UsageKind, UsagesScope},
     rename::SourceChange,
     signature_help::{SignatureHelp, SignatureInfo},
     signature_tracker::{SignatureTracker, TrackedSignature},
@@ -616,6 +616,23 @@ impl Analysis {
         })
     }
 
+    /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
+    pub fn find_usages(
+        &self,
+        position: FilePosition,
+        scope: UsagesScope,
+        include_declaration: bool,
+    ) -> Cancellable<Option<FindUsages>> {
+        self.with_db(|db| match Self::config_file(db, position.file_id) {
+            Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration)
+                .map(|usages| FindUsages {
+                    usages,
+                    complete: true,
+                }),
+            None => references::find_usages(db, position, scope, include_declaration),
+        })
+    }
+
     pub fn highlight_related(
         &self,
         position: FilePosition,
@@ -1050,6 +1067,25 @@ impl Analysis {
         decompile: bool,
     ) -> Cancellable<Option<String>> {
         self.with_db(|db| library::class_stub(db, binary_name, container, decompile))
+    }
+
+    /// 不在类路径上的 class 文件的桩代码（同 [`Analysis::class_stub`]）：`container` 接在类路径
+    /// 最后，放进一个单独的数据库，工作区的数据库不受影响。
+    pub fn class_stub_outside_class_path(
+        &self,
+        container: Arc<dyn classfile::ClassContainer>,
+        binary_name: &str,
+        decompile: bool,
+    ) -> Cancellable<Option<String>> {
+        let class_path = self.with_db(|db| workspace(db).class_path(db).clone())?;
+        let index = class_path.container_count() as u32;
+        let mut host = AnalysisHost::new();
+        host.apply_change(Change {
+            class_path: Some(Arc::new(class_path.with_container(container))),
+            ..Change::default()
+        });
+        host.analysis()
+            .class_stub(binary_name, Some(index), decompile)
     }
 
     /// 工作区源码里声明了二进制名为 `binary_name`（`a/b/Outer$Inner`）的类的文件。

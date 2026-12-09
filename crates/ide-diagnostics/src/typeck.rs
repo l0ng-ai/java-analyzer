@@ -17,9 +17,7 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype,
-    lower_modifiers, method_sig, BodyId, ClassId, ClassKind, GenericOwner, InferenceResult,
-    MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility,
+    all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype, lower_modifiers, method_sig, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -1021,8 +1019,9 @@ fn enum_has_constant_bodies(decl: &SyntaxNode) -> bool {
             .any(|constant| constant.body().is_some())
 }
 
-/// 类（名字是 `name`，诊断报在 `range` 上）和它继承来的抽象方法之间的检查：
+/// 类声明层面的检查：名字是 `name`，类上的诊断报在 `range` 上。
 ///
+/// - 擦除之后形参相同的两个方法互不覆写（javac 的 name clash）；
 /// - 具体类没有实现某个抽象方法（返回类型不兼容的同签名方法不算实现）；
 /// - 从父类继承来、用来实现抽象方法的方法不合格：静态方法、访问级别更窄、返回类型不兼容
 ///   （javac 报在类上："`A.m()` 不能实现 `I.m()`"）。
@@ -1036,17 +1035,19 @@ fn missing_implementation(
     let Some(data) = class_data(db, class) else {
         return;
     };
-    if !matches!(
-        data.kind,
-        ClassKind::Class | ClassKind::Record | ClassKind::Enum
-    ) || uses_lombok(db, class)
-        || !hierarchy_is_resolved(db, class)
-    {
+    if uses_lombok(db, class) || !hierarchy_is_resolved(db, class) {
         return;
     }
     let Some(methods) = inherited_methods(db, class) else {
         return;
     };
+    method_clashes(db, class, &methods, range, out);
+    if !matches!(
+        data.kind,
+        ClassKind::Class | ClassKind::Record | ClassKind::Enum
+    ) {
+        return;
+    }
     if let Some(message) = inherited_implementation_problem(db, class, &methods) {
         out.push(error(range, DiagnosticCode::InvalidOverride, message));
     }
@@ -1176,6 +1177,8 @@ struct AnonymousMethod {
     flags: Modifiers,
     params: Vec<Ty>,
     ret: Ty,
+    /// 声明的受检异常（`throws` 子句）
+    throws: Vec<Ty>,
     n_type_params: usize,
     /// 擦除后的形参类型，见 [`erased_param_key`]
     keys: Vec<Option<String>>,
@@ -1225,6 +1228,12 @@ fn anonymous_methods(
             let ret = method
                 .return_type()
                 .map_or(Ty::Unknown, |t| sema.resolve_type(file, &t));
+            let throws: Vec<Ty> = method
+                .throws_clause()
+                .into_iter()
+                .flat_map(|clause| clause.types())
+                .map(|t| sema.resolve_type(file, &t))
+                .collect();
             let (flags, _) = lower_modifiers(method.modifier_list());
             let keys = params
                 .iter()
@@ -1236,6 +1245,7 @@ fn anonymous_methods(
                 flags,
                 params,
                 ret,
+                throws,
                 n_type_params: method
                     .type_param_list()
                     .map_or(0, |list| list.type_params().count()),
@@ -1322,6 +1332,7 @@ fn anonymous_body_checks(
                 flags: method.flags,
                 params: method.params.clone(),
                 ret: method.ret.clone(),
+                throws: method.throws.clone(),
                 n_type_params: method.n_type_params,
                 is_constructor: false,
                 is_interface: false,
@@ -1444,6 +1455,119 @@ fn param_keys_match(a: &[Option<String>], b: &[Option<String>]) -> bool {
             (Some(x), Some(y)) => x == y,
             _ => true,
         })
+}
+
+/// `method` 是否真的被 `class` 继承：私有方法、别的包的包私有方法、接口的静态方法不算。
+fn is_inherited(db: &dyn Db, class: ClassId, method: &InheritedMethod) -> bool {
+    if method.owner == class {
+        return true;
+    }
+    let rank = method.rank();
+    rank != 0
+        && (rank != 1 || same_package(db, class, method.owner))
+        && !(method.owner_is_interface && method.flags.is_static())
+}
+
+fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
+    let package = |name: &str| name.rsplit_once('/').map(|(p, _)| p.to_owned());
+    match (class_data(db, a), class_data(db, b)) {
+        (Some(a), Some(b)) => package(&a.binary_name) == package(&b.binary_name),
+        _ => false,
+    }
+}
+
+fn overrides(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
+    overridden_methods(db, method)
+        .methods
+        .iter()
+        .any(|o| o.method == other)
+}
+
+fn params_text(db: &dyn Db, params: &[Ty]) -> String {
+    params
+        .iter()
+        .map(|p| p.display(db))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// javac 的 name clash（JLS 8.4.8.3）：同一个类里声明的两个方法，或者声明的方法和继承来的
+/// 方法，名字、形参个数相同，形参擦除之后相同，又互不覆写。静态方法也算，返回类型不参与
+/// 判断（返回类型不同时覆写关系已经由 [`override_checks`] 检查）。
+///
+/// 签名里有任何不确定的部分（[`InheritedMethod::keys`] 是 `None`，或者还提到类型参数）时
+/// 不报：泛型方法、原始类型、解析不全的继承链都跳过。
+fn method_clashes(
+    db: &dyn Db,
+    class: ClassId,
+    methods: &[InheritedMethod],
+    fallback: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 同一个方法可能经由多条继承路径出现
+    let mut seen = rustc_hash::FxHashSet::default();
+    let methods: Vec<&InheritedMethod> = methods.iter().filter(|m| seen.insert(m.id)).collect();
+    let mut reported = rustc_hash::FxHashSet::default();
+    for i in 0..methods.len() {
+        for j in i + 1..methods.len() {
+            let (a, b) = (methods[i], methods[j]);
+            let (declared_a, declared_b) = (a.owner == class, b.owner == class);
+            // 两个都是继承来的方法时 javac 的规则更细（类里的方法压过接口的方法、默认方法和
+            // 抽象方法不冲突等），这里保守地不报。
+            if !declared_a && !declared_b {
+                continue;
+            }
+            if (!declared_a && !is_inherited(db, class, a))
+                || (!declared_b && !is_inherited(db, class, b))
+            {
+                continue;
+            }
+            if a.name != b.name || a.keys.len() != b.keys.len() {
+                continue;
+            }
+            // 两边都要完全确定，并且擦除之后相同
+            if !a
+                .keys
+                .iter()
+                .zip(&b.keys)
+                .all(|(x, y)| x.is_some() && x == y)
+            {
+                continue;
+            }
+            // 方法自己的类型参数还在签名里：覆写关系说不准
+            if a.params
+                .iter()
+                .chain(&b.params)
+                .any(|p| p.mentions_params_where(&|_| true))
+            {
+                continue;
+            }
+            if overrides(db, a.id, b.id) || overrides(db, b.id, a.id) {
+                continue;
+            }
+            // 报在声明的方法上；同一个类里的两个方法报在后面的那个上。
+            let target = if declared_b { b } else { a };
+            if !reported.insert(target.id) {
+                continue;
+            }
+            let range = Definition::Method(target.id)
+                .source(db)
+                .map(|s| s.focus_range)
+                .unwrap_or(fallback);
+            out.push(error(
+                range,
+                DiagnosticCode::NameClash,
+                base_db::tr!(
+                    "方法 `{}({})` 和 `{}({})` 擦除后形参相同，但互不覆写",
+                    "Method `{}({})` and `{}({})` have the same erasure, yet neither overrides the other",
+                    a.name,
+                    params_text(db, &a.params),
+                    b.name,
+                    params_text(db, &b.params)
+                ),
+            ));
+        }
+    }
 }
 
 /// 父类里的具体方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
@@ -1681,12 +1805,70 @@ struct OwnMethod {
     flags: Modifiers,
     params: Vec<Ty>,
     ret: Ty,
+    /// 声明的受检异常（`throws` 子句）
+    throws: Vec<Ty>,
     n_type_params: usize,
     is_constructor: bool,
     is_interface: bool,
     kind: ClassKind,
     is_anonymous: bool,
     method: Option<MethodId>,
+}
+
+/// 类型里出现的所有类及其祖先是否都解析成功。
+fn ty_hierarchy_is_resolved(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Class(class, args) => {
+            hierarchy_is_resolved(db, *class)
+                && args.iter().all(|a| ty_hierarchy_is_resolved(db, a))
+        }
+        Ty::Array(element) => ty_hierarchy_is_resolved(db, element),
+        Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+            ty_hierarchy_is_resolved(db, bound)
+        }
+        Ty::Intersection(parts) => parts.iter().all(|p| ty_hierarchy_is_resolved(db, p)),
+        _ => true,
+    }
+}
+
+/// 覆写方法声明的 `throws` 里确定不合法的第一个受检异常（JLS §8.4.8.3）：每个受检异常都必须
+/// 是某个被覆写方法声明的异常（代换之后）的子类型，非受检异常不受限制。含有解析不出来的类型、
+/// 类型变量，或者继承链不完整时返回 `None`（说不准，不报）。
+fn wider_checked_exception(db: &dyn Db, own: &[Ty], sup: &[Ty]) -> Option<Ty> {
+    let uncertain = |tys: &[Ty]| {
+        tys.iter()
+            .any(|ty| ty.contains_unknown() || ty.mentions_params_where(&|_| true))
+    };
+    if uncertain(own) || uncertain(sup) {
+        return None;
+    }
+    let (Some(throwable), Some(runtime_exception), Some(error)) = (
+        hir::lookup_class(db, "java/lang/Throwable"),
+        hir::lookup_class(db, "java/lang/RuntimeException"),
+        hir::lookup_class(db, "java/lang/Error"),
+    ) else {
+        return None;
+    };
+    let unchecked = |ty: &Ty| {
+        is_subtype(db, ty, &Ty::class(runtime_exception)) || is_subtype(db, ty, &Ty::class(error))
+    };
+    for ty in own {
+        if !ty_hierarchy_is_resolved(db, ty) {
+            return None;
+        }
+        // 不是异常类型（javac 另报）：不在这里判断
+        if !is_subtype(db, ty, &Ty::class(throwable)) || unchecked(ty) {
+            continue;
+        }
+        if sup.iter().any(|s| is_subtype(db, ty, s)) {
+            continue;
+        }
+        if sup.iter().any(|s| !ty_hierarchy_is_resolved(db, s)) {
+            return None;
+        }
+        return Some(ty.clone());
+    }
+    None
 }
 
 fn override_checks(
@@ -1717,6 +1899,7 @@ fn override_checks(
             flags: decl.flags,
             params: sig.params.clone(),
             ret: sig.ret.clone(),
+            throws: sig.throws.clone(),
             n_type_params: decl.type_params.len(),
             is_constructor: decl.is_constructor,
             is_interface: data.is_interface(),
@@ -1843,6 +2026,25 @@ fn override_checks_of(
                     own.ret.display(db),
                     own.name,
                     super_ret.display(db)
+                ),
+            ));
+            return;
+        }
+        let super_throws: Vec<Ty> = super_sig
+            .throws
+            .iter()
+            .map(|t| erase_if(db, t.subst(&subst), erase))
+            .collect();
+        if let Some(ty) = wider_checked_exception(db, &own.throws, &super_throws) {
+            out.push(error(
+                name_range,
+                DiagnosticCode::InvalidOverride,
+                base_db::tr!(
+                    "`{}` 不能覆写 `{owner_name}.{}`：被覆写的方法没有声明异常 `{}`",
+                    "`{}` cannot override `{owner_name}.{}`: overridden method does not throw `{}`",
+                    own.name,
+                    own.name,
+                    ty.display(db)
                 ),
             ));
             return;
@@ -2449,6 +2651,175 @@ fn sealed_violation(db: &dyn Db, sup: ClassId, sub: Option<ClassId>) -> Option<S
     })
 }
 
+/// 类型声明上的 sealed 修饰符规则：
+///
+/// - 允许的直接子类型必须是 final、sealed 或 non-sealed（记录和枚举隐含 final）；
+/// - `non-sealed` 要求直接父类型里有 sealed 的（间接的不算）；sealed 本身可以是层次的根，
+///   不需要 sealed 父类型（javac 接受 `sealed class Root permits ...`）；
+/// - 只有 sealed 类型才能写 `permits`；
+/// - `final` 不能和 sealed / non-sealed 同时出现，sealed 和 non-sealed 也不能同时出现。
+///
+/// 语言级别低于 17 时由 `language_level` 报特性不可用，这里不重复。父类型解析不全或
+/// 涉及 Lombok 的地方不下结论。
+fn sealed_modifier_checks(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    decl: &ast::TypeDecl,
+    out: &mut Vec<Diagnostic>,
+) {
+    if crate::language_level::language_level(db, file).is_some_and(|level| level < 17) {
+        return;
+    }
+    let Some(data) = class_header(db, class) else {
+        return;
+    };
+    if uses_lombok(db, class) {
+        return;
+    }
+    let modifier = |kind: SyntaxKind| {
+        decl.modifier_list()
+            .into_iter()
+            .flat_map(|list| list.keywords())
+            .find(|token| token.kind() == kind)
+            .map(|token| token.text_range())
+    };
+    let final_mod = modifier(SyntaxKind::FINAL_KW);
+    let sealed_mod = modifier(SyntaxKind::SEALED_KW);
+    let non_sealed_mod = modifier(SyntaxKind::NON_SEALED_KW);
+
+    // javac 对同时出现的多个矛盾只报一个，这里按同样的顺序。
+    let conflict = match (final_mod, sealed_mod, non_sealed_mod) {
+        (Some(_), Some(sealed), _) => Some((
+            sealed,
+            base_db::trs!(
+                "非法的修饰符组合：`final` 和 `sealed`",
+                "Illegal combination of modifiers: `final` and `sealed`"
+            ),
+        )),
+        (Some(_), None, Some(non_sealed)) => Some((
+            non_sealed,
+            base_db::trs!(
+                "非法的修饰符组合：`final` 和 `non-sealed`",
+                "Illegal combination of modifiers: `final` and `non-sealed`"
+            ),
+        )),
+        (None, Some(_), Some(non_sealed)) => Some((
+            non_sealed,
+            base_db::trs!(
+                "非法的修饰符组合：`sealed` 和 `non-sealed`",
+                "Illegal combination of modifiers: `sealed` and `non-sealed`"
+            ),
+        )),
+        _ => None,
+    };
+    if let Some((range, message)) = conflict {
+        out.push(error(
+            range,
+            DiagnosticCode::SealedSubtype,
+            message.to_owned(),
+        ));
+        return;
+    }
+
+    if let Some(permits) = decl.permits_clause() {
+        if !data.flags.contains(Modifiers::SEALED) {
+            out.push(error(
+                permits.syntax().text_range(),
+                DiagnosticCode::SealedSubtype,
+                base_db::tr!(
+                    "只有 sealed 类型才能写 `permits` 子句",
+                    "`permits` clause is only allowed on a sealed type"
+                ),
+            ));
+        }
+    }
+
+    if data.flags.contains(Modifiers::NON_SEALED)
+        && has_sealed_direct_super(db, class) == Some(false)
+    {
+        let range = non_sealed_mod.unwrap_or_else(|| {
+            decl.name().map_or_else(
+                || decl.syntax().text_range(),
+                |name| name.syntax().text_range(),
+            )
+        });
+        out.push(error(
+            range,
+            DiagnosticCode::SealedSubtype,
+            base_db::tr!(
+                "这里不能用 `non-sealed`：`{}` 没有 sealed 直接父类型",
+                "`non-sealed` is not allowed here: `{}` has no sealed direct supertype",
+                data.name
+            ),
+        ));
+    }
+}
+
+/// `class` 的直接父类型里有没有 sealed 的。父类型解析不全或涉及 Lombok 时返回 `None`。
+fn has_sealed_direct_super(db: &dyn Db, class: ClassId) -> Option<bool> {
+    if !hierarchy_is_resolved(db, class) {
+        return None;
+    }
+    for sup in hir::direct_supers(db, class).iter() {
+        if uses_lombok(db, *sup) {
+            return None;
+        }
+        let data = class_header(db, *sup)?;
+        if data.flags.contains(Modifiers::SEALED) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// `class` 是 sealed 类型允许的直接子类型、却没写 final / sealed / non-sealed 时的诊断文本。
+fn sealed_subclass_modifier_violation(db: &dyn Db, class: ClassId) -> Option<String> {
+    let data = class_header(db, class)?;
+    if !hierarchy_is_resolved(db, class) || uses_lombok(db, class)
+        || data.flags.contains(Modifiers::FINAL)
+        || data.flags.contains(Modifiers::SEALED)
+        || data.flags.contains(Modifiers::NON_SEALED)
+        // 记录和枚举隐含 final，可以作为允许的直接子类型
+        || matches!(data.kind, ClassKind::Enum | ClassKind::Record)
+    {
+        return None;
+    }
+    for sup in hir::direct_supers(db, class).iter() {
+        if uses_lombok(db, *sup) {
+            return None;
+        }
+        let Some(sup_data) = class_header(db, *sup) else {
+            continue;
+        };
+        if !sup_data.flags.contains(Modifiers::SEALED) {
+            continue;
+        }
+        // 不在允许的子类型里是 `sealed_violation` 的事；解析不全时也不下结论
+        let permitted = hir::permitted_subclasses(db, *sup)?;
+        if !permitted.contains(&class) {
+            continue;
+        }
+        return Some(if data.is_interface() {
+            base_db::tr!(
+                "`{}` 必须声明为 sealed 或 non-sealed：它直接继承 sealed 接口 `{}`",
+                "`{}` must be declared sealed or non-sealed: it directly extends the sealed interface `{}`",
+                data.name,
+                sup_data.name
+            )
+        } else {
+            base_db::tr!(
+                "`{}` 必须声明为 final、sealed 或 non-sealed：它直接继承 sealed {} `{}`",
+                "`{}` must be declared final, sealed or non-sealed: it directly extends the sealed {} `{}`",
+                data.name,
+                base_db::trs!("类", "class"),
+                sup_data.name
+            )
+        });
+    }
+    None
+}
+
 fn mentions_type_param(ty: &Ty) -> bool {
     match ty {
         Ty::TypeParam(_) => true,
@@ -2711,6 +3082,65 @@ pub(crate) fn lombok_involved(db: &dyn Db, class: ClassId) -> bool {
             .is_some_and(|file| hir::file_scope(db, file).imports_lombok())
 }
 
+/// 继承关系成环：沿着已解析的直接父类型能从 `class` 回到它自己。
+///
+/// 只报确定的环：解析不了的父类型不在图里，合法的菱形（两条路径到同一个祖先）也不是环。
+/// `direct_supers` 去掉了指向自身的边（`class A extends A`），所以自继承另外从声明的
+/// `extends` / `implements` 类型检查。
+fn cyclic_inheritance(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    decl: &ast::TypeDecl,
+    class: ClassId,
+    out: &mut Vec<Diagnostic>,
+) {
+    let self_super = decl
+        .syntax()
+        .children()
+        .filter(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::EXTENDS_CLAUSE | SyntaxKind::IMPLEMENTS_CLAUSE
+            )
+        })
+        .flat_map(|clause| clause.children().filter_map(ast::Type::cast))
+        .any(|ty| matches!(sema.resolve_type(file, &ty), Ty::Class(sup, _) if sup == class));
+    if !self_super && !has_super_cycle(db, class) {
+        return;
+    }
+    let Some(name) = decl.name() else {
+        return;
+    };
+    let message = base_db::tr!(
+        "循环继承：`{}`",
+        "cyclic inheritance involving `{}`",
+        name.text()
+    );
+    out.push(error(
+        name.syntax().text_range(),
+        DiagnosticCode::CyclicInheritance,
+        message,
+    ));
+}
+
+/// 沿着已解析的直接父类型能否从 `class` 回到它自己。已见过的类不再展开，
+/// 所以不完整的继承链和合法的菱形都不会被当成环。
+fn has_super_cycle(db: &dyn Db, class: ClassId) -> bool {
+    let mut seen: FxHashSet<ClassId> = FxHashSet::default();
+    seen.insert(class);
+    let mut queue: Vec<ClassId> = hir::direct_supers(db, class).to_vec();
+    while let Some(current) = queue.pop() {
+        if current == class {
+            return true;
+        }
+        if seen.insert(current) {
+            queue.extend(hir::direct_supers(db, current).iter().copied());
+        }
+    }
+    false
+}
+
 /// 父类没有无参构造器时，子类的构造器必须显式调用 `super(...)`：没有声明构造器（默认构造器），
 /// 或者构造器体不以 `this(...)` / `super(...)` 开头，都会隐式调用 `super()`。
 fn implicit_super_calls(
@@ -2952,6 +3382,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for node in view.nodes() {
         if node.kind() == SyntaxKind::CLASS_BODY {
             duplicate_fields(&node, out);
+            record_declaration_checks(db, sema, file, &node, out);
             continue;
         }
         if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
@@ -3030,6 +3461,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 let local = sema.local_class_of_decl(file, &decl);
                 if let (Some(class), Some(name)) = (local, decl.name()) {
                     let range = name.syntax().text_range();
+                    cyclic_inheritance(db, sema, file, &decl, class, out);
                     missing_implementation(db, class, &name.text(), range, out);
                 }
                 continue;
@@ -3037,7 +3469,15 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             let Some(class) = sema.class_of_decl(file, &decl) else {
                 continue;
             };
+            sealed_modifier_checks(db, file, class, &decl, out);
             if let Some(name) = node.children().find_map(ast::Name::cast) {
+                if let Some(message) = sealed_subclass_modifier_violation(db, class) {
+                    out.push(error(
+                        name.syntax().text_range(),
+                        DiagnosticCode::SealedSubtype,
+                        message,
+                    ));
+                }
                 for sup in hir::direct_supers(db, class).iter() {
                     if let Some(message) = sealed_violation(db, *sup, Some(class)) {
                         out.push(error(
@@ -3048,6 +3488,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     }
                 }
             }
+            cyclic_inheritance(db, sema, file, &decl, class, out);
             implicit_super_calls(db, class, &decl, out);
             // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
             if let Some(name) = node.children().find_map(ast::Name::cast) {
@@ -3103,6 +3544,125 @@ fn duplicate_fields(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                 ),
             ));
         }
+    }
+}
+
+/// 记录体里的声明规则（JLS 8.10）：
+///
+/// - 字段必须是 static（实例字段要改成记录组件）；
+/// - 字段不能和记录组件同名；
+/// - 同名、无参的方法就是访问器，返回类型必须和组件类型兼容。
+///
+/// 类型解析不出来、或者涉及比较不了的类型变量时跳过。
+fn record_declaration_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(record) = body.parent().and_then(ast::RecordDecl::cast) else {
+        return;
+    };
+    let components: Vec<(String, Ty)> = ast::TypeDecl::RecordDecl(record)
+        .record_components()
+        .into_iter()
+        .flat_map(|list| list.params())
+        .filter_map(|param| {
+            let name = param.name()?.text().to_string();
+            let ty = param.ty().map(|ty| {
+                let mut ty = sema.resolve_type(file, &ty);
+                let dims = param.extra_dims() + usize::from(param.is_varargs());
+                for _ in 0..dims {
+                    ty = Ty::array(ty);
+                }
+                ty
+            })?;
+            Some((name, ty))
+        })
+        .collect();
+
+    for field in body.children().filter_map(ast::FieldDecl::cast) {
+        let is_static = field
+            .modifier_list()
+            .is_some_and(|modifiers| modifiers.has(SyntaxKind::STATIC_KW));
+        for declarator in field.declarators() {
+            let Some(name) = declarator.name() else {
+                continue;
+            };
+            let range = name.syntax().text_range();
+            let text = name.text();
+            if !is_static {
+                out.push(error(
+                    range,
+                    DiagnosticCode::InvalidRecordField,
+                    base_db::tr!(
+                        "记录里的字段 `{text}` 必须是 static",
+                        "Field `{text}` in a record must be static",
+                    ),
+                ));
+            }
+            if components.iter().any(|(component, _)| *component == text) {
+                out.push(error(
+                    range,
+                    DiagnosticCode::DuplicateVariable,
+                    base_db::tr!(
+                        "记录组件 `{text}` 已经在这个记录里定义过",
+                        "Record component `{text}` is already defined in this record",
+                    ),
+                ));
+            }
+        }
+    }
+
+    for method in body.children().filter_map(ast::MethodDecl::cast) {
+        // 方法自己的类型参数没法拿来和组件的类型比较
+        if method.type_param_list().is_some() {
+            continue;
+        }
+        let Some(name) = method.name() else {
+            continue;
+        };
+        let name_text = name.text();
+        let Some((_, component_ty)) = components
+            .iter()
+            .find(|(component, _)| component.as_str() == name_text.as_str())
+        else {
+            continue;
+        };
+        let Some(params) = method.param_list() else {
+            continue;
+        };
+        if params.params().next().is_some() {
+            continue;
+        }
+        let Some(ret) = method.return_type() else {
+            continue;
+        };
+        let mut ret_ty = sema.resolve_type(file, &ret);
+        for _ in 0..method.extra_dims() {
+            ret_ty = Ty::array(ret_ty);
+        }
+        if ret_ty.contains_unknown() || component_ty.contains_unknown() {
+            continue;
+        }
+        let mentions_params = |ty: &Ty| ty.mentions_params_where(&|_| true);
+        if (mentions_params(&ret_ty) || mentions_params(component_ty)) && ret_ty != *component_ty {
+            continue;
+        }
+        if return_type_compatible(db, &ret_ty, component_ty, false) {
+            continue;
+        }
+        out.push(error(
+            name.syntax().text_range(),
+            DiagnosticCode::TypeMismatch,
+            base_db::tr!(
+                "访问器 `{name_text}` 的返回类型 `{}` 和记录组件 `{name_text}` 的类型 `{}` 不兼容",
+                "Return type `{}` of accessor `{name_text}` is incompatible with record component `{name_text}` of type `{}`",
+                ret_ty.display(db),
+                component_ty.display(db),
+            ),
+        ));
     }
 }
 

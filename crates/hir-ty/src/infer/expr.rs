@@ -10,7 +10,7 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution};
+use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution, ResultTy};
 use crate::{
     lower::{class_supertypes, method_sig, this_ty},
     members::{
@@ -18,7 +18,7 @@ use crate::{
         MethodCandidate,
     },
     method_resolution::{certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call},
-    subtype::{binary_numeric_promotion, is_subtype},
+    subtype::{binary_numeric_promotion, is_subtype, primitive_widens},
     ty::{Subst, Ty},
 };
 
@@ -662,18 +662,11 @@ impl InferCtx<'_> {
                 });
                 // `flag ? b : 0`：一边是 byte / short / char（或它的包装类），另一边是能用它表示的
                 // int 常量时，结果是这个窄类型（JLS §15.25）
-                let narrowed = |ty: &Ty, other: Option<&ast::Expr>| {
-                    let narrow = ty.unboxed(db).filter(|p| {
-                        matches!(
-                            p,
-                            PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
-                        )
-                    })?;
-                    let value = super::int_literal_value(other?)?;
-                    super::int_fits(value, narrow).then_some(Ty::Primitive(narrow))
-                };
-                narrowed(&then, else_expr.as_ref())
-                    .or_else(|| narrowed(&otherwise, then_expr.as_ref()))
+                let choices = [
+                    (then.clone(), then_expr.as_ref()),
+                    (otherwise.clone(), else_expr.as_ref()),
+                ];
+                self.numeric_choice(&choices)
                     .unwrap_or_else(|| self.merge_branches(&then, &otherwise))
             }
             ast::Expr::InstanceofExpr(it) => self.infer_instanceof(it),
@@ -714,11 +707,9 @@ impl InferCtx<'_> {
                 if let Some(boxed) = self.boxed_switch_result(&results) {
                     return Value::Ty(boxed);
                 }
-                // 各分支结果按条件表达式的规则合并（`1` 和 `2L` 得到 long）
-                results
-                    .into_iter()
-                    .filter(|ty| !matches!(ty, Ty::Unknown | Ty::Null))
-                    .reduce(|a, b| self.merge_branches(&a, &b))
+                // 各分支结果按条件表达式 / 数值选择上下文的规则合并（`1` 和 `2L` 得到 long，
+                // byte 和放得下的 int 常量得到 byte）
+                self.merge_switch_results(&results)
                     .or_else(|| expected.cloned())
                     .unwrap_or(Ty::Unknown)
             }
@@ -732,16 +723,76 @@ impl InferCtx<'_> {
     /// 有 `null` 结果时不是数值 switch：各结果装箱后取最小上界（JLS §15.28.1），
     /// `l` 和 `null` 得到 Long。只处理装箱后都相同的情况，其余照条件表达式的规则合并
     #[inline(never)]
-    fn boxed_switch_result(&self, results: &[Ty]) -> Option<Ty> {
-        if !results.contains(&Ty::Null) || results.contains(&Ty::Unknown) {
+    fn boxed_switch_result(&self, results: &[ResultTy]) -> Option<Ty> {
+        if !results.iter().any(|r| r.ty == Ty::Null) || results.iter().any(|r| r.ty == Ty::Unknown)
+        {
             return None;
         }
         let mut boxed = results
             .iter()
-            .filter(|ty| **ty != Ty::Null)
-            .map(|ty| ty.boxed(self.db));
+            .filter(|r| r.ty != Ty::Null)
+            .map(|r| r.ty.boxed(self.db));
         let first = boxed.next()?;
         boxed.all(|ty| ty == first).then_some(first)
+    }
+
+    /// switch 表达式各分支结果的合并类型：数值时按数值选择上下文（含窄类型规则），
+    /// 否则沿用原来的分支合并。
+    fn merge_switch_results(&self, results: &[ResultTy]) -> Option<Ty> {
+        let choices: Vec<(Ty, Option<&ast::Expr>)> = results
+            .iter()
+            .map(|r| (r.ty.clone(), r.expr.as_ref()))
+            .collect();
+        if let Some(ty) = self.numeric_choice(&choices) {
+            return Some(ty);
+        }
+        results
+            .iter()
+            .filter(|r| !matches!(r.ty, Ty::Unknown | Ty::Null))
+            .map(|r| r.ty.clone())
+            .reduce(|a, b| self.merge_branches(&a, &b))
+    }
+
+    /// 数值选择上下文（条件表达式、switch 表达式的结果，JLS §15.25 / §5.6）的类型：
+    /// 一个分支是 byte / short / char，其余都是能放进它的 int 常量表达式时取这个窄类型；
+    /// 否则按基本类型提升取第一个所有类型都能拓宽到的类型。不是数值时返回 `None`。
+    fn numeric_choice(&self, choices: &[(Ty, Option<&ast::Expr>)]) -> Option<Ty> {
+        use PrimitiveType as P;
+        let unboxed = choices
+            .iter()
+            .map(|(ty, _)| ty.unboxed(self.db))
+            .collect::<Option<Vec<_>>>()?;
+        // 窄类型 + 其余都是放得下的 int 常量（JLS §15.25）
+        for target in [P::Byte, P::Short, P::Char] {
+            if !unboxed.contains(&target) {
+                continue;
+            }
+            let fits = unboxed.iter().enumerate().all(|(i, ty)| {
+                *ty == target
+                    || (*ty == P::Int
+                        && choices[i]
+                            .1
+                            .and_then(|e| self.int_constant_value(e))
+                            .is_some_and(|v| super::int_fits(v, target)))
+            });
+            if fits {
+                return Some(Ty::Primitive(target));
+            }
+        }
+        // 基本类型提升，顺序和 javac 一致
+        [
+            P::Byte,
+            P::Char,
+            P::Short,
+            P::Int,
+            P::Long,
+            P::Float,
+            P::Double,
+            P::Boolean,
+        ]
+        .into_iter()
+        .find(|&candidate| unboxed.iter().all(|ty| primitive_widens(*ty, candidate)))
+        .map(Ty::Primitive)
     }
 
     #[inline(never)]
@@ -2733,9 +2784,22 @@ impl InferCtx<'_> {
                 (lhs, rhs),
                 (Ty::Primitive(_), Ty::Null) | (Ty::Null, Ty::Primitive(_))
             );
+        // `==` / `!=` 的基本类型对引用类型：引用类型能不能拆箱只看类本身，不看类型实参，
+        // 所以参数化类型在完全确定时也能下结论（`int == Comparable<String>`）。
+        let primitive_ref = matches!(op.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+            && matches!(
+                (lhs, rhs),
+                (Ty::Primitive(_), Ty::Class(..)) | (Ty::Class(..), Ty::Primitive(_))
+            );
+        let operands_known = if primitive_ref {
+            self.eq_operand_is_certain(lhs, expr.lhs())
+                && self.eq_operand_is_certain(rhs, expr.rhs())
+        } else {
+            self.is_simple_ty(lhs) && self.is_simple_ty(rhs)
+        };
         let ok = if has_void || primitive_vs_null {
             false
-        } else if self.is_simple_ty(lhs) && self.is_simple_ty(rhs) {
+        } else if operands_known {
             self.binary_operands_ok(op.kind(), lhs, rhs)
         } else {
             true
@@ -2749,6 +2813,20 @@ impl InferCtx<'_> {
                 },
             );
         }
+    }
+
+    /// `==` / `!=` 的操作数类型是否确定到可以对引用类型下"不能拆箱"的结论。
+    /// 简单类型本来就可以；参数化类型要求类型实参都已知、层次结构可靠，并且表达式不依赖目标类型。
+    fn eq_operand_is_certain(&self, ty: &Ty, expr: Option<ast::Expr>) -> bool {
+        if self.is_simple_ty(ty) {
+            return true;
+        }
+        let Ty::Class(class, _) = ty else {
+            return false;
+        };
+        !ty.contains_unknown()
+            && self.hierarchy_is_reliable(*class)
+            && expr.is_some_and(|e| self.type_is_certain(&e))
     }
 
     /// 两边都是简单类型时，二元运算符能否用在这对操作数上。
@@ -2788,8 +2866,8 @@ impl InferCtx<'_> {
                         };
                         match other.unboxed(db) {
                             Some(_) => numeric(prim) == numeric(other),
-                            None => !class_header(db, *class)
-                                .is_some_and(|d| !d.is_interface() && d.flags.is_final()),
+                            // 不是包装类就不能拆箱，Object、Number、接口和非 final 类都不行
+                            None => class_header(db, *class).is_none(),
                         }
                     }
                     _ if is_concrete_class(lhs) && is_concrete_class(rhs) => {
@@ -2855,8 +2933,36 @@ impl InferCtx<'_> {
             ast::Expr::ParenExpr(paren) => {
                 paren.expr().is_some_and(|e| self.has_target_free_type(&e))
             }
+            ast::Expr::ConditionalExpr(cond) => self.conditional_has_target_free_type(cond),
             _ => has_declared_type(expr) || self.is_certain_call(expr),
         }
+    }
+
+    /// 条件表达式的类型是否确定：数值 / 布尔条件表达式是独立表达式（JLS §15.25），只要两个
+    /// 分支的类型都已知就是确定的。引用类型的条件表达式可能是 poly 表达式，合并类型也有已知
+    /// 问题，只在两个分支都是确定的表达式且类型相同时才当作确定。
+    fn conditional_has_target_free_type(&self, cond: &ast::ConditionalExpr) -> bool {
+        let branch_ty = |branch: Option<ast::Expr>| {
+            branch.and_then(|e| self.result.type_of(e.syntax().text_range()))
+        };
+        let (Some(then_ty), Some(else_ty)) =
+            (branch_ty(cond.then_expr()), branch_ty(cond.else_expr()))
+        else {
+            return false;
+        };
+        if then_ty.contains_unknown() || else_ty.contains_unknown() {
+            return false;
+        }
+        let Some(ty) = self.result.type_of(cond.syntax().text_range()) else {
+            return false;
+        };
+        if ty.contains_unknown() {
+            return false;
+        }
+        ty.is_primitive()
+            || (then_ty == else_ty
+                && cond.then_expr().is_some_and(|e| self.type_is_certain(&e))
+                && cond.else_expr().is_some_and(|e| self.type_is_certain(&e)))
     }
 
     /// 非泛型方法的调用，并且参数个数合得上的候选只有一个：返回类型不取决于重载决议的细节。
