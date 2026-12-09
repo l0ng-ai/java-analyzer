@@ -619,7 +619,7 @@ pub(crate) struct DefiniteAssignment<'a> {
     pub(crate) refs: &'a FxHashSet<TextRange>,
     /// 解析到 `static final` 字段的名字引用：`if (FLAG)` 的条件是它时可能是常量
     pub(crate) field_refs: &'a FxHashSet<TextRange>,
-    /// 值为布尔的常量字段引用（循环条件是否为常量 `true`）
+    /// 值为布尔的常量表达式（循环条件、`if` 条件等）
     pub(crate) bool_constants: &'a BoolConstants,
     pub(crate) assigned: bool,
     /// 只有这些名字引用处的读取才记进 `bad_reads`（`None` 表示 `refs` 里的都算）。别的引用处的
@@ -776,31 +776,45 @@ impl DefiniteAssignment<'_> {
                     self.expr(condition.syntax());
                 }
                 let entry = self.assigned;
-                // `if (FLAG) { x = ...; }`：条件是常量 `true` 时，"条件为假"的路径不存在。
-                // 这里不求常量的值，条件是一个单独的 `static final` 字段时就按可能是常量处理。
-                let maybe_constant = if_stmt.condition().map(strip_parens).is_some_and(|c| {
-                    matches!(c, ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_))
-                        && c.syntax()
-                            .descendants()
-                            .filter(|n| n.kind() == SyntaxKind::NAME_REF)
-                            .last()
-                            .is_some_and(|n| self.field_refs.contains(&n.text_range()))
-                });
-                // 常量 `false` 时 then 分支不可达，里面的读取不算数；常量 `true` 时 else 同理
-                let then_state = {
-                    let state = self.branch(
-                        if_stmt.then_branch().map(|s| s.syntax().clone()),
-                        entry || maybe_constant,
-                    );
-                    state
+                // 常量条件：`if (true)` 的 else 分支、`if (false)` 的 then 分支不可达。
+                // 不能确定条件是不是常量时，条件是一个单独的 `static final` 字段就按可能是
+                // 常量处理（两个分支都从"已赋值"开始），宁可漏报。
+                let constant = constant_bool(if_stmt.condition(), self.bool_constants);
+                let maybe_constant = constant.is_none()
+                    && if_stmt.condition().map(strip_parens).is_some_and(|c| {
+                        matches!(c, ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_))
+                            && c.syntax()
+                                .descendants()
+                                .filter(|n| n.kind() == SyntaxKind::NAME_REF)
+                                .last()
+                                .is_some_and(|n| self.field_refs.contains(&n.text_range()))
+                    });
+                // 不可达的分支按"已赋值"分析：里面的读取不报告，结果也不参与合并
+                let then_entry = if constant == Some(false) {
+                    true
+                } else {
+                    entry || maybe_constant
                 };
+                let then_state = self.branch(
+                    if_stmt.then_branch().map(|s| s.syntax().clone()),
+                    then_entry,
+                );
                 let else_state = match if_stmt.else_branch() {
                     Some(else_branch) => {
-                        self.branch(Some(else_branch.syntax().clone()), entry || maybe_constant)
+                        let else_entry = if constant == Some(true) {
+                            true
+                        } else {
+                            entry || maybe_constant
+                        };
+                        self.branch(Some(else_branch.syntax().clone()), else_entry)
                     }
                     None => entry || maybe_constant,
                 };
-                self.assigned = then_state && else_state;
+                self.assigned = match constant {
+                    Some(true) => then_state,
+                    Some(false) => else_state,
+                    None => then_state && else_state,
+                };
             }
             SyntaxKind::WHILE_STMT => {
                 let Some(while_stmt) = ast::WhileStmt::cast(node.clone()) else {
@@ -1374,5 +1388,45 @@ mod tests {
             "class A { void f() { if (false) { g(); } do { g(); } while (false); } void g() {} }",
         );
         assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
+    fn constant_bool_is_conservative() {
+        let condition = |text: &str| {
+            let source = format!(
+                "class A {{ static final boolean FLAG = true; static final boolean OFF = false; \
+                 void f(boolean b) {{ if ({text}) {{}} }} }}"
+            );
+            let parse = ast::CompilationUnit::parse(&source);
+            let root = parse.syntax_node();
+            let mut constants = BoolConstants::default();
+            for name in root.descendants().filter_map(ast::NameRef::cast) {
+                match name.text().as_str() {
+                    "FLAG" => {
+                        constants.insert(name.syntax().text_range(), true);
+                    }
+                    "OFF" => {
+                        constants.insert(name.syntax().text_range(), false);
+                    }
+                    _ => {}
+                }
+            }
+            let if_stmt = root.descendants().find_map(ast::IfStmt::cast).unwrap();
+            constant_bool(if_stmt.condition(), &constants)
+        };
+        assert_eq!(condition("true"), Some(true));
+        assert_eq!(condition("false"), Some(false));
+        assert_eq!(condition("FLAG"), Some(true));
+        assert_eq!(condition("OFF"), Some(false));
+        assert_eq!(condition("!OFF"), Some(true));
+        assert_eq!(condition("FLAG && true"), Some(true));
+        assert_eq!(condition("OFF || false"), Some(false));
+        assert_eq!(condition("1 == 1"), Some(true));
+        assert_eq!(condition("1 != 1"), Some(false));
+        // 拿不准的一律当作不确定
+        assert_eq!(condition("b"), None);
+        assert_eq!(condition("b && true"), None);
+        assert_eq!(condition("1 == 2"), Some(false));
+        assert_eq!(condition("!b"), None);
     }
 }
