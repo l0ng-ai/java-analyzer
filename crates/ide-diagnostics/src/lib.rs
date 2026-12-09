@@ -54,6 +54,7 @@ mod simplifiable_calls;
 mod spring;
 mod suppress;
 mod suspicious_calls;
+mod switch_rules;
 pub mod timing;
 mod try_resources;
 mod typeck;
@@ -214,6 +215,8 @@ pub enum DiagnosticCode {
     CyclicInheritance,
     /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
     IntegerLiteralOutOfRange,
+    /// switch 的结构不合法：switch 表达式没有分支或结果、分支能正常结束，混用两种 case 写法
+    InvalidSwitch,
 }
 
 impl DiagnosticCode {
@@ -332,6 +335,7 @@ impl DiagnosticCode {
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
             DiagnosticCode::IntegerLiteralOutOfRange => "integer-literal-out-of-range",
+            DiagnosticCode::InvalidSwitch => "invalid-switch",
         }
     }
 }
@@ -5474,6 +5478,84 @@ class T {
                 .iter()
                 .any(|(code, _)| *code == DiagnosticCode::MisplacedReturn),
             "{diags:?}"
+        );
+    }
+
+    /// 初始化块里没有外层方法：javac 只报 `return outside method`，不再叠加跳出 switch 表达式。
+    #[test]
+    fn return_in_switch_expression_outside_method() {
+        let diags = check(
+            r#"
+class R {
+    static {
+        int v = switch (1) {
+            default -> { return; }
+        };
+    }
+    int f(int i) {
+        return switch (i) {
+            default -> { return 1; }
+        };
+    }
+}
+"#,
+        );
+        let mut returns: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::MisplacedReturn | DiagnosticCode::MisplacedJump
+                )
+            })
+            .map(|(code, text)| (code.as_str(), text.as_str()))
+            .collect();
+        returns.sort();
+        assert_eq!(
+            returns,
+            [
+                ("misplaced-jump", "return 1;"),
+                ("misplaced-return", "return;")
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// switch 表达式、箭头标签和 `yield` 从 Java 14 开始才有：之前的语言级别不按它们的规则报错。
+    #[test]
+    fn switch_rules_need_java_14() {
+        let source = r#"
+class Main {
+    void yield(int i) {}
+    void f(int i) {
+        yield(1);
+        switch (i) {
+            case 0: break;
+            case 1 -> System.out.println();
+        }
+    }
+}
+"#;
+        let switch_codes = |codes: Vec<DiagnosticCode>| {
+            codes
+                .into_iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        DiagnosticCode::MisplacedJump | DiagnosticCode::InvalidSwitch
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let fx = test_fixture::fixture_with_level(source, 13);
+        let file = fx.file().source;
+        let old = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(switch_codes(old.into_iter().map(|d| d.code).collect()), []);
+        let current = check(source);
+        assert_eq!(
+            switch_codes(current.iter().map(|(c, _)| *c).collect()),
+            [DiagnosticCode::MisplacedJump, DiagnosticCode::InvalidSwitch],
+            "{current:?}"
         );
     }
 
