@@ -59,6 +59,7 @@ pub mod timing;
 mod try_resources;
 mod typeck;
 mod unchecked;
+mod var_usage;
 mod view;
 
 use std::sync::Arc;
@@ -103,6 +104,10 @@ pub enum DiagnosticCode {
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
     InvalidRecordField,
+    /// `var` 当类型声明的名字、写在不能用 `var` 的类型位置
+    IllegalVar,
+    /// lambda 的形参混用省略类型、`var` 和写明类型的写法
+    InvalidLambdaParameters,
     SealedSubtype,
     NonExhaustiveSwitch,
     DominatedCase,
@@ -236,6 +241,8 @@ impl DiagnosticCode {
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
+            DiagnosticCode::IllegalVar => "illegal-var",
+            DiagnosticCode::InvalidLambdaParameters => "invalid-lambda-parameters",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
             DiagnosticCode::NonExhaustiveSwitch => "non-exhaustive-switch",
             DiagnosticCode::DominatedCase => "dominated-case",
@@ -1741,6 +1748,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     timing::timed("typeck::typeck_diagnostics", || {
         typeck::typeck_diagnostics(view, &mut groups.typeck)
     });
+    timing::timed("var_usage::var_diagnostics", || {
+        var_usage::var_diagnostics(view, &mut groups.typeck)
+    });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
         let constants = flow::view_bool_constants(view);
@@ -1936,7 +1946,10 @@ mod tests {
     use super::*;
 
     fn check(text: &str) -> Vec<(DiagnosticCode, String)> {
-        let fx = fixture(text);
+        check_fixture(fixture(text))
+    }
+
+    fn check_fixture(fx: test_fixture::Fixture) -> Vec<(DiagnosticCode, String)> {
         let file = fx.file().source;
         let source: &str = file.text(&fx.db);
         let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
@@ -5468,23 +5481,6 @@ class T {
         );
     }
 
-    /// 报错文案是双语文案，且和 javac 的 `return outside method` 一致。
-    #[test]
-    fn return_outside_method_message() {
-        let messages = messages_with_code(
-            "class T { { return; } static { return 1; } }",
-            DiagnosticCode::MisplacedReturn,
-        );
-        assert_eq!(messages.len(), 2, "{messages:?}");
-        assert!(
-            messages.iter().all(|m| {
-                m == "`return` 不在方法、构造器或 lambda 里"
-                    || m == "`return` outside method, constructor or lambda"
-            }),
-            "{messages:?}"
-        );
-    }
-
     /// 初始化块里没有外层方法：javac 只报 `return outside method`，不再叠加跳出 switch 表达式。
     #[test]
     fn return_in_switch_expression_outside_method() {
@@ -5561,5 +5557,59 @@ class Main {
             [DiagnosticCode::MisplacedJump, DiagnosticCode::InvalidSwitch],
             "{current:?}"
         );
+    }
+
+    /// 报错文案是双语文案，且和 javac 的 `return outside method` 一致。
+    #[test]
+    fn return_outside_method_message() {
+        let messages = messages_with_code(
+            "class T { { return; } static { return 1; } }",
+            DiagnosticCode::MisplacedReturn,
+        );
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages.iter().all(|m| {
+                m == "`return` 不在方法、构造器或 lambda 里"
+                    || m == "`return` outside method, constructor or lambda"
+            }),
+            "{messages:?}"
+        );
+    }
+
+    /// `var` 当类型名、写在 javac 不接受的类型位置，以及 lambda 形参写法混用；合法的 `var`
+    /// 和名叫 `var` 的局部变量不报。
+    #[test]
+    fn misplaced_var_and_mixed_lambda_params() {
+        let text = r#"
+interface Op { int apply(int a, int b); }
+class var {}
+class Main {
+    var field;
+    void m(var p, String[] words) {
+        var ok = 1;
+        var[] arr = words;
+        int var = 2;
+        Op f = (x, var y) -> x + y;
+        Op g = (var x, var y) -> x + y + var;
+    }
+}
+"#;
+        let found = |level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, _)| {
+                    matches!(
+                        code,
+                        DiagnosticCode::IllegalVar | DiagnosticCode::InvalidLambdaParameters
+                    )
+                })
+                .map(|(code, text)| (code.as_str(), text))
+                .collect::<Vec<_>>()
+        };
+        let var = || ("illegal-var", "var".to_owned());
+        let mixed = ("invalid-lambda-parameters", "(".to_owned());
+        assert_eq!(found(25), [var(), var(), var(), var(), mixed.clone()]);
+        // 语言级别 10 之前 `var` 是普通的类型名：只剩省略类型和写明类型的混用
+        assert_eq!(found(8), [mixed]);
     }
 }
