@@ -1,6 +1,6 @@
 //! 声明层面和上下文相关的类型检查：
 //!
-//! - 给 `final` 变量 / 字段赋值；
+//! - 给 `final` 变量 / 字段赋值，以及给数组的 `length` 赋值；
 //! - 访问不到别的类的成员（private、跨包的包私有、不满足接收者规则的 protected）；
 //! - `void` 方法里 `return 值;`、非 `void` 方法里空的 `return;`；
 //! - 静态上下文里用简单名引用实例成员；
@@ -142,6 +142,20 @@ fn final_assignments(
         match result.resolution(range) {
             Some(Resolution::Local(id)) => {
                 local_targets.entry(*id as usize).or_default().insert(range);
+            }
+            // 数组的 `length` 是隐含的 final 成员，任何写都不合法（javac：
+            // cannot assign a value to final variable length）。只有写会走到这里，
+            // 读 `a.length` 或写数组元素 `a[0] = 1` 都不是赋值目标。
+            Some(Resolution::ArrayLength) => {
+                out.push(error(
+                    range,
+                    DiagnosticCode::AssignToFinal,
+                    base_db::tr!(
+                        "不能给 final 变量 `{}` 赋值",
+                        "Cannot assign a value to final variable `{}`",
+                        name.text()
+                    ),
+                ));
             }
             Some(Resolution::Field(field)) => {
                 if !field_flags(db, *field).is_some_and(|f| f.contains(Modifiers::FINAL)) {

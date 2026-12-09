@@ -1937,6 +1937,18 @@ mod tests {
             .collect()
     }
 
+    /// 和 `check` 相同，但返回面向用户的文案，用来断言双语消息。
+    fn check_messages(text: &str) -> Vec<(DiagnosticCode, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        diags.into_iter().map(|d| (d.code, d.message)).collect()
+    }
+
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
     /// 枚举常量的类体各是一个作用域，和外层同名不算。
     #[test]
@@ -3067,6 +3079,69 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(assigns, ["f", "f"], "{diags:?}");
+    }
+
+    /// 数组的 `length` 是隐含的 final 成员：赋值、复合赋值、自增、自减都报
+    /// `AssignToFinal`，范围落在 `length` 上，文案和 javac 的
+    /// `cannot assign a value to final variable length` 对应。
+    #[test]
+    fn array_length_writes_are_reported() {
+        let text = r#"
+class Main {
+    void assign() { int[] a = new int[1]; a.length = 3; }
+    void compound() { int[] a = new int[1]; a.length += 1; }
+    void increment() { int[] a = new int[1]; a.length++; }
+    void decrement() { int[] a = new int[1]; --a.length; }
+}
+"#;
+        // 四种写各报一条，诊断范围正好是 `length` 这个名字
+        let checked = check(text);
+        let assigns: Vec<&str> = checked
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["length", "length", "length", "length"]);
+
+        // 文案双语（界面语言默认中文，测试接受两种）
+        let zh = "不能给 final 变量 `length` 赋值";
+        let en = "Cannot assign a value to final variable `length`";
+        let messages: Vec<String> = check_messages(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, message)| message)
+            .collect();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        for message in &messages {
+            assert!(
+                message == zh || message == en,
+                "unexpected message: {message}"
+            );
+        }
+    }
+
+    /// 只读 `a.length` 和写数组元素 `a[0] = 1` 都不是给 final 赋值，不能误报。
+    #[test]
+    fn array_length_reads_and_element_writes_are_clean() {
+        let diags = check(
+            r#"
+class Main {
+    void f() {
+        int[] a = new int[2];
+        int n = a.length;
+        System.out.println(n);
+        a[0] = 1;
+        a[0] += n;
+        a[0]++;
+    }
+}
+"#,
+        );
+        let assigns: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .collect();
+        assert!(assigns.is_empty(), "{diags:?}");
     }
 
     #[test]
