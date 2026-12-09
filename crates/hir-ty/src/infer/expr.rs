@@ -2784,9 +2784,22 @@ impl InferCtx<'_> {
                 (lhs, rhs),
                 (Ty::Primitive(_), Ty::Null) | (Ty::Null, Ty::Primitive(_))
             );
+        // `==` / `!=` 的基本类型对引用类型：引用类型能不能拆箱只看类本身，不看类型实参，
+        // 所以参数化类型在完全确定时也能下结论（`int == Comparable<String>`）。
+        let primitive_ref = matches!(op.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+            && matches!(
+                (lhs, rhs),
+                (Ty::Primitive(_), Ty::Class(..)) | (Ty::Class(..), Ty::Primitive(_))
+            );
+        let operands_known = if primitive_ref {
+            self.eq_operand_is_certain(lhs, expr.lhs())
+                && self.eq_operand_is_certain(rhs, expr.rhs())
+        } else {
+            self.is_simple_ty(lhs) && self.is_simple_ty(rhs)
+        };
         let ok = if has_void || primitive_vs_null {
             false
-        } else if self.is_simple_ty(lhs) && self.is_simple_ty(rhs) {
+        } else if operands_known {
             self.binary_operands_ok(op.kind(), lhs, rhs)
         } else {
             true
@@ -2800,6 +2813,20 @@ impl InferCtx<'_> {
                 },
             );
         }
+    }
+
+    /// `==` / `!=` 的操作数类型是否确定到可以对引用类型下"不能拆箱"的结论。
+    /// 简单类型本来就可以；参数化类型要求类型实参都已知、层次结构可靠，并且表达式不依赖目标类型。
+    fn eq_operand_is_certain(&self, ty: &Ty, expr: Option<ast::Expr>) -> bool {
+        if self.is_simple_ty(ty) {
+            return true;
+        }
+        let Ty::Class(class, _) = ty else {
+            return false;
+        };
+        !ty.contains_unknown()
+            && self.hierarchy_is_reliable(*class)
+            && expr.is_some_and(|e| self.type_is_certain(&e))
     }
 
     /// 两边都是简单类型时，二元运算符能否用在这对操作数上。
@@ -2839,8 +2866,8 @@ impl InferCtx<'_> {
                         };
                         match other.unboxed(db) {
                             Some(_) => numeric(prim) == numeric(other),
-                            None => !class_header(db, *class)
-                                .is_some_and(|d| !d.is_interface() && d.flags.is_final()),
+                            // 不是包装类就不能拆箱，Object、Number、接口和非 final 类都不行
+                            None => class_header(db, *class).is_none(),
                         }
                     }
                     _ if is_concrete_class(lhs) && is_concrete_class(rhs) => {
