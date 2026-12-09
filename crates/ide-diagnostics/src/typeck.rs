@@ -491,8 +491,8 @@ fn initializing_member(name: &SyntaxNode) -> Option<SyntaxNode> {
     None
 }
 
-/// `T.class`、`T::new`、`T.this`、`T.super` 里的类型名可能被当成同名字段；方法引用的限定部分可能
-/// 是类型，也跳过。
+/// `T.class`、`T::new`、`T.this`、`T.super` 里的类型名可能被当成同名字段或变量；方法引用的限定
+/// 部分可能是类型，也跳过。
 fn in_type_position(name: &SyntaxNode) -> bool {
     name.ancestors()
         .skip(1)
@@ -961,23 +961,6 @@ fn has_constant_condition(db: &dyn Db, result: &InferenceResult, body: &SyntaxNo
                     }
                 })
     })
-}
-
-/// `T.class`、`T::new`、`T.this`、`T.super` 里的类型名可能被当成同名变量；方法引用的限定部分可能是类型，
-/// 也跳过。
-fn in_type_position(name: &SyntaxNode) -> bool {
-    name.ancestors()
-        .skip(1)
-        .find(|a| !matches!(a.kind(), SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS))
-        .is_some_and(|a| {
-            matches!(
-                a.kind(),
-                SyntaxKind::CLASS_LITERAL
-                    | SyntaxKind::METHOD_REF
-                    | SyntaxKind::THIS_EXPR
-                    | SyntaxKind::SUPER_EXPR
-            )
-        })
 }
 
 /// `case` 标签里的名字（guard 除外）：可能是枚举常量的简单名，推断会把它错解析成同名的局部变量。
