@@ -2561,6 +2561,59 @@ class Main {
         assert!(problems.is_empty(), "{diags:?}");
     }
 
+    /// `null` 不能转换成 int：javac 对 `a[null]` 和 `new int[null]` 都报
+    /// `incompatible types: <null> cannot be converted to int`。null 类型不是"简单"类型，
+    /// 要在下标 / 长度检查里单独处理。
+    #[test]
+    fn null_array_index_and_length_are_rejected() {
+        let diags = check(
+            r#"
+class Main {
+    void f(int[] a) {
+        a[null] = 1;
+        Object o = new int[null];
+        System.out.println(o);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["null", "null"], "{diags:?}");
+    }
+
+    /// 下标 / 长度的类型检查不误报：int、byte、short、char、拆箱的 Integer，以及
+    /// 类型变量（擦除、类型不确定）的表达式都要照常接受。
+    #[test]
+    fn array_index_and_length_accept_integral_and_erased() {
+        let diags = check(
+            r#"
+class Main<T> {
+    T erased;
+    void f(int[] a, byte b, short s, char c, Integer boxed) {
+        a[0] = 1;
+        a[b] = 2;
+        a[s] = 3;
+        a[c] = 4;
+        a[boxed] = 5;
+        a[erased] = 6;
+        int[] sized = new int[1];
+        int[] sized2 = new int[b];
+        System.out.println("" + a.length + sized.length + sized2.length);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert!(mismatches.is_empty(), "{diags:?}");
+    }
+
     /// 注释里的 `\u000A`（JLS 3.3 在分词前翻译）结束注释：后面的
     /// `int x = 1;` 是真代码，javac 能编译，不该报 Cannot resolve symbol。
     #[test]

@@ -3669,6 +3669,8 @@ impl InferCtx<'_> {
     }
 
     /// 数组下标和数组长度要能提升成 int（`a["x"]`、`new int[1L]`）。
+    /// `null` 类型确定、永远不能转换成 int（`a[null]`、`new int[null]`），但它不是
+    /// "简单"类型，单独放行；未知或含未解析类型的部分一律不下结论，避免误报。
     #[inline(never)]
     fn check_index(&mut self, index: &ast::Expr, ty: &Ty) {
         let integral = matches!(
@@ -3680,7 +3682,11 @@ impl InferCtx<'_> {
                     | PrimitiveType::Int
             )
         );
-        if !integral && self.is_simple_ty(ty) && self.has_target_free_type(index) {
+        if !integral
+            && (self.is_simple_ty(ty) || matches!(ty, Ty::Null))
+            && !ty.contains_unknown()
+            && self.has_target_free_type(index)
+        {
             self.diagnostic(
                 index.syntax().text_range(),
                 InferDiagnosticKind::TypeMismatch {
