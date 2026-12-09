@@ -63,6 +63,26 @@ def javaAnalyzerSourceRootOf = { File f ->
     pkg.split('\\.').length.times { dir = dir == null ? null : dir.parentFile }
     dir
 }
+// The `groovy` plugin's source directories: groovyc compiles the Java files there together with
+// the Groovy ones (an extension since Gradle 7.1, a convention property before)
+def javaAnalyzerGroovySrcDirs = { ss ->
+    def groovy = null
+    try {
+        groovy = ss.extensions.findByName('groovy')
+    } catch (Throwable ignored) {
+    }
+    if (groovy == null) {
+        try {
+            groovy = ss.groovy
+        } catch (Throwable ignored) {
+        }
+    }
+    try {
+        return groovy == null ? [] : groovy.srcDirs.toList()
+    } catch (Throwable ignored) {
+        return []
+    }
+}
 allprojects { p ->
     p.afterEvaluate {
         def sourceSets = p.extensions.findByName('sourceSets')
@@ -188,7 +208,7 @@ allprojects { p ->
                     }
                     sets << [
                         name       : ss.name,
-                        srcDirs    : ss.java.srcDirs.collect { it.absolutePath },
+                        srcDirs    : (ss.java.srcDirs + javaAnalyzerGroovySrcDirs(ss)).collect { it.absolutePath }.unique(),
                         classpath  : classpath,
                         outputDirs : ss.output.classesDirs.files.collect { it.absolutePath },
                         coordinates: coordinates,

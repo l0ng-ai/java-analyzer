@@ -125,6 +125,9 @@ struct RawPom {
     compiler_encoding: Option<String>,
     /// maven-toolchains-plugin 的 `<toolchains><jdk><version>`（原文，可能是区间或属性）
     toolchain_jdk: Option<String>,
+    /// `<build><plugins>` 里有编译 `src/main/groovy` 的插件（GMavenPlus，或用 groovy-eclipse-compiler
+    /// 的 maven-compiler-plugin）：那里的 Java 文件和 Groovy 一起编译
+    groovy_sources: bool,
     /// `<repositories>` 里的远程仓库：(id, url)
     repositories: Vec<(String, String)>,
     /// `<distributionManagement><relocation>`
@@ -202,6 +205,15 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
         }
         if let Some(dir) = text(build, "testOutputDirectory") {
             pom.test_output_dir = Some(dir);
+        }
+        if let Some(plugins) = build.child("plugins") {
+            pom.groovy_sources |= plugins.children_named("plugin").any(|plugin| {
+                plugin.child_text("artifactId") == Some("gmavenplus-plugin")
+                    || plugin
+                        .path(&["configuration", "compilerId"])
+                        .map(|id| id.text.as_str())
+                        == Some("groovy-eclipse-compiler")
+            });
         }
         let plugin_lists = [
             build.child("plugins"),
@@ -665,6 +677,8 @@ struct Effective {
     /// maven-toolchains-plugin 的 JDK 版本：没插值的原文和解析出的特性版本号
     raw_toolchain: Option<String>,
     toolchain: Option<u32>,
+    /// 这个模块或它的父 POM 声明了编译 `src/main/groovy` 的插件
+    groovy_sources: bool,
 }
 
 fn interpolate(value: &str, properties: &FxHashMap<String, String>) -> String {
@@ -1216,6 +1230,7 @@ impl Resolver {
             eff.test_release = parent.test_release;
             eff.preview = parent.preview;
             eff.raw_toolchain = parent.raw_toolchain.clone();
+            eff.groovy_sources = parent.groovy_sources;
             eff.toolchain = parent.toolchain;
         }
         eff.group = raw
@@ -1309,6 +1324,7 @@ impl Resolver {
             }
         }
 
+        eff.groovy_sources |= raw.groovy_sources;
         eff.raw_deps.extend(raw.deps.iter().cloned());
         eff.deps = eff
             .raw_deps
@@ -1848,6 +1864,17 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
             kind: SourceRootKind::Test,
         },
     ];
+    // GMavenPlus / groovy-eclipse-compiler 联合编译 `src/main/groovy` 里的 Java 文件
+    if eff.groovy_sources {
+        roots.push(SourceRoot {
+            path: eff.dir.join("src/main/groovy"),
+            kind: SourceRootKind::Main,
+        });
+        roots.push(SourceRoot {
+            path: eff.dir.join("src/test/groovy"),
+            kind: SourceRootKind::Test,
+        });
+    }
     // 注解处理器等生成的源码
     for generated in ["target/generated-sources", "target/generated-test-sources"] {
         if let Ok(entries) = std::fs::read_dir(eff.dir.join(generated)) {
@@ -3499,6 +3526,82 @@ mod tests {
         assert_eq!(parent.level, Some(3));
         let child = resolver.effective(&dir.join("child/pom.xml"), 0).unwrap();
         assert_eq!(child.level, Some(6));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn groovy_compiler_plugins_add_the_groovy_source_folders() {
+        let dir = temp_dir("groovy-sources");
+        for module in ["gmavenplus", "eclipse", "child", "plain", "managed"] {
+            for folder in ["src/main/java", "src/main/groovy", "src/test/groovy"] {
+                std::fs::create_dir_all(dir.join(module).join(folder)).unwrap();
+            }
+        }
+        let pom = |artifact: &str, build: &str| {
+            format!(
+                "<project><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>\
+                 <build>{build}</build></project>"
+            )
+        };
+        write(
+            &dir.join("gmavenplus/pom.xml"),
+            &pom(
+                "gmavenplus",
+                "<plugins><plugin><groupId>org.codehaus.gmavenplus</groupId>\
+                 <artifactId>gmavenplus-plugin</artifactId></plugin></plugins>",
+            ),
+        );
+        write(
+            &dir.join("eclipse/pom.xml"),
+            &pom(
+                "eclipse",
+                "<plugins><plugin><artifactId>maven-compiler-plugin</artifactId>\
+                 <configuration><compilerId>groovy-eclipse-compiler</compilerId></configuration>\
+                 </plugin></plugins>",
+            ),
+        );
+        // A child of a POM that compiles Groovy compiles it too.
+        write(
+            &dir.join("child/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>gmavenplus</artifactId><version>1</version>\
+             <relativePath>../gmavenplus/pom.xml</relativePath></parent><artifactId>child</artifactId></project>",
+        );
+        write(&dir.join("plain/pom.xml"), &pom("plain", ""));
+        // Only managed, not used: the folder isn't compiled.
+        write(
+            &dir.join("managed/pom.xml"),
+            &pom(
+                "managed",
+                "<pluginManagement><plugins><plugin><artifactId>gmavenplus-plugin</artifactId>\
+                 </plugin></plugins></pluginManagement>",
+            ),
+        );
+        let mut resolver = resolver(dir.join("repo"));
+        let mut roots = |module: &str| {
+            let eff = resolver
+                .effective(&dir.join(module).join("pom.xml"), 0)
+                .unwrap();
+            source_roots(&eff)
+                .into_iter()
+                .map(|r| {
+                    r.path
+                        .strip_prefix(dir.join(module))
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect::<Vec<_>>()
+        };
+        for module in ["gmavenplus", "eclipse", "child"] {
+            assert_eq!(
+                roots(module),
+                ["src/main/java", "src/main/groovy", "src/test/groovy"],
+                "{module}"
+            );
+        }
+        for module in ["plain", "managed"] {
+            assert_eq!(roots(module), ["src/main/java"], "{module}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
