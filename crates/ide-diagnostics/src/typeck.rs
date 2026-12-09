@@ -4464,6 +4464,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
+        crate::constructor_rules::constructor_rules(db, file, &node, out);
         switch_exhaustiveness(db, sema, file, &node, &result, out);
         switch_dominance(db, sema, file, &node, &result, out);
         switch_selector(db, file, &node, &result, out);

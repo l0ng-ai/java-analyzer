@@ -261,6 +261,32 @@ impl<'db> View<'db> {
     }
 }
 
+/// 文件里有分词器可能和 javac 翻译得不一样的 `\uXXXX`：转义出来的反斜杠 `\u005c`（它后面的
+/// `\` 能不能再开启转义）、代理区码点、不是 ASCII 的十六进制位。这时注释、字符串的一部分可能被
+/// 当成代码，只看语法的检查在这样的文件里不报（宁可多跳过，比如 `\u` 后面不是四位十六进制）。
+/// 按整个文件算：转义可能在单独缓存的体外面。
+#[salsa::tracked]
+pub(crate) fn has_unusual_escape(db: &dyn Db, file: SourceFile) -> bool {
+    let text = file.text(db);
+    text.match_indices('\\').any(|(i, _)| {
+        let after = &text[i + 1..];
+        let rest = after.trim_start_matches('u');
+        if rest.len() == after.len() {
+            return false;
+        }
+        match rest
+            .get(..4)
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            Some(hex) => {
+                let code = u32::from_str_radix(hex, 16).unwrap_or(0);
+                code == 0x5c || (0xd800..=0xdfff).contains(&code)
+            }
+            None => true,
+        }
+    })
+}
+
 /// 文件的文本里有没有 `needle`。每次编辑后都重新计算，但结果通常不变，依赖它的查询
 /// 也就不会重新执行。
 #[salsa::tracked]

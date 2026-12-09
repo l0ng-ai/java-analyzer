@@ -29,6 +29,7 @@ mod blank_final;
 mod boxing;
 mod bug_patterns;
 mod collections;
+mod constructor_rules;
 mod dead_stores;
 mod diamond;
 mod empty_blocks;
@@ -180,6 +181,8 @@ pub enum DiagnosticCode {
     DuplicateLabel,
     /// `this(...)` / `super(...)` 在构造器里重复出现
     RedundantConstructorCall,
+    /// 显式构造器调用不在构造器体的顶层，或者在枚举的构造器里调用 `super(...)`
+    MisplacedConstructorCall,
     EmptyBlock,
     EmptyStatementBody,
     UnresolvedConfigProperty,
@@ -302,6 +305,7 @@ impl DiagnosticCode {
             DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
             DiagnosticCode::DuplicateLabel => "duplicate-label",
             DiagnosticCode::RedundantConstructorCall => "redundant-constructor-call",
+            DiagnosticCode::MisplacedConstructorCall => "misplaced-constructor-call",
             DiagnosticCode::EmptyBlock => "empty-block",
             DiagnosticCode::EmptyStatementBody => "empty-statement-body",
             DiagnosticCode::UnresolvedConfigProperty => "unresolved-config-property",
@@ -5478,6 +5482,45 @@ class T {
                     || m == "`return` outside method, constructor or lambda"
             }),
             "{messages:?}"
+        );
+    }
+
+    /// 构造器体里嵌套的显式调用、枚举构造器的 `super()`、调用之前的 `return`、给 `this` 赋值
+    /// 报；局部类构造器顶层的调用和 lambda 里的 `return` 不报。
+    #[test]
+    fn constructor_call_placement() {
+        let diags = check(
+            r#"
+class Main {
+    Main(boolean b) { if (b) super(); }
+    Main(int i) { if (i > 0) return; this(true); }
+    Main() { Runnable r = () -> { return; }; class L { L() { super(); } } super(); }
+    void f() { this = null; }
+    enum E { A; E() { super(); } }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::MisplacedConstructorCall
+                        | DiagnosticCode::MisplacedJump
+                        | DiagnosticCode::AssignToFinal
+                )
+            })
+            .map(|(code, _)| code.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "misplaced-constructor-call",
+                "misplaced-jump",
+                "assign-to-final",
+                "misplaced-constructor-call"
+            ],
+            "{diags:?}"
         );
     }
 }
