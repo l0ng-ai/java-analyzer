@@ -19,6 +19,16 @@ use crate::definition_flags;
 pub enum ReferenceKind {
     Read,
     Write,
+    /// 既读又写：复合赋值（`+=` 等）、`++` / `--`。
+    ReadWrite,
+    /// 判断不了：方法引用（`Foo::setTitle`）取的是方法本身，读写由调用点决定。
+    Unknown,
+}
+
+impl ReferenceKind {
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::Write | Self::ReadWrite)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -248,24 +258,56 @@ fn overrides_something(db: &dyn Db, method: MethodId) -> bool {
         })
 }
 
-/// 名字引用所在的表达式是不是被写入（赋值的左侧、`++` / `--` 的操作数）。
-fn is_write_access(name_ref: &SyntaxNode) -> bool {
+/// 名字引用所在的表达式属于哪种访问。
+///
+/// 方法引用（`Foo::setTitle`）只取方法，调用点才知道读写，记为 [`ReferenceKind::Unknown`]；
+/// 简单赋值是写入，复合赋值和 `++` / `--` 是读写；其余是读取。
+fn access_kind(name_ref: &SyntaxNode) -> ReferenceKind {
+    // `Foo::setTitle` 里的方法名直接挂在 METHOD_REF 下；接收者 `Foo` 仍按普通读取处理
+    if name_ref
+        .parent()
+        .is_some_and(|parent| parent.kind() == SyntaxKind::METHOD_REF)
+    {
+        return ReferenceKind::Unknown;
+    }
     let Some(expr) = name_ref
         .parent()
         .filter(|p| matches!(p.kind(), SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS))
     else {
-        return false;
+        return ReferenceKind::Read;
     };
     let Some(parent) = expr.parent() else {
-        return false;
+        return ReferenceKind::Read;
     };
     match parent.kind() {
-        SyntaxKind::ASSIGN_EXPR => parent.first_child().is_some_and(|first| first == expr),
-        SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR => parent
-            .children_with_tokens()
-            .filter_map(|it| it.into_token())
-            .any(|t| matches!(t.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)),
-        _ => false,
+        SyntaxKind::ASSIGN_EXPR => {
+            let Some(assign) = ast::AssignExpr::cast(parent) else {
+                return ReferenceKind::Read;
+            };
+            // 只有赋值左侧的表达式本身是目标；`a[i] = 1` 里的 `a`、`i` 仍是读取
+            if assign.lhs().is_none_or(|lhs| lhs.syntax() != &expr) {
+                return ReferenceKind::Read;
+            }
+            match assign.op_token().map(|token| token.kind()) {
+                // 简单赋值 `=`
+                Some(SyntaxKind::EQ) => ReferenceKind::Write,
+                // 复合赋值 `+=`、`>>>=` 等
+                Some(_) => ReferenceKind::ReadWrite,
+                None => ReferenceKind::Read,
+            }
+        }
+        SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR => {
+            let increments = parent
+                .children_with_tokens()
+                .filter_map(|it| it.into_token())
+                .any(|t| matches!(t.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS));
+            if increments {
+                ReferenceKind::ReadWrite
+            } else {
+                ReferenceKind::Read
+            }
+        }
+        _ => ReferenceKind::Read,
     }
 }
 
@@ -305,15 +347,10 @@ pub fn references_in_file(
             continue;
         };
         if refers_to(db, &found, def) {
-            let kind = if is_write_access(name_ref.syntax()) {
-                ReferenceKind::Write
-            } else {
-                ReferenceKind::Read
-            };
             res.push(Reference {
                 file_id,
                 range: token.text_range(),
-                kind,
+                kind: access_kind(name_ref.syntax()),
             });
         }
     }
