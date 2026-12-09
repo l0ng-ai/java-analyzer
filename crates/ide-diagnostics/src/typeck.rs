@@ -3623,6 +3623,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
             continue;
         }
+        if let Some(field) = ast::FieldDecl::cast(node.clone()) {
+            field_modifier_checks(&field, out);
+        }
         if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
             type_decl_modifier_checks(&decl, out);
             // 局部类（及其成员类）：class_of_decl 拿不到，按声明节点找
@@ -3713,6 +3716,57 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// 节点是不是接口 / 注解类型类体的直接成员：父节点是 CLASS_BODY，再往上一层是
+/// INTERFACE_DECL / ANNOTATION_TYPE_DECL。嵌套在接口里的类、接口里的嵌套类的成员都不算。
+fn is_interface_member(node: &SyntaxNode) -> bool {
+    node.parent()
+        .filter(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
+        .and_then(|body| body.parent())
+        .is_some_and(|decl| {
+            matches!(
+                decl.kind(),
+                SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
+            )
+        })
+}
+
+/// 接口 / 注解类型字段上的修饰符合法性（JLS 9.3）：字段隐式 `public static final`，
+/// `private` / `protected` / `volatile` / `transient` 都不合法。javac 把它们拼在一条
+/// `modifier ... not allowed here` 里，分别报在每个变量声明符的名字上。
+/// 只看接口 / 注解类型类体的直接成员，嵌套类里的字段不受影响。
+fn field_modifier_checks(field: &ast::FieldDecl, out: &mut Vec<Diagnostic>) {
+    if !is_interface_member(field.syntax()) {
+        return;
+    }
+    let Some(list) = field.modifier_list() else {
+        return;
+    };
+    let illegal: Vec<&str> = [
+        (SyntaxKind::PRIVATE_KW, "private"),
+        (SyntaxKind::PROTECTED_KW, "protected"),
+        (SyntaxKind::VOLATILE_KW, "volatile"),
+        (SyntaxKind::TRANSIENT_KW, "transient"),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| list.has(*kind))
+    .map(|(_, modifier)| modifier)
+    .collect();
+    if illegal.is_empty() {
+        return;
+    }
+    let message = modifier_not_allowed_message(&illegal.join(","));
+    for declarator in field.declarators() {
+        let Some(name) = declarator.name() else {
+            continue;
+        };
+        out.push(error(
+            name.syntax().text_range(),
+            DiagnosticCode::IllegalModifiers,
+            message.clone(),
+        ));
+    }
+}
+
 /// 修饰符组合是否自相矛盾（JLS 8.1.1、8.4.3、8.4.4、8.9、9.1.1、9.4）。
 ///
 /// 只看明确写出来的修饰符之间的确定矛盾；隐含的修饰符（接口方法隐含 abstract、
@@ -3750,8 +3804,9 @@ fn type_decl_modifier_checks(decl: &ast::TypeDecl, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// 方法声明上的修饰符合法性。每个方法最多报一条：接口方法上的 `final` 优先（javac 也
-/// 先报它），然后是修饰符组合矛盾，最后是有方法体的抽象方法。
+/// 方法声明上的修饰符合法性。每个方法最多报一条：接口 / 注解类型方法上的非法修饰符
+/// 优先（javac 把它们拼在一条 `modifier ... not allowed here` 里），然后是修饰符组合矛盾，
+/// 最后是有方法体的抽象方法。
 fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
     let Some(name) = method.name() else {
         return;
@@ -3759,26 +3814,30 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
     let range = name.syntax().text_range();
     let list = method.modifier_list();
     let has = |kind| list.as_ref().is_some_and(|list| list.has(kind));
-    let in_interface = method
-        .syntax()
-        .parent()
-        .filter(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
-        .and_then(|body| body.parent())
-        .is_some_and(|decl| {
-            matches!(
-                decl.kind(),
-                SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
-            )
-        });
     let is_abstract = has(SyntaxKind::ABSTRACT_KW);
-    // 接口方法本来就不能是 final（default、static、private 的也不行），javac 先报这一条
-    if in_interface && has(SyntaxKind::FINAL_KW) {
-        out.push(error(
-            range,
-            DiagnosticCode::IllegalModifiers,
-            modifier_not_allowed_message("final"),
-        ));
-        return;
+    // 接口 / 注解类型的方法不允许 protected / final / synchronized / native（JLS 9.4）。
+    // javac 把它们按 protected,final,synchronized,native 的顺序拼在一条
+    // `modifier ... not allowed here` 里报在方法名上，且优先于修饰符组合矛盾
+    // （接口里的 `abstract native` 报的是 native，不是 abstract 和 native 的组合）。
+    if is_interface_member(method.syntax()) {
+        let illegal: Vec<&str> = [
+            (SyntaxKind::PROTECTED_KW, "protected"),
+            (SyntaxKind::FINAL_KW, "final"),
+            (SyntaxKind::SYNCHRONIZED_KW, "synchronized"),
+            (SyntaxKind::NATIVE_KW, "native"),
+        ]
+        .into_iter()
+        .filter(|(kind, _)| has(*kind))
+        .map(|(_, modifier)| modifier)
+        .collect();
+        if !illegal.is_empty() {
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                modifier_not_allowed_message(&illegal.join(",")),
+            ));
+            return;
+        }
     }
     let pair = if is_abstract {
         [

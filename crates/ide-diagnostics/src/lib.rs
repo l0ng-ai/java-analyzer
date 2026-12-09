@@ -4166,6 +4166,164 @@ class Main {
             "{errors:?}"
         );
     }
+    /// 和 [`check`] 一样，但连诊断的文案一起返回（修饰符的报错要和 javac 一致）。
+    fn interface_messages(text: &str) -> Vec<(DiagnosticCode, String, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let source: &str = file.text(&fx.db);
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        diags
+            .into_iter()
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (d.code, source[range].to_owned(), d.message)
+            })
+            .collect()
+    }
+
+    /// `modifier_not_allowed_message` 的本地化文案，供修饰符测试拼期望值。
+    fn interface_not_allowed(modifier: &str) -> String {
+        base_db::tr!(
+            "修饰符 {} 不能用在这里",
+            "modifier {} not allowed here",
+            modifier
+        )
+    }
+
+    /// #267：接口成员上的这四种修饰符 javac 都报 `modifier <x> not allowed here`，
+    /// 报在成员名上（方法名 / 字段名）。
+    #[test]
+    fn rejects_issue_267_interface_member_modifiers() {
+        let diags = interface_messages(
+            r#"
+interface I {
+    protected void f();
+    private int X = 1;
+    synchronized void g();
+    native void h();
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text, message)| (text.as_str(), message.clone()))
+            .collect();
+        assert_eq!(
+            illegal,
+            [
+                ("f", interface_not_allowed("protected")),
+                ("X", interface_not_allowed("private")),
+                ("g", interface_not_allowed("synchronized")),
+                ("h", interface_not_allowed("native")),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 完整的接口 / 注解类型成员修饰符规则（JLS 9.3、9.4）：方法上的
+    /// protected / final / synchronized / native，字段上的 private / protected /
+    /// transient / volatile 都不合法；多个非法修饰符拼在一条消息里，多个变量声明符
+    /// 各报一次；嵌套接口、注解类型元素同样适用。
+    #[test]
+    fn rejects_all_illegal_interface_modifiers() {
+        let diags = interface_messages(
+            r#"
+interface I {
+    protected void m_prot();
+    final void m_final();
+    synchronized void m_sync();
+    native void m_native();
+    protected final synchronized native void m_all();
+    private int f_priv = 1;
+    protected int f_prot = 2;
+    transient int f_trans = 3;
+    volatile int f_vol = 4;
+    private protected transient volatile int f_all = 5;
+    private int d_a = 6, d_b = 7;
+    interface Inner { private int f_inner = 8; }
+    @interface A {
+        protected int a_prot();
+        native int a_native();
+    }
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text, message)| (text.as_str(), message.clone()))
+            .collect();
+        assert_eq!(
+            illegal,
+            [
+                ("m_prot", interface_not_allowed("protected")),
+                ("m_final", interface_not_allowed("final")),
+                ("m_sync", interface_not_allowed("synchronized")),
+                ("m_native", interface_not_allowed("native")),
+                (
+                    "m_all",
+                    interface_not_allowed("protected,final,synchronized,native")
+                ),
+                ("f_priv", interface_not_allowed("private")),
+                ("f_prot", interface_not_allowed("protected")),
+                ("f_trans", interface_not_allowed("transient")),
+                ("f_vol", interface_not_allowed("volatile")),
+                (
+                    "f_all",
+                    interface_not_allowed("private,protected,volatile,transient")
+                ),
+                ("d_a", interface_not_allowed("private")),
+                ("d_b", interface_not_allowed("private")),
+                ("f_inner", interface_not_allowed("private")),
+                ("a_prot", interface_not_allowed("protected")),
+                ("a_native", interface_not_allowed("native")),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 合法的接口成员不该报 `IllegalModifiers`：隐式 / 显式 `public static final` 字段、
+    /// 字段上的注解、带方法体的 private / default / static 方法、无方法体的抽象方法，
+    /// 以及接口里嵌套类（不是接口成员）和注解类型元素上的合法修饰符。
+    #[test]
+    fn accepts_legal_interface_modifiers() {
+        let diags = check(
+            r#"
+interface I {
+    public static final int A = 1;
+    @Deprecated static final int B = 2;
+    int C = 3;
+    private void priv() {}
+    default void def() {}
+    static void stat() {}
+    abstract void abs();
+    void imp();
+    public void pub();
+    class Nested {
+        private int f = 1;
+        protected void prot() {}
+        synchronized void sync() {}
+        native void nat();
+        final void fin() {}
+    }
+    @interface A {
+        int value();
+        public abstract int other();
+    }
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .collect();
+        assert!(illegal.is_empty(), "{diags:?}");
+    }
 
     /// 每个文件里错误级的诊断（提示和警告不算）。
     fn errors_in_all_files(text: &str) -> Vec<(String, DiagnosticCode, String)> {
