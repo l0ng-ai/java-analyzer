@@ -151,6 +151,10 @@ pub(crate) enum ContextKind {
     JavadocMember {
         ty: Vec<SmolStr>,
     },
+    /// 类型声明头里名字、类型参数或已有子句之后（`class Foo impl|`）：还能写的子句关键字
+    DeclHeader {
+        keywords: Vec<&'static str>,
+    },
 }
 
 /// `{@link Foo#foo(|}`：引用的方法。
@@ -328,6 +332,7 @@ impl<'a> CompletionContext<'a> {
         let prev_token =
             syntax::algo::non_trivia_token_before(&original_root, source_range.start())
                 .map(|t| t.kind());
+        let decl_header = decl_header_keywords(&original_root, source_range.start());
 
         // 原树里光标处的锚点节点，用来取作用域和所在的体
         let anchor = original_root
@@ -458,6 +463,12 @@ impl<'a> CompletionContext<'a> {
                     }
                 }
             }
+        }
+        // 声明头里写到一半的子句关键字：解析器的错误恢复会把它读成别的东西（`class Foo impl {`
+        // 成了构造方法），只能按光标前的词法判断
+        if let Some(keywords) = decl_header {
+            ctx.kind = ContextKind::DeclHeader { keywords };
+            return Some(ctx);
         }
         ctx.kind = ctx.classify(&fake_token)?;
         Some(ctx)
@@ -1306,6 +1317,91 @@ fn doc_owner(node: &SyntaxNode) -> DocOwner {
         },
         _ => DocOwner::Other,
     }
+}
+
+/// 光标（`start` 是正在写的词的开头）在类型声明头里、名字之后时，还能接着写的子句关键字：
+/// `class Foo |` 能写 `extends` / `implements`，`class Foo extends Bar |` 只剩 `implements`，
+/// 接口是 `extends`，枚举和记录是 `implements`，`sealed` 的类和接口还有 `permits`。
+/// 光标在子句里（`extends |`、`implements A, |`）时写的是类型名，不在这里给。
+fn decl_header_keywords(root: &SyntaxNode, start: TextSize) -> Option<Vec<&'static str>> {
+    use syntax::algo::{non_trivia_token_before, prev_non_trivia_token};
+    let last = non_trivia_token_before(root, start)?;
+    // `record`、`permits`、`sealed` 是上下文关键字：解析出来以后才有各自的 kind，按文字认
+    if !(last.kind() == SyntaxKind::IDENT
+        || matches!(last.kind(), SyntaxKind::GT | SyntaxKind::R_PAREN))
+        || last.text() == "permits"
+    {
+        return None;
+    }
+    let (mut angles, mut parens) = (0usize, 0usize);
+    let (mut extends, mut implements, mut permits) = (false, false, false);
+    let mut t = last;
+    loop {
+        let record = t.text() == "record" && angles == 0 && parens == 0;
+        if record {
+            break;
+        }
+        match t.kind() {
+            SyntaxKind::GT => angles += 1,
+            SyntaxKind::LT => angles = angles.checked_sub(1)?,
+            SyntaxKind::R_PAREN => parens += 1,
+            SyntaxKind::L_PAREN => parens = parens.checked_sub(1)?,
+            SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON => return None,
+            _ if angles > 0 || parens > 0 => {}
+            SyntaxKind::EXTENDS_KW => extends = true,
+            SyntaxKind::IMPLEMENTS_KW => implements = true,
+            _ if t.text() == "permits" => permits = true,
+            SyntaxKind::IDENT | SyntaxKind::DOT | SyntaxKind::COMMA | SyntaxKind::AT => {}
+            SyntaxKind::CLASS_KW | SyntaxKind::INTERFACE_KW | SyntaxKind::ENUM_KW => break,
+            _ => return None,
+        }
+        t = prev_non_trivia_token(&t)?;
+    }
+    let keyword = t;
+    let before = prev_non_trivia_token(&keyword);
+    // `Foo.class`、`@interface`：不是这里说的声明
+    if before
+        .as_ref()
+        .is_some_and(|b| matches!(b.kind(), SyntaxKind::DOT | SyntaxKind::AT))
+    {
+        return None;
+    }
+    // 修饰符里有没有 `sealed`
+    let sealed = std::iter::successors(before, prev_non_trivia_token)
+        .take_while(|t| {
+            t.text()
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '-')
+        })
+        .any(|t| t.text() == "sealed");
+    let mut out = Vec::new();
+    match keyword.kind() {
+        SyntaxKind::CLASS_KW => {
+            if !extends && !implements && !permits {
+                out.push("extends");
+            }
+            if !implements && !permits {
+                out.push("implements");
+            }
+            if sealed && !permits {
+                out.push("permits");
+            }
+        }
+        SyntaxKind::INTERFACE_KW => {
+            if !extends && !permits {
+                out.push("extends");
+            }
+            if sealed && !permits {
+                out.push("permits");
+            }
+        }
+        _ => {
+            if !implements {
+                out.push("implements");
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]

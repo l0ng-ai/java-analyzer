@@ -183,6 +183,11 @@ pub fn completions(
                 extras::expr_keywords(&mut acc, &ctx, false);
             }
         }
+        ContextKind::DeclHeader { keywords } => {
+            for kw in keywords {
+                acc.add_keyword(&ctx, kw);
+            }
+        }
         ContextKind::JavadocTag { inline, owner } => {
             javadoc::javadoc_tags(&mut acc, &ctx, *inline, *owner)
         }

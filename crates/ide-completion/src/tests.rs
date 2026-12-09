@@ -682,3 +682,55 @@ fn annotation_arg_values_follow_element_type() {
     next.sort();
     assert_eq!(next, ["Prop.NEVER", "Prop.REQUIRED"], "{shown:?}");
 }
+
+#[test]
+fn class_header_keywords() {
+    let keywords = |source: &str| -> Vec<String> {
+        complete(source)
+            .into_iter()
+            .filter(|i| i.kind == CompletionItemKind::Keyword)
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+    for (source, expected) in [
+        ("public class Main impl$0 {\n}\n", "implements"),
+        ("public class Main ex$0 {\n}\n", "extends"),
+        ("class Main extends Base impl$0 {\n}\n", "implements"),
+        ("interface Api ex$0 {\n}\n", "extends"),
+        ("enum Color impl$0 {\n    RED\n}\n", "implements"),
+        ("record Point(int x) impl$0 {\n}\n", "implements"),
+        ("class Box<T> impl$0 {\n}\n", "implements"),
+    ] {
+        let found = keywords(source);
+        assert!(found.iter().any(|k| k == expected), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn class_header_keywords_follow_the_clauses_written() {
+    let keywords = |source: &str| -> Vec<String> {
+        complete(source)
+            .into_iter()
+            .filter(|i| i.kind == CompletionItemKind::Keyword)
+            .map(|i| i.label.to_string())
+            .collect()
+    };
+    // `implements` comes after `extends`, never before it.
+    let found = keywords("class Main implements Runnable ex$0 {\n}\n");
+    assert!(!found.iter().any(|k| k == "extends"), "{found:?}");
+    // A sealed class or interface can still list its permitted subclasses.
+    let found = keywords("sealed interface Shape perm$0 {\n}\n");
+    assert!(found.iter().any(|k| k == "permits"), "{found:?}");
+    // After `extends`, `implements A, ` and `Foo.class` a type or a member is written, not a clause.
+    for source in [
+        "class Main extends Ba$0 {\n}\n",
+        "class Main implements Runnable, Clo$0 {\n}\n",
+        "class Main {\n    Object o = Main.class.get$0;\n}\n",
+    ] {
+        let found = keywords(source);
+        assert!(
+            !found.iter().any(|k| k == "implements" || k == "extends"),
+            "{source}: {found:?}"
+        );
+    }
+}
