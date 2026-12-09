@@ -3,6 +3,7 @@
 //! 语义诊断只报"确定是错的"：推断拿不准的地方一律是未知类型，不产生诊断。
 //! 没有 JDK（类路径为空）时语义诊断整体关闭，否则满屏都是 `String` 无法解析。
 
+mod case_labels;
 mod exceptions;
 mod field_final;
 mod field_local;
@@ -209,6 +210,8 @@ pub enum DiagnosticCode {
     CyclicInheritance,
     /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
     IntegerLiteralOutOfRange,
+    /// case 标签的写法不合法：标签的组合、守卫，带绑定变量的模式落入或落出
+    InvalidCaseLabel,
 }
 
 impl DiagnosticCode {
@@ -325,6 +328,7 @@ impl DiagnosticCode {
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
             DiagnosticCode::IntegerLiteralOutOfRange => "integer-literal-out-of-range",
+            DiagnosticCode::InvalidCaseLabel => "invalid-case-label",
         }
     }
 }
@@ -5478,6 +5482,40 @@ class T {
                     || m == "`return` outside method, constructor or lambda"
             }),
             "{messages:?}"
+        );
+    }
+
+    /// case 标签里的 `null`、`default`、守卫和模式从 Java 21 开始才有：之前的语言级别不按它们的规则报错。
+    #[test]
+    fn case_label_rules_need_java_21() {
+        let source = r#"
+class Main {
+    void f(Integer i, Object o) {
+        switch (i) {
+            case 1, default -> {}
+        }
+        switch (o) {
+            case String s when false -> {}
+            default -> {}
+        }
+    }
+}
+"#;
+        let label_codes = |codes: Vec<DiagnosticCode>| {
+            codes
+                .into_iter()
+                .filter(|c| *c == DiagnosticCode::InvalidCaseLabel)
+                .count()
+        };
+        let fx = test_fixture::fixture_with_level(source, 20);
+        let file = fx.file().source;
+        let old = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(label_codes(old.into_iter().map(|d| d.code).collect()), 0);
+        let current = check(source);
+        assert_eq!(
+            label_codes(current.iter().map(|(c, _)| *c).collect()),
+            2,
+            "{current:?}"
         );
     }
 }

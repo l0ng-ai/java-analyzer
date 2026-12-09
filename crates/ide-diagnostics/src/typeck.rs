@@ -4467,6 +4467,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         switch_exhaustiveness(db, sema, file, &node, &result, out);
         switch_dominance(db, sema, file, &node, &result, out);
         switch_selector(db, file, &node, &result, out);
+        crate::case_labels::case_labels(db, file, &node, out);
         primitive_pattern_applicability(db, sema, file, &node, &result, out);
     }
 }
