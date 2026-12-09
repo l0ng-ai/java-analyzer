@@ -1,6 +1,6 @@
 //! 声明层面和上下文相关的类型检查：
 //!
-//! - 给 `final` 变量 / 字段赋值；
+//! - 给 `final` 变量 / 字段赋值，以及给数组的 `length` 赋值；
 //! - 访问不到别的类的成员（private、跨包的包私有、不满足接收者规则的 protected）；
 //! - `void` 方法里 `return 值;`、非 `void` 方法里空的 `return;`；
 //! - 静态上下文里用简单名引用实例成员；
@@ -11,16 +11,17 @@
 //! - 对枚举的 switch 表达式没有覆盖所有常量；
 //! - 泛型类的类型实参不在类型参数的上界之内（`Box<String>`，而 `Box<T extends Number>`）；
 //! - 类型实参是基本类型或个数不对，静态上下文里引用外层类的类型参数；
-//! - 父类没有无参构造器，子类却隐式调用 `super()`。
+//! - 父类没有无参构造器，子类却隐式调用 `super()`；
+//! - `throws` 子句里的类型不是 `Throwable` 的子类型（类型变量看上界）。
 //!
 //! 和其它语义诊断一样只报确定的：涉及泛型、解析不全的继承链、Lombok 的地方一律跳过。
 
 use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype,
-    lower_modifiers, method_sig, BodyId, ClassId, ClassKind, Definition, GenericOwner,
-    InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty,
-    Visibility, Wildcard,
+    lower_modifiers, method_sig, type_param_bounds, BodyId, ClassId, ClassKind, Definition,
+    GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
+    Subst, Ty, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -167,6 +168,20 @@ fn final_assignments(
             Some(Resolution::Local(id)) => {
                 local_targets.entry(*id as usize).or_default().insert(range);
             }
+            // 数组的 `length` 是隐含的 final 成员，任何写都不合法（javac：
+            // cannot assign a value to final variable length）。只有写会走到这里，
+            // 读 `a.length` 或写数组元素 `a[0] = 1` 都不是赋值目标。
+            Some(Resolution::ArrayLength) => {
+                out.push(error(
+                    range,
+                    DiagnosticCode::AssignToFinal,
+                    base_db::tr!(
+                        "不能给 final 变量 `{}` 赋值",
+                        "Cannot assign a value to final variable `{}`",
+                        name.text()
+                    ),
+                ));
+            }
             Some(Resolution::Field(field)) => {
                 if !field_flags(db, *field).is_some_and(|f| f.contains(Modifiers::FINAL)) {
                     continue;
@@ -203,7 +218,10 @@ fn final_assignments(
             n.ancestors().find(|a| {
                 matches!(
                     a.kind(),
-                    SyntaxKind::VARIABLE_DECLARATOR | SyntaxKind::PARAM | SyntaxKind::RESOURCE
+                    SyntaxKind::VARIABLE_DECLARATOR
+                        | SyntaxKind::PARAM
+                        | SyntaxKind::RESOURCE
+                        | SyntaxKind::TYPE_PATTERN
                 )
             })
         }) else {
@@ -217,6 +235,9 @@ fn final_assignments(
                 has_final(&declarator) || is_lombok_val(db, &declarator),
                 true,
             ),
+            // 模式变量（`o instanceof final String s`）：只有显式写了 final 才不能赋值；
+            // 匹配成功引入变量时它已经有一个值，所以任何赋值都非法
+            SyntaxKind::TYPE_PATTERN => (has_final(&declarator), true),
             _ => {
                 let has_initializer = ast::VariableDeclarator::cast(declarator.clone())
                     .is_some_and(|d| d.initializer().is_some());
@@ -266,6 +287,356 @@ fn final_assignments(
                 ),
             ));
         }
+    }
+}
+
+/// 字段初始化顺序（JLS §8.3.3、§8.9.2）：
+///
+/// - 字段初值、初始化块、枚举常量的实参里用简单名读取本类后面才声明的字段（静态与否和所在的
+///   初始化相同）是非法前向引用，读取正在初始化的字段自己是自引用。简单 `=` 的左边不算；
+///   `this.x`、`C.x` 不算；中间隔着匿名类 / 局部类时最内层的类不是这个类，也不算。lambda 不隔开。
+/// - 枚举的构造器、实例初始化块、实例字段初值（包括枚举常量的类体里的）引用这个枚举的静态字段，
+///   除非它是常量变量。拿不准是不是常量变量的（基本类型或 `String` 的 static final）不报。
+///
+/// 只看字段初值、初始化块、枚举常量和枚举构造器；方法体里的局部类 / 匿名类不看。
+pub(crate) fn initializer_references(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    let (db, sema, file) = (view.db, &view.sema, view.file);
+    if crate::view::has_unusual_escape(db, file) {
+        return;
+    }
+    let source_map = hir::source_map(db, file);
+    for file_body in &view.bodies {
+        let node = &file_body.node;
+        let checked = match node.kind() {
+            SyntaxKind::VARIABLE_DECLARATOR
+            | SyntaxKind::INITIALIZER_BLOCK
+            | SyntaxKind::ENUM_CONSTANT => true,
+            SyntaxKind::CONSTRUCTOR_DECL => {
+                class_body_owner(node).is_some_and(|owner| owner.kind() == SyntaxKind::ENUM_DECL)
+            }
+            _ => false,
+        };
+        if !checked {
+            continue;
+        }
+        let result = file_body.result(view);
+        let declared = declared_names(node);
+        for name in node
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::NAME_REF)
+        {
+            let Some(Resolution::Field(field)) = result.resolution(name.text_range()) else {
+                continue;
+            };
+            let Some(member) = initializing_member(&name) else {
+                continue;
+            };
+            let Some(class_body) = member
+                .ancestors()
+                .skip(1)
+                .find(|a| a.kind() == SyntaxKind::CLASS_BODY)
+            else {
+                continue;
+            };
+            let Some(data) = class_data(db, field.class) else {
+                continue;
+            };
+            let Some(field_data) = data.fields.get(field.idx as usize) else {
+                continue;
+            };
+            let decl_range = field_data
+                .decl
+                .and_then(|idx| source_map.get(idx))
+                .map(|ptr| ptr.text_range());
+            if in_type_position(&name)
+                || declares_local(&declared, &name)
+                || lazy_getter(&member)
+                || !decl_range
+                    .is_some_and(|range| declared_in_class(view, field.class, field_data, range))
+            {
+                continue;
+            }
+            let field_static = field_data.flags.is_static();
+            let expr = name.parent();
+            let simple = expr
+                .as_ref()
+                .is_some_and(|e| e.kind() == SyntaxKind::NAME_EXPR);
+
+            // 前向引用 / 自引用：引用处最内层的成员就是这个体
+            if member == *node
+                && member.kind() != SyntaxKind::CONSTRUCTOR_DECL
+                && simple
+                && !is_assigned_to(expr.as_ref())
+            {
+                let member_static = match member.kind() {
+                    SyntaxKind::INITIALIZER_BLOCK => ast::InitializerBlock::cast(member.clone())
+                        .is_some_and(|block| block.is_static()),
+                    SyntaxKind::ENUM_CONSTANT => true,
+                    _ => {
+                        member.parent().is_some_and(|decl| {
+                            decl.children()
+                                .find_map(ast::ModifierList::cast)
+                                .is_some_and(|m| m.has(SyntaxKind::STATIC_KW))
+                        }) || data.is_interface()
+                    }
+                };
+                let in_this_class =
+                    class_of_class_body(sema, file, &class_body) == Some(field.class);
+                if let (true, true, Some(decl_range)) =
+                    (in_this_class, member_static == field_static, decl_range)
+                {
+                    let range = name.text_range();
+                    if decl_range.contains_range(range) {
+                        out.push(error(
+                            range,
+                            DiagnosticCode::IllegalForwardReference,
+                            base_db::tr!("初始化式里引用了自身", "Self-reference in initializer")
+                                .to_owned(),
+                        ));
+                        continue;
+                    }
+                    if decl_range.start() > range.start() {
+                        out.push(error(
+                            range,
+                            DiagnosticCode::IllegalForwardReference,
+                            base_db::tr!("非法前向引用", "Illegal forward reference").to_owned(),
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            // 枚举的实例初始化里引用它的静态字段
+            if data.kind != ClassKind::Enum || !field_static || maybe_constant_variable(field_data)
+            {
+                continue;
+            }
+            let instance_init = match member.kind() {
+                SyntaxKind::CONSTRUCTOR_DECL => true,
+                SyntaxKind::INITIALIZER_BLOCK => ast::InitializerBlock::cast(member.clone())
+                    .is_some_and(|block| !block.is_static()),
+                SyntaxKind::VARIABLE_DECLARATOR => member.parent().is_some_and(|decl| {
+                    !decl
+                        .children()
+                        .find_map(ast::ModifierList::cast)
+                        .is_some_and(|m| m.has(SyntaxKind::STATIC_KW))
+                }),
+                _ => false,
+            };
+            // 枚举自己的类体，或者它的枚举常量的类体
+            let enum_body = match class_body.parent().map(|p| p.kind()) {
+                Some(SyntaxKind::ENUM_CONSTANT) => {
+                    class_body.parent().and_then(|c| class_body_owner(&c))
+                }
+                _ => class_body.parent(),
+            };
+            let of_enum = enum_body
+                .and_then(ast::TypeDecl::cast)
+                .and_then(|decl| sema.class_of_decl(file, &decl))
+                == Some(field.class);
+            let qualified_by_enum = || {
+                expr.as_ref()
+                    .and_then(|e| ast::FieldAccess::cast(e.clone()))
+                    .and_then(|access| access.receiver())
+                    .and_then(|receiver| match receiver {
+                        ast::Expr::NameExpr(it) => it.name_ref(),
+                        _ => None,
+                    })
+                    .is_some_and(|qualifier| {
+                        result.resolution(qualifier.syntax().text_range())
+                            == Some(&Resolution::Class(field.class))
+                    })
+            };
+            if instance_init && of_enum && (simple || qualified_by_enum()) {
+                out.push(error(
+                    name.text_range(),
+                    DiagnosticCode::IllegalEnumStaticReference,
+                    base_db::tr!(
+                        "初始化式里不能引用枚举的静态字段",
+                        "Illegal reference to static field from initializer"
+                    )
+                    .to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+/// 名字所在的最内层成员（字段的变量声明符、初始化块、构造器、方法、枚举常量）。lambda 不算一层；
+/// `case` 标签里的名字（guard 除外）返回 `None`：javac 也会报那里的前向引用，但推断可能把枚举常量
+/// 的简单名错解析成字段，保守不报。
+fn initializing_member(name: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut child = name.clone();
+    for ancestor in name.ancestors().skip(1) {
+        match ancestor.kind() {
+            SyntaxKind::SWITCH_LABEL if child.kind() != SyntaxKind::GUARD => return None,
+            SyntaxKind::VARIABLE_DECLARATOR
+                if ancestor
+                    .parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::FIELD_DECL) =>
+            {
+                return Some(ancestor);
+            }
+            SyntaxKind::INITIALIZER_BLOCK
+            | SyntaxKind::CONSTRUCTOR_DECL
+            | SyntaxKind::METHOD_DECL
+            | SyntaxKind::ENUM_CONSTANT => return Some(ancestor),
+            SyntaxKind::CLASS_BODY => return None,
+            _ => {}
+        }
+        child = ancestor;
+    }
+    None
+}
+
+/// `T.class`、`T::new`、`T.this`、`T.super` 里的类型名可能被当成同名字段或变量；方法引用的限定
+/// 部分可能是类型，也跳过。
+fn in_type_position(name: &SyntaxNode) -> bool {
+    name.ancestors()
+        .skip(1)
+        .find(|a| !matches!(a.kind(), SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS))
+        .is_some_and(|a| {
+            matches!(
+                a.kind(),
+                SyntaxKind::CLASS_LITERAL
+                    | SyntaxKind::METHOD_REF
+                    | SyntaxKind::THIS_EXPR
+                    | SyntaxKind::SUPER_EXPR
+            )
+        })
+}
+
+/// 字段带 Lombok 的 `@Getter(lazy = true)`：初值被挪进 getter，不再是字段初始化。拿不准就算：字段上
+/// 任何注解的文本里有 `lazy` 或 Unicode 转义。
+fn lazy_getter(declarator: &SyntaxNode) -> bool {
+    declarator.kind() == SyntaxKind::VARIABLE_DECLARATOR
+        && declarator.parent().is_some_and(|field_decl| {
+            field_decl
+                .children()
+                .filter(|n| n.kind() == SyntaxKind::MODIFIER_LIST)
+                .flat_map(|m| m.children())
+                .filter(|n| n.kind() == SyntaxKind::ANNOTATION)
+                .any(|a| {
+                    let text = a.text().to_string();
+                    // Unicode 转义拼出来的 lazy 也算
+                    text.contains("lazy") || text.contains("\\u")
+                })
+        })
+}
+
+/// 体里声明的名字（不含体自己的名字）：局部变量、形参、模式变量，也包括方法名、标签之类，宁可多算。
+fn declared_names(body: &SyntaxNode) -> FxHashSet<String> {
+    body.descendants()
+        .filter(|n| n.parent().as_ref() != Some(body))
+        .filter_map(ast::Name::cast)
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+/// 名字（限定名看限定部分）在体里另有声明：局部变量从自己的初值起就遮住字段，循环之后仍有效的
+/// 模式变量推断不记得，名字都可能错解析成字段或者类。
+fn declares_local(declared: &FxHashSet<String>, name: &SyntaxNode) -> bool {
+    let receiver = name
+        .parent()
+        .and_then(ast::FieldAccess::cast)
+        .and_then(|access| access.receiver());
+    let qualifier = match receiver {
+        Some(ast::Expr::NameExpr(it)) => it.name_ref(),
+        _ => None,
+    };
+    ast::NameRef::cast(name.clone())
+        .into_iter()
+        .chain(qualifier)
+        .any(|n| declared.contains(n.text().as_str()))
+}
+
+/// 字段在这个类的类体里有自己的同名声明。Lombok 生成的字段没有（声明指向注解所在的类或别的字段）。
+fn declared_in_class(
+    view: &View<'_>,
+    class: ClassId,
+    field: &hir::FieldData,
+    range: TextRange,
+) -> bool {
+    // 没有初值的声明符和它的名字 token 范围相同
+    let start = match view.root.covering_element(range) {
+        syntax::NodeOrToken::Node(node) => Some(node),
+        syntax::NodeOrToken::Token(token) => token.parent(),
+    };
+    let Some(decl) = start
+        .into_iter()
+        .flat_map(|n| n.ancestors())
+        .take_while(|n| n.text_range() == range)
+        .find(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::VARIABLE_DECLARATOR | SyntaxKind::ENUM_CONSTANT
+            )
+        })
+    else {
+        return false;
+    };
+    let name = match decl.kind() {
+        SyntaxKind::VARIABLE_DECLARATOR => {
+            ast::VariableDeclarator::cast(decl.clone()).and_then(|d| d.name())
+        }
+        SyntaxKind::ENUM_CONSTANT => ast::EnumConstant::cast(decl.clone()).and_then(|c| c.name()),
+        _ => None,
+    };
+    !lazy_getter(&decl)
+        && name.is_some_and(|n| n.syntax().text() == field.name.as_str())
+        && decl
+            .ancestors()
+            .skip(1)
+            .find(|a| a.kind() == SyntaxKind::CLASS_BODY)
+            .is_some_and(|body| class_of_class_body(&view.sema, view.file, &body) == Some(class))
+}
+
+/// 类体所属的类型声明节点（枚举常量的类体是枚举常量节点）。
+fn class_body_owner(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.ancestors()
+        .skip(1)
+        .find(|a| a.kind() == SyntaxKind::CLASS_BODY)?
+        .parent()
+}
+
+fn class_of_class_body(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+) -> Option<ClassId> {
+    match body.parent().and_then(ast::TypeDecl::cast) {
+        Some(decl) => sema.class_of_decl(file, &decl),
+        None => sema.anonymous_class_of_body(file, body),
+    }
+}
+
+/// 简单 `=` 的左边（去掉括号）。
+fn is_assigned_to(expr: Option<&SyntaxNode>) -> bool {
+    let Some(mut node) = expr.cloned() else {
+        return false;
+    };
+    while let Some(parent) = node.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+        node = parent;
+    }
+    node.parent()
+        .and_then(ast::AssignExpr::cast)
+        .is_some_and(|assign| {
+            assign.lhs().is_some_and(|lhs| *lhs.syntax() == node)
+                && assign
+                    .op_token()
+                    .is_some_and(|op| op.kind() == SyntaxKind::EQ)
+        })
+}
+
+/// 可能是常量变量（JLS §4.12.4）：基本类型或 `String` 的 final 字段。枚举常量不是。
+fn maybe_constant_variable(field: &hir::FieldData) -> bool {
+    if field.is_enum_constant() || !field.flags.is_final() {
+        return false;
+    }
+    match &field.ty {
+        hir::TypeRef::Primitive(_) => true,
+        hir::TypeRef::Path(segments) => segments.last().is_some_and(|s| s.name == "String"),
+        _ => false,
     }
 }
 
@@ -588,23 +959,6 @@ fn has_constant_condition(db: &dyn Db, result: &InferenceResult, body: &SyntaxNo
                     }
                 })
     })
-}
-
-/// `T.class`、`T::new`、`T.this`、`T.super` 里的类型名可能被当成同名变量；方法引用的限定部分可能是类型，
-/// 也跳过。
-fn in_type_position(name: &SyntaxNode) -> bool {
-    name.ancestors()
-        .skip(1)
-        .find(|a| !matches!(a.kind(), SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS))
-        .is_some_and(|a| {
-            matches!(
-                a.kind(),
-                SyntaxKind::CLASS_LITERAL
-                    | SyntaxKind::METHOD_REF
-                    | SyntaxKind::THIS_EXPR
-                    | SyntaxKind::SUPER_EXPR
-            )
-        })
 }
 
 /// `case` 标签里的名字（guard 除外）：可能是枚举常量的简单名，推断会把它错解析成同名的局部变量。
@@ -1287,6 +1641,44 @@ fn misplaced_jumps(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `return` 不在方法、构造器或 lambda 体里（javac: return outside method）。
+/// 实例/静态初始化块、字段初值里的匿名类初始化块都直接落在类体里，要报错；
+/// 局部类的方法和 lambda 各自是边界，里面的 `return` 是合法的。
+fn misplaced_returns(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for ret in node
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::RETURN_STMT)
+    {
+        let mut in_callable = false;
+        for ancestor in ret.ancestors().skip(1) {
+            match ancestor.kind() {
+                SyntaxKind::METHOD_DECL
+                | SyntaxKind::CONSTRUCTOR_DECL
+                | SyntaxKind::LAMBDA_EXPR => {
+                    in_callable = true;
+                    break;
+                }
+                // 类体/文件是边界：越过它还没找到方法、构造器或 lambda，
+                // 说明 `return` 直接写在初始化块或字段初值里
+                SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT => break,
+                _ => {}
+            }
+        }
+        if in_callable {
+            continue;
+        }
+        out.push(error(
+            ret.text_range(),
+            DiagnosticCode::MisplacedReturn,
+            base_db::trs!(
+                "`return` 不在方法、构造器或 lambda 里",
+                "`return` outside method, constructor or lambda"
+            )
+            .to_owned(),
+        ));
+    }
+}
+
 /// 同一个 switch 里重复的常量标签（字面量、枚举常量、`default`）。
 fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     for block in node
@@ -1327,6 +1719,48 @@ fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                 } else {
                     seen.push(key);
                 }
+            }
+        }
+    }
+}
+
+/// JLS 14.7：标签的作用域是它所标注的语句，在嵌套的作用域里不能重新声明同名标签
+/// （javac：`label a already in use`）。lambda 体和 switch 表达式的规则块也在所标注的
+/// 语句里面，不算边界；遇到方法、构造器、初始化块、类体和字段声明才停下。
+fn duplicate_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for descendant in node.descendants() {
+        if descendant.kind() != SyntaxKind::LABELED_STMT {
+            continue;
+        }
+        let Some(labeled) = ast::LabeledStmt::cast(descendant.clone()) else {
+            continue;
+        };
+        let Some(label) = labeled.label() else {
+            continue;
+        };
+        let text = label.text();
+        for ancestor in descendant.ancestors().skip(1) {
+            // 方法、构造器、初始化块、类体和字段声明之外的作用域互不影响
+            if matches!(
+                ancestor.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::INITIALIZER_BLOCK
+                    | SyntaxKind::CLASS_BODY
+                    | SyntaxKind::FIELD_DECL
+            ) {
+                break;
+            }
+            let duplicate = ast::LabeledStmt::cast(ancestor.clone())
+                .and_then(|outer| outer.label())
+                .is_some_and(|outer| outer.text() == text);
+            if duplicate {
+                out.push(error(
+                    label.syntax().text_range(),
+                    DiagnosticCode::DuplicateLabel,
+                    base_db::tr!("标签 `{}` 已经被使用", "Label `{}` is already in use", text),
+                ));
+                break;
             }
         }
     }
@@ -1552,7 +1986,9 @@ fn return_values(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     None => continue,
                 }
             }
-            SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::INITIALIZER_BLOCK => false,
+            // 初始化块不是方法：里面的 `return`（带不带值）都由 `misplaced_returns`
+            // 统一报 `return outside method`，不在这里当成"方法没有返回类型"误报
+            SyntaxKind::CONSTRUCTOR_DECL => false,
             _ => continue,
         };
         for ret in own_returns(&node) {
@@ -3979,6 +4415,11 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             duplicate_record_components(&node, out);
             continue;
         }
+        // 方法和构造器的 `throws` 子句都在这个节点上，一起检查
+        if let Some(throws) = ast::ThrowsClause::cast(node.clone()) {
+            throws_clause_checks(db, sema, file, &throws, out);
+            continue;
+        }
         if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
             class_type_checks(db, sema, file, &class_ty, out);
             continue;
@@ -4030,6 +4471,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
             continue;
+        }
+        if let Some(field) = ast::FieldDecl::cast(node.clone()) {
+            field_modifier_checks(&field, out);
         }
         if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
             type_decl_modifier_checks(&decl, out);
@@ -4115,7 +4559,148 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 let override_range = override_annotation_range(db, sema, file, &method);
                 override_checks(db, id, name.syntax().text_range(), override_range, out);
             }
+        } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
+            constructor_modifier_checks(&ctor, out);
         }
+    }
+}
+
+/// 节点是不是接口 / 注解类型类体的直接成员：父节点是 CLASS_BODY，再往上一层是
+/// INTERFACE_DECL / ANNOTATION_TYPE_DECL。嵌套在接口里的类、接口里的嵌套类的成员都不算。
+fn is_interface_member(node: &SyntaxNode) -> bool {
+    node.parent()
+        .filter(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
+        .and_then(|body| body.parent())
+        .is_some_and(|decl| {
+            matches!(
+                decl.kind(),
+                SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
+            )
+        })
+}
+
+/// 接口 / 注解类型字段上的修饰符合法性（JLS 9.3）：字段隐式 `public static final`，
+/// `private` / `protected` / `volatile` / `transient` 都不合法。javac 把它们拼在一条
+/// `modifier ... not allowed here` 里，分别报在每个变量声明符的名字上。
+/// 只看接口 / 注解类型类体的直接成员，嵌套类里的字段不受影响。
+fn field_modifier_checks(field: &ast::FieldDecl, out: &mut Vec<Diagnostic>) {
+    if !is_interface_member(field.syntax()) {
+        return;
+    }
+    let Some(list) = field.modifier_list() else {
+        return;
+    };
+    let illegal: Vec<&str> = [
+        (SyntaxKind::PRIVATE_KW, "private"),
+        (SyntaxKind::PROTECTED_KW, "protected"),
+        (SyntaxKind::VOLATILE_KW, "volatile"),
+        (SyntaxKind::TRANSIENT_KW, "transient"),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| list.has(*kind))
+    .map(|(_, modifier)| modifier)
+    .collect();
+    if illegal.is_empty() {
+        return;
+    }
+    let message = modifier_not_allowed_message(&illegal.join(","));
+    for declarator in field.declarators() {
+        let Some(name) = declarator.name() else {
+            continue;
+        };
+        out.push(error(
+            name.syntax().text_range(),
+            DiagnosticCode::IllegalModifiers,
+            message.clone(),
+        ));
+    }
+}
+
+/// `throws` 子句里出现的类型必须是 `Throwable` 的子类型，或者是上界确定是 `Throwable`
+/// 子类型的类型变量（JLS §8.4.6、§8.8.5）。确定不是时按 `TypeMismatch` 报错，范围落在
+/// 这个类型上（javac 也把错误锚在类型上）；拿不准的类型一律从宽放过。
+fn throws_clause_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    throws: &ast::ThrowsClause,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(throwable) = hir::lookup_class(db, "java/lang/Throwable") else {
+        return;
+    };
+    let throwable = Ty::class(throwable);
+    for ty in throws.types() {
+        let resolved = sema.resolve_type(file, &ty);
+        if throws_type_is_throwable(db, &resolved, &throwable) == Some(false) {
+            let actual = resolved.display(db);
+            out.push(error(
+                ty.syntax().text_range(),
+                DiagnosticCode::TypeMismatch,
+                base_db::tr!(
+                    "类型不匹配：需要 `Throwable`，实际是 `{actual}`",
+                    "Type mismatch: expected `Throwable`, found `{actual}`"
+                ),
+            ));
+        }
+    }
+}
+
+/// `ty` 能否作为 `throws` 子句里的类型：确定能时 `Some(true)`，确定不能时 `Some(false)`，
+/// 拿不准（未知类型、继承链不全、类型变量上界里有未知部分）时 `None`，从宽放过。
+fn throws_type_is_throwable(db: &dyn Db, ty: &Ty, throwable: &Ty) -> Option<bool> {
+    if ty.contains_unknown() {
+        return None;
+    }
+    match ty {
+        Ty::Primitive(_) => Some(false),
+        Ty::Class(class, _) => {
+            // 继承链没解析全时，真正的父类型可能被漏掉，不能断定它不是 Throwable
+            if !hierarchy_is_resolved(db, *class) {
+                return None;
+            }
+            Some(is_subtype(db, ty, throwable))
+        }
+        Ty::TypeParam(param) => {
+            let bounds = type_param_bounds(db, *param);
+            // 没写上界（隐式 Object）：确定不是 Throwable 的子类型
+            if bounds.is_empty() {
+                return Some(false);
+            }
+            let mut uncertain = false;
+            for bound in bounds.iter() {
+                match throws_bound_is_throwable(db, bound, throwable) {
+                    Some(true) => return Some(true),
+                    None => uncertain = true,
+                    Some(false) => {}
+                }
+            }
+            // 只要有一个上界拿不准就放过；全都确定不是 Throwable 才报错
+            if uncertain {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        // void / null / 数组 / 交叉类型 / 通配符：不是合法的 throws 类型，从宽放过
+        _ => None,
+    }
+}
+
+/// 类型变量的单个上界是否确定是 `Throwable` 的子类型。上界还是类型变量或其它拿不准的形状时
+/// 返回 `None`：这里不递归，避免循环上界（`X extends X`）把栈耗尽，从宽放过即可。
+fn throws_bound_is_throwable(db: &dyn Db, bound: &Ty, throwable: &Ty) -> Option<bool> {
+    if bound.contains_unknown() {
+        return None;
+    }
+    match bound {
+        Ty::Class(class, _) => {
+            if !hierarchy_is_resolved(db, *class) {
+                return None;
+            }
+            Some(is_subtype(db, bound, throwable))
+        }
+        _ => None,
     }
 }
 
@@ -4156,8 +4741,9 @@ fn type_decl_modifier_checks(decl: &ast::TypeDecl, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// 方法声明上的修饰符合法性。每个方法最多报一条：接口方法上的 `final` 优先（javac 也
-/// 先报它），然后是修饰符组合矛盾，最后是有方法体的抽象方法。
+/// 方法声明上的修饰符合法性。每个方法最多报一条：接口 / 注解类型方法上的非法修饰符
+/// 优先（javac 把它们拼在一条 `modifier ... not allowed here` 里），然后是修饰符组合矛盾，
+/// 最后是有方法体的抽象方法。
 fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
     let Some(name) = method.name() else {
         return;
@@ -4165,26 +4751,30 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
     let range = name.syntax().text_range();
     let list = method.modifier_list();
     let has = |kind| list.as_ref().is_some_and(|list| list.has(kind));
-    let in_interface = method
-        .syntax()
-        .parent()
-        .filter(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
-        .and_then(|body| body.parent())
-        .is_some_and(|decl| {
-            matches!(
-                decl.kind(),
-                SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
-            )
-        });
     let is_abstract = has(SyntaxKind::ABSTRACT_KW);
-    // 接口方法本来就不能是 final（default、static、private 的也不行），javac 先报这一条
-    if in_interface && has(SyntaxKind::FINAL_KW) {
-        out.push(error(
-            range,
-            DiagnosticCode::IllegalModifiers,
-            modifier_not_allowed_message("final"),
-        ));
-        return;
+    // 接口 / 注解类型的方法不允许 protected / final / synchronized / native（JLS 9.4）。
+    // javac 把它们按 protected,final,synchronized,native 的顺序拼在一条
+    // `modifier ... not allowed here` 里报在方法名上，且优先于修饰符组合矛盾
+    // （接口里的 `abstract native` 报的是 native，不是 abstract 和 native 的组合）。
+    if is_interface_member(method.syntax()) {
+        let illegal: Vec<&str> = [
+            (SyntaxKind::PROTECTED_KW, "protected"),
+            (SyntaxKind::FINAL_KW, "final"),
+            (SyntaxKind::SYNCHRONIZED_KW, "synchronized"),
+            (SyntaxKind::NATIVE_KW, "native"),
+        ]
+        .into_iter()
+        .filter(|(kind, _)| has(*kind))
+        .map(|(_, modifier)| modifier)
+        .collect();
+        if !illegal.is_empty() {
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                modifier_not_allowed_message(&illegal.join(",")),
+            ));
+            return;
+        }
     }
     let pair = if is_abstract {
         [
@@ -4222,6 +4812,39 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
             ),
         ));
     }
+}
+
+/// 构造器声明上的修饰符合法性（JLS 8.8.3）：只允许注解和访问修饰符，
+/// `static` / `final` / `native` / `strictfp` 都不合法。javac 一个构造器只报一条，多个
+/// 非法修饰符按 `static,final,native,strictfp` 的顺序拼在 `modifier ... not allowed here`
+/// 里，报在构造器名上。
+/// 泛型构造器、抽象类的构造器、枚举 / 记录 / 工具类里的私有构造器都不受影响。
+fn constructor_modifier_checks(ctor: &ast::ConstructorDecl, out: &mut Vec<Diagnostic>) {
+    let Some(list) = ctor.modifier_list() else {
+        return;
+    };
+    let illegal: Vec<&str> = [
+        (SyntaxKind::STATIC_KW, "static"),
+        (SyntaxKind::FINAL_KW, "final"),
+        (SyntaxKind::NATIVE_KW, "native"),
+        (SyntaxKind::STRICTFP_KW, "strictfp"),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| list.has(*kind))
+    .map(|(_, modifier)| modifier)
+    .collect();
+    if illegal.is_empty() {
+        return;
+    }
+    let range = ctor
+        .name()
+        .map(|name| name.syntax().text_range())
+        .unwrap_or_else(|| list.syntax().text_range());
+    out.push(error(
+        range,
+        DiagnosticCode::IllegalModifiers,
+        modifier_not_allowed_message(&illegal.join(",")),
+    ));
 }
 
 fn illegal_combination_message(a: &str, b: &str) -> String {
@@ -4674,12 +5297,17 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
         misplaced_jumps(&node, out);
+        misplaced_returns(&node, out);
+        crate::switch_rules::switch_rules(db, file, &node, out);
         duplicate_case_labels(&node, out);
+        duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
         switch_exhaustiveness(db, sema, file, &node, &result, out);
         switch_dominance(db, sema, file, &node, &result, out);
         switch_selector(db, file, &node, &result, out);
+        crate::case_labels::case_labels(db, file, &node, out);
         primitive_pattern_applicability(db, sema, file, &node, &result, out);
+        crate::pattern_rules::pattern_rules(db, file, &node, out);
     }
 }

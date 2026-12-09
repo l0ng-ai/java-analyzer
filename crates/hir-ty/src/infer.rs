@@ -73,6 +73,71 @@ fn int_literal_value(expr: &ast::Expr) -> Option<i64> {
     }
 }
 
+/// 整数字面量（十进制 / 十六进制 / 八进制 / 二进制，含 `L`/`l` 后缀）的值是否超出
+/// `int` / `long` 能表示的范围（JLS 3.10.1）。
+///
+/// - 十进制 `int` 最大 2147483647，`long` 最大 9223372036854775807；唯一的例外是
+///   2147483648 / 9223372036854775808 作为一元负号的**直接**操作数（`-2147483648`、
+///   `-9223372036854775808L`，隔着括号的 `-(2147483648)` 不算）。
+/// - 十六进制 / 八进制 / 二进制是 32 / 64 位的位模式，可以占满全部位（`0xFFFFFFFF`、
+///   `0xFFFFFFFFFFFFFFFFL` 都合法），没有一元负号的例外。
+/// - 下划线不改变数值。
+fn int_literal_out_of_range(lit: &ast::Literal) -> bool {
+    let Some(token) = lit.token() else {
+        return false;
+    };
+    let long = match token.kind() {
+        SyntaxKind::INT_LITERAL => false,
+        SyntaxKind::LONG_LITERAL => true,
+        _ => return false,
+    };
+    let mut text: String = token.text().chars().filter(|c| *c != '_').collect();
+    if long {
+        text.pop(); // 去掉末尾的 L / l 后缀
+    }
+    let lower = text.to_ascii_lowercase();
+    let (digits, radix) = if let Some(hex) = lower.strip_prefix("0x") {
+        (hex, 16)
+    } else if let Some(bin) = lower.strip_prefix("0b") {
+        (bin, 2)
+    } else if lower.len() > 1 && lower.starts_with('0') {
+        (&lower[1..], 8)
+    } else {
+        (lower.as_str(), 10)
+    };
+    let value = match u128::from_str_radix(digits, radix) {
+        Ok(value) => value,
+        // 位数多到 u128 都放不下：一定是超出范围。数字本身不合法（比如八进制里的 8）
+        // 由别的检查处理，这里不误报「太大」。
+        Err(err) => return matches!(*err.kind(), std::num::IntErrorKind::PosOverflow),
+    };
+    let limit: u128 = match (long, radix) {
+        (false, 10) => 1 << 31,
+        (true, 10) => 1 << 63,
+        (false, _) => u128::from(u32::MAX),
+        (true, _) => u128::from(u64::MAX),
+    };
+    if radix == 10 {
+        // 十进制恰好等于 2^31 / 2^63 时，只有作为一元负号的直接操作数才合法
+        value > limit || (value == limit && !is_unary_minus_operand(lit))
+    } else {
+        value > limit
+    }
+}
+
+/// 字面量是不是一元负号的直接操作数（`-(2147483648)` 隔着括号不算，一元加号 / 按位取反
+/// 也不算）。
+fn is_unary_minus_operand(lit: &ast::Literal) -> bool {
+    lit.syntax()
+        .parent()
+        .and_then(ast::UnaryExpr::cast)
+        .is_some_and(|unary| {
+            unary
+                .op_token()
+                .is_some_and(|op| op.kind() == SyntaxKind::MINUS)
+        })
+}
+
 /// 常量值能否不丢失地收窄成 byte / short / char。
 fn int_fits(value: i64, target: hir_def::PrimitiveType) -> bool {
     use hir_def::PrimitiveType as P;
@@ -252,6 +317,8 @@ pub enum InferDiagnosticKind {
     PrimitiveLock {
         ty: String,
     },
+    /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
+    IntegerLiteralOutOfRange,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1147,15 +1214,18 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
-        // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断
+        // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断；
+        // 括号不改变表达式的类型，看剥掉括号后的那个表达式。一元表达式（`~0`、`-1`）
+        // 的类型也是独立确定的，同样能下结论。
         if !matches!(
-            expr,
+            inner,
             ast::Expr::Literal(_)
                 | ast::Expr::NameExpr(_)
                 | ast::Expr::FieldAccess(_)
                 | ast::Expr::MethodCall(_)
                 | ast::Expr::NewExpr(_)
                 | ast::Expr::BinaryExpr(_)
+                | ast::Expr::UnaryExpr(_)
                 | ast::Expr::CastExpr(_)
                 | ast::Expr::ArrayAccess(_)
         ) {
@@ -1566,9 +1636,26 @@ impl<'a> InferCtx<'a> {
         if self.suppress_unresolved || !self.has_target_free_type(expr) {
             return;
         }
-        let Some(throwable) = hir_def::lookup_class(self.db, "java/lang/Throwable") else {
-            return;
-        };
+        if let Some(throwable) = self.not_throwable(ty) {
+            self.diagnostic(
+                expr.syntax().text_range(),
+                InferDiagnosticKind::TypeMismatch {
+                    expected: Ty::class(throwable).display(self.db),
+                    actual: ty.display(self.db),
+                },
+            );
+        }
+    }
+
+    /// 类型确定不是 `Throwable` 的子类型时返回 `java/lang/Throwable` 的类 id（供诊断显示
+    /// 期望类型）。基本类型一定不是；类类型只在类型完全已知、不含类型变量、层次结构可靠时
+    /// 下结论。未知类型、含类型参数、层次结构不可靠，以及没有 JDK（Lombok 生成的成员等）
+    /// 一律放过，避免误报。
+    fn not_throwable(&self, ty: &Ty) -> Option<ClassId> {
+        if self.suppress_unresolved {
+            return None;
+        }
+        let throwable = hir_def::lookup_class(self.db, "java/lang/Throwable")?;
         let wrong = match ty {
             Ty::Primitive(_) => true,
             Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
@@ -1576,9 +1663,16 @@ impl<'a> InferCtx<'a> {
             }),
             _ => false,
         };
-        if wrong {
+        wrong.then_some(throwable)
+    }
+
+    /// `catch` 形参的类型确定不是 `Throwable` 的子类型时报错（`catch (String s)`）。
+    /// javac 把错误定位在类型上，所以按类型的范围上报；范围由调用方给出（单类型，或
+    /// 多重 catch 里某一个不兼容的备选）。
+    fn check_catch_type(&mut self, range: TextRange, ty: &Ty) {
+        if let Some(throwable) = self.not_throwable(ty) {
             self.diagnostic(
-                expr.syntax().text_range(),
+                range,
                 InferDiagnosticKind::TypeMismatch {
                     expected: Ty::class(throwable).display(self.db),
                     actual: ty.display(self.db),
@@ -1622,6 +1716,30 @@ impl<'a> InferCtx<'a> {
                 expr.syntax().text_range(),
                 InferDiagnosticKind::PrimitiveLock {
                     ty: ty.display(self.db),
+                },
+            );
+        }
+    }
+
+    /// `try` 的资源确定不是 `AutoCloseable`（JLS §14.20.3，`try (String s = "x")`）：
+    /// 只有类型完全已知、继承链可靠的类才下结论。未知类型、类型变量、数组、基本类型
+    /// 以及层次结构没解析全的类一律放过，宁可漏报也不误报。
+    fn check_closeable(&mut self, range: TextRange, ty: &Ty) {
+        if self.suppress_unresolved {
+            return;
+        }
+        let Some(auto_closeable) = hir_def::lookup_class(self.db, "java/lang/AutoCloseable") else {
+            return;
+        };
+        let Some(class) = self.reliable_class(ty) else {
+            return;
+        };
+        if !is_assignable(self.db, &Ty::class(class), &Ty::class(auto_closeable)) {
+            self.diagnostic(
+                range,
+                InferDiagnosticKind::TypeMismatch {
+                    expected: Ty::class(auto_closeable).display(self.db),
+                    actual: ty.display(self.db),
                 },
             );
         }
@@ -1971,16 +2089,33 @@ impl<'a> InferCtx<'a> {
                             // 多重 catch 的形参按各备选的最小上界算（成员、可赋值性都由它决定）；
                             // 算不出单个类型（交集）时照旧用第一个备选，它的成员和重载多半也对
                             Some(ast::Type::UnionType(union)) => {
-                                let alternatives: Vec<Ty> =
-                                    union.types().map(|t| self.lower_ty(&t)).collect();
-                                let lub = lub(self.db, &alternatives);
+                                let alternatives: Vec<(ast::Type, Ty)> = union
+                                    .types()
+                                    .map(|t| {
+                                        let ty = self.lower_ty(&t);
+                                        (t, ty)
+                                    })
+                                    .collect();
+                                // 逐个备选检查是不是 Throwable 的子类型：javac 把不兼容的那个
+                                // 备选报出来，其它备选、LUB 的成员查找照旧不受影响
+                                for (t, ty) in &alternatives {
+                                    self.check_catch_type(t.syntax().text_range(), ty);
+                                }
+                                let tys: Vec<Ty> =
+                                    alternatives.into_iter().map(|(_, ty)| ty).collect();
+                                let lub = lub(self.db, &tys);
                                 if lub.is_unknown() || matches!(lub, Ty::Intersection(_)) {
-                                    alternatives.into_iter().next().unwrap_or(Ty::Unknown)
+                                    tys.into_iter().next().unwrap_or(Ty::Unknown)
                                 } else {
                                     lub
                                 }
                             }
-                            Some(t) => self.lower_ty(&t),
+                            Some(t) => {
+                                let ty = self.lower_ty(&t);
+                                // javac 把错误定位在形参类型上
+                                self.check_catch_type(t.syntax().text_range(), &ty);
+                                ty
+                            }
                             None => Ty::Unknown,
                         };
                         if let Some(name) = param.name() {
@@ -2037,11 +2172,21 @@ impl<'a> InferCtx<'a> {
                 _ => Ty::Unknown,
             };
             let mut ty = declared.clone();
+            // 写出来的类型是确定的；`var` 的类型来自初值，只有初值的类型不依赖目标类型时才敢下结论
+            let mut certain = !is_var;
             if let Some(init) = declarator.initializer() {
                 let actual = self.infer_expr(&init, if is_var { None } else { Some(&declared) });
                 if is_var {
                     ty = actual;
+                    certain = self.has_target_free_type(&init);
                 }
+            }
+            let range = ty_node
+                .as_ref()
+                .map(|t| t.syntax().text_range())
+                .unwrap_or_else(|| resource.syntax().text_range());
+            if certain {
+                self.check_closeable(range, &ty);
             }
             if let Some(name) = declarator.name() {
                 let id = self.declare(&name, ty, LocalKind::Resource);
@@ -2050,7 +2195,10 @@ impl<'a> InferCtx<'a> {
                 }
             }
         } else if let Some(expr) = resource.expr() {
-            self.infer_expr(&expr, None);
+            let ty = self.infer_expr(&expr, None);
+            if self.has_target_free_type(&expr) {
+                self.check_closeable(expr.syntax().text_range(), &ty);
+            }
         }
     }
 

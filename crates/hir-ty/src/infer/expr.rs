@@ -399,17 +399,20 @@ impl InferCtx<'_> {
         // 期望类型是声明出来的目标类型：只传给方法调用本身和括号、条件表达式的分支
         let declared_target = std::mem::take(&mut self.declared_target);
         let ty = match expr {
-            ast::Expr::Literal(it) => match it.kind() {
-                Some(SyntaxKind::INT_LITERAL) => Ty::INT,
-                Some(SyntaxKind::LONG_LITERAL) => Ty::Primitive(PrimitiveType::Long),
-                Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
-                Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
-                Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
-                Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
-                Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
-                Some(SyntaxKind::NULL_KW) => Ty::Null,
-                _ => Ty::Unknown,
-            },
+            ast::Expr::Literal(it) => {
+                self.check_int_literal_range(it);
+                match it.kind() {
+                    Some(SyntaxKind::INT_LITERAL) => Ty::INT,
+                    Some(SyntaxKind::LONG_LITERAL) => Ty::Primitive(PrimitiveType::Long),
+                    Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
+                    Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
+                    Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
+                    Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
+                    Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
+                    Some(SyntaxKind::NULL_KW) => Ty::Null,
+                    _ => Ty::Unknown,
+                }
+            }
             ast::Expr::NameExpr(it) => {
                 return match it.name_ref() {
                     Some(name_ref) => self.resolve_simple_name(&name_ref),
@@ -569,29 +572,7 @@ impl InferCtx<'_> {
                 let operand = it
                     .operand()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                let op = it.op_token();
-                if let Some(op) = &op {
-                    let ok = match op.kind() {
-                        SyntaxKind::BANG => {
-                            operand.unboxed(self.db) == Some(PrimitiveType::Boolean)
-                        }
-                        _ => operand.unboxed(self.db).is_some_and(|p| p.is_numeric()),
-                    };
-                    if !ok && self.is_simple_ty(&operand) {
-                        self.diagnostic(
-                            it.syntax().text_range(),
-                            InferDiagnosticKind::BadOperand {
-                                op: op.text().to_string(),
-                                operands: operand.display(self.db),
-                            },
-                        );
-                    }
-                }
-                match op.map(|t| t.kind()) {
-                    Some(SyntaxKind::BANG) => Ty::BOOLEAN,
-                    Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) => operand,
-                    _ => self.unary_promote(&operand),
-                }
+                self.unary_result(it, operand)
             }
             ast::Expr::PostfixExpr(it) => {
                 let operand = it
@@ -719,6 +700,54 @@ impl InferCtx<'_> {
 
     // 下面几种表达式单独成函数（不内联）：`infer_value_inner` 随表达式的嵌套层层递归，
     // 它的栈帧要尽量小
+
+    /// 整数字面量超出 int / long 的范围时报错（JLS 3.10.1）。
+    #[inline(never)]
+    fn check_int_literal_range(&mut self, lit: &ast::Literal) {
+        if super::int_literal_out_of_range(lit) {
+            self.diagnostic(
+                lit.syntax().text_range(),
+                InferDiagnosticKind::IntegerLiteralOutOfRange,
+            );
+        }
+    }
+
+    /// 一元表达式：检查操作数类型，算出结果类型。
+    #[inline(never)]
+    fn unary_result(&mut self, it: &ast::UnaryExpr, operand: Ty) -> Ty {
+        let op = it.op_token();
+        if let Some(op) = &op {
+            let ok = match op.kind() {
+                SyntaxKind::BANG => operand.unboxed(self.db) == Some(PrimitiveType::Boolean),
+                // 一元 `~` 只接受整型（含包装类），浮点、布尔和引用类型都不行
+                SyntaxKind::TILDE => self.is_integral(&operand),
+                _ => operand.unboxed(self.db).is_some_and(|p| p.is_numeric()),
+            };
+            if !ok && self.is_simple_ty(&operand) {
+                self.diagnostic(
+                    it.syntax().text_range(),
+                    InferDiagnosticKind::BadOperand {
+                        op: op.text().to_string(),
+                        operands: operand.display(self.db),
+                    },
+                );
+            }
+        }
+        match op.map(|t| t.kind()) {
+            Some(SyntaxKind::BANG) => Ty::BOOLEAN,
+            Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) => operand,
+            // `~` 的结果是一元数值提升后的 int / long；操作数不合法时按未知类型处理，
+            // 免得 javac 只报一次 bad operand 的地方再连带报出类型不匹配
+            Some(SyntaxKind::TILDE) => {
+                if self.is_integral(&operand) {
+                    self.unary_promote(&operand)
+                } else {
+                    Ty::Unknown
+                }
+            }
+            _ => self.unary_promote(&operand),
+        }
+    }
 
     /// 有 `null` 结果时不是数值 switch：各结果装箱后取最小上界（JLS §15.28.1），
     /// `l` 和 `null` 得到 Long。只处理装箱后都相同的情况，其余照条件表达式的规则合并
@@ -2768,7 +2797,9 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 二元运算符的操作数类型检查（只看两边都是简单类型的情形）。
+    /// 二元运算符的操作数类型检查（只看两边都是简单类型或 `null` 类型的情形）。
+    /// `<null>` 也要过一遍 `binary_operands_ok`：`null + null`、`1 <= null` 之类
+    /// 没有字符串 / 数值操作数，和 javac 一样要报操作数类型错误。
     #[inline(never)]
     fn check_operands(&mut self, expr: &ast::BinaryExpr, lhs: &Ty, rhs: &Ty) {
         let Some(op) = expr.op_token() else { return };
@@ -2791,11 +2822,14 @@ impl InferCtx<'_> {
                 (lhs, rhs),
                 (Ty::Primitive(_), Ty::Class(..)) | (Ty::Class(..), Ty::Primitive(_))
             );
+        // `<null>` 不是"简单类型"，但 `null + null`、`1 <= null` 之类同样能确定地判错，
+        // 而 `null + "a"`、`null == null` 由 `binary_operands_ok` 照常放过
         let operands_known = if primitive_ref {
             self.eq_operand_is_certain(lhs, expr.lhs())
                 && self.eq_operand_is_certain(rhs, expr.rhs())
         } else {
-            self.is_simple_ty(lhs) && self.is_simple_ty(rhs)
+            (self.is_simple_ty(lhs) || matches!(lhs, Ty::Null))
+                && (self.is_simple_ty(rhs) || matches!(rhs, Ty::Null))
         };
         let ok = if has_void || primitive_vs_null {
             false
@@ -2829,7 +2863,8 @@ impl InferCtx<'_> {
             && expr.is_some_and(|e| self.type_is_certain(&e))
     }
 
-    /// 两边都是简单类型时，二元运算符能否用在这对操作数上。
+    /// 两边都是简单类型（或 `<null>`）时，二元运算符能否用在这对操作数上。
+    /// `<null>` 只有在 `+` 碰到字符串操作数、`==` / `!=` 碰到引用 / `<null>` 时才合法。
     fn binary_operands_ok(&self, op: SyntaxKind, lhs: &Ty, rhs: &Ty) -> bool {
         use SyntaxKind::*;
         let db = self.db;
@@ -3650,6 +3685,8 @@ impl InferCtx<'_> {
     }
 
     /// 数组下标和数组长度要能提升成 int（`a["x"]`、`new int[1L]`）。
+    /// `null` 类型确定、永远不能转换成 int（`a[null]`、`new int[null]`），但它不是
+    /// "简单"类型，单独放行；未知或含未解析类型的部分一律不下结论，避免误报。
     #[inline(never)]
     fn check_index(&mut self, index: &ast::Expr, ty: &Ty) {
         let integral = matches!(
@@ -3661,7 +3698,11 @@ impl InferCtx<'_> {
                     | PrimitiveType::Int
             )
         );
-        if !integral && self.is_simple_ty(ty) && self.has_target_free_type(index) {
+        if !integral
+            && (self.is_simple_ty(ty) || matches!(ty, Ty::Null))
+            && !ty.contains_unknown()
+            && self.has_target_free_type(index)
+        {
             self.diagnostic(
                 index.syntax().text_range(),
                 InferDiagnosticKind::TypeMismatch {
