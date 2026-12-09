@@ -17,7 +17,10 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype, lower_modifiers, method_sig, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
+    all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype,
+    lower_modifiers, method_sig, BodyId, ClassId, ClassKind, Definition, GenericOwner,
+    InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty,
+    Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
