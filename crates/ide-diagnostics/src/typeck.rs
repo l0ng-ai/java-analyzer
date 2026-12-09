@@ -12,7 +12,8 @@
 //! - 泛型类的类型实参不在类型参数的上界之内（`Box<String>`，而 `Box<T extends Number>`）；
 //! - 类型实参是基本类型或个数不对，静态上下文里引用外层类的类型参数；
 //! - 父类没有无参构造器，子类却隐式调用 `super()`；
-//! - `throws` 子句里的类型不是 `Throwable` 的子类型（类型变量看上界）。
+//! - `throws` 子句里的类型不是 `Throwable` 的子类型（类型变量看上界）；
+//! - 表达式语句不是赋值、自增/自减、方法调用或类实例创建（JLS 14.8）。
 //!
 //! 和其它语义诊断一样只报确定的：涉及泛型、解析不全的继承链、Lombok 的地方一律跳过。
 
@@ -1733,6 +1734,66 @@ fn misplaced_constructor_calls(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             )
             .to_owned(),
         ));
+    }
+}
+
+/// JLS 14.8：表达式语句只能是赋值、自增/自减、方法调用或类实例创建。
+/// 条件表达式、switch 表达式、二元运算、字面量、名字、数组创建、强制转换等都不是语句，
+/// javac 报 `not a statement`。括号括起来的语句表达式（`(x = 1);`）同样报：文法里没有
+/// `(StatementExpression) ;`。纯语法规则，只在没有语法错误时检查。
+fn not_a_statement(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for stmt in node.descendants().filter_map(ast::ExprStmt::cast) {
+        // switch 表达式的 `-> 值;` 分支是值上下文，不是表达式语句，不受 JLS 14.8 约束
+        if is_switch_expr_value_arm(stmt.syntax()) {
+            continue;
+        }
+        let Some(expr) = stmt.expr() else {
+            continue;
+        };
+        if is_statement_expression(&expr) {
+            continue;
+        }
+        out.push(error(
+            expr.syntax().text_range(),
+            DiagnosticCode::NotAStatement,
+            base_db::trs!("不是语句", "not a statement").to_owned(),
+        ));
+    }
+}
+
+/// switch 表达式的箭头分支（如 `int y = switch (v) { default -> 1; };` 里的 `1;`）看起来是
+/// 表达式语句，其实是 yield 的值：跳过。冒号形式的分支和箭头分支里的块是真正的语句，不跳过。
+fn is_switch_expr_value_arm(stmt: &SyntaxNode) -> bool {
+    let Some(case) = stmt.parent().and_then(ast::SwitchCase::cast) else {
+        return false;
+    };
+    // 只有箭头形式（`->`）才有这种"看起来是表达式语句"的值分支；冒号形式里是真正的语句
+    if !case.is_arrow() {
+        return false;
+    }
+    case.syntax()
+        .parent()
+        .and_then(|block| block.parent())
+        .is_some_and(|switch| switch.kind() == SyntaxKind::SWITCH_EXPR)
+}
+
+/// JLS 14.8 的 StatementExpression：赋值、`++`/`--`、方法调用、类实例创建。
+/// `this(...)` / `super(...)`（EXPLICIT_CONSTRUCTOR_CALL）也是合法的语句表达式。
+/// 括号括起来的不算：文法没有 `(StatementExpression) ;` 这条产生式，
+/// javac 对 `(x = 1);`、`(m());` 也报 `not a statement`。
+fn is_statement_expression(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::AssignExpr(_)
+        | ast::Expr::MethodCall(_)
+        | ast::Expr::ExplicitConstructorCall(_)
+        | ast::Expr::NewExpr(_) => true,
+        ast::Expr::PostfixExpr(it) => it
+            .op_token()
+            .is_some_and(|op| matches!(op.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)),
+        ast::Expr::UnaryExpr(it) => it
+            .op_token()
+            .is_some_and(|op| matches!(op.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)),
+        _ => false,
     }
 }
 
@@ -5356,6 +5417,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         misplaced_jumps(&node, out);
         misplaced_returns(&node, out);
         misplaced_constructor_calls(&node, out);
+        not_a_statement(&node, out);
         crate::switch_rules::switch_rules(db, file, &node, out);
         duplicate_case_labels(&node, out);
         duplicate_labels(&node, out);

@@ -186,6 +186,8 @@ pub enum DiagnosticCode {
     TryWithResources,
     AbstractInstantiation,
     MisplacedJump,
+    /// 表达式语句不是赋值、自增/自减、方法调用或类实例创建（JLS 14.8）
+    NotAStatement,
     /// `return` 不在方法、构造器或 lambda 体里（javac: return outside method）
     MisplacedReturn,
     DuplicateCaseLabel,
@@ -324,6 +326,7 @@ impl DiagnosticCode {
             DiagnosticCode::TryWithResources => "try-with-resources",
             DiagnosticCode::AbstractInstantiation => "abstract-instantiation",
             DiagnosticCode::MisplacedJump => "misplaced-jump",
+            DiagnosticCode::NotAStatement => "not-a-statement",
             DiagnosticCode::MisplacedReturn => "misplaced-return",
             DiagnosticCode::DuplicateCaseLabel => "duplicate-case-label",
             DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
@@ -4388,6 +4391,214 @@ class Duplicate { Item item; Object value; java.lang.String text; }
             }),
             "{errors:#?}"
         );
+    }
+
+    /// JLS 14.8：条件表达式、switch 表达式（作为语句或括号括起来）都不是语句（#278、#320）。
+    /// switch 语句里 `default -> 1;` 的 `1;` 也是非语句表达式，javac 报在 `1` 上。
+    #[test]
+    fn non_statement_expression_repros() {
+        let diags = check(
+            r#"
+class C {
+    void conditional(boolean flag) {
+        flag ? 1 : 2;
+    }
+    static void switchStatement(Object o) {
+        switch (o) { default -> 1; }
+    }
+    static void parenSwitch(int v) {
+        (switch (v) { default -> 1; });
+    }
+    static void parenConditional(boolean flag) {
+        (flag ? 1 : 2);
+    }
+}
+"#,
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotAStatement)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                "flag ? 1 : 2",
+                "1",
+                "(switch (v) { default -> 1; })",
+                "(flag ? 1 : 2)",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 括号括起来的语句表达式也不是语句：JLS 14.8 文法没有 `(StatementExpression) ;` 这条
+    /// 产生式，javac 对 `(x = 1);`、`(m());`、`(new C());`、`(this(1));`、`(super());` 都报
+    /// not a statement。括号括起来的条件表达式、switch 表达式同理。
+    #[test]
+    fn parenthesized_statement_expressions() {
+        let diags = check(
+            r#"
+class C {
+    int field;
+    void g() {}
+    C() { (this(1)); }
+    C(int x) { (super()); }
+    void m(boolean b, boolean flag) {
+        (b = true);
+        (field += 1);
+        (field++);
+        (--field);
+        (g());
+        (new Object());
+        (flag ? 1 : 2);
+    }
+}
+"#,
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotAStatement)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                "(this(1))",
+                "(super())",
+                "(b = true)",
+                "(field += 1)",
+                "(field++)",
+                "(--field)",
+                "(g())",
+                "(new Object())",
+                "(flag ? 1 : 2)",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 有语法错误的文件不报 not-a-statement：`body_checks` 只在没有语法错误时跑，
+    /// 残缺的语法树上定位表达式语句只会得到误报。
+    #[test]
+    fn not_a_statement_skipped_with_parse_errors() {
+        let diags = check(
+            r#"
+class C {
+    void m(boolean flag) {
+        flag ? 1 : 2;
+        int x = ;
+    }
+}
+"#,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::SyntaxError),
+            "{diags:?}"
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotAStatement)
+            .collect();
+        assert!(bad.is_empty(), "{diags:?}");
+    }
+
+    /// 二元运算、字面量、名字、数组创建、强制转换、instanceof、数组访问、字段访问、
+    /// 一元 `+`/`-`/`~`/`!`、lambda、方法引用都不是语句表达式。
+    #[test]
+    fn non_statement_expression_forms() {
+        let diags = check(
+            r#"
+class C {
+    int field;
+    void m(boolean b, int[] a, Object o, String s, int i) {
+        1 + 2;
+        42;
+        b;
+        new int[3];
+        (Object) o;
+        o instanceof String;
+        a[0];
+        this.field;
+        -i;
+        +i;
+        ~i;
+        !b;
+        () -> 1;
+        s::length;
+    }
+}
+"#,
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotAStatement)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                "1 + 2",
+                "42",
+                "b",
+                "new int[3]",
+                "(Object) o",
+                "o instanceof String",
+                "a[0]",
+                "this.field",
+                "-i",
+                "+i",
+                "~i",
+                "!b",
+                "() -> 1",
+                "s::length",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 赋值（含复合赋值）、自增/自减、方法调用、类实例创建（含匿名类）、
+    /// `this(...)` / `super(...)`，以及 switch 表达式的值分支都不报 `not a statement`。
+    #[test]
+    fn statement_expression_forms_are_clean() {
+        let diags = check(
+            r#"
+class C {
+    int field;
+    void g() {}
+    C() { this(1); }
+    C(int x) { super(); }
+    void statements(boolean b) {
+        b = true;
+        field += 1;
+        field++;
+        --field;
+        g();
+        new Object();
+        new Object() { void h() {} };
+        b = (field = 1) > 0;
+    }
+    static int value(int v) {
+        return switch (v) { default -> 1; };
+    }
+    static void switchStatement(int v) {
+        switch (v) { default -> g2(); }
+    }
+    static void g2() {}
+    static void varInit(int v) {
+        int y = switch (v) { default -> 1; };
+        y++;
+    }
+}
+"#,
+        );
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotAStatement)
+            .collect();
+        assert!(bad.is_empty(), "{diags:?}");
     }
 
     /// 显式构造器调用不在构造器体里：方法、构造器里的 lambda、初始化块、匿名类初始化块
