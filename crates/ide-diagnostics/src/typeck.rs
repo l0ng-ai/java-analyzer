@@ -3707,6 +3707,8 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 let override_range = override_annotation_range(db, sema, file, &method);
                 override_checks(db, id, name.syntax().text_range(), override_range, out);
             }
+        } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
+            constructor_modifier_checks(&ctor, out);
         }
     }
 }
@@ -3814,6 +3816,39 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
             ),
         ));
     }
+}
+
+/// 构造器声明上的修饰符合法性（JLS 8.8.3）：只允许注解和访问修饰符，
+/// `static` / `final` / `native` / `strictfp` 都不合法。javac 一个构造器只报一条，多个
+/// 非法修饰符按 `static,final,native,strictfp` 的顺序拼在 `modifier ... not allowed here`
+/// 里，报在构造器名上。
+/// 泛型构造器、抽象类的构造器、枚举 / 记录 / 工具类里的私有构造器都不受影响。
+fn constructor_modifier_checks(ctor: &ast::ConstructorDecl, out: &mut Vec<Diagnostic>) {
+    let Some(list) = ctor.modifier_list() else {
+        return;
+    };
+    let illegal: Vec<&str> = [
+        (SyntaxKind::STATIC_KW, "static"),
+        (SyntaxKind::FINAL_KW, "final"),
+        (SyntaxKind::NATIVE_KW, "native"),
+        (SyntaxKind::STRICTFP_KW, "strictfp"),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| list.has(*kind))
+    .map(|(_, modifier)| modifier)
+    .collect();
+    if illegal.is_empty() {
+        return;
+    }
+    let range = ctor
+        .name()
+        .map(|name| name.syntax().text_range())
+        .unwrap_or_else(|| list.syntax().text_range());
+    out.push(error(
+        range,
+        DiagnosticCode::IllegalModifiers,
+        modifier_not_allowed_message(&illegal.join(",")),
+    ));
 }
 
 fn illegal_combination_message(a: &str, b: &str) -> String {

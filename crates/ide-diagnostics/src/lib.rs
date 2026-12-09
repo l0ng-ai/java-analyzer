@@ -2095,6 +2095,25 @@ class Main {
         }
     }
 
+    /// 和 [`check`] 一样，但连诊断的文案一起返回（构造器修饰符的报错要和 javac 一致）。
+    fn constructor_messages(text: &str) -> Vec<(DiagnosticCode, String, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let source: &str = file.text(&fx.db);
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        diags
+            .into_iter()
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (d.code, source[range].to_owned(), d.message)
+            })
+            .collect()
+    }
+
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
     /// 枚举常量的类体各是一个作用域，和外层同名不算。
     #[test]
@@ -2891,6 +2910,83 @@ class Main {
             ],
             "{diags:?}"
         );
+    }
+
+    /// 构造器上不能用 `static` / `final` / `native`（JLS 8.8.3）：javac 在构造器名上报
+    /// `modifier <x> not allowed here`。一个构造器只报一条，多个非法修饰符按
+    /// `static,final,native` 的顺序拼在一起。
+    #[test]
+    fn rejects_illegal_constructor_modifiers() {
+        let diags = constructor_messages(
+            r#"
+class Main {
+    static Main() { }
+    final Main(int x) { }
+    native Main(String s);
+    static final native Main(char c, long n) {}
+    strictfp Main(double d) {}
+}
+"#,
+        );
+        let msg = |modifier: &str| {
+            base_db::tr!(
+                "修饰符 {} 不能用在这里",
+                "modifier {} not allowed here",
+                modifier
+            )
+        };
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text, message)| (text.as_str(), message.clone()))
+            .collect();
+        assert_eq!(
+            illegal,
+            [
+                ("Main", msg("static")),
+                ("Main", msg("final")),
+                ("Main", msg("native")),
+                ("Main", msg("static,final,native")),
+                ("Main", msg("strictfp")),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 合法的写法不该报：访问修饰符、泛型构造器、抽象类的构造器、枚举 / 记录 / 工具类里的
+    /// 私有构造器；名字和类名相同但有返回类型的方法是方法，不是构造器。
+    #[test]
+    fn accepts_legal_constructor_modifiers() {
+        let diags = constructor_messages(
+            r#"
+abstract class AbstractBase {
+    protected AbstractBase() {}
+}
+class Main extends AbstractBase {
+    public Main() {}
+    protected Main(int x) {}
+    private Main(String s) {}
+    <T> Main(T t) {}
+    @Deprecated Main(char c) {}
+    static final native Main Main();
+}
+enum E {
+    A;
+    private E() {}
+}
+record R(int x) {
+    private R(int x, int y) { this(x); }
+}
+class Util {
+    private Util() {}
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _, _)| *code == DiagnosticCode::IllegalModifiers)
+            .collect();
+        assert!(illegal.is_empty(), "{diags:?}");
     }
 
     #[test]
