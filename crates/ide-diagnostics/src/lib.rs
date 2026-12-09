@@ -100,6 +100,8 @@ pub enum DiagnosticCode {
     InvalidRecordField,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
+    /// 非法的修饰符组合，或在不允许的位置用了修饰符
+    IllegalModifiers,
     SealedSubtype,
     NonExhaustiveSwitch,
     DominatedCase,
@@ -224,6 +226,7 @@ impl DiagnosticCode {
             DiagnosticCode::InvalidOverride => "invalid-override",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::NameClash => "name-clash",
+            DiagnosticCode::IllegalModifiers => "illegal-modifiers",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
             DiagnosticCode::NonExhaustiveSwitch => "non-exhaustive-switch",
             DiagnosticCode::DominatedCase => "dominated-case",

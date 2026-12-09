@@ -1711,6 +1711,8 @@ fn unimplemented_abstract_methods(
     let mut missing: Vec<String> = methods
         .iter()
         .filter(|m| m.is_abstract() && !settled_by_superclass.contains(&m.owner))
+        // 私有方法不被继承，也不要求子类实现（javac 只在方法上报修饰符错误）
+        .filter(|m| m.flags.visibility() != Visibility::Private)
         .filter(|m| {
             !is_object_method(&m.name, m.keys.len())
                 && is_accessible(db, m.flags, m.owner, Some(class))
@@ -3446,7 +3448,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             continue;
         }
         if let Some(new_expr) = ast::NewExpr::cast(node.clone()) {
-            // 匿名类不能继承 sealed 类型
+            // 匿名类不能继承 sealed 类型，也不能继承 final 类型
             if new_expr.body().is_some() {
                 if let Some(ty) = new_expr.ty() {
                     if let Ty::Class(sup, _) = sema.resolve_type(file, &ty) {
@@ -3454,6 +3456,13 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                             out.push(error(
                                 ty.syntax().text_range(),
                                 DiagnosticCode::SealedSubtype,
+                                message,
+                            ));
+                        }
+                        if let Some(message) = final_supertype_violation(db, sup) {
+                            out.push(error(
+                                ty.syntax().text_range(),
+                                DiagnosticCode::IllegalModifiers,
                                 message,
                             ));
                         }
@@ -3487,12 +3496,14 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             continue;
         }
         if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
+            type_decl_modifier_checks(&decl, out);
             // 局部类（及其成员类）：class_of_decl 拿不到，按声明节点找
             let is_local = node
                 .ancestors()
                 .skip(1)
                 .any(|a| a.kind() == SyntaxKind::BLOCK);
             if is_local {
+                final_supertype_checks(db, sema, file, &decl, out);
                 // 局部类不可能是 sealed 类型允许的子类型
                 let supertypes = node
                     .children()
@@ -3522,6 +3533,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
                 continue;
             }
+            final_supertype_checks(db, sema, file, &decl, out);
             let Some(class) = sema.class_of_decl(file, &decl) else {
                 continue;
             };
@@ -3561,6 +3573,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 missing_implementation(db, class, &name.text(), range, out);
             }
         } else if let Some(method) = ast::MethodDecl::cast(node.clone()) {
+            method_modifier_checks(&method, out);
             let id = member_method_id(sema, file, &node);
             if let (Some(id), Some(name)) = (id, method.name()) {
                 let override_range = override_annotation_range(db, sema, file, &method);
@@ -3583,6 +3596,171 @@ fn duplicate_declarations(
     duplicate_member_types(body, out);
     duplicate_enum_constants(body, out);
     duplicate_methods(db, sema, file, body, out);
+}
+
+/// 修饰符组合是否自相矛盾（JLS 8.1.1、8.4.3、8.4.4、8.9、9.1.1、9.4）。
+///
+/// 只看明确写出来的修饰符之间的确定矛盾；隐含的修饰符（接口方法隐含 abstract、
+/// 记录隐含 final 等）不参与，免得把合法的写法报成错误。
+fn type_decl_modifier_checks(decl: &ast::TypeDecl, out: &mut Vec<Diagnostic>) {
+    let Some(list) = decl.modifier_list() else {
+        return;
+    };
+    let range = decl
+        .name()
+        .map(|name| name.syntax().text_range())
+        .unwrap_or_else(|| list.syntax().text_range());
+    let has = |kind| list.has(kind);
+    let message = match decl {
+        ast::TypeDecl::ClassDecl(_) => (has(SyntaxKind::ABSTRACT_KW) && has(SyntaxKind::FINAL_KW))
+            .then(|| illegal_combination_message("abstract", "final")),
+        ast::TypeDecl::EnumDecl(_) => {
+            if has(SyntaxKind::FINAL_KW) {
+                Some(modifier_not_allowed_message("final"))
+            } else if has(SyntaxKind::ABSTRACT_KW) {
+                Some(modifier_not_allowed_message("abstract"))
+            } else {
+                None
+            }
+        }
+        ast::TypeDecl::RecordDecl(_) => {
+            has(SyntaxKind::ABSTRACT_KW).then(|| modifier_not_allowed_message("abstract"))
+        }
+        ast::TypeDecl::InterfaceDecl(_) | ast::TypeDecl::AnnotationTypeDecl(_) => {
+            has(SyntaxKind::FINAL_KW).then(|| illegal_combination_message("interface", "final"))
+        }
+    };
+    if let Some(message) = message {
+        out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+    }
+}
+
+/// 方法声明上的修饰符合法性。每个方法最多报一条：接口方法上的 `final` 优先（javac 也
+/// 先报它），然后是修饰符组合矛盾，最后是有方法体的抽象方法。
+fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
+    let Some(name) = method.name() else {
+        return;
+    };
+    let range = name.syntax().text_range();
+    let list = method.modifier_list();
+    let has = |kind| list.as_ref().is_some_and(|list| list.has(kind));
+    let in_interface = method
+        .syntax()
+        .parent()
+        .filter(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
+        .and_then(|body| body.parent())
+        .is_some_and(|decl| {
+            matches!(
+                decl.kind(),
+                SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
+            )
+        });
+    let is_abstract = has(SyntaxKind::ABSTRACT_KW);
+    // 接口方法本来就不能是 final（default、static、private 的也不行），javac 先报这一条
+    if in_interface && has(SyntaxKind::FINAL_KW) {
+        out.push(error(
+            range,
+            DiagnosticCode::IllegalModifiers,
+            modifier_not_allowed_message("final"),
+        ));
+        return;
+    }
+    let pair = if is_abstract {
+        [
+            (SyntaxKind::FINAL_KW, "final"),
+            (SyntaxKind::PRIVATE_KW, "private"),
+            (SyntaxKind::STATIC_KW, "static"),
+            (SyntaxKind::NATIVE_KW, "native"),
+            (SyntaxKind::SYNCHRONIZED_KW, "synchronized"),
+            (SyntaxKind::STRICTFP_KW, "strictfp"),
+            (SyntaxKind::DEFAULT_KW, "default"),
+        ]
+        .into_iter()
+        .find(|(kind, _)| has(*kind))
+        .map(|(_, other)| ("abstract", other))
+    } else if has(SyntaxKind::DEFAULT_KW) && has(SyntaxKind::STATIC_KW) {
+        Some(("static", "default"))
+    } else {
+        None
+    };
+    if let Some((a, b)) = pair {
+        out.push(error(
+            range,
+            DiagnosticCode::IllegalModifiers,
+            illegal_combination_message(a, b),
+        ));
+        return;
+    }
+    if is_abstract && method.body().is_some() {
+        out.push(error(
+            range,
+            DiagnosticCode::IllegalModifiers,
+            base_db::tr!(
+                "抽象方法不能有方法体",
+                "abstract methods cannot have a body"
+            ),
+        ));
+    }
+}
+
+fn illegal_combination_message(a: &str, b: &str) -> String {
+    base_db::tr!(
+        "非法的修饰符组合：{} 和 {}",
+        "illegal combination of modifiers: {} and {}",
+        a,
+        b
+    )
+}
+
+fn modifier_not_allowed_message(modifier: &str) -> String {
+    base_db::tr!(
+        "修饰符 {} 不能用在这里",
+        "modifier {} not allowed here",
+        modifier
+    )
+}
+
+/// 显式的 `extends` / `implements` 类型是 final 类时不能继承。类型解析不了就跳过。
+fn final_supertype_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    decl: &ast::TypeDecl,
+    out: &mut Vec<Diagnostic>,
+) {
+    let types = decl
+        .extends_clause()
+        .into_iter()
+        .flat_map(|clause| clause.types())
+        .chain(
+            decl.implements_clause()
+                .into_iter()
+                .flat_map(|clause| clause.types()),
+        );
+    for ty in types {
+        let Ty::Class(sup, _) = sema.resolve_type(file, &ty) else {
+            continue;
+        };
+        if let Some(message) = final_supertype_violation(db, sup) {
+            out.push(error(
+                ty.syntax().text_range(),
+                DiagnosticCode::IllegalModifiers,
+                message,
+            ));
+        }
+    }
+}
+
+fn final_supertype_violation(db: &dyn Db, sup: ClassId) -> Option<String> {
+    let data = class_header(db, sup)?;
+    if !data.flags.is_final() {
+        return None;
+    }
+    Some(base_db::tr!(
+        "不能继承 final 类 `{}`",
+        "cannot inherit from final {}",
+        data.name
+    ))
 }
 
 /// 同一个类体里直接声明的两个同名字段（JLS 8.3）。嵌套类、继承来的和合成的字段不算。
