@@ -237,6 +237,8 @@ pub enum DiagnosticCode {
     /// `extends` / `implements` 里的类型类别不对：类写在 `implements` 里、类写在接口的
     /// `extends` 里、接口写在类的 `extends` 里、继承枚举
     InvalidSupertype,
+    /// `B.this` 的 `B` 不是当前类的词法外层类（JLS 15.8.4）
+    NotEnclosingClass,
 }
 
 impl DiagnosticCode {
@@ -365,6 +367,7 @@ impl DiagnosticCode {
             DiagnosticCode::InvalidCaseLabel => "invalid-case-label",
             DiagnosticCode::MulticatchSubclass => "multicatch-subclass",
             DiagnosticCode::InvalidSupertype => "invalid-supertype",
+            DiagnosticCode::NotEnclosingClass => "not-enclosing-class",
         }
     }
 }
@@ -650,6 +653,10 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 InferDiagnosticKind::IntegerLiteralOutOfRange => (
                     base_db::trs!("整数太大", "Integer number too large").to_owned(),
                     DiagnosticCode::IntegerLiteralOutOfRange,
+                ),
+                InferDiagnosticKind::NotAnEnclosingClass { name } => (
+                    base_db::tr!("`{name}` 不是外层类", "`{name}` is not an enclosing class"),
+                    DiagnosticCode::NotEnclosingClass,
                 ),
             };
             out.push(Diagnostic {
@@ -2229,6 +2236,121 @@ class Main {
             .collect();
         // 只有 `null == 1` 这条原有的 primitive-vs-null 报错，其余合法用法都不报操作数错误
         assert_eq!(bad, ["null == 1"], "{diags:?}");
+    }
+
+    /// 限定 this（`Outer.this`）的类型来自声明（JLS 15.8.4，#263）：赋给不兼容的类型要报
+    /// `type-mismatch`（javac：incompatible types: O cannot be converted to String），兼容
+    /// 的赋值不报。不带限定的 `this` 同样处理。
+    #[test]
+    fn qualified_this_type() {
+        let diags = check(
+            r#"
+class O {
+    class N {
+        String bad() { String s = O.this; return s; }
+        Object fine() { return O.this; }
+        N self() { return N.this; }
+        String plain() { String s = this; return s; }
+        Object plainFine() { return this; }
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["O.this", "this"], "{diags:?}");
+        let enclosing: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(enclosing, Vec::<&str>::new(), "{diags:?}");
+    }
+
+    /// `B.this` 的 B 不是当前所在类的词法外层类时报错（#295，javac：not an enclosing class：
+    /// B）；B 是某一层外层类时不报。外层类的成员类、别的局部类（javac 里兄弟局部类互相之间
+    /// 也不是外层）都不在链上。
+    #[test]
+    fn qualified_this_enclosing_class() {
+        // issue 295 的复现
+        let diags = check(
+            r#"
+class A { Object f() { return B.this; } }
+class B { }
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["B"], "{diags:?}");
+        let static_context = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .count();
+        assert_eq!(static_context, 0, "{diags:?}");
+
+        // 同一个文件里的各种形态：B 是外层类、匿名类和局部类里的外层类，都不报；
+        // 外层类的成员类、兄弟局部类不是外层类，要报
+        let diags = check(
+            r#"
+class B {
+    class C { Object f() { return B.this; } }
+    void g() {
+        class L {
+            Object f() { return B.this; }
+            Object self() { return L.this; }
+        }
+        class L2 { Object f() { return L.this; } }
+        Runnable r = new Runnable() { public void run() { consume(B.this); } };
+        r.run();
+    }
+    static void consume(B b) {}
+}
+class Other {
+    class M { }
+    void f() {
+        Object o = M.this; o.toString();
+    }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["L", "M"], "{diags:?}");
+    }
+
+    /// 静态上下文里的 `Outer.this` 还是走原有的 `static-context` 诊断（javac：non-static
+    /// variable this cannot be referenced from a static context），不再叠加"不是外层类"。
+    #[test]
+    fn qualified_this_static_context() {
+        let diags = check(
+            r#"
+class O {
+    static class S { Object f() { return O.this; } }
+    static Object g() { return this; }
+}
+"#,
+        );
+        let codes: Vec<_> = diags
+            .iter()
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                (DiagnosticCode::StaticContext, "O.this"),
+                (DiagnosticCode::StaticContext, "this"),
+            ],
+            "{diags:?}"
+        );
     }
 
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和

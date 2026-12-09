@@ -3,7 +3,7 @@
 use hir_def::{
     all_supers, class_header, class_source_file, lookup_class, lower_type, member_type,
     package_exists, resolve_qualified_class_from, resolve_simple_type, ClassId, GenericOwner,
-    MethodId, Modifiers, PrimitiveType, TypeNs,
+    MethodId, Modifiers, Name, PrimitiveType, TypeNs,
 };
 use syntax::{
     ast::{self, AstNode},
@@ -421,7 +421,22 @@ impl InferCtx<'_> {
             }
             ast::Expr::ThisExpr(it) => match it.qualifier() {
                 Some(qualifier) => match self.infer_value(&qualifier, None) {
-                    Value::Type(class) => this_ty(db, class),
+                    Value::Type(class) => match self.lexically_encloses(class) {
+                        Some(true) => this_ty(db, class),
+                        Some(false) => {
+                            // `B.this`：B 不是当前类的词法外层类（JLS 15.8.4）。类型给
+                            // `Unknown`，免得顺着它连锁报一堆不匹配
+                            self.diagnostic(
+                                qualifier.syntax().text_range(),
+                                InferDiagnosticKind::NotAnEnclosingClass {
+                                    name: qualifier_name(&qualifier),
+                                },
+                            );
+                            Ty::Unknown
+                        }
+                        // 外层链解析不了：不下结论，类型照旧
+                        None => this_ty(db, class),
+                    },
                     _ => Ty::Unknown,
                 },
                 None => self.this_ty(),
@@ -3284,6 +3299,40 @@ impl InferCtx<'_> {
         false
     }
 
+    /// `B.this` 的 `B` 是不是当前所在类的词法外层类（JLS 15.8.4）。当前类从最里层的
+    /// 局部类 / 匿名类开始（它们的类体在所属的体里就地推断，各有一帧），往外是外层类链；
+    /// 只带类型限定不了没有登记成类的匿名类，跳过那一帧。
+    ///
+    /// `None`：链上有类的头解析不了，外层链不完整，不下结论（不能报"不是外层类"）。
+    fn lexically_encloses(&self, class: ClassId) -> Option<bool> {
+        for frame in self.frames.iter().rev() {
+            if frame.anonymous {
+                continue;
+            }
+            match &frame.this_ty {
+                Ty::Class(frame_class, _) => {
+                    if *frame_class == class {
+                        return Some(true);
+                    }
+                }
+                // 这一层的类降级不出来：链不完整
+                _ => return None,
+            }
+        }
+        let mut current = self.class;
+        loop {
+            if current == class {
+                return Some(true);
+            }
+            let data = class_header(self.db, current)?;
+            if data.outer.is_none() {
+                // 顶层类：外层链到此为止，`class` 不在链上
+                return Some(false);
+            }
+            current = self.outer_class(current)?;
+        }
+    }
+
     /// 待推断的类型参数里有当前作用域里也看得见的（递归调用自己、在类里面用菱形构造自己）：
     /// 这时形参类型里的类型参数分不清是待推断的还是作用域里确定的类型变量，不拿它下结论。
     fn inference_overlaps_scope(&self, owners: &[GenericOwner]) -> bool {
@@ -3875,6 +3924,17 @@ impl InferCtx<'_> {
             }
         }
     }
+}
+
+/// `B.this` 的限定符的简单名（javac 的 "not an enclosing class: In" 用最后一段）。
+fn qualifier_name(qualifier: &ast::Expr) -> Name {
+    let mut name = None;
+    for node in qualifier.syntax().descendants() {
+        if let Some(name_ref) = ast::NameRef::cast(node) {
+            name = Some(name_ref.text());
+        }
+    }
+    name.unwrap_or_else(|| qualifier.syntax().text().to_string().into())
 }
 
 /// 表达式的类型直接来自声明，不依赖推断：变量、字段、`this`、强制转换、显式写出类型实参
