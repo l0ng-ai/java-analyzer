@@ -233,6 +233,29 @@ pub(crate) fn block_completes(block: &ast::Block) -> Option<bool> {
     }
 }
 
+/// 一组语句（switch 的语句组）能否正常结束，含义同 [`block_completes`]。
+pub(crate) fn stmts_complete(stmts: impl Iterator<Item = ast::Stmt>) -> Option<bool> {
+    let mut scratch = Vec::new();
+    let constants = BoolConstants::default();
+    let mut flow = Flow {
+        out: &mut scratch,
+        uncertain: false,
+        constants: &constants,
+    };
+    let mut completes = true;
+    for stmt in stmts {
+        if !flow.stmt(&stmt) {
+            completes = false;
+            break;
+        }
+    }
+    match completes {
+        false => Some(false),
+        true if !flow.uncertain => Some(true),
+        true => None,
+    }
+}
+
 impl Flow<'_> {
     /// `body` 里有没有以 `body` 所属语句为目标、并且确实会跳出去的 `break`（`continues` 为真时
     /// 看 `continue`）：不带标签且不在内层循环 / switch 里的，或者标签是 `labels` 之一的。

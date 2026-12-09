@@ -319,6 +319,10 @@ pub enum InferDiagnosticKind {
     },
     /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
     IntegerLiteralOutOfRange,
+    /// `B.this` 的 `B` 不是当前类的词法外层类（JLS 15.8.4）
+    NotAnEnclosingClass {
+        name: Name,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1217,6 +1221,7 @@ impl<'a> InferCtx<'a> {
         // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断；
         // 括号不改变表达式的类型，看剥掉括号后的那个表达式。一元表达式（`~0`、`-1`）
         // 的类型也是独立确定的，同样能下结论。
+        // `this` / `Outer.this` 的类型来自声明（JLS 15.8.3、15.8.4），和目标类型无关。
         if !matches!(
             inner,
             ast::Expr::Literal(_)
@@ -1228,6 +1233,8 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::UnaryExpr(_)
                 | ast::Expr::CastExpr(_)
                 | ast::Expr::ArrayAccess(_)
+                | ast::Expr::ThisExpr(_)
+                | ast::Expr::SuperExpr(_)
         ) {
             return;
         }
