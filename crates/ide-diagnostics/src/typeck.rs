@@ -11,16 +11,17 @@
 //! - 对枚举的 switch 表达式没有覆盖所有常量；
 //! - 泛型类的类型实参不在类型参数的上界之内（`Box<String>`，而 `Box<T extends Number>`）；
 //! - 类型实参是基本类型或个数不对，静态上下文里引用外层类的类型参数；
-//! - 父类没有无参构造器，子类却隐式调用 `super()`。
+//! - 父类没有无参构造器，子类却隐式调用 `super()`；
+//! - `throws` 子句里的类型不是 `Throwable` 的子类型（类型变量看上界）。
 //!
 //! 和其它语义诊断一样只报确定的：涉及泛型、解析不全的继承链、Lombok 的地方一律跳过。
 
 use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype,
-    lower_modifiers, method_sig, BodyId, ClassId, ClassKind, Definition, GenericOwner,
-    InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty,
-    Visibility, Wildcard,
+    lower_modifiers, method_sig, type_param_bounds, BodyId, ClassId, ClassKind, Definition,
+    GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
+    Subst, Ty, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -3577,6 +3578,11 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             duplicate_record_components(&node, out);
             continue;
         }
+        // 方法和构造器的 `throws` 子句都在这个节点上，一起检查
+        if let Some(throws) = ast::ThrowsClause::cast(node.clone()) {
+            throws_clause_checks(db, sema, file, &throws, out);
+            continue;
+        }
         if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
             class_type_checks(db, sema, file, &class_ty, out);
             continue;
@@ -3770,6 +3776,94 @@ fn field_modifier_checks(field: &ast::FieldDecl, out: &mut Vec<Diagnostic>) {
             DiagnosticCode::IllegalModifiers,
             message.clone(),
         ));
+    }
+}
+
+/// `throws` 子句里出现的类型必须是 `Throwable` 的子类型，或者是上界确定是 `Throwable`
+/// 子类型的类型变量（JLS §8.4.6、§8.8.5）。确定不是时按 `TypeMismatch` 报错，范围落在
+/// 这个类型上（javac 也把错误锚在类型上）；拿不准的类型一律从宽放过。
+fn throws_clause_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    throws: &ast::ThrowsClause,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(throwable) = hir::lookup_class(db, "java/lang/Throwable") else {
+        return;
+    };
+    let throwable = Ty::class(throwable);
+    for ty in throws.types() {
+        let resolved = sema.resolve_type(file, &ty);
+        if throws_type_is_throwable(db, &resolved, &throwable) == Some(false) {
+            let actual = resolved.display(db);
+            out.push(error(
+                ty.syntax().text_range(),
+                DiagnosticCode::TypeMismatch,
+                base_db::tr!(
+                    "类型不匹配：需要 `Throwable`，实际是 `{actual}`",
+                    "Type mismatch: expected `Throwable`, found `{actual}`"
+                ),
+            ));
+        }
+    }
+}
+
+/// `ty` 能否作为 `throws` 子句里的类型：确定能时 `Some(true)`，确定不能时 `Some(false)`，
+/// 拿不准（未知类型、继承链不全、类型变量上界里有未知部分）时 `None`，从宽放过。
+fn throws_type_is_throwable(db: &dyn Db, ty: &Ty, throwable: &Ty) -> Option<bool> {
+    if ty.contains_unknown() {
+        return None;
+    }
+    match ty {
+        Ty::Primitive(_) => Some(false),
+        Ty::Class(class, _) => {
+            // 继承链没解析全时，真正的父类型可能被漏掉，不能断定它不是 Throwable
+            if !hierarchy_is_resolved(db, *class) {
+                return None;
+            }
+            Some(is_subtype(db, ty, throwable))
+        }
+        Ty::TypeParam(param) => {
+            let bounds = type_param_bounds(db, *param);
+            // 没写上界（隐式 Object）：确定不是 Throwable 的子类型
+            if bounds.is_empty() {
+                return Some(false);
+            }
+            let mut uncertain = false;
+            for bound in bounds.iter() {
+                match throws_bound_is_throwable(db, bound, throwable) {
+                    Some(true) => return Some(true),
+                    None => uncertain = true,
+                    Some(false) => {}
+                }
+            }
+            // 只要有一个上界拿不准就放过；全都确定不是 Throwable 才报错
+            if uncertain {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        // void / null / 数组 / 交叉类型 / 通配符：不是合法的 throws 类型，从宽放过
+        _ => None,
+    }
+}
+
+/// 类型变量的单个上界是否确定是 `Throwable` 的子类型。上界还是类型变量或其它拿不准的形状时
+/// 返回 `None`：这里不递归，避免循环上界（`X extends X`）把栈耗尽，从宽放过即可。
+fn throws_bound_is_throwable(db: &dyn Db, bound: &Ty, throwable: &Ty) -> Option<bool> {
+    if bound.contains_unknown() {
+        return None;
+    }
+    match bound {
+        Ty::Class(class, _) => {
+            if !hierarchy_is_resolved(db, *class) {
+                return None;
+            }
+            Some(is_subtype(db, bound, throwable))
+        }
+        _ => None,
     }
 }
 

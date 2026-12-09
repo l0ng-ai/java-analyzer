@@ -4221,6 +4221,55 @@ class Duplicate { Item item; Object value; java.lang.String text; }
         );
     }
 
+    /// `throws` 子句里的类型必须是 `Throwable` 子类型（JLS §8.4.6、§8.8.5）：普通类、无上界的
+    /// 类型变量、上界不是 `Throwable` 子类型的类型变量、构造器的 `throws` 都报在类型上，复用
+    /// `TypeMismatch`。
+    #[test]
+    fn throws_clause_rejects_non_throwable_types() {
+        let diags = check(
+            r#"
+class Main {
+    void badClass() throws String {}
+    static <X> void badTypeVar() throws X {}
+    Main() throws String {}
+    static <X extends String> void badBound() throws X {}
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["String", "X", "String", "X"], "{diags:?}");
+    }
+
+    /// 合法的 `throws` 不报：异常子类、受限类型变量、解析不了的类型（另报 `UnresolvedType`），
+    /// 以及根本没有 `throws` 子句的方法。`throws` 为空时 `types()` 不产生类型，也不会误报。
+    #[test]
+    fn throws_clause_accepts_legal_types() {
+        let diags = check(
+            r#"
+import java.io.IOException;
+
+class Main {
+    void a() throws Exception {}
+    void b() throws IOException { throw new IOException(); }
+    <X extends Throwable> void c() throws X {}
+    void d() throws Missing {}
+    void e() {}
+    Main(int x) throws Exception {}
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+    }
+
     #[test]
     fn unresolved_annotation_names() {
         let diags = check(
