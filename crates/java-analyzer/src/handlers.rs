@@ -3,6 +3,8 @@
 //! 返回 `Err(Cancelled)`（经 `?` 转成 `anyhow::Error`）表示查询被新的编辑打断，
 //! 分发器会把它变成 `ContentModified`。
 
+use std::{path::PathBuf, sync::Arc};
+
 use anyhow::Context;
 use ide::{FileId, FilePosition, NavigationTarget, RangeInfo};
 use lsp_types::{self as lsp, Url};
@@ -67,6 +69,10 @@ pub fn completion(
     snap: Snapshot,
     params: lsp::CompletionParams,
 ) -> anyhow::Result<Option<lsp::CompletionResponse>> {
+    // JSP 模板文本里的补全：include 路径、静态资源 URL
+    if let Some(response) = jsp_template_completion(&snap, &params) {
+        return Ok(Some(response));
+    }
     let (position, doc) = position(&snap, &params.text_document_position)?;
     let config = snap.config.completion();
     let list = snap.analysis.completions(position, &config)?;
@@ -195,6 +201,9 @@ pub fn signature_help(
 // ---------------------------------------------------------------------------
 
 pub fn hover(snap: Snapshot, params: lsp::HoverParams) -> anyhow::Result<Option<lsp::Hover>> {
+    if let Some(hover) = jsp_url_hover(&snap, &params.text_document_position_params)? {
+        return Ok(Some(hover));
+    }
     let (position, doc) = position(&snap, &params.text_document_position_params)?;
     let Some(RangeInfo { range, info }) = snap.analysis.hover(position)? else {
         return Ok(None);
@@ -274,6 +283,15 @@ pub fn goto_definition(
     snap: Snapshot,
     params: lsp::GotoDefinitionParams,
 ) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
+    if let Some(response) = jsp_include_definition(&snap, &params.text_document_position_params) {
+        return Ok(response);
+    }
+    if let Some(response) = jsp_resource_definition(&snap, &params.text_document_position_params) {
+        return Ok(response);
+    }
+    if let Some(response) = jsp_endpoint_definition(&snap, &params.text_document_position_params)? {
+        return Ok(Some(response));
+    }
     let (position, doc) = position(&snap, &params.text_document_position_params)?;
     let result = snap.analysis.goto_definition(position)?;
     goto_response(&snap, &doc, result)
@@ -489,20 +507,306 @@ pub fn document_link(
 ) -> anyhow::Result<Option<Vec<lsp::DocumentLink>>> {
     let file_id = snap.file_id(&params.text_document.uri)?;
     let doc = snap.doc(file_id)?;
-    let links = snap.analysis.document_links(file_id)?;
-    Ok(Some(
-        links
-            .into_iter()
-            .filter_map(|(range, url)| {
-                Some(lsp::DocumentLink {
-                    range: doc.range(range),
-                    target: Some(url.parse().ok()?),
+    let mut links: Vec<lsp::DocumentLink> = snap
+        .analysis
+        .document_links(file_id)?
+        .into_iter()
+        .filter_map(|(range, url)| {
+            Some(lsp::DocumentLink {
+                range: doc.range(range),
+                target: Some(url.parse().ok()?),
+                tooltip: None,
+                data: None,
+            })
+        })
+        .collect();
+    // JSP 页面：include 路径和模板里的静态资源
+    if let Ok(path) = proto::url_to_path(&params.text_document.uri) {
+        if crate::jsp_pages::is_jsp_page(&path) && snap.config.user.jsp.enable {
+            let text = doc.text.clone();
+            for (range, target) in crate::jsp_pages::include_links(&path, &text, &doc)
+                .into_iter()
+                .chain(crate::jsp_pages::resource_links(&path, &text, &doc))
+            {
+                let Ok(url) = proto::path_to_url(&target) else {
+                    continue;
+                };
+                links.push(lsp::DocumentLink {
+                    range,
+                    target: Some(url),
                     tooltip: None,
                     data: None,
-                })
-            })
-            .collect(),
-    ))
+                });
+            }
+        }
+    }
+    Ok(Some(links))
+}
+
+/// 模板里的一个 URL 字面量：页面、文本、文档、路径本身和它在页面里的范围。
+fn jsp_url_at(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> Option<(PathBuf, Arc<str>, Doc, String, syntax::TextRange)> {
+    let (page, text, doc, offset) =
+        jsp_page_and_offset(snap, &params.text_document.uri, params.position)?;
+    let regions = jsp::scan(&text);
+    let literal = jsp::url_literal_at(&text, &regions, offset)?;
+    let path = text.get(literal.path.clone())?.to_owned();
+    Some((page, text, doc, path, byte_range(&literal.path)))
+}
+
+fn byte_range(range: &std::ops::Range<usize>) -> syntax::TextRange {
+    syntax::TextRange::new(
+        syntax::TextSize::from(range.start as u32),
+        syntax::TextSize::from(range.end as u32),
+    )
+}
+
+/// 光标在模板的 URL 上、而它指向一个后端端点：跳到 Controller 方法。
+fn jsp_endpoint_definition(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
+    let Some((page, _, doc, path, range)) = jsp_url_at(snap, params) else {
+        return Ok(None);
+    };
+    let targets = same_app_targets(snap, &page, snap.analysis.servers_for_path(&path)?);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    goto_response(
+        snap,
+        &doc,
+        Some(RangeInfo {
+            range,
+            info: targets,
+        }),
+    )
+}
+
+/// 光标在模板的 URL 上、而它指向一个后端端点：悬停显示路由和 Controller 方法。
+fn jsp_url_hover(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> anyhow::Result<Option<lsp::Hover>> {
+    let Some((page, _, doc, path, range)) = jsp_url_at(snap, params) else {
+        return Ok(None);
+    };
+    let targets = same_app_targets(snap, &page, snap.analysis.servers_for_path(&path)?);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let mut value = String::from("Web endpoint\n");
+    for target in &targets {
+        value.push_str("\n`");
+        value.push_str(&target.name);
+        value.push('`');
+        if let Some(container) = &target.container {
+            value.push_str(" → `");
+            value.push_str(container);
+            value.push('.');
+            value.push_str(target.detail.as_deref().unwrap_or("()"));
+            value.push('`');
+        }
+    }
+    Ok(Some(lsp::Hover {
+        contents: lsp::HoverContents::Markup(lsp::MarkupContent {
+            kind: lsp::MarkupKind::Markdown,
+            value,
+        }),
+        range: Some(doc.range(range)),
+    }))
+}
+
+/// 列目录做补全：目录在前，文件只留 `extensions` 里的（空表示全要）。
+fn directory_completion(
+    doc: &Doc,
+    base: &std::path::Path,
+    prefix: &str,
+    replace: syntax::TextRange,
+    extensions: &[&str],
+) -> Vec<lsp::CompletionItem> {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let (label, kind) = if is_dir {
+            (format!("{name}/"), lsp::CompletionItemKind::FOLDER)
+        } else {
+            let matches = extensions.is_empty()
+                || extensions
+                    .iter()
+                    .any(|ext| name.to_ascii_lowercase().ends_with(&format!(".{ext}")));
+            if !matches {
+                continue;
+            }
+            (name.clone(), lsp::CompletionItemKind::FILE)
+        };
+        items.push(lsp::CompletionItem {
+            label: label.clone(),
+            kind: Some(kind),
+            sort_text: Some(format!("{}{label}", if is_dir { "0" } else { "1" })),
+            filter_text: Some(label.clone()),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                // 只替换已输入的那一段，目录部分保持用户写法
+                range: doc.range(replace),
+                new_text: label,
+            })),
+            ..Default::default()
+        });
+    }
+    items.truncate(200);
+    items
+}
+
+/// 请求指向一个打开的 JSP 页面时，给出页面路径、文本、文档和光标字节偏移。
+fn jsp_page_and_offset(
+    snap: &Snapshot,
+    uri: &lsp::Url,
+    position: lsp::Position,
+) -> Option<(PathBuf, Arc<str>, Doc, usize)> {
+    if !snap.config.user.jsp.enable {
+        return None;
+    }
+    let page = proto::url_to_path(uri).ok()?;
+    if !crate::jsp_pages::is_jsp_page(&page) {
+        return None;
+    }
+    let text = {
+        let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
+        let file = vfs.file_id(&page)?;
+        vfs.file_contents(file)?.clone()
+    };
+    let doc = Doc::new(text.clone(), snap.config.encoding);
+    let offset = usize::from(doc.offset(position));
+    Some((page, text, doc, offset))
+}
+
+/// JSP 模板文本里的补全：include 路径、静态资源 URL。
+fn jsp_template_completion(
+    snap: &Snapshot,
+    params: &lsp::CompletionParams,
+) -> Option<lsp::CompletionResponse> {
+    let (page, text, doc, offset) = jsp_page_and_offset(
+        snap,
+        &params.text_document_position.text_document.uri,
+        params.text_document_position.position,
+    )?;
+    let regions = jsp::scan(&text);
+    // include 路径：相对当前页面（`/` 开头相对 webapp 根）
+    if let Some(value) = jsp::include_page_value_at(&text, &regions, offset) {
+        let typed = &text[value.start..offset];
+        let (dir, prefix) = match typed.rfind('/') {
+            Some(index) => (&typed[..=index], &typed[index + 1..]),
+            None => ("", typed),
+        };
+        let base = if dir.is_empty() {
+            page.parent()?.to_path_buf()
+        } else {
+            jsp::resolve_include(&page, dir)
+        };
+        let replace = syntax::TextRange::new(
+            syntax::TextSize::from((value.start + dir.len()) as u32),
+            syntax::TextSize::from(offset as u32),
+        );
+        let items = directory_completion(
+            &doc,
+            &base,
+            prefix,
+            replace,
+            &["jsp", "jspx", "jspf", "tag"],
+        );
+        return (!items.is_empty()).then_some(lsp::CompletionResponse::List(lsp::CompletionList {
+            is_incomplete: false,
+            items,
+        }));
+    }
+    // 静态资源：`${ctx}/js/...`，从 webapp 根往下走
+    if let Some(literal) = jsp::url_literal_at(&text, &regions, offset) {
+        let typed = &text[literal.path.start..offset];
+        let (dir, prefix) = match typed.rfind('/') {
+            Some(index) => (&typed[..=index], &typed[index + 1..]),
+            None => ("", typed),
+        };
+        let base = jsp::resolve_include(&page, dir);
+        let replace = syntax::TextRange::new(
+            syntax::TextSize::from((literal.path.start + dir.len()) as u32),
+            syntax::TextSize::from(offset as u32),
+        );
+        let items = directory_completion(&doc, &base, prefix, replace, &[]);
+        return (!items.is_empty()).then_some(lsp::CompletionResponse::List(lsp::CompletionList {
+            is_incomplete: false,
+            items,
+        }));
+    }
+    None
+}
+
+/// 同一个路径可能在多个应用里都有映射（工作区里并排放着两个 webapp 时很常见）：
+/// 只留和页面共享最长目录前缀的那些。一个都留不下时返回空。
+fn same_app_targets(
+    snap: &Snapshot,
+    page: &std::path::Path,
+    targets: Vec<NavigationTarget>,
+) -> Vec<NavigationTarget> {
+    if targets.len() <= 1 {
+        return targets;
+    }
+    let vfs = snap.vfs.read().unwrap_or_else(|e| e.into_inner());
+    let score = |target: &NavigationTarget| {
+        let ide::NavFile::Source(file) = target.file else {
+            return 0;
+        };
+        vfs.file_path(file)
+            .components()
+            .zip(page.components())
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    let best = targets.iter().map(score).max().unwrap_or(0);
+    targets
+        .into_iter()
+        .filter(|target| score(target) == best)
+        .collect()
+}
+
+/// 光标在静态资源 URL 里：跳到 webapp 下的文件。
+fn jsp_resource_definition(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> Option<Option<lsp::GotoDefinitionResponse>> {
+    let (page, text, _, offset) =
+        jsp_page_and_offset(snap, &params.text_document.uri, params.position)?;
+    let target = crate::jsp_pages::resource_target_file(&page, &text, offset)?;
+    let url = proto::path_to_url(&target).ok()?;
+    let range = lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 0));
+    Some(Some(lsp::GotoDefinitionResponse::Array(vec![
+        lsp::Location { uri: url, range },
+    ])))
+}
+
+/// 光标在 include 路径里：跳到目标文件。
+///
+/// 返回 `Some(..)` 表示"这个位置由 include 处理"，内层的 `None` 表示目标文件不存在。
+fn jsp_include_definition(
+    snap: &Snapshot,
+    params: &lsp::TextDocumentPositionParams,
+) -> Option<Option<lsp::GotoDefinitionResponse>> {
+    let (page, text, _, offset) =
+        jsp_page_and_offset(snap, &params.text_document.uri, params.position)?;
+    let target = crate::jsp_pages::include_target_file(&page, &text, offset)?;
+    let url = proto::path_to_url(&target).ok()?;
+    let range = lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 0));
+    Some(Some(lsp::GotoDefinitionResponse::Array(vec![
+        lsp::Location { uri: url, range },
+    ])))
 }
 
 pub fn selection_range(

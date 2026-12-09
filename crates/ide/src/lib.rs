@@ -567,6 +567,16 @@ impl Analysis {
         })
     }
 
+    /// 模板（JSP）里的一条路径 → 命中的服务端端点。`path` 已去掉 query / fragment。
+    pub fn servers_for_path(&self, path: &str) -> Cancellable<Vec<NavigationTarget>> {
+        self.with_db(|db| {
+            crate::endpoints::servers_for_path(db, path)
+                .iter()
+                .map(crate::endpoints::Endpoint::to_nav)
+                .collect()
+        })
+    }
+
     pub fn hover(&self, position: FilePosition) -> Cancellable<Option<RangeInfo<HoverResult>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::hover(db, &r, position.offset),

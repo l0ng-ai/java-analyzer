@@ -4991,6 +4991,137 @@ fn find_usages_classifies_methods_overrides_and_types() {
     client.shutdown();
 }
 
+/// JSP 的 include 路径：两种写法都能跳到被包含的文件，`documentLink` 里也有链接。
+#[test]
+fn jsp_include_paths_navigate() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let page = "<%@ include file=\"/WEB-INF/jsp/include/static.jsp\" %>\n<jsp:include page=\"include/nav.jsp\"/>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        (
+            "src/main/webapp/WEB-INF/jsp/include/static.jsp",
+            "<div>s</div>\n",
+        ),
+        (
+            "src/main/webapp/WEB-INF/jsp/include/nav.jsp",
+            "<div>n</div>\n",
+        ),
+        ("src/main/webapp/WEB-INF/jsp/page.jsp", page),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/WEB-INF/jsp/page.jsp");
+    client.open(&url, page);
+
+    let definition = |client: &mut Client, needle: &str| {
+        let response = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(page, needle, 0, 1),
+            }),
+        );
+        response[0]["uri"].clone()
+    };
+    assert_eq!(
+        definition(&mut client, "static.jsp"),
+        json!(project.url("src/main/webapp/WEB-INF/jsp/include/static.jsp"))
+    );
+    assert_eq!(
+        definition(&mut client, "nav.jsp"),
+        json!(project.url("src/main/webapp/WEB-INF/jsp/include/nav.jsp"))
+    );
+
+    let links = client.request_raw(
+        "textDocument/documentLink",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let targets: Vec<&str> = links
+        .as_array()
+        .expect("没有 documentLink")
+        .iter()
+        .filter_map(|link| link["target"].as_str())
+        .collect();
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert!(targets.iter().any(|target| target.ends_with("static.jsp")));
+    assert!(targets.iter().any(|target| target.ends_with("nav.jsp")));
+    client.shutdown();
+}
+
+/// JSP 里的静态资源：`${ctx}/js/...` 能跳、能补全、出现在 documentLink 里。
+#[test]
+fn jsp_static_resources_navigate_and_complete() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let page =
+        "<script src=\"${pageContext.request.contextPath}/js/forms/Widget.js?v=1.8\"></script>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        // 真实 webapp 一定有 WEB-INF：以 `/` 开头的路径靠它定位 webapp 根
+        ("src/main/webapp/WEB-INF/web.xml", "<web-app/>\n"),
+        ("src/main/webapp/js/forms/Widget.js", "// js\n"),
+        ("src/main/webapp/js/forms/Other.js", "// other\n"),
+        ("src/main/webapp/page.jsp", page),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/page.jsp");
+    client.open(&url, page);
+
+    // 跳转
+    let response = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(page, "Widget", 0, 2),
+        }),
+    );
+    assert_eq!(
+        response[0]["uri"],
+        json!(project.url("src/main/webapp/js/forms/Widget.js")),
+        "{response}"
+    );
+
+    // 补全：路径里的 `Corp` 前缀
+    let response = client.request_raw(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(page, "Widget", 0, 4),
+        }),
+    );
+    let labels: Vec<&str> = response["items"]
+        .as_array()
+        .expect("没有补全结果")
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"Widget.js"), "{labels:?}");
+    assert!(!labels.contains(&"Other.js"), "前缀过滤没生效: {labels:?}");
+
+    // documentLink
+    let links = client.request_raw(
+        "textDocument/documentLink",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let targets: Vec<&str> = links
+        .as_array()
+        .expect("没有 documentLink")
+        .iter()
+        .filter_map(|link| link["target"].as_str())
+        .collect();
+    assert!(
+        targets.iter().any(|target| target.ends_with("Widget.js")),
+        "{targets:?}"
+    );
+    client.shutdown();
+}
+
 /// Lombok 生成的 getter / setter / 构建器 / wither 作为字段用法返回，并带上用法种类。
 #[test]
 fn find_usages_classifies_lombok_accessors() {
@@ -5088,5 +5219,122 @@ fn find_usages_without_a_symbol_is_null() {
         }),
     );
     assert_eq!(result, Value::Null);
+    client.shutdown();
+}
+
+/// JSP 里指向 Controller 的 URL：跳到方法，悬停显示路由。
+#[test]
+fn jsp_urls_navigate_to_controllers() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let controller = "package app;\n\n@RestController\npublic class OrderController {\n    @RequestMapping(value = \"orders.html\", method = RequestMethod.GET)\n    public String list() {\n        return \"list\";\n    }\n}\n";
+    let page =
+        "<form action=\"${pageContext.request.contextPath}/orders.html\" method=\"post\"></form>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/webapp/WEB-INF/web.xml", "<web-app/>\n"),
+        ("src/main/java/app/OrderController.java", controller),
+        ("src/main/webapp/WEB-INF/jsp/order.jsp", page),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("src/main/webapp/WEB-INF/jsp/order.jsp");
+    client.open(&url, page);
+
+    // 端点索引来自工作区文件：等工程导入完成
+    let mut response = Value::Null;
+    for () in polling() {
+        response = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(page, "orders.html", 0, 2),
+            }),
+        );
+        if response
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        response[0]["uri"],
+        json!(project.url("src/main/java/app/OrderController.java")),
+        "{response}"
+    );
+
+    let response = client.request_raw(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(page, "orders.html", 0, 3),
+        }),
+    );
+    let value = response["contents"]["value"].as_str().unwrap_or_default();
+    assert!(value.contains("GET /orders.html"), "{value}");
+    assert!(value.contains("OrderController.list()"), "{value}");
+    client.shutdown();
+}
+
+/// 同一个路径在两个应用里都有映射时，页面跳到自己应用里的那一个。
+#[test]
+fn jsp_urls_prefer_the_controller_in_the_same_app() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>war</artifactId>\n  <version>1</version>\n</project>\n";
+    let controller = |name: &str| {
+        format!("package app;\n\n@RestController\npublic class {name} {{\n    @RequestMapping(value = \"orders.html\", method = RequestMethod.GET)\n    public String list() {{\n        return \"list\";\n    }}\n}}\n")
+    };
+    let page = "<a href=\"${pageContext.request.contextPath}/orders.html\">x</a>\n";
+    let project = TempProject::new(&[
+        ("a/pom.xml", pom),
+        ("a/src/main/webapp/WEB-INF/web.xml", "<web-app/>\n"),
+        (
+            "a/src/main/java/app/OrderController.java",
+            &controller("OrderController"),
+        ),
+        ("a/src/main/webapp/WEB-INF/jsp/order.jsp", page),
+        ("b/pom.xml", pom),
+        ("b/src/main/webapp/WEB-INF/web.xml", "<web-app/>\n"),
+        (
+            "b/src/main/java/app/OrderController.java",
+            &controller("OrderController"),
+        ),
+        ("b/src/main/webapp/WEB-INF/jsp/order.jsp", page),
+    ]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "jsp": { "enable": true } }),
+    );
+    let url = project.url("a/src/main/webapp/WEB-INF/jsp/order.jsp");
+    client.open(&url, page);
+
+    let mut response = Value::Null;
+    for () in polling() {
+        response = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(page, "orders.html", 0, 2),
+            }),
+        );
+        if response
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let locations = response.as_array().expect("没有跳转结果");
+    assert_eq!(locations.len(), 1, "{response}");
+    assert_eq!(
+        locations[0]["uri"],
+        json!(project.url("a/src/main/java/app/OrderController.java")),
+        "{response}"
+    );
     client.shutdown();
 }

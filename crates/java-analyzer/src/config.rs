@@ -40,20 +40,12 @@ pub struct UserConfig {
     pub format: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct JspUserConfig {
-    /// 打开 `.jsp` 时合成一个 Java 单元，让 scriptlet 能补全/跳转/悬停。
-    ///
-    /// 默认开启：一个工程里没有 `.jsp` 时它什么也不做，而"要记得配置一下才生效"在实践中
-    /// 太容易丢（客户端的设置界面会重写配置文件）。要关掉就设 `jsp.enable: false`。
+    /// 解析 `.jsp` / `.jspf` / `.tag` 模板里的路径：include 跳转、静态资源跳转、补全和链接。
+    /// 默认关闭，打开后不分析模板里的 Java 代码。
     pub enable: bool,
-}
-
-impl Default for JspUserConfig {
-    fn default() -> Self {
-        JspUserConfig { enable: true }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -70,7 +70,7 @@ impl Endpoint {
             || self.literals.iter().any(|r| r.contains_inclusive(offset))
     }
 
-    fn to_nav(&self) -> NavigationTarget {
+    pub(crate) fn to_nav(&self) -> NavigationTarget {
         NavigationTarget {
             file: NavFile::Source(self.file_id),
             full_range: self.full_range,
@@ -789,6 +789,81 @@ pub(crate) fn search(db: &dyn Db, query: &str, limit: usize) -> Vec<NavigationTa
     found.sort_by(|a, b| (a.name.len(), &a.name).cmp(&(b.name.len(), &b.name)));
     found.truncate(limit);
     found
+}
+
+/// 模板里的一条路径 → 服务端端点（JSP 页面里的 URL 跳转、悬停用）。
+///
+/// `path` 是页面里写的路径，query 和 fragment 已由调用方剥掉。Spring 的 `*.html` 后缀映射很常见，
+/// 所以先按原样匹配，不中再把最后一个段的常见后缀去掉试一次；都还不中时逐个去掉开头的一段
+/// （页面里可能带着 context path）。
+pub(crate) fn servers_for_path(db: &dyn Db, path: &str) -> Vec<Endpoint> {
+    let servers: Vec<Endpoint> = workspace_endpoints(db)
+        .iter()
+        .filter(|e| !e.is_client())
+        .cloned()
+        .collect();
+    for candidate in path_candidates(path) {
+        let wanted = segments(&candidate);
+        if wanted.is_empty() {
+            continue;
+        }
+        let mut scored: Vec<(u32, &Endpoint)> = servers
+            .iter()
+            .filter_map(|e| Some((match_score(&segments(&e.path), &wanted)?, e)))
+            .collect();
+        if scored.is_empty() {
+            continue;
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.route().cmp(&b.1.route())));
+        let best = scored[0].0;
+        let mut out: Vec<Endpoint> = Vec::new();
+        for (score, endpoint) in scored {
+            if score < best {
+                break;
+            }
+            if out.iter().any(|kept| {
+                kept.file_id == endpoint.file_id && kept.focus_range == endpoint.focus_range
+            }) {
+                continue;
+            }
+            out.push(endpoint.clone());
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+/// 一个模板路径可以尝试的几种写法，按优先级从高到低。
+fn path_candidates(path: &str) -> Vec<String> {
+    let mut out = vec![path.to_owned()];
+    // `*.html` / `*.do` 这类后缀：有的工程把后缀写在映射里，有的靠 Spring 的 suffix-pattern 剥掉
+    for suffix in [".html", ".htm", ".do", ".action"] {
+        if let Some(stripped) = path.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                out.push(stripped.to_owned());
+            }
+        }
+    }
+    // 页面里的路径可能带着应用的 context path（`/shop/main.html` → `/main.html`）
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for skip in 1..=2.min(parts.len().saturating_sub(1)) {
+        for variant in [parts[skip..].join("/"), {
+            let mut v = parts[skip..].join("/");
+            for suffix in [".html", ".htm", ".do"] {
+                if let Some(stripped) = v.strip_suffix(suffix) {
+                    v = stripped.to_owned();
+                    break;
+                }
+            }
+            v
+        }] {
+            let candidate = format!("/{variant}");
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
 }
 
 fn segments(path: &str) -> Vec<&str> {
