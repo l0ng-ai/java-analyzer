@@ -1,6 +1,6 @@
 //! 查找引用、文档内高亮。
 
-use base_db::Db;
+use base_db::{workspace, Db, FileKind};
 use hir::{class_data, AccessorKind, Definition, MethodId, Modifiers};
 use ide_db::search::{find_references_with_docs, references_in_file, ReferenceKind};
 use syntax::TextRange;
@@ -10,6 +10,24 @@ use crate::{
     rename::{accessor_origin, field_accessors},
     FileId, FilePosition,
 };
+
+/// 用法搜索的范围。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UsagesScope {
+    /// 只搜工作区源码。
+    #[default]
+    Sources,
+    /// 再加上打开的依赖库源码。
+    All,
+}
+
+/// 语义查找用法的结果：每处用法的位置、访问方式和用法种类，以及结果是否完整。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindUsages {
+    pub usages: Vec<ReferenceItem>,
+    /// `false`：还有没打开、因而没搜到的库源码（或引用解析不出来）。
+    pub complete: bool,
+}
 
 /// 一处引用对目标的访问方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,20 +107,60 @@ fn reference_access(kind: ReferenceKind, usage: UsageKind) -> AccessKind {
     }
 }
 
-pub(crate) fn find_all_refs(
-    db: &dyn Db,
-    position: FilePosition,
-    include_declaration: bool,
-) -> Option<Vec<ReferenceItem>> {
+/// 光标下的定义：普通定义，或端点方法映射注解里的路径对应的方法。
+fn target_at(db: &dyn Db, position: FilePosition) -> Option<Definition> {
     let file = position_file(db, position)?;
     let (_, def) = definition_at(db, file, position.offset).or_else(|| {
         // 端点方法映射注解里的路径：按方法本身查
         let name = crate::endpoints::method_name_at_literal(db, file, position.offset)?;
         definition_at(db, file, name)
     })?;
+    Some(def)
+}
 
+pub(crate) fn find_all_refs(
+    db: &dyn Db,
+    position: FilePosition,
+    include_declaration: bool,
+) -> Option<Vec<ReferenceItem>> {
+    let def = target_at(db, position)?;
+    Some(references_of(db, &def, include_declaration))
+}
+
+/// 语义查找用法（#181）：与 [`find_all_refs`] 相同，但带上访问方式和用法种类，
+/// `scope` 可以排除打开的依赖库源码。
+pub(crate) fn find_usages(
+    db: &dyn Db,
+    position: FilePosition,
+    scope: UsagesScope,
+    include_declaration: bool,
+) -> Option<FindUsages> {
+    let def = target_at(db, position)?;
+    let mut usages = references_of(db, &def, include_declaration);
+    if scope == UsagesScope::Sources {
+        let files = workspace(db).files(db);
+        usages.retain(|item| {
+            files
+                .get(item.file_id)
+                .is_none_or(|entry| !matches!(entry.kind, FileKind::Library { .. }))
+        });
+    }
+    // 依赖库里的符号还可能被没打开的库源码引用；工作区源码里的符号不会。
+    let class = match &def {
+        Definition::Class(class) => Some(*class),
+        _ => def.container_class(),
+    };
+    let library =
+        class.is_some_and(|class| class_data(db, class).is_some_and(|data| !data.is_source));
+    Some(FindUsages {
+        usages,
+        complete: !(library && scope == UsagesScope::All),
+    })
+}
+
+fn references_of(db: &dyn Db, def: &Definition, include_declaration: bool) -> Vec<ReferenceItem> {
     let mut res: Vec<ReferenceItem> = Vec::new();
-    for (target, usage) in accessor_group(db, &def) {
+    for (target, usage) in accessor_group(db, def) {
         res.extend(
             find_references_with_docs(db, &target)
                 .into_iter()
@@ -122,15 +180,15 @@ pub(crate) fn find_all_refs(
     // 服务端控制器方法：调用它的 HTTP 客户端方法（Feign / HTTP 接口）也算引用；
     // 反过来，客户端方法对应的服务端方法也列出来
     // Spring Bean（类或 `@Bean` 方法）：收到它的注入点也算引用
-    let injection_kind = match &def {
+    let injection_kind = match def {
         Definition::Method(_) => UsageKind::Method,
         Definition::Class(_) => UsageKind::Type,
         _ => UsageKind::Unknown,
     };
-    let injection_points = crate::beans::injection_points_of(db, &def);
-    for (file_id, range) in crate::endpoints::clients_of_method(db, &def)
+    let injection_points = crate::beans::injection_points_of(db, def);
+    for (file_id, range) in crate::endpoints::clients_of_method(db, def)
         .into_iter()
-        .chain(crate::endpoints::servers_of_client(db, &def))
+        .chain(crate::endpoints::servers_of_client(db, def))
         .chain(injection_points)
     {
         res.push(ReferenceItem {
@@ -143,11 +201,11 @@ pub(crate) fn find_all_refs(
         });
     }
     if include_declaration {
-        res.extend(declaration_item(db, &def));
+        res.extend(declaration_item(db, def));
     }
     res.sort_by_key(|item| (item.file_id, item.range.start()));
     res.dedup_by_key(|item| (item.file_id, item.range));
-    Some(res)
+    res
 }
 
 /// 查引用时一起查的定义，以及它的用法种类。

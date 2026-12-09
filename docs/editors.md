@@ -800,6 +800,49 @@ and type qualifiers. Unreachable destinations, synchronized methods and other re
 reasons, plus uses that cannot be rewritten safely, are returned as warnings with
 locations.
 
+### `java-analyzer/findUsages`
+
+Semantic Find Usages for clients that need more than `textDocument/references`. It is
+declared in `capabilities.experimental`; `textDocument/references` keeps its plain
+`Location` output. Send a position on a symbol, optionally a scope and the declaration
+flag:
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Dog.java" },
+  "position": { "line": 4, "character": 16 },
+  "scope": "sources",              // "sources" | "all"; default "sources"
+  "includeDeclaration": false
+}
+```
+
+The result lists every usage with its location, how the target is accessed and which
+member the usage goes through:
+
+```jsonc
+{
+  "usages": [
+    {
+      "location": { "uri": "file:///w/src/app/Main.java", "range": { /* LSP Range */ } },
+      "access": "read",            // read | write | readWrite | unknown
+      "kind": "field",             // field | getter | setter | builder | method | type | unknown
+      "declaration": false
+    }
+  ],
+  "complete": true                 // false when unopened library sources may hold more
+}
+```
+
+A simple field assignment is `write`; a compound assignment and `++` / `--` are
+`readWrite`; an ordinary use is `read`; method references and declarations are
+`unknown`. Getter calls are `read`; setter, builder and wither calls are `write`. A
+field query groups the field with its Lombok accessors and builder methods, and a
+record component with its accessor, so `kind` tells them apart. `scope: "sources"`
+searches workspace sources only; `"all"` also searches dependency source files that are
+open. The result is incomplete when the symbol lives in a dependency and `scope` is
+`"all"`, because other dependency sources may not be attached. A position without a
+resolvable symbol returns `null`.
+
 ## Debugging
 
 `java-analyzer dap` runs a Debug Adapter Protocol (DAP) adapter over standard input

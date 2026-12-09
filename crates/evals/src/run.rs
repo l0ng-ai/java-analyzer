@@ -20,7 +20,29 @@ use syntax::{TextRange, TextSize};
 
 use crate::scenario::{
     DepTarget, Expectation, LibScope, Marker, NavKind, Scenario, ScenarioFile, Target, TextCheck,
+    UsagesScope,
 };
+
+fn access_name(access: ide::AccessKind) -> &'static str {
+    match access {
+        ide::AccessKind::Read => "read",
+        ide::AccessKind::Write => "write",
+        ide::AccessKind::ReadWrite => "readWrite",
+        ide::AccessKind::Unknown => "unknown",
+    }
+}
+
+fn usage_kind_name(kind: ide::UsageKind) -> &'static str {
+    match kind {
+        ide::UsageKind::Field => "field",
+        ide::UsageKind::Getter => "getter",
+        ide::UsageKind::Setter => "setter",
+        ide::UsageKind::Builder => "builder",
+        ide::UsageKind::Method => "method",
+        ide::UsageKind::Type => "type",
+        ide::UsageKind::Unknown => "unknown",
+    }
+}
 
 fn scope_of(scope: LibScope) -> Scope {
     match scope {
@@ -779,6 +801,86 @@ impl Checker<'_> {
                 if found.len() != expected.len() {
                     return Err(format!(
                         "应当恰好有 {} 处引用，实际: {actual:?}",
+                        expected.len()
+                    ));
+                }
+                Ok(())
+            }
+            Expectation::Usages {
+                at,
+                scope,
+                include_declaration,
+                complete,
+                expected,
+            } => {
+                let position = self.position(at)?;
+                let scope = match scope {
+                    UsagesScope::Sources => ide::UsagesScope::Sources,
+                    UsagesScope::All => ide::UsagesScope::All,
+                };
+                let result = self
+                    .analysis
+                    .find_usages(position, scope, *include_declaration)
+                    .map_err(|_| CANCELLED)?
+                    .ok_or_else(|| format!("光标 `{at}` 处没有可以查用法的符号"))?;
+                if let Some(complete) = complete {
+                    if result.complete != *complete {
+                        return Err(format!(
+                            "用法结果的 complete 应当是 {complete}，实际是 {}",
+                            result.complete
+                        ));
+                    }
+                }
+                let actual: Vec<String> = result
+                    .usages
+                    .iter()
+                    .map(|usage| {
+                        let path = self
+                            .scenario
+                            .files
+                            .get(usage.file_id.0 as usize)
+                            .map_or("?", |f| f.path.as_str());
+                        format!(
+                            "{path}@{}:{}/{}",
+                            u32::from(usage.range.start()),
+                            access_name(usage.access),
+                            usage_kind_name(usage.kind)
+                        )
+                    })
+                    .collect();
+                for expected in expected {
+                    let marker = self.marker(&expected.marker)?;
+                    let Some(usage) = result.usages.iter().find(|usage| {
+                        usage.file_id == FileId(marker.file as u32)
+                            && contains(usage.range, marker.offset)
+                    }) else {
+                        return Err(format!(
+                            "用法里没有标记 `{}`，实际: {actual:?}",
+                            expected.marker
+                        ));
+                    };
+                    if let Some(access) = &expected.access {
+                        let found = access_name(usage.access);
+                        if found != access {
+                            return Err(format!(
+                                "标记 `{}` 的访问方式应当是 {access}，实际是 {found}",
+                                expected.marker
+                            ));
+                        }
+                    }
+                    if let Some(kind) = &expected.kind {
+                        let found = usage_kind_name(usage.kind);
+                        if found != kind {
+                            return Err(format!(
+                                "标记 `{}` 的用法种类应当是 {kind}，实际是 {found}",
+                                expected.marker
+                            ));
+                        }
+                    }
+                }
+                if result.usages.len() != expected.len() {
+                    return Err(format!(
+                        "应当恰好有 {} 处用法，实际: {actual:?}",
                         expected.len()
                     ));
                 }

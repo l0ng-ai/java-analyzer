@@ -92,7 +92,7 @@ pub use crate::{
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
     move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
     navigation::{NavFile, NavigationTarget},
-    references::{HighlightedRange, ReferenceItem},
+    references::{AccessKind, FindUsages, HighlightedRange, ReferenceItem, UsageKind, UsagesScope},
     rename::SourceChange,
     signature_help::{SignatureHelp, SignatureInfo},
     signature_tracker::{SignatureTracker, TrackedSignature},
@@ -613,6 +613,23 @@ impl Analysis {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration),
             None => references::find_all_refs(db, position, include_declaration),
+        })
+    }
+
+    /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
+    pub fn find_usages(
+        &self,
+        position: FilePosition,
+        scope: UsagesScope,
+        include_declaration: bool,
+    ) -> Cancellable<Option<FindUsages>> {
+        self.with_db(|db| match Self::config_file(db, position.file_id) {
+            Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration)
+                .map(|usages| FindUsages {
+                    usages,
+                    complete: true,
+                }),
+            None => references::find_usages(db, position, scope, include_declaration),
         })
     }
 
