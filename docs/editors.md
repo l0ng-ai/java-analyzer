@@ -912,6 +912,7 @@ like `a.b().`.
 | `env` | Environment variables as an object. A `null` value removes the variable. |
 | `javaExec` | Java executable. Defaults to Java from the selected project JDK or available system Java. |
 | `console` | `internalConsole` by default, with output forwarded as DAP events and no standard input. `integratedTerminal` and `externalTerminal` use `runInTerminal` if the client advertises `supportsRunInTerminalRequest`. Input and output then go through that terminal. Otherwise the adapter uses the internal console. |
+| `shortenCommandLine` | How the class path reaches `java`, as in java-debug: `none` keeps it on the command line, `jarmanifest` writes a temporary jar with the manifest's `Class-Path`, `argfile` a temporary `@argfile` (JDK 9 and later). A chosen method applies whatever the length. Omitted or `auto`: see below. |
 | `sourcePaths` | Array of additional source directories for stack frames. |
 | `stepFilters` | Array of additional JDWP class exclusion patterns for stepping, beyond `java.*`, `javax.*`, `jdk.*`, `sun.*` and `com.sun.*`. Each pattern is nonempty and permits at most one `*` at the start or end. Invalid patterns fail the launch. |
 | `skipSynthetics` | Defaults to `false`. When enabled, stepping skips synthetic methods such as bridge methods unless the step started in one. |
@@ -919,10 +920,11 @@ like `a.b().`.
 | `mavenSettings` | Maven settings file override, equivalent to server option `maven.settings`. |
 | `mavenLocalRepository` | Local Maven repository override, equivalent to server option `maven.localRepository`. |
 
-Class paths longer than 16 KiB are moved off the command line to stay within platform
-limits. JDK 9 and later use a temporary `@argfile`. Earlier JDKs use a temporary jar
-with the manifest's `Class-Path`, so the debuggee's `java.class.path` contains only
-that jar.
+By default the class path moves off the command line only when the command line would exceed
+the platform's limit (32,000 characters on Windows, 120,000 elsewhere). JDK 9 and later use a
+temporary `@argfile`. Earlier JDKs use a temporary jar with the manifest's `Class-Path`, so the
+debuggee's `java.class.path` contains only that jar, and on JDK 8 `classpath*:` scans of a package
+root (`ClassLoader.getResources("")`) don't see the jars it lists.
 
 The adapter runs in its own process. It reads `java-analyzer.toml` and accepts editor
 settings through the launch or attach arguments. Project `[jdk]` and `[maven]` settings
