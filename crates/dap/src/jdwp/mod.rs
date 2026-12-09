@@ -77,8 +77,10 @@ pub mod error_code {
     pub const THREAD_NOT_SUSPENDED: u16 = 13;
     pub const INVALID_OBJECT: u16 = 20;
     pub const INVALID_CLASS: u16 = 21;
+    pub const NOT_IMPLEMENTED: u16 = 99;
     pub const ABSENT_INFORMATION: u16 = 101;
     pub const VM_DEAD: u16 = 112;
+    pub const NATIVE_METHOD: u16 = 511;
 }
 
 /// JDWP 回复里的错误码。

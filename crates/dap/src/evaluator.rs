@@ -2000,6 +2000,9 @@ impl Session {
         self.invoking = Some(thread);
         let result = self.wait_invoke(&vm, pending, thread, depth_before);
         self.invoking = None;
+        if result.is_err() {
+            self.forget_consumed_step();
+        }
         self.refresh_frames(&vm, thread, cx);
         let data = result.map_err(|err| {
             if jdwp::is_error(&err, jdwp::error_code::INVALID_THREAD)
@@ -2085,8 +2088,15 @@ impl Session {
     /// 线程恢复过：按调用栈位置重新取这个线程的帧 ID（会话里记着的栈帧和当前求值的栈帧）。
     fn refresh_frames(&mut self, vm: &Vm, thread: u64, cx: &mut Cx) {
         let Ok(frames) = vm.frames(thread, 0, -1) else {
+            self.stacks.remove(&thread);
             return;
         };
+        if let Some(stack) = self.stacks.get_mut(&thread) {
+            match crate::session::StepOrigin::new(&frames) {
+                Some(now) => *stack = now,
+                None => drop(self.stacks.remove(&thread)),
+            }
+        }
         let update = |frame: &mut FrameRef| {
             if frame.thread == thread {
                 if let Some((id, location)) = frames.get(frame.depth as usize) {
