@@ -118,6 +118,8 @@ pub enum DiagnosticCode {
     UnhandledException,
     /// `catch` 了 try 块不会抛出的受检异常
     ExceptionNeverThrown,
+    /// 前面的 catch 已经接住了这个异常
+    UnreachableCatch,
     /// `final` 字段没有被初值、初始化块或构造器赋值
     UninitializedFinalField,
     NullDereference,
@@ -238,6 +240,7 @@ impl DiagnosticCode {
             DiagnosticCode::UninitializedVariable => "uninitialized-variable",
             DiagnosticCode::UnhandledException => "unhandled-exception",
             DiagnosticCode::ExceptionNeverThrown => "exception-never-thrown",
+            DiagnosticCode::UnreachableCatch => "unreachable-catch",
             DiagnosticCode::UninitializedFinalField => "uninitialized-final-field",
             DiagnosticCode::NullDereference => "null-dereference",
             DiagnosticCode::NullableDereference => "nullable-dereference",
@@ -2756,6 +2759,62 @@ class Main {
                 (DiagnosticCode::UnhandledException, "io()"),
                 (DiagnosticCode::UnhandledException, "(IOException) t"),
                 (DiagnosticCode::ExceptionNeverThrown, "IOException"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 同一个 try 里，后面的 catch 参数是前面某个 catch 参数的子类型时，javac 报
+    /// `except.already.caught`；运行时异常也一样。多 catch 按备选分别判断。
+    #[test]
+    fn catches_after_a_catch_that_already_handles_them() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static class E2 extends E1 {}
+    static class U1 extends RuntimeException {}
+    static class U2 extends U1 {}
+
+    void thrower() throws E1 {}
+    void uncheckedThrower() throws U1 {}
+
+    void repro() {
+        try { thrower(); } catch (Exception e) { } catch (E1 e2) { }
+    }
+    void uncheckedSuper() {
+        try { } catch (Exception e) { } catch (RuntimeException e2) { }
+    }
+    void uncheckedSub() {
+        try { } catch (RuntimeException e) { } catch (IllegalStateException e2) { }
+    }
+    void multi() {
+        try { thrower(); uncheckedThrower(); } catch (E1 | U1 e) { } catch (E2 e2) { }
+    }
+    void multiAlternative() {
+        try { thrower(); uncheckedThrower(); } catch (E1 e) { } catch (E2 | U2 e2) { }
+    }
+    void clean() {
+        try { thrower(); } catch (E2 e) { } catch (E1 e2) { } catch (Exception e3) { }
+        try { } catch (RuntimeException e) { } catch (Exception e2) { }
+        try { thrower(); uncheckedThrower(); } catch (E1 | U1 e) { } catch (Error e2) { }
+    }
+}
+"#,
+        );
+        let caught: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnreachableCatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            caught,
+            [
+                "E1",
+                "RuntimeException",
+                "IllegalStateException",
+                "E2",
+                "E2"
             ],
             "{diags:?}"
         );
