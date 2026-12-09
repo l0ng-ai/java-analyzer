@@ -84,6 +84,21 @@ fn int_fits(value: i64, target: hir_def::PrimitiveType) -> bool {
     }
 }
 
+/// 强制转换目标里的基本类型（只认 int 和更窄的整型，别的类型不求值）。
+fn cast_primitive(ty: &ast::Type) -> Option<hir_def::PrimitiveType> {
+    use hir_def::PrimitiveType as P;
+    let ast::Type::PrimitiveType(prim) = ty else {
+        return None;
+    };
+    match prim.keyword()?.kind() {
+        SyntaxKind::BYTE_KW => Some(P::Byte),
+        SyntaxKind::SHORT_KW => Some(P::Short),
+        SyntaxKind::CHAR_KW => Some(P::Char),
+        SyntaxKind::INT_KW => Some(P::Int),
+        _ => None,
+    }
+}
+
 /// `new Foo<A>(..)`：写明了类型实参，既不是菱形 `new Foo<>()`，也不是匿名类。
 fn has_explicit_type_args(new: &ast::NewExpr) -> bool {
     new.body().is_none()
@@ -155,6 +170,13 @@ pub enum Resolution {
     ArrayLength,
 }
 
+/// switch 表达式的一个结果：类型，以及能拿到时的结果表达式本身（求 int 常量用）。
+#[derive(Clone, Debug)]
+struct ResultTy {
+    ty: Ty,
+    expr: Option<ast::Expr>,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum InferDiagnosticKind {
     UnresolvedName {
@@ -224,6 +246,10 @@ pub enum InferDiagnosticKind {
     },
     /// 增强 for 遍历的值既不是数组也不是 `Iterable`
     NotIterable {
+        ty: String,
+    },
+    /// `synchronized` 的锁表达式是基本类型（`synchronized (1)`）
+    PrimitiveLock {
         ty: String,
     },
 }
@@ -537,8 +563,8 @@ pub(crate) struct InferCtx<'a> {
     return_tys: Vec<Vec<Ty>>,
     /// 当前函数体期望的返回类型
     ret_expected: Vec<Option<Ty>>,
-    /// 当前 switch 表达式各分支的结果类型
-    yield_tys: Vec<Vec<Ty>>,
+    /// 当前 switch 表达式各分支的结果
+    yield_tys: Vec<Vec<ResultTy>>,
     /// 是否抑制"无法解析"类诊断（没有 JDK、文件用了 Lombok 等会凭空生成成员的工具）
     suppress_unresolved: bool,
     /// 没有 JDK：连不带限定的简单名也不报"无法解析"（见 `can_report_unqualified`）
@@ -1099,9 +1125,9 @@ impl<'a> InferCtx<'a> {
             )
         );
         if from_small_int && to_small_int {
-            // 只有常量表达式的值在范围内时才能这样收窄：字面量看值，其它表达式确定不是常量才报
+            // 只有常量表达式的值在范围内时才能这样收窄：常量表达式看值，其它表达式确定不是常量才报
             let lossy = !self.suppress_unresolved
-                && match (int_literal_value(expr), to.unboxed(self.db)) {
+                && match (self.int_constant_value(expr), to.unboxed(self.db)) {
                     (Some(value), Some(target)) => !int_fits(value, target),
                     // 方法调用的类型要确定（重载决议不影响返回类型）
                     _ => {
@@ -1220,6 +1246,30 @@ impl<'a> InferCtx<'a> {
             {
                 return;
             }
+            // 目标是 byte / short / char：每个分支要么能赋给目标，要么是放得下的 int 常量。
+            // `byte b = f ? 1 : 2` 一直按可以收窄处理（保留原有行为），放不下时才报
+            if let Some(target) = to
+                .unboxed(db)
+                .filter(|p| matches!(p, P::Byte | P::Short | P::Char))
+            {
+                let compatible = |ty: &Ty, branch: &ast::Expr| {
+                    is_assignable(db, ty, to)
+                        || (ty.unboxed(db) == Some(P::Int)
+                            && self
+                                .int_constant_value(branch)
+                                .is_some_and(|value| int_fits(value, target)))
+                };
+                if !(compatible(&a, &then) && compatible(&b, &otherwise)) {
+                    self.diagnostic(
+                        range,
+                        InferDiagnosticKind::TypeMismatch {
+                            expected: to.display(db),
+                            actual: merged.display(db),
+                        },
+                    );
+                }
+                return;
+            }
             // 整型常量可以收窄（`char c = f ? 'a' : 0` 的类型是 char），只对确定的情形下结论：
             // 目标类型不是数值，或者是基本类型而值是 long / float / double
             let report = match to.unboxed(db) {
@@ -1244,6 +1294,174 @@ impl<'a> InferCtx<'a> {
         for (branch, ty) in [(then, a), (otherwise, b)] {
             self.check_assignable(branch.syntax().text_range(), &ty, to, &branch);
         }
+    }
+
+    /// 整型常量表达式（JLS §15.29）的值：只有整个表达式确定是 int 常量时才返回。
+    /// 支持括号、一元 `+ - ~`、二元算术 / 位运算 / 移位、转换成 int 及更窄整型的强制转换、
+    /// final 局部变量，以及 `static final` 常量字段。浮点、字符串拼接、条件表达式、方法调用
+    /// 等一律放弃求值。
+    fn int_constant_value(&self, expr: &ast::Expr) -> Option<i64> {
+        self.int_constant_value_at(expr, 0, None)
+    }
+
+    /// `scope` 是正在展开的字段初始化式所属的类：那棵语法树不在当前体里，不能用当前体的
+    /// 名字解析结果（范围是相对当前体的，会互相混淆），简单名只在这个类的成员里找。
+    fn int_constant_value_at(
+        &self,
+        expr: &ast::Expr,
+        depth: u32,
+        scope: Option<ClassId>,
+    ) -> Option<i64> {
+        // 引用 final 变量 / 常量字段时会展开它的初始化式，深度限制防止循环
+        if depth > 16 {
+            return None;
+        }
+        match expr {
+            ast::Expr::ParenExpr(it) => self.int_constant_value_at(&it.expr()?, depth, scope),
+            ast::Expr::Literal(_) => int_literal_value(expr),
+            ast::Expr::UnaryExpr(it) => {
+                let value = self.int_constant_value_at(&it.operand()?, depth, scope)? as i32;
+                let value = match it.op_token()?.kind() {
+                    SyntaxKind::PLUS => value,
+                    SyntaxKind::MINUS => value.wrapping_neg(),
+                    SyntaxKind::TILDE => !value,
+                    _ => return None,
+                };
+                Some(i64::from(value))
+            }
+            ast::Expr::BinaryExpr(it) => {
+                let lhs = self.int_constant_value_at(&it.lhs()?, depth, scope)? as i32;
+                let rhs = self.int_constant_value_at(&it.rhs()?, depth, scope)? as i32;
+                // Java 的 int 运算按 32 位补码回绕，移位距离只取低 5 位
+                let value = match it.op_kind()? {
+                    SyntaxKind::PLUS => lhs.wrapping_add(rhs),
+                    SyntaxKind::MINUS => lhs.wrapping_sub(rhs),
+                    SyntaxKind::STAR => lhs.wrapping_mul(rhs),
+                    SyntaxKind::SLASH => lhs.checked_div(rhs)?,
+                    SyntaxKind::PERCENT => lhs.checked_rem(rhs)?,
+                    SyntaxKind::AMP => lhs & rhs,
+                    SyntaxKind::PIPE => lhs | rhs,
+                    SyntaxKind::CARET => lhs ^ rhs,
+                    SyntaxKind::SHL => lhs.wrapping_shl(rhs as u32),
+                    SyntaxKind::SHR => lhs.wrapping_shr(rhs as u32),
+                    SyntaxKind::USHR => (lhs as u32).wrapping_shr(rhs as u32) as i32,
+                    _ => return None,
+                };
+                Some(i64::from(value))
+            }
+            ast::Expr::CastExpr(it) => {
+                let target = cast_primitive(&it.ty()?)?;
+                let value = self.int_constant_value_at(&it.expr()?, depth, scope)? as i32;
+                let value = match target {
+                    hir_def::PrimitiveType::Byte => i32::from(value as i8),
+                    hir_def::PrimitiveType::Short => i32::from(value as i16),
+                    hir_def::PrimitiveType::Char => i32::from(value as u16),
+                    hir_def::PrimitiveType::Int => value,
+                    _ => return None,
+                };
+                Some(i64::from(value))
+            }
+            ast::Expr::NameExpr(it) => {
+                let name = it.name_ref()?;
+                match scope {
+                    Some(class) => {
+                        let field = crate::members::lookup_field(
+                            self.db,
+                            &Ty::class(class),
+                            name.text().as_str(),
+                        )?;
+                        self.field_constant_value(field.id, depth)
+                    }
+                    None => match self.result.resolution(name.syntax().text_range())? {
+                        Resolution::Local(local) => self.local_constant_value(*local, expr, depth),
+                        Resolution::Field(field) => self.field_constant_value(*field, depth),
+                        _ => None,
+                    },
+                }
+            }
+            ast::Expr::FieldAccess(it) => {
+                let name = it.name_ref()?;
+                // 字段初始化式里的 `Other.FIELD` 要推断接收者的类型，不做
+                if scope.is_some() {
+                    return None;
+                }
+                match self.result.resolution(name.syntax().text_range())? {
+                    Resolution::Field(field) => self.field_constant_value(*field, depth),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// final 局部变量的值：展开它的初始化式。
+    fn local_constant_value(&self, local: LocalId, expr: &ast::Expr, depth: u32) -> Option<i64> {
+        let data = &self.result.locals[local as usize];
+        if data.kind != LocalKind::Local {
+            return None;
+        }
+        // long / float / double 的常量不是 int 常量表达式；包装类不是常量变量
+        if !matches!(
+            data.ty.as_primitive(),
+            Some(
+                hir_def::PrimitiveType::Byte
+                    | hir_def::PrimitiveType::Short
+                    | hir_def::PrimitiveType::Char
+                    | hir_def::PrimitiveType::Int
+            )
+        ) {
+            return None;
+        }
+        let root = expr.syntax().ancestors().last()?;
+        let decl = root
+            .covering_element(data.decl_range)
+            .ancestors()
+            .find_map(ast::LocalVarDecl::cast)?;
+        if !decl
+            .modifier_list()
+            .is_some_and(|list| list.has(SyntaxKind::FINAL_KW))
+        {
+            return None;
+        }
+        let init = decl
+            .declarators()
+            .find(|d| {
+                d.name()
+                    .is_some_and(|n| n.syntax().text_range() == data.decl_range)
+            })?
+            .initializer()?;
+        self.int_constant_value_at(&init, depth + 1, None)
+    }
+
+    /// `static final` 常量字段的值：class 文件里的 `ConstantValue`，或者源码里能求值的
+    /// 初始化式。
+    fn field_constant_value(&self, field: FieldId, depth: u32) -> Option<i64> {
+        let data = crate::lower::field_data(self.db, field)?;
+        if !data.flags.is_static() || !data.flags.is_final() {
+            return None;
+        }
+        // 只有 int 及更窄的整型字段才是 int 常量表达式（long 会改变表达式的类型，
+        // 包装类不是常量变量）
+        if !matches!(
+            crate::lower::field_ty(self.db, field).as_primitive(),
+            Some(
+                hir_def::PrimitiveType::Byte
+                    | hir_def::PrimitiveType::Short
+                    | hir_def::PrimitiveType::Char
+                    | hir_def::PrimitiveType::Int
+            )
+        ) {
+            return None;
+        }
+        if let Some(hir_def::FieldConstant::Int(value)) = data.constant {
+            return Some(i64::from(value));
+        }
+        let file = class_decl_file(self.db, field.class)?;
+        let root = base_db::parse(self.db, file).syntax_node();
+        let node = source_map(self.db, file).to_node(data.decl?, &root)?;
+        let declarator = ast::VariableDeclarator::cast(node)?;
+        let init = declarator.initializer()?;
+        self.int_constant_value_at(&init, depth + 1, Some(field.class))
     }
 
     /// 表达式确定不是编译期常量（JLS §15.29）：含方法调用、数组访问、自增自减、赋值，或者
@@ -1379,6 +1597,21 @@ impl<'a> InferCtx<'a> {
             self.diagnostic(
                 expr.syntax().text_range(),
                 InferDiagnosticKind::NotIterable {
+                    ty: ty.display(self.db),
+                },
+            );
+        }
+    }
+
+    /// `synchronized` 的锁确定是基本类型（`synchronized (1)`）。类型变量、未知类型不报。
+    fn check_lock(&mut self, expr: &ast::Expr, ty: &Ty) {
+        if self.suppress_unresolved || !self.has_target_free_type(expr) {
+            return;
+        }
+        if ty.is_primitive() {
+            self.diagnostic(
+                expr.syntax().text_range(),
+                InferDiagnosticKind::PrimitiveLock {
                     ty: ty.display(self.db),
                 },
             );
@@ -1687,7 +1920,10 @@ impl<'a> InferCtx<'a> {
                 if let Some(expr) = it.expr() {
                     let ty = self.infer_expr(&expr, None);
                     if let Some(yields) = self.yield_tys.last_mut() {
-                        yields.push(ty);
+                        yields.push(ResultTy {
+                            ty,
+                            expr: Some(expr),
+                        });
                     }
                 }
             }
@@ -1701,7 +1937,8 @@ impl<'a> InferCtx<'a> {
             }
             ast::Stmt::SynchronizedStmt(it) => {
                 if let Some(lock) = it.lock() {
-                    self.infer_expr(&lock, None);
+                    let ty = self.infer_expr(&lock, None);
+                    self.check_lock(&lock, &ty);
                 }
                 if let Some(body) = it.body() {
                     self.infer_block(&body);
@@ -1808,7 +2045,7 @@ impl<'a> InferCtx<'a> {
         }
     }
 
-    /// `is_expr` 为真时收集各分支的结果类型（压在 `yield_tys` 栈顶）。
+    /// `is_expr` 为真时收集各分支的结果（压在 `yield_tys` 栈顶）。
     fn infer_switch_block(&mut self, block: &ast::SwitchBlock, scrutinee: &Ty, is_expr: bool) {
         // 旧式 `case X:` 的各组语句同属一个块：前面分支里声明的变量后面还能用
         let shared_scope = block.cases().any(|case| !case.is_arrow());
@@ -1838,7 +2075,10 @@ impl<'a> InferCtx<'a> {
                         if let Some(expr) = it.expr() {
                             let ty = self.infer_expr(&expr, None);
                             if let Some(yields) = self.yield_tys.last_mut() {
-                                yields.push(ty);
+                                yields.push(ResultTy {
+                                    ty,
+                                    expr: Some(expr),
+                                });
                             }
                         }
                     }

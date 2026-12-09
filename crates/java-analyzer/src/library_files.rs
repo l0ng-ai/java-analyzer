@@ -394,6 +394,67 @@ impl LibraryFiles {
             .insert(key, result.clone());
         Ok(result)
     }
+
+    /// 不在类路径上的 class 文件 `file`（二进制名 `binary_name`）的桩代码，和依赖库里没有源码的类一样生成。
+    /// 缓存目录按文件路径和读到的内容分，重新编译后会重新生成。
+    pub fn materialize_class_file(
+        &self,
+        analysis: &Analysis,
+        file: &Path,
+        binary_name: &str,
+        bytes: Vec<u8>,
+        decompile: bool,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let mut target = self.cache_dir.join("stubs").join(format!(
+            "{}{:016x}",
+            stub_fingerprint(file, decompile),
+            hasher.finish()
+        ));
+        for part in format!("{binary_name}.java").split('/') {
+            target.push(part);
+        }
+        if target.is_file() {
+            return Ok(Some(target));
+        }
+        let container = std::sync::Arc::new(SingleClass {
+            path: file.to_path_buf(),
+            name: binary_name.to_owned(),
+            bytes,
+        });
+        let Some(text) =
+            analysis.class_stub_outside_class_path(container, binary_name, decompile)?
+        else {
+            return Ok(None);
+        };
+        Ok(write_file(&target, &text).then_some(target))
+    }
+}
+
+/// 只有一个类的容器：类路径之外的一个 class 文件。
+struct SingleClass {
+    path: PathBuf,
+    name: String,
+    bytes: Vec<u8>,
+}
+
+impl classfile::ClassContainer for SingleClass {
+    fn display_name(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn class_names(&self) -> Vec<String> {
+        vec![self.name.clone()]
+    }
+
+    fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+        (binary_name == self.name).then(|| self.bytes.clone())
+    }
 }
 
 /// 把 `dir` 下的桩文件换成源码包里的同名文件。

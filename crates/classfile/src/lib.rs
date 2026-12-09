@@ -77,7 +77,7 @@ struct ClassEntry {
 }
 
 /// 合并后的类路径索引。靠前的容器优先（同名类取第一个）。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ClassPath {
     containers: Vec<Arc<dyn ClassContainer>>,
     classes: FxHashMap<SmolStr, ClassEntry>,
@@ -93,6 +93,20 @@ pub struct ClassPath {
     modules: OnceLock<Vec<ModuleDescriptor>>,
     /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序）
     shadowed: FxHashMap<SmolStr, Vec<u32>>,
+}
+
+/// 对每个容器求 `f`（按容器顺序），给在查询里调用的方法用。
+///
+/// 当前线程是 rayon 线程时按顺序读：它等待并行任务时会去偷别的任务，偷到用另一个数据库
+/// 句柄的查询时 salsa 报 `Cannot change database mid-query`。
+fn map_containers<T: Send>(
+    containers: &[Arc<dyn ClassContainer>],
+    f: impl Fn(&dyn ClassContainer) -> T + Sync + Send,
+) -> Vec<T> {
+    if rayon::current_thread_index().is_some() {
+        return containers.iter().map(|c| f(c.as_ref())).collect();
+    }
+    containers.par_iter().map(|c| f(c.as_ref())).collect()
 }
 
 impl std::fmt::Debug for ClassPath {
@@ -117,42 +131,61 @@ impl ClassPath {
             ..ClassPath::default()
         };
         for (container_idx, summaries) in indexed.into_iter().enumerate() {
-            for summary in summaries {
-                if res.classes.contains_key(&summary.name) {
-                    res.shadowed
-                        .entry(summary.name)
-                        .or_default()
-                        .push(container_idx as u32);
-                    continue;
-                }
-                let summary_idx = res.summaries.len() as u32;
-                res.classes.insert(
-                    summary.name.clone(),
-                    ClassEntry {
-                        container: container_idx as u32,
-                        summary: summary_idx,
-                    },
-                );
-                res.register_package(&summary.name);
-                if !summary.is_anonymous_or_local() {
-                    for parent in summary.super_name.iter().chain(summary.interfaces.iter()) {
-                        res.subtypes
-                            .entry(parent.clone())
-                            .or_default()
-                            .push(summary_idx);
-                    }
-                }
-                res.summaries.push(summary);
-            }
+            res.add_summaries(container_idx as u32, summaries);
         }
-        for names in res.package_classes.values_mut() {
+        res.sort_names();
+        res
+    }
+
+    /// 复制一份类路径，在所有容器之后加上 `container`：它里面的类不遮蔽已有的同名类。
+    pub fn with_container(&self, container: Arc<dyn ClassContainer>) -> ClassPath {
+        let summaries = index_container(container.as_ref());
+        let mut res = self.clone();
+        res.containers.push(container);
+        res.modules = OnceLock::new();
+        res.add_summaries(res.containers.len() as u32 - 1, summaries);
+        res.sort_names();
+        res
+    }
+
+    fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {
+        for summary in summaries {
+            if self.classes.contains_key(&summary.name) {
+                self.shadowed
+                    .entry(summary.name)
+                    .or_default()
+                    .push(container_idx);
+                continue;
+            }
+            let summary_idx = self.summaries.len() as u32;
+            self.classes.insert(
+                summary.name.clone(),
+                ClassEntry {
+                    container: container_idx,
+                    summary: summary_idx,
+                },
+            );
+            self.register_package(&summary.name);
+            if !summary.is_anonymous_or_local() {
+                for parent in summary.super_name.iter().chain(summary.interfaces.iter()) {
+                    self.subtypes
+                        .entry(parent.clone())
+                        .or_default()
+                        .push(summary_idx);
+                }
+            }
+            self.summaries.push(summary);
+        }
+    }
+
+    fn sort_names(&mut self) {
+        for names in self.package_classes.values_mut() {
             names.sort_unstable();
         }
-        for names in res.subpackages.values_mut() {
+        for names in self.subpackages.values_mut() {
             names.sort_unstable();
             names.dedup();
         }
-        res
     }
 
     fn register_package(&mut self, binary_name: &str) {
@@ -253,10 +286,12 @@ impl ClassPath {
 
     /// 每个容器里名为 `entry` 的资源（按容器顺序），附带容器的磁盘路径。
     pub fn read_resources(&self, entry: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        self.containers
-            .par_iter()
-            .filter_map(|c| Some((c.path().to_path_buf(), c.read_resource(entry)?)))
-            .collect()
+        map_containers(&self.containers, |c| {
+            Some((c.path().to_path_buf(), c.read_resource(entry)?))
+        })
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// 类所在容器对应的磁盘路径（jar 文件等）。
@@ -323,8 +358,7 @@ impl ClassPath {
     pub fn modules(&self) -> &[ModuleDescriptor] {
         self.modules.get_or_init(|| {
             let mut res: Vec<ModuleDescriptor> = Vec::new();
-            let per_container: Vec<Vec<ModuleDescriptor>> =
-                self.containers.par_iter().map(|c| c.modules()).collect();
+            let per_container = map_containers(&self.containers, |c| c.modules());
             for module in per_container.into_iter().flatten() {
                 if !res.iter().any(|m| m.name == module.name) {
                     res.push(module);

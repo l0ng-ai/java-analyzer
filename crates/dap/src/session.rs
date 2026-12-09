@@ -112,9 +112,56 @@ struct ExceptionStop {
 #[derive(Debug, Clone, Copy)]
 struct ActiveStep {
     request: i32,
+    thread: u64,
     depth: StepDepth,
     /// 本次单步停在合成方法里时是否继续单步（单步起点本身在合成方法里时为假）
     skip_synthetics: bool,
+    /// 用户发起单步的位置。只在求值用掉计数后要重新安装单步时才记：设了单步过滤、是平台线程，
+    /// 而且这次停下后客户端问过调用栈（位置取自那次的结果，单步时不另外发命令）
+    origin: Option<StepOrigin>,
+    /// 求值调用方法时，被调用的方法里的单步事件用掉了这个请求的计数
+    consumed: bool,
+    /// 计数被求值用掉后重新安装过：起点已经不是用户发起单步的位置
+    rearmed: bool,
+}
+
+/// 用户发起单步的位置：栈深和栈顶帧的位置。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StepOrigin {
+    frames: usize,
+    class: u64,
+    method: u64,
+    index: u64,
+}
+
+impl StepOrigin {
+    pub(crate) fn new(frames: &[(u64, Location)]) -> Option<StepOrigin> {
+        let (_, top) = frames.first()?;
+        Some(StepOrigin {
+            frames: frames.len(),
+            class: top.class,
+            method: top.method,
+            index: top.index,
+        })
+    }
+
+    /// 重新安装的单步回到了发起单步的那一行，而且还在同一次调用里（被过滤的方法返回了）。
+    /// 重新进入同一个方法（比如上一次调用抛了异常）会停在方法的第一个位置，那是该停的地方。
+    fn resumed_at(&self, vm: &Vm, thread: u64, location: &Location) -> bool {
+        if (location.class, location.method) != (self.class, self.method) {
+            return false;
+        }
+        let Ok(table) = vm.known_line_table(location.class, location.method) else {
+            return false;
+        };
+        let line = table.line_of(location.index);
+        line.is_some()
+            && line == table.line_of(self.index)
+            && table.lines.iter().any(|(code, _)| *code < location.index)
+            && vm
+                .frame_count(thread)
+                .is_ok_and(|frames| frames == self.frames)
+    }
 }
 
 pub struct Session {
@@ -153,6 +200,8 @@ pub struct Session {
     step_request: Option<ActiveStep>,
     threads: ThreadIds,
     pub(crate) frames: HashMap<i64, FrameRef>,
+    /// 停下后客户端问过调用栈的线程：栈深和栈顶帧的位置
+    pub(crate) stacks: HashMap<u64, StepOrigin>,
     pub(crate) vars: HashMap<i64, VarRef>,
     next_handle: i64,
     /// 因为停下（事件或 pause）而挂起全部线程的次数；继续运行时要恢复同样多次
@@ -204,6 +253,7 @@ impl Session {
             step_request: None,
             threads: ThreadIds::default(),
             frames: HashMap::new(),
+            stacks: HashMap::new(),
             vars: HashMap::new(),
             next_handle: 0,
             suspends: 0,
@@ -723,7 +773,7 @@ impl Session {
     pub(crate) fn handle_event_set(&mut self, vm: &Rc<Vm>, set: EventSet) {
         let mut stop: Option<Stop> = None;
         let mut hold = false;
-        let mut continue_step: Option<(u64, StepDepth)> = None;
+        let mut continue_step: Option<ActiveStep> = None;
         // 换掉的过滤器请求或选项请求发出的异常事件：(线程, 异常对象, 是否被捕获, 命中的断点)；
         // 过滤器的优先，不看事件在事件集里的顺序
         let mut retired: Option<(u64, u64, bool, Vec<i64>)> = None;
@@ -740,6 +790,14 @@ impl Session {
                     Event::Breakpoint { .. } | Event::SingleStep { .. } | Event::Exception { .. }
                 )
             {
+                // 被调用的方法不在过滤的类里时，它的单步事件会用掉单步请求的计数：记下，调用结束后重新安装
+                if let (Event::SingleStep { request, .. }, Some(active)) =
+                    (event, &mut self.step_request)
+                {
+                    if active.request == *request && active.origin.is_some() {
+                        active.consumed = true;
+                    }
+                }
                 continue;
             }
             match event {
@@ -792,7 +850,20 @@ impl Session {
                     if let Some(active) = self.step_request {
                         if active.request == *request {
                             if active.skip_synthetics && is_synthetic_method(vm, location) {
-                                continue_step = Some((*thread, active.depth));
+                                // 从合成方法里接着走的单步和没有求值时一样，回到起点那一行照常停下
+                                continue_step = Some(ActiveStep {
+                                    skip_synthetics: true,
+                                    rearmed: false,
+                                    ..active
+                                });
+                            } else if active.rearmed
+                                && active
+                                    .origin
+                                    .is_some_and(|origin| origin.resumed_at(vm, *thread, location))
+                            {
+                                // 重新安装的单步是从被过滤的方法里开始的，返回发起单步的那一行算新位置；
+                                // 用户的那次单步不会停在这里，接着走
+                                continue_step = Some(active);
                             } else {
                                 merge(
                                     &mut stop,
@@ -860,12 +931,31 @@ impl Session {
             }
         }
 
+        // 求值时嵌套处理的事件只做记号，最外层这组事件处理完再决定，只在这时决定一次
+        let consumed = self.invoking.is_none()
+            && self
+                .step_request
+                .as_mut()
+                .is_some_and(|active| std::mem::take(&mut active.consumed));
         if stop.is_none() && !hold {
-            if let Some((thread, depth)) = continue_step {
+            // 求值用掉了计数、这组事件又不停下：把同一个单步重新装上
+            let mut after_evaluation = false;
+            if let (None, true, Some(active)) = (continue_step, consumed, self.step_request) {
+                continue_step = Some(ActiveStep {
+                    rearmed: true,
+                    ..active
+                });
+                after_evaluation = true;
+            }
+            if let Some(step) = continue_step {
+                let thread = step.thread;
                 // 用同样的深度重新单步：Into 继续进入桥接方法的目标，Over / Out 沿返回路径离开合成方法
-                if let Err(err) = self.install_step_request(vm, thread, depth, true) {
-                    tracing::debug!("跳过合成方法继续单步失败: {err:#}");
-                    if !vm.connection().is_closed()
+                if let Err(err) = self.install_step_request(vm, step) {
+                    tracing::debug!("重新安装单步请求失败: {err:#}");
+                    if after_evaluation {
+                        // 求值之后没装上：不报停止，留着用掉了计数的那次单步，和原来一样接着运行
+                        self.step_request = Some(step);
+                    } else if !vm.connection().is_closed()
                         && !jdwp::is_error(&err, jdwp::error_code::VM_DEAD)
                     {
                         stop = Some(Stop {
@@ -972,6 +1062,13 @@ impl Session {
         self.out.event("stopped", body);
     }
 
+    /// 求值的调用没有返回（超时又没能中止，或者连接断了）：线程不在原来的位置，不重新安装单步
+    pub(crate) fn forget_consumed_step(&mut self) {
+        if let Some(active) = &mut self.step_request {
+            active.consumed = false;
+        }
+    }
+
     fn clear_step_request(&mut self) {
         if let Some(active) = self.step_request.take() {
             if let Some(vm) = &self.vm {
@@ -982,6 +1079,7 @@ impl Session {
 
     pub(crate) fn invalidate_handles(&mut self) {
         self.frames.clear();
+        self.stacks.clear();
         self.vars.clear();
         self.loaded_names = None;
     }
@@ -1022,20 +1120,15 @@ impl Session {
         Ok(json!({ "allThreadsContinued": true }))
     }
 
-    fn install_step_request(
-        &mut self,
-        vm: &Vm,
-        thread: u64,
-        depth: StepDepth,
-        skip_synthetics: bool,
-    ) -> anyhow::Result<()> {
+    /// 安装单步请求，换掉已有的。`step` 里的请求号和计数是否用掉由这里填
+    fn install_step_request(&mut self, vm: &Vm, step: ActiveStep) -> anyhow::Result<()> {
         self.clear_step_request();
-        let modifiers = step_modifiers(thread, depth, &self.step_filters.step_filters);
+        let modifiers = step_modifiers(step.thread, step.depth, &self.step_filters.step_filters);
         let request = vm.set_event(event_kind::SINGLE_STEP, suspend_policy::ALL, &modifiers)?;
         self.step_request = Some(ActiveStep {
             request,
-            depth,
-            skip_synthetics,
+            consumed: false,
+            ..step
         });
         Ok(())
     }
@@ -1050,7 +1143,28 @@ impl Session {
                 .ok()
                 .and_then(|frames| frames.into_iter().next())
                 .is_some_and(|(_, location)| is_synthetic_method(&vm, &location));
-        self.install_step_request(&vm, thread, depth, skip_synthetics)?;
+        // 求值用掉计数后重新安装单步：只在设了单步过滤时、只对平台线程这样做，虚拟线程和原来一样，
+        // 判断不出来时也不装。起点用客户端问调用栈时取到的，没问过就不记，也和原来一样
+        let origin = self
+            .stacks
+            .get(&thread)
+            .copied()
+            .filter(|_| {
+                self.step_filters.skip_synthetics || !self.step_filters.step_filters.is_empty()
+            })
+            .filter(|_| matches!(vm.thread_is_virtual(thread), Ok(false)));
+        self.install_step_request(
+            &vm,
+            ActiveStep {
+                request: 0,
+                thread,
+                depth,
+                skip_synthetics,
+                origin,
+                consumed: false,
+                rearmed: false,
+            },
+        )?;
         self.resume_all()?;
         Ok(Value::Null)
     }
@@ -1120,6 +1234,9 @@ impl Session {
             Err(err) => return Err(err),
         };
         let total = frames.len();
+        if let Some(stack) = StepOrigin::new(&frames) {
+            self.stacks.insert(thread, stack);
+        }
         let start = args.get("startFrame").and_then(Value::as_u64).unwrap_or(0) as usize;
         let levels = args
             .get("levels")

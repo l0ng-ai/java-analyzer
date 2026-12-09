@@ -9,7 +9,7 @@
 //! 结构时，结论标记为"不确定"，此时不报告缺少 `return`。
 
 use base_db::Db;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     SmolStr, SyntaxKind, SyntaxNode, TextRange,
@@ -21,14 +21,151 @@ struct Flow<'a> {
     out: &'a mut Vec<Diagnostic>,
     /// 遇到了不精确建模的结构
     uncertain: bool,
+    /// 已知取值的布尔常量表达式（见 [`BoolConstants`]）
+    constants: &'a BoolConstants,
 }
 
-fn is_true_literal(expr: Option<ast::Expr>) -> bool {
+/// 值为布尔的常量表达式：`NAME_REF` 的范围 -> 值（`static final boolean` 字段等）。
+pub(crate) type BoolConstants = FxHashMap<TextRange, bool>;
+
+/// 视图里各个体解析到的布尔常量字段。
+pub(crate) fn view_bool_constants(view: &View<'_>) -> BoolConstants {
+    let mut constants = BoolConstants::default();
+    for body in &view.bodies {
+        let result = body.result(view);
+        for (range, resolution) in result.resolutions() {
+            let hir::Resolution::Field(field) = resolution else {
+                continue;
+            };
+            if !hir::field_flags(view.db, *field)
+                .is_some_and(|flags| flags.is_static() && flags.contains(hir::Modifiers::FINAL))
+            {
+                continue;
+            }
+            if let Some(hir::Constant::Bool(value)) = hir::field_constant(view.db, *field) {
+                constants.insert(range, value);
+            }
+        }
+    }
+    constants
+}
+
+/// 保守的布尔常量求值：只在能确定时返回 `Some`。
+///
+/// 支持 `true` / `false` 字面量、值为布尔的常量字段引用、`!`、两边的常量都已知的
+/// `&&` / `||`、两边是同一种常量写法的 `==` / `!=`（`1 == 1`、`FLAG == FLAG`）和括号。
+/// 其它表达式一律当作不确定。
+fn constant_bool(expr: Option<ast::Expr>, constants: &BoolConstants) -> Option<bool> {
+    let expr = strip_parens(expr?);
     match expr {
-        Some(ast::Expr::Literal(literal)) => literal.kind() == Some(SyntaxKind::TRUE_KW),
-        Some(ast::Expr::ParenExpr(paren)) => is_true_literal(paren.expr()),
+        ast::Expr::Literal(literal) => match literal.kind()? {
+            SyntaxKind::TRUE_KW => Some(true),
+            SyntaxKind::FALSE_KW => Some(false),
+            _ => None,
+        },
+        ast::Expr::NameExpr(name) => name
+            .name_ref()
+            .and_then(|name| constants.get(&name.syntax().text_range()).copied()),
+        ast::Expr::FieldAccess(access) => access
+            .name_ref()
+            .and_then(|name| constants.get(&name.syntax().text_range()).copied()),
+        ast::Expr::UnaryExpr(unary) => match unary.op_token()?.kind() {
+            SyntaxKind::BANG => Some(!constant_bool(unary.operand(), constants)?),
+            _ => None,
+        },
+        ast::Expr::BinaryExpr(binary) => {
+            let op = binary.op_kind()?;
+            match op {
+                SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE => {
+                    let lhs = constant_bool(binary.lhs(), constants)?;
+                    let rhs = constant_bool(binary.rhs(), constants)?;
+                    Some(if op == SyntaxKind::AMP_AMP {
+                        lhs && rhs
+                    } else {
+                        lhs || rhs
+                    })
+                }
+                SyntaxKind::EQ_EQ | SyntaxKind::NEQ => {
+                    let lhs_expr = binary.lhs();
+                    let rhs_expr = binary.rhs();
+                    let equal = if let (Some(lhs), Some(rhs)) = (
+                        constant_bool(lhs_expr.clone(), constants),
+                        constant_bool(rhs_expr.clone(), constants),
+                    ) {
+                        // 两边都是布尔常量：直接比较
+                        lhs == rhs
+                    } else if let (Some(lhs), Some(rhs)) = (
+                        constant_int(lhs_expr.clone()),
+                        constant_int(rhs_expr.clone()),
+                    ) {
+                        // 整数字面量（`1 == 2`）：按值比较
+                        lhs == rhs
+                    } else if same_constant_form(lhs_expr?, rhs_expr?, constants) {
+                        // 非布尔的常量写法（`FLAG == FLAG`）：只在两边相同时认为相等
+                        true
+                    } else {
+                        return None;
+                    };
+                    Some(if op == SyntaxKind::EQ_EQ {
+                        equal
+                    } else {
+                        !equal
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 十进制整数字面量的值（`1_000` 也认）。其它写法不解析。
+fn constant_int(expr: Option<ast::Expr>) -> Option<i64> {
+    let expr = strip_parens(expr?);
+    let ast::Expr::Literal(literal) = expr else {
+        return None;
+    };
+    if literal.kind()? != SyntaxKind::INT_LITERAL {
+        return None;
+    }
+    let text = literal.syntax().text().to_string();
+    let digits: String = text.chars().filter(|c| *c != '_').collect();
+    digits.parse::<i32>().ok().map(i64::from)
+}
+
+/// 两个表达式是不是同一种不会变的常量写法。只认基本字面量和已知的布尔常量，避免把
+/// `NaN == NaN` 之类不成立的比较当成相等。
+fn same_constant_form(lhs: ast::Expr, rhs: ast::Expr, constants: &BoolConstants) -> bool {
+    let lhs = strip_parens(lhs);
+    let rhs = strip_parens(rhs);
+    if lhs.syntax().text() != rhs.syntax().text() {
+        return false;
+    }
+    match lhs {
+        ast::Expr::Literal(literal) => matches!(
+            literal.kind(),
+            Some(
+                SyntaxKind::TRUE_KW
+                    | SyntaxKind::FALSE_KW
+                    | SyntaxKind::INT_LITERAL
+                    | SyntaxKind::LONG_LITERAL
+                    | SyntaxKind::FLOAT_LITERAL
+                    | SyntaxKind::DOUBLE_LITERAL
+                    | SyntaxKind::CHAR_LITERAL
+            )
+        ),
+        ast::Expr::NameExpr(name) => name
+            .name_ref()
+            .is_some_and(|name| constants.contains_key(&name.syntax().text_range())),
+        ast::Expr::FieldAccess(access) => access
+            .name_ref()
+            .is_some_and(|name| constants.contains_key(&name.syntax().text_range())),
         _ => false,
     }
+}
+
+fn is_constant_true(expr: Option<ast::Expr>, constants: &BoolConstants) -> bool {
+    constant_bool(expr, constants) == Some(true)
 }
 
 const LOOPS: &[SyntaxKind] = &[
@@ -83,9 +220,11 @@ fn own_labels(stmt: &SyntaxNode) -> Vec<SmolStr> {
 /// 结构时为 `None`。
 pub(crate) fn block_completes(block: &ast::Block) -> Option<bool> {
     let mut scratch = Vec::new();
+    let constants = BoolConstants::default();
     let mut flow = Flow {
         out: &mut scratch,
         uncertain: false,
+        constants: &constants,
     };
     match flow.block(block) {
         false => Some(false),
@@ -174,7 +313,11 @@ impl Flow<'_> {
 
     /// 块能否正常结束；顺带报告块里第一条不可达的语句。
     fn block(&mut self, block: &ast::Block) -> bool {
-        let mut reachable = true;
+        self.block_entry(block, true)
+    }
+
+    /// 同 [`Self::block`]，但可以指定进入块时是否可达（常量条件为假的循环体不可达）。
+    fn block_entry(&mut self, block: &ast::Block, mut reachable: bool) -> bool {
         for stmt in block.statements() {
             if !reachable {
                 // 局部类声明、空语句跟在后面不算错
@@ -210,6 +353,30 @@ impl Flow<'_> {
         stmt.is_none_or(|s| self.stmt(&s))
     }
 
+    fn opt_unreachable_body(&mut self, body: Option<ast::Stmt>) {
+        if let Some(body) = body {
+            self.unreachable_body(&body);
+        }
+    }
+
+    /// 常量条件为假的循环体不可达（JLS §14.22）：报告体里第一条不可达的语句。
+    fn unreachable_body(&mut self, body: &ast::Stmt) {
+        match body {
+            ast::Stmt::Block(block) => {
+                self.block_entry(block, false);
+            }
+            stmt => {
+                self.out.push(Diagnostic {
+                    range: first_line_range(stmt.syntax()),
+                    message: base_db::tr!("不可达的语句", "Unreachable statement"),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnreachableCode,
+                    unused: true,
+                });
+            }
+        }
+    }
+
     /// 语句能否正常结束。
     fn stmt(&mut self, stmt: &ast::Stmt) -> bool {
         match stmt {
@@ -236,8 +403,12 @@ impl Flow<'_> {
                 let breaks = body
                     .as_ref()
                     .is_some_and(|b| self.jumps_to(b.syntax(), &labels, false, false));
-                self.opt_stmt(body);
-                !is_true_literal(while_stmt.condition()) || breaks
+                if constant_bool(while_stmt.condition(), self.constants) == Some(false) {
+                    self.opt_unreachable_body(body);
+                } else {
+                    self.opt_stmt(body);
+                }
+                !is_constant_true(while_stmt.condition(), self.constants) || breaks
             }
             ast::Stmt::DoWhileStmt(do_while) => {
                 let body = do_while.body();
@@ -250,7 +421,9 @@ impl Flow<'_> {
                     .is_some_and(|b| self.jumps_to(b.syntax(), &labels, true, false));
                 let body_completes = self.opt_stmt(body);
                 let reaches_condition = body_completes || continues;
-                breaks || (reaches_condition && !is_true_literal(do_while.condition()))
+                breaks
+                    || (reaches_condition
+                        && !is_constant_true(do_while.condition(), self.constants))
             }
             ast::Stmt::ForStmt(for_stmt) => {
                 let body = for_stmt.body();
@@ -258,10 +431,14 @@ impl Flow<'_> {
                 let breaks = body
                     .as_ref()
                     .is_some_and(|b| self.jumps_to(b.syntax(), &labels, false, false));
-                self.opt_stmt(body);
+                if constant_bool(for_stmt.condition(), self.constants) == Some(false) {
+                    self.opt_unreachable_body(body);
+                } else {
+                    self.opt_stmt(body);
+                }
                 let endless = match for_stmt.condition() {
                     None => true,
-                    condition => is_true_literal(condition),
+                    condition => is_constant_true(condition, self.constants),
                 };
                 !endless || breaks
             }
@@ -343,7 +520,7 @@ fn first_line_range(node: &SyntaxNode) -> TextRange {
     }
 }
 
-fn check_callable(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+fn check_callable(node: &SyntaxNode, constants: &BoolConstants, out: &mut Vec<Diagnostic>) {
     let (body, needs_value, name_range) = if let Some(method) = ast::MethodDecl::cast(node.clone())
     {
         let returns_value = method
@@ -366,6 +543,7 @@ fn check_callable(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     let mut flow = Flow {
         out,
         uncertain: false,
+        constants,
     };
     let completes = flow.block(&body);
     if completes && needs_value && !flow.uncertain {
@@ -385,7 +563,11 @@ fn check_callable(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
 }
 
 /// 不可达语句与缺少 `return`。调用方要保证文件没有语法错误。
-pub(crate) fn flow_diagnostics(nodes: impl Iterator<Item = SyntaxNode>, out: &mut Vec<Diagnostic>) {
+pub(crate) fn flow_diagnostics(
+    nodes: impl Iterator<Item = SyntaxNode>,
+    constants: &BoolConstants,
+    out: &mut Vec<Diagnostic>,
+) {
     for node in nodes {
         if matches!(
             node.kind(),
@@ -394,7 +576,7 @@ pub(crate) fn flow_diagnostics(nodes: impl Iterator<Item = SyntaxNode>, out: &mu
                 | SyntaxKind::LAMBDA_EXPR
                 | SyntaxKind::INITIALIZER_BLOCK
         ) {
-            check_callable(&node, out);
+            check_callable(&node, constants, out);
         }
     }
 }
@@ -437,6 +619,8 @@ pub(crate) struct DefiniteAssignment<'a> {
     pub(crate) refs: &'a FxHashSet<TextRange>,
     /// 解析到 `static final` 字段的名字引用：`if (FLAG)` 的条件是它时可能是常量
     pub(crate) field_refs: &'a FxHashSet<TextRange>,
+    /// 值为布尔的常量表达式（循环条件、`if` 条件等）
+    pub(crate) bool_constants: &'a BoolConstants,
     pub(crate) assigned: bool,
     /// 只有这些名字引用处的读取才记进 `bad_reads`（`None` 表示 `refs` 里的都算）。别的引用处的
     /// 读取照样让变量算作已赋值
@@ -592,37 +776,51 @@ impl DefiniteAssignment<'_> {
                     self.expr(condition.syntax());
                 }
                 let entry = self.assigned;
-                // `if (FLAG) { x = ...; }`：条件是常量 `true` 时，"条件为假"的路径不存在。
-                // 这里不求常量的值，条件是一个单独的 `static final` 字段时就按可能是常量处理。
-                let maybe_constant = if_stmt.condition().map(strip_parens).is_some_and(|c| {
-                    matches!(c, ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_))
-                        && c.syntax()
-                            .descendants()
-                            .filter(|n| n.kind() == SyntaxKind::NAME_REF)
-                            .last()
-                            .is_some_and(|n| self.field_refs.contains(&n.text_range()))
-                });
-                // 常量 `false` 时 then 分支不可达，里面的读取不算数；常量 `true` 时 else 同理
-                let then_state = {
-                    let state = self.branch(
-                        if_stmt.then_branch().map(|s| s.syntax().clone()),
-                        entry || maybe_constant,
-                    );
-                    state
+                // 常量条件：`if (true)` 的 else 分支、`if (false)` 的 then 分支不可达。
+                // 不能确定条件是不是常量时，条件是一个单独的 `static final` 字段就按可能是
+                // 常量处理（两个分支都从"已赋值"开始），宁可漏报。
+                let constant = constant_bool(if_stmt.condition(), self.bool_constants);
+                let maybe_constant = constant.is_none()
+                    && if_stmt.condition().map(strip_parens).is_some_and(|c| {
+                        matches!(c, ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_))
+                            && c.syntax()
+                                .descendants()
+                                .filter(|n| n.kind() == SyntaxKind::NAME_REF)
+                                .last()
+                                .is_some_and(|n| self.field_refs.contains(&n.text_range()))
+                    });
+                // 不可达的分支按"已赋值"分析：里面的读取不报告，结果也不参与合并
+                let then_entry = if constant == Some(false) {
+                    true
+                } else {
+                    entry || maybe_constant
                 };
+                let then_state = self.branch(
+                    if_stmt.then_branch().map(|s| s.syntax().clone()),
+                    then_entry,
+                );
                 let else_state = match if_stmt.else_branch() {
                     Some(else_branch) => {
-                        self.branch(Some(else_branch.syntax().clone()), entry || maybe_constant)
+                        let else_entry = if constant == Some(true) {
+                            true
+                        } else {
+                            entry || maybe_constant
+                        };
+                        self.branch(Some(else_branch.syntax().clone()), else_entry)
                     }
                     None => entry || maybe_constant,
                 };
-                self.assigned = then_state && else_state;
+                self.assigned = match constant {
+                    Some(true) => then_state,
+                    Some(false) => else_state,
+                    None => then_state && else_state,
+                };
             }
             SyntaxKind::WHILE_STMT => {
                 let Some(while_stmt) = ast::WhileStmt::cast(node.clone()) else {
                     return;
                 };
-                let endless = is_true_literal(while_stmt.condition());
+                let endless = is_constant_true(while_stmt.condition(), self.bool_constants);
                 if let Some(condition) = while_stmt.condition() {
                     self.expr(condition.syntax());
                 }
@@ -651,7 +849,7 @@ impl DefiniteAssignment<'_> {
                 }
                 let endless = match for_stmt.condition() {
                     None => true,
-                    condition => is_true_literal(condition),
+                    condition => is_constant_true(condition, self.bool_constants),
                 };
                 if let Some(condition) = for_stmt.condition() {
                     self.expr(condition.syntax());
@@ -821,15 +1019,22 @@ fn uninitialized_reads(
     result: &hir::InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let field_refs: FxHashSet<TextRange> = result
-        .resolutions()
-        .filter(|(_, resolution)| match resolution {
-            hir::Resolution::Field(field) => hir::field_flags(db, *field)
-                .is_some_and(|flags| flags.is_static() && flags.contains(hir::Modifiers::FINAL)),
-            _ => false,
-        })
-        .map(|(range, _)| range)
-        .collect();
+    let mut field_refs = FxHashSet::default();
+    let mut bool_constants = BoolConstants::default();
+    for (range, resolution) in result.resolutions() {
+        let hir::Resolution::Field(field) = resolution else {
+            continue;
+        };
+        if !hir::field_flags(db, *field)
+            .is_some_and(|flags| flags.is_static() && flags.contains(hir::Modifiers::FINAL))
+        {
+            continue;
+        }
+        field_refs.insert(range);
+        if let Some(hir::Constant::Bool(value)) = hir::field_constant(db, *field) {
+            bool_constants.insert(range, value);
+        }
+    }
     for (idx, local) in result.locals().iter().enumerate() {
         if local.kind != hir::LocalKind::Local
             || !body.text_range().contains_range(local.decl_range)
@@ -870,6 +1075,7 @@ fn uninitialized_reads(
         let mut analysis = DefiniteAssignment {
             refs: &refs,
             field_refs: &field_refs,
+            bool_constants: &bool_constants,
             assigned: false,
             reportable: None,
             bad_reads: Vec::new(),
@@ -1041,7 +1247,11 @@ mod tests {
         let parse = ast::CompilationUnit::parse(text);
         assert!(parse.errors().is_empty(), "{:?}", parse.errors());
         let mut out = Vec::new();
-        flow_diagnostics(parse.syntax_node().descendants(), &mut out);
+        flow_diagnostics(
+            parse.syntax_node().descendants(),
+            &BoolConstants::default(),
+            &mut out,
+        );
         out.into_iter()
             .map(|d| {
                 (
@@ -1141,5 +1351,82 @@ mod tests {
     fn void_methods_and_lambdas_need_no_return() {
         let ok = flow("class A { void f() { Runnable r = () -> { g(); }; r.run(); } void g() {} A() { g(); } }");
         assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
+    fn constant_false_loop_body_is_unreachable() {
+        let diags = flow("class A { void f() { while (false) { g(); } } void g() {} }");
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "g();".to_owned())]
+        );
+
+        let diags = flow("class A { void f() { for (; false; ) { g(); } } void g() {} }");
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "g();".to_owned())]
+        );
+
+        // 条件不是常量：循环体照常分析
+        let ok = flow(
+            "class A { void f(boolean c) { while (c) { g(); } for (; c; ) { g(); } } void g() {} }",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        // 短路的一边是常量、另一边不是：不是常量表达式，javac 也不报
+        let ok = flow(
+            "class A { boolean h() { return true; } void f() { while (false && h()) { g(); } } void g() {} }",
+        );
+        assert!(ok.is_empty(), "and: {ok:?}");
+        let ok = flow(
+            "class A { boolean h() { return true; } void f() { while (true || h()) { g(); } } void g() {} }",
+        );
+        assert!(ok.is_empty(), "or: {ok:?}");
+
+        // `if (false)` 是 JLS 特意允许的，`do-while` 的体至少执行一次
+        let ok = flow(
+            "class A { void f() { if (false) { g(); } do { g(); } while (false); } void g() {} }",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
+    fn constant_bool_is_conservative() {
+        let condition = |text: &str| {
+            let source = format!(
+                "class A {{ static final boolean FLAG = true; static final boolean OFF = false; \
+                 void f(boolean b) {{ if ({text}) {{}} }} }}"
+            );
+            let parse = ast::CompilationUnit::parse(&source);
+            let root = parse.syntax_node();
+            let mut constants = BoolConstants::default();
+            for name in root.descendants().filter_map(ast::NameRef::cast) {
+                match name.text().as_str() {
+                    "FLAG" => {
+                        constants.insert(name.syntax().text_range(), true);
+                    }
+                    "OFF" => {
+                        constants.insert(name.syntax().text_range(), false);
+                    }
+                    _ => {}
+                }
+            }
+            let if_stmt = root.descendants().find_map(ast::IfStmt::cast).unwrap();
+            constant_bool(if_stmt.condition(), &constants)
+        };
+        assert_eq!(condition("true"), Some(true));
+        assert_eq!(condition("false"), Some(false));
+        assert_eq!(condition("FLAG"), Some(true));
+        assert_eq!(condition("OFF"), Some(false));
+        assert_eq!(condition("!OFF"), Some(true));
+        assert_eq!(condition("FLAG && true"), Some(true));
+        assert_eq!(condition("OFF || false"), Some(false));
+        assert_eq!(condition("1 == 1"), Some(true));
+        assert_eq!(condition("1 != 1"), Some(false));
+        // 拿不准的一律当作不确定
+        assert_eq!(condition("b"), None);
+        assert_eq!(condition("b && true"), None);
+        assert_eq!(condition("1 == 2"), Some(false));
+        assert_eq!(condition("!b"), None);
     }
 }

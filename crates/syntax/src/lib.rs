@@ -673,6 +673,43 @@ class A {
         assert!(declared, "注释里的转义换行之后应当出现 `int x = 1;` 声明");
     }
 
+    /// JLS 3.3：AST 的名字访问器返回翻译后的语义名字，声明和引用因此同名。
+    #[test]
+    fn escaped_identifier_names_are_translated() {
+        let text = r#"
+class A {
+    int \u0061bc = 1;
+    void \u0066oo() {}
+    int run() {
+        int plain = 2;
+        \u0066oo();
+        return abc + \u0070lain;
+    }
+}
+"#;
+        let node = check_ok(text);
+        let names: Vec<String> = node
+            .descendants()
+            .filter_map(ast::Name::cast)
+            .map(|n| n.text().to_string())
+            .collect();
+        let refs: Vec<String> = node
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .map(|n| n.text().to_string())
+            .collect();
+        for expected in ["abc", "foo", "plain"] {
+            assert!(
+                names.iter().chain(&refs).any(|n| n.as_str() == expected),
+                "缺少 `{expected}`：{names:?} {refs:?}"
+            );
+        }
+        assert!(
+            !names.iter().chain(&refs).any(|n| n.contains('\\')),
+            "名字里不应残留转义：{names:?} {refs:?}"
+        );
+    }
+
     /// JLS 14.14.2：增强 `for` 的头部是 `LocalVariableDeclaration`，变量是
     /// `VariableDeclaratorId`（`Identifier [Dims]`），所以名字后可以带数组括号
     /// （JLS 10.2）。四种拼写 javac 都能编译，不应有语法错误。

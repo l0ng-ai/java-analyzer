@@ -20,9 +20,21 @@ struct Level {
     module: Option<String>,
 }
 
+impl Level {
+    /// 预览特性是否可用：javac 要求开启预览，并且语言级别等于 JDK 版本。
+    fn preview_enabled(&self) -> bool {
+        self.preview && Some(self.level) == self.jdk
+    }
+}
+
 /// 文件所在模块的语言级别（没配置时用 JDK 的版本）。
 pub fn language_level(db: &dyn Db, file: SourceFile) -> Option<u32> {
     level_of(db, file).map(|l| l.level)
+}
+
+/// 基本类型模式（模式、`instanceof` 和 switch 里的基本类型）是否可用。
+pub(crate) fn primitive_patterns_enabled(db: &dyn Db, file: SourceFile) -> bool {
+    level_of(db, file).is_some_and(|level| level.preview_enabled())
 }
 
 fn level_of(db: &dyn Db, file: SourceFile) -> Option<Level> {
@@ -236,7 +248,7 @@ impl Checker<'_> {
                 ),
             },
             None => {
-                if current.preview && Some(level) == current.jdk {
+                if current.preview_enabled() {
                     return;
                 }
                 base_db::tr!(
@@ -514,5 +526,25 @@ pub(crate) fn feature_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_requires_matching_jdk_level() {
+        let level = |level, preview, jdk| Level {
+            level,
+            preview,
+            jdk,
+            module: None,
+        };
+        assert!(level(24, true, Some(24)).preview_enabled());
+        // javac 只在语言级别等于 JDK 版本时接受预览特性
+        assert!(!level(25, true, Some(24)).preview_enabled());
+        assert!(!level(24, false, Some(24)).preview_enabled());
+        assert!(!level(24, true, None).preview_enabled());
     }
 }

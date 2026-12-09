@@ -1000,8 +1000,60 @@ fn matching_clients(db: &dyn Db, servers: &[&Endpoint]) -> Vec<Endpoint> {
     res
 }
 
+/// 文件里的端点只来自它自己的映射（`file_endpoints`）和它里面契约相关类型的方法（`file_shapes`，
+/// 见 `contract_endpoints`）。这里是这些方法的名字和映射字符串所在的范围：每个方法一个名字的范围，
+/// 有映射字符串时再加一个从第一个到最后一个字符串的范围。
+#[salsa::tracked]
+fn endpoint_ranges(db: &dyn Db, file: SourceFile) -> Arc<Vec<TextRange>> {
+    let mut ranges = Vec::new();
+    let mut push = |focus: TextRange, literals: &[TextRange]| {
+        ranges.push(focus);
+        let start = literals.iter().map(|r| r.start()).min();
+        let end = literals.iter().map(|r| r.end()).max();
+        if let (Some(start), Some(end)) = (start, end) {
+            ranges.push(TextRange::new(start, end));
+        }
+    };
+    // 同一个方法的端点（每个 HTTP 方法、前缀、路径各一个）挨在一起，范围和字面量都相同
+    let mut last = None;
+    for e in file_endpoints(db, file).iter() {
+        if last.replace(e.focus_range) != Some(e.focus_range) {
+            push(e.focus_range, &e.literals);
+        }
+    }
+    // 只收 `contract_endpoints` 可能放端点的位置：契约里带映射的方法（客户端端点，连同映射字符串）
+    // 和实现类里不带映射的方法名；Feign 接口的端点都在契约文件里
+    for shape in file_shapes(db, file).iter() {
+        for m in &shape.methods {
+            match shape.role {
+                Role::Contract if !m.verbs.is_empty() => push(m.focus_range, &m.literals),
+                Role::Implementation if m.verbs.is_empty() => push(m.focus_range, &[]),
+                _ => {}
+            }
+        }
+    }
+    Arc::new(ranges)
+}
+
+/// 文件的端点范围里有没有 `hit` 的。没有时不必算整个工作区的端点：第一次在普通方法上悬停或
+/// 跳转不再解析工作区的所有文件。`workspace_endpoints` 只看工作区文件，库源码直接跳过；这个检查
+/// 不放进 `endpoint_ranges`，增删文件时各文件的范围不用重算。
+fn may_have_endpoint(db: &dyn Db, file: SourceFile, hit: impl Fn(TextRange) -> bool) -> bool {
+    let in_workspace = matches!(
+        workspace(db)
+            .files(db)
+            .get(file.file_id(db))
+            .map(|entry| entry.kind),
+        Some(FileKind::Workspace { .. })
+    );
+    in_workspace && endpoint_ranges(db, file).iter().any(|range| hit(*range))
+}
+
 /// 文件里光标所在的端点（方法名上或映射注解的字符串里）。
 fn endpoints_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Vec<Endpoint> {
+    if !may_have_endpoint(db, file, |range| range.contains_inclusive(offset)) {
+        return Vec::new();
+    }
     let file_id = file.file_id(db);
     // 契约接口里的方法上可能有推出来的客户端端点：从整个工作区的端点里找
     workspace_endpoints(db)
@@ -1019,6 +1071,9 @@ fn endpoints_of_method(db: &dyn Db, def: &Definition) -> Vec<Endpoint> {
     let Some(source) = def.source(db) else {
         return Vec::new();
     };
+    if !may_have_endpoint(db, source.file, |range| range == source.focus_range) {
+        return Vec::new();
+    }
     let file_id = source.file.file_id(db);
     workspace_endpoints(db)
         .iter()
@@ -1132,6 +1187,252 @@ pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
 mod tests {
     use super::{attribute_strings, join_path, match_score, segments, url_path};
     use syntax::ast::{self, AstNode};
+
+    /// 光标所在文件里没有端点相关的方法时，悬停和跳转不计算整个工作区的端点；
+    /// 控制器方法上照样算，悬停仍列出路由。
+    #[test]
+    fn plain_methods_skip_workspace_endpoints() {
+        use crate::{hover, navigation, FilePosition};
+        let text = r#"
+//- /p/Api.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+@RestController class Api { @GetMapping("/x") String x() { return ""; } }
+//- /p/Plain.java
+package p;
+class Plain {
+    void helper() {}
+    void use() { hel$0per(); }
+}
+"#;
+        let fx = test_fixture::fixture(text);
+        let (_, file_id, offset) = fx.position();
+        let position = FilePosition { file_id, offset };
+        let (found, executions) =
+            ide_db::record_executions(&fx.db, || hover::hover(&fx.db, position));
+        assert!(found.is_some());
+        assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
+        let (found, executions) =
+            ide_db::record_executions(&fx.db, || navigation::goto_definition(&fx.db, position));
+        assert!(found.is_some());
+        assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
+
+        let fx =
+            test_fixture::fixture(&text.replace("$0", "").replace("String x()", "String $0x()"));
+        let (_, file_id, offset) = fx.position();
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, FilePosition { file_id, offset })
+        });
+        let docs = found.unwrap().info.docs.unwrap_or_default();
+        assert!(docs.contains("GET /x"), "{docs}");
+        assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
+    }
+
+    /// 文件里第一个 `name` 的位置。
+    fn at(fx: &test_fixture::Fixture, path: &str, name: &str) -> crate::FilePosition {
+        let file = fx.file_by_path(path);
+        let offset = file.source.text(&fx.db).find(name).unwrap();
+        crate::FilePosition {
+            file_id: file.file_id,
+            offset: (offset as u32).into(),
+        }
+    }
+
+    /// 编辑之后闸门跟着文件变：改了的路由、新加的映射都照样查得到。
+    #[test]
+    fn gate_follows_edits() {
+        use crate::hover;
+        use base_db::salsa::Setter;
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /p/Api.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+@RestController class Api { @GetMapping("/x") String route() { return ""; } }
+//- /p/A.java
+package p;
+class A { void alpha() {} }
+"#,
+        );
+        let docs = |fx: &test_fixture::Fixture, path: &str, name: &str| {
+            hover::hover(&fx.db, at(fx, path, name))
+                .and_then(|found| found.info.docs)
+                .unwrap_or_default()
+        };
+        assert!(docs(&fx, "/p/Api.java", "route").contains("GET /x"));
+        assert!(!docs(&fx, "/p/A.java", "alpha").contains("GET"));
+
+        let api = fx.file_by_path("/p/Api.java").source;
+        let edited: std::sync::Arc<str> = api.text(&fx.db).replace("/x", "/y").into();
+        api.set_text(&mut fx.db).to(edited);
+        let a = fx.file_by_path("/p/A.java").source;
+        let edited: std::sync::Arc<str> = a
+            .text(&fx.db)
+            .replace("class A {", "@RestController class A { @GetMapping(\"/a\")")
+            .into();
+        a.set_text(&mut fx.db).to(edited);
+
+        let route = docs(&fx, "/p/Api.java", "route");
+        assert!(route.contains("GET /y") && !route.contains("/x"), "{route}");
+        let alpha = docs(&fx, "/p/A.java", "alpha");
+        assert!(alpha.contains("GET /a"), "{alpha}");
+    }
+
+    /// 编辑一个文件后，别的文件里的普通方法上悬停不重新解析任何文件；编辑过的文件只重算它自己。
+    #[test]
+    fn edit_rechecks_only_the_edited_file() {
+        use crate::hover;
+        use base_db::salsa::Setter;
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /p/Api.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+@RestController class Api { @GetMapping("/x") String route() { return ""; } }
+//- /p/A.java
+package p;
+class A { void alpha() {} }
+//- /p/B.java
+package p;
+class B { void beta() {} }
+"#,
+        );
+        for (path, name) in [("/p/A.java", "alpha"), ("/p/B.java", "beta")] {
+            hover::hover(&fx.db, at(&fx, path, name));
+        }
+        let a = fx.file_by_path("/p/A.java").source;
+        let edited: std::sync::Arc<str> = a.text(&fx.db).replace("{}", "{ int i = 0; }").into();
+        a.set_text(&mut fx.db).to(edited);
+
+        let (_, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, at(&fx, "/p/B.java", "beta"))
+        });
+        assert_eq!(executions.count("file_shapes"), 0, "{executions:?}");
+        assert_eq!(executions.count("file_endpoints"), 0, "{executions:?}");
+        assert_eq!(executions.count("endpoint_ranges"), 0, "{executions:?}");
+        let (_, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, at(&fx, "/p/A.java", "alpha"))
+        });
+        assert_eq!(executions.count("file_shapes"), 1, "{executions:?}");
+        assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
+        let (found, _) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, at(&fx, "/p/Api.java", "route"))
+        });
+        let docs = found.unwrap().info.docs.unwrap_or_default();
+        assert!(docs.contains("GET /x"), "{docs}");
+    }
+
+    /// 闸门只是提前返回：每个位置上找到的端点、每个方法的端点都和直接查整个工作区的一样。
+    #[test]
+    fn gate_keeps_every_endpoint() {
+        use super::{endpoints_at, may_have_endpoint, workspace_endpoints};
+        let fx = test_fixture::fixture(
+            r#"
+//- /web/Annotations.java
+package web;
+@interface RequestMapping { String[] value() default {}; String[] path() default {}; RequestMethod[] method() default {}; }
+enum RequestMethod { GET, POST }
+@interface GetMapping { String[] value() default {}; String[] path() default {}; }
+@interface PostMapping { String[] value() default {}; }
+@interface RestController {}
+@interface FeignClient { String value() default ""; String name() default ""; String url() default ""; String path() default ""; }
+@interface HttpExchange { String value() default ""; }
+@interface GetExchange { String value() default ""; }
+@interface Path { String value(); }
+@interface GET {}
+//- /web/UserApi.java
+package web;
+@RequestMapping("/api/users")
+public interface UserApi {
+    @GetMapping("/{id}") String get(long id);
+    @PostMapping String create(String body);
+    @RequestMapping(value = "/search", method = {RequestMethod.GET, RequestMethod.POST}) String search(String q);
+    String unmapped();
+}
+//- /web/ResourceApi.java
+package web;
+@Path("/res")
+public interface ResourceApi { @GET @Path("/one") String one(); }
+//- /web/UserController.java
+package web;
+@RestController
+public class UserController implements UserApi, ResourceApi {
+    public String get(long id) { return ""; }
+    public String create(String body) { return body; }
+    public String search(String q) { return q; }
+    public String unmapped() { return ""; }
+    public String one() { return ""; }
+    public String helper() { return ""; }
+    @GetMapping("/own" + "/path") public String own() { return ""; }
+}
+//- /web/AbstractController.java
+package web;
+public abstract class AbstractController implements UserApi { public String get(long id) { return ""; } }
+//- /web/UserClient.java
+package web;
+@FeignClient(name = "users", url = "http://host/base", path = "/v1")
+public interface UserClient extends UserApi {}
+//- /web/UserClientFallback.java
+package web;
+class UserClientFallback implements UserClient { public String get(long id) { return ""; } }
+//- /web/DirectClient.java
+package web;
+@FeignClient("direct")
+public interface DirectClient { @GetMapping({"/a", "/b"}) String direct(); }
+//- /web/Exchange.java
+package web;
+@HttpExchange("/ex")
+public interface Exchange { @GetExchange("/get") String fetch(); }
+//- /web/Jaxrs.java
+package web;
+@Path("/jax")
+public class Jaxrs { @GET @Path("/用户/{id}") public String user() { return ""; } }
+//- /web/Outer.java
+package web;
+public class Outer {
+    @RestController static class Inner { @PostMapping("/inner") public void post() {} }
+    interface Nested { @GetMapping("/nested") String nested(); }
+    static class NestedImpl implements Nested { public String nested() { return ""; } }
+}
+//- /web/Broken.java
+package web;
+@RestController
+public class Broken extends Base {
+    @GetMapping("/broken") public String broken( { return ""; }
+    public String get(long id) { return ""
+"#,
+        );
+        let db = &fx.db;
+        let all = workspace_endpoints(db);
+        assert!(all.len() > 15, "{all:?}");
+        for file in &fx.files {
+            let len = file.source.text(db).len() as u32;
+            for offset in 0..=len {
+                let offset = offset.into();
+                let ungated: Vec<_> = all
+                    .iter()
+                    .filter(|e| e.file_id == file.file_id && e.contains(offset))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    endpoints_at(db, file.source, offset),
+                    ungated,
+                    "{} {offset:?}",
+                    file.path
+                );
+            }
+        }
+        for e in all.iter() {
+            let file = fx.files.iter().find(|f| f.file_id == e.file_id).unwrap();
+            assert!(
+                may_have_endpoint(db, file.source, |range| range == e.focus_range),
+                "{e:?}"
+            );
+        }
+    }
 
     fn values(arg: &str) -> Vec<String> {
         let source = format!("@A({arg}) class C {{}}");

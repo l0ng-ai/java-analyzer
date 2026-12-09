@@ -606,7 +606,7 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
         }
     } else if gradle::is_gradle_root(root) {
         build_files.extend(gradle::build_files(root));
-        match gradle::import(root, options.gradle_allow_run) {
+        match gradle::import(root, options.gradle_allow_run, jdk.as_ref()) {
             Some(import) if !import.modules.is_empty() => {
                 messages.extend(import.messages);
                 unresolved = import.unresolved;
@@ -1885,5 +1885,30 @@ mod tests {
             module_deps(graph, "core"),
             ["api", "com.google.code.gson:gson:2.11.0"]
         );
+    }
+
+    /// 工作区根目录下没有构建文件、`settings.gradle` 和 wrapper 在子目录里：子目录就是 Gradle 工程的根
+    #[test]
+    fn gradle_root_in_a_subdirectory_is_discovered() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-subdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in [
+            ("server/settings.gradle", "include 'api', 'core'\n"),
+            ("server/build.gradle", ""),
+            ("server/api/build.gradle", ""),
+            (
+                "server/gradle/wrapper/gradle-wrapper.properties",
+                "distributionUrl=https\\://services.gradle.org/distributions/gradle-4.10.2-bin.zip\n",
+            ),
+            ("docs/readme.txt", ""),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut roots = Vec::new();
+        discover_build_roots(&dir, 4, &mut roots);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(roots, [dir.join("server")]);
     }
 }

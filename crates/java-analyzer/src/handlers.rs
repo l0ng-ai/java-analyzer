@@ -1697,9 +1697,18 @@ pub fn class_file(
     params: lsp_ext::ClassFileParams,
 ) -> anyhow::Result<Option<lsp_ext::ClassFileResult>> {
     let archive = params.archive.as_deref().map(archive_path).transpose()?;
+    // `archive` 本身就是一个 class 文件：类名从文件里读
+    let class_file_archive = archive
+        .as_deref()
+        .filter(|_| params.entry.is_none() && params.binary_name.is_none())
+        .and_then(|archive| class_file_on_disk(archive, None));
     let binary_name = match (&params.binary_name, &params.entry) {
         (Some(name), _) => normalize_binary_name(name),
         (None, Some(entry)) => entry_binary_name(archive.as_deref(), entry),
+        (None, None) if class_file_archive.is_some() => class_file_archive
+            .as_deref()
+            .and_then(|file| std::fs::read(file).ok())
+            .and_then(|bytes| Some(classfile::parse_header(&bytes).ok()?.name)),
         (None, None) => {
             return Err(UserError(
                 base_db::trs!(
@@ -1716,7 +1725,7 @@ pub fn class_file(
     };
     // 目录里的类多半是工作区模块的编译输出，先找源码；jar 里的先当依赖库
     let output_dir = archive.as_deref().filter(|a| a.is_dir());
-    let workspace_first = archive.is_none() || output_dir.is_some();
+    let workspace_first = archive.is_none() || output_dir.is_some() || class_file_archive.is_some();
     let workspace = |snap: &Snapshot| -> anyhow::Result<Option<Url>> {
         Ok(snap
             .analysis
@@ -1749,7 +1758,64 @@ pub fn class_file(
             return Ok(Some(lsp_ext::ClassFileResult { uri }));
         }
     }
-    Ok(None)
+    let Some(file) = archive
+        .as_deref()
+        .and_then(|archive| class_file_on_disk(archive, params.entry.as_deref()))
+    else {
+        return Ok(None);
+    };
+    let Ok(bytes) = std::fs::read(&file) else {
+        return Ok(None);
+    };
+    // 类名来自文件内容，又要拼进缓存路径：只接受普通的路径段
+    let plain_name = binary_name
+        .split('/')
+        .all(|part| !matches!(part, "" | "." | "..") && !part.contains(['\\', ':']));
+    if !plain_name
+        || classfile::parse_header(&bytes).map_or(true, |header| header.name != binary_name)
+    {
+        return Ok(None);
+    }
+    let stub = snap.libraries.materialize_class_file(
+        &snap.analysis,
+        &file,
+        &binary_name,
+        bytes,
+        snap.config.user.decompiler.unwrap_or(true),
+    )?;
+    stub.map(|path| {
+        Ok(lsp_ext::ClassFileResult {
+            uri: proto::path_to_url(&path)?,
+        })
+    })
+    .transpose()
+}
+
+/// 请求直接指定的 class 文件：`archive` 本身，或者目录 `archive` 下的 `entry`。
+/// 规整后（包括符号链接）必须仍在 `archive` 底下。
+fn class_file_on_disk(
+    archive: &std::path::Path,
+    entry: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    let file = match entry {
+        Some(entry) => {
+            let entry = entry.replace('\\', "/");
+            let relative: PathBuf = entry.trim_start_matches('/').split('/').collect();
+            if !relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+            {
+                return None;
+            }
+            archive.join(relative)
+        }
+        None => archive.to_path_buf(),
+    };
+    let root = archive.canonicalize().ok()?;
+    let file = file.canonicalize().ok()?;
+    (file.starts_with(&root) && file.is_file() && file.extension() == Some("class".as_ref()))
+        .then_some(file)
 }
 
 /// `archive` 参数：文件系统路径或 `file:` URI。

@@ -1929,6 +1929,97 @@ fn opening_an_unmodified_file_publishes_its_diagnostics() {
     client.shutdown();
 }
 
+#[test]
+fn class_file_off_the_class_path_opens_the_same_stub_as_a_library_class() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\n";
+    let tool = class_bytes_with_static_method("com/example/Tool", "id", "()I");
+    // 同一个类放在类路径上没有源码包的 jar 里
+    let on_class_path = TempProject::new(&[
+        (
+            "java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/tool.jar\"]\n",
+        ),
+        ("app/src/app/Main.java", "package app;\nclass Main {}\n"),
+    ]);
+    write_jar(
+        &on_class_path.path("lib/tool.jar"),
+        &[("com/example/Tool.class", tool.clone())],
+    );
+    let mut client = Client::start_with_options(
+        &on_class_path.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let library = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "com.example.Tool" }),
+    );
+    client.shutdown();
+    let text_of = |result: &Value| -> String {
+        let uri: Url = serde_json::from_value(result["uri"].clone())
+            .unwrap_or_else(|_| panic!("expected a uri: {result}"));
+        std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap()
+    };
+    let library = text_of(&library);
+
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", "package app;\nclass Main {}\n"),
+    ]);
+    // 工程之外的文件夹，例如桌面
+    let outside = TempProject::new(&[("notes.txt", "")]);
+    std::fs::create_dir_all(outside.path("com/example")).unwrap();
+    std::fs::create_dir_all(outside.path("app")).unwrap();
+    std::fs::write(outside.path("Server.class"), class_bytes("Server")).unwrap();
+    std::fs::write(outside.path("com/example/Tool.class"), &tool).unwrap();
+    std::fs::write(outside.path("Copy.class"), &tool).unwrap();
+    std::fs::write(outside.path("app/Main.class"), class_bytes("app/Main")).unwrap();
+    std::fs::write(outside.path("Odd.class"), class_bytes("../../Odd")).unwrap();
+    std::fs::write(
+        outside.path("com/example/Tool$Part.class"),
+        class_bytes("com/example/Tool$Part"),
+    )
+    .unwrap();
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let mut request = |params: Value| client.request_raw("java-analyzer/classFile", params);
+    let in_folder =
+        request(json!({ "archive": outside.url(""), "entry": "com/example/Tool.class" }));
+    let as_file = request(json!({ "archive": outside.url("com/example/Tool.class") }));
+    let server = request(json!({ "archive": outside.url(""), "entry": "Server.class" }));
+    let workspace_class = request(json!({ "archive": outside.url(""), "entry": "app/Main.class" }));
+    let by_name = request(json!({ "binaryName": "com.example.Tool" }));
+    let wrong_name = request(json!({ "archive": outside.url(""), "entry": "Copy.class" }));
+    let nested =
+        request(json!({ "archive": outside.url(""), "entry": "com/example/Tool$Part.class" }));
+    let odd_name = request(json!({ "archive": outside.url("Odd.class") }));
+    let escaping = request(json!({
+        "archive": outside.url("com/example"),
+        "entry": "../../Server.class",
+    }));
+    client.shutdown();
+
+    assert_eq!(text_of(&in_folder), library);
+    assert_eq!(text_of(&as_file), library);
+    assert!(text_of(&server).contains("class Server"), "{server}");
+    // 工作区里也有的类照样打开源文件
+    let main: Url = serde_json::from_value(workspace_class["uri"].clone()).unwrap();
+    assert_eq!(
+        main.to_file_path().unwrap(),
+        project.path("app/src/app/Main.java")
+    );
+    // 只读 `archive` 和 `entry` 指定的那个文件
+    assert!(by_name.is_null(), "{by_name}");
+    assert!(wrong_name.is_null(), "{wrong_name}");
+    assert!(escaping.is_null(), "{escaping}");
+    assert!(odd_name.is_null(), "{odd_name}");
+    // 嵌套类在外层类的文件里，只给嵌套类的文件时生成不了
+    assert!(nested.is_null(), "{nested}");
+}
+
 /// 带一个 `public static` 方法的最小 class 文件（`descriptor` 如 `"()I"`、`"()J"`）。
 fn class_bytes_with_static_method(name: &str, method_name: &str, descriptor: &str) -> Vec<u8> {
     fn utf8(bytes: &mut Vec<u8>, text: &str) {
