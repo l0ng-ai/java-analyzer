@@ -1,7 +1,7 @@
 //! 声明层面和上下文相关的类型检查：
 //!
 //! - 给 `final` 变量 / 字段赋值；
-//! - 带限定符访问别的类的私有成员；
+//! - 访问不到别的类的成员（private、跨包的包私有、不满足接收者规则的 protected）；
 //! - `void` 方法里 `return 值;`、非 `void` 方法里空的 `return;`；
 //! - 静态上下文里用简单名引用实例成员；
 //! - 非抽象类没有实现继承来的抽象方法；
@@ -17,8 +17,7 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, class_data, class_header, is_accessible, is_subtype, lower_modifiers,
-    method_sig, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
+    all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype, lower_modifiers, method_sig, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -243,29 +242,60 @@ fn final_assignments(
     }
 }
 
-/// `obj.secret` / `obj.secret()`：成员是别的顶层类的私有成员。
-fn private_access(
+/// 访问发生处最内层的类：体内的局部类、匿名类优先，否则是包含它的具名类。
+fn class_at(sema: &Semantics<'_>, file: SourceFile, node: &SyntaxNode) -> Option<ClassId> {
+    sema.local_classes_at(file, node)
+        .first()
+        .copied()
+        .or_else(|| sema.enclosing_class(file, node))
+}
+
+/// 两个类的包信息都可靠时才能比较。二进制名里的 Unicode 转义保留原样
+/// （`package \u0070;` 和 `package p;` 比不上），这时不报。
+fn package_is_certain(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
+    !a.binary_name(db).contains('\\') && !b.binary_name(db).contains('\\')
+}
+
+/// `obj.secret` / `obj.secret()` / 简单名：从访问发生处的类看，成员是不是访问不到
+/// （private、包外访问包私有、以及不满足 JLS §6.6.2.1 接收者规则的 protected）。
+fn member_access(
     db: &dyn Db,
-    body: BodyId,
+    sema: &Semantics<'_>,
+    file: SourceFile,
     node: &SyntaxNode,
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
     for access in node.descendants() {
-        let name = match access.kind() {
-            SyntaxKind::FIELD_ACCESS => access
-                .children()
-                .filter(|c| c.kind() == SyntaxKind::NAME_REF)
-                .last(),
-            SyntaxKind::METHOD_CALL => {
-                let call = ast::MethodCall::cast(access.clone());
-                call.filter(|c| c.receiver().is_some())
-                    .and_then(|c| c.name_ref())
-                    .map(|n| n.syntax().clone())
+        // 名字节点和（带限定符时的）接收者表达式
+        let (name, receiver) = match access.kind() {
+            SyntaxKind::FIELD_ACCESS => {
+                let Some(field) = ast::FieldAccess::cast(access.clone()) else {
+                    continue;
+                };
+                let Some(name) = field.name_ref() else {
+                    continue;
+                };
+                (name.syntax().clone(), field.receiver())
             }
-            _ => None,
+            SyntaxKind::METHOD_CALL => {
+                let Some(call) = ast::MethodCall::cast(access.clone()) else {
+                    continue;
+                };
+                let Some(name) = call.name_ref() else {
+                    continue;
+                };
+                (name.syntax().clone(), call.receiver())
+            }
+            SyntaxKind::NAME_EXPR => {
+                let Some(name) = access.children().find(|c| c.kind() == SyntaxKind::NAME_REF)
+                else {
+                    continue;
+                };
+                (name, None)
+            }
+            _ => continue,
         };
-        let Some(name) = name else { continue };
         let (flags, declaring) = match result.resolution(name.text_range()) {
             Some(Resolution::Field(field)) => match field_flags(db, *field) {
                 Some(flags) => (flags, field.class),
@@ -277,22 +307,61 @@ fn private_access(
             },
             _ => continue,
         };
-        if flags.visibility() == Visibility::Private
-            && !is_accessible(db, flags, declaring, Some(body.class()))
-        {
-            let owner = class_header(db, declaring)
-                .map(|d| d.name.to_string())
-                .unwrap_or_default();
-            out.push(error(
-                name.text_range(),
-                DiagnosticCode::InaccessibleMember,
-                base_db::tr!(
-                    "`{}` 是 `{owner}` 的私有成员，这里不能访问",
-                    "`{}` has private access in `{owner}`",
-                    name.text()
-                ),
-            ));
+        let Some(from) = class_at(sema, file, &access) else {
+            continue;
+        };
+        // 成员的类、访问处的类或它们的包解析不了时不报
+        if class_header(db, declaring).is_none() || !package_is_certain(db, declaring, from) {
+            continue;
         }
+        // `super.m()` 等价于通过 this 访问，`super` 的类型（父类）不能拿来要求接收者
+        let receiver = match receiver {
+            Some(expr) if expr.syntax().kind() == SyntaxKind::SUPER_EXPR => Some(Ty::class(from)),
+            Some(expr) => result.type_of(expr.syntax().text_range()).cloned(),
+            None => None,
+        };
+        let accessible = match &receiver {
+            Some(receiver) => is_accessible_via(db, flags, declaring, Some(from), receiver),
+            None => is_accessible(db, flags, declaring, Some(from)),
+        };
+        if accessible {
+            continue;
+        }
+        // protected 的判断依赖继承链；链没解析全时不报
+        if flags.visibility() == Visibility::Protected
+            && [declaring, from]
+                .into_iter()
+                .chain(receiver.as_ref().and_then(|receiver| receiver.as_class()))
+                .any(|class| !hierarchy_is_resolved(db, class))
+        {
+            continue;
+        }
+        let owner = class_header(db, declaring)
+            .map(|d| d.name.to_string())
+            .unwrap_or_default();
+        let message = match flags.visibility() {
+            Visibility::Private => base_db::tr!(
+                "`{}` 是 `{owner}` 的私有成员，这里不能访问",
+                "`{}` has private access in `{owner}`",
+                name.text()
+            ),
+            Visibility::Package => base_db::tr!(
+                "`{}` 在 `{owner}` 中不是 public 的，不能在包外访问",
+                "`{}` is not public in `{owner}`; cannot be accessed from outside package",
+                name.text()
+            ),
+            Visibility::Protected => base_db::tr!(
+                "`{}` 是 `{owner}` 的 protected 成员，这里不能访问",
+                "`{}` has protected access in `{owner}`",
+                name.text()
+            ),
+            Visibility::Public => continue,
+        };
+        out.push(error(
+            name.text_range(),
+            DiagnosticCode::InaccessibleMember,
+            message,
+        ));
     }
 }
 
@@ -3606,7 +3675,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let node = file_body.node.clone();
         let result = file_body.result(view);
         final_assignments(db, sema, file, &node, &result, out);
-        private_access(db, body, &node, &result, out);
+        member_access(db, sema, file, &node, &result, out);
         static_context(db, sema, file, &node, &result, out);
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
