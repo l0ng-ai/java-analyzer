@@ -1719,8 +1719,9 @@ fn constructor_selection_is_certain(
     fitting.next().is_some_and(|candidate| candidate.id == ctor) && fitting.next().is_none()
 }
 
-/// 从语法就能确定简单名 `name_ref` 指类型参数：它在泛型方法 / 构造器的签名或方法体里（方法的类型参数比类的成员类型近），
-/// 方法体里也没有同名的局部类型。类体里的名字还可能是成员类型、继承来的成员类型，这里不认。
+/// 从语法就能确定简单名 `name_ref` 指类型参数：它在声明这个类型参数的列表里，在泛型方法 / 构造器的签名或方法体里
+/// （方法的类型参数比类的成员类型近，方法体里也没有同名的局部类型），或在声明它的类型自己的 `extends` / `implements` 里。
+/// 类体里的名字还可能是成员类型、继承来的成员类型，这里不认。
 fn is_type_param_lexically(name_ref: &SyntaxNode) -> bool {
     let name = name_ref.text().to_string();
     let declares = |list: Option<ast::TypeParamList>| {
@@ -1730,8 +1731,17 @@ fn is_type_param_lexically(name_ref: &SyntaxNode) -> bool {
         })
     };
     for a in name_ref.ancestors() {
-        if matches!(a.kind(), SyntaxKind::ANNOTATION | SyntaxKind::CLASS_BODY) {
-            return false;
+        match a.kind() {
+            SyntaxKind::ANNOTATION | SyntaxKind::CLASS_BODY => return false,
+            SyntaxKind::TYPE_PARAM_LIST if declares(ast::TypeParamList::cast(a.clone())) => {
+                return true
+            }
+            SyntaxKind::EXTENDS_CLAUSE | SyntaxKind::IMPLEMENTS_CLAUSE => {
+                if let Some(decl) = a.parent().and_then(ast::TypeDecl::cast) {
+                    return declares(decl.type_param_list());
+                }
+            }
+            _ => {}
         }
         let method_params = ast::MethodDecl::cast(a.clone())
             .and_then(|m| m.type_param_list())
@@ -4268,6 +4278,8 @@ fn class_type_checks(
     sema: &Semantics<'_>,
     file: SourceFile,
     class_ty: &ast::ClassType,
+    escaped: bool,
+    lombok: bool,
     out: &mut Vec<Diagnostic>,
 ) {
     let has_args = class_ty
@@ -4287,15 +4299,269 @@ fn class_type_checks(
                         .any(|p| p.name().is_some_and(|n| n.text() == name.as_str()))
                 })
         };
-    if !has_args && !may_be_class_type_param {
+    if !escaped {
+        type_var_selected_in_header(class_ty, out);
+    }
+    let whole = class_ty
+        .syntax()
+        .parent()
+        .is_none_or(|p| p.kind() != SyntaxKind::CLASS_TYPE);
+    let qualifier_args = whole
+        && std::iter::successors(class_ty.qualifier(), |q| q.qualifier())
+            .any(|q| q.type_arg_list().is_some());
+    if !has_args && !may_be_class_type_param && !qualifier_args {
         return;
+    }
+    // Lombok（`@UtilityClass`）会把没写 `static` 的成员类变成静态的
+    if whole && class_ty.qualifier().is_some() && !escaped && !lombok {
+        improperly_formed_inner(class_ty, out);
+    }
+    if let (true, false, None, Some(name_ref), Some(list)) = (
+        has_args,
+        escaped,
+        class_ty.qualifier(),
+        class_ty.name_ref(),
+        class_ty.type_arg_list(),
+    ) {
+        if is_type_param_lexically(name_ref.syntax()) {
+            out.push(error(
+                list.syntax().text_range(),
+                DiagnosticCode::TypeMismatch,
+                base_db::tr!(
+                    "类型参数 `{}` 不能带类型实参",
+                    "Type parameter `{}` cannot take type arguments",
+                    name_ref.text()
+                ),
+            ));
+            return;
+        }
     }
     let ty = sema.resolve_type(file, &ast::Type::ClassType(class_ty.clone()));
     if has_args {
         type_arg_shape(db, &ty, class_ty, out);
         type_arg_bounds(db, &ty, class_ty, out);
-    } else {
+    } else if may_be_class_type_param {
         static_type_param(sema, file, &ty, class_ty, out);
+    }
+}
+
+/// 类型声明的 `extends` / `implements` 里从它自己的类型参数选成员（`class C<T> extends Base<T.X>`）。
+/// 那里类型参数遮蔽了一切同名的类型；方法签名和类体里 `T.X` 按上界查找成员类型，不在这里报。
+fn type_var_selected_in_header(class_ty: &ast::ClassType, out: &mut Vec<Diagnostic>) {
+    let Some(qualifier) = class_ty.qualifier() else {
+        return;
+    };
+    if qualifier.qualifier().is_some() || qualifier.type_arg_list().is_some() {
+        return;
+    }
+    let Some(name) = qualifier.name_ref().map(|n| n.text()) else {
+        return;
+    };
+    // 最近的一层得是类型声明自己的 extends / implements（不在类体、匿名类、类型参数的上界里）
+    let Some(decl) = class_ty
+        .syntax()
+        .ancestors()
+        .find(|a| {
+            matches!(
+                a.kind(),
+                SyntaxKind::EXTENDS_CLAUSE | SyntaxKind::IMPLEMENTS_CLAUSE | SyntaxKind::ANNOTATION
+            ) || ast::TypeDecl::can_cast(a.kind())
+        })
+        .filter(|a| {
+            matches!(
+                a.kind(),
+                SyntaxKind::EXTENDS_CLAUSE | SyntaxKind::IMPLEMENTS_CLAUSE
+            )
+        })
+        .and_then(|clause| clause.parent())
+        .and_then(ast::TypeDecl::cast)
+    else {
+        return;
+    };
+    let declares = decl.type_param_list().is_some_and(|list| {
+        list.type_params()
+            .any(|p| p.name().is_some_and(|n| n.text() == name.as_str()))
+    });
+    if declares {
+        out.push(error(
+            qualifier.syntax().text_range(),
+            DiagnosticCode::TypeMismatch,
+            base_db::tr!(
+                "不能从类型变量 `{name}` 选择成员",
+                "Cannot select from type variable `{name}`"
+            ),
+        ));
+    }
+}
+
+/// 外层是泛型类、自己是内部类（非静态成员类）的限定类型名，类型实参只写了一半：
+/// `Outer.Inner<X>`（外层写成原始类型）或 `Outer<X>.Inner`（内部类是泛型却没写实参）。
+///
+/// 只认语法上确定的情形：`Outer` 是本文件里唯一叫这个名字的类型、是顶层泛型类，`Inner` 是它类体里直接声明的
+/// 非静态类；引用处外面各层类型都没有父类型（不会继承到同名的成员类型），也没有同名的类型参数。
+fn improperly_formed_inner(class_ty: &ast::ClassType, out: &mut Vec<Diagnostic>) {
+    let Some(qualifier) = class_ty.qualifier() else {
+        return;
+    };
+    if qualifier.qualifier().is_some() {
+        return;
+    }
+    let (Some(outer_name), Some(inner_name)) = (
+        qualifier.name_ref().map(|n| n.text()),
+        class_ty.name_ref().map(|n| n.text()),
+    ) else {
+        return;
+    };
+    let declares = |list: Option<ast::TypeParamList>| {
+        list.is_some_and(|l| {
+            l.type_params()
+                .any(|p| p.name().is_some_and(|n| n.text() == outer_name))
+        })
+    };
+    for a in class_ty.syntax().ancestors() {
+        match a.kind() {
+            SyntaxKind::ANNOTATION | SyntaxKind::ENUM_CONSTANT => return,
+            SyntaxKind::NEW_EXPR
+                if ast::NewExpr::cast(a.clone()).is_some_and(|n| n.body().is_some()) =>
+            {
+                return
+            }
+            _ => {}
+        }
+        let params = if let Some(decl) = ast::TypeDecl::cast(a.clone()) {
+            let plain = matches!(
+                decl,
+                ast::TypeDecl::ClassDecl(_) | ast::TypeDecl::InterfaceDecl(_)
+            ) && !a.children().any(|c| {
+                matches!(
+                    c.kind(),
+                    SyntaxKind::EXTENDS_CLAUSE | SyntaxKind::IMPLEMENTS_CLAUSE
+                )
+            });
+            if !plain {
+                return;
+            }
+            decl.type_param_list()
+        } else if let Some(method) = ast::MethodDecl::cast(a.clone()) {
+            method.type_param_list()
+        } else if let Some(ctor) = ast::ConstructorDecl::cast(a.clone()) {
+            ctor.type_param_list()
+        } else {
+            None
+        };
+        if declares(params) {
+            return;
+        }
+    }
+    let Some(root) = class_ty.syntax().ancestors().last() else {
+        return;
+    };
+    let top_level = root
+        .children()
+        .filter_map(ast::TypeDecl::cast)
+        .any(|decl| decl.name().is_some_and(|n| n.text() == outer_name));
+    if !top_level {
+        return;
+    }
+    let named: Vec<_> = root
+        .descendants()
+        .filter_map(ast::TypeDecl::cast)
+        .filter(|decl| decl.name().is_some_and(|n| n.text() == outer_name))
+        .collect();
+    let [outer @ ast::TypeDecl::ClassDecl(_)] = named.as_slice() else {
+        return;
+    };
+    if outer.syntax().parent().map(|p| p.kind()) != Some(SyntaxKind::COMPILATION_UNIT) {
+        return;
+    }
+    let outer_generic = outer
+        .type_param_list()
+        .is_some_and(|l| l.type_params().next().is_some());
+    let Some(inner) = outer
+        .syntax()
+        .children()
+        .filter(|c| c.kind() == SyntaxKind::CLASS_BODY)
+        .flat_map(|body| body.children())
+        .filter_map(ast::TypeDecl::cast)
+        .find(|decl| decl.name().is_some_and(|n| n.text() == inner_name))
+    else {
+        return;
+    };
+    if !matches!(inner, ast::TypeDecl::ClassDecl(_)) || has_static_modifier(inner.syntax()) {
+        return;
+    }
+    let inner_generic = inner
+        .type_param_list()
+        .is_some_and(|l| l.type_params().next().is_some());
+    let outer_args = qualifier.type_arg_list().is_some();
+    let inner_args = class_ty.type_arg_list().is_some();
+    let message = if !outer_args && inner_args && outer_generic {
+        base_db::tr!(
+            "类型写法不对：内部类 `{}` 带了类型实参，外层类 `{}` 却是原始类型",
+            "Improperly formed type: type arguments given on `{}` while its outer class `{}` is raw",
+            inner_name,
+            outer_name
+        )
+    } else if outer_args && !inner_args && inner_generic {
+        base_db::tr!(
+            "类型写法不对：泛型内部类 `{}` 缺少类型实参",
+            "Improperly formed type: generic inner class `{}` is missing its type arguments",
+            inner_name
+        )
+    } else {
+        return;
+    };
+    out.push(error(
+        class_ty.syntax().text_range(),
+        DiagnosticCode::TypeMismatch,
+        message,
+    ));
+}
+
+/// `<T, U extends T & Runnable>`：以类型变量开头的上界后面不能再有别的上界（JLS 4.4）。
+fn type_var_followed_by_bounds(list: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let Some(list) = ast::TypeParamList::cast(list.clone()) else {
+        return;
+    };
+    for param in list.type_params() {
+        let bounds: Vec<_> = param.bounds().collect();
+        let [ast::Type::ClassType(first), second, ..] = bounds.as_slice() else {
+            continue;
+        };
+        if first.qualifier().is_some() || first.type_arg_list().is_some() {
+            continue;
+        }
+        let Some(name_ref) = first.name_ref() else {
+            continue;
+        };
+        if is_type_param_lexically(name_ref.syntax()) {
+            let name = name_ref.text();
+            out.push(error(
+                second.syntax().text_range(),
+                DiagnosticCode::TypeMismatch,
+                base_db::tr!(
+                    "类型变量 `{name}` 作上界时后面不能再有别的上界",
+                    "A type variable may not be followed by other bounds: `{name}`"
+                ),
+            ));
+        }
+    }
+}
+
+/// `int::new`：基本类型没有构造器，只有数组类型（`int[]::new`）可以。
+fn primitive_constructor_ref(method_ref: &ast::MethodRef, out: &mut Vec<Diagnostic>) {
+    if let Some(ast::Type::PrimitiveType(prim)) = method_ref.receiver_type() {
+        if method_ref.is_constructor() {
+            out.push(error(
+                prim.syntax().text_range(),
+                DiagnosticCode::TypeMismatch,
+                base_db::tr!(
+                    "`{}::new` 不合法：构造器引用需要类或数组类型",
+                    "`{}::new` is invalid: a constructor reference needs a class or array type",
+                    prim.syntax().text()
+                ),
+            ));
+        }
     }
 }
 
@@ -4808,6 +5074,9 @@ pub(crate) fn typeck_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
 /// 类型声明、方法声明、类型引用上的检查。
 fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, sema, file) = (view.db, &view.sema, view.file);
+    // 分词器可能和 javac 翻译得不一样的 `\u` 转义会挪动注释边界，只看语法的检查不做
+    let escaped = crate::view::has_unusual_escape(db, file);
+    let lombok = view.file_contains("lombok");
     for node in view.nodes() {
         if node.kind() == SyntaxKind::CLASS_BODY {
             record_declaration_checks(db, sema, file, &node, out);
@@ -4816,6 +5085,15 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         if node.kind() == SyntaxKind::TYPE_PARAM_LIST {
             duplicate_type_params(&node, out);
+            if !escaped {
+                type_var_followed_by_bounds(&node, out);
+            }
+            continue;
+        }
+        if let Some(method_ref) = ast::MethodRef::cast(node.clone()) {
+            if !escaped {
+                primitive_constructor_ref(&method_ref, out);
+            }
             continue;
         }
         if node.kind() == SyntaxKind::PARAM_LIST
@@ -4832,7 +5110,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             continue;
         }
         if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
-            class_type_checks(db, sema, file, &class_ty, out);
+            class_type_checks(db, sema, file, &class_ty, escaped, lombok, out);
             continue;
         }
         if let Some(new_expr) = ast::NewExpr::cast(node.clone()) {
