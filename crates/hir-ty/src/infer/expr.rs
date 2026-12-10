@@ -2174,11 +2174,16 @@ impl InferCtx<'_> {
                 );
             }
         }
+        let throws = resolved
+            .as_ref()
+            .filter(|call| call.applicable && call.ambiguous.is_none())
+            .map(Call::throws);
         self.result.calls.insert(
             arg_list.syntax().text_range(),
             CallInfo {
                 chosen: resolved.as_ref().map(|c| c.method),
                 candidates,
+                throws,
             },
         );
 
@@ -2336,6 +2341,12 @@ impl InferCtx<'_> {
                 self.result
                     .expr_types
                     .insert(arg.syntax().text_range(), arg_ty);
+            }
+        }
+        // lambda 的返回值等可能在选定方法之后才确定类型参数，抛出类型按最终的代换更新
+        if call.applicable && call.ambiguous.is_none() {
+            if let Some(info) = self.result.calls.get_mut(&arg_list.syntax().text_range()) {
+                info.throws = Some(call.throws());
             }
         }
         Some(call)

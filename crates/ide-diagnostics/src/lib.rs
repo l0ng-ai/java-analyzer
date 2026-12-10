@@ -5962,6 +5962,59 @@ class Recursive<T extends Comparable<T>> {
         assert!(mismatches.is_empty(), "{diags:?}");
     }
 
+    /// 泛型方法的 `throws X` 要代入本次调用的类型实参（#300）：`Main.<E1>f()` 抛的是 E1。
+    /// 不写类型实参时 X 推断为 RuntimeException（JLS §18.4），不算受检异常；显式写
+    /// RuntimeException 也一样。
+    #[test]
+    fn generic_throws_substitutes_type_arguments() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static <X extends Throwable> void f() throws X { throw (X) new E1(); }
+
+    void repro() { Main.<E1>f(); }
+    void inferred() { Main.f(); }
+    void runtime() { Main.<RuntimeException>f(); }
+    void caught() {
+        try { Main.<E1>f(); } catch (E1 e) { }
+    }
+    void declared() throws E1 { Main.<E1>f(); }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f"], "{diags:?}");
+    }
+
+    /// 由实参推出的类型实参也要代换进 `throws`：`g(new E1())` 抛出 E1。
+    #[test]
+    fn generic_throws_substitutes_inferred_type_arguments() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static <X extends Throwable> void g(X x) throws X { throw x; }
+
+    void fromArg() { g(new E1()); }
+    void caught() {
+        try { g(new E1()); } catch (E1 e) { }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["g"], "{diags:?}");
+    }
+
     /// 同一个 try 里，后面的 catch 参数是前面某个 catch 参数的子类型时，javac 报
     /// `except.already.caught`；运行时异常也一样。多 catch 按备选分别判断。
     #[test]

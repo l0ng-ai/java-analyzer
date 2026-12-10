@@ -726,10 +726,10 @@ impl Checker<'_> {
                     // `new int[n]` 这类数组创建没有实参列表，不抛异常
                     return (out, node.kind() == SyntaxKind::NEW_EXPR);
                 };
-                let Some(method) = result
-                    .call_info(arg_list.syntax().text_range())
-                    .and_then(|info| info.chosen)
-                else {
+                let Some(info) = result.call_info(arg_list.syntax().text_range()) else {
+                    return (out, false);
+                };
+                let Some(method) = info.chosen else {
                     return (out, false);
                 };
                 if !hierarchy_is_resolved(self.db, method.class) {
@@ -778,7 +778,18 @@ impl Checker<'_> {
                         complete = false;
                     }
                 }
-                for ty in self.method_throws(method) {
+                // 选中的方法在这次调用里抛出的异常（类型实参已经代换进去）。代换之后
+                // 还是类型变量、或者调用本身不确定时保守地不报
+                match &info.throws {
+                    Some(throws) => {
+                        for ty in throws {
+                            add(&mut out, &mut complete, range, ty.clone());
+                        }
+                    }
+                    None => complete = false,
+                }
+                // 隐式默认构造器继承来的父类构造器异常
+                for ty in self.inherited_constructor_throws(method) {
                     add(&mut out, &mut complete, range, ty);
                 }
             }

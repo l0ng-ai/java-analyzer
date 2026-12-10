@@ -304,6 +304,20 @@ impl Call {
         raw_param(self, arg_idx).subst(&self.receiver_subst)
     }
 
+    /// 这次调用抛出的异常类型：代换接收者的类型参数和本次调用推断出的类型实参
+    /// （显式写出的和由实参、目标类型推出的）。推断不出来的类型参数原样保留，
+    /// 调用方必须保守处理。
+    pub fn throws(&self) -> Vec<Ty> {
+        self.sig
+            .throws
+            .iter()
+            .map(|ty| {
+                ty.subst(&self.receiver_subst)
+                    .subst(&self.inference.bindings)
+            })
+            .collect()
+    }
+
     /// 第 `arg_idx` 个实参的类型在选定方法之后才变得更精确时，用它重新约束类型参数。
     pub fn refine_arg(&mut self, db: &dyn Db, arg_idx: usize, actual: &Ty) {
         let formal = raw_param(self, arg_idx).subst(&self.receiver_subst);

@@ -358,6 +358,9 @@ pub struct InferDiagnostic {
 pub struct CallInfo {
     pub candidates: Vec<MethodCandidate>,
     pub chosen: Option<MethodId>,
+    /// 选中的方法在这次调用里抛出的异常：接收者和推断出的类型实参已经代换进去，
+    /// 还没定下来的类型参数原样保留。调用不可用或有歧义、确定不了时为 `None`。
+    pub throws: Option<Vec<Ty>>,
 }
 
 /// 一个体的推断结果，范围都相对于推断时用的子树（见 [`BodySource`]）：体之外的编辑
