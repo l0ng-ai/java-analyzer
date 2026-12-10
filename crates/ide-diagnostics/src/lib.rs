@@ -138,6 +138,8 @@ pub enum DiagnosticCode {
     NonExhaustiveSwitch,
     DominatedCase,
     UnresolvedImport,
+    /// 单类型 import 的简单名和本文件的顶层类型或另一个单类型 import 冲突（JLS 7.5.1）
+    ConflictingImport,
     UnresolvedModule,
     CompactSourceFile,
     FeatureNotAvailable,
@@ -305,6 +307,7 @@ impl DiagnosticCode {
             DiagnosticCode::NonExhaustiveSwitch => "non-exhaustive-switch",
             DiagnosticCode::DominatedCase => "dominated-case",
             DiagnosticCode::UnresolvedImport => "unresolved-import",
+            DiagnosticCode::ConflictingImport => "conflicting-import",
             DiagnosticCode::UnresolvedModule => "unresolved-module",
             DiagnosticCode::CompactSourceFile => "compact-source-file",
             DiagnosticCode::FeatureNotAvailable => "feature-not-available",
@@ -1157,6 +1160,20 @@ fn import_diagnostics(
     let cu = base_db::parse(db, file).tree();
     let used = used_identifiers(&cu);
     let mut seen: FxHashSet<(bool, bool, String)> = FxHashSet::default();
+    // JLS 7.5.1：单类型 import 的简单名不能和本编译单元的顶层类型重名。
+    let top_level: FxHashSet<String> = cu
+        .type_decls()
+        .filter_map(|decl| decl.name())
+        .map(|name| name.text().to_string())
+        .collect();
+    let package_name = cu
+        .package()
+        .and_then(|decl| decl.name())
+        .map(|name| name.text())
+        .unwrap_or_default();
+    // 单类型 import 的简单名 -> 最近一次导入的全名。相同的 import 写两遍是合法的，
+    // 只有简单名相同而全名不同才报错。
+    let mut single_type: FxHashMap<String, String> = FxHashMap::default();
 
     let graph = hir::module_graph(db);
     let access = module_access::ModuleAccess::for_file(db, file, &graph);
@@ -1244,6 +1261,45 @@ fn import_diagnostics(
                 hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
             {
                 static_import_member(db, class, last.as_str(), name.syntax().text_range(), out);
+            }
+        }
+
+        // JLS 7.5.1：单类型 import 之间、以及和本文件的顶层类型之间不能简单名相同。
+        // 按需 import 和静态 import 不参与；解析不了的 import 已经单独报过。
+        if !is_static && !on_demand {
+            let simple = last.as_str();
+            let full = name.text();
+            let duplicate = single_type
+                .get(simple)
+                .is_some_and(|previous| previous != &full);
+            single_type.insert(simple.to_owned(), full.clone());
+            // `package p; import p.List; class List {}` 导入的就是本文件里的类型，javac 接受。
+            let imports_self =
+                !package_name.is_empty() && full == format!("{package_name}.{simple}");
+            if duplicate {
+                out.push(Diagnostic {
+                    range: name.syntax().text_range(),
+                    message: base_db::tr!(
+                        "简单名相同的类型已由 `{}` 的单类型 import 定义过",
+                        "a type with the same simple name is already defined by the single-type-import of `{}`",
+                        simple
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::ConflictingImport,
+                    unused: false,
+                });
+            } else if !imports_self && top_level.contains(simple) {
+                out.push(Diagnostic {
+                    range: name.syntax().text_range(),
+                    message: base_db::tr!(
+                        "`{}` 已经在这个编译单元里定义过",
+                        "`{}` is already defined in this compilation unit",
+                        simple
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::ConflictingImport,
+                    unused: false,
+                });
             }
         }
 
@@ -4377,6 +4433,176 @@ class Main {
         assert_eq!(
             unused,
             ["import java.util.List;", "import java.util.Iterator;"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn reports_single_type_import_conflicting_with_top_level_type() {
+        let diags = check(
+            r#"
+import java.util.List;
+class List {}
+"#,
+        );
+        let conflicts: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(conflicts, ["java.util.List"], "{diags:?}");
+    }
+
+    #[test]
+    fn reports_two_single_type_imports_with_the_same_simple_name() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+import java.util.List;
+import other.List;
+
+class Main {}
+//- /app/Other.java
+package other;
+public class List {}
+"#,
+        );
+        let conflicts: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(conflicts, ["other.List"], "{diags:?}");
+    }
+
+    /// 同一个简单名的 import 不止两个时，每个和上一个不同的 import 都报。
+    #[test]
+    fn reports_every_single_type_import_after_the_first() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+import java.util.List;
+import other.List;
+import java.util.List;
+
+class Main {}
+//- /app/Other.java
+package other;
+public class List {}
+"#,
+        );
+        let conflicts: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(conflicts, ["other.List", "java.util.List"], "{diags:?}");
+    }
+
+    /// 顶层类型和 import 同时冲突时，第一个 import 报"编译单元里已定义"，
+    /// 后面的不同 import 报"单类型 import 已定义"（和 javac 一致）。
+    #[test]
+    fn top_level_type_and_duplicate_import_report_both_rules() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+import java.util.List;
+import other.List;
+class List {}
+//- /app/Other.java
+package other;
+public class List {}
+"#,
+        );
+        let conflicts: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(conflicts, ["java.util.List", "other.List"], "{diags:?}");
+
+        let messages: Vec<String> = check_messages(
+            r#"
+//- /app/Main.java
+import java.util.List;
+import other.List;
+class List {}
+//- /app/Other.java
+package other;
+public class List {}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+        .map(|(_, message)| message)
+        .collect();
+        let unit = |name: &str| {
+            [
+                format!("`{name}` 已经在这个编译单元里定义过"),
+                format!("`{name}` is already defined in this compilation unit"),
+            ]
+        };
+        let single = |name: &str| {
+            [
+                format!("简单名相同的类型已由 `{name}` 的单类型 import 定义过"),
+                format!(
+                    "a type with the same simple name is already defined by the single-type-import of `{name}`"
+                ),
+            ]
+        };
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(unit("List").contains(&messages[0]), "{messages:?}");
+        assert!(single("List").contains(&messages[1]), "{messages:?}");
+    }
+
+    /// 合法的单类型 import：不同简单名、同包另一个文件里的同名类型、
+    /// 本文件里嵌套的同名类型、导入本文件自己的顶层类型。
+    #[test]
+    fn accepts_legal_single_type_imports() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package p;
+import java.util.List;
+import java.util.Map;
+
+class Main {
+    java.util.List<String> names;
+    Map<String, String> entries;
+
+    static class List {}
+}
+//- /app/List.java
+package p;
+class List {}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::ConflictingImport),
+            "{diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+
+        let diags = check(
+            r#"
+//- /app/Self.java
+package self;
+import self.List;
+class List {}
+"#,
+        );
+        assert!(
+            !diags.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::ConflictingImport | DiagnosticCode::UnresolvedImport
+            )),
             "{diags:?}"
         );
     }
