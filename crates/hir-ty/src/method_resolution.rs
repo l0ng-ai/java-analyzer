@@ -132,10 +132,13 @@ impl Inference {
                     } else {
                         self.from_raw.retain(|p| p != param);
                     }
-                } else if self.owners.contains(&param.owner) {
+                } else if self.owners.contains(&param.owner)
+                    && !self.approximate.contains(param)
+                    && !self.from_raw.contains(param)
+                {
                     // 同一个类型参数被多个实参约束：JLS §18 把它们都当作下界，取最小上界
-                    // （`asList(a, b)` 里 `T` 是 `lub(A, B)`）。合并不出确定的单个类型时
-                    // 保留已有的绑定，和以前一样；任一侧带着类型变量时也不合并
+                    // （`asList(a, b)` 里 `T` 是 `lub(A, B)`，`choose(b ? i : l, i)`）。合并不出
+                    // 确定的单个类型时保留已有的绑定；任一侧带着类型变量时也不合并
                     // （`lub` 对类型变量只能按声明的上界近似，可能丢信息）。
                     let Some(existing) = self.bindings.get(*param).cloned() else {
                         return;
@@ -144,7 +147,17 @@ impl Inference {
                         return;
                     }
                     let actual = actual.wildcard_bound(db).boxed(db);
-                    let combined = lub(db, &[existing, actual]);
+                    let mut combined = lub(db, &[existing.clone(), actual.clone()]);
+                    // 两个装箱数值类型的 lub 是交集（`Integer` 和 `Long` 都有
+                    // `Comparable`），推断时用公共父类 `Number`：数值方法都在它上面，
+                    // 两个实参也都适用
+                    let both_numeric = existing.unboxed(db).is_some_and(|p| p.is_numeric())
+                        && actual.unboxed(db).is_some_and(|p| p.is_numeric());
+                    if combined.is_unknown() && both_numeric {
+                        if let Some(class) = common_superclass(db, &existing, &actual) {
+                            combined = class;
+                        }
+                    }
                     if !combined.contains_unknown() {
                         self.bindings.set(*param, combined);
                     }
@@ -155,7 +168,7 @@ impl Inference {
                 // actual 是待推断的类型参数时把它定成 `X`（最小的解，和 javac 由
                 // `Stream<String>` 的下游 `Collector<? super T, ..>` 取 `T = String` 一样）。
                 if let Ty::TypeParam(param) = actual {
-                    if self.can_bind_from_arg(db, *param) && !bound.contains_unknown() {
+                    if self.can_bind_from_arg(*param) && !bound.contains_unknown() {
                         self.bindings.set(*param, (**bound).clone());
                     } else if let Ty::TypeParam(bound_param) = &**bound {
                         if self.owners.contains(&bound_param.owner)
@@ -680,6 +693,20 @@ pub(crate) fn mentions_type_param(ty: &Ty) -> bool {
         }
         _ => false,
     }
+}
+
+/// 两个类型最具体的公共父类（不算接口）；只有 `Object` 时返回 `None`。
+fn common_superclass(db: &dyn Db, a: &Ty, b: &Ty) -> Option<Ty> {
+    crate::subtype::all_super_tys(db, a)
+        .into_iter()
+        .find(|ty| match ty {
+            Ty::Class(class, _) => {
+                class.binary_name(db) != "java/lang/Object"
+                    && hir_def::class_header(db, *class).is_some_and(|data| !data.is_interface())
+                    && is_subtype(db, b, ty)
+            }
+            _ => false,
+        })
 }
 
 /// 方法自己的类型参数目前的绑定是否满足声明的上界（`<T extends Number>`）。

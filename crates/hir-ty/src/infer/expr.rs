@@ -21,7 +21,7 @@ use crate::{
     method_resolution::{
         certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call, Inference,
     },
-    subtype::{binary_numeric_promotion, is_subtype, primitive_widens},
+    subtype::{binary_numeric_promotion, is_subtype, lub, primitive_widens},
     ty::{Subst, Ty},
 };
 
@@ -904,21 +904,37 @@ impl InferCtx<'_> {
         boxed.all(|ty| ty == first).then_some(first)
     }
 
-    /// switch 表达式各分支结果的合并类型：数值时按数值选择上下文（含窄类型规则），
-    /// 否则沿用原来的分支合并。
+    /// switch 表达式各分支结果的合并类型：有 `null` 结果时不是数值 switch，各结果装箱后
+    /// 取最小上界（JLS §15.28.1）；否则数值时按数值选择上下文（含窄类型规则），
+    /// 其余按条件表达式的规则合并。
     fn merge_switch_results(&self, results: &[ResultTy]) -> Option<Ty> {
+        let has_null = results.iter().any(|r| r.ty == Ty::Null);
         let choices: Vec<(Ty, Option<&ast::Expr>)> = results
             .iter()
             .map(|r| (r.ty.clone(), r.expr.as_ref()))
             .collect();
-        if let Some(ty) = self.numeric_choice(&choices) {
-            return Some(ty);
+        if !has_null {
+            if let Some(ty) = self.numeric_choice(&choices) {
+                return Some(ty);
+            }
         }
         results
             .iter()
             .filter(|r| !matches!(r.ty, Ty::Unknown | Ty::Null))
-            .map(|r| r.ty.clone())
-            .reduce(|a, b| self.merge_branches(&a, &b))
+            .map(|r| {
+                if has_null {
+                    r.ty.boxed(self.db)
+                } else {
+                    r.ty.clone()
+                }
+            })
+            .reduce(|a, b| {
+                if has_null {
+                    self.merge_reference_types(&a, &b)
+                } else {
+                    self.merge_branches(&a, &b)
+                }
+            })
     }
 
     /// 数值选择上下文（条件表达式、switch 表达式的结果，JLS §15.25 / §5.6）的类型：
@@ -926,6 +942,11 @@ impl InferCtx<'_> {
     /// 否则按基本类型提升取第一个所有类型都能拓宽到的类型。不是数值时返回 `None`。
     fn numeric_choice(&self, choices: &[(Ty, Option<&ast::Expr>)]) -> Option<Ty> {
         use PrimitiveType as P;
+        // 结果类型都相同时 javac 直接取这个类型（`Integer` 和 `Integer` 仍是 `Integer`，
+        // switch 只有一个结果时也是它的类型），不再做数值提升
+        if choices.windows(2).all(|w| w[0].0 == w[1].0) {
+            return None;
+        }
         let unboxed = choices
             .iter()
             .map(|(ty, _)| ty.unboxed(self.db))
@@ -5190,7 +5211,7 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 条件表达式两个分支的合并类型（JLS §15.25 的简化版）。
+    /// 条件表达式 / switch 表达式各结果的合并类型（JLS §15.25、§15.28.1）。
     fn merge_branches(&self, a: &Ty, b: &Ty) -> Ty {
         let db = self.db;
         if a == b {
@@ -5202,30 +5223,42 @@ impl InferCtx<'_> {
             (Ty::Unknown, other) | (other, Ty::Unknown) => other.clone(),
             (Ty::Null, other) | (other, Ty::Null) => other.boxed(db),
             _ => {
-                if a.is_primitive() || b.is_primitive() {
-                    // 基本类型和它的包装类（`byte` 和 `Byte`）得到这个基本类型，`byte` 和 `short`
-                    // 得到 `short`，不做二元数值提升（JLS §15.25）
-                    if let (Some(x), Some(y)) = (a.unboxed(db), b.unboxed(db)) {
-                        use PrimitiveType::{Byte, Short};
-                        if x == y {
-                            return Ty::Primitive(x);
-                        }
-                        if matches!((x, y), (Byte, Short) | (Short, Byte)) {
-                            return Ty::Primitive(Short);
-                        }
+                // 数值条件表达式（JLS §15.25）：两边都能拆箱成数值时，拆箱后类型相同取
+                // 这个类型（`byte` 和 `Byte` 得到 `byte`），否则二元数值提升
+                // （`Integer` 和 `Long` 得到 `long`）。javac 对 `byte` 和 `short`
+                // 得到 `short`，不是二元数值提升的 `int`。
+                if let (Some(x), Some(y)) = (a.unboxed(db), b.unboxed(db)) {
+                    use PrimitiveType::{Byte, Short};
+                    if x == y {
+                        return Ty::Primitive(x);
                     }
-                    let numeric = self.numeric_result(a, b);
-                    if !numeric.is_unknown() {
-                        return numeric;
+                    if matches!((x, y), (Byte, Short) | (Short, Byte)) {
+                        return Ty::Primitive(Short);
+                    }
+                    if x.is_numeric() && y.is_numeric() {
+                        return Ty::Primitive(binary_numeric_promotion(x, y));
                     }
                 }
+                // 其余是引用条件表达式：结果是两个类型的最小上界（JLS §4.10.4）
                 let (a, b) = (a.boxed(db), b.boxed(db));
-                if is_subtype(db, &a, &b) {
-                    b
-                } else {
-                    a
-                }
+                self.merge_reference_types(&a, &b)
             }
+        }
+    }
+
+    /// 两个引用类型的合并：一个类型是另一个的父类型时直接取它，否则取最小上界。
+    /// 最小上界算不出单个类型（交集、泛型、数组）时返回 `Unknown`，宁可不报也不误报。
+    fn merge_reference_types(&self, a: &Ty, b: &Ty) -> Ty {
+        let db = self.db;
+        if a == b {
+            return a.clone();
+        }
+        if is_subtype(db, a, b) {
+            b.clone()
+        } else if is_subtype(db, b, a) {
+            a.clone()
+        } else {
+            lub(db, &[a.clone(), b.clone()])
         }
     }
 }

@@ -4299,7 +4299,120 @@ public class Main {
     }
     boolean mixed(int k, Integer i, long l) {
         var v = switch (k) { case 0 -> i; case 1 -> l; default -> null; };
+        if (v == null) return true;
         return v == i;
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 按源码顺序收集满足条件的表达式的类型（推不出来时是 `?`）。
+    fn expr_types(text: &str, keep: fn(&ast::Expr) -> bool) -> Vec<String> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        root.descendants()
+            .filter_map(ast::Expr::cast)
+            .filter(keep)
+            .map(|e| {
+                sema.type_of_expr(file, &e)
+                    .map(|ty| ty.display(&fx.db).to_string())
+                    .unwrap_or_else(|| "?".to_owned())
+            })
+            .collect()
+    }
+
+    /// 条件表达式和 switch 表达式的结果类型（JLS §15.25、§15.28.1）：两个装箱数值类型按
+    /// javac 的数值规则提升（`Integer` 和 `Long` 是 `long`，`byte` 和 `Byte` 是 `byte`），
+    /// 其余是 lub。`null` 分支保留：`b ? null : "a"` 是 `String`，`b ? null : 1` 是 `Integer`。
+    #[test]
+    fn conditional_and_switch_result_types() {
+        let text = r#"
+class Main {
+    static class P {}
+    static class A extends P {}
+    static class Z extends P {}
+    void f(boolean b, Integer i, Long l, A a, Z z, String s, Boolean bo) {
+        var x1 = b ? i : l;
+        var x2 = b ? a : z;
+        var x3 = b ? null : s;
+        var x4 = b ? null : 1;
+        var x5 = b ? i : i;
+        var x6 = b ? i : 1;
+        var x7 = b ? 'a' : 1;
+        var x8 = b ? 'a' : 1L;
+        var x9 = b ? l : bo;
+        var x10 = switch (1) { case 0 -> i; default -> l; };
+        var x11 = switch (1) { case 0 -> a; default -> z; };
+        var x12 = switch (1) { case 0 -> null; default -> s; };
+        var x13 = switch (1) { case 0 -> null; default -> 1; };
+        var x14 = switch (1) { case 0 -> i; case 1 -> l; default -> null; };
+    }
+}
+"#;
+        assert_eq!(
+            expr_types(text, |e| matches!(e, ast::Expr::ConditionalExpr(_))),
+            ["long", "Main.P", "String", "Integer", "Integer", "int", "char", "long", "Object",]
+        );
+        assert_eq!(
+            expr_types(text, |e| matches!(e, ast::Expr::SwitchExpr(_))),
+            ["long", "Main.P", "String", "Integer", "Number"]
+        );
+    }
+
+    /// #162 的复现：条件表达式和 switch 表达式的结果类型是最小上界，静态成员按它查找，
+    /// 重载决议和 `==` 都按它检查。javac 25 编译无错误。
+    #[test]
+    fn conditional_and_switch_reference_results_use_the_lub() {
+        let diags = check(
+            r#"
+class Cond {
+    static class P { static Long value = 1L; }
+    static class A extends P { static Integer value = 1; }
+    static class Z extends P {}
+    static String pick(A a) { return ""; }
+    static int pick(P p) { return 0; }
+    static <T> T choose(T a, T b) { return a; }
+
+    void numeric(boolean b, Integer i, Long l) {
+        var n = b ? i : l;
+        n = 5L;
+    }
+
+    boolean generic(boolean b, Integer i, Long l) {
+        var v = choose(b ? i : l, i);
+        return v == i;
+    }
+
+    int reference(boolean b, A a, Z z) {
+        var x = b ? a : z;
+        return pick(x);
+    }
+
+    int switchResult(int k, A a, Z z) {
+        var x = switch (k) { case 0 -> a; default -> z; };
+        return pick(x);
+    }
+
+    Long staticMember(boolean b, A a, Z z) {
+        var x = b ? a : z;
+        return x.value;
+    }
+
+    boolean unrelated(boolean b, Long l, Boolean bo, Integer i) {
+        return (b ? l : bo) == i;
+    }
+
+    boolean nested(boolean b, Integer i, Long l, Boolean bo) {
+        return (b ? (b ? i : l) : bo) == i;
+    }
+
+    boolean nestedNull(int k, boolean b, Integer i, Long l) {
+        var v = switch (k) { case 0 -> b ? i : l; default -> null; };
+        return v == null;
     }
 }
 "#,
