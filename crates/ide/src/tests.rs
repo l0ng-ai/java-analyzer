@@ -12,6 +12,49 @@ fn position(fx: &Fixture) -> FilePosition {
     FilePosition { file_id, offset }
 }
 
+/// 第一个包含 `needle` 的文件里的位置。
+fn position_at(fx: &Fixture, needle: &str) -> FilePosition {
+    for file in &fx.files {
+        let text: &str = file.source.text(&fx.db);
+        if let Some(idx) = text.find(needle) {
+            return FilePosition {
+                file_id: file.file_id,
+                offset: syntax::TextSize::from(idx as u32),
+            };
+        }
+    }
+    panic!("fixture 里没有 `{needle}`");
+}
+
+/// 引用所在行的文本（去掉缩进）。
+fn reference_lines(fx: &Fixture, needle: &str, include_declaration: bool) -> Vec<String> {
+    let refs =
+        references::find_all_refs(&fx.db, position_at(fx, needle), include_declaration).unwrap();
+    let file = fx.file();
+    let text: &str = file.source.text(&fx.db);
+    refs.iter()
+        .map(|r| {
+            let start = usize::from(r.range.start());
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            text[line_start..line_end].trim().to_owned()
+        })
+        .collect()
+}
+
+/// 跳转到实现的目标（名字）。
+fn implementation_names(fx: &Fixture, needle: &str) -> Vec<String> {
+    navigation::goto_implementation(&fx.db, position_at(fx, needle))
+        .map(|result| {
+            result
+                .info
+                .iter()
+                .map(|nav| slice(fx, &nav.file, nav.focus_range).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn slice<'a>(fx: &'a Fixture, file: &NavFile, range: TextRange) -> &'a str {
     let NavFile::Source(file_id) = file else {
         panic!("目标不在源码里")
@@ -168,6 +211,91 @@ fn goto_implementation_of_methods_that_cannot_be_overridden() {
         let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
         assert_eq!(result.info.len(), expected, "{source}");
     }
+}
+
+/// 只有数组元素类型不同的重载不是同一条覆写链（#154）。
+const ARRAY_OVERLOADS: &str = r#"
+class Arr {
+    void take(int[] a) {}
+    void take(String[] a) {}
+    void opts(Integer... a) {}
+    void opts(String... a) {}
+    void use(Sub s) {
+        take(new int[0]);
+        take(new String[0]);
+        opts(1, 2);
+        opts("a", "b");
+        s.take(new long[0]);
+    }
+}
+class Sub extends Arr {
+    void take(long[] a) {}
+}
+"#;
+
+#[test]
+fn references_separate_array_element_overloads() {
+    let fx = fixture(ARRAY_OVERLOADS);
+    assert_eq!(
+        reference_lines(&fx, "take(int[] a)", false),
+        vec!["take(new int[0]);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "take(String[] a)", false),
+        vec!["take(new String[0]);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "opts(Integer... a)", false),
+        vec!["opts(1, 2);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "opts(String... a)", false),
+        vec!["opts(\"a\", \"b\");".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "take(long[] a)", false),
+        vec!["s.take(new long[0]);".to_owned()]
+    );
+}
+
+#[test]
+fn goto_implementation_separates_array_element_overloads() {
+    let fx = fixture(ARRAY_OVERLOADS);
+    assert!(implementation_names(&fx, "take(int[] a)").is_empty());
+    assert!(implementation_names(&fx, "take(String[] a)").is_empty());
+    assert!(implementation_names(&fx, "opts(Integer... a)").is_empty());
+    assert!(implementation_names(&fx, "opts(String... a)").is_empty());
+    assert!(implementation_names(&fx, "take(long[] a)").is_empty());
+}
+
+#[test]
+fn override_family_follows_supertype_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    void put(T value) {}
+}
+class Sub extends Base<String> {
+    void put(String value) {}
+    void use(Sub s) {
+        s.put("x");
+    }
+}
+class User {
+    void use(Base<String> b) {
+        b.put("y");
+    }
+}
+"#,
+    );
+    assert_eq!(
+        reference_lines(&fx, "put(T value)", false),
+        vec!["s.put(\"x\");".to_owned(), "b.put(\"y\");".to_owned()]
+    );
+    assert_eq!(
+        implementation_names(&fx, "put(T value)"),
+        vec!["put".to_owned()]
+    );
 }
 
 #[test]
