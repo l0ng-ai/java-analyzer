@@ -464,12 +464,19 @@ impl<'a> Incompatibility<'a> {
                     .iter()
                     .zip(sup_args.iter())
                     .any(|(arg, sup_arg)| {
-                        // 直接是被捕获的通配符：当作一个新的类型变量（捕获变量）
+                        // 直接是被捕获的通配符：当作一个新的类型变量（捕获变量）。已经捕获过的
+                        // （`Wildcard::Capture`，带着上下界）是确定的类型，按下面的一般情形判断
                         if let Ty::TypeParam(param) = arg {
                             if param.owner == owner {
-                                if let Some(w @ Ty::Wildcard(_)) = sub_args.get(param.idx as usize)
-                                {
-                                    return self.capture_not_contained(*param, w, sup_arg, depth);
+                                match sub_args.get(param.idx as usize) {
+                                    Some(captured @ Ty::Wildcard(Wildcard::Capture { .. })) => {
+                                        return self.not_contained(sup_arg, captured, depth);
+                                    }
+                                    Some(w @ Ty::Wildcard(_)) => {
+                                        return self
+                                            .capture_not_contained(*param, w, sup_arg, depth);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }

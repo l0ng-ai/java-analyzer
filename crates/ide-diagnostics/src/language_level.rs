@@ -600,21 +600,6 @@ pub(crate) fn feature_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     .map_or_else(|| first_token(&node), |t| t.text_range());
                 checker.check(LOCAL_TYPE_DECLS, keyword);
             }
-            SyntaxKind::ANNOTATION_TYPE_DECL if is_local_type_decl(&node) => {
-                let range = token_of(&node, SyntaxKind::INTERFACE_KW)
-                    .map_or_else(|| first_token(&node), |t| t.text_range());
-                checker.push(Diagnostic {
-                    range,
-                    message: base_db::trs!(
-                        "此处不允许声明注解类型",
-                        "annotation interface declaration not allowed here"
-                    )
-                    .to_owned(),
-                    severity: Severity::Error,
-                    code: DiagnosticCode::MisplacedDeclaration,
-                    unused: false,
-                });
-            }
             SyntaxKind::FIELD_DECL
             | SyntaxKind::INITIALIZER_BLOCK
             | SyntaxKind::CLASS_DECL

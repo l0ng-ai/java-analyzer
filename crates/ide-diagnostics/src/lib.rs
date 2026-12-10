@@ -11691,6 +11691,70 @@ class Main {
         );
     }
 
+    /// 由带通配符的实参推出的类型参数是捕获变量：返回值赋给上界、`? super T` 捕获出来的
+    /// 类型实参放进 `? super T`，都合法。
+    #[test]
+    fn captured_type_arguments_are_assignable_to_their_bounds() {
+        let diags = check(
+            r#"
+interface Ann { }
+interface Box<T> { }
+interface Pair<X, Y> { }
+interface Coll<T, A> { Pair<A, T> acc(); }
+
+class Main {
+    static <A extends Ann> A get(Box<A> type) { return null; }
+    static <T> T first(Box<T> box) { return null; }
+
+    void f(Box<? extends Ann> t, Box<?> any) {
+        Ann a = get(t);
+        Object o = first(any);
+    }
+
+    <T, A> void g(Coll<? super T, A> c) {
+        Pair<A, ? super T> p = c.acc();
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+    }
+
+    /// 泛型调用的结果作为实参时还会按形参调整类型实参：`of(sub, sub)` 能传给 `Box<Base>`；
+    /// 调整也救不回来时（`Integer` 不是 `String` 的子类型）才报没有适用的方法。
+    #[test]
+    fn generic_call_results_adapt_to_the_parameter() {
+        let diags = check(
+            r#"
+interface Box<T> { }
+class Base { }
+class Sub extends Base { }
+
+class Main {
+    static <T> Box<T> of(T a, T b) { return null; }
+    static void takeBase(Box<Base> b) { }
+    static void takeStrings(Box<String> b) { }
+
+    void f() {
+        takeBase(of(new Sub(), new Sub()));
+        takeStrings(of(1, 2));
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["takeStrings"], "{diags:?}");
+    }
+
     /// 跨包引用包私有的顶层类 / 成员类型，以及不满足访问规则的 protected 成员类型（#308）。
     /// javac 在 import 行和每次使用处都报错；这里只在使用处报。
     #[test]
@@ -12659,7 +12723,7 @@ class Legal implements AutoCloseable {
         }
     }
 
-    /// 局部注解类型在哪个级别都不允许。
+    /// 局部注解类型在哪个级别都不允许（由 `placement` 报 not-allowed-here）。
     #[test]
     fn local_annotation_type_is_never_allowed() {
         let text = r#"class T { void m() { @interface A { } } }"#;
@@ -12668,8 +12732,7 @@ class Legal implements AutoCloseable {
             assert_eq!(
                 diags
                     .iter()
-                    .filter(|(code, text)| *code == DiagnosticCode::MisplacedDeclaration
-                        && text == "interface")
+                    .filter(|(code, _)| *code == DiagnosticCode::NotAllowedHere)
                     .count(),
                 1,
                 "level {level}: {diags:?}"
@@ -12685,7 +12748,7 @@ class Legal implements AutoCloseable {
             assert!(
                 !diags
                     .iter()
-                    .any(|(code, _)| *code == DiagnosticCode::MisplacedDeclaration),
+                    .any(|(code, _)| *code == DiagnosticCode::NotAllowedHere),
                 "{text}: {diags:?}"
             );
         }

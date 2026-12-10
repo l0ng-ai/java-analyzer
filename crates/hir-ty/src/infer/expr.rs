@@ -441,6 +441,105 @@ impl InferCtx<'_> {
         value
     }
 
+    /// `new` 后面的类型：`outer.new Inner()` 按限定符类型的成员类解析，`new T()` 报错。
+    /// 单独成函数，免得 [`Self::infer_value_inner`] 的栈帧变大（它按表达式嵌套递归）。
+    #[inline(never)]
+    fn new_expr_type(&mut self, qualifier_ty: Option<&Ty>, ty_node: &ast::Type) -> Ty {
+        let db = self.db;
+        // `outer.new Inner()`：`Inner` 是 `outer` 的类型的成员类，不按词法作用域解析
+        let mut missing_member = None;
+        let inner_of_qualifier = match (qualifier_ty, ty_node) {
+            (Some(receiver @ Ty::Class(outer, _)), ast::Type::ClassType(class_ty)) => {
+                match class_ty
+                    .name_ref()
+                    .as_ref()
+                    .and_then(|name| member_type(db, *outer, &name.text()))
+                {
+                    Some(inner) => Some(Ty::class(inner)),
+                    // 限定符的类型是已知的类、继承链可靠却没有这个成员类：javac 报
+                    // cannot find symbol，不能再按词法作用域解析（外层类的同名成员类不算）
+                    None => match class_ty.name_ref() {
+                        Some(name) if self.can_report_missing_member(receiver) => {
+                            missing_member = Some((
+                                name.text(),
+                                name.syntax().text_range(),
+                                receiver.display(db),
+                            ));
+                            Some(Ty::Unknown)
+                        }
+                        // 拿不准：保持原来的词法解析
+                        _ => None,
+                    },
+                }
+            }
+            (Some(_), _) => Some(Ty::Unknown),
+            _ => None,
+        };
+        if let Some((name, range, outer)) = missing_member {
+            self.diagnostic(
+                range,
+                InferDiagnosticKind::MissingMemberType { name, outer },
+            );
+        }
+        let ty = inner_of_qualifier.unwrap_or_else(|| self.lower_ty(ty_node));
+        if let Ty::TypeParam(param) = &ty {
+            if !self.suppress_unresolved {
+                self.diagnostic(
+                    ty_node.syntax().text_range(),
+                    InferDiagnosticKind::NewTypeVariable {
+                        ty: crate::ty::type_param_name(db, *param),
+                    },
+                );
+            }
+        }
+        ty
+    }
+
+    /// 类字面量 `X.class`，`T.class` 报错。单独成函数的原因同 [`Self::new_expr_type`]。
+    #[inline(never)]
+    fn infer_class_literal(&mut self, it: &ast::ClassLiteral) -> Ty {
+        let db = self.db;
+        let mut type_var = None;
+        let inner = if let Some(t) = it.ty() {
+            let inner = self.lower_ty(&t);
+            type_var = class_literal_type_param(&inner);
+            inner
+        } else if let Some(e) = it.expr() {
+            // `T.class` 解析成 `CLASS_LITERAL(NameExpr)`：名字的解析结果还是类型变量时
+            // 它没有被局部变量或字段遮住
+            let value = self.infer_value(&e, None);
+            if let ast::Expr::NameExpr(name) = &e {
+                if let Some(name_ref) = name.name_ref() {
+                    if let Some(Resolution::TypeParam(param)) =
+                        self.result.resolutions.get(&name_ref.syntax().text_range())
+                    {
+                        type_var = Some(*param);
+                    }
+                }
+            }
+            match value {
+                Value::Type(class) => Ty::class(class),
+                _ => Ty::Unknown,
+            }
+        } else {
+            Ty::Unknown
+        };
+        if let Some(param) = type_var {
+            if !self.suppress_unresolved {
+                self.diagnostic(
+                    it.syntax().text_range(),
+                    InferDiagnosticKind::ClassLiteralTypeVariable {
+                        ty: crate::ty::type_param_name(db, param),
+                    },
+                );
+            }
+        }
+        match lookup_class(db, "java/lang/Class") {
+            Some(class) => Ty::class_with_args(class, vec![inner.boxed(db)]),
+            None => Ty::Unknown,
+        }
+    }
+
     fn infer_value_inner(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> Value {
         let db = self.db;
         // 期望类型是声明出来的目标类型：只传给方法调用本身和括号、条件表达式的分支
@@ -558,52 +657,7 @@ impl InferCtx<'_> {
                     }
                     return Value::Ty(Ty::Unknown);
                 };
-                // `outer.new Inner()`：`Inner` 是 `outer` 的类型的成员类，不按词法作用域解析
-                let mut missing_member = None;
-                let inner_of_qualifier = match (&qualifier_ty, &ty_node) {
-                    (Some(receiver @ Ty::Class(outer, _)), ast::Type::ClassType(class_ty)) => {
-                        match class_ty
-                            .name_ref()
-                            .as_ref()
-                            .and_then(|name| member_type(db, *outer, &name.text()))
-                        {
-                            Some(inner) => Some(Ty::class(inner)),
-                            // 限定符的类型是已知的类、继承链可靠却没有这个成员类：javac 报
-                            // cannot find symbol，不能再按词法作用域解析（外层类的同名成员类不算）
-                            None => match class_ty.name_ref() {
-                                Some(name) if self.can_report_missing_member(receiver) => {
-                                    missing_member = Some((
-                                        name.text(),
-                                        name.syntax().text_range(),
-                                        receiver.display(db),
-                                    ));
-                                    Some(Ty::Unknown)
-                                }
-                                // 拿不准：保持原来的词法解析
-                                _ => None,
-                            },
-                        }
-                    }
-                    (Some(_), _) => Some(Ty::Unknown),
-                    _ => None,
-                };
-                if let Some((name, range, outer)) = missing_member {
-                    self.diagnostic(
-                        range,
-                        InferDiagnosticKind::MissingMemberType { name, outer },
-                    );
-                }
-                let ty = inner_of_qualifier.unwrap_or_else(|| self.lower_ty(&ty_node));
-                if let Ty::TypeParam(param) = &ty {
-                    if !self.suppress_unresolved {
-                        self.diagnostic(
-                            ty_node.syntax().text_range(),
-                            InferDiagnosticKind::NewTypeVariable {
-                                ty: crate::ty::type_param_name(db, *param),
-                            },
-                        );
-                    }
-                }
+                let ty = self.new_expr_type(qualifier_ty.as_ref(), &ty_node);
                 let (diamond, key) = match &ty_node {
                     ast::Type::ClassType(class_ty) => (
                         class_ty
@@ -773,47 +827,7 @@ impl InferCtx<'_> {
                 self.infer_method_ref(it, expected);
                 expected.cloned().unwrap_or(Ty::Unknown)
             }
-            ast::Expr::ClassLiteral(it) => {
-                let mut type_var = None;
-                let inner = if let Some(t) = it.ty() {
-                    let inner = self.lower_ty(&t);
-                    type_var = class_literal_type_param(&inner);
-                    inner
-                } else if let Some(e) = it.expr() {
-                    // `T.class` 解析成 `CLASS_LITERAL(NameExpr)`：名字的解析结果还是类型变量时
-                    // 它没有被局部变量或字段遮住
-                    let value = self.infer_value(&e, None);
-                    if let ast::Expr::NameExpr(name) = &e {
-                        if let Some(name_ref) = name.name_ref() {
-                            if let Some(Resolution::TypeParam(param)) =
-                                self.result.resolutions.get(&name_ref.syntax().text_range())
-                            {
-                                type_var = Some(*param);
-                            }
-                        }
-                    }
-                    match value {
-                        Value::Type(class) => Ty::class(class),
-                        _ => Ty::Unknown,
-                    }
-                } else {
-                    Ty::Unknown
-                };
-                if let Some(param) = type_var {
-                    if !self.suppress_unresolved {
-                        self.diagnostic(
-                            it.syntax().text_range(),
-                            InferDiagnosticKind::ClassLiteralTypeVariable {
-                                ty: crate::ty::type_param_name(db, param),
-                            },
-                        );
-                    }
-                }
-                match lookup_class(db, "java/lang/Class") {
-                    Some(class) => Ty::class_with_args(class, vec![inner.boxed(db)]),
-                    None => Ty::Unknown,
-                }
-            }
+            ast::Expr::ClassLiteral(it) => self.infer_class_literal(it),
             ast::Expr::SwitchExpr(it) => {
                 let scrutinee = it
                     .scrutinee()
@@ -1968,6 +1982,9 @@ impl InferCtx<'_> {
         }
         // 方法 / 被构造类的类型参数 → 目标类型要求它等于的类型
         let mut target = Subst::empty();
+        // 返回类型本身就是类型变量时，目标类型只给出它的上界（`Annotation a = get(cls)` 里
+        // `A <: Annotation`），不是等式
+        let bare_return = matches!(&ret, Ty::TypeParam(param) if param.owner == owner);
         if let Ty::TypeParam(param) = &ret {
             // 返回类型本身就是待推断的类型变量（`<T extends Number> T num()`）：目标类型直接
             // 固定它，没有类型实参可以对齐
@@ -2058,7 +2075,10 @@ impl InferCtx<'_> {
             // 参数化类型的实参（`List<List<String>> x = List.of(ints);`）或形参
             // （`Optional<List<String>> o = maybe.map(wrap);`）：实参的类型要完全确定，
             // 形参类型里按接收者代换的部分也要可靠
+            // 形参是参数化类型时它把类型变量定成实参里的类型（可能是捕获变量），只要那个类型
+            // 在上界之内就行；按等式代换目标类型会误报，这种情形不下结论
             let generic_mismatch = !simple_mismatch
+                && !bare_return
                 && !self.suppress_unresolved
                 && self.choice_is_certain(call.method, arg_list, receiver)
                 && (matches!(formal, Ty::TypeParam(_))
@@ -3104,12 +3124,16 @@ impl InferCtx<'_> {
             }
         };
         let arg_rejects = |idx: usize, arg: &Ty, param: &Ty| -> bool {
+            // 泛型调用的结果（`List.of(x)`）在实参位置还会按形参调整类型实参，只有调整也救不
+            // 回来时才算传不进
+            let certain = self.type_is_certain(&arg_exprs[idx]);
+            let poly = !certain && self.call_result_is_certain(&arg_exprs[idx]);
             let generic = !self.suppress_unresolved
                 && !self.inference_overlaps_scope(&[owner])
                 && self.candidate_subst_certain(call_receiver, candidate.id)
-                && (self.type_is_certain(&arg_exprs[idx])
-                    || self.call_result_is_certain(&arg_exprs[idx]))
-                && self.certainly_incompatible_inferring(arg, param, &inferred);
+                && (certain || poly)
+                && self.certainly_incompatible_inferring(arg, param, &inferred)
+                && (!poly || self.poly_result_unadaptable(arg, param));
             if generic {
                 return true;
             }
@@ -3674,6 +3698,33 @@ impl InferCtx<'_> {
                     })
                     .count()
                     == 1
+            })
+    }
+
+    /// 泛型调用的结果 `arg` 即使按形参 `param` 调整类型实参也传不进去：把 `arg` 投影到
+    /// `param` 的类上，有一位形参的类型实参是具体类型 `B` 或 `? extends B`，而实参那一位
+    /// 不是 `B` 的子类型（`List.of(1)` 传给 `Collection<? extends String>`）。实参那一位只能
+    /// 往父类型调，`? super B`、`?` 总能满足。
+    fn poly_result_unadaptable(&self, arg: &Ty, param: &Ty) -> bool {
+        let db = self.db;
+        let Ty::Class(param_class, param_args) = param else {
+            return false;
+        };
+        let Some(Ty::Class(_, lifted)) = crate::subtype::find_super(db, arg, *param_class) else {
+            return false;
+        };
+        lifted.len() == param_args.len()
+            && lifted.iter().zip(param_args.iter()).any(|(a, p)| {
+                let bound = match p {
+                    Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => &**bound,
+                    Ty::Wildcard(_) => return false,
+                    other => other,
+                };
+                !a.contains_unknown()
+                    && !bound.contains_unknown()
+                    && !mentions_type_param(a)
+                    && !mentions_type_param(bound)
+                    && !is_subtype(db, a, bound)
             })
     }
 

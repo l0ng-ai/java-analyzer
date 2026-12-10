@@ -9,7 +9,7 @@ class Main {
     void m() {
         /*@local_enum*/enum E { A }
         /*@local_interface*/interface I { }
-        @/*@local_ann*/interface A { }
+        /*@local_ann*/@interface A { }
         /*@local_record*/record R(int x) { }
         int /*@decl*/_ = f();
         /*@assign*/_ = 2;
@@ -23,7 +23,7 @@ class Main {
 //? level 13
 //? diag feature-not-available local_enum
 //? diag feature-not-available local_interface
-//? diag misplaced-declaration local_ann
+//? diag not-allowed-here local_ann
 //? diag feature-not-available local_record
 //? diag feature-not-available decl
 //? diag underscore-not-allowed assign
