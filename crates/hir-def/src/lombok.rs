@@ -549,6 +549,7 @@ fn method(
         throws: Vec::new(),
         flags,
         has_body: true,
+        has_default: false,
         decl,
     }
 }
@@ -579,6 +580,7 @@ fn constructor(data: &ClassData, params: Vec<ParamData>, flags: u32) -> MethodDa
         throws: Vec::new(),
         flags: Modifiers(flags | Modifiers::SYNTHETIC),
         has_body: true,
+        has_default: false,
         decl: data.decl,
     }
 }

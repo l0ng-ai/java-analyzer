@@ -1,0 +1,437 @@
+//! 注解使用处的规则（JLS 9.7）：元素名必须存在、同一个元素不能写两次、没有默认值的元素
+//! 必须给出、元素值要能赋给元素、单元素简写只能用于名为 `value` 的元素。
+//!
+//! 和 [`crate::annotation_targets`] 一样看整个文件：注解的参数不在任何方法体里，
+//! 元素值按常量表达式的语法静态定型。定不下来时（不是字面量、名字解析不了……）不报：
+//! 宁可漏报，不可误报。
+
+use base_db::{Db, SourceFile};
+use hir::{
+    class_header, field_ty, is_assignable, lookup_class, method_sig, resolve_type_path, ClassId,
+    ClassKind, Definition, MethodData, MethodId, Modifiers, PrimitiveType, Semantics, Ty, TypeNs,
+};
+use rustc_hash::FxHashSet;
+use syntax::{
+    ast::{self, AstNode},
+    SyntaxKind, SyntaxNode, TextRange,
+};
+
+use crate::{Diagnostic, DiagnosticCode, Severity};
+
+pub(crate) fn annotation_use_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
+    let text = file.text(db);
+    if !text.contains('@') {
+        return;
+    }
+    let sema = Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    for annotation in root.descendants().filter_map(ast::Annotation::cast) {
+        check_annotation(db, &sema, file, &annotation, out);
+    }
+}
+
+/// 一次检查需要的上下文。
+struct Ctx<'a, 'db> {
+    db: &'a dyn Db,
+    sema: &'a Semantics<'db>,
+    file: SourceFile,
+}
+
+fn check_annotation(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    annotation: &ast::Annotation,
+    out: &mut Vec<Diagnostic>,
+) {
+    let ctx = Ctx { db, sema, file };
+    let Some(name) = annotation.name() else {
+        return;
+    };
+    let scope = sema.type_scope(file, annotation.syntax());
+    let Some(TypeNs::Class(class)) = resolve_type_path(db, &scope, &name.segments()) else {
+        return;
+    };
+    let Some(data) = class_header(db, class) else {
+        return;
+    };
+    if data.kind != ClassKind::Annotation {
+        return;
+    }
+    let mut provided: FxHashSet<String> = FxHashSet::default();
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    if let Some(list) = annotation.arg_list() {
+        for arg in list.args() {
+            let named = arg.name_ref();
+            let element_name = named
+                .as_ref()
+                .map_or_else(|| "value".to_owned(), |n| n.text().to_string());
+            let element = data
+                .methods_named(&element_name)
+                .find(|(_, m)| is_element(m));
+            match &named {
+                Some(named) => {
+                    if element.is_none() {
+                        // javac 对不存在的元素只说找不到，不把它算进重复检查
+                        out.push(invalid(
+                            named.syntax().text_range(),
+                            base_db::tr!(
+                                "注解 @{} 没有名为 {} 的元素",
+                                "Annotation @{} has no element named '{}'",
+                                data.name,
+                                element_name
+                            ),
+                        ));
+                    } else if !seen.insert(element_name.clone()) {
+                        out.push(invalid(
+                            named.syntax().text_range(),
+                            base_db::tr!(
+                                "元素 {} 在注解 @{} 里重复出现",
+                                "duplicate element '{}' in annotation @{}",
+                                element_name,
+                                data.name
+                            ),
+                        ));
+                    }
+                }
+                // 单元素简写：隐含的元素是 `value`
+                None if element.is_none() => out.push(invalid(
+                    arg_value_range(&arg),
+                    base_db::tr!(
+                        "注解 @{} 没有元素 value，不能用单元素简写",
+                        "Annotation @{} has no element 'value'; the single-element shorthand is not applicable",
+                        data.name
+                    ),
+                )),
+                None => {}
+            }
+            if let Some((idx, _)) = element {
+                let expected = method_sig(db, MethodId { class, idx }).ret.clone();
+                check_arg_value(&ctx, &expected, &arg, out);
+            }
+            provided.insert(element_name);
+        }
+    }
+    for m in data.methods.iter().filter(|m| is_element(m)) {
+        if !m.has_default && !provided.contains(m.name.as_str()) {
+            out.push(invalid(
+                name.syntax().text_range(),
+                base_db::tr!(
+                    "注解 @{} 缺少元素 {} 的默认值",
+                    "Annotation @{} is missing a default value for the element '{}'",
+                    data.name,
+                    m.name
+                ),
+            ));
+        }
+    }
+}
+
+/// 注解元素：注解类型里没有形参、没有方法体的抽象方法（常量字段和 static / default
+/// 方法都不是元素）。
+fn is_element(m: &MethodData) -> bool {
+    !m.is_constructor && m.params.is_empty() && m.flags.contains(Modifiers::ABSTRACT)
+}
+
+fn invalid(range: TextRange, message: String) -> Diagnostic {
+    Diagnostic {
+        range,
+        message,
+        severity: Severity::Error,
+        code: DiagnosticCode::InvalidAnnotation,
+        unused: false,
+    }
+}
+
+fn arg_value_range(arg: &ast::AnnotationArg) -> TextRange {
+    if let Some(annotation) = arg.value_annotation() {
+        return annotation.syntax().text_range();
+    }
+    arg.value_expr()
+        .map_or_else(|| arg.syntax().text_range(), |e| e.syntax().text_range())
+}
+
+/// 注解参数的值：表达式或嵌套注解。
+enum AnnotationValue {
+    Expr(ast::Expr),
+    Annotation(ast::Annotation),
+}
+
+impl AnnotationValue {
+    fn cast(node: &SyntaxNode) -> Option<AnnotationValue> {
+        if let Some(expr) = ast::Expr::cast(node.clone()) {
+            return Some(AnnotationValue::Expr(expr));
+        }
+        ast::Annotation::cast(node.clone()).map(AnnotationValue::Annotation)
+    }
+
+    fn range(&self) -> TextRange {
+        match self {
+            AnnotationValue::Expr(expr) => expr.syntax().text_range(),
+            AnnotationValue::Annotation(annotation) => annotation.syntax().text_range(),
+        }
+    }
+}
+
+fn check_arg_value(
+    ctx: &Ctx<'_, '_>,
+    expected: &Ty,
+    arg: &ast::AnnotationArg,
+    out: &mut Vec<Diagnostic>,
+) {
+    if let Some(annotation) = arg.value_annotation() {
+        check_value(ctx, expected, &AnnotationValue::Annotation(annotation), out);
+    } else if let Some(expr) = arg.value_expr() {
+        check_value(ctx, expected, &AnnotationValue::Expr(expr), out);
+    }
+}
+
+/// 值能否赋给元素类型。数组元素允许省略花括号（单个值就是只含一项的数组），
+/// `{...}` 里的每一项按组件类型检查。
+fn check_value(
+    ctx: &Ctx<'_, '_>,
+    expected: &Ty,
+    value: &AnnotationValue,
+    out: &mut Vec<Diagnostic>,
+) {
+    if let Ty::Array(component) = expected {
+        match value {
+            AnnotationValue::Expr(ast::Expr::ArrayInitializer(init)) => {
+                for child in init.syntax().children() {
+                    if let Some(value) = AnnotationValue::cast(&child) {
+                        check_value(ctx, component, &value, out);
+                    }
+                }
+            }
+            _ => check_value(ctx, component, value, out),
+        }
+        return;
+    }
+    if let AnnotationValue::Expr(ast::Expr::ArrayInitializer(init)) = value {
+        out.push(invalid(
+            init.syntax().text_range(),
+            base_db::tr!(
+                "不兼容的类型：数组初始值无法转换为 {}",
+                "incompatible types: array initializer cannot be converted to {}",
+                expected.display(ctx.db)
+            ),
+        ));
+        return;
+    }
+    let Some(actual) = value_ty(ctx, value) else {
+        return;
+    };
+    if assignable(ctx.db, &actual, expected) {
+        return;
+    }
+    out.push(invalid(
+        value.range(),
+        mismatch_message(ctx.db, &actual, expected),
+    ));
+}
+
+fn assignable(db: &dyn Db, actual: &Ty, expected: &Ty) -> bool {
+    if matches!(actual, Ty::Null) {
+        // null 可以赋给任何引用类型（数组也是），不能赋给基本类型
+        return expected.is_reference() || matches!(expected, Ty::Unknown);
+    }
+    if is_assignable(db, actual, expected) {
+        return true;
+    }
+    // 常量收窄（JLS 5.2）：int / char 常量可以赋给 byte、short、char。
+    // 值的范围不再细分：放不下的常量宁可漏报。
+    matches!(
+        (actual, expected),
+        (
+            Ty::Primitive(PrimitiveType::Int),
+            Ty::Primitive(PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char)
+        ) | (
+            Ty::Primitive(PrimitiveType::Char),
+            Ty::Primitive(PrimitiveType::Byte | PrimitiveType::Short)
+        )
+    )
+}
+
+fn mismatch_message(db: &dyn Db, actual: &Ty, expected: &Ty) -> String {
+    let lossy = matches!(
+        (actual, expected),
+        (Ty::Primitive(a), Ty::Primitive(b)) if a.is_numeric() && b.is_numeric()
+    );
+    if lossy {
+        base_db::tr!(
+            "不兼容的类型：从 {} 到 {} 可能有损转换",
+            "incompatible types: possible lossy conversion from {} to {}",
+            actual.display(db),
+            expected.display(db)
+        )
+    } else {
+        base_db::tr!(
+            "不兼容的类型：{} 无法转换为 {}",
+            "incompatible types: {} cannot be converted to {}",
+            actual.display(db),
+            expected.display(db)
+        )
+    }
+}
+
+fn value_ty(ctx: &Ctx<'_, '_>, value: &AnnotationValue) -> Option<Ty> {
+    match value {
+        AnnotationValue::Annotation(annotation) => annotation_class(ctx, annotation).map(Ty::class),
+        AnnotationValue::Expr(expr) => expr_ty(ctx, expr),
+    }
+}
+
+fn annotation_class(ctx: &Ctx<'_, '_>, annotation: &ast::Annotation) -> Option<ClassId> {
+    let name = annotation.name()?;
+    let scope = ctx.sema.type_scope(ctx.file, annotation.syntax());
+    match resolve_type_path(ctx.db, &scope, &name.segments())? {
+        TypeNs::Class(class) => Some(class),
+        TypeNs::TypeParam(_) => None,
+    }
+}
+
+/// 常量表达式的类型。只认能确定的写法，别的返回 `None`。
+fn expr_ty(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Option<Ty> {
+    match expr {
+        ast::Expr::Literal(literal) => literal_ty(ctx.db, literal),
+        ast::Expr::ParenExpr(paren) => expr_ty(ctx, &paren.expr()?),
+        ast::Expr::UnaryExpr(unary) => {
+            let operand = expr_ty(ctx, &unary.operand()?)?;
+            match unary.op_token()?.kind() {
+                SyntaxKind::BANG => Some(Ty::BOOLEAN),
+                SyntaxKind::MINUS | SyntaxKind::PLUS | SyntaxKind::TILDE => {
+                    numeric_promote(&operand)
+                }
+                _ => None,
+            }
+        }
+        ast::Expr::BinaryExpr(binary) => binary_ty(ctx, binary),
+        ast::Expr::CastExpr(cast) => Some(ctx.sema.resolve_type(ctx.file, &cast.ty()?)),
+        ast::Expr::NameExpr(name) => name_ty(ctx, &name.name_ref()?),
+        ast::Expr::FieldAccess(field) => name_ty(ctx, &field.name_ref()?),
+        // `Foo.class` 的类型是 `Class<Foo>`；组件类型拿不到时用 ?，对赋值检查最宽松
+        ast::Expr::ClassLiteral(_) => lookup_class(ctx.db, "java/lang/Class")
+            .map(|class| Ty::class_with_args(class, vec![Ty::Unknown])),
+        _ => None,
+    }
+}
+
+fn literal_ty(db: &dyn Db, literal: &ast::Literal) -> Option<Ty> {
+    Some(match literal.kind()? {
+        SyntaxKind::INT_LITERAL => Ty::INT,
+        SyntaxKind::LONG_LITERAL => Ty::Primitive(PrimitiveType::Long),
+        SyntaxKind::FLOAT_LITERAL => Ty::Primitive(PrimitiveType::Float),
+        SyntaxKind::DOUBLE_LITERAL => Ty::Primitive(PrimitiveType::Double),
+        SyntaxKind::CHAR_LITERAL => Ty::Primitive(PrimitiveType::Char),
+        SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK => Ty::string(db),
+        SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW => Ty::BOOLEAN,
+        SyntaxKind::NULL_KW => Ty::Null,
+        _ => return None,
+    })
+}
+
+fn name_ty(ctx: &Ctx<'_, '_>, name_ref: &ast::NameRef) -> Option<Ty> {
+    match ctx.sema.classify_name_ref(ctx.file, name_ref)? {
+        // 常量变量 / 枚举常量：类型就是字段的类型
+        Definition::Field(field) => Some(field_ty(ctx.db, field)),
+        _ => None,
+    }
+}
+
+fn binary_ty(ctx: &Ctx<'_, '_>, binary: &ast::BinaryExpr) -> Option<Ty> {
+    let op = binary.op_kind()?;
+    let lhs = binary.lhs().and_then(|e| expr_ty(ctx, &e));
+    let rhs = binary.rhs().and_then(|e| expr_ty(ctx, &e));
+    match op {
+        SyntaxKind::PLUS => {
+            if lhs.as_ref().is_some_and(|t| is_string(ctx.db, t))
+                || rhs.as_ref().is_some_and(|t| is_string(ctx.db, t))
+            {
+                Some(Ty::string(ctx.db))
+            } else {
+                numeric_promote2(&lhs?, &rhs?)
+            }
+        }
+        SyntaxKind::MINUS | SyntaxKind::STAR | SyntaxKind::SLASH | SyntaxKind::PERCENT => {
+            numeric_promote2(&lhs?, &rhs?)
+        }
+        SyntaxKind::AMP | SyntaxKind::PIPE | SyntaxKind::CARET => {
+            if matches!(lhs, Some(Ty::Primitive(PrimitiveType::Boolean)))
+                && matches!(rhs, Some(Ty::Primitive(PrimitiveType::Boolean)))
+            {
+                Some(Ty::BOOLEAN)
+            } else {
+                integral_promote2(&lhs?, &rhs?)
+            }
+        }
+        SyntaxKind::SHL | SyntaxKind::SHR | SyntaxKind::USHR => integral_promote2(&lhs?, &rhs?),
+        SyntaxKind::AMP_AMP
+        | SyntaxKind::PIPE_PIPE
+        | SyntaxKind::EQ_EQ
+        | SyntaxKind::NEQ
+        | SyntaxKind::LT
+        | SyntaxKind::GT
+        | SyntaxKind::LT_EQ
+        | SyntaxKind::GT_EQ => Some(Ty::BOOLEAN),
+        _ => None,
+    }
+}
+
+fn is_string(db: &dyn Db, ty: &Ty) -> bool {
+    matches!(ty, Ty::Class(class, _) if &*class.binary_name(db) == "java/lang/String")
+}
+
+fn numeric_promote(ty: &Ty) -> Option<Ty> {
+    let Ty::Primitive(p) = ty else {
+        return None;
+    };
+    Some(match p {
+        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char | PrimitiveType::Int => {
+            Ty::INT
+        }
+        PrimitiveType::Long => Ty::Primitive(PrimitiveType::Long),
+        PrimitiveType::Float => Ty::Primitive(PrimitiveType::Float),
+        PrimitiveType::Double => Ty::Primitive(PrimitiveType::Double),
+        PrimitiveType::Boolean => return None,
+    })
+}
+
+fn numeric_rank(ty: &Ty) -> u8 {
+    match ty {
+        Ty::Primitive(PrimitiveType::Double) => 4,
+        Ty::Primitive(PrimitiveType::Float) => 3,
+        Ty::Primitive(PrimitiveType::Long) => 2,
+        Ty::Primitive(PrimitiveType::Int) => 1,
+        _ => 0,
+    }
+}
+
+fn numeric_promote2(a: &Ty, b: &Ty) -> Option<Ty> {
+    let (a, b) = (numeric_promote(a)?, numeric_promote(b)?);
+    Some(if numeric_rank(&a) >= numeric_rank(&b) {
+        a
+    } else {
+        b
+    })
+}
+
+fn integral_promote2(a: &Ty, b: &Ty) -> Option<Ty> {
+    let promote = |ty: &Ty| match ty {
+        Ty::Primitive(p) if p.is_integral() => Some(if *p == PrimitiveType::Long {
+            Ty::Primitive(PrimitiveType::Long)
+        } else {
+            Ty::INT
+        }),
+        _ => None,
+    };
+    let (a, b) = (promote(a)?, promote(b)?);
+    Some(
+        if matches!(a, Ty::Primitive(PrimitiveType::Long))
+            || matches!(b, Ty::Primitive(PrimitiveType::Long))
+        {
+            Ty::Primitive(PrimitiveType::Long)
+        } else {
+            Ty::INT
+        },
+    )
+}

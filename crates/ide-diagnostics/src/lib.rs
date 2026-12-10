@@ -25,6 +25,7 @@ pub use redundancy::{redundancy_fixes, RedundancyFix};
 pub use spring::config_file_diagnostics;
 pub use suppress::suppression_key;
 mod annotation_targets;
+mod annotation_use;
 mod arrays;
 mod blank_final;
 mod boxing;
@@ -251,6 +252,8 @@ pub enum DiagnosticCode {
     DuplicateCondition,
     /// 注解的 `@Target` 不允许用在这种声明上
     AnnotationNotApplicable,
+    /// 注解的使用方式不对：元素名不存在、重复、缺少默认值、值的类型不兼容、单元素简写用错
+    InvalidAnnotation,
     /// lambda 写在了没有目标类型的位置（运算符的操作数、调用的接收者等）
     MisplacedLambda,
     /// 未经检查的转换、调用和强制转换（javac 的 `-Xlint:unchecked`）
@@ -408,6 +411,7 @@ impl DiagnosticCode {
             DiagnosticCode::DuplicateBranches => "duplicate-branches",
             DiagnosticCode::DuplicateCondition => "duplicate-condition",
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
+            DiagnosticCode::InvalidAnnotation => "invalid-annotation",
             DiagnosticCode::MisplacedLambda => "misplaced-lambda",
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
@@ -1862,6 +1866,9 @@ fn compute_diagnostics(
             // 注解的 `@Target` 检查看的是声明，整文件做
             timing::timed("annotation_targets::annotation_target_diagnostics", || {
                 annotation_targets::annotation_target_diagnostics(db, file, &mut res)
+            });
+            timing::timed("annotation_use::annotation_use_diagnostics", || {
+                annotation_use::annotation_use_diagnostics(db, file, &mut res)
             });
             timing::timed("typeck::initializer_references", || {
                 typeck::initializer_references(&View::file(db, file), &mut res)
@@ -4008,6 +4015,145 @@ class Main {
             ["Override", "Col", "Tmp", "FunctionalInterface"],
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn annotation_element_value_type_mismatches() {
+        let diags = check(
+            r#"
+@interface A1 { int v(); }
+@A1(v = "s") class C1 {}
+@interface A2 { int v(); }
+@A2(v = 1.5) class C2 {}
+@interface A3 { int v(); }
+@A3(v = null) class C3 {}
+@interface A4 { Class<?> value(); }
+@A4("x") class C4 {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["\"s\"", "1.5", "null", "\"x\""], "{diags:?}");
+    }
+
+    #[test]
+    fn annotation_missing_default_value() {
+        let diags = check(
+            r#"
+@interface Ann { int value(); }
+@Ann class C {}
+@interface WithDefault { int value() default 1; }
+@WithDefault class D {}
+@interface Multi { int x(); int y() default 2; }
+@Multi class E {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Ann", "Multi"], "{diags:?}");
+    }
+
+    #[test]
+    fn annotation_unknown_element_name() {
+        let diags = check(
+            r#"
+@interface Ann { int value(); }
+@Ann(x = 1) class C {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 未知的 x，以及没有给出的 value（javac 两条都报）
+        assert_eq!(found, ["Ann", "x"], "{diags:?}");
+    }
+
+    #[test]
+    fn annotation_duplicate_element() {
+        let diags = check(
+            r#"
+@interface Ann { int value(); }
+@Ann(value = 1, value = 2) class C {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["value"], "{diags:?}");
+    }
+
+    #[test]
+    fn annotation_single_element_shorthand_needs_value() {
+        let diags = check(
+            r#"
+@interface One { int x(); }
+@One(1) class C {}
+@interface Two { int x(); int y() default 0; }
+@Two(1) class D {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["One", "1", "Two", "1"], "{diags:?}");
+    }
+
+    #[test]
+    fn legal_annotation_element_values_are_accepted() {
+        let diags = check(
+            r#"
+@interface Inner { int n() default 0; }
+@interface E {
+    int i();
+    int sum();
+    int neg();
+    char c();
+    char c2();
+    byte b();
+    byte b2();
+    short s();
+    long l();
+    float f();
+    double d();
+    boolean z();
+    String str();
+    Class<?> cls();
+    Class<?> cls2();
+    java.lang.annotation.ElementType e();
+    int[] arr();
+    int[] single();
+    String[] strs();
+    String[] strs2();
+    Inner nested();
+    Inner[] nestedArr();
+    String maybe();
+    int k();
+    int max();
+}
+class Constants { static final int K = 3; }
+@E(i = 1, sum = 1 + 2, neg = -1, c = 'x', c2 = 1, b = 1, b2 = 'x', s = 1, l = 1,
+   f = 1, d = 1.5, z = true, str = "a" + "b", cls = String.class, cls2 = int.class,
+   e = java.lang.annotation.ElementType.TYPE, arr = {1, 2}, single = 1, strs = "a",
+   strs2 = {"b"}, nested = @Inner, nestedArr = @Inner, maybe = "m",
+   k = Constants.K, max = Integer.MAX_VALUE)
+class C {}
+@Deprecated class D {}
+@SuppressWarnings("unused") class F {}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     #[test]

@@ -144,6 +144,7 @@ impl Absolutizer<'_> {
             throws: method.throws.iter().map(|t| self.apply(t)).collect(),
             flags: Modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC),
             has_body: true,
+            has_default: false,
             decl: None,
         }
     }

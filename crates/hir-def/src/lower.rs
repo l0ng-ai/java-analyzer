@@ -695,6 +695,7 @@ fn add_synthetic_members(
                         throws: Vec::new(),
                         flags: synthetic_public,
                         has_body: true,
+                        has_default: false,
                         decl: Some(*idx),
                     });
                 }
@@ -728,6 +729,7 @@ fn add_synthetic_members(
                     throws: Vec::new(),
                     flags,
                     has_body: true,
+                    has_default: false,
                     decl: data.decl,
                 });
             }
@@ -744,6 +746,7 @@ fn add_synthetic_members(
                 throws: Vec::new(),
                 flags: static_public,
                 has_body: true,
+                has_default: false,
                 decl: None,
             });
             data.methods.push(MethodData {
@@ -759,6 +762,7 @@ fn add_synthetic_members(
                 throws: Vec::new(),
                 flags: static_public,
                 has_body: true,
+                has_default: false,
                 decl: None,
             });
         }
@@ -783,6 +787,7 @@ fn add_synthetic_members(
             throws: Vec::new(),
             flags: Modifiers(visibility | Modifiers::SYNTHETIC),
             has_body: true,
+            has_default: false,
             decl: data.decl,
         });
     }
@@ -1070,6 +1075,7 @@ fn lower_method(method: &ast::MethodDecl, class_kind: ClassKind, decl: DeclIdx) 
             .unwrap_or_default(),
         flags,
         has_body,
+        has_default: method.default_value().is_some(),
         decl: Some(decl),
     }
 }
@@ -1116,6 +1122,7 @@ fn lower_constructor(
             .unwrap_or_default(),
         flags,
         has_body: true,
+        has_default: false,
         decl: Some(decl),
     }
 }

@@ -204,6 +204,7 @@ pub fn lower_class_file(class: &ClassFile) -> ClassData {
                 throws,
                 flags,
                 has_body: !is_abstract,
+                has_default: m.has_annotation_default,
                 decl: None,
             })
         })

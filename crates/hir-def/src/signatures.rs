@@ -163,6 +163,7 @@ impl PartialEq for MethodRef {
             throws,
             flags,
             has_body,
+            has_default,
             decl: _,
         } = a;
         *name == b.name
@@ -173,6 +174,7 @@ impl PartialEq for MethodRef {
             && *throws == b.throws
             && *flags == b.flags
             && *has_body == b.has_body
+            && *has_default == b.has_default
     }
 }
 

@@ -484,6 +484,8 @@ pub struct MethodData {
     pub throws: Vec<TypeRef>,
     pub flags: Modifiers,
     pub has_body: bool,
+    /// 注解元素带默认值（源码里的 `default`，class 文件里的 `AnnotationDefault`）
+    pub has_default: bool,
     pub decl: Option<DeclIdx>,
 }
 
