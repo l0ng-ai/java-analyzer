@@ -3389,6 +3389,61 @@ public class Main {
         assert!(wrong.is_empty(), "{diags:?}");
     }
 
+    /// 可变参数重载：展开后互相都不更具体时是歧义的（JLS 15.12.2.5）。`f(int, int...)` /
+    /// `f(int...)` 收 `f(1)`、`g(int...)` / `g(Integer...)` 收 `g(1)` 和 `g()`、
+    /// `k(int, Integer...)` / `k(Integer, int...)` 收 `(1, 2)`、`i(String...)` / `i(Integer...)`
+    /// 不收实参、`m(int, int...)` / `m(int...)` 收 `(1, 2)`。
+    /// 有一方严格更具体时不报：`h(int...)` 压过 `h(long...)`、`j(String...)` 压过
+    /// `j(Object...)`；固定参数个数的重载和只有一个候选的调用也不受影响。
+    #[test]
+    fn ambiguous_variable_arity_calls() {
+        let diags = check(
+            r#"
+public class Main {
+    static void f(int x, int... ys) { }
+    static void f(int... ys) { }
+    static void g(int... xs) { }
+    static void g(Integer... xs) { }
+    static void k(int a, Integer... xs) { }
+    static void k(Integer a, int... xs) { }
+    static void i(String... xs) { }
+    static void i(Integer... xs) { }
+    static void m(int a, int... xs) { }
+    static void m(int... xs) { }
+
+    static void h(int... xs) { }
+    static void h(long... xs) { }
+    static void j(String... xs) { }
+    static void j(Object... xs) { }
+
+    static void fixed(int x) { }
+    static void fixed(long x) { }
+    static void one(int... xs) { }
+
+    void t() {
+        f(1);
+        g(1);
+        g();
+        k(1, 2);
+        i();
+        m(1, 2);
+        h(1);
+        j("s");
+        fixed(1);
+        one(1);
+    }
+}
+"#,
+        );
+        let ambiguous: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AmbiguousCall)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(ambiguous, ["f", "g", "g", "k", "i", "m"]);
+        assert_eq!(diags.len(), 6, "{diags:?}");
+    }
+
     /// 增强 `for` 的变量名后带数组括号（JLS 14.14.2 VariableDeclaratorId）：javac 编译的
     /// 各种拼写都不该有诊断，变量类型按 JLS 10.2 算上括号（`for (String s[] : a)` 里
     /// `s` 是 `String[]`）；`var` 带括号 javac 拒绝，诊断要保留。

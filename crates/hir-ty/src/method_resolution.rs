@@ -733,19 +733,17 @@ fn maximal<'a>(db: &dyn Db, in_phase: &[&'a Scored], args: &[Arg]) -> Vec<&'a Sc
 
 /// 能确定调用有歧义时，返回第二个极大的候选。
 ///
-/// 只在规则简单、不会误报的情形下判断：没有可变参数展开，实参都是已知类型或隐式类型的 lambda
+/// 只在规则简单、不会误报的情形下判断：实参都是已知类型或隐式类型的 lambda
 /// （显式类型的 lambda、方法引用有额外的"更具体"规则），候选都不是泛型方法、形参类型都已知。
 /// 形参类型完全相同的两个候选只在都是静态方法、来自互不相关的类（两个静态导入撞名）时才算歧义，
-/// 别的情形多半是覆写或者继承来的同一签名。
+/// 别的情形多半是覆写或者继承来的同一签名。可变参数阶段展开后的形参个数不同时，
+/// 前 k 个形参相同也说明两个方法形状不同（`f(int, int...)` 和 `f(int...)`），同样算歧义。
 fn certain_ambiguity(
     db: &dyn Db,
     in_phase: &[&Scored],
     args: &[Arg],
     phase: Phase,
 ) -> Option<MethodId> {
-    if phase == Phase::Varargs {
-        return None;
-    }
     let args_clear = args.iter().all(|arg| match arg {
         Arg::Ty(ty) => !ty.contains_unknown() && !mentions_type_param(ty),
         Arg::Lambda { implicit, .. } => *implicit,
@@ -764,7 +762,9 @@ fn certain_ambiguity(
     let [first, second, ..] = maximal.as_slice() else {
         return None;
     };
-    if first.params != second.params {
+    if first.params != second.params
+        || (phase == Phase::Varargs && first.call.sig.params.len() != second.call.sig.params.len())
+    {
         return Some(second.call.method);
     }
     let unrelated_statics =
@@ -780,6 +780,9 @@ fn certain_ambiguity(
 /// 代换后形参完全相同时，非泛型方法比泛型方法更具体：`f(StringBuilder)` 比
 /// `<A extends Appendable> f(A)` 更具体，因为后者声明的形参是类型变量，不是前者的子类型。
 fn more_specific(db: &dyn Db, a: &Scored, b: &Scored, args: &[Arg]) -> bool {
+    if let Some(result) = varargs_more_specific(db, a, b, args) {
+        return result;
+    }
     if a.params.len() != b.params.len() {
         return false;
     }
@@ -825,6 +828,32 @@ fn more_specific(db: &dyn Db, a: &Scored, b: &Scored, args: &[Arg]) -> bool {
         (true, true) => declared_more_specific(db, a, b) && !declared_more_specific(db, b, a),
         (true, false) => false,
     }
+}
+
+/// 可变参数阶段按 JLS 15.12.2.5 比较两个候选，只把严格更具体的一方算作胜出。
+///
+/// JLS 的"更具体"不是严格的：`f(int, int...)` 和 `f(int...)` 收 `f(1)`、`f(int...)` 和
+/// `f(Integer...)` 时两边互相都更具体，调用有歧义，谁也不能压过谁。规则是展开后的前 k 个
+/// （k = 实参个数）形参类型逐个是子类型；`b` 比实参多一个形参时，`a` 的第 k+1 个
+/// （可变参数元素）类型也必须是 `b` 的对应类型的子类型。
+///
+/// 只在类型都已知、不牵涉泛型方法时下结论；别的情形返回 `None`，交给固定参数个数的规则
+/// 或保守地当作选不出来。
+fn varargs_more_specific(db: &dyn Db, a: &Scored, b: &Scored, args: &[Arg]) -> Option<bool> {
+    if !a.call.varargs_expanded || !b.call.varargs_expanded || is_generic(a) || is_generic(b) {
+        return None;
+    }
+    let k = args.len();
+    let clear = |ty: Ty| !ty.contains_unknown() && !mentions_type_param(&ty);
+    if !(0..=k).all(|i| clear(a.call.param_ty(i)) && clear(b.call.param_ty(i))) {
+        return None;
+    }
+    let subtype = |from: &Scored, to: &Scored| {
+        (0..k).all(|i| is_subtype(db, &from.call.param_ty(i), &to.call.param_ty(i)))
+            && (to.call.sig.params.len() != k + 1
+                || is_subtype(db, &from.call.param_ty(k), &to.call.param_ty(k)))
+    };
+    Some(subtype(a, b) && !subtype(b, a))
 }
 
 /// 候选按泛型方法看待：方法自己有类型参数，或者是菱形构造器、声明的形参里用到了被构造类的
