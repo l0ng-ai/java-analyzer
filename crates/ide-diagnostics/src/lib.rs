@@ -14089,6 +14089,21 @@ class Dia {
         );
     }
 
+    /// 源码根推断得比真正的根高（没有构建工具时按顶层目录推断）：目录以声明的包结尾，不报。
+    #[test]
+    fn package_declaration_below_an_inferred_root_is_not_reported() {
+        let mut fx = fixture(
+            r#"
+//- /jdk/java.base/java/lang/Thing.java
+package java.lang;
+
+class Thing {}
+"#,
+        );
+        assign_source_roots(&mut fx, &[("/jdk", SourceRootKind::Main)]);
+        assert_eq!(check_fixture(fx), Vec::<(DiagnosticCode, String)>::new());
+    }
+
     /// 包声明和文件在源码根下的目录不一致：IDEA 报，javac 不报。
     #[test]
     fn package_declaration_must_match_the_source_root_directory() {

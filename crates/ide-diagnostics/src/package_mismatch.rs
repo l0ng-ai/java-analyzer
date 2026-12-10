@@ -51,6 +51,23 @@ pub(crate) fn package_mismatch_diagnostics(
     if declared.is_empty() || declared == relative {
         return;
     }
+    // 目录以声明的包结尾：真正的源码根在推断出来的根下面（没有构建工具时按顶层目录推断，
+    // 像 JDK 源码的 `java.base/java/lang/`），不是包声明写错了
+    if relative.ends_with(&format!("/{declared}")) {
+        return;
+    }
+    // 目录名不是合法的标识符（`snippet-files`、`META-INF`）：这里本来就不是包目录，
+    // 文件不参与按目录组织的编译
+    let is_identifier = |segment: &str| {
+        let mut chars = segment.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+            && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    };
+    if !relative.is_empty() && !relative.split('/').all(is_identifier) {
+        return;
+    }
     out.push(Diagnostic {
         range: package.syntax().text_range(),
         message: base_db::tr!(
