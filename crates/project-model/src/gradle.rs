@@ -17,7 +17,7 @@ use base_db::{
     SourceRoot, SourceRootKind,
 };
 use rustc_hash::FxHashMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const INIT_SCRIPT: &str = r#"
 // 由 java-analyzer 注入：导出工程模型，不执行任何构建任务。
@@ -181,18 +181,29 @@ allprojects { p ->
                     def coordinates = [:]
                     def unresolved = []
                     def configuration = p.configurations.findByName(ss.compileClasspathConfigurationName)
-                    // 宽松解析：解析不到的依赖（可能是另一个工作区根里的模块）不影响其余的 classpath
+                    // 宽松解析：解析不到的依赖（可能是另一个工作区根里的模块，或者是仓库暂时
+                    // 连不上时的 changing/SNAPSHOT）只影响它自己，不影响其余的 classpath
                     def lenientFiles = []
-                    try {
-                        if (configuration != null && configuration.canBeResolved) {
+                    if (configuration != null && configuration.canBeResolved) {
+                        try {
                             configuration.incoming.artifactView { lenient = true }.artifacts.each { a ->
-                                def path = a.file.absolutePath
-                                lenientFiles << path
-                                def id = a.id.componentIdentifier
-                                if (id instanceof ModuleComponentIdentifier) {
-                                    coordinates[path] = "${id.group}:${id.module}:${id.version}".toString()
+                                // 一个构件读不出来（比如 changing 构件的文件刷新失败）时跳过它
+                                try {
+                                    def path = a.file.absolutePath
+                                    if (!lenientFiles.contains(path)) {
+                                        lenientFiles << path
+                                    }
+                                    def id = a.id.componentIdentifier
+                                    if (id instanceof ModuleComponentIdentifier) {
+                                        coordinates[path] = "${id.group}:${id.module}:${id.version}".toString()
+                                    }
+                                } catch (Throwable ignored) {
                                 }
                             }
+                        } catch (Throwable ignored) {
+                        }
+                        // 解析不到的依赖单独读：上面失败时也要记下来，跨工作区根链接要用
+                        try {
                             configuration.incoming.resolutionResult.allDependencies.each { d ->
                                 if (d instanceof UnresolvedDependencyResult && d.requested instanceof ModuleComponentSelector) {
                                     def coordinate = "${d.requested.group}:${d.requested.module}".toString()
@@ -201,13 +212,27 @@ allprojects { p ->
                                     }
                                 }
                             }
+                        } catch (Throwable ignored) {
                         }
+                    }
+                    // 严格解析：成功时它最完整（还有生成目录、file 依赖），顺序也按它的。
+                    // 失败（有解析不到的依赖）时保留上面宽松解析的结果，不能丢掉整个 classpath
+                    def strictFiles = null
+                    try {
+                        strictFiles = ss.compileClasspath.files.collect { it.absolutePath }
                     } catch (Throwable ignored) {
                     }
-                    try {
-                        ss.compileClasspath.files.each { classpath << it.absolutePath }
-                    } catch (Throwable ignored) {
-                        classpath = lenientFiles
+                    if (strictFiles != null) {
+                        strictFiles.each { path ->
+                            if (!classpath.contains(path)) {
+                                classpath << path
+                            }
+                        }
+                    }
+                    lenientFiles.each { path ->
+                        if (!classpath.contains(path)) {
+                            classpath << path
+                        }
                     }
                     sets << [
                         name       : ss.name,
@@ -295,7 +320,7 @@ rootProject { root ->
 }
 "#;
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct GradleSourceSet {
     name: String,
@@ -313,7 +338,7 @@ struct GradleSourceSet {
     unresolved: Vec<String>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct GradleProject {
     name: String,
@@ -499,8 +524,108 @@ fn run_gradle(root: &Path, discovered: Option<&JdkInfo>) -> Result<String, Strin
         &[CONFIGURE_ALL],
     )
     .or_else(|_| export(&launcher, root, &script, &output, java_home, &[]));
+    // changing/SNAPSHOT 每次解析都要向仓库确认，仓库暂时连不上时缓存里的构件也算解析失败。
+    // 离线再导出一次把缓存里还找得到的条目补回来；在线的结果优先，离线失败就用在线的。
+    let result = match result {
+        Ok(model) if has_unresolved(&model) => {
+            let offline = export(
+                &launcher,
+                root,
+                &script,
+                &output,
+                java_home,
+                &[CONFIGURE_ALL, "--offline"],
+            )
+            .or_else(|_| export(&launcher, root, &script, &output, java_home, &["--offline"]));
+            match offline {
+                Ok(offline) => Ok(merge_models(&model, &offline)),
+                Err(_) => Ok(model),
+            }
+        }
+        result => result,
+    };
     let _ = std::fs::remove_file(&script);
     result
+}
+
+/// 导出的模型里有解析不到的依赖：可能值得用离线解析再试一次（缓存里也许有构件）。
+fn has_unresolved(model: &str) -> bool {
+    serde_json::from_str::<Vec<GradleProject>>(model)
+        .map(|projects| {
+            projects.iter().any(|project| {
+                project
+                    .source_sets
+                    .iter()
+                    .any(|set| !set.unresolved.is_empty())
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// `group:name:version` 拆成三段。
+fn module_coordinate(coordinate: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = coordinate.splitn(3, ':');
+    Some((parts.next()?, parts.next()?, parts.next()?))
+}
+
+/// 把离线导出的模型补进在线导出的：同一个工程（按目录）、同一个源码集，
+/// classpath 和坐标只加在线结果里没有的条目。在线解析到的版本优先，不补同一个构件
+/// （`group:name`）的另一个版本；离线已经解析到的依赖从 `unresolved` 里去掉。
+fn merge_models(online: &str, offline: &str) -> String {
+    let Ok(mut projects) = serde_json::from_str::<Vec<GradleProject>>(online) else {
+        return online.to_owned();
+    };
+    let Ok(offline) = serde_json::from_str::<Vec<GradleProject>>(offline) else {
+        return online.to_owned();
+    };
+    for project in &mut projects {
+        let Some(cached) = offline.iter().find(|p| p.dir == project.dir) else {
+            continue;
+        };
+        for set in &mut project.source_sets {
+            let Some(cached_set) = cached.source_sets.iter().find(|s| s.name == set.name) else {
+                continue;
+            };
+            let online_coordinates: Vec<(String, String, String)> = set
+                .coordinates
+                .values()
+                .filter_map(|c| {
+                    module_coordinate(c).map(|(g, a, v)| (g.to_owned(), a.to_owned(), v.to_owned()))
+                })
+                .collect();
+            for path in &cached_set.classpath {
+                let coordinate = cached_set.coordinates.get(path);
+                if let Some((group, artifact, version)) =
+                    coordinate.and_then(|c| module_coordinate(c))
+                {
+                    let same_module = online_coordinates
+                        .iter()
+                        .any(|(g, a, _)| g == group && a == artifact);
+                    let same_version = online_coordinates
+                        .iter()
+                        .any(|(g, a, v)| g == group && a == artifact && v == version);
+                    if same_module && !same_version {
+                        continue;
+                    }
+                }
+                if !set.classpath.contains(path) {
+                    set.classpath.push(path.clone());
+                }
+                if let Some(coordinate) = coordinate {
+                    set.coordinates
+                        .entry(path.clone())
+                        .or_insert_with(|| coordinate.clone());
+                }
+            }
+            set.unresolved.retain(|unresolved| {
+                !cached_set
+                    .coordinates
+                    .values()
+                    .any(|c| c.starts_with(&format!("{unresolved}:")))
+            });
+        }
+    }
+    serde_json::to_string(&projects).unwrap_or_else(|_| online.to_owned())
 }
 
 /// 启动 Gradle 的命令：程序和放在导出参数前面的参数。
@@ -1050,6 +1175,16 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                     }),
                 }
             }
+            // 有依赖但一个都没解析到：给出可见的警告，而不是一个空 classpath
+            if set.classpath.is_empty() && !set.unresolved.is_empty() {
+                import.messages.push(base_db::tr!(
+                    "Gradle 工程 {} 的源码集 {} 有无法解析的依赖：{}。classpath 为空，这些依赖的类型无法解析",
+                    "Gradle project {} source set {} has unresolved dependencies: {}. Its class path is empty, so their types cannot be resolved",
+                    project.name,
+                    set.name,
+                    set.unresolved.join(", ")
+                ));
+            }
         }
 
         // 注解处理器生成的源码目录
@@ -1484,6 +1619,54 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
         );
     }
 
+    /// 在线导出有解析不到的依赖时用离线结果补齐，离线失败时保留在线结果
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_export_retries_offline_and_merges() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("offline-retry");
+        std::fs::create_dir_all(&root).unwrap();
+        let gradlew = root.join("gradlew");
+        std::fs::write(
+            &gradlew,
+            r#"#!/bin/sh
+offline=no
+for a in "$@"; do
+  case "$a" in
+    --offline) offline=yes;;
+    -DjavaAnalyzer.output=*) out="${a#-DjavaAnalyzer.output=}";;
+  esac
+done
+mkdir -p "$out"
+if [ "$offline" = yes ]; then
+  echo '{"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[{"name":"main","classpath":["/cache/snap.jar"],"coordinates":{"/cache/snap.jar":"com.example:snap:1.0-SNAPSHOT"},"unresolved":[]}]}' > "$out/app.json"
+else
+  echo '{"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[{"name":"main","classpath":["/cache/good.jar"],"coordinates":{"/cache/good.jar":"com.example:good:1.0"},"unresolved":["com.example:snap"]}]}' > "$out/app.json"
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let json = run_gradle(&root, None);
+        std::fs::remove_dir_all(&root).unwrap();
+        let projects: Vec<GradleProject> = serde_json::from_str(&json.unwrap()).unwrap();
+        let set = &projects[0].source_sets[0];
+        assert_eq!(
+            set.classpath,
+            [
+                PathBuf::from("/cache/good.jar"),
+                PathBuf::from("/cache/snap.jar")
+            ]
+        );
+        assert_eq!(
+            set.coordinates
+                .get(Path::new("/cache/snap.jar"))
+                .map(String::as_str),
+            Some("com.example:snap:1.0-SNAPSHOT")
+        );
+        assert!(set.unresolved.is_empty());
+    }
+
     #[test]
     fn model_files_are_joined_into_one_array() {
         let dir = std::env::temp_dir().join(format!("ja-gradle-model-test-{}", std::process::id()));
@@ -1766,6 +1949,204 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
         assert_eq!(
             import.modules[0].dependencies,
             vec![dep(DependencyTarget::Module(ModuleId(1)), Scope::Compile)]
+        );
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn touch_jar(dir: &Path, relative: &str) -> PathBuf {
+        let path = dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        path
+    }
+
+    /// 版本是 Gradle 变量、依赖是 changing/SNAPSHOT 时，导出的是解析后的字面坐标，
+    /// parser 原样保留（变量本身在 Gradle 里已经展开）。
+    #[test]
+    fn variable_versions_and_changing_snapshots_keep_the_classpath() {
+        let dir = temp_dir("changing");
+        let repro = touch_jar(
+            &dir,
+            "caches/modules-2/files-2.1/com.example/repro-lib/1.0.0-SNAPSHOT/h/repro-lib-1.0.0-SNAPSHOT.jar",
+        );
+        let zero = touch_jar(
+            &dir,
+            "caches/modules-2/files-2.1/com.longruan.zero/zero-core/2.0.0-DEV-SNAPSHOT/h/zero-core-2.0.0-DEV-SNAPSHOT.jar",
+        );
+        let commons = touch_jar(
+            &dir,
+            "caches/modules-2/files-2.1/org.apache.commons/commons-lang3/3.14.0/h/commons-lang3-3.14.0.jar",
+        );
+        let d = |path: &Path| path.display().to_string();
+        let json = serde_json::json!([
+            {"name": "zero-scdd", "group": "com.longruan", "dir": d(&dir.join("zero-scdd")),
+             "buildDir": d(&dir.join("zero-scdd/build")), "sourceSets": [
+                {"name": "main", "srcDirs": [], "outputDirs": [],
+                 "classpath": [d(&repro), d(&zero), d(&commons)],
+                 "coordinates": {
+                    d(&repro): "com.example:repro-lib:1.0.0-SNAPSHOT",
+                    d(&zero): "com.longruan.zero:zero-core:2.0.0-DEV-SNAPSHOT",
+                    d(&commons): "org.apache.commons:commons-lang3:3.14.0"
+                 },
+                 "unresolved": []}]}
+        ]);
+        let import = convert(serde_json::from_value(json).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<&str> = import.libraries.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "com.example:repro-lib:1.0.0-SNAPSHOT",
+                "com.longruan.zero:zero-core:2.0.0-DEV-SNAPSHOT",
+                "org.apache.commons:commons-lang3:3.14.0",
+            ]
+        );
+        assert_eq!(import.modules[0].dependencies.len(), 3);
+        assert!(import.unresolved.is_empty());
+        assert!(import.messages.is_empty());
+    }
+
+    /// 一个解析不到的 SNAPSHOT 不能丢掉同一子工程里已经解析到的条目。
+    #[test]
+    fn one_unresolved_dependency_keeps_the_rest_of_the_classpath() {
+        let dir = temp_dir("mixed");
+        let good = touch_jar(
+            &dir,
+            "caches/modules-2/files-2.1/com.example/good/1.0/h/good-1.0.jar",
+        );
+        let d = |path: &Path| path.display().to_string();
+        let json = serde_json::json!([
+            {"name": "zero-scdd", "dir": d(&dir.join("zero-scdd")),
+             "buildDir": d(&dir.join("zero-scdd/build")), "sourceSets": [
+                {"name": "main", "srcDirs": [], "outputDirs": [], "classpath": [d(&good)],
+                 "coordinates": {d(&good): "com.example:good:1.0"},
+                 "unresolved": ["com.example:missing"]}]}
+        ]);
+        let import = convert(serde_json::from_value(json).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(import.libraries.len(), 1);
+        assert_eq!(import.libraries[0].name, "com.example:good:1.0");
+        assert_eq!(
+            import.modules[0].dependencies,
+            vec![Dependency {
+                target: DependencyTarget::Library(LibraryId(0)),
+                scope: Scope::Compile
+            }]
+        );
+        assert_eq!(import.unresolved.len(), 1);
+        assert_eq!(import.unresolved[0].group, "com.example");
+        assert_eq!(import.unresolved[0].artifact, "missing");
+        // classpath 不是空的：不报“classpath 为空”
+        assert!(import.messages.is_empty());
+    }
+
+    /// 子工程的依赖一个都没解析到时要有可见的警告，而不是只有一个空 classpath。
+    #[test]
+    fn a_subproject_with_no_resolved_classpath_is_reported() {
+        let json = r#"[{"name":"zero-scdd","dir":"/w/zero-scdd","buildDir":"/w/zero-scdd/build",
+            "sourceSets":[{"name":"main","srcDirs":[],"classpath":[],"outputDirs":[],
+                           "unresolved":["com.longruan.zero:zero-core"]}]}]"#;
+        let import = convert(serde_json::from_str(json).unwrap());
+        assert_eq!(import.unresolved.len(), 1);
+        assert_eq!(import.messages.len(), 1);
+        let message = &import.messages[0];
+        assert!(message.contains("zero-scdd"), "{message}");
+        assert!(message.contains("main"), "{message}");
+        assert!(message.contains("com.longruan.zero:zero-core"), "{message}");
+        assert!(
+            message.contains("无法解析") || message.contains("unresolved"),
+            "{message}"
+        );
+    }
+
+    /// 在线解析失败（仓库连不上）的 changing SNAPSHOT 在离线结果里有缓存里的 jar：
+    /// 合并后保留它，unresolved 也随之清掉。
+    #[test]
+    fn offline_retry_restores_cached_changing_dependencies() {
+        let online = r#"[{"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+            {"name":"main","classpath":["/cache/good-1.0.jar"],
+             "coordinates":{"/cache/good-1.0.jar":"com.example:good:1.0"},
+             "unresolved":["com.example:snap"]}]}]"#;
+        let offline = r#"[{"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+            {"name":"main","classpath":["/cache/good-1.0.jar","/cache/snap-1.0-SNAPSHOT.jar"],
+             "coordinates":{"/cache/good-1.0.jar":"com.example:good:1.0",
+                            "/cache/snap-1.0-SNAPSHOT.jar":"com.example:snap:1.0-SNAPSHOT"},
+             "unresolved":[]}]}]"#;
+        assert!(has_unresolved(online));
+        assert!(!has_unresolved(offline));
+        // 不是模型（旧测试里的假输出）时不触发离线重试
+        assert!(!has_unresolved(r#"{"path":":"}"#));
+        let merged: Vec<GradleProject> =
+            serde_json::from_str(&merge_models(online, offline)).unwrap();
+        let set = &merged[0].source_sets[0];
+        assert_eq!(
+            set.classpath,
+            [
+                PathBuf::from("/cache/good-1.0.jar"),
+                PathBuf::from("/cache/snap-1.0-SNAPSHOT.jar")
+            ]
+        );
+        assert_eq!(
+            set.coordinates
+                .get(Path::new("/cache/snap-1.0-SNAPSHOT.jar"))
+                .map(String::as_str),
+            Some("com.example:snap:1.0-SNAPSHOT")
+        );
+        assert!(set.unresolved.is_empty());
+    }
+
+    /// 合并只在在线结果上补缺：在线的条目和版本优先，不引入同一个构件的另一个版本。
+    #[test]
+    fn offline_merge_keeps_the_online_entries_and_version() {
+        let online = r#"[{"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+            {"name":"main","classpath":["/cache/snap-2.0.jar","/cache/online.jar"],
+             "coordinates":{"/cache/snap-2.0.jar":"com.example:snap:2.0",
+                            "/cache/online.jar":"com.example:online:1.0"},
+             "unresolved":[]}]}]"#;
+        let offline = r#"[{"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+            {"name":"main","classpath":["/cache/snap-1.0.jar","/cache/extra.jar"],
+             "coordinates":{"/cache/snap-1.0.jar":"com.example:snap:1.0",
+                            "/cache/extra.jar":"com.example:extra:1.0"},
+             "unresolved":[]}]}]"#;
+        let merged: Vec<GradleProject> =
+            serde_json::from_str(&merge_models(online, offline)).unwrap();
+        let set = &merged[0].source_sets[0];
+        assert_eq!(
+            set.classpath,
+            [
+                PathBuf::from("/cache/snap-2.0.jar"),
+                PathBuf::from("/cache/online.jar"),
+                PathBuf::from("/cache/extra.jar")
+            ]
+        );
+        assert!(!set
+            .coordinates
+            .contains_key(Path::new("/cache/snap-1.0.jar")));
+        assert_eq!(
+            set.coordinates
+                .get(Path::new("/cache/extra.jar"))
+                .map(String::as_str),
+            Some("com.example:extra:1.0")
+        );
+    }
+
+    /// 离线导出里没有的工程保持在线结果不变。
+    #[test]
+    fn offline_merge_ignores_projects_missing_offline() {
+        let online = r#"[{"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+            {"name":"main","classpath":["/cache/good.jar"],"coordinates":{},"unresolved":[]}]}]"#;
+        let offline =
+            r#"[{"name":"other","dir":"/w/other","buildDir":"/w/other/build","sourceSets":[]}]"#;
+        let merged: Vec<GradleProject> =
+            serde_json::from_str(&merge_models(online, offline)).unwrap();
+        assert_eq!(
+            merged[0].source_sets[0].classpath,
+            [PathBuf::from("/cache/good.jar")]
         );
     }
 }
