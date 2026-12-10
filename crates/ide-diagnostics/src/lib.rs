@@ -733,6 +733,20 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
+                InferDiagnosticKind::GenericFunctionalMethod { target, method } => (
+                    base_db::tr!(
+                        "`{target}` 的抽象方法 `{method}` 是泛型方法，不能作为 lambda 或方法引用的目标类型",
+                        "Invalid functional descriptor: method `{method}` in interface `{target}` is generic"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::RepeatedInterface { name } => (
+                    base_db::tr!(
+                        "交叉类型里重复的接口 `{name}`",
+                        "Repeated interface: `{name}`"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
                 InferDiagnosticKind::PrimitiveDereference { ty, method } => (
                     base_db::tr!(
                         "`{ty}` 不是引用类型，不能访问它的成员",
@@ -2414,6 +2428,14 @@ mod tests {
 
     fn check(text: &str) -> Vec<(DiagnosticCode, String)> {
         check_fixture(fixture(text))
+    }
+
+    /// 去掉和语义检查无关的 unused-local 提示。
+    fn without_unused(diags: Vec<(DiagnosticCode, String)>) -> Vec<(DiagnosticCode, String)> {
+        diags
+            .into_iter()
+            .filter(|(code, _)| *code != DiagnosticCode::UnusedLocal)
+            .collect()
     }
 
     fn check_fixture(fx: test_fixture::Fixture) -> Vec<(DiagnosticCode, String)> {
@@ -13191,6 +13213,151 @@ class B extends A {
             errors,
             [(DiagnosticCode::UnresolvedMethod, "super::gs".to_owned())]
         );
+    }
+
+    /// #502：通过类型变量的上界访问成员时形参仍是那个类型变量，具体类型（装箱后也不行）
+    /// 不能传进去；同一个类型变量和上界里别的类的方法照常。
+    #[test]
+    fn bounded_type_variable_member_arguments() {
+        let diags = without_unused(check(
+            r#"
+class C<T extends Comparable<T>> {
+    void f(T t) {
+        t.compareTo(1);
+        t.compareTo(t);
+    }
+}
+class D<T extends Number & Comparable<T>> {
+    void g(T t) {
+        t.compareTo(1);
+        t.compareTo(t);
+        int i = t.intValue();
+    }
+}
+"#,
+        ));
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::ArgumentMismatch, "compareTo".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "compareTo".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// #503：抽象方法自己是泛型方法的接口不是函数式接口，lambda 和方法引用都不能用它；
+    /// 匿名类实现、非泛型 SAM 的方法引用照常。
+    #[test]
+    fn generic_sam_is_not_functional() {
+        let diags = without_unused(check(
+            r#"
+@FunctionalInterface
+interface G { <T> void f(T t); }
+interface Fn<T> { int apply(T t); }
+class U {
+    void a() {
+        G lam = x -> { };
+    }
+    void b() {
+        Fn<String> mref = String::valueOf;
+    }
+    void ok() {
+        Fn<String> good = String::length;
+        G anon = new G() { public <T> void f(T t) { } };
+    }
+}
+"#,
+        ));
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::TypeMismatch, "x -> { }".to_owned()),
+                (DiagnosticCode::TypeMismatch, "String::valueOf".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// #504：构造器的显式类型实参固定它自己的类型参数，实参按代换后的形参检查。
+    #[test]
+    fn explicit_constructor_type_witness() {
+        let diags = without_unused(check(
+            r#"
+class C {
+    <T> C(T t) { }
+}
+class Use {
+    void f() {
+        C good = new C("a");
+        C good2 = new <String>C("a");
+        C bad = new <String>C(1);
+    }
+}
+"#,
+        ));
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::ArgumentMismatch, "C".to_owned())],
+            "{diags:?}"
+        );
+    }
+
+    /// #505 / #506：交叉类型的界必须两两不同；转换时每个界都必须有可能。
+    #[test]
+    fn intersection_cast_rules() {
+        let diags = without_unused(check(
+            r#"
+interface Cl {}
+interface Ser {}
+class Use {
+    void repeated() {
+        Object s = (Runnable & Runnable) () -> { };
+    }
+    void distinct() {
+        Object p = (Runnable & Ser & Cl) () -> { };
+    }
+    void badBound() {
+        Object u = (Cl & Ser & Comparable<String>) "x";
+    }
+    void okBound() {
+        Object p = (Comparable<String> & CharSequence) "x";
+    }
+}
+"#,
+        ));
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::TypeMismatch, "() -> { }".to_owned()),
+                (DiagnosticCode::TypeMismatch, "\"x\"".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// #507：子类方法对父类型代入后的方法只是更宽的重载时，按声明处的擦除比较仍是
+    /// name clash（`A<T>.f(T)` 和 `f(Object)` 擦除后相同）。@Override 不影响这条规则；
+    /// 代入后是真正的覆写、或者擦除后不同的重载都照常。
+    #[test]
+    fn substituted_erasure_name_clash() {
+        let diags = check(
+            r#"
+class A<T> { void f(T t) { } }
+class B extends A<String> { @Override void f(Object o) { } }
+class C extends A<String> { void f(Object o) { } }
+class D extends A<String> { void f(Integer i) { } }
+class E<T extends Number> { void f(T t) { } }
+class F extends E<Integer> { @Override void f(Integer i) { } }
+class G extends A<String> { @Override void f(String s) { } }
+"#,
+        );
+        let clashes: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NameClash)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(clashes, ["f", "f"], "{diags:?}");
     }
 
     /// #527：类型参数只能由 lambda / 方法引用的形参类型推断、又没有函数式接口上界时，

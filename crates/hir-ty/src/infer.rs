@@ -333,6 +333,15 @@ pub enum InferDiagnosticKind {
         expected: String,
         found: String,
     },
+    /// 函数式接口的抽象方法自己是泛型方法：不能作为 lambda / 方法引用的目标（JLS §15.27.3）
+    GenericFunctionalMethod {
+        target: String,
+        method: String,
+    },
+    /// 交叉类型里同一个接口出现了不止一次（JLS §5.5.1）
+    RepeatedInterface {
+        name: String,
+    },
     /// 在基本类型或 void 的值上访问成员（`x.foo()`、`voidCall().toString()`）
     PrimitiveDereference {
         ty: String,

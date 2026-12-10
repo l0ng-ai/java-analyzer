@@ -14,8 +14,8 @@ use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution, Resu
 use crate::{
     lower::{class_supertypes, method_sig, non_interface_components, this_ty},
     members::{
-        constructors, functional_method, lookup_field, lookup_methods, FieldCandidate,
-        MethodCandidate,
+        constructors, functional_method, generic_functional_method, lookup_field, lookup_methods,
+        FieldCandidate, MethodCandidate,
     },
     method_resolution::{
         certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call, Inference,
@@ -2509,15 +2509,15 @@ impl InferCtx<'_> {
             })
             .cloned()
             .collect();
-        // 显式写出的构造器类型实参（`new <T> C(..)`）决议时用不上，这时只剩可访问的候选
-        // 可能选到 javac 不会选的那个：照以前按全部候选决议
-        let explicit_type_args = args
+        // 显式写出的构造器类型实参（`new <T> C(..)`）：决议时用它固定构造器的类型参数
+        let explicit_type_args: Vec<Ty> = args
             .syntax()
             .parent()
-            .is_some_and(|p| p.children().any(|c| c.kind() == SyntaxKind::TYPE_ARG_LIST));
+            .and_then(|p| p.children().find_map(ast::TypeArgList::cast))
+            .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
+            .unwrap_or_default();
         self.accessible_ctors =
-            (!explicit_type_args && !accessible.is_empty() && accessible.len() < candidates.len())
-                .then_some(accessible);
+            (!accessible.is_empty() && accessible.len() < candidates.len()).then_some(accessible);
 
         // 菱形构造时，被构造类的类型参数也是待推断的
         let class_owner = [GenericOwner::Class(class)];
@@ -2544,7 +2544,7 @@ impl InferCtx<'_> {
         } else {
             super::CallReceiver::Certain(class_ty.clone())
         };
-        match self.finish_call(candidates, args, &[], owners, key, None) {
+        match self.finish_call(candidates, args, &explicit_type_args, owners, key, None) {
             Some(mut resolved) if diamond => {
                 if let Some(expected) = expected.filter(|_| declared_target) {
                     let generic = this_ty(db, class);
@@ -2725,7 +2725,13 @@ impl InferCtx<'_> {
                 if !call.applicable
                     && !lombok_generated
                     && !lambda_reported
-                    && self.inapplicable_is_certain(&candidates, &args, &arg_exprs, &call_receiver)
+                    && self.inapplicable_is_certain(
+                        &candidates,
+                        &args,
+                        &arg_exprs,
+                        &call_receiver,
+                        explicit_type_args,
+                    )
                 {
                     let shown: Vec<String> = args
                         .iter()
@@ -3319,6 +3325,7 @@ impl InferCtx<'_> {
         args: &[Arg],
         arg_exprs: &[ast::Expr],
         call_receiver: &super::CallReceiver,
+        explicit_type_args: &[Ty],
     ) -> bool {
         let db = self.db;
         let sigs: Vec<_> = candidates
@@ -3354,7 +3361,14 @@ impl InferCtx<'_> {
         }
         // 每个候选都有一个实参确定传不进对应的形参
         if sigs.iter().all(|(candidate, sig)| {
-            self.candidate_rejects(candidate, sig, args, arg_exprs, call_receiver)
+            self.candidate_rejects(
+                candidate,
+                sig,
+                args,
+                arg_exprs,
+                call_receiver,
+                explicit_type_args,
+            )
         }) {
             return true;
         }
@@ -3429,6 +3443,7 @@ impl InferCtx<'_> {
         args: &[Arg],
         arg_exprs: &[ast::Expr],
         call_receiver: &super::CallReceiver,
+        explicit_type_args: &[Ty],
     ) -> bool {
         let db = self.db;
         let fixed = if sig.varargs {
@@ -3443,7 +3458,20 @@ impl InferCtx<'_> {
         };
         // 显式写出的类型实参（`Expl.<String>self(1)`）：形参先按它们代换，再检查实参。
         // 不代换时 `T` 还是类型变量，`int` 传不传得进去看不出来
-        let explicit_subst = self.explicit_arg_subst(candidate, sig, arg_exprs);
+        let mut explicit_subst = self.explicit_arg_subst(candidate, sig, arg_exprs);
+        // 构造器的显式类型实参（`new <String>C(1)`）不在 MethodCall 上，单独代换进形参
+        if explicit_subst.is_empty() && explicit_type_args.len() == sig.n_type_params as usize {
+            let owner = GenericOwner::Method(candidate.id);
+            for (idx, ty) in explicit_type_args.iter().enumerate() {
+                explicit_subst.set(
+                    hir_def::TypeParamId {
+                        owner,
+                        idx: idx as u32,
+                    },
+                    ty.clone(),
+                );
+            }
+        }
         let explicit = !explicit_subst.is_empty();
         // 类型参数已经由显式实参固定，不再按实参做推断冲突的判断
         if !explicit
@@ -3460,6 +3488,19 @@ impl InferCtx<'_> {
             return true;
         }
         let owner = GenericOwner::Method(candidate.id);
+        // 显式写出的类型实参固定了方法自己的类型参数（`new <String>C(1)`、`obj.<String>m(1)`）
+        let mut declared_subst = candidate.subst.clone();
+        if explicit_type_args.len() == sig.n_type_params as usize {
+            for (idx, ty) in explicit_type_args.iter().enumerate() {
+                declared_subst.set(
+                    hir_def::TypeParamId {
+                        owner,
+                        idx: idx as u32,
+                    },
+                    ty.clone(),
+                );
+            }
+        }
         let formals: Vec<Ty> = sig
             .params
             .iter()
@@ -3754,7 +3795,7 @@ impl InferCtx<'_> {
             .filter(|candidate| candidate.id != chosen)
             .all(|candidate| {
                 let sig = method_sig(self.db, candidate.id);
-                self.candidate_rejects(candidate, &sig, &args, &arg_exprs, call_receiver)
+                self.candidate_rejects(candidate, &sig, &args, &arg_exprs, call_receiver, &[])
             })
     }
 
@@ -4567,6 +4608,13 @@ impl InferCtx<'_> {
         match (from, to) {
             // `(int) null`：null 只能转换成引用类型（`(int[]) null`、`(Throwable) null` 合法）
             (Ty::Null, Ty::Primitive(_)) => true,
+            // 交叉类型的值能转换成什么依赖每个成员，情况复杂：不下结论
+            (Ty::Intersection(_), _) => false,
+            // 转换成交叉类型：每个界都必须有可能。某个界确定转换不过去（`(Cloneable &
+            // Serializable) "x"`：String 不实现 Cloneable）时 javac 拒绝整个转换
+            (_, Ty::Intersection(parts)) => {
+                parts.iter().any(|part| self.cast_is_impossible(from, part))
+            }
             (Ty::Primitive(a), Ty::Primitive(b)) => {
                 (*a == PrimitiveType::Boolean) != (*b == PrimitiveType::Boolean)
             }
@@ -4692,6 +4740,20 @@ impl InferCtx<'_> {
 
     /// 强制转换 / `instanceof`：值的类型确定转换不过去时报类型不匹配。
     fn check_castable(&mut self, operand: &ast::Expr, from: &Ty, to: &Ty) {
+        if self.suppress_unresolved {
+            return;
+        }
+        // 交叉类型的界必须两两不同（JLS §5.5.1）：重复的接口报告在操作数上，
+        // 和操作数本身是什么无关
+        if let Ty::Intersection(parts) = to {
+            if let Some(name) = self.repeated_intersection_bound(parts) {
+                self.diagnostic(
+                    operand.syntax().text_range(),
+                    InferDiagnosticKind::RepeatedInterface { name },
+                );
+                return;
+            }
+        }
         if !self.cast_check_applies(operand) || !self.cast_is_impossible(from, to) {
             return;
         }
@@ -4749,6 +4811,31 @@ impl InferCtx<'_> {
         );
     }
 
+    /// 交叉类型里重复的接口名（同一个接口出现两次，类型实参不同也算）。
+    fn repeated_intersection_bound(&self, parts: &[Ty]) -> Option<String> {
+        let db = self.db;
+        let same = |a: ClassId, b: ClassId| {
+            a == b || ((a.is_copy() || b.is_copy()) && a.binary_name(db) == b.binary_name(db))
+        };
+        for (idx, part) in parts.iter().enumerate() {
+            let Some(class) = part.as_class() else {
+                continue;
+            };
+            let is_interface = class_header(db, class).is_some_and(|d| d.is_interface());
+            if !is_interface {
+                continue;
+            }
+            if let Some(first) = parts[..idx]
+                .iter()
+                .filter_map(|p| p.as_class())
+                .find(|first| same(*first, class))
+            {
+                return Some(first.binary_name(db).replace('/', "."));
+            }
+        }
+        None
+    }
+
     /// 函数式接口类型的抽象方法签名：(形参类型, 返回类型)。通配符实参取其界。
     fn functional_sig(&self, target: &Ty) -> Option<(Vec<Ty>, Ty)> {
         let db = self.db;
@@ -4795,6 +4882,21 @@ impl InferCtx<'_> {
             return;
         };
         let Some(method) = functional_method(db, target) else {
+            // 唯一抽象方法是泛型方法：不是合法的函数式接口描述符
+            if !target.contains_unknown() {
+                if let Some(generic) = generic_functional_method(db, target) {
+                    let name = crate::lower::method_data(db, generic.id)
+                        .map(|m| m.name.to_string())
+                        .unwrap_or_default();
+                    self.diagnostic(
+                        lambda.syntax().text_range(),
+                        InferDiagnosticKind::GenericFunctionalMethod {
+                            target: target.display(db),
+                            method: name,
+                        },
+                    );
+                }
+            }
             // 层次结构完整、也不是泛型推断中拿不准的类型：目标确实没有函数式方法
             self.diagnostic(
                 lambda.syntax().text_range(),
@@ -4805,8 +4907,18 @@ impl InferCtx<'_> {
             return;
         };
         let sig = method_sig(db, method.id);
-        // 泛型的函数式方法不能用 lambda 实现，那是另一种错误
+        // 抽象方法自己是泛型方法：不是合法的函数式接口描述符（JLS §15.27.3）
         if sig.n_type_params != 0 {
+            let name = crate::lower::method_data(db, method.id)
+                .map(|m| m.name.to_string())
+                .unwrap_or_default();
+            self.diagnostic(
+                lambda.syntax().text_range(),
+                InferDiagnosticKind::GenericFunctionalMethod {
+                    target: target.display(db),
+                    method: name,
+                },
+            );
             return;
         }
         let arity = lambda.param_list().map_or(0, |p| p.params().count());
@@ -5404,6 +5516,23 @@ impl InferCtx<'_> {
         let fn_params = target
             .and_then(|t| self.functional_sig(t))
             .map(|(params, _)| params);
+        // 目标接口的抽象方法是泛型方法：方法引用不能实现它
+        if let Some(target) = target {
+            if !target.contains_unknown() {
+                if let Some(generic) = generic_functional_method(db, target) {
+                    let name = crate::lower::method_data(db, generic.id)
+                        .map(|m| m.name.to_string())
+                        .unwrap_or_default();
+                    self.diagnostic(
+                        method_ref.syntax().text_range(),
+                        InferDiagnosticKind::GenericFunctionalMethod {
+                            target: target.display(db),
+                            method: name,
+                        },
+                    );
+                }
+            }
+        }
 
         // (接收者类型, 接收者是否是类型名)
         let (receiver, is_type) = if let Some(t) = method_ref.receiver_type() {
@@ -5654,7 +5783,11 @@ impl InferCtx<'_> {
                 } else {
                     candidate.ret_ty(db)
                 };
-                ret.erase_params_of(GenericOwner::Method(candidate.id))
+                let ret = ret.erase_params_of(GenericOwner::Method(candidate.id));
+                if let Some(target) = target {
+                    self.check_method_ref_return(method_ref, target, &ret, candidate.id);
+                }
+                ret
             }
             None => Ty::Unknown,
         }
@@ -5682,6 +5815,82 @@ impl InferCtx<'_> {
                 )
             }
         }))
+    }
+
+    /// 方法引用的返回类型要能赋给目标函数类型的返回类型（JLS §15.13.2）。只在两边都完全
+    /// 确定、被引用的方法自己不是泛型方法（它的类型实参可以由目标推断）、并且真的可以访问
+    /// 时下结论。
+    fn check_method_ref_return(
+        &mut self,
+        method_ref: &ast::MethodRef,
+        target: &Ty,
+        produced: &Ty,
+        method: MethodId,
+    ) {
+        if method_sig(self.db, method).n_type_params != 0
+            || !crate::lower::method_flags(self.db, method).is_some_and(|flags| {
+                crate::members::is_accessible(self.db, flags, method.class, Some(self.class))
+            })
+            || target.contains_unknown()
+            || produced.contains_unknown()
+            || produced.mentions_params_where(&|_| true)
+        {
+            return;
+        }
+        let Some((_, expected)) = self.functional_sig(target) else {
+            return;
+        };
+        // 函数类型的返回类型是 void：方法引用的结果被丢弃，返回什么都行（JLS §15.13.2）
+        if expected == Ty::Void {
+            return;
+        }
+        // 方法引用没有返回值时不能当作有返回值用
+        if produced == &Ty::Void {
+            self.diagnostic(
+                method_ref.syntax().text_range(),
+                InferDiagnosticKind::TypeMismatch {
+                    expected: expected.display(self.db),
+                    actual: produced.display(self.db),
+                },
+            );
+            return;
+        }
+        // 目标返回类型里还有没定下来的类型参数（外层调用的推断变量、类的类型参数）时不深究
+        if expected.contains_unknown() || expected.mentions_params_where(&|_| true) {
+            return;
+        }
+        if !self.method_ref_return_mismatch(produced, &expected) {
+            return;
+        }
+        self.diagnostic(
+            method_ref.syntax().text_range(),
+            InferDiagnosticKind::TypeMismatch {
+                expected: expected.display(self.db),
+                actual: produced.display(self.db),
+            },
+        );
+    }
+
+    /// 方法引用的返回类型确定不能赋给目标返回类型（已经确认过两边都不含未知类型）。
+    fn method_ref_return_mismatch(&self, produced: &Ty, expected: &Ty) -> bool {
+        use crate::subtype::{is_assignable, primitive_widens};
+        if is_assignable(self.db, produced, expected) {
+            return false;
+        }
+        match (produced, expected) {
+            // 装箱之后按子类型判断（`int` 给 `Integer` 是合法的，上面已经放行）
+            (Ty::Primitive(_), _) => {
+                self.certainly_incompatible(&produced.boxed(self.db), expected)
+            }
+            // 拆箱之后拓宽不了：`long` 给 `int` 不行
+            (Ty::Class(..), Ty::Primitive(target)) => {
+                self.reliable_class(produced).is_some()
+                    && produced
+                        .unboxed(self.db)
+                        .is_none_or(|p| !primitive_widens(p, *target))
+            }
+            _ => self.certainly_incompatible(produced, expected),
+        }
     }
 
     // ---- 运算 ----

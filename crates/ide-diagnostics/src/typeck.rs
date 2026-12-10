@@ -2791,6 +2791,9 @@ struct InheritedMethod {
     flags: Modifiers,
     /// 擦除后的形参类型，见 [`erased_param_keys`]
     keys: Vec<Option<String>>,
+    /// 在声明处（不代换父类型的类型实参）擦除后的形参类型：name clash 按这个比较，
+    /// `A<T>.f(T)` 和 `B.f(Object)` 擦除后相同（都是 `Object`）
+    declared_keys: Vec<Option<String>>,
     params: Vec<Ty>,
     ret: Ty,
 }
@@ -2857,6 +2860,7 @@ fn inherited_methods_from_ty(db: &dyn Db, root: &Ty) -> Option<Vec<InheritedMeth
                 name: method.name.clone(),
                 flags: method.flags,
                 keys: erased_param_keys(db, id, &subst),
+                declared_keys: declared_erased_param_keys(db, id),
                 params: sig
                     .params
                     .iter()
@@ -3269,6 +3273,27 @@ fn erased_param_keys(db: &dyn Db, method: MethodId, subst: &Subst) -> Vec<Option
         .collect()
 }
 
+/// 方法在自己声明处擦除后的形参：类类型参数照常擦除（`T` → 它的上界），方法自己的类型参数
+/// 返回 `None`（泛型方法的 clash 单独处理）。
+fn declared_erased_param_keys(db: &dyn Db, method: MethodId) -> Vec<Option<String>> {
+    method_sig(db, method)
+        .params
+        .iter()
+        .map(|param| {
+            if param.mentions_params_where(&|p| matches!(p.owner, GenericOwner::Method(_))) {
+                return None;
+            }
+            let erased = param.erasure(db);
+            (!erased.contains_unknown()).then(|| erased.display_qualified(db))
+        })
+        .collect()
+}
+
+/// 两组擦除后的形参是否完全相同（每项都已知）。
+fn keys_clash(a: &[Option<String>], b: &[Option<String>]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.is_some() && x == y)
+}
+
 fn erased_param_key(db: &dyn Db, param: &Ty, subst: &Subst) -> Option<String> {
     let ty = param.subst(subst);
     let mentions_class_param =
@@ -3366,13 +3391,9 @@ fn method_clashes(
             if a.name != b.name || a.keys.len() != b.keys.len() {
                 continue;
             }
-            // 两边都要完全确定，并且擦除之后相同
-            if !a
-                .keys
-                .iter()
-                .zip(&b.keys)
-                .all(|(x, y)| x.is_some() && x == y)
-            {
+            // 两边都要完全确定，并且擦除之后相同。声明处擦除后的签名相同也算：`A<T>.f(T)`
+            // 在 `A<String>` 里是 `f(String)`，子类声明的 `f(Object)` 和它擦除后相同
+            if !keys_clash(&a.keys, &b.keys) && !keys_clash(&a.declared_keys, &b.declared_keys) {
                 continue;
             }
             if !certainly_not_overriding(db, a.id, b.id)
