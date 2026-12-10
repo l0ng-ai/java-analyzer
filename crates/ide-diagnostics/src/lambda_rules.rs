@@ -23,7 +23,7 @@ pub(crate) fn lambda_rules(
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
     {
-        if no_target(&lambda) && !in_yield_call(&lambda) {
+        if no_target(&lambda) && !in_yield_call(&lambda) && !in_rejected_statement(&lambda) {
             out.push(Diagnostic {
                 range: lambda.text_range(),
                 message: base_db::trs!(
@@ -37,6 +37,14 @@ pub(crate) fn lambda_rules(
             });
         }
     }
+}
+
+/// 所在的表达式语句本身不是语句（如 `-(() -> 1);`）：javac 只报 `not.stmt`（见 `not_a_statement`）。
+fn in_rejected_statement(lambda: &SyntaxNode) -> bool {
+    lambda
+        .ancestors()
+        .filter_map(ast::ExprStmt::cast)
+        .any(|stmt| crate::typeck::is_not_a_statement(&stmt))
 }
 
 /// lambda（连同外面的括号）所在的位置没有目标类型。

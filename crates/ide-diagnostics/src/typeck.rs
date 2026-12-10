@@ -2031,22 +2031,27 @@ fn misplaced_constructor_calls(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
 /// `(StatementExpression) ;`。纯语法规则，只在没有语法错误时检查。
 fn not_a_statement(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     for stmt in node.descendants().filter_map(ast::ExprStmt::cast) {
-        // switch 表达式的 `-> 值;` 分支是值上下文，不是表达式语句，不受 JLS 14.8 约束
-        if is_switch_expr_value_arm(stmt.syntax()) {
+        if !is_not_a_statement(&stmt) {
             continue;
         }
         let Some(expr) = stmt.expr() else {
             continue;
         };
-        if is_statement_expression(&expr) {
-            continue;
-        }
         out.push(error(
             expr.syntax().text_range(),
             DiagnosticCode::NotAStatement,
             base_db::trs!("不是语句", "not a statement").to_owned(),
         ));
     }
+}
+
+/// 表达式语句的表达式不是 JLS 14.8 的语句表达式（javac 的 `not.stmt`）。
+pub(crate) fn is_not_a_statement(stmt: &ast::ExprStmt) -> bool {
+    // switch 表达式的 `-> 值;` 分支是值上下文，不是表达式语句，不受 JLS 14.8 约束
+    !is_switch_expr_value_arm(stmt.syntax())
+        && stmt
+            .expr()
+            .is_some_and(|expr| !is_statement_expression(&expr))
 }
 
 /// switch 表达式的箭头分支（如 `int y = switch (v) { default -> 1; };` 里的 `1;`）看起来是

@@ -6674,6 +6674,7 @@ class Main {
         f(() -> {});
         Object o = (Runnable) () -> {};
         yield(() -> {}).run();
+        -(() -> 1);
     }
     Runnable yield(Runnable r) { return r; }
 }
@@ -7700,5 +7701,25 @@ class Main {
         assert_eq!(found(25), [var(), var(), var(), var(), mixed.clone()]);
         // 语言级别 10 之前 `var` 是普通的类型名：只剩省略类型和写明类型的混用
         assert_eq!(found(8), [mixed]);
+    }
+
+    /// 本身不是语句的表达式语句（`this;`）里 javac 只报 `not.stmt`：不再叠加引用和赋值的错误。
+    #[test]
+    fn constructor_rules_leave_rejected_statements() {
+        let diags = check(
+            r#"
+class Main {
+    Main() { this; -(this = null); super(); }
+    void f() { -(this = null); }
+}
+"#,
+        );
+        assert!(
+            !diags.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::StaticContext | DiagnosticCode::AssignToFinal
+            )),
+            "{diags:?}"
+        );
     }
 }

@@ -126,6 +126,7 @@ fn early_references(node: &SyntaxNode, call: TextRange, out: &mut Vec<Diagnostic
         // 给 `this` 赋值已经在 assignments_to_this 报过
         if owner.as_ref() != Some(node)
             || field_assignment(&reference)
+            || in_rejected_statement(&reference)
             || out.iter().any(|d| d.range == reference.text_range())
         {
             continue;
@@ -197,7 +198,7 @@ fn assignments_to_this(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                 .any(|t| matches!(t.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)),
             _ => false,
         };
-        if assigned {
+        if assigned && !in_rejected_statement(&this) {
             out.push(error(
                 this.text_range(),
                 DiagnosticCode::AssignToFinal,
@@ -223,6 +224,13 @@ fn owner_is(n: &SyntaxNode, owner: &SyntaxNode) -> bool {
             )
         })
         .is_some_and(|a| a == *owner)
+}
+
+/// 所在的表达式语句本身不是语句（如 `this;`、`-(this = null);`）：javac 只报 `not.stmt`（见 `not_a_statement`）。
+fn in_rejected_statement(node: &SyntaxNode) -> bool {
+    node.ancestors()
+        .filter_map(ast::ExprStmt::cast)
+        .any(|stmt| crate::typeck::is_not_a_statement(&stmt))
 }
 
 fn error(range: TextRange, code: DiagnosticCode, message: &str) -> Diagnostic {
