@@ -117,15 +117,17 @@ type ResponseHandler = fn(&mut GlobalState, Response);
 
 type Resources = Arc<Vec<base_db::ResourceFile>>;
 
-/// [`GlobalState::take_file_changes`] 的结果：文件变更、上次调用之后打开的文件、资源文件的新全集。
+/// [`GlobalState::take_file_changes`] 的结果：文件变更、上次调用之后打开的文件、资源文件的新全集、
+/// 是否有客户端没打开的文件变了。
 type FileChanges = (
     Vec<(FileId, Option<FileChange>)>,
     Vec<FileId>,
     Option<Resources>,
+    bool,
 );
 
-/// 合并 `java-analyzer/springBeanMarkersChanged` 和 `java-analyzer/springAopMarkersChanged`
-/// 的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
+/// 合并 `java-analyzer/springBeanMarkersChanged`、`java-analyzer/springAopMarkersChanged` 和
+/// `workspace/diagnostic/refresh` 的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
 pub(crate) const BEAN_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
@@ -184,6 +186,8 @@ pub struct GlobalState {
     bean_markers_changed_at: Option<Instant>,
     /// 什么时候发 `java-analyzer/springAopMarkersChanged`：这之前的修改合并成一次通知
     aop_markers_changed_at: Option<Instant>,
+    /// 什么时候发 `workspace/diagnostic/refresh`：自带的监听器每个文件一个事件，合并成一次请求
+    diagnostic_refresh_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
     /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件
@@ -227,6 +231,7 @@ impl GlobalState {
             shutdown_requested: false,
             bean_markers_changed_at: None,
             aop_markers_changed_at: None,
+            diagnostic_refresh_at: None,
             watcher: None,
             pending_skeletons: Vec::new(),
             skeleton_done: Default::default(),
@@ -261,6 +266,10 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let diagnostic_refresh_timer = match self.diagnostic_refresh_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             select! {
                 recv(connection.receiver) -> message => {
                     let Ok(message) = message else { return Ok(()) };
@@ -287,6 +296,10 @@ impl GlobalState {
                 recv(aop_markers_timer) -> _ => {
                     self.aop_markers_changed_at = None;
                     self.notify::<lsp_ext::SpringAopMarkersChanged>(serde_json::json!({}));
+                }
+                recv(diagnostic_refresh_timer) -> _ => {
+                    self.diagnostic_refresh_at = None;
+                    self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
                 }
             }
             self.process_changes();
@@ -950,6 +963,15 @@ impl GlobalState {
     fn take_file_changes(&mut self) -> FileChanges {
         let mut vfs = self.vfs_mut();
         let changes = vfs.take_changes();
+        let unseen = changes.iter().any(|changed| {
+            let path = vfs.file_path(changed.file_id);
+            !self.open_files.contains_key(&changed.file_id)
+                // `.editorconfig` 只影响格式化；源码根以外的 Java 文件只在打开时属于工程
+                && !vfs::is_editorconfig(path)
+                && (vfs::is_resource_file(path) || self.project.source_root_of(path).is_some())
+                // 关闭从没读过磁盘的文件（刚保存、监听事件还没到）也记成删除，那不是磁盘上的改动
+                && !(matches!(changed.kind, ChangeKind::Delete) && path.exists())
+        });
         let (configs, changes): (Vec<_>, Vec<_>) = changes
             .into_iter()
             .partition(|changed| vfs::is_resource_file(vfs.file_path(changed.file_id)));
@@ -977,7 +999,7 @@ impl GlobalState {
         drop(vfs);
         let opened = std::mem::take(&mut self.pending_opens);
         let resources = configs_changed.then(|| self.all_resources());
-        (files, opened, resources)
+        (files, opened, resources, unseen)
     }
 
     /// VFS 里全部 Spring 配置文件和配置元数据。
@@ -1014,7 +1036,7 @@ impl GlobalState {
     }
 
     fn process_changes(&mut self) {
-        let (files, opened, resources) = self.take_file_changes();
+        let (files, opened, resources, unseen) = self.take_file_changes();
         if files.is_empty() && opened.is_empty() && resources.is_none() {
             return;
         }
@@ -1027,6 +1049,15 @@ impl GlobalState {
             ..Change::default()
         });
         self.push_diagnostics();
+        // 客户端只在自己编辑文件时重新拉取诊断；磁盘上的改动（git、外部工具、自带的监听器）
+        // 和关闭时丢弃的编辑它不知道，依赖这些文件的已打开文件要请它重新拉取
+        if unseen
+            && self.config.pull_diagnostics
+            && self.config.diagnostic_refresh
+            && self.diagnostic_refresh_at.is_none()
+        {
+            self.diagnostic_refresh_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
+        }
         if changed {
             self.notify_markers_changed();
         }
@@ -1070,6 +1101,7 @@ impl GlobalState {
         self.push_diagnostics();
         self.notify_markers_changed();
         if self.config.pull_diagnostics && self.config.diagnostic_refresh {
+            self.diagnostic_refresh_at = None;
             self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
         }
         if self.config.semantic_tokens_refresh {
@@ -1296,7 +1328,7 @@ impl GlobalState {
                 .map(|(id, path)| (id, self.file_kind(path)))
                 .collect()
         };
-        let (files, opened, _) = self.take_file_changes();
+        let (files, opened, _, _) = self.take_file_changes();
         let change = Change {
             files,
             opened,
