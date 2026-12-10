@@ -127,6 +127,10 @@ impl ModuleDecl {
     pub fn body(&self) -> Option<ModuleBody> {
         support::child(&self.syntax)
     }
+    /// `open module`
+    pub fn is_open(&self) -> bool {
+        support::has_token(&self.syntax, SyntaxKind::OPEN_KW)
+    }
 }
 
 impl ModuleBody {
@@ -139,6 +143,12 @@ impl ModuleBody {
     pub fn opens(&self) -> AstChildren<OpensDirective> {
         support::children(&self.syntax)
     }
+    pub fn uses(&self) -> AstChildren<UsesDirective> {
+        support::children(&self.syntax)
+    }
+    pub fn provides(&self) -> AstChildren<ProvidesDirective> {
+        support::children(&self.syntax)
+    }
 }
 
 impl RequiresDirective {
@@ -147,6 +157,12 @@ impl RequiresDirective {
     }
     pub fn is_transitive(&self) -> bool {
         support::has_token(&self.syntax, SyntaxKind::TRANSITIVE_KW)
+    }
+    pub fn is_static(&self) -> bool {
+        support::has_token(&self.syntax, SyntaxKind::STATIC_KW)
+    }
+    pub fn static_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, SyntaxKind::STATIC_KW)
     }
 }
 
@@ -166,6 +182,24 @@ impl OpensDirective {
         support::child(&self.syntax)
     }
     pub fn targets(&self) -> impl Iterator<Item = QualifiedName> {
+        support::children::<QualifiedName>(&self.syntax).skip(1)
+    }
+}
+
+impl UsesDirective {
+    /// 被使用的服务类型
+    pub fn name(&self) -> Option<QualifiedName> {
+        support::child(&self.syntax)
+    }
+}
+
+impl ProvidesDirective {
+    /// `provides` 后面的服务类型
+    pub fn service(&self) -> Option<QualifiedName> {
+        support::child(&self.syntax)
+    }
+    /// `with` 之后的实现类型
+    pub fn providers(&self) -> impl Iterator<Item = QualifiedName> {
         support::children::<QualifiedName>(&self.syntax).skip(1)
     }
 }
