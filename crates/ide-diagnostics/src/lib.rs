@@ -10395,7 +10395,7 @@ public class Main {
     }
 
     /// `fx` 里文本恰好是 `needle` 的第一个表达式的类型（显示成 `List<Proc>` 这样）。
-    fn expr_types(fx: &test_fixture::Fixture, needles: &[&str]) -> Vec<String> {
+    fn expr_types_at(fx: &test_fixture::Fixture, needles: &[&str]) -> Vec<String> {
         let file = fx.file().source;
         let sema = hir::Semantics::new(&fx.db);
         let root = base_db::parse(&fx.db, file).syntax_node();
@@ -10447,7 +10447,7 @@ class Main {
 }
 "#,
         );
-        let types = expr_types(
+        let types = expr_types_at(
             &fx,
             &[
                 "asList(PA, PB)",
@@ -10491,7 +10491,7 @@ class Main {
 }
 "#,
         );
-        let types = expr_types(&fx, &["f(w)", "f(v)", "f(it)", "f(x)"]);
+        let types = expr_types_at(&fx, &["f(w)", "f(v)", "f(it)", "f(x)"]);
         let diags = type_diags(check_fixture(fx));
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(types, ["Integer", "Integer", "Integer", "Long"]);
@@ -10518,7 +10518,7 @@ class Main {
 }
 "#,
         );
-        let types = expr_types(&fx, &["p2", "p3", "p"]);
+        let types = expr_types_at(&fx, &["p2", "p3", "p"]);
         let diags = type_diags(check_fixture(fx));
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(types, ["String", "String", "String"]);
@@ -10541,7 +10541,7 @@ class Main {
 }
 "#,
         );
-        assert_eq!(expr_types(&fx, &["s"]), ["String"]);
+        assert_eq!(expr_types_at(&fx, &["s"]), ["String"]);
     }
 
     /// #169 的泛型形式：`H` 里 `default boolean m(String)` 实现的是 `G<String>.m(T)`，
@@ -10560,7 +10560,7 @@ class Main {
 }
 "#,
         );
-        let types = expr_types(&fx, &["q"]);
+        let types = expr_types_at(&fx, &["q"]);
         let diags = type_diags(check_fixture(fx));
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(types, ["String"]);

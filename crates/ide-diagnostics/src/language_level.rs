@@ -591,6 +591,30 @@ pub(crate) fn feature_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     checker.check(STATIC_INNER_MEMBERS, range);
                 }
             }
+            // 局部类型声明在前：条件不成立时落到下面的静态成员检查
+            SyntaxKind::ENUM_DECL | SyntaxKind::INTERFACE_DECL if is_local_type_decl(&node) => {
+                let keyword = node
+                    .children_with_tokens()
+                    .filter_map(NodeOrToken::into_token)
+                    .find(|t| matches!(t.kind(), SyntaxKind::ENUM_KW | SyntaxKind::INTERFACE_KW))
+                    .map_or_else(|| first_token(&node), |t| t.text_range());
+                checker.check(LOCAL_TYPE_DECLS, keyword);
+            }
+            SyntaxKind::ANNOTATION_TYPE_DECL if is_local_type_decl(&node) => {
+                let range = token_of(&node, SyntaxKind::INTERFACE_KW)
+                    .map_or_else(|| first_token(&node), |t| t.text_range());
+                checker.push(Diagnostic {
+                    range,
+                    message: base_db::trs!(
+                        "此处不允许声明注解类型",
+                        "annotation interface declaration not allowed here"
+                    )
+                    .to_owned(),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::MisplacedDeclaration,
+                    unused: false,
+                });
+            }
             SyntaxKind::FIELD_DECL
             | SyntaxKind::INITIALIZER_BLOCK
             | SyntaxKind::CLASS_DECL
@@ -689,29 +713,6 @@ pub(crate) fn feature_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     .find(|t| t.text() == "record")
                     .map_or_else(|| first_token(&node), |t| t.text_range());
                 checker.check(RECORDS, keyword);
-            }
-            SyntaxKind::ENUM_DECL | SyntaxKind::INTERFACE_DECL if is_local_type_decl(&node) => {
-                let keyword = node
-                    .children_with_tokens()
-                    .filter_map(NodeOrToken::into_token)
-                    .find(|t| matches!(t.kind(), SyntaxKind::ENUM_KW | SyntaxKind::INTERFACE_KW))
-                    .map_or_else(|| first_token(&node), |t| t.text_range());
-                checker.check(LOCAL_TYPE_DECLS, keyword);
-            }
-            SyntaxKind::ANNOTATION_TYPE_DECL if is_local_type_decl(&node) => {
-                let range = token_of(&node, SyntaxKind::INTERFACE_KW)
-                    .map_or_else(|| first_token(&node), |t| t.text_range());
-                checker.push(Diagnostic {
-                    range,
-                    message: base_db::trs!(
-                        "此处不允许声明注解类型",
-                        "annotation interface declaration not allowed here"
-                    )
-                    .to_owned(),
-                    severity: Severity::Error,
-                    code: DiagnosticCode::MisplacedDeclaration,
-                    unused: false,
-                });
             }
             SyntaxKind::INSTANCEOF_EXPR => {
                 for child in node.children() {

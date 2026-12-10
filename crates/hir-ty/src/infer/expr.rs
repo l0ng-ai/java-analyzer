@@ -3,8 +3,7 @@
 use hir_def::{
     all_supers, class_data, class_header, class_source_file, direct_supers, lookup_class,
     lower_type, member_type, package_exists, resolve_qualified_class_from, resolve_simple_type,
-    ClassId, ClassKind,
-    GenericOwner, MethodId, Modifiers, Name, PrimitiveType, TypeNs,
+    ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name, PrimitiveType, TypeNs,
 };
 use syntax::{
     ast::{self, AstNode},

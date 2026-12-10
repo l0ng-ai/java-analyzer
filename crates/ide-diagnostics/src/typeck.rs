@@ -24,10 +24,9 @@ use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_assignable,
     is_constructor_accessible, is_subtype, lower_modifiers, lower_type_ref, method_sig,
-    non_interface_components,
-    type_param_bounds, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult,
-    MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, TypeNs, TypeScope,
-    Visibility, Wildcard,
+    non_interface_components, type_param_bounds, BodyId, ClassId, ClassKind, Definition,
+    GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
+    Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -3315,6 +3314,13 @@ fn certainly_not_overriding(db: &dyn Db, method: MethodId, other: MethodId) -> b
     !relation.methods.iter().any(|o| o.method == other)
         && !relation.undecided
         && !relation.uncertain
+}
+
+fn overrides(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
+    overridden_methods(db, method)
+        .methods
+        .iter()
+        .any(|o| o.method == other)
 }
 
 fn params_text(db: &dyn Db, params: &[Ty]) -> String {
