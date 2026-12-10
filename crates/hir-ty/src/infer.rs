@@ -331,6 +331,11 @@ pub enum InferDiagnosticKind {
     InstanceofTypeParam {
         ty: String,
     },
+    /// `instanceof` 的类型模式需要未经检查的转换（`Object o; o instanceof List<String> l`）
+    InstanceofPatternUnchecked {
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]

@@ -925,6 +925,9 @@ impl InferCtx<'_> {
                 // 基本类型的 instanceof 是较新的语言特性，只看引用类型
                 if matched.is_reference() && tested.is_reference() {
                     self.check_castable(operand, &matched, tested);
+                    if matches!(it.pattern(), Some(ast::Pattern::TypePattern(_))) {
+                        self.check_pattern_castable(operand, &matched, tested);
+                    }
                 }
             }
         }
@@ -3592,13 +3595,17 @@ impl InferCtx<'_> {
         })
     }
 
+    /// 强制转换 / `instanceof` 的检查能不能下结论：操作数的类型不依赖目标类型、
+    /// 不是 catch 形参，也不在解析失败的位置。
+    fn cast_check_applies(&self, operand: &ast::Expr) -> bool {
+        !self.suppress_unresolved
+            && self.has_target_free_type(operand)
+            && !self.is_catch_param(operand)
+    }
+
     /// 强制转换 / `instanceof`：值的类型确定转换不过去时报类型不匹配。
     fn check_castable(&mut self, operand: &ast::Expr, from: &Ty, to: &Ty) {
-        if self.suppress_unresolved
-            || !self.has_target_free_type(operand)
-            || self.is_catch_param(operand)
-            || !self.cast_is_impossible(from, to)
-        {
+        if !self.cast_check_applies(operand) || !self.cast_is_impossible(from, to) {
             return;
         }
         self.diagnostic(
@@ -3606,6 +3613,51 @@ impl InferCtx<'_> {
             InferDiagnosticKind::TypeMismatch {
                 expected: to.display(self.db),
                 actual: from.display(self.db),
+            },
+        );
+    }
+
+    /// `instanceof` 的类型模式（`o instanceof List<String> l`）里不允许未经检查的窄化
+    /// 转换（JLS §5.7、§5.1.6.2）。`check_castable` 已经报过不可能的转换；这里只在能
+    /// 确定是未经检查的时候补一条：操作数的类型没有类型实参（`Object`、原始类型），
+    /// 或者带无界通配符（`List<?>`）。类型实参具体、层次结构不可靠、推断不出来时拿
+    /// 不准，放过，宁可漏报。
+    fn check_pattern_castable(&mut self, operand: &ast::Expr, from: &Ty, to: &Ty) {
+        if !self.cast_check_applies(operand)
+            || self.cast_is_impossible(from, to)
+            || self.reliable_class(from).is_none()
+            || self.reliable_class(to).is_none()
+        {
+            return;
+        }
+        let Ty::Class(_, to_args) = to else {
+            return;
+        };
+        let db = self.db;
+        // `? extends Object` 和无界通配符等价（javac 的 isUnbounded 也这么看）。
+        let is_unbounded = |arg: &Ty| match arg {
+            Ty::Wildcard(crate::ty::Wildcard::Unbounded) => true,
+            Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => bound
+                .as_class()
+                .is_some_and(|class| class.binary_name(db) == "java/lang/Object"),
+            _ => false,
+        };
+        // 原始类型和全是无界通配符的模式类型不需要检查，javac 也接受。
+        if to_args.is_empty() || to_args.iter().all(is_unbounded) {
+            return;
+        }
+        let Ty::Class(_, from_args) = from else {
+            return;
+        };
+        let unchecked = from_args.is_empty() || from_args.iter().any(is_unbounded);
+        if !unchecked {
+            return;
+        }
+        self.diagnostic(
+            operand.syntax().text_range(),
+            InferDiagnosticKind::InstanceofPatternUnchecked {
+                from: from.display(self.db),
+                to: to.display(self.db),
             },
         );
     }

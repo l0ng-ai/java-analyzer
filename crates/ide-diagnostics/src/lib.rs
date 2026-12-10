@@ -685,6 +685,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
+                InferDiagnosticKind::InstanceofPatternUnchecked { from, to } => (
+                    base_db::tr!(
+                        "`{from}` 不能安全地转换成 `{to}`：模式里不允许未经检查的转换",
+                        "`{from}` cannot be safely cast to `{to}`: unchecked conversion is not allowed in a pattern"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
             };
             out.push(Diagnostic {
                 range: diag.range,
@@ -5882,6 +5889,98 @@ class Main<T extends Number> {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(mismatches, ["T"], "{diags:?}");
+    }
+
+    /// #319：类型模式（`o instanceof List<String> l`）也要检查选择子的类型。模式里
+    /// 不允许未经检查的转换：`Object`（或原始类型、无界通配符）到带具体类型实参的
+    /// 模式类型是错误；全是通配符 / 原始类型，或者选择子的类型已经更具体时照旧接受。
+    #[test]
+    fn instanceof_pattern_rejects_unsafe_casts() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main {
+    void f(Object obj, List<String> strings, List<?> wild) {
+        boolean a = obj instanceof List<String> l;
+        boolean b = strings instanceof List<Integer> l;
+        boolean c = obj instanceof ArrayList<String> l;
+        boolean d = obj instanceof List<? extends String> l;
+        boolean e = wild instanceof ArrayList<String> l;
+        System.out.println("" + a + b + c + d + e);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["obj", "strings", "obj", "obj", "wild"],
+            "{diags:?}"
+        );
+    }
+
+    /// #319：安全的模式转换不能误报：全是无界通配符、原始类型、选择子就是模式类型、
+    /// 选择子类型比模式类型更具体（`List<String> -> ArrayList<String>`）。
+    #[test]
+    fn instanceof_pattern_accepts_safe_casts() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+class Main {
+    void f(Object o, List<String> strings, Map<String, Integer> map) {
+        boolean a = o instanceof List<?> l;
+        boolean b = o instanceof List l;
+        boolean c = strings instanceof List<String> l;
+        boolean d = o instanceof String s;
+        boolean e = strings instanceof ArrayList<String> l;
+        boolean f = map instanceof HashMap<String, Integer> l;
+        boolean g = strings instanceof List<? extends CharSequence> l;
+        boolean h = o instanceof ArrayList<?> l;
+        boolean i = o instanceof List<? extends Object> l;
+        System.out.println("" + a + b + c + d + e + f + g + h + i);
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// #319：模式里未经检查的转换文案是双语的，并且带上两边的类型。
+    #[test]
+    fn instanceof_pattern_unchecked_messages() {
+        let messages: Vec<String> = check_messages(
+            r#"
+import java.util.List;
+
+class Main {
+    boolean f(Object o) {
+        return o instanceof List<String> l;
+    }
+}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let message = &messages[0];
+        assert!(
+            message == "`Object` 不能安全地转换成 `List<String>`：模式里不允许未经检查的转换"
+                || message
+                    == "`Object` cannot be safely cast to `List<String>`: unchecked conversion is not allowed in a pattern",
+            "unexpected message: {message}"
+        );
     }
 
     #[test]
