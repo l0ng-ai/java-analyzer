@@ -1124,7 +1124,10 @@ impl InferCtx<'_> {
             return Value::Ty(ty);
         }
 
-        match resolve_simple_type(db, &self.scope, &name) {
+        let mut scope = self.scope;
+        // 局部类只在声明之后可见：把位置换成声明下标界限
+        scope.decl_limit = Some(self.source.decl_limit(range.start()));
+        match resolve_simple_type(db, &scope, &name) {
             Some(TypeNs::Class(class)) => {
                 self.result
                     .resolutions
@@ -1165,8 +1168,13 @@ impl InferCtx<'_> {
                 .insert(range, Resolution::Class(class));
             return Value::Type(class);
         }
-        // 方法体里声明的局部类 / 记录 / 接口：在当前作用域里没找到对应的类，只知道名字存在
-        if self.local_type_names.contains(&name) {
+        // 方法体里声明的局部类 / 记录 / 接口：在当前作用域里没找到对应的类，只知道名字存在。
+        // 声明在引用之后的名字还不可见，要照常报"无法解析"。
+        if self
+            .local_type_names
+            .get(&name)
+            .is_some_and(|start| *start <= range.start())
+        {
             return Value::Ty(Ty::Unknown);
         }
         if self.can_report_unqualified(false) {

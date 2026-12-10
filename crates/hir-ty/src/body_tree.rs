@@ -54,6 +54,22 @@ impl BodyTree {
         self.member
     }
 
+    /// 树里的位置对应的声明下标界限（不含）：局部类只在声明之后可见。
+    /// 和 `hir_def::SourceMap::decl_limit` 一样，只是范围是体语法树里的。
+    pub fn decl_limit(&self, offset: TextSize) -> DeclIdx {
+        let first = self
+            .decls
+            .partition_point(|(_, range, _)| range.start() <= offset);
+        match self.decls.get(first) {
+            Some((_, _, idx)) => *idx,
+            // 没有更靠后的声明：成员里的声明都可见，成员之外的都不可见
+            None => self
+                .decls
+                .last()
+                .map_or(DeclIdx::MAX, |(_, _, idx)| idx + 1),
+        }
+    }
+
     /// 体的节点（方法 / 构造器声明、变量声明符、枚举常量或初始化块）。
     pub fn body_node(&self, root: &SyntaxNode) -> Option<SyntaxNode> {
         let (kind, range) = self.body_node;

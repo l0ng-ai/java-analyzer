@@ -935,11 +935,13 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let resolved = *resolved_names
             .entry((scope, name.clone()))
             .or_insert_with(|| hir::resolve_simple_type(db, &scope, &name).is_some());
-        if resolved
-            || known
-                .get_or_insert_with(|| known_type_names(db, file))
-                .contains(name.as_str())
-        {
+        // 文件里声明的名字：解析不到时一般当作"拿不准"放过。但同名局部类声明在引用之后时，
+        // 这个名字此刻确实不可见（javac: cannot find symbol），要照常报。
+        let known_here = known
+            .get_or_insert_with(|| known_type_names(db, file))
+            .contains(name.as_str())
+            && !hir::local_class_declared_later(db, &scope, &name);
+        if resolved || known_here {
             continue;
         }
         // 记录头部的组件类型可以用记录自己继承来的成员类型
@@ -2939,6 +2941,115 @@ class Shared { }
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(duplicates, Vec::<&str>::new(), "{diags:?}");
+    }
+
+    /// #440：局部类和它的词法外层类型同名时 javac 报
+    /// `class Use is already defined in package unnamed package`。
+    /// 和字段、局部变量、或者同一个编译单元里别的顶层类同名都是合法的。
+    #[test]
+    fn local_class_conflicting_with_enclosing_type() {
+        let diags = check(
+            r#"
+class Use {
+    int L;
+    void sameAsEnclosing() { class Use { } }
+    void sameAsField() { class L { } }
+    void differentTopLevel() { class Other { } }
+}
+class Other { }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["Use"], "{diags:?}");
+    }
+
+    /// 局部类的外层可以是成员类（局部类和外层链上任何一层的类型同名都不行）。
+    #[test]
+    fn local_class_conflicting_with_enclosing_member_type() {
+        let diags = check(
+            r#"
+class Outer {
+    class Inner {
+        void f() { class Outer { } }
+    }
+}
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["Outer"], "{diags:?}");
+    }
+
+    /// #438 / #439：局部类的名字只在声明之后可见。声明之前的引用（`new L()`、`L x`、
+    /// `extends B`）javac 报 cannot find symbol；声明之后、以及后面的局部类引用前面的
+    /// 局部类都合法。
+    #[test]
+    fn local_class_is_visible_after_its_declaration() {
+        let diags = check(
+            r#"
+class Main {
+    void useBefore() { new L(); }
+    void useAfter() { class L { } new L(); }
+    void fieldBefore() { L x = null; class L { } }
+    void extendsBefore() { class A extends B { } class B { } }
+    void extendsAfter() { class B { } class A extends B { } }
+    void methodOfLaterClass() { class B { } class A { void m() { B b = null; } } }
+    void methodOfEarlierClass() { class A { void m() { B b = null; } } class B { } }
+}
+"#,
+        );
+        let reported: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedName | DiagnosticCode::UnresolvedType
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (DiagnosticCode::UnresolvedType, "L"),
+                (DiagnosticCode::UnresolvedType, "L"),
+                (DiagnosticCode::UnresolvedType, "B"),
+                (DiagnosticCode::UnresolvedType, "B"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 外层已有同名类型时，声明之前的引用回退到外层类型（javac 接受）：
+    /// 局部类的声明不遮蔽它之前的引用。
+    #[test]
+    fn local_class_does_not_shadow_before_its_declaration() {
+        let diags = check(
+            r#"
+class B { }
+class Main {
+    void extendsOuter() { class A extends B { } class B { } }
+    void newOuter() { new B(); class B { } }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedName | DiagnosticCode::UnresolvedType
+                )
+            })
+            .collect();
+        assert!(reported.is_empty(), "{diags:?}");
     }
 
     /// 同一个包、同一个编译上下文里的两个文件声明了同名顶层类：javac 报 duplicate class，
@@ -5281,6 +5392,50 @@ class Main {
         assert_eq!(
             dominated,
             ["String s", "String s", "String s", "String s", "null"],
+            "{diags:?}"
+        );
+    }
+
+    /// #436：数组值不能赋给基本类型变量（javac: incompatible types: int[] cannot be
+    /// converted to int），数组类型的变量、记录的可变参数访问器和普通数组也一样；
+    /// 数组自己的类型、Object / Cloneable / Serializable 这些父类型照常可以赋值。
+    #[test]
+    fn rejects_array_to_primitive_assignment() {
+        let diags = check(
+            r#"
+class Main {
+    record R(int... xs) { }
+    int a = new int[]{1};
+    int b = new R(1).xs();
+    void f(int[] xs, int[][] grid) {
+        int c = xs;
+        int d = grid[0];
+        long e = new int[]{1};
+        String s = new int[]{1};
+        int[] ok1 = new int[]{1};
+        Object ok2 = new int[]{1};
+        Cloneable ok3 = new int[]{1};
+        java.io.Serializable ok4 = new int[]{1};
+        int ok5 = xs[0];
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "new int[]{1}",
+                "new R(1).xs()",
+                "xs",
+                "grid[0]",
+                "new int[]{1}",
+                "new int[]{1}",
+            ],
             "{diags:?}"
         );
     }

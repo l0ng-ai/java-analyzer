@@ -15,7 +15,7 @@ use rustc_hash::FxHashSet;
 use smol_str::SmolStr;
 
 use crate::{
-    data::{ClassId, GenericOwner, MethodId, Name, TypeParamId, TypeRef},
+    data::{ClassId, DeclIdx, GenericOwner, MethodId, Name, TypeParamId, TypeRef},
     index::{
         class_decl_file, class_in_file, class_in_origin, class_origin, direct_supers, item_tree,
         lookup_class, nested_class, sibling_class,
@@ -33,6 +33,9 @@ pub struct TypeScope {
     /// 正在解析 `class` 自己的头部（extends / implements / 类型参数约束）。
     /// 此时 `class` 自身的成员类型不在作用域内，否则会循环依赖。
     pub in_class_header: bool,
+    /// 名字出现的位置对应到声明下标的界限（不含）：局部类的声明下标小于它时可见
+    /// （JLS §6.3，局部类只在声明之后可见）。`None` 表示不限制。
+    pub decl_limit: Option<DeclIdx>,
 }
 
 impl TypeScope {
@@ -42,6 +45,7 @@ impl TypeScope {
             class: None,
             method: None,
             in_class_header: false,
+            decl_limit: None,
         }
     }
 
@@ -51,11 +55,18 @@ impl TypeScope {
             class: Some(class),
             method: None,
             in_class_header: false,
+            decl_limit: None,
         }
     }
 
     pub fn class_header(db: &dyn Db, class: ClassId) -> TypeScope {
+        // 局部类的头部只能看到在它之前声明的局部类（以及它自己）：拿类声明自己的下标当界限，
+        // `class A extends B { } class B { }` 里的 B 就不可见（javac: cannot find symbol）。
+        let decl_limit = class_header(db, class)
+            .and_then(|data| data.decl)
+            .map(|decl| decl + 1);
         TypeScope {
+            decl_limit,
             in_class_header: true,
             ..TypeScope::class(db, class)
         }
@@ -150,13 +161,15 @@ pub fn resolve_type_param(db: &dyn Db, scope: &TypeScope, name: &str) -> Option<
     None
 }
 
-/// 文件里的局部类和匿名类，不带声明下标：只有局部类的增删、改名会改变它。
+/// 文件里的局部类和匿名类。声明下标用来判断声明顺序，不存位置。
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct LocalClassInfo {
     name: Name,
     binary_name: SmolStr,
     outer: SmolStr,
     owner: Option<u32>,
+    /// 类型声明节点
+    decl: DeclIdx,
 }
 
 #[salsa::tracked]
@@ -170,13 +183,24 @@ fn file_local_classes(db: &dyn Db, file: SourceFile) -> Arc<Vec<LocalClassInfo>>
                 binary_name: l.binary_name.clone(),
                 outer: l.outer.clone(),
                 owner: l.owner,
+                decl: l.decl,
             })
             .collect(),
     )
 }
 
 /// `outer` 的成员 `owner`（方法下标；`None` 是字段初始化式和初始化块）里声明的局部类 `name`。
-fn local_class_in(db: &dyn Db, outer: ClassId, owner: Option<u32>, name: &str) -> Option<ClassId> {
+///
+/// `limit` 是名字出现的位置对应的声明下标界限：只找声明下标小于它的局部类（声明在名字
+/// 之前）。同一个块里的局部类在声明之前不可见，但外层同名的类型照常可见，所以这里只是
+/// 跳过、继续往外找。
+fn local_class_in(
+    db: &dyn Db,
+    outer: ClassId,
+    owner: Option<u32>,
+    name: &str,
+    limit: Option<DeclIdx>,
+) -> Option<ClassId> {
     let file = class_decl_file(db, outer)?;
     let locals = file_local_classes(db, file);
     if locals.is_empty() {
@@ -185,8 +209,20 @@ fn local_class_in(db: &dyn Db, outer: ClassId, owner: Option<u32>, name: &str) -
     let outer_name = outer.binary_name(db);
     locals
         .iter()
-        .find(|l| l.outer == outer_name && l.owner == owner && l.name == name)
+        .filter(|l| l.outer == outer_name && l.owner == owner && l.name == name)
+        .find(|l| limit.is_none_or(|limit| l.decl < limit))
         .map(|l| class_in_file(db, file, &l.binary_name))
+}
+
+/// 文件里是否有同名的局部类声明在 `scope` 的位置之后：名字解析不到时用它区分
+/// "前向引用局部类"和真正不存在的名字。
+pub fn local_class_declared_later(db: &dyn Db, scope: &TypeScope, name: &str) -> bool {
+    let (Some(file), Some(limit)) = (scope.file, scope.decl_limit) else {
+        return false;
+    };
+    file_local_classes(db, file)
+        .iter()
+        .any(|l| l.name == name && l.decl >= limit)
 }
 
 /// 局部类（含匿名类）声明在哪里：`(直接外层的类, 所在方法的下标)`；在字段初始化式、
@@ -231,7 +267,7 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
     // 当前体里声明的局部类遮蔽外层的同名类型
     if let Some(class) = scope.class {
         let owner = scope.method.filter(|m| m.class == class).map(|m| m.idx);
-        if let Some(found) = local_class_in(db, class, owner, name) {
+        if let Some(found) = local_class_in(db, class, owner, name, scope.decl_limit) {
             return Some(TypeNs::Class(found));
         }
     }
@@ -256,7 +292,7 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
         // 局部类：和它声明在同一个体里的局部类（包括它自己），然后是所在方法的类型参数
         if data.flags.contains(crate::Modifiers::LOCAL_CLASS) {
             if let Some((outer, owner)) = local_class_owner(db, class) {
-                if let Some(found) = local_class_in(db, outer, owner, name) {
+                if let Some(found) = local_class_in(db, outer, owner, name, scope.decl_limit) {
                     return Some(TypeNs::Class(found));
                 }
                 if let Some(param) = owner_method_type_param(db, outer, owner, name) {

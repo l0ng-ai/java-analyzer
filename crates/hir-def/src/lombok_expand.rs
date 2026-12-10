@@ -170,6 +170,7 @@ fn add_delegates(db: &dyn Db, id: ClassId, data: &mut ClassData) {
             .and_then(|outer| sibling_class(db, id, outer)),
         method: None,
         in_class_header: false,
+        decl_limit: None,
     };
     let own_scope = Absolutizer {
         db,

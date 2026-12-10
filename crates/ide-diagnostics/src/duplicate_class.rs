@@ -11,7 +11,10 @@
 
 use base_db::{Db, FileKind, SourceFile, SourceRootKind};
 use rustc_hash::FxHashSet;
-use syntax::{ast::AstNode, TextRange};
+use syntax::{
+    ast::{self, AstNode},
+    SyntaxKind, TextRange,
+};
 
 use crate::{Diagnostic, DiagnosticCode, Severity};
 
@@ -81,6 +84,105 @@ pub(crate) fn duplicate_class_diagnostics(
             continue;
         }
         report(range, &binary.replace('/', "."), out);
+    }
+
+    local_class_conflicts(&cu, &package, out);
+}
+
+/// 局部类和它的词法外层类型同名（javac: `class Use is already defined in package
+/// unnamed package`）。只和真正的外层类型冲突：同一个编译单元里另一个顶层类、或者字段 /
+/// 局部变量同名都是合法的，局部类可以遮蔽它们。
+fn local_class_conflicts(cu: &ast::CompilationUnit, package: &str, out: &mut Vec<Diagnostic>) {
+    for decl in cu.syntax().descendants().filter_map(ast::TypeDecl::cast) {
+        let Some(name) = decl.name() else {
+            continue;
+        };
+        // 局部类：声明在块（方法体、初始化块、lambda 体……）里
+        let local = decl
+            .syntax()
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.kind() != SyntaxKind::COMPILATION_UNIT)
+            .any(|a| a.kind() == SyntaxKind::BLOCK);
+        if !local {
+            continue;
+        }
+        let Some(conflict) = decl
+            .syntax()
+            .ancestors()
+            .skip(1)
+            .filter_map(ast::TypeDecl::cast)
+            .find(|outer| {
+                outer
+                    .name()
+                    .is_some_and(|outer_name| outer_name.text() == name.text())
+            })
+        else {
+            continue;
+        };
+        let kind = type_kind(&decl);
+        let name = name.text();
+        let top_level = conflict
+            .syntax()
+            .parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::COMPILATION_UNIT);
+        let message = if top_level {
+            let package = if package.is_empty() {
+                base_db::trs!("未命名包", "unnamed package").to_owned()
+            } else {
+                package.replace('/', ".")
+            };
+            base_db::tr!(
+                "{} {} 已在包 {} 中定义",
+                "{} {} is already defined in package {}",
+                kind,
+                name,
+                package
+            )
+        } else if conflict
+            .syntax()
+            .ancestors()
+            .any(|a| a.kind() == SyntaxKind::BLOCK)
+        {
+            base_db::tr!(
+                "{} {} 已在局部作用域中定义",
+                "{} {} is already defined in a local scope",
+                kind,
+                name
+            )
+        } else {
+            let outer = conflict
+                .name()
+                .map(|n| n.text().to_string())
+                .unwrap_or_default();
+            base_db::tr!(
+                "{} {} 已在类 {} 中定义",
+                "{} {} is already defined in class {}",
+                kind,
+                name,
+                outer
+            )
+        };
+        out.push(Diagnostic {
+            range: decl
+                .name()
+                .map(|name| name.syntax().text_range())
+                .unwrap_or_else(|| decl.syntax().text_range()),
+            message,
+            severity: Severity::Error,
+            code: DiagnosticCode::DuplicateClass,
+            unused: false,
+        });
+    }
+}
+
+fn type_kind(decl: &ast::TypeDecl) -> &'static str {
+    match decl {
+        ast::TypeDecl::ClassDecl(_) => "class",
+        ast::TypeDecl::InterfaceDecl(_) => "interface",
+        ast::TypeDecl::EnumDecl(_) => "enum",
+        ast::TypeDecl::RecordDecl(_) => "record",
+        ast::TypeDecl::AnnotationTypeDecl(_) => "@interface",
     }
 }
 

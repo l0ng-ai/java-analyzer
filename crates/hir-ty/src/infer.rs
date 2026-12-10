@@ -595,6 +595,21 @@ impl BodySource {
             .find(|(k, r, _)| *k == kind && *r == range)
             .map(|(_, _, idx)| *idx)
     }
+
+    /// 子树里的位置对应的声明下标界限（不含）：局部类只在声明之后可见。
+    fn decl_limit(&self, offset: TextSize) -> DeclIdx {
+        let first = self
+            .decls
+            .partition_point(|(_, range, _)| range.start() <= offset);
+        match self.decls.get(first) {
+            Some((_, _, idx)) => *idx,
+            // 没有更靠后的声明：子树里的声明都可见，子树之外的都不可见
+            None => self
+                .decls
+                .last()
+                .map_or(DeclIdx::MAX, |(_, _, idx)| idx + 1),
+        }
+    }
 }
 
 #[salsa::tracked]
@@ -690,8 +705,9 @@ pub(crate) struct InferCtx<'a> {
     suppress_unresolved: bool,
     /// 没有 JDK：连不带限定的简单名也不报"无法解析"（见 `can_report_unqualified`）
     no_jdk: bool,
-    /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字
-    local_type_names: FxHashSet<Name>,
+    /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字，以及在体里的最早声明位置：
+    /// 只有在这个位置之后名字才在作用域里。
+    local_type_names: FxHashMap<Name, TextSize>,
     /// `instanceof` 模式变量的作用域
     pattern_scopes: pattern_scope::PatternScopes,
     /// 类型来自推断、可能不准的局部变量（`var`、隐式类型的 lambda 形参、`var` 模式等），
@@ -756,7 +772,7 @@ impl<'a> InferCtx<'a> {
             yield_tys: Vec::new(),
             suppress_unresolved: no_jdk || generated_members,
             no_jdk,
-            local_type_names: FxHashSet::default(),
+            local_type_names: FxHashMap::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
             target_uncertain: false,
@@ -775,9 +791,16 @@ impl<'a> InferCtx<'a> {
             .descendants()
             .filter(|n| *n != *node)
             .filter_map(ast::TypeDecl::cast)
-            .filter_map(|decl| decl.name())
-            .map(|name| name.text())
-            .collect();
+            .filter_map(|decl| {
+                let name = decl.name()?;
+                Some((name.text(), decl.syntax().text_range().start()))
+            })
+            .fold(FxHashMap::default(), |mut map, (name, start)| {
+                map.entry(name)
+                    .and_modify(|earliest: &mut TextSize| *earliest = (*earliest).min(start))
+                    .or_insert(start);
+                map
+            });
         self.pattern_scopes = pattern_scope::pattern_scopes(node);
         match body {
             BodyId::Method(method) => {
@@ -978,7 +1001,11 @@ impl<'a> InferCtx<'a> {
     // ---- 类型 ----
 
     fn lower_ty(&self, ty: &ast::Type) -> Ty {
-        self.lower_ref(&lower_type(ty))
+        // 子树里的位置换成声明下标界限，才能和局部类的声明下标比较
+        self.lower_ref_at(
+            &lower_type(ty),
+            Some(self.source.decl_limit(ty.syntax().text_range().start())),
+        )
     }
 
     /// 局部变量的类型要从初值推断：`var`，或者 Lombok 的 `val` / `var`（`lombok.val` 相当于 `final var`）。
@@ -1001,6 +1028,10 @@ impl<'a> InferCtx<'a> {
     }
 
     fn lower_ref(&self, type_ref: &hir_def::TypeRef) -> Ty {
+        self.lower_ref_at(type_ref, None)
+    }
+
+    fn lower_ref_at(&self, type_ref: &hir_def::TypeRef, limit: Option<DeclIdx>) -> Ty {
         // 匿名类 / 局部类的类体里，简单名可以指向从父类型继承来的成员类型
         if self.frames.len() > 1 {
             if let hir_def::TypeRef::Path(segments) = type_ref {
@@ -1022,7 +1053,11 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
-        lower_type_ref(self.db, &self.scope, type_ref)
+        let mut scope = self.scope;
+        if limit.is_some() {
+            scope.decl_limit = limit;
+        }
+        lower_type_ref(self.db, &scope, type_ref)
     }
 
     fn this_ty(&self) -> Ty {
@@ -1102,6 +1137,16 @@ impl<'a> InferCtx<'a> {
                     && class_header(self.db, *class).is_some_and(|d| d.type_params.is_empty())
             }
             _ => false,
+        }
+    }
+
+    /// 赋值检查里能下结论的类型：在 [`Self::is_simple_ty`] 的基础上，元素也满足的类型数组
+    /// 也算（`int[]`、`String[]`）。数组的赋值规则是确定的（JLS §5.2），只有元素类型也确定
+    /// 时才拿它下结论。
+    fn is_definite_assign_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array(element) => self.is_definite_assign_ty(element),
+            _ => self.is_simple_ty(ty),
         }
     }
 
@@ -1188,7 +1233,7 @@ impl<'a> InferCtx<'a> {
         // `T t = 1;`、`return "x";`（返回类型是 `T`）：具体类型的值不是任何类型变量的子类型
         if let Ty::TypeParam(param) = to {
             let concrete = from.is_primitive()
-                || self.is_simple_ty(from)
+                || self.is_definite_assign_ty(from)
                     && from
                         .as_class()
                         .is_some_and(|class| class.binary_name(self.db) != "java/lang/Object");
@@ -1207,7 +1252,7 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
-        if !self.is_simple_ty(from) || !self.is_simple_ty(to) {
+        if !self.is_definite_assign_ty(from) || !self.is_definite_assign_ty(to) {
             // 带类型实参的类型只在 `new Foo<A>(..)`（写明了类型实参，不是菱形、不是匿名类）
             // 赋给已知的参数化类型时检查：这时两边都不依赖推断
             let explicit_new =
@@ -1223,8 +1268,8 @@ impl<'a> InferCtx<'a> {
             let declared = expr::has_declared_type(expr)
                 || matches!(expr, ast::Expr::Literal(_) | ast::Expr::BinaryExpr(_))
                 || self.is_non_generic_call(expr);
-            let one_side_simple =
-                (self.is_simple_ty(from) && known(to)) || (self.is_simple_ty(to) && known(from));
+            let one_side_simple = (self.is_definite_assign_ty(from) && known(to))
+                || (self.is_definite_assign_ty(to) && known(from));
             let certain = explicit_new && known(from) && known(to) || declared && one_side_simple;
             if certain && !is_assignable(self.db, from, to) || self.generic_mismatch(from, to, expr)
             {
@@ -1293,6 +1338,7 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::FieldAccess(_)
                 | ast::Expr::MethodCall(_)
                 | ast::Expr::NewExpr(_)
+                | ast::Expr::ArrayCreationExpr(_)
                 | ast::Expr::BinaryExpr(_)
                 | ast::Expr::UnaryExpr(_)
                 | ast::Expr::CastExpr(_)
@@ -2538,6 +2584,7 @@ impl<'a> InferCtx<'a> {
                 class: Some(class),
                 method: None,
                 in_class_header: false,
+                decl_limit: Some(self.source.decl_limit(body.syntax().text_range().start())),
             };
         }
         self.frames.push(Frame {
