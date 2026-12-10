@@ -481,15 +481,20 @@ impl Call {
                 }
                 let bounds = type_param_bounds(db, id);
                 let mut parts = Vec::new();
+                let mut self_referential = false;
                 for bound in bounds.iter() {
                     let bound = bound.subst(&self.receiver_subst).subst(&bindings);
-                    if bound.contains_unknown()
-                        || self
-                            .inference
-                            .owners
-                            .iter()
-                            .any(|owner| bound.mentions_params_of(*owner))
+                    if bound.contains_unknown() {
+                        parts.clear();
+                        break;
+                    }
+                    if self
+                        .inference
+                        .owners
+                        .iter()
+                        .any(|owner| bound.mentions_params_of(*owner))
                     {
+                        self_referential = true;
                         parts.clear();
                         break;
                     }
@@ -497,6 +502,44 @@ impl Call {
                 }
                 let filled = match (bounds.is_empty(), parts.len()) {
                     (true, _) => Ty::object(db),
+                    // 上界只提到还在推断的类型参数（`P extends Prop<P>`）：javac 把 P 定成
+                    // 上界为这个上界的新类型变量（JLS 18.4）。这里近似：作为结果的类型实参时
+                    // 用无界通配符（`BEnt<Person, ?>`），作为结果类型本身时用把自引用换成
+                    // `?` 的上界（`Prop<?>`）。比 `Unknown` 保守：后面的调用能按上界继续推。
+                    (false, 0) if self_referential => {
+                        let mut unresolved = Subst::empty();
+                        for owner in &self.inference.owners {
+                            for idx in 0..n_type_params_of(db, *owner, &self.sig) {
+                                let param = TypeParamId { owner: *owner, idx };
+                                if !bindings.contains(param) {
+                                    unresolved.insert(
+                                        param,
+                                        Ty::Wildcard(crate::ty::Wildcard::Unbounded),
+                                    );
+                                }
+                            }
+                        }
+                        if mentions_as_type_arg(ty, id) {
+                            Ty::Wildcard(crate::ty::Wildcard::Unbounded)
+                        } else {
+                            let replaced: Vec<Ty> = bounds
+                                .iter()
+                                .map(|bound| {
+                                    bound
+                                        .subst(&self.receiver_subst)
+                                        .subst(&bindings)
+                                        .subst(&unresolved)
+                                })
+                                .collect();
+                            match replaced.len() {
+                                1 => replaced
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or_else(|| Ty::object(db)),
+                                _ => Ty::Intersection(replaced.into()),
+                            }
+                        }
+                    }
                     (false, 0) => continue,
                     (false, 1) => parts.pop().unwrap_or_else(|| Ty::object(db)),
                     (false, _) => Ty::Intersection(parts.into()),
@@ -522,6 +565,22 @@ impl Call {
             res = res.erase_params_of(*owner);
         }
         res
+    }
+}
+
+/// `ty` 是否在类型实参的位置提到 `id`（`List<P>`、`Map<String, P[]>`）。`P` 本身和
+/// `P[]` 不算：那里 P 是结果类型的一部分，可以用带 `?` 的上界近似。
+fn mentions_as_type_arg(ty: &Ty, id: TypeParamId) -> bool {
+    match ty {
+        Ty::Class(_, args) => args.iter().any(|arg| {
+            arg.mentions_params_where(&|param| param == id) || mentions_as_type_arg(arg, id)
+        }),
+        Ty::Array(element) => mentions_as_type_arg(element, id),
+        Ty::Wildcard(crate::ty::Wildcard::Extends(bound) | crate::ty::Wildcard::Super(bound)) => {
+            mentions_as_type_arg(bound, id)
+        }
+        Ty::Intersection(parts) => parts.iter().any(|part| mentions_as_type_arg(part, id)),
+        _ => false,
     }
 }
 

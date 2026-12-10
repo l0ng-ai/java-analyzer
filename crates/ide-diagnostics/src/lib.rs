@@ -10372,6 +10372,128 @@ public class Main {
         assert!(mismatches.is_empty(), "{diags:?}");
     }
 
+    /// #110：构造器重载决议只在调用点可访问的构造器里选（JLS 15.9.3 / 15.12.2.1）。
+    /// 别的顶层类的私有构造器即使形参更具体也不能被选中；`super(...)` 同样如此。
+    #[test]
+    fn constructor_resolution_skips_inaccessible_overloads() {
+        let text = r#"
+class C {
+    private C(String s) {}
+    public C(Object o) {}
+}
+class Sub extends C {
+    Sub() { super("x"); }
+}
+class D {
+    private D(int i) {}
+    public D(long l) {}
+}
+class V {
+    private V() {}
+    public V(int... xs) {}
+}
+class Use {
+    Object a = new C("x");
+    Object b = new D(1);
+    Object c = new V();
+}
+"#;
+        let diags = check(text);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        // 声明里的构造器：按类和形参声明文本找
+        let declared = |class: &str, param: &str| -> hir::Definition {
+            let decl = root
+                .descendants()
+                .filter_map(ast::ConstructorDecl::cast)
+                .find(|ctor| {
+                    ctor.name().is_some_and(|name| name.text() == class)
+                        && ctor
+                            .param_list()
+                            .is_some_and(|list| list.params().any(|p| p.syntax().text() == param))
+                })
+                .unwrap_or_else(|| panic!("没有 {class}({param})"));
+            hir::Definition::Method(
+                sema.method_of_decl(file, decl.syntax())
+                    .unwrap_or_else(|| panic!("{class}({param}) 不是方法声明")),
+            )
+        };
+        // `new C("x")` 里类名引用的解析结果
+        let selected = |class: &str| -> hir::Definition {
+            let new = root
+                .descendants()
+                .filter_map(ast::NewExpr::cast)
+                .find(|new| {
+                    matches!(new.ty(), Some(ast::Type::ClassType(ty)) if ty
+                        .name_ref()
+                        .is_some_and(|name| name.text() == class))
+                })
+                .unwrap_or_else(|| panic!("没有 new {class}"));
+            let Some(ast::Type::ClassType(ty)) = new.ty() else {
+                panic!("不是类类型");
+            };
+            let name = ty.name_ref().expect("类名");
+            sema.classify_name_ref(file, &name)
+                .unwrap_or_else(|| panic!("new {class} 没有解析结果"))
+        };
+
+        assert_eq!(selected("C"), declared("C", "Object o"));
+        assert_eq!(selected("D"), declared("D", "long l"));
+        assert_eq!(selected("V"), declared("V", "int... xs"));
+
+        let super_call = root
+            .descendants()
+            .filter_map(ast::ExplicitConstructorCall::cast)
+            .find(ast::ExplicitConstructorCall::is_super)
+            .expect("没有 super(...)");
+        let target = super_call.target().expect("super 目标");
+        assert_eq!(
+            sema.explicit_constructor_target(file, target.syntax()),
+            Some(declared("C", "Object o"))
+        );
+    }
+
+    /// #150：`var e = new BEnt<>(...)` 里只被自引用上界（`P extends Prop<P>`）约束的类型参数
+    /// 不能留成未知：后面的泛型调用要按 `BEnt<Person, ?>` 推出 `Person` 而不是 `Object`。
+    #[test]
+    fn self_referential_diamond_parameter_is_bounded() {
+        let text = r#"
+interface Prop<P extends Prop<P>> {}
+interface Ent<T, P extends Prop<P>> {}
+class TI<S> { static <S> TI<S> of(Class<S> c) { return null; } }
+class BEnt<T, P extends Prop<P>> implements Ent<T, P> { BEnt(TI<T> t) {} }
+class Person { String name; }
+interface Inst { <T, E extends Ent<? extends T, P>, P extends Prop<P>> T create(E e); }
+
+class Use {
+    String f(Inst i) {
+        var e = new BEnt<>(TI.of(Person.class));
+        return i.create(e).name;
+    }
+}
+"#;
+        let diags = check(text);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        let create = root
+            .descendants()
+            .filter_map(ast::MethodCall::cast)
+            .find(|call| call.name_ref().is_some_and(|name| name.text() == "create"))
+            .expect("没有 i.create(e)");
+        let ty = sema
+            .type_of_expr(file, &ast::Expr::MethodCall(create))
+            .expect("i.create(e) 没有类型");
+        assert_eq!(ty.display(&fx.db).to_string(), "Person");
+    }
+
     /// `Consumer<?>` 交给 `Consumer<? super K1>`（`K1` 是被调用方法还没推断的类型变量）：
     /// JLS 18.2.3 由 `CAP#1 <: ? super K1` 得到 `K1 <: CAP#1`，取 `K1 = CAP#1` 就适用。javac 编译通过。
     /// 只看和类型、重载决议有关的诊断，忽略未使用变量之类的风格提示。
