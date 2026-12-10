@@ -6026,6 +6026,38 @@ class Main<T extends Number, U extends Number> {
         );
     }
 
+    /// 向下转换到带通配符的参数化子类型合法：子类投影到父类后的类型实参是通配符，和源类型的
+    /// 类型实参不可证明不同。投影后有一对具体类型实参不同才报。
+    #[test]
+    fn downcasts_to_wildcard_parameterized_subtypes() {
+        let diags = check(
+            r#"
+interface Base<K, V> { }
+interface Sorted<K, V> extends Base<K, V> { }
+class Impl<E> implements Base<E, E> { }
+
+class Main {
+    void f(Base<Object, Object> m, Base<String, String> s, Iterable<? extends String> it) {
+        Object a = (Sorted<?, ?>) m;
+        Object b = (Sorted<Object, ?>) m;
+        Object c = (Sorted<String, String>) s;
+        Object d = (Impl<?>) s;
+        Object e = (Impl<String>) s;
+        boolean g = m instanceof Sorted<?, ?>;
+        Object h = (Sorted<Integer, String>) s;
+        Object i = (Impl<Integer>) s;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["s", "s"], "{diags:?}");
+    }
+
     /// 可能成立的强制转换不报（JLS §5.5）：数组转 `Object` / `Cloneable` / `Serializable`、
     /// 兼容的参数化类型、通配符、原始类型、无界类型变量、以及上界相关的有界类型变量。
     #[test]
@@ -9528,6 +9560,35 @@ class D { A.N n; P.M m; }
             ],
             "{errors:#?}"
         );
+    }
+
+    /// 子类的成员类里继承 protected 成员类型：访问处的各层外层类都算，中间那层是子类也行。
+    #[test]
+    fn protected_member_types_from_nested_classes_of_subclasses() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/P.java
+package app.a;
+public class P {
+    protected static class M { }
+    protected abstract static class W<A, B> { }
+}
+//- /app/a/Q.java
+package app.a;
+public class Q<A, B> extends P { }
+//- /app/b/C.java
+package app.b;
+class Outer {
+    class Pane extends app.a.P {
+        final class X extends M { }
+    }
+    class Sorter extends app.a.Q<String, Integer> {
+        private class Y extends W<String, Integer> { }
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
     }
 
     /// 同包、public 的嵌套类型、在声明类 / 子类里使用的 protected 成员类型都合法。

@@ -3660,6 +3660,31 @@ impl InferCtx<'_> {
         self.cast_is_impossible_at(from, to, 0)
     }
 
+    /// 原始类型是子类关系的两个参数化类型（JLS §4.5、§5.5）：把子类一侧投影到父类上，
+    /// 有一对类型实参都是具体类型（不含通配符、类型变量）并且不同，两者就可证明不同。
+    /// `(SortedMap<?, ?>) map` 这样的向下转换投影后是通配符，合法。
+    fn type_args_provably_distinct(&self, sub: &Ty, sup: &Ty) -> bool {
+        let db = self.db;
+        let Ty::Class(sup_class, sup_args) = sup else {
+            return false;
+        };
+        let Some(Ty::Class(_, projected)) = crate::subtype::find_super(db, sub, *sup_class) else {
+            return false;
+        };
+        fn concrete(ty: &Ty) -> bool {
+            match ty {
+                Ty::Class(_, args) => args.iter().all(concrete),
+                Ty::Array(element) => concrete(element),
+                Ty::Primitive(_) => true,
+                _ => false,
+            }
+        }
+        projected.len() == sup_args.len()
+            && projected.iter().zip(sup_args.iter()).any(|(x, y)| {
+                concrete(x) && concrete(y) && !(is_subtype(db, x, y) && is_subtype(db, y, x))
+            })
+    }
+
     fn cast_is_impossible_at(&self, from: &Ty, to: &Ty, depth: u32) -> bool {
         let db = self.db;
         // 递归的类型（`T extends Comparable<T>`）不深究
@@ -3728,16 +3753,20 @@ impl InferCtx<'_> {
                     return false;
                 }
                 let (raw_a, raw_b) = (Ty::class(*a), Ty::class(*b));
-                if is_subtype(db, &raw_a, &raw_b) || is_subtype(db, &raw_b, &raw_a) {
+                let a_below_b = is_subtype(db, &raw_a, &raw_b);
+                if a_below_b || is_subtype(db, &raw_b, &raw_a) {
                     // 原始类型相关时类型实参仍可能确定不兼容（`List<Integer>` 和
                     // `ArrayList<String>`）。两边都没有类型变量、继承链上也没有原始类型
                     // （那只是未经检查的转换）时才下结论。
-                    return !mentions_type_param(from)
-                        && !mentions_type_param(to)
-                        && !crate::subtype::involves_raw(db, from)
-                        && !crate::subtype::involves_raw(db, to)
-                        && self.certainly_incompatible(from, to)
-                        && self.certainly_incompatible(to, from);
+                    if mentions_type_param(from)
+                        || mentions_type_param(to)
+                        || crate::subtype::involves_raw(db, from)
+                        || crate::subtype::involves_raw(db, to)
+                    {
+                        return false;
+                    }
+                    let (sub, sup) = if a_below_b { (from, to) } else { (to, from) };
+                    return self.type_args_provably_distinct(sub, sup);
                 }
                 let (Some(data_a), Some(data_b)) = (class_header(db, *a), class_header(db, *b))
                 else {

@@ -1124,12 +1124,16 @@ fn enclosing_classes(
 ) -> Vec<ClassId> {
     let mut res = vec![from];
     res.extend(sema.local_classes_at(file, node));
+    // 访问处所在的具名类可能就是 `from`（嵌套类的类头里），这时也要继续往外走
     let mut named = sema.enclosing_class(file, node);
-    while let Some(class) = named {
-        if res.contains(&class) {
+    // 外层类链有限；层数上限只是防御
+    for _ in 0..64 {
+        let Some(class) = named else {
             break;
+        };
+        if !res.contains(&class) {
+            res.push(class);
         }
-        res.push(class);
         named = hir::outer_class(db, class);
     }
     res
