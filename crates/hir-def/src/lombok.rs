@@ -605,11 +605,15 @@ fn add_constructor(
     let Some(bits) = level.bits() else {
         return;
     };
-    let exists = data
-        .methods
-        .iter()
-        .any(|m| m.is_constructor && m.params.len() == params.len());
-    let ctor_bits = if static_name.is_some() {
+    let exists = data.methods.iter().any(|m| {
+        m.is_constructor
+            && m.params.len() == params.len()
+            && m.params
+                .iter()
+                .zip(&params)
+                .all(|(a, b)| same_param_type(&a.ty, &b.ty))
+    });
+    let ctor_bits = if data.kind == ClassKind::Enum || static_name.is_some() {
         Modifiers::PRIVATE
     } else {
         bits
@@ -618,7 +622,7 @@ fn add_constructor(
         let ctor = constructor(data, params.clone(), ctor_bits);
         data.methods.push(ctor);
     }
-    if let Some(name) = static_name {
+    if let Some(name) = static_name.filter(|_| data.kind != ClassKind::Enum) {
         if !declared(data, name, params.len()) {
             let mut factory = method(
                 Name::new(name),
@@ -630,6 +634,14 @@ fn add_constructor(
             factory.type_params = data.type_params.clone();
             data.methods.push(factory);
         }
+    }
+}
+
+fn same_param_type(a: &TypeRef, b: &TypeRef) -> bool {
+    match (a, b) {
+        (TypeRef::Array(a), TypeRef::Array(b)) => same_param_type(a, b),
+        _ if a == b => true,
+        _ => type_parts(a).is_some_and(|(na, _)| type_parts(b).is_some_and(|(nb, _)| na == nb)),
     }
 }
 
@@ -1540,7 +1552,7 @@ pub(crate) fn apply(
     let class_builder = has(&class_ann, "Builder");
     let super_builder = has(&class_ann, "SuperBuilder");
 
-    if data.kind == ClassKind::Class {
+    if matches!(data.kind, ClassKind::Class | ClassKind::Enum) {
         let ctor_annotation = [
             "NoArgsConstructor",
             "AllArgsConstructor",
@@ -1550,7 +1562,7 @@ pub(crate) fn apply(
         .any(|name| has(&class_ann, name));
         // `@Data` / `@Value` / `@Builder` 隐含的构造器：类里已经有构造器、或者写了
         // `@XArgsConstructor` 时不生成；`@Data` / `@Value` 遇到 `@Builder` / `@SuperBuilder` 也让给它
-        let implied = !explicit_ctor && !ctor_annotation;
+        let implied = data.kind == ClassKind::Class && !explicit_ctor && !ctor_annotation;
         if has(&class_ann, "NoArgsConstructor") {
             annotated_constructor(data, &class_ann, "NoArgsConstructor", Vec::new());
         }
@@ -1577,7 +1589,7 @@ pub(crate) fn apply(
         }
 
         // `@StandardException`：异常的四个标准构造器
-        if has(&class_ann, "StandardException") {
+        if data.kind == ClassKind::Class && has(&class_ann, "StandardException") {
             let level = level(&class_ann, "StandardException", "access").unwrap_or(Level::Public);
             if let Some(bits) = level.bits() {
                 let string = || TypeRef::class("java/lang/String");
@@ -2323,5 +2335,24 @@ mod tests {
         for (plural, single) in cases {
             assert_eq!(singularize(plural).as_deref(), single, "{plural}");
         }
+    }
+
+    #[test]
+    fn enum_constructors_and_same_arity_overloads() {
+        let text = "@lombok.RequiredArgsConstructor enum E { A; private final Integer code; private final String name; private final java.util.Set<Integer> useList; E(Integer code, String name) {} E(Integer code, String name, Integer... useType) {} }";
+        let data = class_of(text, "E");
+        assert_eq!(
+            methods_of(text, "E"),
+            ["<init>/2", "<init>/3", "<init>/3", "valueOf/1", "values/0"]
+        );
+        let generated = data
+            .methods
+            .iter()
+            .find(|m| m.is_constructor && m.flags.contains(crate::data::Modifiers::SYNTHETIC))
+            .unwrap();
+        assert_eq!(generated.flags.visibility(), Visibility::Private);
+
+        let text = "@lombok.RequiredArgsConstructor @lombok.AllArgsConstructor class Dup { private final int a; }";
+        assert_eq!(methods_of(text, "Dup"), ["<init>/1"]);
     }
 }
