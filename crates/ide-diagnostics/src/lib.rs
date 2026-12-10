@@ -11432,6 +11432,151 @@ class Main {
         assert_eq!(found(8), [mixed]);
     }
 
+    /// 语言级别和语法诊断，用来测 Java 8 前后的规则。
+    fn level_diags(text: &str, level: u32) -> Vec<(DiagnosticCode, String)> {
+        check_fixture(test_fixture::fixture_with_level(text, level))
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::FeatureNotAvailable | DiagnosticCode::SyntaxError
+                )
+            })
+            .collect()
+    }
+
+    /// try-with-resources 直接写已有变量从 Java 9 开始才有；声明形式在 8 也合法。
+    #[test]
+    fn try_with_resources_variable_needs_java_9() {
+        let text = r#"
+class A implements AutoCloseable { public void close() {} }
+class Main {
+    void m() throws Exception {
+        A r = new A();
+        try (r) { }
+        try (A a = new A()) { }
+    }
+}
+"#;
+        assert_eq!(
+            level_diags(text, 8),
+            [(DiagnosticCode::FeatureNotAvailable, "r".to_owned())]
+        );
+        assert_eq!(level_diags(text, 25), []);
+    }
+
+    /// 匿名类的菱形语法 `<>` 从 Java 9 开始才有；写明类型参数的匿名类和平凡的菱形在 8 也合法。
+    #[test]
+    fn diamond_anonymous_class_needs_java_9() {
+        let text = r#"
+import java.util.ArrayList;
+class Main {
+    void m() {
+        ArrayList<String> anon = new ArrayList<>() { };
+        ArrayList<String> explicit = new ArrayList<String>() { };
+        ArrayList<String> plain = new ArrayList<>();
+    }
+}
+"#;
+        assert_eq!(
+            level_diags(text, 8),
+            [(DiagnosticCode::FeatureNotAvailable, "<>".to_owned())]
+        );
+        assert_eq!(level_diags(text, 25), []);
+    }
+
+    /// 内部类（非静态成员类、局部类、匿名类）里的静态成员从 Java 16 开始才有；
+    /// 常量变量、静态嵌套类和接口里的成员在 8 也合法。
+    #[test]
+    fn static_members_in_inner_classes_need_java_16() {
+        let text = r#"
+class Outer {
+    class Inner {
+        static int x = 1;
+        static void f() { }
+        static { }
+        static class N { }
+        interface I { }
+        static final int K = 1;
+        static final String S = "s";
+    }
+    static class Nested {
+        static int y = 1;
+        interface J { }
+    }
+}
+interface Iface {
+    class InInterface {
+        static int z = 1;
+    }
+}
+"#;
+        let statics =
+            |count: usize| vec![(DiagnosticCode::FeatureNotAvailable, "static".to_owned()); count];
+        let mut expected = statics(4);
+        expected.push((DiagnosticCode::FeatureNotAvailable, "interface".to_owned()));
+        assert_eq!(level_diags(text, 8), expected);
+        assert_eq!(level_diags(text, 25), []);
+    }
+
+    /// 局部类、匿名类以及枚举里的成员类同样是内部类，静态成员受同一条规则约束。
+    #[test]
+    fn static_members_in_local_and_anonymous_classes_need_java_16() {
+        let text = r#"
+class Main {
+    void m() {
+        class Local {
+            static int l = 1;
+            static final int LK = 1;
+        }
+        Runnable anon = new Runnable() {
+            static int a = 1;
+            public void run() { }
+        };
+    }
+}
+enum E {
+    A;
+    class Inner {
+        static int e = 1;
+    }
+}
+"#;
+        assert_eq!(
+            level_diags(text, 8),
+            [
+                (DiagnosticCode::FeatureNotAvailable, "static".to_owned()),
+                (DiagnosticCode::FeatureNotAvailable, "static".to_owned()),
+                (DiagnosticCode::FeatureNotAvailable, "static".to_owned()),
+            ]
+        );
+        assert_eq!(level_diags(text, 25), []);
+    }
+
+    /// `b = {1}`：数组初始化式只能出现在声明或 `new T[] {...}` 里，赋值右边是语法错误。
+    #[test]
+    fn array_initializer_is_not_an_assignment_rhs() {
+        let text = r#"
+class Main {
+    int[] field = {1};
+    void m() {
+        int[] b;
+        b = {1};
+        b = new int[]{1};
+        int[] c = {1};
+        int[][] d = {{1}, {2}};
+    }
+}
+"#;
+        for level in [8, 25] {
+            assert_eq!(
+                level_diags(text, level),
+                [(DiagnosticCode::SyntaxError, "{".to_owned())],
+                "level {level}"
+            );
+        }
+    }
+
     /// #403：泛型方法的返回值是类型变量时，目标类型固定下来的值要同时满足声明的上界
     /// （`String s = num()`，而 `T extends Number`）。目标类型给的是上界而不是等式：和上界
     /// 能有公共子类型的目标（`CharSequence`、`Comparable<Integer>`）javac 接受。

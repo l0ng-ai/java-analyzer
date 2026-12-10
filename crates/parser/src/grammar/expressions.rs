@@ -13,6 +13,9 @@ pub(super) fn expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         let m = lhs.precede(p);
         p.bump(op);
         if p.at(T!['{']) {
+            // 数组初始化式只能出现在声明或 `new T[] {...}` 里：`b = {1}` 不是合法的赋值右边。
+            // 报错后照常解析，保持语法树完整。
+            p.error("此处应为表达式");
             array_initializer(p);
         } else {
             expr(p);

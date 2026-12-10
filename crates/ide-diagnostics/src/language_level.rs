@@ -86,6 +86,11 @@ const TRY_WITH_RESOURCES: Feature = Feature {
     en: "try-with-resources statements",
     since: Some(7),
 };
+const TRY_WITH_RESOURCES_VARIABLES: Feature = Feature {
+    zh: "try-with-resources 里的变量",
+    en: "Variables in try-with-resources",
+    since: Some(9),
+};
 const MULTI_CATCH: Feature = Feature {
     zh: "一个 catch 捕获多个异常",
     en: "Multi-catch clauses",
@@ -131,6 +136,11 @@ const PRIVATE_INTERFACE_METHODS: Feature = Feature {
     en: "Private interface methods",
     since: Some(9),
 };
+const DIAMOND_ANONYMOUS: Feature = Feature {
+    zh: "匿名类的菱形语法 `<>`",
+    en: "Diamond `<>` with anonymous classes",
+    since: Some(9),
+};
 const VAR: Feature = Feature {
     zh: "局部变量的 `var`",
     en: "`var` for local variables",
@@ -169,6 +179,11 @@ const RECORDS: Feature = Feature {
 const LOCAL_TYPE_DECLS: Feature = Feature {
     zh: "方法里的 enum / interface 声明",
     en: "Local enum and interface declarations",
+    since: Some(16),
+};
+const STATIC_INNER_MEMBERS: Feature = Feature {
+    zh: "内部类里的静态成员",
+    en: "Static members in inner classes",
     since: Some(16),
 };
 const INSTANCEOF_PATTERNS: Feature = Feature {
@@ -287,6 +302,108 @@ fn token_of(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
     node.children_with_tokens()
         .filter_map(NodeOrToken::into_token)
         .find(|t| t.kind() == kind)
+}
+
+/// 节点修饰符列表里的某个关键字。
+fn modifier_token(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
+    node.children()
+        .find(|c| c.kind() == SyntaxKind::MODIFIER_LIST)
+        .and_then(|mods| token_of(&mods, kind))
+}
+
+/// 类体是不是内部类（非静态成员类、局部类或匿名类）的体。接口、枚举、记录和注解类型
+/// 作为成员时是隐式 static 的，不算内部类。
+fn is_inner_class_body(body: &SyntaxNode) -> bool {
+    let Some(owner) = body.parent() else {
+        return false;
+    };
+    match owner.kind() {
+        // 匿名类
+        SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT => true,
+        SyntaxKind::CLASS_DECL => {
+            if modifier_token(&owner, SyntaxKind::STATIC_KW).is_some() {
+                return false;
+            }
+            match owner.parent() {
+                Some(outer) if outer.kind() == SyntaxKind::CLASS_BODY => {
+                    // 成员类：外层是接口或注解类型时隐式 static
+                    !matches!(
+                        outer.parent().map(|p| p.kind()),
+                        Some(SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL)
+                    )
+                }
+                // 局部类
+                Some(outer) => outer.kind() != SyntaxKind::COMPILATION_UNIT,
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 常量变量（JLS 4.12.4）：`static final`、类型是基本类型或 String、初值是常量表达式。
+/// 语法上看不出名字引用的是不是常量，保守地当作常量，避免误报合法的 `static final int X = 1;`。
+fn is_constant_variable(field: &ast::FieldDecl) -> bool {
+    let Some(mods) = field.modifier_list() else {
+        return false;
+    };
+    if !mods.has(SyntaxKind::STATIC_KW) || !mods.has(SyntaxKind::FINAL_KW) {
+        return false;
+    }
+    let type_may_be_constant = match field.ty() {
+        Some(ast::Type::PrimitiveType(_)) => true,
+        Some(ast::Type::ClassType(ty)) => ty.name_ref().is_some_and(|n| n.text() == "String"),
+        _ => false,
+    };
+    if !type_may_be_constant {
+        return false;
+    }
+    let mut declarators = field.declarators().peekable();
+    declarators.peek().is_some()
+        && declarators.all(|d| d.initializer().is_some_and(|e| is_constant_expression(&e)))
+}
+
+/// 可能是常量表达式的初值。拿不准的（名字、字段访问）按常量处理，宁可漏报也不误报。
+fn is_constant_expression(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(_) | ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_) => true,
+        ast::Expr::ParenExpr(e) => e.expr().is_some_and(|e| is_constant_expression(&e)),
+        ast::Expr::UnaryExpr(e) => e.operand().is_some_and(|e| is_constant_expression(&e)),
+        ast::Expr::BinaryExpr(e) => {
+            e.lhs().is_some_and(|e| is_constant_expression(&e))
+                && e.rhs().is_some_and(|e| is_constant_expression(&e))
+        }
+        ast::Expr::ConditionalExpr(e) => {
+            e.condition().is_some_and(|e| is_constant_expression(&e))
+                && e.then_expr().is_some_and(|e| is_constant_expression(&e))
+                && e.else_expr().is_some_and(|e| is_constant_expression(&e))
+        }
+        ast::Expr::CastExpr(e) => e.expr().is_some_and(|e| is_constant_expression(&e)),
+        _ => false,
+    }
+}
+
+/// 内部类里非法的 static 成员声明（Java 16 起才允许，常量变量除外）；返回要报的位置。
+fn illegal_static_member(member: &SyntaxNode) -> Option<TextRange> {
+    let body = member.parent()?;
+    if body.kind() != SyntaxKind::CLASS_BODY || !is_inner_class_body(&body) {
+        return None;
+    }
+    let static_token = modifier_token(member, SyntaxKind::STATIC_KW);
+    match member.kind() {
+        SyntaxKind::FIELD_DECL => {
+            let token = static_token?;
+            let field = ast::FieldDecl::cast(member.clone())?;
+            (!is_constant_variable(&field)).then(|| token.text_range())
+        }
+        SyntaxKind::METHOD_DECL | SyntaxKind::INITIALIZER_BLOCK => Some(static_token?.text_range()),
+        SyntaxKind::CLASS_DECL => static_token.map(|t| t.text_range()),
+        // 成员接口、枚举和注解类型是隐式 static
+        SyntaxKind::INTERFACE_DECL | SyntaxKind::ENUM_DECL | SyntaxKind::ANNOTATION_TYPE_DECL => {
+            Some(static_token.map_or_else(|| first_token(member), |t| t.text_range()))
+        }
+        _ => None,
+    }
 }
 
 /// `var` 写在哪里：局部变量 / 资源 / 增强 for 的变量，还是 lambda 形参。
@@ -470,11 +587,43 @@ pub(crate) fn feature_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                         checker.check(STATIC_INTERFACE_METHODS, stat.text_range());
                     }
                 }
+                if let Some(range) = illegal_static_member(&node) {
+                    checker.check(STATIC_INNER_MEMBERS, range);
+                }
+            }
+            SyntaxKind::FIELD_DECL
+            | SyntaxKind::INITIALIZER_BLOCK
+            | SyntaxKind::CLASS_DECL
+            | SyntaxKind::INTERFACE_DECL
+            | SyntaxKind::ENUM_DECL
+            | SyntaxKind::ANNOTATION_TYPE_DECL => {
+                if let Some(range) = illegal_static_member(&node) {
+                    checker.check(STATIC_INNER_MEMBERS, range);
+                }
             }
             SyntaxKind::TYPE_ARG_LIST if node.children().next().is_none() => {
                 checker.check(DIAMOND, node.text_range())
             }
+            SyntaxKind::NEW_EXPR => {
+                let Some(new_expr) = ast::NewExpr::cast(node.clone()) else {
+                    continue;
+                };
+                let Some(ast::Type::ClassType(class_ty)) = new_expr.ty() else {
+                    continue;
+                };
+                let Some(args) = class_ty.type_arg_list() else {
+                    continue;
+                };
+                if args.args().next().is_none() && new_expr.body().is_some() {
+                    checker.check(DIAMOND_ANONYMOUS, args.syntax().text_range());
+                }
+            }
             SyntaxKind::RESOURCE_LIST => checker.check(TRY_WITH_RESOURCES, first_token(&node)),
+            SyntaxKind::RESOURCE => {
+                if ast::Resource::cast(node.clone()).is_some_and(|r| r.expr().is_some()) {
+                    checker.check(TRY_WITH_RESOURCES_VARIABLES, first_token(&node));
+                }
+            }
             SyntaxKind::UNION_TYPE => {
                 if let Some(pipe) = token_of(&node, SyntaxKind::PIPE) {
                     checker.check(MULTI_CATCH, pipe.text_range());
