@@ -5798,6 +5798,120 @@ class Main {
         assert_eq!(unhandled, ["f", "f"], "{diags:?}");
     }
 
+    /// 隐式 `super()` 调用的无参构造器声明的受检异常也要处理：它在构造器体之前执行，
+    /// 体里的 try / catch 接不住，只有构造器的 `throws` 有用。
+    #[test]
+    fn implicit_super_constructor_throws_must_be_declared() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+
+    static class B {
+        B() throws E1 { if (System.nanoTime() > 0) throw new E1(); }
+    }
+
+    static class Repro extends B {
+        Repro() { }
+    }
+
+    static class Declared extends B {
+        Declared() throws E1 { }
+    }
+
+    static class Wider extends B {
+        Wider() throws Exception { }
+    }
+
+    static class ExplicitHandled extends B {
+        ExplicitHandled() throws E1 { super(); }
+    }
+
+    static class NoChecked extends Object {
+        NoChecked() { }
+    }
+
+    static class TryInBody extends B {
+        TryInBody() { try { } catch (E1 e) { } }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["Repro", "TryInBody"], "{diags:?}");
+        // 声明了隐式 super() 抛出的异常时，throws 不算多余
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::RedundantThrows),
+            "{diags:?}"
+        );
+    }
+
+    /// 异常沿着构造器链传递：每一层隐式 `super()` 都看它直接父类选中的构造器。
+    /// `this(...)` 委托的构造器没有隐式 `super()`，由被委托的那个负责。
+    #[test]
+    fn implicit_super_constructor_throws_through_chains() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+
+    static class A { A() throws E1 {} }
+    static class B extends A { B() throws E1 {} }
+    static class C extends B { C() throws E1 {} }
+    static class Deep extends C { Deep() { } }
+
+    static class Varargs { Varargs(int... xs) throws E1 {} }
+    static class UsesVarargs extends Varargs { UsesVarargs() { } }
+
+    static class Delegates extends A {
+        Delegates() { this(1); }
+        Delegates(int x) { }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["Deep", "UsesVarargs", "Delegates"], "{diags:?}");
+    }
+
+    /// 拿不准的情形不报：父类构造器不可访问（javac 报访问错误）、无参重载有歧义、
+    /// 抛出类型是泛型父类的类型变量（要代换类型实参才能算）。
+    #[test]
+    fn implicit_super_constructor_throws_are_conservative() {
+        let diags = check(
+            r#"
+class E1 extends Exception {}
+
+class PrivateSuper { private PrivateSuper() throws E1 {} }
+class UsesPrivate extends PrivateSuper { UsesPrivate() { } }
+
+class Ambiguous {
+    Ambiguous() throws E1 {}
+    Ambiguous(int... xs) throws E1 {}
+}
+class UsesAmbiguous extends Ambiguous { UsesAmbiguous() { } }
+
+class Generic<T extends Exception> { Generic() throws T {} }
+class UsesGeneric extends Generic<E1> { UsesGeneric() { } }
+"#,
+        );
+        let unhandled: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .collect();
+        assert!(unhandled.is_empty(), "{diags:?}");
+    }
+
     #[test]
     fn throw_of_call_and_cast_uses_the_static_type() {
         let diags = check(

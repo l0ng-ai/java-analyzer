@@ -605,6 +605,78 @@ impl Checker<'_> {
         Some(sig.throws.clone())
     }
 
+    /// 构造器没有显式 `this(...)` / `super(...)` 时，隐式 `super()` 调用的那个父类无参
+    /// 构造器抛出的受检异常。
+    ///
+    /// 只认能确定的情形：父类解析不出来、无参构造器有歧义或不可访问、抛出类型含类型
+    /// 变量时跳过（`complete` 为 false）。
+    fn implicit_super_throws(&self, constructor: &ast::ConstructorDecl, class: ClassId) -> Thrown {
+        let mut thrown = Thrown {
+            types: Vec::new(),
+            complete: true,
+        };
+        let Some(block) = constructor.body() else {
+            thrown.complete = false;
+            return thrown;
+        };
+        // 有显式构造器调用（this / super）时不存在隐式 super()
+        let explicit = block.statements().any(|stmt| {
+            matches!(&stmt, ast::Stmt::ExprStmt(it)
+                if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
+        });
+        if explicit || crate::typeck::lombok_involved(self.db, class) {
+            return thrown;
+        }
+        if !hierarchy_is_resolved(self.db, class) {
+            thrown.complete = false;
+            return thrown;
+        }
+        let Some(Ty::Class(sup, _)) = hir::class_supertypes(self.db, class).first().cloned() else {
+            thrown.complete = false;
+            return thrown;
+        };
+        let Some(data) = hir::class_data(self.db, sup) else {
+            thrown.complete = false;
+            return thrown;
+        };
+        if data.kind != hir::ClassKind::Class || crate::typeck::lombok_involved(self.db, sup) {
+            thrown.complete = false;
+            return thrown;
+        }
+        // 隐式 super() 选无参构造器（变参的也适用）；有多个可选时 javac 报的是歧义
+        let applicable = |ctor: &hir::MethodData| {
+            ctor.params.is_empty() || (ctor.is_varargs() && ctor.params.len() == 1)
+        };
+        let mut candidates = data.constructors().filter(|(_, ctor)| applicable(ctor));
+        let Some((idx, _)) = candidates.next() else {
+            return thrown;
+        };
+        if candidates.next().is_some() {
+            return thrown;
+        }
+        let method = MethodId { class: sup, idx };
+        let Some(flags) = hir::method_flags(self.db, method) else {
+            return thrown;
+        };
+        // 不可访问时 javac 报的是访问错误，不是未处理的异常
+        if !hir::is_constructor_accessible(self.db, flags, sup, class, true) {
+            return thrown;
+        }
+        for ty in self.method_throws(method) {
+            // 泛型父类的 `throws T` 要先代换类型实参，跳过
+            if ty.mentions_params_where(&|_| true) {
+                thrown.complete = false;
+                continue;
+            }
+            match self.checkedness(&ty) {
+                Some(true) => thrown.types.push(ty),
+                Some(false) => {}
+                None => thrown.complete = false,
+            }
+        }
+        thrown
+    }
+
     /// try-with-resources 的资源在退出时隐含调用的 `close()` 声明的异常。
     /// 资源的类型或 `close()` 确定不了时为 `None`。
     fn close_throws(&self, resource: &ast::Resource, result: &InferenceResult) -> Option<Vec<Ty>> {
@@ -1520,6 +1592,31 @@ impl Checker<'_> {
                 }
             }
         }
+        self.implicit_super_in_constructor(body, out);
+    }
+
+    /// 隐式 `super()` 在构造器体之前执行：体里的 try / catch 接不住它抛出的异常，
+    /// 只有构造器的 `throws` 有用。
+    fn implicit_super_in_constructor(&self, body: &FileBody, out: &mut Vec<UnhandledException>) {
+        let BodyId::Method(method) = body.id else {
+            return;
+        };
+        let Some(constructor) = ast::ConstructorDecl::cast(body.node.clone()) else {
+            return;
+        };
+        let range = constructor
+            .name()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| constructor.syntax().text_range());
+        for ty in self.implicit_super_throws(&constructor, method.class).types {
+            if self.declared_covers(&body.node, &ty) == Some(false) {
+                out.push(UnhandledException {
+                    range,
+                    site: range,
+                    ty,
+                });
+            }
+        }
     }
 }
 
@@ -1625,7 +1722,19 @@ fn redundant_throws_in(view: &View<'_>) -> Vec<RedundantThrows> {
         };
         let declared: Vec<ast::Type> = throws.types().collect();
         let result = file_body.result(view);
-        let escaping = checker.thrown_in(&[block], &result, 0);
+        let mut escaping = checker.thrown_in(&[block], &result, 0);
+        // 隐式 super() 抛出的异常也由这个构造器的 throws 声明
+        if let (BodyId::Method(method), Some(constructor)) =
+            (body, ast::ConstructorDecl::cast(callable.clone()))
+        {
+            let implicit = checker.implicit_super_throws(&constructor, method.class);
+            escaping.complete &= implicit.complete;
+            for ty in implicit.types {
+                if !escaping.types.contains(&ty) {
+                    escaping.types.push(ty);
+                }
+            }
+        }
         if !escaping.complete {
             continue;
         }
