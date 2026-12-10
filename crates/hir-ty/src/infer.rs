@@ -280,6 +280,10 @@ pub enum InferDiagnosticKind {
         first: String,
         second: String,
     },
+    /// 方法引用的写法和被引用的方法对不上（静态与实例的查找、类型实参），`reason` 已经翻译好
+    InvalidMethodRef {
+        reason: String,
+    },
     /// lambda 的形参个数和目标函数式接口的方法对不上
     LambdaArity {
         target: String,

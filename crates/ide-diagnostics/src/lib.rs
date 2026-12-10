@@ -595,6 +595,10 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::AmbiguousCall,
                 ),
+                InferDiagnosticKind::InvalidMethodRef { reason } => (
+                    base_db::tr!("方法引用不合法：{reason}", "Invalid method reference: {reason}"),
+                    DiagnosticCode::TypeMismatch,
+                ),
                 InferDiagnosticKind::LambdaArity {
                     target,
                     expected,
