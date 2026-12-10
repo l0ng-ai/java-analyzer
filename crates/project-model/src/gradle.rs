@@ -503,10 +503,13 @@ fn run_gradle(root: &Path, discovered: Option<&JdkInfo>) -> Result<String, Strin
     let java_home = java_home.as_deref();
     let launcher = launcher(root, java_home)?;
 
+    // 同一进程里可能同时导入多个 Gradle 根：临时文件按进程号加序号区分，互不覆盖
+    static NEXT_EXPORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let tmp = std::env::temp_dir();
     let pid = std::process::id();
-    let script = tmp.join(format!("java-analyzer-init-{pid}.gradle"));
-    let output = tmp.join(format!("java-analyzer-model-{pid}"));
+    let seq = NEXT_EXPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let script = tmp.join(format!("java-analyzer-init-{pid}-{seq}.gradle"));
+    let output = tmp.join(format!("java-analyzer-model-{pid}-{seq}"));
     let _ = std::fs::remove_dir_all(&output);
     std::fs::write(&script, INIT_SCRIPT).map_err(|e| {
         base_db::tr!(
@@ -857,6 +860,7 @@ fn export(
     extra: &[&str],
 ) -> Result<String, String> {
     let mut attempt = 1;
+    let mut busy_retries = 0;
     let result = loop {
         let result = run_export(launcher, root, script, output, java_home, extra);
         match &result {
@@ -866,6 +870,11 @@ fn export(
                     && waited_for_wrapper_lock(&String::from_utf8_lossy(&out.stderr)) =>
             {
                 attempt += 1;
+            }
+            // 刚写好的启动脚本还被别的线程 fork 出、尚未 exec 的子进程开着（ETXTBSY）：稍等再试
+            Err(e) if e.raw_os_error() == Some(26) && cfg!(unix) && busy_retries < 5 => {
+                busy_retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
             _ => break result,
         }
