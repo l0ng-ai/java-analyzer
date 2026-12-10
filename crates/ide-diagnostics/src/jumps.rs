@@ -47,6 +47,28 @@ fn falls_to_end(stmt: &SyntaxNode, stop: &dyn Fn(&SyntaxNode) -> bool) -> bool {
     }
 }
 
+/// `return` 在记录的紧凑构造器里：那里不允许 return（由类型检查报错），不再提示"多余"。
+fn in_compact_constructor(node: &SyntaxNode) -> bool {
+    for ancestor in node.ancestors().skip(1) {
+        match ancestor.kind() {
+            SyntaxKind::LAMBDA_EXPR | SyntaxKind::METHOD_DECL => return false,
+            SyntaxKind::CONSTRUCTOR_DECL => {
+                let has_params = ancestor
+                    .children()
+                    .any(|c| c.kind() == SyntaxKind::PARAM_LIST);
+                let in_record = ancestor
+                    .parent()
+                    .and_then(|body| body.parent())
+                    .is_some_and(|decl| decl.kind() == SyntaxKind::RECORD_DECL);
+                return !has_params && in_record;
+            }
+            SyntaxKind::CLASS_BODY => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) fn redundant_jumps(nodes: impl Iterator<Item = SyntaxNode>, out: &mut Vec<Diagnostic>) {
     for node in nodes {
         let (is_redundant, message) = match node.kind() {
@@ -56,6 +78,9 @@ pub(crate) fn redundant_jumps(nodes: impl Iterator<Item = SyntaxNode>, out: &mut
                     .children()
                     .any(|c| syntax::ast::Expr::can_cast(c.kind()))
                 {
+                    continue;
+                }
+                if in_compact_constructor(&node) {
                     continue;
                 }
                 let at_end = falls_to_end(&node, &|owner| {

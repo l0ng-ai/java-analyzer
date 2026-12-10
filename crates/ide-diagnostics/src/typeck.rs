@@ -439,17 +439,23 @@ pub(crate) fn initializer_references(view: &View<'_>, out: &mut Vec<Diagnostic>)
                 .and_then(|decl| sema.class_of_decl(file, &decl))
                 == Some(field.class);
             let qualified_by_enum = || {
-                expr.as_ref()
+                let Some(receiver) = expr
+                    .as_ref()
                     .and_then(|e| ast::FieldAccess::cast(e.clone()))
                     .and_then(|access| access.receiver())
-                    .and_then(|receiver| match receiver {
-                        ast::Expr::NameExpr(it) => it.name_ref(),
-                        _ => None,
-                    })
-                    .is_some_and(|qualifier| {
+                else {
+                    return false;
+                };
+                match receiver {
+                    // `E.X`
+                    ast::Expr::NameExpr(it) => it.name_ref().is_some_and(|qualifier| {
                         result.resolution(qualifier.syntax().text_range())
                             == Some(&Resolution::Class(field.class))
-                    })
+                    }),
+                    // `this.X`：外层是别的类时 `of_enum` 已经排除了
+                    ast::Expr::ThisExpr(it) => it.qualifier().is_none(),
+                    _ => false,
+                }
             };
             if instance_init && of_enum && (simple || qualified_by_enum()) {
                 out.push(error(
@@ -1514,7 +1520,7 @@ fn inner_class_instantiation(
     }
 }
 
-/// `new` 一个抽象类或接口（不带类体）。
+/// `new` 一个抽象类或接口（不带类体），或 `new` 一个枚举（带不带类体都不行）。
 fn abstract_instantiations(
     db: &dyn Db,
     node: &SyntaxNode,
@@ -1522,9 +1528,6 @@ fn abstract_instantiations(
     out: &mut Vec<Diagnostic>,
 ) {
     for new in node.descendants().filter_map(ast::NewExpr::cast) {
-        if new.body().is_some() {
-            continue;
-        }
         let Some(ast::Type::ClassType(ty)) = new.ty() else {
             continue;
         };
@@ -1534,8 +1537,21 @@ fn abstract_instantiations(
         let Some(data) = class_header(db, *class) else {
             continue;
         };
+        // 枚举不能实例化，带类体的匿名子类也不行（JLS 15.9.1）
+        if data.kind == ClassKind::Enum {
+            out.push(error(
+                new.syntax().text_range(),
+                DiagnosticCode::AbstractInstantiation,
+                base_db::trs!("枚举类不能实例化", "enum classes may not be instantiated")
+                    .to_owned(),
+            ));
+            continue;
+        }
+        if new.body().is_some() {
+            continue;
+        }
         let abstract_class = data.flags.contains(hir::Modifiers::ABSTRACT);
-        if !(data.is_interface() || abstract_class) || data.kind == ClassKind::Enum {
+        if !(data.is_interface() || abstract_class) {
             continue;
         }
         let name = data.name.clone();
@@ -1644,6 +1660,14 @@ fn constructor_access(
         let Some(header) = class_header(db, ctor.class) else {
             continue;
         };
+        // 枚举本来就不能实例化，javac 只报这个（见 [`abstract_instantiations`]），不报构造器访问
+        if header.kind == ClassKind::Enum {
+            continue;
+        }
+        // Lombok 生成的构造器不在这里判断
+        if uses_lombok(db, ctor.class) {
+            continue;
+        }
         let Some(args) = new.arg_list() else {
             continue;
         };
@@ -2605,6 +2629,101 @@ fn enum_has_constant_bodies(decl: &SyntaxNode) -> bool {
             .filter(|n| n.kind() == SyntaxKind::CLASS_BODY)
             .flat_map(|body| body.children().filter_map(ast::EnumConstant::cast))
             .any(|constant| constant.body().is_some())
+}
+
+/// `enum E { A; E(int x) {} }`：常量不带实参时隐式调用无参构造器，而枚举里没有适用的
+/// 无参构造器（javac：`constructor E in enum E cannot be applied to given types`）。
+///
+/// 只看有没有实参列表的常量；带了实参的常量由推断里的重载决议检查。可变参数构造器
+/// （`E(int... x)`）可以接受零个实参。
+fn enum_constant_constructors(decl: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let Some(body) = decl.children().find(|n| n.kind() == SyntaxKind::CLASS_BODY) else {
+        return;
+    };
+    let Some(enum_name) = ast::TypeDecl::cast(decl.clone())
+        .and_then(|decl| decl.name())
+        .map(|name| name.text())
+    else {
+        return;
+    };
+    // 每个构造器的（形参个数，最后一个形参是不是可变参数）；接收者参数没有名字，不算
+    let mut arities: Vec<(usize, bool)> = Vec::new();
+    for ctor in body.children().filter_map(ast::ConstructorDecl::cast) {
+        let params: Vec<ast::Param> = ctor
+            .param_list()
+            .into_iter()
+            .flat_map(|list| list.params())
+            .filter(|param| param.name().is_some())
+            .collect();
+        arities.push((
+            params.len(),
+            params.last().is_some_and(|param| param.is_varargs()),
+        ));
+    }
+    // 没有声明构造器：隐式的无参构造器；可变参数构造器可以接受零个实参
+    let applicable = arities.is_empty()
+        || arities
+            .iter()
+            .any(|(count, varargs)| *count == 0 || (*count == 1 && *varargs));
+    if applicable {
+        return;
+    }
+    for constant in body.children().filter_map(ast::EnumConstant::cast) {
+        if constant.arg_list().is_some() {
+            continue;
+        }
+        let Some(name) = constant.name() else {
+            continue;
+        };
+        out.push(error(
+            name.syntax().text_range(),
+            DiagnosticCode::ArgumentMismatch,
+            base_db::tr!(
+                "`{enum_name}` 没有可以接受实参 () 的重载",
+                "No overload of `{enum_name}` accepts the arguments ()"
+            ),
+        ));
+    }
+}
+
+/// 有常量带类体的抽象枚举：不带类体的常量直接实例化抽象枚举
+/// （javac：`E is abstract; cannot be instantiated`）。
+///
+/// 没有任何常量带类体时由 [`missing_implementation`] 在枚举声明上报
+/// `E is not abstract and does not override abstract method ...`，和不带类体的常量逐个报会重复。
+fn abstract_enum_constants(
+    db: &dyn Db,
+    class: ClassId,
+    decl: &SyntaxNode,
+    name: &ast::Name,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(methods) = inherited_methods(db, class) else {
+        return;
+    };
+    if unimplemented_abstract_methods(db, class, &methods).is_empty() {
+        return;
+    }
+    let Some(body) = decl.children().find(|n| n.kind() == SyntaxKind::CLASS_BODY) else {
+        return;
+    };
+    let enum_name = name.text();
+    for constant in body.children().filter_map(ast::EnumConstant::cast) {
+        if constant.body().is_some() {
+            continue;
+        }
+        let Some(constant_name) = constant.name() else {
+            continue;
+        };
+        out.push(error(
+            constant_name.syntax().text_range(),
+            DiagnosticCode::MissingImplementation,
+            base_db::tr!(
+                "`{enum_name}` 是抽象枚举，不能实例化",
+                "`{enum_name}` is abstract; cannot be instantiated"
+            ),
+        ));
+    }
 }
 
 /// 类声明层面的检查：名字是 `name`，类上的诊断报在 `range` 上。
@@ -5656,6 +5775,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             if let ast::TypeDecl::AnnotationTypeDecl(ann) = &decl {
                 annotation_type_declaration_checks(db, sema, file, ann, out);
             }
+            if matches!(decl, ast::TypeDecl::EnumDecl(_)) {
+                enum_constant_constructors(&node, out);
+            }
             // 局部类（及其成员类）：class_of_decl 拿不到，按声明节点找
             let is_local = node
                 .ancestors()
@@ -5722,6 +5844,8 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 if !enum_has_constant_bodies(&node) {
                     let range = name.syntax().text_range();
                     missing_implementation(db, class, &name.text(), range, out);
+                } else {
+                    abstract_enum_constants(db, class, &node, &name, out);
                 }
             }
         } else if let Some(constant) = ast::EnumConstant::cast(node.clone()) {
@@ -5760,6 +5884,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 continue;
             }
             constructor_modifier_checks(&ctor, out);
+            compact_constructor_returns(&ctor, out);
             remaining_modifier_checks(&node, out);
         } else if node.kind() == SyntaxKind::FIELD_DECL {
             remaining_modifier_checks(&node, out);
@@ -6010,17 +6135,54 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
     let list = method.modifier_list();
     let has = |kind| list.as_ref().is_some_and(|list| list.has(kind));
     let is_abstract = has(SyntaxKind::ABSTRACT_KW);
-    let interface_owner = interface_member_owner(method.syntax());
-    // 接口 / 注解类型的方法不允许 protected / final / synchronized / native（JLS 9.4）。
-    // javac 把它们按 protected,final,synchronized,native 的顺序拼在一条
+    // 接口 / 注解类型的方法不允许的修饰符（JLS 9.4）。javac 把它们按
+    // `private,protected,static,final,synchronized,native,default,strictfp` 的顺序拼在一条
     // `modifier ... not allowed here` 里报在方法名上，且优先于修饰符组合矛盾
     // （接口里的 `abstract native` 报的是 native，不是 abstract 和 native 的组合）。
-    if interface_owner.is_some() {
+    // 注解类型的元素只能是 public abstract：普通接口允许的 static / private / default
+    // 在注解类型里也不合法。
+    let owner = enclosing_type_kind(method.syntax());
+    let interface_owner = interface_member_owner(method.syntax());
+    let interface_illegal: &[(SyntaxKind, &str)] =
+        if owner == Some(SyntaxKind::ANNOTATION_TYPE_DECL) {
+            &[
+                (SyntaxKind::PRIVATE_KW, "private"),
+                (SyntaxKind::PROTECTED_KW, "protected"),
+                (SyntaxKind::STATIC_KW, "static"),
+                (SyntaxKind::FINAL_KW, "final"),
+                (SyntaxKind::SYNCHRONIZED_KW, "synchronized"),
+                (SyntaxKind::NATIVE_KW, "native"),
+                (SyntaxKind::DEFAULT_KW, "default"),
+                (SyntaxKind::STRICTFP_KW, "strictfp"),
+            ]
+        } else if is_interface_member(method.syntax()) {
+            &[
+                (SyntaxKind::PROTECTED_KW, "protected"),
+                (SyntaxKind::FINAL_KW, "final"),
+                (SyntaxKind::SYNCHRONIZED_KW, "synchronized"),
+                (SyntaxKind::NATIVE_KW, "native"),
+            ]
+        } else {
+            &[]
+        };
+    let illegal: Vec<&str> = interface_illegal
+        .iter()
+        .filter(|(kind, _)| has(*kind))
+        .map(|(_, modifier)| *modifier)
+        .collect();
+    if !illegal.is_empty() {
+        out.push(error(
+            range,
+            DiagnosticCode::IllegalModifiers,
+            modifier_not_allowed_message(&illegal.join(",")),
+        ));
+        return;
+    }
+    // 记录里的方法不能是 native / default（JLS 8.10.3，javac 的 RecordMethodFlags）
+    if owner == Some(SyntaxKind::RECORD_DECL) {
         let illegal: Vec<&str> = [
-            (SyntaxKind::PROTECTED_KW, "protected"),
-            (SyntaxKind::FINAL_KW, "final"),
-            (SyntaxKind::SYNCHRONIZED_KW, "synchronized"),
             (SyntaxKind::NATIVE_KW, "native"),
+            (SyntaxKind::DEFAULT_KW, "default"),
         ]
         .into_iter()
         .filter(|(kind, _)| has(*kind))
@@ -6109,24 +6271,41 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
 }
 
 /// 构造器声明上的修饰符合法性（JLS 8.8.3）：只允许注解和访问修饰符，
-/// `static` / `final` / `native` / `strictfp` 都不合法。javac 一个构造器只报一条，多个
-/// 非法修饰符按 `static,final,native,strictfp` 的顺序拼在 `modifier ... not allowed here`
+/// `static` / `final` / `native` / `strictfp` 都不合法。枚举的构造器只能是 private
+/// （或不写访问修饰符），`public` / `protected` 以及 `synchronized` / `abstract` 也不合法。
+/// javac 一个构造器只报一条，多个非法修饰符按 `public,protected,static,final,
+/// synchronized,native,abstract,strictfp` 的顺序拼在 `modifier ... not allowed here`
 /// 里，报在构造器名上。
 /// 泛型构造器、抽象类的构造器、枚举 / 记录 / 工具类里的私有构造器都不受影响。
 fn constructor_modifier_checks(ctor: &ast::ConstructorDecl, out: &mut Vec<Diagnostic>) {
     let Some(list) = ctor.modifier_list() else {
         return;
     };
-    let illegal: Vec<&str> = [
-        (SyntaxKind::STATIC_KW, "static"),
-        (SyntaxKind::FINAL_KW, "final"),
-        (SyntaxKind::NATIVE_KW, "native"),
-        (SyntaxKind::STRICTFP_KW, "strictfp"),
-    ]
-    .into_iter()
-    .filter(|(kind, _)| list.has(*kind))
-    .map(|(_, modifier)| modifier)
-    .collect();
+    let in_enum = enclosing_type_kind(ctor.syntax()) == Some(SyntaxKind::ENUM_DECL);
+    let candidates: &[(SyntaxKind, &str)] = if in_enum {
+        &[
+            (SyntaxKind::PUBLIC_KW, "public"),
+            (SyntaxKind::PROTECTED_KW, "protected"),
+            (SyntaxKind::STATIC_KW, "static"),
+            (SyntaxKind::FINAL_KW, "final"),
+            (SyntaxKind::SYNCHRONIZED_KW, "synchronized"),
+            (SyntaxKind::NATIVE_KW, "native"),
+            (SyntaxKind::ABSTRACT_KW, "abstract"),
+            (SyntaxKind::STRICTFP_KW, "strictfp"),
+        ]
+    } else {
+        &[
+            (SyntaxKind::STATIC_KW, "static"),
+            (SyntaxKind::FINAL_KW, "final"),
+            (SyntaxKind::NATIVE_KW, "native"),
+            (SyntaxKind::STRICTFP_KW, "strictfp"),
+        ]
+    };
+    let illegal: Vec<&str> = candidates
+        .iter()
+        .filter(|(kind, _)| list.has(*kind))
+        .map(|(_, modifier)| *modifier)
+        .collect();
     if illegal.is_empty() {
         return;
     }
@@ -6138,6 +6317,79 @@ fn constructor_modifier_checks(ctor: &ast::ConstructorDecl, out: &mut Vec<Diagno
         range,
         DiagnosticCode::IllegalModifiers,
         modifier_not_allowed_message(&illegal.join(",")),
+    ));
+}
+
+/// 节点最内层的外层类型声明的种类（方法 / 构造器所属的类）。匿名类没有类型声明节点，
+/// 它的成员不属于外面的类型。
+fn enclosing_type_kind(node: &SyntaxNode) -> Option<SyntaxKind> {
+    for ancestor in node.ancestors().skip(1) {
+        match ancestor.kind() {
+            kind @ (SyntaxKind::CLASS_DECL
+            | SyntaxKind::INTERFACE_DECL
+            | SyntaxKind::ENUM_DECL
+            | SyntaxKind::RECORD_DECL
+            | SyntaxKind::ANNOTATION_TYPE_DECL) => return Some(kind),
+            SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 记录紧凑构造器（不写形参列表的规范构造器）里不能有 `return`：它会跳过隐式的组件赋值
+/// （JLS 8.10.4.2，javac：`invalid compact constructor in record <init>` +
+/// `compact constructor must not have return statements`）。
+///
+/// lambda、局部类 / 匿名类自己的方法或初始化块里的 `return` 不算，只看最近的一层边界。
+fn compact_constructor_returns(ctor: &ast::ConstructorDecl, out: &mut Vec<Diagnostic>) {
+    if ctor.param_list().is_some() {
+        return;
+    }
+    let is_record = ctor
+        .syntax()
+        .parent()
+        .and_then(|body| body.parent())
+        .is_some_and(|decl| decl.kind() == SyntaxKind::RECORD_DECL);
+    if !is_record {
+        return;
+    }
+    let ctor_range = ctor.syntax().text_range();
+    let has_return = ctor
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::RETURN_STMT)
+        .any(|ret| {
+            ret.ancestors()
+                .skip(1)
+                .find(|ancestor| {
+                    matches!(
+                        ancestor.kind(),
+                        SyntaxKind::LAMBDA_EXPR
+                            | SyntaxKind::METHOD_DECL
+                            | SyntaxKind::CONSTRUCTOR_DECL
+                            | SyntaxKind::CLASS_BODY
+                    )
+                })
+                .is_some_and(|boundary| {
+                    boundary.kind() == SyntaxKind::CONSTRUCTOR_DECL
+                        && boundary.text_range() == ctor_range
+                })
+        });
+    if !has_return {
+        return;
+    }
+    let Some(name) = ctor.name() else {
+        return;
+    };
+    out.push(error(
+        name.syntax().text_range(),
+        DiagnosticCode::InvalidCompactConstructor,
+        base_db::trs!(
+            "紧凑构造器不能有 return 语句",
+            "compact constructor must not have return statements"
+        )
+        .to_owned(),
     ));
 }
 
@@ -6406,6 +6658,68 @@ fn duplicate_declarations(
     duplicate_member_types(body, out);
     duplicate_enum_constants(body, out);
     duplicate_methods(db, sema, file, body, out);
+    implicit_enum_member_clashes(db, sema, file, body, out);
+}
+
+/// 枚举里隐式声明的 `values()` 和 `valueOf(String)`（JLS 8.9.3）不能被重新声明：
+/// 名字和形参相同就是重复定义，返回类型、`static` 与否都不影响（javac：
+/// `method values() is already defined in enum E`）。
+///
+/// 只看完全相同的形参：泛型方法靠擦除相同（`<T extends String> E valueOf(T)`）是 name clash，
+/// 由 [`method_clashes`] 报。可变参数 `String...` 的形参类型是 `String[]`，不算相同。
+fn implicit_enum_member_clashes(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(enum_decl) = body.parent().and_then(ast::EnumDecl::cast) else {
+        return;
+    };
+    let Some(enum_name) = ast::TypeDecl::EnumDecl(enum_decl).name() else {
+        return;
+    };
+    let enum_name = enum_name.text();
+    let string = hir::lookup_class(db, "java/lang/String");
+    for method in body.children().filter_map(ast::MethodDecl::cast) {
+        let Some(name) = method.name() else {
+            continue;
+        };
+        // 接收者参数（`E this`）没有名字，不是形参
+        let params: Vec<ast::Param> = method
+            .param_list()
+            .into_iter()
+            .flat_map(|list| list.params())
+            .filter(|param| param.name().is_some())
+            .collect();
+        let signature = match name.text().as_str() {
+            "values" if params.is_empty() => "values()".to_owned(),
+            "valueOf" if params.len() == 1 => {
+                let param = &params[0];
+                let is_string = param.extra_dims() == 0
+                    && !param.is_varargs()
+                    && string.is_some_and(|string| {
+                        param.ty().is_some_and(|ty| {
+                            matches!(sema.resolve_type(file, &ty), Ty::Class(class, _) if class == string)
+                        })
+                    });
+                if !is_string {
+                    continue;
+                }
+                "valueOf(String)".to_owned()
+            }
+            _ => continue,
+        };
+        out.push(error(
+            name.syntax().text_range(),
+            DiagnosticCode::DuplicateVariable,
+            base_db::tr!(
+                "方法 `{signature}` 已经在枚举 `{enum_name}` 中定义过",
+                "Method `{signature}` is already defined in enum `{enum_name}`"
+            ),
+        ));
+    }
 }
 
 /// 同一个类体里直接声明的两个同名字段（JLS 8.3）。嵌套类、继承来的和合成的字段不算。
@@ -7159,11 +7473,12 @@ fn resolve_annotation_class(
 
 /// 记录体里的声明规则（JLS 8.10）：
 ///
+/// - 组件名不能和 `Object` 的无参方法相同；
 /// - 字段必须是 static（实例字段要改成记录组件）；
 /// - 字段不能和记录组件同名；
-/// - 同名、无参的方法就是访问器，返回类型必须和组件类型兼容。
+/// - 同名、无参的方法就是访问器，返回类型必须和组件类型完全相同。
 ///
-/// 类型解析不出来、或者涉及比较不了的类型变量时跳过。
+/// 类型解析不出来时跳过。
 fn record_declaration_checks(
     db: &dyn Db,
     sema: &Semantics<'_>,
@@ -7174,12 +7489,14 @@ fn record_declaration_checks(
     let Some(record) = body.parent().and_then(ast::RecordDecl::cast) else {
         return;
     };
-    let components: Vec<(String, Ty)> = ast::TypeDecl::RecordDecl(record)
+    let components: Vec<(String, Ty, TextRange)> = ast::TypeDecl::RecordDecl(record)
         .record_components()
         .into_iter()
         .flat_map(|list| list.params())
         .filter_map(|param| {
-            let name = param.name()?.text().to_string();
+            let name = param.name()?;
+            let range = name.syntax().text_range();
+            let name = name.text().to_string();
             let ty = param.ty().map(|ty| {
                 let mut ty = sema.resolve_type(file, &ty);
                 let dims = param.extra_dims() + usize::from(param.is_varargs());
@@ -7188,9 +7505,34 @@ fn record_declaration_checks(
                 }
                 ty
             })?;
-            Some((name, ty))
+            Some((name, ty, range))
         })
         .collect();
+
+    // 组件名不能和 Object 的无参方法相同：访问器会变成对它们的非法覆写（JLS 8.10.1，
+    // javac：`illegal record component name hashCode`）。`equals` 有参数，不受影响。
+    for (component, _, range) in &components {
+        if matches!(
+            component.as_str(),
+            "hashCode"
+                | "toString"
+                | "clone"
+                | "finalize"
+                | "getClass"
+                | "notify"
+                | "notifyAll"
+                | "wait"
+        ) {
+            out.push(error(
+                *range,
+                DiagnosticCode::IllegalRecordComponentName,
+                base_db::tr!(
+                    "非法的记录组件名 `{component}`",
+                    "Illegal record component name `{component}`"
+                ),
+            ));
+        }
+    }
 
     for field in body.children().filter_map(ast::FieldDecl::cast) {
         let is_static = field
@@ -7212,7 +7554,10 @@ fn record_declaration_checks(
                     ),
                 ));
             }
-            if components.iter().any(|(component, _)| *component == text) {
+            if components
+                .iter()
+                .any(|(component, _, _)| *component == text)
+            {
                 out.push(error(
                     range,
                     DiagnosticCode::DuplicateVariable,
@@ -7230,13 +7575,20 @@ fn record_declaration_checks(
         if method.type_param_list().is_some() {
             continue;
         }
+        // native 访问器由修饰符检查报（javac 也只报修饰符）
+        if method
+            .modifier_list()
+            .is_some_and(|modifiers| modifiers.has(SyntaxKind::NATIVE_KW))
+        {
+            continue;
+        }
         let Some(name) = method.name() else {
             continue;
         };
         let name_text = name.text();
-        let Some((_, component_ty)) = components
+        let Some((_, component_ty, _)) = components
             .iter()
-            .find(|(component, _)| component.as_str() == name_text.as_str())
+            .find(|(component, _, _)| component.as_str() == name_text.as_str())
         else {
             continue;
         };
@@ -7256,11 +7608,9 @@ fn record_declaration_checks(
         if ret_ty.contains_unknown() || component_ty.contains_unknown() {
             continue;
         }
-        let mentions_params = |ty: &Ty| ty.mentions_params_where(&|_| true);
-        if (mentions_params(&ret_ty) || mentions_params(component_ty)) && ret_ty != *component_ty {
-            continue;
-        }
-        if return_type_compatible(db, &ret_ty, component_ty, false) {
+        // javac 要求访问器的返回类型和组件类型完全相同（isSameType），不是协变兼容：
+        // 组件是类型变量 `T` 时，返回 `T` 的上界或子类型也不行。
+        if ret_ty == *component_ty {
             continue;
         }
         out.push(error(

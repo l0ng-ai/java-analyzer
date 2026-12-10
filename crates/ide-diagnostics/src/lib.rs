@@ -134,6 +134,10 @@ pub enum DiagnosticCode {
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
     InvalidRecordField,
+    /// 记录组件名和 Object 的无参方法相同（JLS 8.10.1）
+    IllegalRecordComponentName,
+    /// 紧凑构造器里有 return 语句（JLS 8.10.4.2）
+    InvalidCompactConstructor,
     /// `var` 当类型声明的名字、写在不能用 `var` 的类型位置
     IllegalVar,
     /// lambda 的形参混用省略类型、`var` 和写明类型的写法
@@ -319,6 +323,8 @@ impl DiagnosticCode {
             DiagnosticCode::ExtraneousSemicolon => "extraneous-semicolon",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
+            DiagnosticCode::IllegalRecordComponentName => "illegal-record-component-name",
+            DiagnosticCode::InvalidCompactConstructor => "invalid-compact-constructor",
             DiagnosticCode::IllegalVar => "illegal-var",
             DiagnosticCode::InvalidLambdaParameters => "invalid-lambda-parameters",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
@@ -3062,6 +3068,356 @@ class C { }
         assert_eq!(duplicate_count("/a/src/main/java/p/C.java"), 0);
         assert_eq!(duplicate_count("/b/src/main/java/p/C.java"), 0);
         assert_eq!(duplicate_count("/b/src/main/java/p/C2.java"), 1);
+    }
+
+    /// #427：枚举不能 `new`，带类体的匿名子类也不行。只报枚举不能实例化，不再报私有构造器
+    /// 访问不到。
+    #[test]
+    fn enum_cannot_be_instantiated() {
+        let diags = check(
+            r#"
+enum E { A; }
+enum P { A(0); P(int x) { } }
+class Use {
+    E a = new E();
+    E b = new E() {};
+    P p = new P(1);
+}
+"#,
+        );
+        let instantiations: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AbstractInstantiation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            instantiations,
+            ["new E()", "new E() {}", "new P(1)"],
+            "{diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::InaccessibleMember),
+            "{diags:?}"
+        );
+    }
+
+    /// #428：常量不带实参时必须有适用的无参构造器；可变参数构造器可以接受零个实参。
+    #[test]
+    fn enum_constant_must_find_a_no_arg_constructor() {
+        let diags = check(
+            r#"
+enum A { X; A(int x) { } }
+enum B { X {}; B(int x) { } }
+enum C { X; <T> C(T t) { } }
+enum H { X; H(int x) { } H(String s, int... rest) { } }
+enum Ok1 { X; }
+enum Ok2 { X; Ok2(int... x) { } }
+enum Ok3 { X; Ok3(int x) { } Ok3() { } }
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["X", "X", "X", "X"], "{diags:?}");
+    }
+
+    /// #429：有常量带类体的抽象枚举，不带类体的常量不能实例化。全部常量都不带类体时仍由
+    /// 枚举声明上的 missing-implementation 报。
+    #[test]
+    fn abstract_enum_constant_without_body() {
+        let diags = check(
+            r#"
+enum E { A { void f() { } }, B; abstract void f(); }
+enum C { A { void f() { } }, B { void f() { } }; abstract void f(); }
+enum D { A { void f() { } }, B; void f() { } }
+enum F { A, B; abstract void f(); }
+enum G implements Runnable { A { public void run() {} }, B; }
+"#,
+        );
+        let missing: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::MissingImplementation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(missing, ["B", "F", "B"], "{diags:?}");
+    }
+
+    /// #430：枚举的构造器、实例初始化块、实例字段初值（含 `this.X`）不能读枚举的非恒定
+    /// 静态字段；`static final` 常量、静态嵌套类不受影响。
+    #[test]
+    fn enum_static_field_reference_from_initializer() {
+        let diags = check(
+            r#"
+enum E1 { A; { int y = X; } static int X = 1; }
+enum E2 { A; E2() { int y = X; } static int X = 1; }
+enum E3 { A; int f = X; static int X = 1; }
+enum E4 { A; E4() { int y = this.X; } static int X = 1; }
+enum E5 { A; E5() { int y = X; } static final int X = 1; }
+enum E6 { A; E6() { int y = X; } static final Integer X = 1; }
+enum E7 { A; static class Nested { int y = X; } static int X = 1; }
+"#,
+        );
+        let references: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalEnumStaticReference)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(references, ["X", "X", "X", "X", "X"], "{diags:?}");
+    }
+
+    /// #431：枚举隐式声明的 `values()` / `valueOf(String)` 不能被重新声明；返回类型、
+    /// `static`、可见性都不影响，形参不同才是重载。
+    #[test]
+    fn enum_implicit_members_cannot_be_redeclared() {
+        let diags = check(
+            r#"
+enum A { X; public static A[] values() { return null; } }
+enum B { X; public static int values() { return 0; } }
+enum C { X; public int values() { return 0; } }
+enum D { X; private A[] values() { return null; } }
+enum E { X; public static E valueOf(String s) { return null; } }
+enum F { X; public static String valueOf(String s) { return null; } }
+enum G { X; public String valueOf(String s) { return null; } }
+enum K { X; public static <T> T values() { return null; } }
+enum Ok1 { X; public A[] values(int i) { return null; } }
+enum Ok2 { X; public A valueOf(int i) { return null; } }
+enum Ok3 { X; public A valueOf(Object o) { return null; } }
+enum Ok4 { X; public A valueOf(String... s) { return null; } }
+enum Ok5 { X; int values; int valueOf; @Override public String toString() { return ""; } }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            duplicates,
+            ["values", "values", "values", "values", "valueOf", "valueOf", "valueOf", "values"],
+            "{diags:?}"
+        );
+    }
+
+    /// #432：枚举构造器只能是 private（或不写），注解元素只能是 public abstract，记录里的
+    /// 方法不能是 native。合法写法（私有枚举构造器、注解的 public/abstract 元素）不报。
+    #[test]
+    fn member_modifier_rules_for_enum_annotation_and_record() {
+        let diags = check(
+            r#"
+enum A { X; public A() { } }
+enum B { X; protected B() { } }
+enum C { X; final C() { } }
+enum D { X; static D() { } }
+enum E { X; synchronized E() { } }
+enum F { X; native F(); }
+enum G { X; abstract G(); }
+enum H { X; strictfp H() { } }
+enum Ok { X; private Ok() { } Ok(int x) { this(); } }
+@interface I { static int v(); }
+@interface J { private int v(); }
+@interface K { default int v(); }
+@interface L { strictfp int v(); }
+@interface OkAnno { public int v(); abstract String s(); int d() default 0; }
+record R(int x) { native int x(); }
+record S(int x) { native void other(); }
+record OkRecord(int x) { static int helper() { return 0; } synchronized void s() { } public int x() { return x; } }
+"#,
+        );
+        let modifiers: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            modifiers,
+            ["A", "B", "C", "D", "E", "F", "G", "H", "v", "v", "v", "v", "x", "other"],
+            "{diags:?}"
+        );
+    }
+
+    /// #432：一条修饰符错误里多个修饰符的顺序和 javac 相同。
+    #[test]
+    fn illegal_member_modifier_messages_match_javac_order() {
+        let messages: Vec<_> = check_messages(
+            r#"
+enum M { X; public native final static strictfp M(); }
+@interface N { private static int v(); }
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+        .collect();
+        let msg = |modifier: &str| {
+            base_db::tr!(
+                "修饰符 {} 不能用在这里",
+                "modifier {} not allowed here",
+                modifier
+            )
+        };
+        assert_eq!(
+            messages,
+            [
+                (
+                    DiagnosticCode::IllegalModifiers,
+                    msg("public,static,final,native,strictfp")
+                ),
+                (DiagnosticCode::IllegalModifiers, msg("private,static")),
+            ]
+        );
+    }
+
+    /// #433：记录组件名不能和 Object 的无参方法相同；有参数的 `equals` 不受影响。
+    #[test]
+    fn record_component_names_clashing_with_object_methods() {
+        let diags = check(
+            r#"
+record A(int hashCode) { }
+record B(int toString) { }
+record C(int clone) { }
+record D(int finalize) { }
+record E(int wait) { }
+record F(int notify) { }
+record G(int notifyAll) { }
+record H(int getClass) { }
+record Ok1(int equals) { }
+record Ok2(int wait0) { }
+record Ok3(int hashcode) { }
+"#,
+        );
+        let names: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalRecordComponentName)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "hashCode",
+                "toString",
+                "clone",
+                "finalize",
+                "wait",
+                "notify",
+                "notifyAll",
+                "getClass"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// #434：访问器的返回类型必须和组件类型完全相同，类型变量也不例外；不是协变兼容。
+    #[test]
+    fn record_accessor_return_type_must_match() {
+        let diags = check(
+            r#"
+interface Box<T> { }
+record A<T>(T x) { public String x() { return ""; } }
+record B<T extends Number>(T x) { public Number x() { return null; } }
+record C(Number x) { public Integer x() { return 0; } }
+record D<T>(Box<T> x) { public Box<String> x() { return null; } }
+record Ok1<T>(T x) { public T x() { return x; } }
+record Ok2<T extends Number>(T x) { public T x() { return x; } }
+record Ok3<T>(Box<T> x) { public Box<T> x() { return x; } }
+record Ok4(String x) { public String x() { return x; } }
+record Ok5(int[] x) { public int x()[] { return x; } }
+record Ok6(int... x) { public int[] x() { return x; } }
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["x", "x", "x", "x"], "{diags:?}");
+    }
+
+    /// 和上面九组错误对应的合法写法一条都不该报：覆写 `toString` 的枚举、读 `static final`
+    /// 常量的枚举构造器、读枚举静态字段的静态嵌套类、返回类型匹配的记录访问器、合法的组件名、
+    /// 读组件的紧凑构造器、私有枚举构造器和合法修饰符的注解成员。
+    #[test]
+    fn legal_enum_and_record_declarations_are_clean() {
+        let diags = check(
+            r#"
+enum Color {
+    RED, GREEN;
+    private Color() { }
+    @Override public String toString() { return name(); }
+    int readConstant() { return MAX; }
+    static final int MAX = 10;
+    static class Nested { int z = MAX; }
+}
+enum More { A; private More(int x) { } More() { this(0); } }
+record Point(int x, String y) {
+    static final int ORIGIN = 0;
+    Point { if (x < 0) { x = -x; } }
+    public int x() { return x; }
+    public String y() { return y; }
+    int sum() { return x + y.length() + ORIGIN; }
+    record Nested(int z) { }
+}
+record Box<T extends Comparable<T>>(T value) { @Override public T value() { return value; } }
+record Names(String... values) { @Override public String[] values() { return values; } }
+interface HasName { CharSequence name(); }
+record Person(String name) implements HasName { @Override public String name() { return name; } }
+record Equals(int equals) { }
+@interface Anno {
+    int value() default 0;
+    public String text();
+    abstract Class<?> type() default Object.class;
+}
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::AbstractInstantiation
+                        | DiagnosticCode::ArgumentMismatch
+                        | DiagnosticCode::MissingImplementation
+                        | DiagnosticCode::IllegalEnumStaticReference
+                        | DiagnosticCode::DuplicateVariable
+                        | DiagnosticCode::IllegalModifiers
+                        | DiagnosticCode::IllegalRecordComponentName
+                        | DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::InvalidCompactConstructor
+                )
+            })
+            .collect();
+        assert!(relevant.is_empty(), "{diags:?}");
+    }
+
+    /// #435：紧凑构造器里不能有 return，lambda / 局部类里的不算。同一处不再提示多余的
+    /// `return`。
+    #[test]
+    fn compact_constructor_must_not_return() {
+        let diags = check(
+            r#"
+record A(int x) { A { return; } }
+record B(int x) { B { if (x > 0) return; } }
+record C(int x) { C { switch (x) { default -> { return; } } } }
+record D(int x) { D { Runnable r = () -> { return; }; } }
+record E(int x) { E { class L { void m() { return; } } } }
+record F(int x) { F { { return; } } }
+record Ok(int x) { Ok { if (x < 0) throw new IllegalArgumentException(); } }
+"#,
+        );
+        let invalid: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidCompactConstructor)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(invalid, ["A", "B", "C", "F"], "{diags:?}");
+
+        let diags = check(r#"record R(int x) { R { return; } }"#);
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::InvalidCompactConstructor, "R".to_owned())]
+        );
     }
 
     /// 记录体里的字段必须是 static、不能和组件同名；同名无参方法的返回类型要和组件一致。
