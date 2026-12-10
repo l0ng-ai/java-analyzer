@@ -7571,6 +7571,40 @@ class Main {
         );
     }
 
+    /// `when` 的守卫必须是 boolean（JLS 14.11.1，javac：incompatible types: X cannot be
+    /// converted to boolean）：int、String 守卫报 type-mismatch；boolean 守卫、比较、
+    /// 短路运算和 Boolean 包装类（自动拆箱）都不报。
+    #[test]
+    fn non_boolean_guard() {
+        let diags = check(
+            r#"
+class G {
+    int f(Object o, boolean b, boolean other, Boolean boxed, int n) {
+        return switch (o) {
+            case String s when s.length() -> 1;
+            case String s when n -> 2;
+            case String s when s -> 3;
+            case String s when b -> 4;
+            case String s when s.isEmpty() -> 5;
+            case String s when s != null -> 6;
+            case String s when b && other -> 7;
+            case String s when boxed -> 8;
+            case String s when (Boolean) b -> 9;
+            default -> 0;
+        };
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["s.length()", "n", "s"], "{diags:?}");
+        assert_eq!(diags.len(), 3, "{diags:?}");
+    }
+
     /// 初始化块里没有外层方法：javac 只报 `return outside method`，不再叠加跳出 switch 表达式。
     #[test]
     fn return_in_switch_expression_outside_method() {

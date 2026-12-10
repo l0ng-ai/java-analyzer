@@ -2236,7 +2236,8 @@ impl<'a> InferCtx<'a> {
                     self.bind_pattern(&pattern, scrutinee);
                 }
                 if let Some(guard) = label.guard().and_then(|g| g.expr()) {
-                    self.infer_expr(&guard, Some(&Ty::BOOLEAN));
+                    // guard 必须是 boolean（JLS 14.11.1）；和 if 条件一样检查，未知类型不报
+                    self.infer_condition(&guard);
                 }
             }
             let is_arrow = case.is_arrow();
