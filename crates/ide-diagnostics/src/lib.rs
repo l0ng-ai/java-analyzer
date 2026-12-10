@@ -11434,6 +11434,123 @@ public class Custom {
         );
     }
 
+    /// 只 import 了 Lombok、没有 Lombok 注解的文件照常报无法解析的成员和实参不匹配（#106）。
+    #[test]
+    fn lombok_import_only_does_not_suppress_unrelated_checks() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+import lombok.Getter;
+class Main {
+    String helper(int x) { return "" + x; }
+    void run() {
+        Class<?> marker = Getter.class;
+        System.out.println(marker);
+        "abc".noSuchMethod();
+        helper(1, 2);
+        new Other().noSuch2();
+    }
+}
+//- /app/Other.java
+package app;
+class Other {}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::UnresolvedMethod, "noSuchMethod".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "helper".to_owned()),
+                (DiagnosticCode::UnresolvedMethod, "noSuch2".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// Lombok 注解的类（简单名通过 import 解析）里，生成成员的查找仍然保持安静；
+    /// 但成员访问的接收者是别的类时照常检查。
+    #[test]
+    fn lombok_annotated_class_keeps_member_suppression() {
+        let diags = check(
+            r#"
+//- /app/User.java
+package app;
+import lombok.*;
+import lombok.extern.slf4j.Slf4j;
+@Data
+@Slf4j
+class User {
+    private int age;
+    String helper(int x) { return "" + x; }
+    int run() {
+        log.info("x");
+        setAge(1);
+        int a = getAge();
+        unmodelledLombokMember();
+        "abc".noSuchMethod();
+        helper(1, 2);
+        setAge("not an int");
+        return a + hashCode() + toString().length() + (equals(this) ? 1 : 0);
+    }
+}
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/extern/slf4j/Slf4j.java
+package lombok.extern.slf4j;
+public @interface Slf4j {}
+//- /org/slf4j/Logger.java
+package org.slf4j;
+public interface Logger { void info(String message); }
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::UnresolvedMethod, "noSuchMethod".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "helper".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// `@ExtensionMethod` 给任意接收者类型加方法：带它的类（以及嵌套在里面的类）里不报找不到成员。
+    #[test]
+    fn lombok_extension_method_keeps_member_suppression() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+import lombok.experimental.ExtensionMethod;
+@ExtensionMethod(Utils.class)
+class Main {
+    void run() {
+        "a".twice();
+        new Main().generatedExtension();
+    }
+    static class Nested {
+        void run() {
+            "a".twice();
+        }
+    }
+}
+//- /app/Utils.java
+package app;
+class Utils {
+    public static String twice(String s) { return s + s; }
+}
+//- /lombok/experimental/ExtensionMethod.java
+package lombok.experimental;
+public @interface ExtensionMethod { Class<?>[] value() default {}; }
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
     /// 括号里的 lambda 实参和不带括号的一样：同参数个数的重载不止一个时目标类型不确定，
     /// 不按选中的那个函数式接口报未处理的异常。javac 编译通过（选 `Throwing`）。
     #[test]
