@@ -9432,6 +9432,63 @@ class Main {
         assert_eq!(found(8), [mixed]);
     }
 
+    /// lambda 实参对所有候选都不适用时，和 javac 一样报"没有可以接受实参的重载"，而不是
+    /// 悄悄选一个：`() -> 1` 对 `Runnable`（void，表达式体不是语句表达式）和
+    /// `Callable<String>`（体返回 int，不是 String）都不相容。`() -> {}` 选 `Runnable`，
+    /// `() -> "s"` 选 `Callable<String>`，`() -> 1` 对 `Callable<Integer>` 适用，都不报。
+    #[test]
+    fn lambda_with_no_applicable_overload() {
+        let diags = check(
+            r#"
+interface Callable<V> { V call() throws Exception; }
+interface Runnable { void run(); }
+class O {
+    static void f(Runnable x) { }
+    static void f(Callable<String> x) { }
+    static void g(Runnable x) { }
+    static void g(Callable<Integer> x) { }
+    void m() {
+        f(() -> 1);
+        f(() -> {});
+        f(() -> "s");
+        g(() -> 1);
+    }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 只有一个候选的函数式接口与 lambda 体的结果类型相容时选它；参数个数合得上的候选
+    /// 只有一个时，仍由 lambda 自己的检查报告具体错误（体的形状、返回类型），不重复报
+    /// "没有适用的重载"。
+    #[test]
+    fn lambda_overload_selects_the_compatible_candidate() {
+        let diags = check(
+            r#"
+interface StringSupplier { String get(); }
+interface IntSupplier { int get(); }
+class O {
+    static String f(StringSupplier x) { return "s"; }
+    static int f(IntSupplier x) { return 1; }
+    int m() { return f(() -> 1); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let diags = check(
+            r#"
+interface Runnable { void run(); }
+class O {
+    static void h(Runnable x) { }
+    void m() { h(() -> 1); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "1".to_owned())]);
+    }
+
     /// 本身不是语句的表达式语句（`this;`）里 javac 只报 `not.stmt`：不再叠加引用和赋值的错误。
     #[test]
     fn constructor_rules_leave_rejected_statements() {

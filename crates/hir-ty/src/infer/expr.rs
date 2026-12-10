@@ -2084,6 +2084,7 @@ impl InferCtx<'_> {
                     // 判断不了（体里有 throw、循环）时两种都算兼容
                     void_compatible: lambda_shape_fits(lambda, false) != Some(false),
                     value_compatible: lambda_shape_fits(lambda, true) != Some(false),
+                    ret: self.lambda_result_ty(lambda),
                 },
                 ast::Expr::MethodRef(method_ref) => Arg::MethodRef {
                     arities: self.method_ref_arities(method_ref),
@@ -2153,8 +2154,13 @@ impl InferCtx<'_> {
                 );
             }
         }
+        // 参数个数合得上的候选只有一个时，上面的 lambda 检查已经按那个目标类型报告了更具体的
+        // 错误（形参个数、体的形状、返回值类型），不再重复报"没有适用的重载"
+        let lambda_reported =
+            lambda_shapes_certain && args.iter().any(|arg| matches!(arg, Arg::Lambda { .. }));
         if let Some(name) = report_inapplicable {
             if resolved.as_ref().is_some_and(|call| !call.applicable)
+                && !lambda_reported
                 && self.inapplicable_is_certain(&candidates, &args, &arg_exprs, &call_receiver)
             {
                 let shown: Vec<String> = args
@@ -2778,29 +2784,91 @@ impl InferCtx<'_> {
                     .collect(),
             )
         };
-        (0..fixed).any(|idx| {
-            let Arg::Ty(arg) = &args[idx] else {
-                return false;
-            };
-            let generic = !self.suppress_unresolved
-                && !self.inference_overlaps_scope(&[owner])
-                && self.candidate_subst_certain(call_receiver, candidate.id)
-                && self.type_is_certain(&arg_exprs[idx])
-                && self.certainly_incompatible_inferring(arg, &formals[idx], &inferred);
-            if generic {
-                return true;
+        (0..fixed).any(|idx| match &args[idx] {
+            Arg::Lambda {
+                arity,
+                void_compatible,
+                value_compatible,
+                ret,
+                ..
+            } => self.lambda_candidate_rejects(
+                &formals[idx],
+                *arity,
+                *void_compatible,
+                *value_compatible,
+                ret.as_ref(),
+            ),
+            Arg::MethodRef { .. } => false,
+            Arg::Ty(arg) => {
+                let generic = !self.suppress_unresolved
+                    && !self.inference_overlaps_scope(&[owner])
+                    && self.candidate_subst_certain(call_receiver, candidate.id)
+                    && self.type_is_certain(&arg_exprs[idx])
+                    && self.certainly_incompatible_inferring(arg, &formals[idx], &inferred);
+                if generic {
+                    return true;
+                }
+                let Some(arg) = self.erased_arg(arg, &arg_exprs[idx]) else {
+                    return false;
+                };
+                let param = &formals[idx];
+                let param = match param {
+                    Ty::Primitive(_) => param.clone(),
+                    Ty::Class(class, _) if self.hierarchy_is_reliable(*class) => Ty::class(*class),
+                    _ => return false,
+                };
+                !crate::subtype::is_assignable(db, &arg, &param)
             }
-            let Some(arg) = self.erased_arg(arg, &arg_exprs[idx]) else {
-                return false;
-            };
-            let param = &formals[idx];
-            let param = match param {
-                Ty::Primitive(_) => param.clone(),
-                Ty::Class(class, _) if self.hierarchy_is_reliable(*class) => Ty::class(*class),
-                _ => return false,
-            };
-            !crate::subtype::is_assignable(db, &arg, &param)
         })
+    }
+
+    /// lambda 实参确定不能传给形参 `formal`：形参是已知、可靠的函数式接口，但形参个数、
+    /// 体的形状或者返回类型不相容；或者形参根本不是函数式接口。类型未知、涉及类型参数
+    /// 或者层次结构不可靠时不下结论。
+    fn lambda_candidate_rejects(
+        &self,
+        formal: &Ty,
+        arity: usize,
+        void_compatible: bool,
+        value_compatible: bool,
+        ret: Option<&Ty>,
+    ) -> bool {
+        let db = self.db;
+        if formal.contains_unknown() || mentions_type_param(formal) {
+            return false;
+        }
+        let Some(class) = formal.as_class() else {
+            return false;
+        };
+        if !self.hierarchy_is_reliable(class) {
+            return false;
+        }
+        let Some(method) = functional_method(db, formal) else {
+            // 不是函数式接口：lambda 不能转换给它
+            return true;
+        };
+        let sig = method_sig(db, method.id);
+        // 泛型的函数式方法不能用 lambda 实现，但那是另一种错误，不在这里下结论
+        if sig.n_type_params != 0 {
+            return false;
+        }
+        if sig.params.len() != arity {
+            return true;
+        }
+        let subst = method.subst.map_types(|ty| ty.wildcard_bound(db));
+        let expected = sig.ret.subst(&subst);
+        if expected == Ty::Void {
+            return !void_compatible;
+        }
+        if !value_compatible {
+            return true;
+        }
+        match ret {
+            Some(ret) if !expected.contains_unknown() && !mentions_type_param(&expected) => {
+                !crate::subtype::is_assignable(db, ret, &expected)
+            }
+            _ => false,
+        }
     }
 
     /// 泛型方法的类型参数由实参得到的约束自相矛盾，因此候选确定不适用（`<T> f(List<T>, List<T>)`
@@ -3940,6 +4008,56 @@ impl InferCtx<'_> {
             };
         }
         result
+    }
+
+    /// lambda 体的结果类型：只在它不依赖目标类型、并且能确定时给出。要求是表达式体、
+    /// 不引用 lambda 形参、没有嵌套的 lambda / 方法引用 / 类体 / 语句块，推断之后类型确定。
+    /// 推断时产生的诊断丢弃（真正的推断还会再做一遍）。
+    fn lambda_result_ty(&mut self, lambda: &ast::LambdaExpr) -> Option<Ty> {
+        let body = lambda.body_expr()?;
+        let params: Vec<String> = lambda
+            .param_list()
+            .into_iter()
+            .flat_map(|list| list.params())
+            .filter_map(|param| param.name())
+            .map(|name| name.text().to_string())
+            .collect();
+        // 这些会压作用域、声明局部名字或者改变返回类型的状态，探测后收不干净
+        let bails = |kind: SyntaxKind| {
+            matches!(
+                kind,
+                SyntaxKind::LAMBDA_EXPR
+                    | SyntaxKind::METHOD_REF
+                    | SyntaxKind::CLASS_BODY
+                    | SyntaxKind::BLOCK
+                    | SyntaxKind::SWITCH_EXPR
+                    | SyntaxKind::INSTANCEOF_EXPR
+            )
+        };
+        if bails(body.syntax().kind()) {
+            return None;
+        }
+        for node in body.syntax().descendants() {
+            match node.kind() {
+                SyntaxKind::NAME | SyntaxKind::NAME_REF
+                    if params.iter().any(|name| name.as_str() == node.text()) =>
+                {
+                    return None;
+                }
+                kind if bails(kind) => return None,
+                _ => {}
+            }
+        }
+        let n_diagnostics = self.result.diagnostics.len();
+        let ty = self.infer_expr(&body, None);
+        self.result.diagnostics.truncate(n_diagnostics);
+        if ty.contains_unknown()
+            || !self.has_target_free_type(&body)
+            || !self.type_is_certain(&body)
+        {
+            return None;
+        }
+        Some(ty)
     }
 
     /// 方法引用能匹配哪些函数类型形参个数（JLS 15.12.2.1）：`Type::m` 的静态方法取 m 的

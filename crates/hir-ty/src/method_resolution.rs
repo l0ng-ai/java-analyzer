@@ -32,6 +32,9 @@ pub enum Arg {
         void_compatible: bool,
         /// 体可能与有返回值的函数类型兼容（表达式，或只有 `return 值;` 的块）
         value_compatible: bool,
+        /// 体的结果类型：只在它不依赖目标类型、能确定时才有。用来判断和函数式接口的
+        /// 返回类型是否相容（`() -> 1` 不能实现 `Callable<String>`）
+        ret: Option<Ty>,
     },
     /// 方法引用。`arities`：它能匹配的函数类型形参个数 `(n, 可变参数)`，可变参数时不少于 `n`
     /// 的都行；不知道时是 `None`
@@ -695,11 +698,13 @@ fn args_applicable(db: &dyn Db, call: &Call, args: &[Arg], allow_boxing: bool) -
                     || (!call.inference.approximate.is_empty()
                         && fits(&call.param_ty_capturing(idx)))
             }
-            // 潜在兼容（JLS 15.12.2.1）：形参个数相同，体的形状与函数类型的返回值相符
+            // 潜在兼容（JLS 15.12.2.1）：形参个数相同，体的形状与函数类型的返回值相符；
+            // 体的结果类型已知时还要能赋给函数类型的返回类型（JLS 15.12.2.2）
             Arg::Lambda {
                 arity,
                 void_compatible,
                 value_compatible,
+                ret,
                 ..
             } => match &param {
                 Ty::Class(..) => functional_method(db, &param).is_some_and(|method| {
@@ -708,7 +713,7 @@ fn args_applicable(db: &dyn Db, call: &Call, args: &[Arg], allow_boxing: bool) -
                         && if sig.ret == Ty::Void {
                             *void_compatible
                         } else {
-                            *value_compatible
+                            *value_compatible && lambda_return_fits(db, &method, &sig, ret.as_ref())
                         }
                 }),
                 Ty::TypeParam(_) | Ty::Unknown => true,
@@ -729,6 +734,27 @@ fn args_applicable(db: &dyn Db, call: &Call, args: &[Arg], allow_boxing: bool) -
             },
         }
     })
+}
+
+/// lambda 体的结果类型已知时，它能否赋给函数式方法的返回类型（JLS 15.12.2.2 里 lambda
+/// 与函数类型一致的要求）。返回类型里还有推断不出来的类型参数，或者函数式方法本身是
+/// 泛型方法时不下结论。
+fn lambda_return_fits(
+    db: &dyn Db,
+    method: &MethodCandidate,
+    sig: &MethodSig,
+    ret: Option<&Ty>,
+) -> bool {
+    let Some(ret) = ret else { return true };
+    if sig.n_type_params != 0 {
+        return true;
+    }
+    let subst = method.subst.map_types(|ty| ty.wildcard_bound(db));
+    let expected = sig.ret.subst(&subst);
+    if expected == Ty::Void || expected.contains_unknown() || mentions_type_param(&expected) {
+        return true;
+    }
+    is_assignable(db, ret, &expected)
 }
 
 /// 没有谁比别人都具体的候选里，没有别的候选比它更具体的那些（按方法去重）。
