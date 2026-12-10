@@ -41,7 +41,7 @@ fn innermost_owner(node: &SyntaxNode) -> Option<SyntaxNode> {
     })
 }
 
-fn in_switch_expr(node: &SyntaxNode) -> bool {
+pub(crate) fn in_switch_expr(node: &SyntaxNode) -> bool {
     innermost_owner(node).is_some_and(|o| o.kind() == SyntaxKind::SWITCH_EXPR)
 }
 

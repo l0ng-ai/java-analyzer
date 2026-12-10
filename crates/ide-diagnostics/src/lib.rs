@@ -272,6 +272,10 @@ pub enum DiagnosticCode {
     NotEnclosingClass,
     /// 同一个包里（同一个编译单元或同一编译上下文的两个文件）声明了同名的顶层类型
     DuplicateClass,
+    /// `_` 用在无名变量 / 模式不允许的位置（读、赋值目标、方法形参等）
+    UnderscoreNotAllowed,
+    /// 声明写在了不允许的位置（目前是方法里的注解类型声明）
+    MisplacedDeclaration,
 }
 
 impl DiagnosticCode {
@@ -414,6 +418,8 @@ impl DiagnosticCode {
             DiagnosticCode::InvalidSupertype => "invalid-supertype",
             DiagnosticCode::NotEnclosingClass => "not-enclosing-class",
             DiagnosticCode::DuplicateClass => "duplicate-class",
+            DiagnosticCode::UnderscoreNotAllowed => "underscore-not-allowed",
+            DiagnosticCode::MisplacedDeclaration => "misplaced-declaration",
         }
     }
 }
@@ -9707,6 +9713,200 @@ class Main {
         assert_eq!(found(25), [var(), var(), var(), var(), mixed.clone()]);
         // 语言级别 10 之前 `var` 是普通的类型名：只剩省略类型和写明类型的混用
         assert_eq!(found(8), [mixed]);
+    }
+
+    /// `_` 只能在无名变量 / 模式的位置声明：赋值目标、读取、方法形参都报。
+    #[test]
+    fn unnamed_variable_misuse() {
+        let text = r#"
+class Und {
+    int f() { return 1; }
+    void m() {
+        int _ = 1;
+        _ = 2;
+        int y = _;
+    }
+    void p(int _) { }
+    record R(int _) { }
+}
+"#;
+        let found = |level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UnderscoreNotAllowed)
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>()
+        };
+        // 25：赋值目标、读取、方法形参、记录组件
+        assert_eq!(found(25), ["_", "_", "_", "_"]);
+        assert_eq!(found(22), ["_", "_", "_", "_"]);
+        // Java 8 及以前 `_` 是普通标识符，javac 只警告
+        assert_eq!(found(8), Vec::<String>::new());
+    }
+
+    /// 合法的无名变量 / 模式位置不报 `underscore-not-allowed`。
+    #[test]
+    fn unnamed_variable_legal_positions() {
+        let text = r#"
+import java.util.List;
+import java.util.function.BiFunction;
+import java.util.function.IntBinaryOperator;
+import java.util.function.IntUnaryOperator;
+
+class Legal implements AutoCloseable {
+    int f() { return 1; }
+    public void close() {}
+
+    void m() {
+        var _ = f();
+        var _ = f();
+        BiFunction<Integer, Integer, Integer> a = (_, _) -> 1;
+        BiFunction<Integer, Integer, Integer> b = (Integer _, Integer y) -> y;
+        BiFunction<Integer, Integer, Integer> c = (var _, var y) -> y;
+        IntBinaryOperator d = (int _, int y) -> y;
+        IntUnaryOperator e = _ -> 1;
+        try { } catch (Exception _) {}
+        try (var _ = new Legal()) {}
+        for (var _ : new int[0]) {}
+        for (int _ : new int[0]) {}
+        Object o = "x";
+        switch (o) { case String _ -> {} default -> {} }
+        if (o instanceof String _) {}
+    }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(text, 25));
+        assert!(
+            !diags.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::UnderscoreNotAllowed | DiagnosticCode::FeatureNotAvailable
+            )),
+            "{diags:?}"
+        );
+    }
+
+    /// 局部 enum / interface 从 Java 16 开始才有；局部记录已经按 16 门控。
+    #[test]
+    fn local_type_declarations_need_java_16() {
+        let enum_text = r#"class T { void m() { enum E { A } } }"#;
+        let interface_text = r#"class T { void m() { interface I { } } }"#;
+        let record_text = r#"class T { void m() { record R(int x) { } } }"#;
+        let count = |text, level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::FeatureNotAvailable)
+                .count()
+        };
+        for text in [enum_text, interface_text, record_text] {
+            assert_eq!(count(text, 8), 1, "{text}");
+            assert_eq!(count(text, 15), 1, "{text}");
+            assert_eq!(count(text, 16), 0, "{text}");
+            assert_eq!(count(text, 25), 0, "{text}");
+        }
+        // 作为成员声明时 enum / interface 一直是合法的
+        for text in [
+            "class T { enum E { A } }",
+            "class T { interface I { } }",
+            "interface T { enum E { A } }",
+        ] {
+            assert_eq!(count(text, 8), 0, "{text}");
+        }
+    }
+
+    /// 局部注解类型在哪个级别都不允许。
+    #[test]
+    fn local_annotation_type_is_never_allowed() {
+        let text = r#"class T { void m() { @interface A { } } }"#;
+        for level in [8, 16, 25] {
+            let diags = check_fixture(test_fixture::fixture_with_level(text, level));
+            assert_eq!(
+                diags
+                    .iter()
+                    .filter(|(code, text)| *code == DiagnosticCode::MisplacedDeclaration
+                        && text == "interface")
+                    .count(),
+                1,
+                "level {level}: {diags:?}"
+            );
+        }
+        // 成员位置和顶层是合法的
+        for text in [
+            "class T { @interface A { } }",
+            "@interface A { }",
+            "interface T { @interface A { } }",
+        ] {
+            let diags = check_fixture(test_fixture::fixture_with_level(text, 25));
+            assert!(
+                !diags
+                    .iter()
+                    .any(|(code, _)| *code == DiagnosticCode::MisplacedDeclaration),
+                "{text}: {diags:?}"
+            );
+        }
+    }
+
+    /// Java 14 之前 `yield` 是普通标识符：`yield(3);` 调用同名方法时不报特性错误，
+    /// 也不把后面的语句当成不可达。
+    #[test]
+    fn yield_method_call_before_java_14() {
+        let text = r#"
+class Y1 {
+    void yield(int x) { }
+    void m() {
+        yield(3);
+        int y = 1;
+    }
+}
+class Y2 {
+    int yield = 1;
+    void yield(int x) { }
+    void m() {
+        yield = 2;
+        yield(3);
+    }
+}
+"#;
+        let found = |level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, _)| {
+                    matches!(
+                        code,
+                        DiagnosticCode::FeatureNotAvailable
+                            | DiagnosticCode::MisplacedJump
+                            | DiagnosticCode::UnreachableCode
+                    )
+                })
+                .map(|(code, _)| code.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found(8), Vec::<&str>::new());
+        assert_eq!(found(13), Vec::<&str>::new());
+    }
+
+    /// switch 表达式里的真 yield 仍然按 Java 14 门控。
+    #[test]
+    fn real_yield_still_needs_java_14() {
+        let text = r#"
+class T {
+    int f() {
+        return switch (1) {
+            default -> { yield 1; }
+        };
+    }
+}
+"#;
+        let yields = |level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, text)| {
+                    *code == DiagnosticCode::FeatureNotAvailable && text == "yield"
+                })
+                .count()
+        };
+        assert_eq!(yields(8), 1);
+        assert_eq!(yields(13), 1);
+        assert_eq!(yields(14), 0);
     }
 
     /// 紧凑源文件的隐式类：不能声明构造器（顶层 `Name(...)` 是缺少返回类型的方法声明），

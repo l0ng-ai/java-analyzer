@@ -406,8 +406,9 @@ impl Flow<'_> {
             ast::Stmt::ReturnStmt(_)
             | ast::Stmt::ThrowStmt(_)
             | ast::Stmt::BreakStmt(_)
-            | ast::Stmt::ContinueStmt(_)
-            | ast::Stmt::YieldStmt(_) => false,
+            | ast::Stmt::ContinueStmt(_) => false,
+            // switch 表达式里的 yield 跳走；switch 外面的 yield 是错误，但 javac 不再报后面的语句不可达
+            ast::Stmt::YieldStmt(y) => !crate::switch_rules::in_switch_expr(y.syntax()),
             ast::Stmt::Block(block) => self.block(block),
             ast::Stmt::IfStmt(if_stmt) => {
                 let then_completes = self.opt_stmt(if_stmt.then_branch());

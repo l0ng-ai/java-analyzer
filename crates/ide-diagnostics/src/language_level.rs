@@ -166,6 +166,11 @@ const RECORDS: Feature = Feature {
     en: "Records",
     since: Some(16),
 };
+const LOCAL_TYPE_DECLS: Feature = Feature {
+    zh: "方法里的 enum / interface 声明",
+    en: "Local enum and interface declarations",
+    since: Some(16),
+};
 const INSTANCEOF_PATTERNS: Feature = Feature {
     zh: "`instanceof` 的类型模式",
     en: "`instanceof` type patterns",
@@ -265,6 +270,10 @@ impl Checker<'_> {
             unused: false,
         });
     }
+
+    fn push(&mut self, diagnostic: Diagnostic) {
+        self.out.push(diagnostic);
+    }
 }
 
 fn first_token(node: &SyntaxNode) -> TextRange {
@@ -302,18 +311,55 @@ fn var_feature(class_ty: &SyntaxNode) -> Option<Feature> {
     }
 }
 
-/// 名字 `_` 的声明（变量、形参、模式变量）。
-fn is_underscore_decl(name: &SyntaxNode) -> bool {
-    name.text() == "_"
-        && name.parent().is_some_and(|p| {
+/// 名字 `_` 的声明位置是不是合法的无名变量 / 模式（JLS 6.1、14.4.2、14.20）：
+/// 局部变量、try 资源、lambda / catch / 增强 for 的形参、类型模式。
+/// 字段、记录组件、方法形参、类型名等都不行。
+fn is_unnamed_position(name: &SyntaxNode) -> bool {
+    let Some(parent) = name.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        SyntaxKind::VARIABLE_DECLARATOR => parent
+            .parent()
+            .is_some_and(|p| matches!(p.kind(), SyntaxKind::LOCAL_VAR_DECL | SyntaxKind::RESOURCE)),
+        SyntaxKind::PARAM => parent.parent().is_some_and(|owner| {
             matches!(
-                p.kind(),
-                SyntaxKind::VARIABLE_DECLARATOR
-                    | SyntaxKind::PARAM
-                    | SyntaxKind::TYPE_PATTERN
-                    | SyntaxKind::RESOURCE
-            )
-        })
+                owner.kind(),
+                SyntaxKind::LAMBDA_EXPR | SyntaxKind::CATCH_CLAUSE | SyntaxKind::FOREACH_STMT
+            ) || (owner.kind() == SyntaxKind::PARAM_LIST
+                && owner
+                    .parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::LAMBDA_EXPR))
+        }),
+        SyntaxKind::TYPE_PATTERN => true,
+        _ => false,
+    }
+}
+
+fn underscore_not_allowed(node: &SyntaxNode) -> Diagnostic {
+    Diagnostic {
+        range: node.text_range(),
+        message: base_db::trs!("此处不允许使用 `_`", "underscore not allowed here").to_owned(),
+        severity: Severity::Error,
+        code: DiagnosticCode::UnderscoreNotAllowed,
+        unused: false,
+    }
+}
+
+/// Java 14 之前 `yield` 只是普通标识符，switch 表达式之外没有 yield 语句：
+/// `yield(3);` 这样的语句其实是调用名为 `yield` 的方法，不按 yield 语句报语言级别。
+fn yield_is_identifier(stmt: &SyntaxNode, level: u32) -> bool {
+    level < 14 && !crate::switch_rules::in_switch_expr(stmt)
+}
+
+/// 类型声明在语句位置（局部声明），而不是类型体里的成员。
+fn is_local_type_decl(node: &SyntaxNode) -> bool {
+    !node.parent().is_some_and(|p| {
+        matches!(
+            p.kind(),
+            SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT
+        )
+    })
 }
 
 /// `case "a":` 这样的字符串标签；一个 switch 只在第一个上报。
@@ -484,7 +530,9 @@ pub(crate) fn feature_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
             SyntaxKind::GUARD => checker.check(GUARDS, first_token(&node)),
-            SyntaxKind::YIELD_STMT => checker.check(YIELD, first_token(&node)),
+            SyntaxKind::YIELD_STMT if !yield_is_identifier(&node, level.level) => {
+                checker.check(YIELD, first_token(&node));
+            }
             SyntaxKind::RECORD_DECL => {
                 let keyword = node
                     .children_with_tokens()
@@ -492,6 +540,29 @@ pub(crate) fn feature_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     .find(|t| t.text() == "record")
                     .map_or_else(|| first_token(&node), |t| t.text_range());
                 checker.check(RECORDS, keyword);
+            }
+            SyntaxKind::ENUM_DECL | SyntaxKind::INTERFACE_DECL if is_local_type_decl(&node) => {
+                let keyword = node
+                    .children_with_tokens()
+                    .filter_map(NodeOrToken::into_token)
+                    .find(|t| matches!(t.kind(), SyntaxKind::ENUM_KW | SyntaxKind::INTERFACE_KW))
+                    .map_or_else(|| first_token(&node), |t| t.text_range());
+                checker.check(LOCAL_TYPE_DECLS, keyword);
+            }
+            SyntaxKind::ANNOTATION_TYPE_DECL if is_local_type_decl(&node) => {
+                let range = token_of(&node, SyntaxKind::INTERFACE_KW)
+                    .map_or_else(|| first_token(&node), |t| t.text_range());
+                checker.push(Diagnostic {
+                    range,
+                    message: base_db::trs!(
+                        "此处不允许声明注解类型",
+                        "annotation interface declaration not allowed here"
+                    )
+                    .to_owned(),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::MisplacedDeclaration,
+                    unused: false,
+                });
             }
             SyntaxKind::INSTANCEOF_EXPR => {
                 for child in node.children() {
@@ -515,9 +586,17 @@ pub(crate) fn feature_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             SyntaxKind::RECORD_PATTERN => checker.check(RECORD_PATTERNS, node.text_range()),
             SyntaxKind::PERMITS_CLAUSE => checker.check(SEALED, first_token(&node)),
             SyntaxKind::UNNAMED_PATTERN => checker.check(UNNAMED, node.text_range()),
-            // `_` 作为名字：8 及以前是合法的标识符（javac 只警告），9 起是关键字，22 起是无名变量
-            SyntaxKind::NAME if level.level >= 9 && is_underscore_decl(&node) => {
-                checker.check(UNNAMED, node.text_range())
+            // `_` 作为名字：8 及以前是合法的标识符（javac 只警告），9 起是关键字，22 起是无名变量。
+            // 合法的无名位置之外（读、赋值目标、方法形参、类型名……）都报。
+            SyntaxKind::NAME if node.text() == "_" && level.level >= 9 => {
+                if is_unnamed_position(&node) {
+                    checker.check(UNNAMED, node.text_range());
+                } else {
+                    checker.push(underscore_not_allowed(&node));
+                }
+            }
+            SyntaxKind::NAME_REF if node.text() == "_" && level.level >= 9 => {
+                checker.push(underscore_not_allowed(&node));
             }
             SyntaxKind::BLOCK => {
                 if let Some(range) = statement_before_constructor_call(&node) {
