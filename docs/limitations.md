@@ -104,4 +104,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   anonymous classes, invokes methods only on threads stopped by a breakpoint, step or exception,
   and aborts calls after 5 seconds (on some JDKs, such as 11, a call stuck in a loop cannot be aborted). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections show their fields rather than a logical view; function
-  and data breakpoints are not supported.
+  and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
+  an exception event queued while a `continue` cancels its suspension is attributed by comparing
+  the thread's top frame with the event location; when that location cannot be compared (native
+  method, redefined class) the adapter may still stop at a later exception's location.
