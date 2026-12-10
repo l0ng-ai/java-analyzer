@@ -42,13 +42,15 @@ impl MaybeState {
     }
 }
 
-/// 一层 `break` / `continue` 的目标。
+/// 一层 `break` / `continue` / `yield` 的目标。
 struct JumpContext {
     label: Option<SmolStr>,
     /// 不带标签的 `break` 可以跳到这里（循环、`switch`）
     break_target: bool,
     /// 不带标签的 `continue` 可以跳到这里（循环）
     continue_target: bool,
+    /// `yield` 可以跳到这里（最内层的 `switch` 表达式）
+    yield_target: bool,
     /// 跳转时是否可能已经赋值
     breaks: Vec<bool>,
     continues: Vec<bool>,
@@ -60,6 +62,7 @@ impl JumpContext {
             label,
             break_target,
             continue_target,
+            yield_target: false,
             breaks: Vec::new(),
             continues: Vec::new(),
         }
@@ -217,7 +220,7 @@ impl<'a> MaybeAssigned<'a> {
             }
             SyntaxKind::YIELD_STMT => {
                 let state = self.expr_children(node, state);
-                if let Some(context) = self.contexts.iter_mut().rev().find(|c| c.break_target) {
+                if let Some(context) = self.contexts.iter_mut().rev().find(|c| c.yield_target) {
                     context.breaks.push(state.assigned);
                 }
                 MaybeState {
@@ -286,6 +289,8 @@ impl<'a> MaybeAssigned<'a> {
             SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR => self.mutating_unary(node, state),
             SyntaxKind::CONDITIONAL_EXPR => self.conditional(node, state),
             SyntaxKind::BINARY_EXPR => self.binary(node, state),
+            // switch 语句由 `stmt` 处理，switch 表达式出现在表达式位置
+            SyntaxKind::SWITCH_EXPR => self.switch(node, state),
             kind if ast::Stmt::can_cast(kind) => self.stmt(node, state),
             _ => self.expr_children(node, state),
         }
@@ -558,7 +563,9 @@ impl<'a> MaybeAssigned<'a> {
             return state;
         };
         let entry = state;
-        self.contexts.push(JumpContext::new(None, true, false));
+        let mut context = JumpContext::new(None, true, false);
+        context.yield_target = node.kind() == SyntaxKind::SWITCH_EXPR;
+        self.contexts.push(context);
         let cases: Vec<SyntaxNode> = block
             .children()
             .filter(|c| c.kind() == SyntaxKind::SWITCH_CASE)
@@ -577,7 +584,6 @@ impl<'a> MaybeAssigned<'a> {
         };
         let mut arrow_exit = fallthrough;
         let mut colon_exit = fallthrough;
-        let mut any_colon = false;
         for case in &cases {
             let arrow = ast::SwitchCase::cast(case.clone()).is_some_and(|c| c.is_arrow());
             let mut case_state = if !arrow && fallthrough.reachable {
@@ -598,13 +604,13 @@ impl<'a> MaybeAssigned<'a> {
                     assigned: false,
                 };
             } else {
-                any_colon = true;
                 fallthrough = case_state;
                 colon_exit = case_state;
             }
         }
         let context = self.contexts.pop().expect("switch context");
-        let mut exit = if any_colon { colon_exit } else { arrow_exit };
+        // 冒号形式与箭头形式的出口都算（合法的 switch 不会混用两种形式）
+        let mut exit = colon_exit.merge(arrow_exit);
         for assigned in context.breaks {
             exit = exit.merge(MaybeState::reachable(assigned));
         }

@@ -5329,6 +5329,157 @@ class Main {
         assert_eq!(uninit, ["a", "b", "c", "d", "a", "c"], "{diags:?}");
     }
 
+    /// switch 之后只有所有路径都赋值才算确定赋值：某个分支没赋值时要报。
+    #[test]
+    fn switch_paths_that_do_not_assign_are_reported() {
+        let diags = check(
+            r#"
+class Main {
+    void statement(int n) {
+        int x;
+        switch (n) { case 1: x = 1; break; case 2: break; default: x = 2; }
+        int y = x;
+    }
+
+    void expression(int n) {
+        int x;
+        int r = switch (n) { case 1 -> { x = 1; yield 0; } default -> 0; };
+        int y = x;
+    }
+
+    void arrowStatement(int n) {
+        int x;
+        switch (n) { case 1 -> x = 1; default -> { } }
+        int y = x;
+    }
+
+    void missingDefault(int n) {
+        int x;
+        switch (n) { case 1: x = 1; break; }
+        int y = x;
+    }
+
+    void blankFinal(int n) {
+        final int f;
+        switch (n) { case 1: f = 1; break; case 2: break; default: f = 2; }
+        System.out.println(f);
+    }
+
+    static class Ctor {
+        final int f;
+        Ctor(int n) {
+            switch (n) { case 1: f = 1; break; case 2: break; default: f = 2; }
+        }
+    }
+}
+"#,
+        );
+        let uninit: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UninitializedVariable | DiagnosticCode::UninitializedFinalField
+                )
+            })
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 构造器那条的范围是方法体的 `}`
+        assert_eq!(uninit, ["x", "x", "x", "x", "f", "}"], "{diags:?}");
+    }
+
+    /// 所有路径都赋值的 switch 不能误报：有 `default`、穷尽的 switch 表达式、贯穿、
+    /// 以及所有分支都跳走的情形。
+    #[test]
+    fn switch_paths_that_assign_everywhere_are_clean() {
+        let diags = check(
+            r#"
+class Main {
+    int statement(int n) {
+        int x;
+        switch (n) { case 1: x = 1; break; default: x = 2; }
+        return x;
+    }
+
+    int expression(int n) {
+        int x;
+        int r = switch (n) { case 1 -> { x = 1; yield 0; } default -> { x = 2; yield 1; } };
+        return x + r;
+    }
+
+    int fallthrough(int n) {
+        int x;
+        switch (n) { case 1: case 2: x = 1; break; default: x = 2; }
+        return x;
+    }
+
+    int fallthroughIntoDefault(int n) {
+        int x;
+        switch (n) { case 1: x = 1; default: x = 2; }
+        return x;
+    }
+
+    int returningCases(int n) {
+        int x;
+        switch (n) { case 1: x = 1; return x; default: throw new RuntimeException(); }
+    }
+
+    static class Ctor {
+        final int f;
+        Ctor(int n) {
+            switch (n) { case 1: f = 1; break; default: f = 2; }
+        }
+    }
+}
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UninitializedVariable | DiagnosticCode::UninitializedFinalField
+                )
+            })
+            .collect();
+        assert!(relevant.is_empty(), "{diags:?}");
+    }
+
+    /// blank final 的重复赋值按所有路径的并集判断：只要有一条路径赋值过，再赋值就报。
+    #[test]
+    fn repeated_assignment_to_blank_finals_after_switch() {
+        let diags = check(
+            r#"
+class Main {
+    void somePathAssigns(int n) {
+        final int f;
+        switch (n) { case 1: f = 1; break; case 2: break; default: f = 2; }
+        f = 3;
+    }
+
+    void noPathAssigns(int n) {
+        final int f;
+        switch (n) { case 1: break; default: break; }
+        f = 1;
+        System.out.println(f);
+    }
+
+    void arrowSomePathAssigns(int n) {
+        final int f;
+        int r = switch (n) { case 1 -> { f = 1; yield 0; } default -> 0; };
+        f = 2;
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["f", "f"], "{diags:?}");
+    }
+
     #[test]
     fn reports_unhandled_checked_exceptions() {
         let diags = check(
