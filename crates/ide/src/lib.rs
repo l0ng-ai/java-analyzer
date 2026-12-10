@@ -1058,6 +1058,11 @@ impl Analysis {
         self.with_db(|db| library::library_class_info(db, binary_name, container))
     }
 
+    /// 磁盘路径对应的类路径容器下标（`archive` 参数选中的 jar）。
+    pub fn container_index(&self, path: &std::path::Path) -> Cancellable<Option<u32>> {
+        self.with_db(|db| workspace(db).class_path(db).container_index(path))
+    }
+
     /// 没有源码时，按 class 文件的签名生成一份只读的 Java 桩代码。
     /// `decompile` 为真时方法体从字节码反编译，否则只有签名。
     pub fn class_stub(

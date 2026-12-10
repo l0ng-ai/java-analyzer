@@ -774,9 +774,11 @@ impl Session {
         let mut stop: Option<Stop> = None;
         let mut hold = false;
         let mut continue_step: Option<ActiveStep> = None;
-        // 换掉的过滤器请求或选项请求发出的异常事件：(线程, 异常对象, 是否被捕获, 命中的断点)；
+        // 补停的异常事件已经过期、它的挂起属于之后的事件：不恢复，留给那个事件
+        let mut stale = false;
+        // 换掉的过滤器请求或选项请求发出的异常事件：(线程, 异常对象, 是否被捕获, 命中的断点, 抛出位置)；
         // 过滤器的优先，不看事件在事件集里的顺序
-        let mut retired: Option<(u64, u64, bool, Vec<i64>)> = None;
+        let mut retired: Option<(u64, u64, bool, Vec<i64>, Location)> = None;
         let merge = |stop: &mut Option<Stop>, new: Stop| {
             if stop.as_ref().is_none_or(|s| new.priority() > s.priority()) {
                 *stop = Some(new);
@@ -864,7 +866,7 @@ impl Session {
                                 // 重新安装的单步是从被过滤的方法里开始的，返回发起单步的那一行算新位置；
                                 // 用户的那次单步不会停在这里，接着走
                                 continue_step = Some(active);
-                            } else {
+                            } else if step_suspension_readable(vm, *thread) {
                                 merge(
                                     &mut stop,
                                     Stop {
@@ -875,6 +877,12 @@ impl Session {
                                         hit_breakpoints: Vec::new(),
                                     },
                                 );
+                            } else {
+                                // 事件送到时线程已经结束、或者已经被继续运行：它的挂起不在了，
+                                // 报停止只会让客户端读不到调用栈（INVALID_THREAD / THREAD_NOT_SUSPENDED）。
+                                // 丢掉这次单步，别让请求留着再报一次
+                                tracing::debug!("单步事件的线程已经不在挂起状态，忽略这次停止");
+                                self.clear_step_request();
                             }
                         }
                     }
@@ -882,9 +890,9 @@ impl Session {
                 Event::Exception {
                     request,
                     thread,
+                    location,
                     exception,
                     catch_location,
-                    ..
                 } => {
                     let caught = catch_location.is_some();
                     if !self.owns_exception_request(*request) {
@@ -892,12 +900,12 @@ impl Session {
                         if !filter_chosen && self.retired_filter_matches(*request, caught) {
                             retired = exception
                                 .object_id()
-                                .map(|id| (*thread, id, caught, Vec::new()));
+                                .map(|id| (*thread, id, caught, Vec::new(), *location));
                         } else if retired.is_none() {
                             if let Some(hit) = self.retired_option_hit(*request) {
                                 retired = exception
                                     .object_id()
-                                    .map(|id| (*thread, id, caught, vec![hit]));
+                                    .map(|id| (*thread, id, caught, vec![hit], *location));
                             }
                         }
                         continue;
@@ -923,10 +931,22 @@ impl Session {
             && self.suspends == 0
             && !vm.connection().is_closed()
         {
-            if let Some((thread, id, caught, hit_breakpoints)) = retired {
+            if let Some((thread, id, caught, hit_breakpoints, location)) = retired {
                 // 客户端可能已经让 JVM 继续运行，这个事件的挂起已被抵掉：线程没挂起就不停
-                if vm.thread_suspend_count(thread).is_ok_and(|count| count > 0) {
-                    stop = self.exception_stop(vm, thread, id, caught, hit_breakpoints, true);
+                let count = vm.thread_suspend_count(thread).ok();
+                let owner = if count.is_some_and(|count| count > 0) {
+                    top_frame_owner(vm, thread, &location)
+                } else {
+                    SuspensionOwner::Unknown
+                };
+                match retired_stop(count, owner) {
+                    RetiredStop::Stop => {
+                        stop = self.exception_stop(vm, thread, id, caught, hit_breakpoints, true);
+                    }
+                    // 栈顶已经不在这个事件的抛出位置：挂起属于之后的事件（比如下一个异常），
+                    // 不替它报停止；也不恢复，恢复会抵掉那个事件的挂起
+                    RetiredStop::Leave => stale = true,
+                    RetiredStop::Resume => {}
                 }
             }
         }
@@ -957,6 +977,7 @@ impl Session {
                         self.step_request = Some(step);
                     } else if !vm.connection().is_closed()
                         && !jdwp::is_error(&err, jdwp::error_code::VM_DEAD)
+                        && step_suspension_readable(vm, thread)
                     {
                         stop = Some(Stop {
                             reason: "step",
@@ -975,7 +996,7 @@ impl Session {
                 self.suspends += 1;
             }
             self.report_stop(stop);
-        } else if !hold {
+        } else if !hold && !stale {
             let result = match set.suspend_policy {
                 suspend_policy::ALL => vm.resume(),
                 suspend_policy::EVENT_THREAD => match set.events.iter().find_map(Event::thread) {
@@ -1369,6 +1390,74 @@ fn is_synthetic_method(vm: &Vm, location: &Location) -> bool {
         .is_some_and(|method| method.is_synthetic())
 }
 
+/// 单步事件对应的挂起是否还在：线程已经结束或已经被继续运行时它的栈读不出来，这时报
+/// `stopped` 只会让客户端拿到一个读不到调用栈的停点（INVALID_THREAD / THREAD_NOT_SUSPENDED）。
+fn step_suspension_readable(vm: &Vm, thread: u64) -> bool {
+    vm.thread_suspend_count(thread).is_ok_and(|count| count > 0)
+        && vm
+            .frames(thread, 0, 1)
+            .is_ok_and(|frames| !frames.is_empty())
+}
+
+/// 补停的异常事件：线程当前的挂起属于谁。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuspensionOwner {
+    /// 栈顶就在事件抛出异常的位置
+    Event,
+    /// 栈顶已经不在那里：挂起属于之后的事件
+    Other,
+    /// 读不到栈顶、或者位置没法比较（原生方法、热替换之后的旧方法）
+    Unknown,
+}
+
+/// 按栈顶位置判断挂起是不是 `event` 的。没法比较时返回 `Unknown`：宁可多停一次，
+/// 也不能把别的事件的挂起当成过期事件恢复掉。
+fn suspension_owner(event: &Location, top: Option<&Location>) -> SuspensionOwner {
+    let Some(top) = top else {
+        return SuspensionOwner::Unknown;
+    };
+    // 原生方法的栈顶下标是 -1；类被热替换后，旧方法的 ID 是 0
+    if top.method == 0 || top.index == u64::MAX {
+        return SuspensionOwner::Unknown;
+    }
+    if (top.class, top.method, top.index) == (event.class, event.method, event.index) {
+        SuspensionOwner::Event
+    } else {
+        SuspensionOwner::Other
+    }
+}
+
+fn top_frame_owner(vm: &Vm, thread: u64, event: &Location) -> SuspensionOwner {
+    match vm.frames(thread, 0, 1) {
+        Ok(frames) => suspension_owner(event, frames.first().map(|(_, location)| location)),
+        Err(_) => SuspensionOwner::Unknown,
+    }
+}
+
+/// 补停的异常事件该怎么处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetiredStop {
+    /// 停下，按这个事件报异常
+    Stop,
+    /// 不报停止，也不恢复：挂起属于之后的事件
+    Leave,
+    /// 不报停止，照常恢复
+    Resume,
+}
+
+fn retired_stop(suspend_count: Option<i32>, owner: SuspensionOwner) -> RetiredStop {
+    match suspend_count {
+        Some(count) if count > 0 => match owner {
+            // 栈顶对不上：别报，也别恢复别的事件的挂起
+            SuspensionOwner::Other => RetiredStop::Leave,
+            // 位置一致，或者没法比较（原生方法、热替换后的类）：照旧停下
+            SuspensionOwner::Event | SuspensionOwner::Unknown => RetiredStop::Stop,
+        },
+        // 线程没挂起（事件的挂起已经被 continue 抵掉）或者已经结束：照旧恢复
+        _ => RetiredStop::Resume,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1404,5 +1493,77 @@ mod tests {
             })
         );
         assert_eq!(modifiers.last(), Some(&Modifier::Count(1)));
+    }
+
+    #[test]
+    fn suspension_owner_compares_the_event_location() {
+        let event = Location {
+            type_tag: 1,
+            class: 7,
+            method: 11,
+            index: 42,
+        };
+        let at = |class, method, index| Location {
+            type_tag: 1,
+            class,
+            method,
+            index,
+        };
+        assert_eq!(
+            suspension_owner(&event, Some(&at(7, 11, 42))),
+            SuspensionOwner::Event
+        );
+        // 同一方法里又抛了一个：位置不同
+        assert_eq!(
+            suspension_owner(&event, Some(&at(7, 11, 43))),
+            SuspensionOwner::Other
+        );
+        // 另一个方法
+        assert_eq!(
+            suspension_owner(&event, Some(&at(7, 12, 42))),
+            SuspensionOwner::Other
+        );
+        assert_eq!(
+            suspension_owner(&event, Some(&at(8, 11, 42))),
+            SuspensionOwner::Other
+        );
+        // 原生方法的栈顶下标是 -1
+        assert_eq!(
+            suspension_owner(&event, Some(&at(7, 11, u64::MAX))),
+            SuspensionOwner::Unknown
+        );
+        // 热替换之后旧方法的 ID 是 0
+        assert_eq!(
+            suspension_owner(&event, Some(&at(7, 0, 42))),
+            SuspensionOwner::Unknown
+        );
+        assert_eq!(suspension_owner(&event, None), SuspensionOwner::Unknown);
+    }
+
+    #[test]
+    fn retired_stop_leaves_a_later_events_suspension_alone() {
+        // 挂起属于之后的事件：不报停止，也不恢复
+        assert_eq!(
+            retired_stop(Some(1), SuspensionOwner::Other),
+            RetiredStop::Leave
+        );
+        // 位置一致或者没法比较：照旧停下
+        assert_eq!(
+            retired_stop(Some(1), SuspensionOwner::Event),
+            RetiredStop::Stop
+        );
+        assert_eq!(
+            retired_stop(Some(1), SuspensionOwner::Unknown),
+            RetiredStop::Stop
+        );
+        // 线程没挂起或读不到挂起数：照旧恢复
+        assert_eq!(
+            retired_stop(Some(0), SuspensionOwner::Other),
+            RetiredStop::Resume
+        );
+        assert_eq!(
+            retired_stop(None, SuspensionOwner::Event),
+            RetiredStop::Resume
+        );
     }
 }

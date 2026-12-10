@@ -7,8 +7,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   every type involved is known, never through raw types, `var`, implicitly typed lambda parameters
   without a target, members inherited through a raw supertype or unsolved inference variables.
   `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters, generic
-  array creation and varargs declarations. Module visibility is checked only for imports in main
-  sources of modules with a `module-info.java`, not against automatic modules. Blank `final`
+  array creation and varargs declarations. Module visibility is checked for imports (including
+  `import module`) and type references in main sources of modules with a `module-info.java`, not
+  against automatic modules; a method reference's target interface is not checked, only a
+  lambda's. Blank `final`
   fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
   `extends`, an interface in a class's `extends`, extending an enum or a final class), but
@@ -17,7 +19,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   check reports only when that interface resolves from the JDK; with no resolvable JDK nothing is
   reported.
 - **Generic inference**: type parameters that cannot be inferred stay unknown (no error, but some
-  completions may be missing).
+  completions may be missing). A lambda or method reference argument that only an unbound type
+  variable without a functional-interface bound could accept is reported (`List.of(() -> {})`);
+  when the target type or another argument may still determine it, nothing is reported.
 - **Duplicate top-level classes** are compared per compile context: the same module and the same
   kind of source root (main vs test / generated) count as one javac invocation, and files outside
   any known source root count as one context together. Generated sources are leniently grouped
@@ -104,4 +108,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   anonymous classes, invokes methods only on threads stopped by a breakpoint, step or exception,
   and aborts calls after 5 seconds (on some JDKs, such as 11, a call stuck in a loop cannot be aborted). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections show their fields rather than a logical view; function
-  and data breakpoints are not supported.
+  and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
+  an exception event queued while a `continue` cancels its suspension is attributed by comparing
+  the thread's top frame with the event location; when that location cannot be compared (native
+  method, redefined class) the adapter may still stop at a later exception's location.

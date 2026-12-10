@@ -1625,6 +1625,150 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 子模块的 `<parent>` 没写 `relativePath`，默认的 `../pom.xml` 不存在：到同级目录里找坐标和
+    /// parent 一致、`<modules>` 列出了这个模块的聚合 POM，按它聚合的其他模块补根。
+    #[test]
+    fn single_module_root_finds_aggregating_parent_in_a_sibling_directory() {
+        let dir = std::env::temp_dir().join(format!("ja-sibling-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let parent =
+            "<parent><groupId>legacy-parent</groupId><artifactId>platform-parent</artifactId>\
+             <version>1.0.0</version></parent>";
+        write(
+            "parent/pom.xml",
+            "<project><groupId>legacy-parent</groupId><artifactId>platform-parent</artifactId>\
+             <version>1.0.0</version><packaging>pom</packaging>\
+             <modules><module>../app</module><module>../common</module></modules></project>",
+        );
+        // 坐标相同但版本不同的聚合 POM 不是它的 parent
+        write(
+            "old-parent/pom.xml",
+            "<project><groupId>legacy-parent</groupId><artifactId>platform-parent</artifactId>\
+             <version>0.9.0</version><packaging>pom</packaging>\
+             <modules><module>../app</module><module>../stale</module></modules></project>",
+        );
+        write(
+            "app/pom.xml",
+            &format!(
+                "<project>{parent}<groupId>com.example.app</groupId><artifactId>app</artifactId>\
+                 <dependencies><dependency><groupId>com.example.common</groupId>\
+                 <artifactId>common</artifactId><version>1.0.0</version></dependency></dependencies>\
+                 </project>"
+            ),
+        );
+        write(
+            "common/pom.xml",
+            &format!(
+                "<project>{parent}<groupId>com.example.common</groupId>\
+                 <artifactId>common</artifactId></project>"
+            ),
+        );
+        write(
+            "stale/pom.xml",
+            &format!(
+                "<project>{parent}<groupId>com.example.stale</groupId>\
+                 <artifactId>stale</artifactId></project>"
+            ),
+        );
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+        let loaded = load_projects(&[dir.join("app")], &options);
+        let mut names: Vec<String> = loaded
+            .graph
+            .modules
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["app", "common"]);
+        assert_eq!(module_deps(&loaded.graph, "app"), ["common"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没有本地聚合 POM 时的同级扫描只针对平铺的叶模块：打开的工程或候选目录自己是多模块工程的、
+    /// parent 写了 `<relativePath/>` 的，都不按共享的 parent 坐标把邻居拉进来。
+    #[test]
+    fn independent_projects_sharing_a_corporate_parent_are_not_siblings() {
+        let dir = std::env::temp_dir().join(format!("ja-corp-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: String| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let parent = "<parent><groupId>com.corp</groupId><artifactId>corp-parent</artifactId>\
+                      <version>1.0.0</version></parent>";
+        let service = |name: &str| {
+            format!(
+                "<project>{parent}<groupId>com.corp</groupId><artifactId>{name}</artifactId>\
+                 <version>2.0.0</version><packaging>pom</packaging><modules>\
+                 <module>{name}-api</module><module>{name}-core</module></modules></project>"
+            )
+        };
+        let module = |service: &str, name: &str| {
+            format!(
+                "<project><parent><groupId>com.corp</groupId><artifactId>{service}</artifactId>\
+                 <version>2.0.0</version></parent><artifactId>{name}</artifactId></project>"
+            )
+        };
+        for name in ["service-a", "service-b"] {
+            write(&format!("ws/{name}/pom.xml"), service(name));
+            for suffix in ["api", "core"] {
+                write(
+                    &format!("ws/{name}/{name}-{suffix}/pom.xml"),
+                    module(name, &format!("{name}-{suffix}")),
+                );
+            }
+        }
+        // 叶模块旁边的多模块工程也不是它的兄弟
+        let leaf = |name: &str| {
+            format!(
+                "<project>{parent}<groupId>com.corp</groupId><artifactId>{name}</artifactId></project>"
+            )
+        };
+        write("ws/tool/pom.xml", leaf("tool"));
+        // `<relativePath/>`：parent 从仓库取，不扫同级目录
+        let detached = |name: &str| {
+            format!(
+                "<project><parent><groupId>com.corp</groupId><artifactId>corp-parent</artifactId>\
+                 <version>1.0.0</version><relativePath/></parent><groupId>com.corp</groupId>\
+                 <artifactId>{name}</artifactId></project>"
+            )
+        };
+        write("detached/one/pom.xml", detached("one"));
+        write("detached/two/pom.xml", detached("two"));
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+        let names = |root: &str| {
+            let mut names: Vec<String> = load_projects(&[dir.join(root)], &options)
+                .graph
+                .modules
+                .iter()
+                .map(|m| m.name.clone())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names("ws/service-a"),
+            ["service-a", "service-a-api", "service-a-core"]
+        );
+        assert_eq!(names("ws/tool"), ["tool"]);
+        assert_eq!(names("detached/one"), ["one"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn discovers_nested_build_roots_without_reimporting_reactor_modules() {
         let dir = std::env::temp_dir().join(format!("ja-nested-roots-{}", std::process::id()));

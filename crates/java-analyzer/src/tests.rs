@@ -2229,6 +2229,80 @@ classpath = [\"../lib/external-1.jar\"]
     client.shutdown();
 }
 
+/// `classFile` 的 `archive` 指定了某个 jar 时，从那个 jar 里读类，而不是类路径上第一个同名的 jar（#172）。
+#[test]
+fn class_file_with_jar_archive_opens_that_jars_copy() {
+    let config = "\
+[[module]]
+name = \"aaa\"
+root = \"aaa\"
+sources = [\"src\"]
+classpath = [\"../lib/provider-1.jar\"]
+
+[[module]]
+name = \"app\"
+root = \"app\"
+sources = [\"src\"]
+classpath = [\"../lib/external-1.jar\"]
+";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("aaa/src/use/UseA.java", "package use;\nclass UseA {}\n"),
+        ("app/src/use/UseB.java", "package use;\nclass UseB {}\n"),
+    ]);
+    for (name, desc, src) in [
+        (
+            "provider-1",
+            "()I",
+            "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n",
+        ),
+        (
+            "external-1",
+            "()J",
+            "package api;\npublic class Same {\n    public static long id() { return 2L; }\n}\n",
+        ),
+    ] {
+        write_jar(
+            &project.path(&format!("lib/{name}.jar")),
+            &[(
+                "api/Same.class",
+                class_bytes_with_static_method("api/Same", "id", desc),
+            )],
+        );
+        write_jar(
+            &project.path(&format!("lib/{name}-sources.jar")),
+            &[("api/Same.java", src.as_bytes().to_vec())],
+        );
+    }
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let resp = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "archive": project.url("lib/external-1.jar"), "entry": "api/Same.class" }),
+    );
+    let uri = Url::parse(resp["uri"].as_str().unwrap_or_else(|| panic!("{resp}"))).unwrap();
+    let text = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": uri }));
+    client.shutdown();
+    assert!(
+        text.contains("long id()"),
+        "expected external-1 sources, got:\n{text}\norigin: {origin}"
+    );
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("lib/external-1-sources.jar")),
+        "{origin}"
+    );
+    assert_eq!(
+        origin["binaryArchive"],
+        json!(project.url("lib/external-1.jar")),
+        "{origin}"
+    );
+}
+
 /// 悬停的最后一行是定义所在的库：有坐标时是坐标，没有时是 jar 的文件名。两个 jar 里有同名类时
 /// 是各自模块用的那一个，打开的库源码文件里也一样。
 #[test]

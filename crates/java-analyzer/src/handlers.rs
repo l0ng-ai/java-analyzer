@@ -1665,7 +1665,7 @@ pub fn source_origin(
         return Ok(None);
     };
     // 类路径里的 `../lib/x.jar` 之类按字面规整，客户端才能和自己的库列表比对；不解开符号链接
-    let url = |path: &std::path::Path| proto::path_to_url(&lexically_normal(path));
+    let url = |path: &std::path::Path| proto::path_to_url(&classfile::lexically_normal(path));
     Ok(Some(lsp_ext::SourceOriginResult {
         archive: url(&origin.archive)?,
         entry: origin.entry,
@@ -1674,29 +1674,16 @@ pub fn source_origin(
     }))
 }
 
-/// 去掉路径里的 `.` 和 `..`（只按字面）。
-fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 pub fn class_file(
     snap: Snapshot,
     params: lsp_ext::ClassFileParams,
 ) -> anyhow::Result<Option<lsp_ext::ClassFileResult>> {
     let archive = params.archive.as_deref().map(archive_path).transpose()?;
+    // `archive` 明确指定的 jar：同名类以它为准，而不是类路径上第一个同名的 jar（#172）
+    let container = match archive.as_deref() {
+        Some(archive) => snap.analysis.container_index(archive)?,
+        None => None,
+    };
     // `archive` 本身就是一个 class 文件：类名从文件里读
     let class_file_archive = archive
         .as_deref()
@@ -1740,14 +1727,14 @@ pub fn class_file(
     let materialized = snap.libraries.materialize(
         &snap.analysis,
         &binary_name,
-        None,
+        container,
         snap.config.user.decompiler.unwrap_or(true),
     )?;
     if let Some(path) = materialized {
         // 没有源码包的库类：和跳转定义一样，后台去下载 sources jar，下载好后就地换掉桩文件
         if snap.config.user.download_sources.unwrap_or(true) {
             snap.libraries
-                .want_sources(&snap.analysis, &binary_name, None)?;
+                .want_sources(&snap.analysis, &binary_name, container)?;
         }
         return Ok(Some(lsp_ext::ClassFileResult {
             uri: proto::path_to_url(&path)?,

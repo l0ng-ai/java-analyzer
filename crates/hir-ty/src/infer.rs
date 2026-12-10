@@ -333,6 +333,15 @@ pub enum InferDiagnosticKind {
         expected: String,
         found: String,
     },
+    /// 函数式接口的抽象方法自己是泛型方法：不能作为 lambda / 方法引用的目标（JLS §15.27.3）
+    GenericFunctionalMethod {
+        target: String,
+        method: String,
+    },
+    /// 交叉类型里同一个接口出现了不止一次（JLS §5.5.1）
+    RepeatedInterface {
+        name: String,
+    },
     /// 在基本类型或 void 的值上访问成员（`x.foo()`、`voidCall().toString()`）
     PrimitiveDereference {
         ty: String,
@@ -394,6 +403,29 @@ pub enum InferDiagnosticKind {
     /// `T.class`：在类型变量上取类字面量（JLS 15.8.2 要求是可具体化的类型）
     ClassLiteralTypeVariable {
         ty: String,
+    },
+    /// 方法引用的两个候选同样适用，谁也不比谁更具体（`Character::toString`：静态的
+    /// `toString(char)` 和实例的 `toString()`）
+    AmbiguousMethodRef {
+        name: Name,
+        /// 两个候选，形如 `Character.toString(char)`
+        first: String,
+        second: String,
+    },
+    /// 绑定查找（`expr::m`、`super::m`）引用静态方法：静态方法没有接收者（JLS 15.13.1）
+    StaticMethodInBoundLookup {
+        name: Name,
+        method: String,
+    },
+    /// 方法引用指向当前代码访问不到的成员
+    InaccessibleMethodRef {
+        name: Name,
+        class: String,
+    },
+    /// 泛型方法调用的类型参数只能由 lambda / 方法引用的形参类型推断，又没有函数式接口上界
+    CannotInferTypeVars {
+        name: Name,
+        vars: String,
     },
 }
 
@@ -718,6 +750,9 @@ pub(crate) struct InferCtx<'a> {
     frame_scope_base: Vec<usize>,
     /// 下一次重载决议失败时可以报"实参不匹配"的方法名（由调用方在确认候选完整之后设置）
     pub(crate) report_inapplicable: Option<Name>,
+    /// 下一次重载决议失败时可以报"实参不匹配"的方法名：比 [`Self::report_inapplicable`]
+    /// 宽松，Lombok 注解不影响（选中的是 Lombok 生成的方法时另外跳过）
+    pub(crate) report_argument_mismatch: Option<Name>,
     /// 下一次 `finish_call` 的构造器候选里访问得到的那些（由 `infer_constructor_call` 设置）
     pub(crate) accessible_ctors: Option<Vec<crate::members::MethodCandidate>>,
     /// 当前函数体（方法或 lambda）里各 `return` 的类型
@@ -726,8 +761,12 @@ pub(crate) struct InferCtx<'a> {
     ret_expected: Vec<Option<Ty>>,
     /// 当前 switch 表达式各分支的结果
     yield_tys: Vec<Vec<ResultTy>>,
-    /// 是否抑制"无法解析"类诊断（没有 JDK、文件用了 Lombok 等会凭空生成成员的工具）
+    /// 是否抑制"无法解析"类诊断（没有 JDK 时什么都解析不了）。Lombok 不再按文件整体抑制：
+    /// 成员查找看接收者所属的类是否带 Lombok 注解（见 `hierarchy_is_reliable`）。
     suppress_unresolved: bool,
+    /// 当前类或外层类带了 Lombok 的 `@ExtensionMethod`：它给任意接收者类型加方法，
+    /// 成员查找不完整。
+    extension_methods: bool,
     /// 没有 JDK：连不带限定的简单名也不报"无法解析"（见 `can_report_unqualified`）
     no_jdk: bool,
     /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字，以及在体里的最早声明位置：
@@ -776,7 +815,6 @@ impl<'a> InferCtx<'a> {
         };
         let no_jdk = Ty::object(db).is_unknown();
         let file_scope = file_scope(db, source.file);
-        let generated_members = file_scope.imports_lombok();
         InferCtx {
             db,
             source,
@@ -791,11 +829,17 @@ impl<'a> InferCtx<'a> {
             scopes: vec![FxHashMap::default()],
             frame_scope_base: vec![0],
             report_inapplicable: None,
+            report_argument_mismatch: None,
             accessible_ctors: None,
             return_tys: Vec::new(),
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
-            suppress_unresolved: no_jdk || generated_members,
+            suppress_unresolved: no_jdk,
+            extension_methods: expr::class_or_outer_has_lombok_annotation(
+                db,
+                class,
+                Some("ExtensionMethod"),
+            ),
             no_jdk,
             local_type_names: FxHashMap::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),

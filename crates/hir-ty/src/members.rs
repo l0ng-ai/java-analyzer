@@ -333,6 +333,28 @@ const OBJECT_METHODS: &[(&str, usize)] = &[("equals", 1), ("hashCode", 0), ("toS
 pub fn functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
     let class = ty.as_class()?;
     let id = functional_method_id(db, base_db::workspace(db), class)?;
+    Some(functional_candidate(db, ty, id))
+}
+
+/// 函数式接口的抽象方法是泛型方法时返回它：这样的接口不能作为 lambda / 方法引用的目标
+/// （JLS §15.27.3），诊断里要点出是哪个方法。
+pub fn generic_functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
+    let class = ty.as_class()?;
+    let id = generic_functional_method_id(db, base_db::workspace(db), class)?;
+    Some(functional_candidate(db, ty, id))
+}
+
+/// 在 `ty` 的父类型链上找到声明 `id` 的那个接口，代入类型实参。
+fn functional_candidate(db: &dyn Db, ty: &Ty, id: MethodId) -> MethodCandidate {
+    let class = match ty {
+        Ty::Class(class, _) => *class,
+        _ => {
+            return MethodCandidate {
+                id,
+                subst: Subst::empty(),
+            }
+        }
+    };
     // 声明它的接口在 `ty` 的父类型里的样子给出类型实参
     let args: Option<std::sync::Arc<[Ty]>> = match ty {
         Ty::Class(_, args) if id.class == class => Some(args.clone()),
@@ -342,10 +364,10 @@ pub fn functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
         }),
     };
     let args = args.as_deref().unwrap_or(&[]);
-    Some(MethodCandidate {
+    MethodCandidate {
         id,
         subst: Subst::for_class(db, id.class, args),
-    })
+    }
 }
 
 /// 比较签名时把方法自己的类型参数换成与具体方法无关的占位：不同接口里声明的
@@ -393,10 +415,28 @@ fn canonical_params(params: &[Ty], method: MethodId, class: ClassId) -> Vec<Ty> 
 }
 
 /// 接口（按类判断，和类型实参无关）的那个唯一的抽象方法。
+/// 接口（按类判断，和类型实参无关）的那个唯一的抽象方法。抽象方法自己是泛型方法时不是
+/// 合法的函数式接口描述符。
 ///
 /// 按类缓存，并且只看各个接口的签名：用到 lambda 的体依赖它，而不是接口和它的父接口的全部签名。
 #[salsa::tracked]
 fn functional_method_id(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) -> Option<MethodId> {
+    // 泛型抽象方法也返回：形参类型还要用它来“绑定”，是否合法由调用处的诊断判断
+    single_abstract_method(db, class)
+}
+
+/// 唯一抽象方法是泛型方法时返回它（诊断用）。
+#[salsa::tracked]
+fn generic_functional_method_id(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    class: ClassId,
+) -> Option<MethodId> {
+    let id = single_abstract_method(db, class)?;
+    (method_sig(db, id).n_type_params != 0).then_some(id)
+}
+
+fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
     let data = class_data(db, class)?;
     if data.kind != ClassKind::Interface {
         return None;
