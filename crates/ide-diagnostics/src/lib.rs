@@ -99,6 +99,8 @@ pub enum DiagnosticCode {
     TypeMismatch,
     ArgumentMismatch,
     AmbiguousCall,
+    /// 两条按需静态导入带进不同的同名成员
+    AmbiguousImport,
     TypeArgOutOfBounds,
     BadOperand,
     DuplicateVariable,
@@ -281,6 +283,7 @@ impl DiagnosticCode {
             DiagnosticCode::TypeMismatch => "type-mismatch",
             DiagnosticCode::ArgumentMismatch => "argument-mismatch",
             DiagnosticCode::AmbiguousCall => "ambiguous-call",
+            DiagnosticCode::AmbiguousImport => "ambiguous-import",
             DiagnosticCode::TypeArgOutOfBounds => "type-arg-out-of-bounds",
             DiagnosticCode::BadOperand => "bad-operand",
             DiagnosticCode::DuplicateVariable => "duplicate-variable",
@@ -629,6 +632,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 InferDiagnosticKind::InvalidMethodRef { reason } => (
                     base_db::tr!("方法引用不合法：{reason}", "Invalid method reference: {reason}"),
                     DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::AmbiguousImport { name } => (
+                    base_db::tr!(
+                        "引用 {name} 有歧义",
+                        "reference to {name} is ambiguous"
+                    ),
+                    DiagnosticCode::AmbiguousImport,
                 ),
                 InferDiagnosticKind::LambdaArity {
                     target,
@@ -6887,6 +6897,86 @@ class Duplicate { Item item; Object value; java.lang.String text; }
                     name.to_owned(),
                 )
             }),
+            "{errors:#?}"
+        );
+    }
+
+    /// 两条按需静态导入带进不同的同名成员时 javac 报
+    /// `reference to MIN_VALUE is ambiguous`（JLS §6.5.5.1、§7.5.4）；单个按需导入、
+    /// 显式单成员导入、只在一处存在的名字和从共同父类型继承的同一声明都不报。
+    #[test]
+    fn ambiguous_static_import_on_demand() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lib/Integer.java
+package lib;
+public class Integer {
+    public static final int MIN_VALUE = -2147483648;
+    public static final int MAX_VALUE = 2147483647;
+    public static class Entry {}
+    public static int pick() { return 1; }
+}
+//- /lib/Byte.java
+package lib;
+public class Byte {
+    public static final int MIN_VALUE = -128;
+    public static class Entry {}
+    public static int pick() { return 2; }
+}
+//- /lib/Common.java
+package lib;
+public interface Common { int SHARED = 1; }
+//- /lib/A.java
+package lib;
+public interface A extends Common {}
+//- /lib/B.java
+package lib;
+public interface B extends Common {}
+//- /app/Ambiguous.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+class Ambiguous { int x = MIN_VALUE; }
+//- /app/Single.java
+package app;
+import static lib.Integer.*;
+class Single { int x = MIN_VALUE; }
+//- /app/Explicit.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+import static lib.Byte.MIN_VALUE;
+class Explicit { int x = MIN_VALUE; }
+//- /app/OneOnly.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+class OneOnly { int x = MAX_VALUE; }
+//- /app/Inherited.java
+package app;
+import static lib.A.*;
+import static lib.B.*;
+class Inherited { int x = SHARED; }
+//- /app/MethodAmbiguous.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+class MethodAmbiguous { int x = pick(); }
+//- /app/TypeAmbiguous.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+class TypeAmbiguous { Entry e; }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                ("Ambiguous", DiagnosticCode::AmbiguousImport, "MIN_VALUE"),
+                ("MethodAmbiguous", DiagnosticCode::AmbiguousCall, "pick"),
+                ("TypeAmbiguous", DiagnosticCode::UnresolvedType, "Entry"),
+            ]
+            .map(|(class, code, name)| { (format!("/app/{class}.java"), code, name.to_owned()) }),
             "{errors:#?}"
         );
     }

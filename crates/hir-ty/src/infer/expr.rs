@@ -988,15 +988,6 @@ impl InferCtx<'_> {
         hir_def::outer_class(self.db, class)
     }
 
-    /// 可能通过 static import 提供名为 `name` 的静态成员的类。
-    /// 单个成员的 static import 遮蔽按需的（JLS §6.4.1），所以排在前面。
-    fn static_import_classes(&self, name: &str) -> Vec<ClassId> {
-        self.static_import_classes_with_kind(name)
-            .into_iter()
-            .map(|(class, _)| class)
-            .collect()
-    }
-
     /// 可能带进静态成员 `name` 的类，以及是否来自按需导入（单个导入在前）。
     fn static_import_classes_with_kind(&self, name: &str) -> Vec<(ClassId, bool)> {
         let mut imports: Vec<_> = self.file_scope.static_imports().collect();
@@ -1059,21 +1050,51 @@ impl InferCtx<'_> {
             }
         }
 
-        // 外层具名类的字段，然后是静态导入的
-        let mut receivers: Vec<Ty> = Vec::new();
+        // 外层具名类的字段
         let mut outer = self.outer_class(self.class);
         while let Some(class) = outer {
-            receivers.push(this_ty(db, class));
-            outer = self.outer_class(class);
-        }
-        receivers.extend(self.static_import_classes(&name).into_iter().map(Ty::class));
-        for receiver in &receivers {
-            if let Some(field) = self.visible_field(receiver, &name) {
+            let receiver = this_ty(db, class);
+            if let Some(field) = self.visible_field(&receiver, &name) {
                 self.result
                     .resolutions
                     .insert(range, Resolution::Field(field.id));
                 return Value::Ty(field.ty);
             }
+            outer = self.outer_class(class);
+        }
+
+        // 静态导入的字段：单个成员的导入遮蔽按需的（JLS §6.4.1）；两条按需导入带进
+        // 不同的同名字段时是歧义的（JLS §6.5.5.1），不能悄悄选一个。同一声明（例如从
+        // 共同的父类型继承）按字段 id 去重，不算歧义。
+        let imported = self.static_import_classes_with_kind(&name);
+        let has_single = imported.iter().any(|(_, on_demand)| !on_demand);
+        let mut fields: Vec<(hir_def::FieldId, Ty)> = Vec::new();
+        for (class, _) in &imported {
+            if let Some(field) = self.visible_field(&Ty::class(*class), &name) {
+                // static import 只带进静态成员；拿不到修饰符时保留（不误报）
+                if crate::lower::field_flags(db, field.id).is_some_and(|flags| !flags.is_static()) {
+                    continue;
+                }
+                if !fields.iter().any(|(id, _)| *id == field.id) {
+                    fields.push((field.id, field.ty));
+                }
+            }
+        }
+        if !fields.is_empty() {
+            let hierarchy_reliable = imported
+                .iter()
+                .all(|(class, _)| self.hierarchy_is_reliable(*class));
+            if !has_single
+                && fields.len() > 1
+                && hierarchy_reliable
+                && self.can_report_unqualified(true)
+            {
+                self.diagnostic(range, InferDiagnosticKind::AmbiguousImport { name });
+                return Value::Ty(Ty::Unknown);
+            }
+            let (id, ty) = fields.swap_remove(0);
+            self.result.resolutions.insert(range, Resolution::Field(id));
+            return Value::Ty(ty);
         }
 
         match resolve_simple_type(db, &self.scope, &name) {
