@@ -94,6 +94,16 @@ impl ModuleAccess {
         })
     }
 
+    /// 这个文件所在模块的名字。
+    pub(crate) fn own(&self) -> &str {
+        &self.own
+    }
+
+    /// 模块 `module` 是不是这个文件所在的模块读得到的。
+    pub(crate) fn reads(&self, module: &str) -> bool {
+        self.readable.contains(module)
+    }
+
     /// 包 `package`（斜杠形式）归哪个模块：工作区的类看所在工程模块，类路径上的看谁导出它。
     fn owner_of_package(&self, graph: &ModuleGraph, package: &str) -> Option<SmolStr> {
         let mut owners = graph

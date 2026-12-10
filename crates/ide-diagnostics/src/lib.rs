@@ -50,6 +50,7 @@ mod loops;
 mod map_api;
 mod may_be_static;
 mod module_access;
+mod module_info;
 mod nullness;
 mod optionals;
 mod package_mismatch;
@@ -150,6 +151,13 @@ pub enum DiagnosticCode {
     /// 单类型 import 的简单名和本文件的顶层类型或另一个单类型 import 冲突（JLS 7.5.1）
     ConflictingImport,
     UnresolvedModule,
+    /// 模块依赖成环（`requires` 自己，或几个模块互相 requires）
+    CyclicModuleDependence,
+    /// 源码声明的包已经在另一个模块里（javac: package exists in another module）
+    SplitPackage,
+    /// `provides` 的实现不能实例化：不是服务的子类型也没有 `provider()`、是抽象类 /
+    /// 接口 / 内部类、没有 public 无参构造器
+    InvalidServiceProvider,
     CompactSourceFile,
     FeatureNotAvailable,
     UnusedImport,
@@ -342,6 +350,9 @@ impl DiagnosticCode {
             DiagnosticCode::UnresolvedImport => "unresolved-import",
             DiagnosticCode::ConflictingImport => "conflicting-import",
             DiagnosticCode::UnresolvedModule => "unresolved-module",
+            DiagnosticCode::CyclicModuleDependence => "cyclic-module-dependence",
+            DiagnosticCode::SplitPackage => "split-package",
+            DiagnosticCode::InvalidServiceProvider => "invalid-service-provider",
             DiagnosticCode::CompactSourceFile => "compact-source-file",
             DiagnosticCode::FeatureNotAvailable => "feature-not-available",
             DiagnosticCode::UnusedImport => "unused-import",
@@ -1842,225 +1853,6 @@ fn unused_private_members(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnosti
     }
 }
 
-/// `module-info.java`：`requires` 的模块必须存在，`exports` 的包必须在工作区里有类
-/// （`opens` 不要求包存在，JLS 7.7.2）；还检查 javac 会拒绝的指令写法：
-/// `requires static java.base`、`open module` 里的 `opens`、包声明和重复的指令。
-fn module_info_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
-    let is_module_info = file.name(db) == "module-info";
-    if !is_module_info && hir::item_tree(db, file).module.is_none() {
-        return;
-    }
-    let cu = base_db::parse(db, file).tree();
-    let mut report = |range: TextRange, code: DiagnosticCode, message: String| {
-        out.push(Diagnostic {
-            range,
-            message,
-            severity: Severity::Error,
-            code,
-            unused: false,
-        });
-    };
-    let Some(module) = cu.module() else {
-        return;
-    };
-    if is_module_info {
-        // 有模块声明时，同一个文件里不能再有包声明（javac 只在此时报错）
-        if let Some(package) = cu.package() {
-            report(
-                package.syntax().text_range(),
-                DiagnosticCode::SyntaxError,
-                base_db::trs!(
-                    "module-info.java 里不能声明包",
-                    "Package declarations are not allowed in module-info.java"
-                )
-                .to_owned(),
-            );
-        }
-    }
-    let Some(body) = module.body() else {
-        return;
-    };
-    let graph = hir::module_graph(db);
-    let mut required: FxHashSet<String> = FxHashSet::default();
-    for requires in body.requires() {
-        let Some(name) = requires.name() else {
-            continue;
-        };
-        let text = name.text();
-        // JLS 7.7.1：java.base 不能是 requires static（requires transitive 是合法的）
-        if requires.is_static() && text == "java.base" {
-            let range = requires.static_token().map_or_else(
-                || requires.syntax().text_range(),
-                |token| token.text_range(),
-            );
-            report(
-                range,
-                DiagnosticCode::IllegalModifiers,
-                base_db::tr!(
-                    "这里不允许 `static` 修饰符",
-                    "modifier `static` not allowed here"
-                ),
-            );
-        }
-        if !graph.is_empty() && graph.get(&text).is_none() {
-            report(
-                name.syntax().text_range(),
-                DiagnosticCode::UnresolvedModule,
-                base_db::tr!("找不到模块 `{}`", "Module `{}` not found", text),
-            );
-        }
-        // 修饰符不同也算重复：javac 按模块名比较
-        if !required.insert(text.to_string()) {
-            report(
-                name.syntax().text_range(),
-                DiagnosticCode::DuplicateModuleDirective,
-                base_db::tr!("重复的 requires：`{}`", "duplicate requires: {}", text),
-            );
-        }
-    }
-    let index = hir::source_class_index(db);
-    let mut exported: FxHashSet<String> = FxHashSet::default();
-    for exports in body.exports() {
-        let Some(name) = exports.name() else {
-            continue;
-        };
-        let text = name.text();
-        let package = name.segments().join("/");
-        if !hir::package_classes(db, &package)
-            .iter()
-            .any(|class| index.get(&format!("{package}/{class}")).is_some())
-        {
-            report(
-                name.syntax().text_range(),
-                DiagnosticCode::UnresolvedModule,
-                base_db::tr!(
-                    "包 `{}` 是空的或者不存在",
-                    "Package `{}` is empty or does not exist",
-                    text
-                ),
-            );
-        }
-        if !exported.insert(text.to_string()) {
-            report(
-                name.syntax().text_range(),
-                DiagnosticCode::DuplicateModuleDirective,
-                base_db::tr!(
-                    "重复或冲突的 exports：`{}`",
-                    "duplicate or conflicting exports: {}",
-                    text
-                ),
-            );
-        }
-        let mut targets: FxHashSet<String> = FxHashSet::default();
-        for target in exports.targets() {
-            let text = target.text();
-            if !targets.insert(text.to_string()) {
-                report(
-                    target.syntax().text_range(),
-                    DiagnosticCode::DuplicateModuleDirective,
-                    base_db::tr!(
-                        "重复或冲突的 exports 目标模块：`{}`",
-                        "duplicate or conflicting exports to module: {}",
-                        text
-                    ),
-                );
-            }
-        }
-    }
-    let mut opened: FxHashSet<String> = FxHashSet::default();
-    for opens in body.opens() {
-        let Some(name) = opens.name() else {
-            continue;
-        };
-        if module.is_open() {
-            report(
-                opens.syntax().text_range(),
-                DiagnosticCode::IllegalModifiers,
-                base_db::tr!(
-                    "`opens` 只能出现在强模块里",
-                    "`opens` only allowed in strong modules"
-                ),
-            );
-        }
-        let text = name.text();
-        if !opened.insert(text.to_string()) {
-            report(
-                name.syntax().text_range(),
-                DiagnosticCode::DuplicateModuleDirective,
-                base_db::tr!(
-                    "重复或冲突的 opens：`{}`",
-                    "duplicate or conflicting opens: {}",
-                    text
-                ),
-            );
-        }
-        let mut targets: FxHashSet<String> = FxHashSet::default();
-        for target in opens.targets() {
-            let text = target.text();
-            if !targets.insert(text.to_string()) {
-                report(
-                    target.syntax().text_range(),
-                    DiagnosticCode::DuplicateModuleDirective,
-                    base_db::tr!(
-                        "重复或冲突的 opens 目标模块：`{}`",
-                        "duplicate or conflicting opens to module: {}",
-                        text
-                    ),
-                );
-            }
-        }
-    }
-    let mut used: FxHashSet<String> = FxHashSet::default();
-    for uses in body.uses() {
-        let Some(name) = uses.name() else {
-            continue;
-        };
-        let text = name.text();
-        if !used.insert(text.to_string()) {
-            report(
-                name.syntax().text_range(),
-                DiagnosticCode::DuplicateModuleDirective,
-                base_db::tr!("重复的 uses：`{}`", "duplicate uses: {}", text),
-            );
-        }
-    }
-    let mut services: FxHashSet<String> = FxHashSet::default();
-    let mut providers: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
-    for provides in body.provides() {
-        let Some(service) = provides.service() else {
-            continue;
-        };
-        let service_text = service.text();
-        if !services.insert(service_text.to_string()) {
-            report(
-                service.syntax().text_range(),
-                DiagnosticCode::DuplicateModuleDirective,
-                base_db::tr!(
-                    "同一个服务有多个 provides：`{}`",
-                    "multiple 'provides' for service {}",
-                    service_text
-                ),
-            );
-        }
-        let seen = providers.entry(service_text.to_string()).or_default();
-        for provider in provides.providers() {
-            let provider_text = provider.text();
-            if !seen.insert(provider_text.to_string()) {
-                report(
-                    provider.syntax().text_range(),
-                    DiagnosticCode::DuplicateModuleDirective,
-                    base_db::tr!(
-                        "重复的 provides：服务 `{}`，实现 `{}`",
-                        "duplicate provides: service {}, implementation {}",
-                        service_text,
-                        provider_text
-                    ),
-                );
-            }
-        }
-    }
-}
-
 /// 紧凑源文件：不能声明包，必须有可以启动的 `main`（`void main()` 或 `void main(String[])`）。
 fn compact_source_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
     let sema = Semantics::new(db);
@@ -2244,7 +2036,8 @@ fn compute_diagnostics(
                 module_type_visibility_diagnostics(db, file, &mut res)
             });
         }
-        module_info_diagnostics(db, file, &mut res);
+        module_info::module_info_diagnostics(db, file, &mut res);
+        module_info::declared_package_diagnostics(db, file, &mut res);
         compact_source_diagnostics(db, file, &mut res);
         duplicate_class::duplicate_class_diagnostics(db, file, &mut res);
         // 残缺的语法树上做流分析只会得到误报
@@ -3120,6 +2913,16 @@ class F implements K { public void g() { K.super.g(); } }
         }
         ws.set_files(db).to(Arc::new(all));
         ws.set_project(db).to(Arc::new(project));
+    }
+
+    /// 同 [`assign_modules`]，另外让模块之间按 `(依赖方, 被依赖方)` 建立编译期依赖。
+    fn assign_modules_with_deps(
+        fx: &mut test_fixture::Fixture,
+        roots: &[(&str, u32, SourceRootKind)],
+        deps: &[(u32, u32)],
+    ) {
+        assign_modules(fx, roots);
+        assign_module_dependencies(fx, deps);
     }
 
     /// 给 [`assign_modules`] 装好的工程模块加依赖（模块 -> 依赖的模块）。名字解析看的是工程
@@ -9784,6 +9587,378 @@ interface I {
             ],
             "{diags:?}"
         );
+    }
+    /// #510：`requires` 自己或几个模块互相 requires 时 javac 报 cyclic dependence。
+    #[test]
+    fn module_requires_cycle() {
+        let self_cycle = check(
+            r#"
+//- /app/module-info.java
+module app {
+    requires app;
+}
+//- /app/p/Q.java
+package p;
+public class Q { }
+"#,
+        );
+        let cyclic: Vec<_> = self_cycle
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::CyclicModuleDependence)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(cyclic, ["app"], "{self_cycle:?}");
+
+        let two = check(
+            r#"
+//- /a/module-info.java
+module a {
+    requires b;
+}
+//- /b/module-info.java
+module b {
+    requires a;
+}
+//- /a/p/Q.java
+package p;
+public class Q { }
+"#,
+        );
+        let cyclic: Vec<_> = two
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::CyclicModuleDependence)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(cyclic, ["b"], "{two:?}");
+
+        let clean = check(
+            r#"
+//- /a/module-info.java
+module a {
+    requires b;
+}
+//- /b/module-info.java
+module b { }
+//- /a/p/Q.java
+package p;
+public class Q { }
+"#,
+        );
+        assert!(
+            clean
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::CyclicModuleDependence),
+            "{clean:?}"
+        );
+    }
+
+    /// #513：源码声明的包已经在另一个可读模块里导出时，javac 报
+    /// `package exists in another module`；没有 requires 或对方没有导出时不报。
+    #[test]
+    fn module_declared_package_in_another_module() {
+        let split_diags = |module_info: &str, other_info: &str| {
+            let mut fx = fixture(&format!(
+                r#"
+//- /app/p/A.java
+package p;
+public class A {{ }}
+//- /app/module-info.java
+{module_info}
+//- /other/module-info.java
+{other_info}
+//- /other/p/B.java
+package p;
+public class B {{ }}
+"#
+            ));
+            assign_modules(
+                &mut fx,
+                &[
+                    ("/app/p/A.java", 0, SourceRootKind::Main),
+                    ("/app/module-info.java", 0, SourceRootKind::Main),
+                    ("/other/module-info.java", 1, SourceRootKind::Main),
+                    ("/other/p/B.java", 1, SourceRootKind::Main),
+                ],
+            );
+            let diags = check_fixture(fx);
+            diags
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::SplitPackage)
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            split_diags(
+                "module app { requires other; }",
+                "module other { exports p; }"
+            ),
+            ["p"]
+        );
+        // 没有 requires：模块不可读，javac 不报
+        assert_eq!(
+            split_diags("module app { }", "module other { exports p; }"),
+            Vec::<String>::new()
+        );
+        // 对方没有导出这个包
+        assert_eq!(
+            split_diags("module app { requires other; }", "module other { }"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// #514 / #516 / #518：`uses` / `provides` 的服务类型和 `with` 的实现类型必须存在。
+    #[test]
+    fn module_service_types_must_exist() {
+        let diags = check(
+            r#"
+//- /app/module-info.java
+module app {
+    uses no.such.Service;
+    provides no.such.Svc with p.Impl;
+    provides p.Svc with p.Missing;
+}
+//- /app/p/Svc.java
+package p;
+public interface Svc { }
+//- /app/p/Impl.java
+package p;
+public class Impl { }
+"#,
+        );
+        let unresolved: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unresolved,
+            ["no.such.Service", "no.such.Svc", "p.Missing"],
+            "{diags:?}"
+        );
+
+        let clean = check(
+            r#"
+//- /app/module-info.java
+module app {
+    uses p.Svc;
+    provides p.Svc with p.Impl;
+}
+//- /app/p/Svc.java
+package p;
+public interface Svc { }
+//- /app/p/Impl.java
+package p;
+public class Impl implements Svc { }
+"#,
+        );
+        assert!(
+            clean
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::UnresolvedType),
+            "{clean:?}"
+        );
+    }
+
+    /// #515：服务类型所在模块没有 requires 时报不可见；requires 了就不报。
+    #[test]
+    fn module_service_type_must_be_readable() {
+        let text = |requires: &str| {
+            format!(
+                r#"
+//- /app/module-info.java
+module app {{
+    {requires}
+    uses q.Service;
+    provides q.Service with p.Impl;
+}}
+//- /app/p/Impl.java
+package p;
+public class Impl implements q.Service {{ }}
+//- /other/module-info.java
+module other {{ exports q; }}
+//- /other/q/Service.java
+package q;
+public interface Service {{ }}
+"#
+            )
+        };
+        let mut fx = fixture(&text(""));
+        assign_modules_with_deps(
+            &mut fx,
+            &[
+                ("/app/module-info.java", 0, SourceRootKind::Main),
+                ("/app/p/Impl.java", 0, SourceRootKind::Main),
+                ("/other/module-info.java", 1, SourceRootKind::Main),
+                ("/other/q/Service.java", 1, SourceRootKind::Main),
+            ],
+            &[(0, 1)],
+        );
+        let diags = check_fixture(fx);
+        let inaccessible: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(inaccessible, ["q.Service", "q.Service"], "{diags:?}");
+
+        let mut fx = fixture(&text("requires other;"));
+        assign_modules_with_deps(
+            &mut fx,
+            &[
+                ("/app/module-info.java", 0, SourceRootKind::Main),
+                ("/app/p/Impl.java", 0, SourceRootKind::Main),
+                ("/other/module-info.java", 1, SourceRootKind::Main),
+                ("/other/q/Service.java", 1, SourceRootKind::Main),
+            ],
+            &[(0, 1)],
+        );
+        let diags = check_fixture(fx);
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::InaccessibleMember),
+            "{diags:?}"
+        );
+    }
+
+    /// #517 / #519 / #520 / #521：`provides` 的实现必须是服务的子类型或带 `provider()`，
+    /// 不能是抽象类 / 接口 / 内部类，并且要有 public 无参构造器。
+    #[test]
+    fn module_service_provider_rules() {
+        let diags = check(
+            r#"
+//- /app/module-info.java
+module app {
+    provides p.Svc1 with p.NotSubtype;
+    provides p.Svc2 with p.Missing;
+    provides p.Svc3 with p.AbsImpl;
+    provides p.Svc4 with p.PrivImpl;
+    provides p.Svc5 with p.Outer.InnerImpl;
+    provides p.Svc6 with p.LoaderImpl;
+}
+//- /app/p/Svc1.java
+package p;
+public interface Svc1 { }
+//- /app/p/NotSubtype.java
+package p;
+public class NotSubtype { }
+//- /app/p/Svc2.java
+package p;
+public interface Svc2 { }
+//- /app/p/Svc3.java
+package p;
+public interface Svc3 { }
+//- /app/p/AbsImpl.java
+package p;
+public abstract class AbsImpl implements Svc3 { }
+//- /app/p/Svc4.java
+package p;
+public interface Svc4 { }
+//- /app/p/PrivImpl.java
+package p;
+public class PrivImpl implements Svc4 {
+    private PrivImpl() { }
+}
+//- /app/p/Svc5.java
+package p;
+public interface Svc5 { }
+//- /app/p/Outer.java
+package p;
+public class Outer {
+    public class InnerImpl implements Svc5 { }
+}
+//- /app/p/Svc6.java
+package p;
+public interface Svc6 { }
+//- /app/p/LoaderImpl.java
+package p;
+public class LoaderImpl implements Svc6 {
+    public LoaderImpl(int x) { }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidServiceProvider | DiagnosticCode::UnresolvedType
+                )
+            })
+            .map(|(code, text)| (code.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                ("invalid-service-provider", "p.NotSubtype"),
+                ("unresolved-type", "p.Missing"),
+                ("invalid-service-provider", "p.AbsImpl"),
+                ("invalid-service-provider", "p.PrivImpl"),
+                ("invalid-service-provider", "p.Outer.InnerImpl"),
+                ("invalid-service-provider", "p.LoaderImpl"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 合法的 `provides`：实现服务的类、带 `provider()` 的工厂、静态嵌套类、显式 public
+    /// 无参构造器都不报。
+    #[test]
+    fn module_service_provider_accepted_forms() {
+        let diags = check(
+            r#"
+//- /app/module-info.java
+module app {
+    provides p.SvcA with p.Concrete;
+    provides p.SvcB with p.Factory;
+    provides p.SvcC with p.Outer.StaticImpl;
+    provides p.SvcD with p.ExplicitCtor;
+}
+//- /app/p/SvcA.java
+package p;
+public interface SvcA { }
+//- /app/p/Concrete.java
+package p;
+public class Concrete implements SvcA { }
+//- /app/p/SvcB.java
+package p;
+public interface SvcB { }
+//- /app/p/Factory.java
+package p;
+public class Factory implements SvcB {
+    private Factory() { }
+    public static SvcB provider() { return new Factory(); }
+}
+//- /app/p/SvcC.java
+package p;
+public interface SvcC { }
+//- /app/p/Outer.java
+package p;
+public class Outer {
+    public static class StaticImpl implements SvcC { }
+}
+//- /app/p/SvcD.java
+package p;
+public interface SvcD { }
+//- /app/p/ExplicitCtor.java
+package p;
+public class ExplicitCtor implements SvcD {
+    public ExplicitCtor() { }
+}
+"#,
+        );
+        let unexpected: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidServiceProvider
+                        | DiagnosticCode::UnresolvedType
+                        | DiagnosticCode::InaccessibleMember
+                )
+            })
+            .collect();
+        assert!(unexpected.is_empty(), "{diags:?}");
     }
 
     /// 合法的接口成员不该报 `IllegalModifiers`：隐式 / 显式 `public static final` 字段、
