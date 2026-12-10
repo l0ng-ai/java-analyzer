@@ -1815,6 +1815,69 @@ fn import_candidates(fx: &Fixture) -> Vec<String> {
         .collect()
 }
 
+/// 注解位置（`@Value`）只提供注解类型：Jackson 那些同名的嵌套 `Value` 不是注解，
+/// 不能占满候选名额，把 Spring 的 `@Value` 挤掉。
+#[test]
+fn assist_add_import_on_annotation_offers_only_annotation_types() {
+    let mut text = String::new();
+    for i in 0..10 {
+        text.push_str(&format!(
+            "//- /jackson/C{i}.java\npackage com.fasterxml.jackson.annotation;\npublic class C{i} {{ public static class Value {{}} }}\n"
+        ));
+    }
+    text.push_str(
+        "//- /spring/Value.java\npackage org.springframework.beans.factory.annotation;\npublic @interface Value { String value() default \"\"; }\n",
+    );
+    text.push_str(
+        "//- /app/Main.java\npackage app;\n\nclass Main {\n    @Val$0ue(\"${spring.data.redis.host}\")\n    String host;\n}\n",
+    );
+    let fx = fixture(&text);
+    assert_eq!(
+        import_candidates(&fx),
+        ["org.springframework.beans.factory.annotation.Value"]
+    );
+    let text = assist(&fx, "add_import").expect("应当提供导入");
+    assert!(
+        text.contains("import org.springframework.beans.factory.annotation.Value;"),
+        "{text}"
+    );
+}
+
+/// 不是注解名的位置照旧提供所有同名类，不过滤。
+#[test]
+fn assist_add_import_outside_annotation_keeps_all_kinds() {
+    let fx = fixture(
+        "//- /a/Value.java\npackage a;\npublic class Value {}\n//- /b/Value.java\npackage b;\npublic @interface Value {}\n//- /app/Main.java\npackage app;\n\nclass Main {\n    Val$0ue v;\n}\n",
+    );
+    assert_eq!(import_candidates(&fx), ["a.Value", "b.Value"]);
+}
+
+/// 注解位置没有注解类型可导入时，仍然提供“新建注解”的兜底操作。
+#[test]
+fn assist_add_import_on_annotation_without_annotation_type_keeps_create_annotation() {
+    let fx = fixture(
+        "//- /jackson/JacksonInject.java\npackage com.fasterxml.jackson.annotation;\npublic class JacksonInject { public static class Value {} }\n//- /app/Main.java\npackage app;\n\nclass Main {\n    @Val$0ue(\"x\")\n    String host;\n}\n",
+    );
+    assert!(import_candidates(&fx).is_empty());
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    let create = crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .find(|a| a.id == "create_annotation")
+        .expect("没有注解类型时应当提供新建注解");
+    assert_eq!(create.change.file_creates.len(), 1);
+    assert!(
+        create.change.file_creates[0]
+            .2
+            .contains("public @interface Value"),
+        "{:?}",
+        create.change.file_creates
+    );
+}
+
 /// 未解析的简单名限定了成员访问时，声明了这个静态成员的同名类排在最前；
 /// 别的同名类仍然提供，纯类型用法和找不到成员时保持原来的顺序。
 #[test]

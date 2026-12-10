@@ -234,6 +234,11 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(parent) = name_ref.syntax().parent() else {
         return;
     };
+    // 注解名（`@Value`）的位置：只可能是注解类型，普通类写在这里编译不过
+    let annotation_position = parent.kind() == SyntaxKind::QUALIFIED_NAME
+        && parent
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::ANNOTATION);
     let is_simple_name = match parent.kind() {
         SyntaxKind::CLASS_TYPE => {
             ast::ClassType::cast(parent.clone()).is_some_and(|t| t.qualifier().is_none())
@@ -241,9 +246,7 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         SyntaxKind::NAME_EXPR => true,
         SyntaxKind::QUALIFIED_NAME => {
             ast::QualifiedName::cast(parent.clone()).is_some_and(|q| q.qualifier().is_none())
-                && parent
-                    .parent()
-                    .is_some_and(|p| p.kind() == SyntaxKind::ANNOTATION)
+                && annotation_position
         }
         _ => false,
     };
@@ -283,6 +286,14 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             // 只提供这个文件看得到的类（所在模块不依赖的模块和库里的不算）
             let visible =
                 hir::lookup_class_from(ctx.db, Some(ctx.file), &class.binary_name(ctx.db))?;
+            // 注解位置只提供注解类型：同名的嵌套类（Jackson 的 `*.Value`）不能当注解用，
+            // 还会把真正的注解挤出候选上限
+            if annotation_position
+                && !class_data(ctx.db, visible)
+                    .is_some_and(|data| data.kind == ClassKind::Annotation)
+            {
+                return None;
+            }
             Some((
                 ide_db::imports::importable_name(ctx.db, *class)?,
                 Some(visible),
