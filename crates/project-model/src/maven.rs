@@ -1476,9 +1476,16 @@ impl Resolver {
                 .as_deref()
                 .or_else(|| own_managed.and_then(|m| m.scope.as_deref()));
             let child_scope = parse_scope(raw_scope);
-            let Some(scope) = combine_scope(pending.scope, child_scope) else {
+            let Some(mut scope) = combine_scope(pending.scope, child_scope) else {
                 continue;
             };
+            // 根模块 dependencyManagement 里的 scope 在 Maven 里是推导完之后注入的：它直接替换
+            // 传递依赖推导出的 scope（`test` 的依赖带来的 compile 依赖被管理成 compile 时又变回
+            // compile），但救不回因为自身 test / provided 被剪掉的节点。直接依赖自己声明的
+            // scope 优先，不受它影响（见 `resolve_dependencies`）。
+            if let Some(managed_scope) = root_managed.and_then(|m| m.scope.as_deref()) {
+                scope = parse_scope(Some(managed_scope));
+            }
             // 根模块的 dependencyManagement 对传递依赖的版本同样生效
             let version = root_managed
                 .and_then(|m| m.version.clone())
@@ -2954,6 +2961,152 @@ mod tests {
         assert_eq!(scope_of("lombok"), Some(Scope::Provided), "{scopes:?}");
         assert_eq!(scope_of("restclient"), Some(Scope::Provided));
         assert_eq!(scope_of("converter"), Some(Scope::Runtime), "{scopes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 解析一个根 POM（`body` 是 `<project>` 里的内容），返回依赖图。
+    fn import_graph(dir: &Path, repo: &Path, body: &str) -> base_db::ProjectGraph {
+        let root_pom = dir.join("app/pom.xml");
+        write(
+            &root_pom,
+            &format!(
+                "<project><groupId>g</groupId><artifactId>app</artifactId>\
+                 <version>1</version>{body}</project>"
+            ),
+        );
+        let (import, missing) = import_once(&[root_pom], repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(import.messages.is_empty(), "{:?}", import.messages);
+        base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        }
+    }
+
+    /// 模块直接依赖的库：(名字, scope)，按声明顺序。
+    fn library_scopes(graph: &base_db::ProjectGraph) -> Vec<(String, Scope)> {
+        graph
+            .module(ModuleId(0))
+            .dependencies
+            .iter()
+            .filter_map(|dep| match dep.target {
+                DependencyTarget::Library(id) => {
+                    Some((graph.libraries[id.0 as usize].name.clone(), dep.scope))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn class_path(graph: &base_db::ProjectGraph, test: bool) -> Vec<PathBuf> {
+        crate::runtime_class_path(graph, ModuleId(0), test).entries
+    }
+
+    /// #184：根 `dependencyManagement` 里给传递依赖写的 scope 也要生效。`junit` 传递带来的
+    /// `hamcrest` 被管理成 test 后不在 runtime classpath 上，仍在 test classpath 上。
+    #[test]
+    fn managed_scope_applies_to_transitive_dependencies() {
+        let dir = temp_dir("managed-scope");
+        let repo = dir.join("repo");
+        install(&repo, "junit", &dep("hamcrest", ""));
+        install(&repo, "hamcrest", "");
+        let graph = import_graph(
+            &dir,
+            &repo,
+            &(format!("<dependencies>{}</dependencies>", dep("junit", ""))
+                + "<dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                   <artifactId>hamcrest</artifactId><version>1</version><scope>test</scope>\
+                   </dependency></dependencies></dependencyManagement>"),
+        );
+        let junit = repo.join("g/junit/1/junit-1.jar");
+        let hamcrest = repo.join("g/hamcrest/1/hamcrest-1.jar");
+        assert_eq!(
+            library_scopes(&graph),
+            [
+                ("g:junit:1".to_owned(), Scope::Compile),
+                ("g:hamcrest:1".to_owned(), Scope::Test),
+            ]
+        );
+        assert_eq!(class_path(&graph, false), std::slice::from_ref(&junit));
+        assert_eq!(class_path(&graph, true), [junit, hamcrest]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #184：scope 也可以在导入的 BOM 里管理。
+    #[test]
+    fn bom_managed_scope_applies_to_transitive_dependencies() {
+        let dir = temp_dir("bom-managed-scope");
+        let repo = dir.join("repo");
+        install(&repo, "junit", &dep("hamcrest", ""));
+        install(&repo, "hamcrest", "");
+        install_version(
+            &repo,
+            "bom",
+            "1",
+            "<packaging>pom</packaging><dependencyManagement><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>hamcrest</artifactId><version>1</version>\
+             <scope>test</scope></dependency></dependencies></dependencyManagement>",
+        );
+        let graph = import_graph(
+            &dir,
+            &repo,
+            &(format!("<dependencies>{}</dependencies>", dep("junit", ""))
+                + "<dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                   <artifactId>bom</artifactId><version>1</version><type>pom</type>\
+                   <scope>import</scope></dependency></dependencies></dependencyManagement>"),
+        );
+        assert_eq!(
+            library_scopes(&graph),
+            [
+                ("g:junit:1".to_owned(), Scope::Compile),
+                ("g:hamcrest:1".to_owned(), Scope::Test),
+            ]
+        );
+        assert_eq!(
+            class_path(&graph, false),
+            [repo.join("g/junit/1/junit-1.jar")]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #184：直接依赖自己声明的 scope 优先于 dependencyManagement；没写 scope 时才用受管的。
+    #[test]
+    fn direct_dependency_scope_wins_over_managed_scope() {
+        let dir = temp_dir("direct-managed-scope");
+        let repo = dir.join("repo");
+        install(&repo, "junit", &dep("hamcrest", ""));
+        install(&repo, "hamcrest", "");
+        let managed = "<dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                      <artifactId>junit</artifactId><version>1</version><scope>test</scope>\
+                      </dependency></dependencies></dependencyManagement>";
+        let explicit = import_graph(
+            &dir,
+            &repo,
+            &(format!(
+                "<dependencies>{}</dependencies>",
+                dep("junit", "<scope>provided</scope>")
+            ) + managed),
+        );
+        assert_eq!(
+            library_scopes(&explicit),
+            [
+                ("g:junit:1".to_owned(), Scope::Provided),
+                ("g:hamcrest:1".to_owned(), Scope::Provided),
+            ]
+        );
+        let managed_only = import_graph(
+            &dir,
+            &repo,
+            &(format!("<dependencies>{}</dependencies>", dep("junit", "")) + managed),
+        );
+        assert_eq!(
+            library_scopes(&managed_only),
+            [
+                ("g:junit:1".to_owned(), Scope::Test),
+                ("g:hamcrest:1".to_owned(), Scope::Test),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
