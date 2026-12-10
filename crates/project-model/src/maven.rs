@@ -132,6 +132,15 @@ struct RawPom {
     repositories: Vec<(String, String)>,
     /// `<distributionManagement><relocation>`
     relocation: Option<RawRelocation>,
+    /// `<packaging>`
+    packaging: Option<String>,
+}
+
+impl RawPom {
+    /// 聚合工程：有 `<modules>` 或 packaging 是 `pom`
+    fn is_aggregator(&self) -> bool {
+        !self.modules.is_empty() || self.packaging.as_deref() == Some("pom")
+    }
 }
 
 fn text(node: &XmlNode, name: &str) -> Option<String> {
@@ -291,21 +300,29 @@ pub(crate) fn pom_coordinates(path: &Path) -> Option<(String, String)> {
 /// 不会做坐标链接，跨模块跳转全落到 jar 的物化文件上；这些兄弟目录补成根后链接才生效。
 /// parent 坐标不同的邻居不扫进来。
 ///
-/// 本地的父 POM 在 `<modules>` 里聚合了这个模块时，直接取它聚合的其他模块（见
-/// [`aggregated_module_roots`]）。否则只认工程自己的 parent：parent 的 groupId 和模块的相同或互为前缀，前缀后面接 `.`、`-` 或 `_`
-/// （`com.corp` 和 `com.corp.team`、`acme` 和 `acme-foo`）。继承 `spring-boot-starter-parent` 这类第三方 parent 的工程，同一个目录下
+/// 本地有聚合 POM 在 `<modules>` 里列出了这个模块时，直接取它聚合的其他模块（见
+/// [`aggregated_module_roots`]）。否则只对平铺的叶模块按坐标扫同级目录：打开的工程和候选目录
+/// 自己是聚合工程（有 `<modules>` 或 packaging 是 `pom`）的不算，那是各自独立的多模块工程；
+/// `<relativePath/>` 声明了 parent 只从仓库取，也不扫。并且只认工程自己的 parent：parent 的
+/// groupId 和模块的相同或互为前缀，前缀后面接 `.`、`-` 或 `_`（`com.corp` 和 `com.corp.team`、
+/// `acme` 和 `acme-foo`）。继承 `spring-boot-starter-parent` 这类第三方 parent 的工程，同一个目录下
 /// 往往还放着许多不相干的工程也继承它，不能都当成兄弟模块。
 pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
     let Some(pom) = read_raw_pom(&root.join("pom.xml")) else {
         return Vec::new();
     };
-    let aggregated = aggregated_module_roots(root, &pom);
-    if !aggregated.is_empty() {
+    if let Some(aggregated) = aggregated_module_roots(root, &pom) {
         return aggregated;
+    }
+    if pom.is_aggregator() {
+        return Vec::new();
     }
     let Some(parent) = pom.parent else {
         return Vec::new();
     };
+    if parent.relative_path.as_deref() == Some("") {
+        return Vec::new();
+    }
     let related = |a: &str, b: &str| {
         let extends = |long: &str, short: &str| {
             long.strip_prefix(short)
@@ -320,54 +337,88 @@ pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
     {
         return Vec::new();
     }
+    sibling_dirs(root)
+        .into_iter()
+        .filter(|candidate| {
+            read_raw_pom(&candidate.join("pom.xml")).is_some_and(|pom| {
+                !pom.is_aggregator()
+                    && pom.parent.is_some_and(|p| {
+                        p.group == parent.group
+                            && p.artifact == parent.artifact
+                            && p.version == parent.version
+                    })
+            })
+        })
+        .collect()
+}
+
+/// `root` 所在目录下的其他子目录，按路径排序。
+fn sibling_dirs(root: &Path) -> Vec<PathBuf> {
     let Some(dir) = root.parent() else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut candidates: Vec<PathBuf> = entries
+    let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .filter(|path| path != root)
         .collect();
-    candidates.sort();
-    candidates
-        .into_iter()
-        .filter(|candidate| {
-            read_raw_pom(&candidate.join("pom.xml")).is_some_and(|pom| {
-                pom.parent.is_some_and(|p| {
-                    p.group == parent.group
-                        && p.artifact == parent.artifact
-                        && p.version == parent.version
-                })
-            })
-        })
-        .collect()
+    dirs.sort();
+    dirs
 }
 
-/// 模块按 `relativePath`（默认 `../pom.xml`）找到的本地父 POM 在 `<modules>` 里列出了这个模块时，
-/// 父 POM 聚合的其他模块目录。父 POM 放在同级目录（`../parent/pom.xml`）、用 `../app`、`../common`
-/// 聚合模块的工程，坐标不必相关，只打开一个模块也能把别的模块补成根。
-fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Vec<PathBuf> {
-    let Some(parent) = &pom.parent else {
-        return Vec::new();
-    };
+/// 本地的父 POM 在 `<modules>` 里列出了这个模块时，父 POM 聚合的其他模块目录；没找到聚合它的
+/// 父 POM 时是 `None`。父 POM 按 `relativePath`（默认 `../pom.xml`）找；没写 `relativePath`、
+/// 默认位置又不是聚合它的父 POM 时，再到同级目录里找坐标和 parent 一致的聚合 POM。父 POM 放在
+/// 同级目录（`../parent/pom.xml`）、用 `../app`、`../common` 聚合模块的工程，坐标不必相关，
+/// 只打开一个模块也能把别的模块补成根。
+fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
+    let parent = pom.parent.as_ref()?;
     let relative = parent.relative_path.as_deref().unwrap_or("../pom.xml");
     if relative.is_empty() {
-        return Vec::new();
+        return None;
     }
     let mut parent_pom = root.join(relative);
     if parent_pom.is_dir() {
         parent_pom = parent_pom.join("pom.xml");
     }
-    let Some(aggregator) =
-        read_raw_pom(&parent_pom).filter(|aggregator| aggregator.artifact == parent.artifact)
-    else {
-        return Vec::new();
-    };
-    let dir = normalize(parent_pom.parent().unwrap_or(Path::new(".")));
+    let found = read_raw_pom(&parent_pom)
+        .filter(|aggregator| aggregator.artifact == parent.artifact)
+        .and_then(|aggregator| modules_besides(root, &parent_pom, &aggregator));
+    if found.is_some() || parent.relative_path.is_some() {
+        return found;
+    }
+    sibling_dirs(root).into_iter().find_map(|dir| {
+        let path = dir.join("pom.xml");
+        let aggregator = read_raw_pom(&path)?;
+        let group = aggregator
+            .group
+            .as_deref()
+            .or(aggregator.parent.as_ref().map(|p| p.group.as_str()));
+        let version = aggregator
+            .version
+            .as_deref()
+            .or(aggregator.parent.as_ref().map(|p| p.version.as_str()));
+        let matches = aggregator.artifact == parent.artifact
+            && group == Some(parent.group.as_str())
+            && (parent.version.is_empty() || version == Some(parent.version.as_str()));
+        if !matches {
+            return None;
+        }
+        modules_besides(root, &path, &aggregator)
+    })
+}
+
+/// `aggregator`（位于 `aggregator_pom`）的 `<modules>` 列出了 `root` 时，它聚合的其他模块目录。
+fn modules_besides(
+    root: &Path,
+    aggregator_pom: &Path,
+    aggregator: &RawPom,
+) -> Option<Vec<PathBuf>> {
+    let dir = normalize(aggregator_pom.parent().unwrap_or(Path::new(".")));
     let root = normalize(root);
     let modules: Vec<PathBuf> = aggregator
         .modules
@@ -384,7 +435,7 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Vec<PathBuf> {
         .filter(|path| path.join("pom.xml").is_file())
         .collect();
     if !modules.contains(&root) {
-        return Vec::new();
+        return None;
     }
     let mut res: Vec<PathBuf> = Vec::new();
     for module in modules {
@@ -392,7 +443,7 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Vec<PathBuf> {
             res.push(module);
         }
     }
-    res
+    Some(res)
 }
 
 /// 按字面化简路径里的 `.` 和 `..`（不访问文件系统）：`/w/app/../parent` → `/w/parent`。
@@ -422,6 +473,7 @@ fn read_raw_pom(path: &Path) -> Option<RawPom> {
         group: text(&root, "groupId"),
         artifact: text(&root, "artifactId")?,
         version: text(&root, "version"),
+        packaging: text(&root, "packaging"),
         ..RawPom::default()
     };
     if let Some(parent) = root.child("parent") {
