@@ -1342,8 +1342,13 @@ impl<'a> InferCtx<'a> {
             }
             // 结果类型完全已知、但来自带泛型方法的调用链（`stream().collect(toList())`）：
             // 目标类型可能通过调整链上的推断变量来兼容，只在确定没有共同的实例化时才报。
+            // 推断时已经按目标类型报过冲突的（见 `target_conflict`）不再重复报
+            let reported = self.result.diagnostics.iter().any(|d| {
+                d.range == range && matches!(d.kind, InferDiagnosticKind::TypeMismatch { .. })
+            });
             if matches!(inner, ast::Expr::MethodCall(_))
                 && !self.target_uncertain
+                && !reported
                 && !self.type_is_certain(&inner)
                 && self.certainly_unadaptable(from, to, &inner)
             {

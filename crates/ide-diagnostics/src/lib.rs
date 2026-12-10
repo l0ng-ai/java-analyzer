@@ -11148,7 +11148,7 @@ class Chain<T extends U, U extends V, V extends T> {}
 class TwoCycles<T extends T, U extends U> {}
 class Fine<T extends Comparable<T>> {}
 class Fine2<T extends U, U extends java.util.List<T>> {}
-class Fine3<T extends U & Comparable<T>, U extends Object> {}
+class Fine3<T extends Object & Comparable<T>, U extends T> {}
 "#,
         );
         let cycles: Vec<_> = diags
