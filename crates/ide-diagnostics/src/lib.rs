@@ -32,6 +32,7 @@ mod bug_patterns;
 mod collections;
 mod constructor_rules;
 mod dead_stores;
+mod declaration_syntax;
 mod diamond;
 mod duplicate_class;
 mod empty_blocks;
@@ -113,6 +114,8 @@ pub enum DiagnosticCode {
     IllegalModifiers,
     /// 字面量的词法错误：下划线位置、转义字符、二进制字面量没有数字等
     IllegalLiteral,
+    /// 语法树接受、javac 拒绝的声明写法：没有返回类型的方法、参数表的写法、缺少方法体等
+    InvalidDeclaration,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -279,6 +282,7 @@ impl DiagnosticCode {
             DiagnosticCode::IncompatibleDefaults => "incompatible-defaults",
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
             DiagnosticCode::IllegalLiteral => "illegal-literal",
+            DiagnosticCode::InvalidDeclaration => "invalid-declaration",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalVar => "illegal-var",
@@ -1897,6 +1901,8 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("literals::literal_diagnostics", || {
         literals::literal_diagnostics(view, &mut groups.typeck)
+    timing::timed("declaration_syntax::declaration_diagnostics", || {
+        declaration_syntax::declaration_diagnostics(view, &mut groups.typeck)
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
