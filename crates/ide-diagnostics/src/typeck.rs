@@ -2993,6 +2993,128 @@ fn override_annotation_range(
         .map(|ann| ann.syntax().text_range())
 }
 
+/// `@FunctionalInterface` 要求接口恰好有一个抽象方法（JLS 9.6.4.4）：`Object` 的公有方法、
+/// `default` / `static` 方法不算，继承来的抽象方法算，被 `default` 方法实现掉的不算。
+///
+/// 注解必须真的是 `java.lang.FunctionalInterface`（不是同名自定义注解），继承关系要可靠。
+/// 判断用 [`hir::functional_method`]（唯一抽象方法的粗略判断）加上
+/// [`abstract_erasure_groups`]（同名重载的补充）。
+fn functional_interface_annotation(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    decl: &ast::TypeDecl,
+    class: ClassId,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(list) = decl.modifier_list() else {
+        return;
+    };
+    for annotation in list.annotations() {
+        let Some(name) = annotation.name() else {
+            continue;
+        };
+        if !name
+            .segments()
+            .last()
+            .is_some_and(|segment| segment == "FunctionalInterface")
+        {
+            continue;
+        }
+        let scope = sema.type_scope(file, annotation.syntax());
+        let Some(hir::TypeNs::Class(annotation_class)) =
+            hir::resolve_type_path(db, &scope, &name.segments())
+        else {
+            continue;
+        };
+        if annotation_class.binary_name(db) != "java/lang/FunctionalInterface"
+            || !hierarchy_is_resolved(db, class)
+        {
+            continue;
+        }
+        let functional = hir::functional_method(db, &Ty::class(class)).is_some()
+            && abstract_erasure_groups(db, class).is_none_or(|groups| groups == 1);
+        if functional {
+            continue;
+        }
+        out.push(error(
+            annotation.syntax().text_range(),
+            DiagnosticCode::FunctionalInterface,
+            base_db::tr!(
+                "`@FunctionalInterface` 标注的接口不是函数式接口：它必须恰好有一个抽象方法",
+                "Unexpected @FunctionalInterface annotation: not a functional interface (exactly one abstract method required)"
+            ),
+        ));
+    }
+}
+
+/// 接口（含继承来的）抽象方法按擦除后的签名分组后的组数：`None` 表示签名里有解析不出来的
+/// 部分，不下结论。被 `default` 方法覆写掉的抽象方法不算，`Object` 的公有方法、
+/// `static` 方法也不算。擦除不同的两个抽象方法一定不是同一个方法，这时可以确定不是函数式接口；
+/// 擦除相同的（`<T> f(List<T>)` 和 `f(List<String>)`）保守地算作一组。
+fn abstract_erasure_groups(db: &dyn Db, class: ClassId) -> Option<usize> {
+    let ty = hir::this_ty(db, class);
+    let mut abstracts: Vec<(MethodId, Name, Vec<Ty>)> = Vec::new();
+    let mut defaults: Vec<MethodId> = Vec::new();
+    for super_ty in all_super_tys(db, &ty) {
+        let Ty::Class(owner, args) = &super_ty else {
+            continue;
+        };
+        let data = class_data(db, *owner)?;
+        if !data.is_interface() {
+            continue;
+        }
+        let subst = Subst::for_class(db, *owner, args);
+        for (idx, method) in data.methods.iter().enumerate() {
+            let id = MethodId {
+                class: *owner,
+                idx: idx as u32,
+            };
+            if method.is_constructor || method.flags.is_static() {
+                continue;
+            }
+            let params: Vec<Ty> = method_sig(db, id)
+                .params
+                .iter()
+                .map(|p| p.subst(&subst))
+                .collect();
+            if is_object_method(&method.name, params.len()) {
+                continue;
+            }
+            if method.flags.is_abstract() {
+                abstracts.push((id, method.name.clone(), params));
+            } else if method.flags.visibility() != Visibility::Private {
+                // 私有的接口方法不覆写任何方法
+                defaults.push(id);
+            }
+        }
+    }
+    abstracts.retain(|(id, _, _)| {
+        !defaults.iter().any(|default| {
+            overridden_methods(db, *default)
+                .methods
+                .iter()
+                .any(|overridden| overridden.method == *id)
+        })
+    });
+    let mut keys: Vec<(Name, String)> = Vec::new();
+    for (_, name, params) in &abstracts {
+        let mut erased = Vec::with_capacity(params.len());
+        for param in params {
+            let ty = param.erasure(db);
+            if ty.contains_unknown() {
+                return None;
+            }
+            erased.push(ty.display_qualified(db));
+        }
+        let key = (name.clone(), erased.join(","));
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Some(keys.len())
+}
+
 /// `new T<>()`：类型实参列表是空的。
 fn is_diamond_type(ty: &ast::Type) -> bool {
     matches!(
@@ -3184,11 +3306,13 @@ fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
     }
 }
 
-fn overrides(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
-    overridden_methods(db, method)
-        .methods
-        .iter()
-        .any(|o| o.method == other)
+/// 两个方法确定互不覆写：覆写关系已经算过，并且两个方向都没有判断不了的部分
+/// （[`hir::Overridden::undecided`] / [`hir::Overridden::uncertain`]）。
+fn certainly_not_overriding(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
+    let relation = overridden_methods(db, method);
+    !relation.methods.iter().any(|o| o.method == other)
+        && !relation.undecided
+        && !relation.uncertain
 }
 
 fn params_text(db: &dyn Db, params: &[Ty]) -> String {
@@ -3203,8 +3327,9 @@ fn params_text(db: &dyn Db, params: &[Ty]) -> String {
 /// 方法，名字、形参个数相同，形参擦除之后相同，又互不覆写。静态方法也算，返回类型不参与
 /// 判断（返回类型不同时覆写关系已经由 [`override_checks`] 检查）。
 ///
-/// 签名里有任何不确定的部分（[`InheritedMethod::keys`] 是 `None`，或者还提到类型参数）时
-/// 不报：泛型方法、原始类型、解析不全的继承链都跳过。
+/// 签名里有任何不确定的部分（[`InheritedMethod::keys`] 是 `None`）时不报；覆写关系判断不了
+/// （[`certainly_not_overriding`]）时也不报。泛型方法按擦除比较：`<T> void f(List<T>)` 和
+/// `void f(List<String>)` 擦除后相同，又互不覆写，就是 name clash。
 fn method_clashes(
     db: &dyn Db,
     class: ClassId,
@@ -3242,15 +3367,9 @@ fn method_clashes(
             {
                 continue;
             }
-            // 方法自己的类型参数还在签名里：覆写关系说不准
-            if a.params
-                .iter()
-                .chain(&b.params)
-                .any(|p| p.mentions_params_where(&|_| true))
+            if !certainly_not_overriding(db, a.id, b.id)
+                || !certainly_not_overriding(db, b.id, a.id)
             {
-                continue;
-            }
-            if overrides(db, a.id, b.id) || overrides(db, b.id, a.id) {
                 continue;
             }
             // 同一个类里形参完全相同是重复定义（[`duplicate_methods`]），不是 name clash
@@ -5810,6 +5929,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 let local = sema.local_class_of_decl(file, &decl);
                 if let (Some(class), Some(name)) = (local, decl.name()) {
                     let range = name.syntax().text_range();
+                    functional_interface_annotation(db, sema, file, &decl, class, out);
                     cyclic_inheritance(db, sema, file, &decl, class, out);
                     missing_implementation(db, class, &name.text(), range, out);
                 }
@@ -5819,6 +5939,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             let Some(class) = sema.class_of_decl(file, &decl) else {
                 continue;
             };
+            functional_interface_annotation(db, sema, file, &decl, class, out);
             sealed_modifier_checks(db, file, class, &decl, out);
             if let Some(name) = node.children().find_map(ast::Name::cast) {
                 if let Some(message) = sealed_subclass_modifier_violation(db, class) {

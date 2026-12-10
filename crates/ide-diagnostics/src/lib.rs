@@ -255,6 +255,8 @@ pub enum DiagnosticCode {
     UnusedLabel,
     DuplicateBranches,
     DuplicateCondition,
+    /// `@FunctionalInterface` 标注的接口不是函数式接口（JLS 9.6.4.4：恰好一个抽象方法）
+    FunctionalInterface,
     /// 注解的 `@Target` 不允许用在这种声明上
     AnnotationNotApplicable,
     /// 注解的使用方式或声明方式不对：元素名不存在、重复、缺少默认值、值的类型不兼容、
@@ -422,6 +424,7 @@ impl DiagnosticCode {
             DiagnosticCode::UnusedLabel => "unused-label",
             DiagnosticCode::DuplicateBranches => "duplicate-branches",
             DiagnosticCode::DuplicateCondition => "duplicate-condition",
+            DiagnosticCode::FunctionalInterface => "functional-interface",
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
             DiagnosticCode::InvalidAnnotation => "invalid-annotation",
             DiagnosticCode::InvalidLombok => "invalid-lombok",
@@ -11047,6 +11050,141 @@ class Main {
         assert_eq!(found(25), [var(), var(), var(), var(), mixed.clone()]);
         // 语言级别 10 之前 `var` 是普通的类型名：只剩省略类型和写明类型的混用
         assert_eq!(found(8), [mixed]);
+    }
+
+    /// #403：泛型方法的返回值是类型变量时，目标类型固定下来的值要同时满足声明的上界
+    /// （`String s = num()`，而 `T extends Number`）。目标类型给的是上界而不是等式：和上界
+    /// 能有公共子类型的目标（`CharSequence`、`Comparable<Integer>`）javac 接受。
+    #[test]
+    fn generic_method_bound_conflicts_with_target() {
+        let diags = check(
+            r#"
+class Infer {
+    static <T extends Number> T num() { return null; }
+    static <T> T id(T v) { return v; }
+    static <T extends Number> java.util.List<T> nums() { return null; }
+    void run() {
+        String s = num();
+        String t = id(1);
+        java.util.List<String> xs = nums();
+        Number n = num();
+        Integer i = num();
+        int x = num();
+        CharSequence cs = num();
+        Comparable<Integer> c = num();
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["num()", "id(1)", "nums()"], "{diags:?}");
+    }
+
+    /// #404：显式写出的类型实参先代换进形参，再检查实参（`Expl.<String>self(1)`）。
+    #[test]
+    fn explicit_type_arguments_substitute_parameters() {
+        let diags = check(
+            r#"
+class Expl {
+    static <T> T self(T x) { return x; }
+    void run() {
+        Expl.<String>self(1);
+        Expl.<String>self("x");
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["self"], "{diags:?}");
+    }
+
+    /// #405：菱形的类型实参由构造器实参推断，和声明的目标类型冲突时报告
+    /// （`List<String> l = new ArrayList<>(List.of(1))`）。
+    #[test]
+    fn diamond_inference_conflicts_with_target() {
+        let diags = check(
+            r#"
+class Dia {
+    java.util.List<String> bad = new java.util.ArrayList<>(java.util.List.of(1));
+    java.util.List<String> ok = new java.util.ArrayList<>(java.util.List.of("a"));
+    java.util.List<Number> widened = new java.util.ArrayList<>(java.util.List.of(1));
+    java.util.List<Object> upcast = new java.util.ArrayList<>(java.util.List.of("a"));
+    java.util.List<Integer> badLong = new java.util.ArrayList<>(java.util.List.of(1L));
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["(java.util.List.of(1))", "(java.util.List.of(1L))"],
+            "{diags:?}"
+        );
+    }
+
+    /// #406：泛型方法的擦除和继承来的（或同一个类里的）方法相同、又互不覆写时是
+    /// name clash（JLS 8.4.8.3）。合法的泛型覆写、按擦除覆写泛型方法不报。
+    #[test]
+    fn generic_method_with_inherited_erasure_clashes() {
+        let diags = check(
+            r#"
+class Base { void f(java.util.List<String> l) { } }
+class Sub extends Base { <T> void f(java.util.List<T> l) { } }
+interface I { void g(java.util.List<String> l); }
+class Impl implements I { public <T> void g(java.util.List<T> l) { } }
+class Dup {
+    void h(java.util.List<String> l) { }
+    <T> void h(java.util.List<T> l) { }
+}
+class Base2 { <T> void k(java.util.List<T> l) { } }
+class Sub2 extends Base2 { @Override void k(java.util.List l) { } }
+interface J { <T> void m(java.util.List<T> l); }
+class Impl2 implements J { public <T> void m(java.util.List<T> l) { } }
+"#,
+        );
+        let clashes: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NameClash)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(clashes, ["f", "g", "h"], "{diags:?}");
+    }
+
+    /// #407：`@FunctionalInterface` 要求接口恰好有一个抽象方法（JLS 9.6.4.4）：
+    /// `Object` 的公有方法、`default` / `static` 方法不算，继承来的抽象方法算。
+    #[test]
+    fn functional_interface_annotation_requires_one_abstract_method() {
+        let diags = check(
+            r#"
+@FunctionalInterface interface Two { void a(); void b(); }
+@FunctionalInterface interface Empty {}
+@FunctionalInterface interface SameName { void a(String s); void a(int i); }
+@FunctionalInterface class NotInterface { void a() {} }
+@FunctionalInterface interface One { void a(); }
+@FunctionalInterface interface WithDefault { void a(); default void b() {} }
+@FunctionalInterface interface WithObject { void a(); boolean equals(Object o); int hashCode(); String toString(); }
+@FunctionalInterface interface Inherited extends java.util.function.Supplier<String> { String get(); }
+@interface Custom {}
+@Custom interface CustomAnnotated { void a(); }
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::FunctionalInterface)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["@FunctionalInterface"; 4], "{diags:?}");
     }
 
     /// javac: sealed class must have subclasses。有 permits 子句、或者工作区里有子类型时
