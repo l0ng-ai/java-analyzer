@@ -291,6 +291,8 @@ pub enum DiagnosticCode {
     UnderscoreNotAllowed,
     /// 声明写在了不允许的位置（目前是方法里的注解类型声明）
     MisplacedDeclaration,
+    /// 构造器序言（`super(...)` / `this(...)` 之前）引用了正在构造的实例，或给有初值的字段赋值
+    ConstructorPrologue,
 }
 
 impl DiagnosticCode {
@@ -440,6 +442,7 @@ impl DiagnosticCode {
             DiagnosticCode::DuplicateClass => "duplicate-class",
             DiagnosticCode::UnderscoreNotAllowed => "underscore-not-allowed",
             DiagnosticCode::MisplacedDeclaration => "misplaced-declaration",
+            DiagnosticCode::ConstructorPrologue => "constructor-prologue",
         }
     }
 }
@@ -9535,6 +9538,211 @@ class Main {
             ],
             "{diags:?}"
         );
+    }
+
+    /// JEP 513（JDK 25）：构造器序言（`super(...)` / `this(...)` 之前的语句和显式调用的实参）
+    /// 里不能引用正在构造的实例。给本类没有初值的字段赋值、静态成员、外层实例的成员和
+    /// lambda 之外的局部变量都合法。
+    #[test]
+    fn constructor_prologue_references() {
+        let diags = check(
+            r#"
+class Base { Base(int x) {} }
+
+class Main extends Base {
+    int f;
+    int initialized = 1;
+    static int stat;
+    void g() {}
+    static void sg() {}
+
+    Main(int x) { int y = f; super(x); }
+    Main(int x, int y) { g(); super(x); }
+    Main(long x) { Runnable r = () -> f; super((int) x); }
+    Main(boolean x) { initialized = 1; super(0); }
+    Main(double x) { this.initialized = 1; super(0); }
+    Main(short x) {
+        f = 1;
+        this.f = 2;
+        stat = 3;
+        this.stat = 4;
+        int local = 5;
+        local = local + 1;
+        super(0);
+    }
+    Main(byte x) {
+        Base other = new Base(0);
+        int y = other.hashCode();
+        sg();
+        super(0);
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["f", "g", "f", "initialized", "initialized"],
+            "{diags:?}"
+        );
+    }
+
+    /// #457 的 repro：字段读取、实例方法、`this`、有初值字段赋值、`super`、lambda 捕获。
+    #[test]
+    fn constructor_prologue_issue_457_repro() {
+        let diags = check(
+            r#"
+class B { B(int x) { } }
+class P1 extends B { int f; P1(int x) { int y = f; super(x); } }
+class P2 extends B { void g() { } P2(int x) { g(); super(x); } }
+class P3 extends B { P3(int x) { Object o = this; super(x); } }
+class P4 extends B { int f = 1; P4(int x) { f = x; super(x); } }
+class P6 extends B { P6(int x) { super.hashCode(); super(x); } }
+class P7 extends B { int f2; interface I { int get(); } P7(int x) { I s = () -> f2; super(x); } }
+"#,
+        );
+        let found: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::ConstructorPrologue | DiagnosticCode::StaticContext
+                )
+            })
+            .map(|(code, text)| (code.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("constructor-prologue", "f"),
+                ("constructor-prologue", "g"),
+                ("static-context", "this"),
+                ("constructor-prologue", "f"),
+                ("static-context", "super"),
+                ("constructor-prologue", "f2"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 序言里的合法写法：blank final 赋值、带初值的静态字段、外层实例的字段。
+    #[test]
+    fn constructor_prologue_legal_shapes() {
+        let diags = check(
+            r#"
+class Base { Base(int x) {} }
+
+class Main extends Base {
+    final int blank;
+    static int stat = 1;
+    Main(int x) {
+        blank = x;
+        stat = x;
+        this.stat = x;
+        int local = stat;
+        local++;
+        super(x);
+    }
+}
+
+class Outer {
+    int of = 1;
+    class Inner extends Base {
+        Inner(int x) {
+            int y = of;
+            of = x;
+            Outer.this.of = x;
+            super(x);
+        }
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::ConstructorPrologue),
+            "{diags:?}"
+        );
+    }
+
+    /// `Current.this` 引用正在构造的实例；`Outer.this` 指外层实例，合法。
+    #[test]
+    fn constructor_prologue_qualified_this() {
+        let diags = check(
+            r#"
+class Base { Base(int x) {} }
+
+class Self extends Base {
+    int f;
+    Self(int x) { Object o = Self.this; super(x); }
+}
+
+class Outer {
+    int of;
+    class Inner extends Base {
+        Inner(int x) { Object o = Outer.this; super(x); }
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["this"], "{diags:?}");
+    }
+
+    /// #458：序言里的赋值参与 blank final 的重复赋值分析（`this(...)` 之后算可能已赋值）。
+    #[test]
+    fn blank_final_assignments_in_constructor_prologue() {
+        let diags = check(
+            r#"
+class Base { Base(int x) {} }
+
+class BF { BF(int x) { } }
+class Q6 extends BF {
+    final int fg;
+    Q6(int x) { fg = x; super(x); fg = x + 1; }
+}
+class Q5 extends BF {
+    final int ff;
+    Q5(int x) { ff = x; ff = x + 1; super(x); }
+}
+
+class Clean extends Base {
+    final int f;
+    Clean(int x) { f = x; super(x); }
+}
+
+class Delegated extends Base {
+    final int f;
+    Delegated() { this(1); f = 2; }
+    Delegated(int n) { f = n; super(0); }
+}
+
+class LocalAfterThis extends Base {
+    LocalAfterThis(int x) {
+        final int y;
+        this();
+        y = 1;
+        System.out.println(y);
+    }
+    LocalAfterThis() { super(0); }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["fg", "ff", "f"], "{diags:?}");
     }
 
     /// lambda 写在没有目标类型的位置（运算符的操作数、调用的接收者）报；赋值、实参、返回值、

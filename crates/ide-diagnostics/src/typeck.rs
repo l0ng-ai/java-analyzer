@@ -5775,6 +5775,378 @@ fn call_resolution_is_certain(
         })
 }
 
+/// JEP 513（JDK 25）：构造器序言（`super(...)` / `this(...)` 之前的语句，以及显式调用的
+/// 实参）里不能引用正在构造的实例。
+///
+/// - `this` / `super` 不能引用（`Outer.this` 指外层实例时可以）；
+/// - 本类或父类型的实例字段、实例方法不能引用；
+/// - 可以给本类没有初值的字段赋值，静态成员和外层实例的成员也可以访问。
+///
+/// 只处理直接写在构造器体里的显式调用（if / else 分支里的不处理），拿不准的解析跳过。
+fn constructor_prologue(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 序言本身是 JDK 25 的语法；更低的语言级别由 language_level 报
+    if crate::language_level::language_level(db, file).is_some_and(|level| level < 25) {
+        return;
+    }
+    let Some(block) = ast::ConstructorDecl::cast(node.clone()).and_then(|ctor| ctor.body()) else {
+        return;
+    };
+    let Some(method) = member_method_id(sema, file, node) else {
+        return;
+    };
+    let class = method.class;
+    // Lombok 可能生成构造器；继承关系不全时字段 / 方法的归属不可信
+    if lombok_involved(db, class) || !hierarchy_is_resolved(db, class) {
+        return;
+    }
+    let statements: Vec<ast::Stmt> = block.statements().collect();
+    let Some(idx) = statements.iter().position(|stmt| {
+        matches!(stmt, ast::Stmt::ExprStmt(it)
+            if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
+    }) else {
+        return;
+    };
+    for stmt in &statements[..idx] {
+        walk_prologue(db, class, result, out, stmt.syntax(), false);
+    }
+    // 显式调用的实参也在序言里：`super(f)` 读字段同样非法，`super((f = 1))` 可以赋值
+    let Some(ast::Stmt::ExprStmt(call_stmt)) = statements.get(idx) else {
+        return;
+    };
+    let Some(ast::Expr::ExplicitConstructorCall(call)) = call_stmt.expr() else {
+        return;
+    };
+    if let Some(args) = call.arg_list() {
+        walk_prologue(db, class, result, out, args.syntax(), false);
+    }
+}
+
+/// 遍历序言里的一个节点，检查对正在构造的实例的引用。
+///
+/// 嵌套类 / 匿名类有自己的实例，跳过；lambda 不隔开 `this`，继续走（捕获实例成员同样非法）。
+fn walk_prologue(
+    db: &dyn Db,
+    class: ClassId,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+    node: &SyntaxNode,
+    in_lambda: bool,
+) {
+    match node.kind() {
+        // 嵌套类 / 匿名类有自己的实例：里面的 this 不是正在构造的实例，外层实例也已经可用
+        SyntaxKind::CLASS_BODY => (),
+        // lambda 不隔开 this：lambda 体里引用实例成员同样捕获正在构造的实例
+        SyntaxKind::LAMBDA_EXPR => {
+            for child in node.children() {
+                walk_prologue(db, class, result, out, &child, true);
+            }
+        }
+        SyntaxKind::ASSIGN_EXPR => {
+            let assign = ast::AssignExpr::cast(node.clone());
+            let plain = assign
+                .as_ref()
+                .and_then(|a| a.op_token())
+                .is_some_and(|op| op.kind() == SyntaxKind::EQ);
+            if plain && !in_lambda {
+                if let Some(lhs) = assign.and_then(|a| a.lhs()) {
+                    if prologue_field_assignment(db, class, result, out, lhs.syntax()) {
+                        // 目标是允许的字段赋值：只检查右边
+                        if let Some(rhs) = ast::AssignExpr::cast(node.clone()).and_then(|a| a.rhs())
+                        {
+                            walk_prologue(db, class, result, out, rhs.syntax(), in_lambda);
+                        }
+                        return;
+                    }
+                }
+            }
+            for child in node.children() {
+                walk_prologue(db, class, result, out, &child, in_lambda);
+            }
+        }
+        SyntaxKind::THIS_EXPR => {
+            if let Some(this) = ast::ThisExpr::cast(node.clone()) {
+                check_prologue_this(class, result, out, &this, in_lambda);
+            }
+        }
+        SyntaxKind::SUPER_EXPR => {
+            let qualified =
+                ast::SuperExpr::cast(node.clone()).is_some_and(|sup| sup.qualifier().is_some());
+            // 不带限定的 super 在 lambda 之外已经由 early_references 报
+            if qualified || in_lambda {
+                if let Some(token) = node
+                    .children_with_tokens()
+                    .find(|token| token.kind() == SyntaxKind::SUPER_KW)
+                {
+                    report_prologue_reference(token.text_range(), "super", out);
+                }
+            }
+        }
+        SyntaxKind::FIELD_ACCESS => {
+            let access = ast::FieldAccess::cast(node.clone());
+            match access.as_ref().and_then(|a| a.receiver()) {
+                Some(ast::Expr::ThisExpr(this)) => {
+                    check_prologue_this(class, result, out, &this, in_lambda)
+                }
+                Some(ast::Expr::SuperExpr(sup)) => {
+                    if sup.qualifier().is_some() || in_lambda {
+                        if let Some(token) = node
+                            .children_with_tokens()
+                            .find(|token| token.kind() == SyntaxKind::SUPER_KW)
+                        {
+                            report_prologue_reference(token.text_range(), "super", out);
+                        }
+                    }
+                }
+                // 别的对象的字段可以读，只检查接收者
+                Some(receiver) => {
+                    walk_prologue(db, class, result, out, receiver.syntax(), in_lambda)
+                }
+                None => {}
+            }
+        }
+        SyntaxKind::METHOD_CALL => {
+            let call = ast::MethodCall::cast(node.clone());
+            match call.as_ref().and_then(|c| c.receiver()) {
+                Some(ast::Expr::ThisExpr(this)) => {
+                    check_prologue_this(class, result, out, &this, in_lambda)
+                }
+                Some(ast::Expr::SuperExpr(sup)) => {
+                    if sup.qualifier().is_some() || in_lambda {
+                        if let Some(token) = node
+                            .children_with_tokens()
+                            .find(|token| token.kind() == SyntaxKind::SUPER_KW)
+                        {
+                            report_prologue_reference(token.text_range(), "super", out);
+                        }
+                    }
+                }
+                Some(receiver) => {
+                    walk_prologue(db, class, result, out, receiver.syntax(), in_lambda)
+                }
+                // 不带接收者的调用：简单名，按隐式 this 检查
+                None => {
+                    if let Some(name) = call.as_ref().and_then(|c| c.name_ref()) {
+                        check_prologue_member(db, class, result, out, name.syntax());
+                    }
+                }
+            }
+            // 实参里的引用也要检查
+            if let Some(args) = call.and_then(|c| c.arg_list()) {
+                walk_prologue(db, class, result, out, args.syntax(), in_lambda);
+            }
+        }
+        SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL => {
+            // 目标（this / super）不在序言里检查，实参照常
+            if let Some(args) =
+                ast::ExplicitConstructorCall::cast(node.clone()).and_then(|call| call.arg_list())
+            {
+                walk_prologue(db, class, result, out, args.syntax(), in_lambda);
+            }
+        }
+        SyntaxKind::NAME_REF => {
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::NAME_EXPR)
+            {
+                check_prologue_member(db, class, result, out, node);
+            }
+        }
+        _ => {
+            for child in node.children() {
+                walk_prologue(db, class, result, out, &child, in_lambda);
+            }
+        }
+    }
+}
+
+/// 不带限定符的 `this`、以及 `当前类.this` 都引用正在构造的实例；`Outer.this` 指外层实例，
+/// 进入序言时已经构造好。
+fn check_prologue_this(
+    class: ClassId,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+    this: &ast::ThisExpr,
+    in_lambda: bool,
+) {
+    let Some(token) = this
+        .syntax()
+        .children_with_tokens()
+        .find(|token| token.kind() == SyntaxKind::THIS_KW)
+    else {
+        return;
+    };
+    let Some(qualifier) = this.qualifier() else {
+        // 不带限定的 this 在 lambda 之外已经由 constructor_rules 的 early_references 报，
+        // 这里只补 lambda 里的（lambda 捕获的仍是正在构造的实例）
+        if in_lambda {
+            report_prologue_reference(token.text_range(), "this", out);
+        }
+        return;
+    };
+    let Some(name) = qualifier
+        .syntax()
+        .descendants()
+        .find(|node| node.kind() == SyntaxKind::NAME_REF)
+    else {
+        return;
+    };
+    let Some(Resolution::Class(outer)) = result.resolution(name.text_range()) else {
+        return;
+    };
+    if *outer == class {
+        report_prologue_reference(token.text_range(), "this", out);
+    }
+}
+
+/// 简单名（或 `this.x` 之外的形式）引用的字段 / 方法：只报正在构造的实例上的实例成员。
+fn check_prologue_member(
+    db: &dyn Db,
+    class: ClassId,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+    name: &SyntaxNode,
+) {
+    match result.resolution(name.text_range()) {
+        Some(Resolution::Field(field)) => {
+            let Some(flags) = field_flags(db, *field) else {
+                return;
+            };
+            if flags.is_static() || !owns_instance(db, class, field.class) {
+                return;
+            }
+            let Some(data) = class_data(db, field.class) else {
+                return;
+            };
+            let Some(field) = data.fields.get(field.idx as usize) else {
+                return;
+            };
+            report_prologue_reference(name.text_range(), field.name.as_str(), out);
+        }
+        Some(Resolution::Method(method)) => {
+            let Some((flags, is_constructor)) = method_flags(db, *method) else {
+                return;
+            };
+            if flags.is_static() || is_constructor || !owns_instance(db, class, method.class) {
+                return;
+            }
+            let Some(data) = class_data(db, method.class) else {
+                return;
+            };
+            let Some(method) = data.methods.get(method.idx as usize) else {
+                return;
+            };
+            report_prologue_reference(name.text_range(), &format!("{}()", method.name), out);
+        }
+        _ => {}
+    }
+}
+
+/// `class`（或其父类型）的实例还没构造好：引用它的实例成员非法。
+fn owns_instance(db: &dyn Db, class: ClassId, declaring: ClassId) -> bool {
+    is_subtype(db, &Ty::class(class), &Ty::class(declaring))
+}
+
+/// 普通赋值（`=`）的目标是字段时检查并返回 `true`（目标已经处理，只需再走右边）。
+///
+/// 本类字段：静态字段总可以；实例字段没有初值才能赋值（有初值由这里报，final 的交给
+/// 给 final 赋值的检查）。父类型实例字段：父构造器还没运行，报引用。
+fn prologue_field_assignment(
+    db: &dyn Db,
+    class: ClassId,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+    target: &SyntaxNode,
+) -> bool {
+    let target = strip_parens(target.clone());
+    let (name, field) = match target.kind() {
+        SyntaxKind::NAME_EXPR => {
+            let Some(name) = target.children().find(|c| c.kind() == SyntaxKind::NAME_REF) else {
+                return false;
+            };
+            match result.resolution(name.text_range()) {
+                Some(Resolution::Field(field)) => (name, *field),
+                _ => return false,
+            }
+        }
+        SyntaxKind::FIELD_ACCESS => {
+            let Some(access) = ast::FieldAccess::cast(target) else {
+                return false;
+            };
+            let legal_receiver = match access.receiver() {
+                Some(ast::Expr::ThisExpr(this)) => this.qualifier().is_none(),
+                Some(ast::Expr::SuperExpr(_)) => true,
+                _ => return false,
+            };
+            if !legal_receiver {
+                return false;
+            }
+            let Some(name) = access.name_ref() else {
+                return false;
+            };
+            match result.resolution(name.syntax().text_range()) {
+                Some(Resolution::Field(field)) => (name.syntax().clone(), *field),
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+    let Some(flags) = field_flags(db, field) else {
+        return false;
+    };
+    // 静态字段不经过正在构造的实例
+    if flags.is_static() {
+        return true;
+    }
+    let Some(data) = class_data(db, field.class) else {
+        return false;
+    };
+    let Some(field_data) = data.fields.get(field.idx as usize) else {
+        return false;
+    };
+    if field.class == class {
+        // 本类实例字段：有初值时不能赋值（final 由给 final 赋值的检查报）
+        if crate::final_fields::has_initializer(db, field) == Some(true)
+            && !flags.contains(Modifiers::FINAL)
+        {
+            out.push(error(
+                name.text_range(),
+                DiagnosticCode::ConstructorPrologue,
+                base_db::tr!(
+                    "在调用父类构造器之前不能给有初值的字段 `{}` 赋值",
+                    "cannot assign initialized field '{}' before supertype constructor has been called",
+                    field_data.name
+                ),
+            ));
+        }
+        return true;
+    }
+    if owns_instance(db, class, field.class) {
+        report_prologue_reference(name.text_range(), field_data.name.as_str(), out);
+        return true;
+    }
+    // 外层类的字段：外层实例已经构造好
+    true
+}
+
+fn report_prologue_reference(range: TextRange, what: &str, out: &mut Vec<Diagnostic>) {
+    out.push(error(
+        range,
+        DiagnosticCode::ConstructorPrologue,
+        base_db::tr!(
+            "在调用父类构造器之前不能引用 `{}`",
+            "cannot reference {} before supertype constructor has been called",
+            what
+        ),
+    ));
+}
+
 pub(crate) fn typeck_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     crate::timing::timed("typeck::return_values", || return_values(view, out));
     crate::timing::timed("typeck::declarations", || declaration_checks(view, out));
@@ -7861,6 +8233,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
+        constructor_prologue(db, sema, file, &node, &result, out);
         crate::constructor_rules::constructor_rules(db, file, &node, out);
         switch_exhaustiveness(db, sema, file, &node, &result, out);
         switch_dominance(db, sema, file, &node, &result, out);

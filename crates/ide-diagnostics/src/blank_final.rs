@@ -77,6 +77,8 @@ pub(crate) struct MaybeAssigned<'a> {
     contexts: Vec<JumpContext>,
     /// 变量在声明处重新开始：`(声明所在的范围, 初始是否已赋值)`
     reset: Option<(TextRange, bool)>,
+    /// 遇到 `this(...)` 时算作可能已赋值：blank final 字段由被委托的构造器负责
+    delegation_assigns: bool,
 }
 
 impl<'a> MaybeAssigned<'a> {
@@ -86,7 +88,13 @@ impl<'a> MaybeAssigned<'a> {
             reports: Vec::new(),
             contexts: Vec::new(),
             reset: None,
+            delegation_assigns: false,
         }
+    }
+
+    /// `this(...)` 委托之后算作可能已赋值（只用于 blank final 字段；局部变量不受委托影响）。
+    pub(crate) fn delegation_assigns(&mut self) {
+        self.delegation_assigns = true;
     }
 
     /// 变量在 `range` 里的声明处重新开始：循环体里声明的局部变量每一轮都是新的。
@@ -291,6 +299,17 @@ impl<'a> MaybeAssigned<'a> {
             SyntaxKind::BINARY_EXPR => self.binary(node, state),
             // switch 语句由 `stmt` 处理，switch 表达式出现在表达式位置
             SyntaxKind::SWITCH_EXPR => self.switch(node, state),
+            // `this(...)` 之后，被委托的构造器可能已经给字段赋过值
+            SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL => {
+                let mut state = self.expr_children(node, state);
+                if self.delegation_assigns
+                    && ast::ExplicitConstructorCall::cast(node.clone())
+                        .is_some_and(|call| !call.is_super())
+                {
+                    state.assigned = true;
+                }
+                state
+            }
             kind if ast::Stmt::can_cast(kind) => self.stmt(node, state),
             _ => self.expr_children(node, state),
         }
