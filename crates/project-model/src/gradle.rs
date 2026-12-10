@@ -29,7 +29,10 @@ import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ModuleComponentSelector
 import org.gradle.api.artifacts.result.UnresolvedDependencyResult
 
-def javaAnalyzerOutput = new File(System.getProperty('javaAnalyzer.output'))
+// Older Gradle versions may not expose command-line -D properties via System during init.
+def javaAnalyzerOutputPath = gradle.startParameter.systemPropertiesArgs['javaAnalyzer.output'] ?:
+    System.getProperty('javaAnalyzer.output')
+def javaAnalyzerOutput = new File(javaAnalyzerOutputPath)
 // 被包含的构建和 buildSrc 的文件名带上构建的路径，排在根构建的工程后面
 def javaAnalyzerBuildPath = { g ->
     def names = []
