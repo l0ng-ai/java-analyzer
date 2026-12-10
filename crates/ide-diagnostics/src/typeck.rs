@@ -5268,18 +5268,25 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// 节点是不是接口 / 注解类型类体的直接成员：父节点是 CLASS_BODY，再往上一层是
-/// INTERFACE_DECL / ANNOTATION_TYPE_DECL。嵌套在接口里的类、接口里的嵌套类的成员都不算。
-fn is_interface_member(node: &SyntaxNode) -> bool {
+/// 节点是接口 / 注解类型类体的直接成员时，返回宿主声明的种类（INTERFACE_DECL /
+/// ANNOTATION_TYPE_DECL）：父节点是 CLASS_BODY，再往上一层是宿主声明。
+/// 嵌套在接口里的类、接口里的嵌套类的成员都不算。
+fn interface_member_owner(node: &SyntaxNode) -> Option<SyntaxKind> {
     node.parent()
         .filter(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
         .and_then(|body| body.parent())
-        .is_some_and(|decl| {
+        .map(|decl| decl.kind())
+        .filter(|kind| {
             matches!(
-                decl.kind(),
+                kind,
                 SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
             )
         })
+}
+
+/// 节点是不是接口 / 注解类型类体的直接成员。
+fn is_interface_member(node: &SyntaxNode) -> bool {
+    interface_member_owner(node).is_some()
 }
 
 /// 接口 / 注解类型字段上的修饰符合法性（JLS 9.3）：字段隐式 `public static final`，
@@ -5446,7 +5453,7 @@ fn type_decl_modifier_checks(decl: &ast::TypeDecl, out: &mut Vec<Diagnostic>) {
 
 /// 方法声明上的修饰符合法性。每个方法最多报一条：接口 / 注解类型方法上的非法修饰符
 /// 优先（javac 把它们拼在一条 `modifier ... not allowed here` 里），然后是修饰符组合矛盾，
-/// 最后是有方法体的抽象方法。
+/// 接着是接口方法的方法体规则，最后是有方法体的抽象方法。
 fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
     let Some(name) = method.name() else {
         return;
@@ -5455,11 +5462,12 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
     let list = method.modifier_list();
     let has = |kind| list.as_ref().is_some_and(|list| list.has(kind));
     let is_abstract = has(SyntaxKind::ABSTRACT_KW);
+    let interface_owner = interface_member_owner(method.syntax());
     // 接口 / 注解类型的方法不允许 protected / final / synchronized / native（JLS 9.4）。
     // javac 把它们按 protected,final,synchronized,native 的顺序拼在一条
     // `modifier ... not allowed here` 里报在方法名上，且优先于修饰符组合矛盾
     // （接口里的 `abstract native` 报的是 native，不是 abstract 和 native 的组合）。
-    if is_interface_member(method.syntax()) {
+    if interface_owner.is_some() {
         let illegal: Vec<&str> = [
             (SyntaxKind::PROTECTED_KW, "protected"),
             (SyntaxKind::FINAL_KW, "final"),
@@ -5504,6 +5512,41 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
             illegal_combination_message(a, b),
         ));
         return;
+    }
+    // JLS 9.4：接口方法带方法体的只能是 default / static / private 方法，这三种也必须带
+    // 方法体；其余方法（含显式 abstract）隐式 abstract，不能有方法体。注解类型元素永远没有
+    // 方法体（`int value() default 0;` 里的 default 不是修饰符，`default_value()` 才是它）。
+    // javac 分别报 `interface abstract methods cannot have body` 和
+    // `missing method body, or declare abstract`。
+    if let Some(owner) = interface_owner {
+        let has_body = method.body().is_some();
+        let has_body_modifier = has(SyntaxKind::DEFAULT_KW)
+            || has(SyntaxKind::STATIC_KW)
+            || has(SyntaxKind::PRIVATE_KW);
+        let is_annotation = owner == SyntaxKind::ANNOTATION_TYPE_DECL;
+        if has_body {
+            if is_annotation || !has_body_modifier {
+                out.push(error(
+                    range,
+                    DiagnosticCode::IllegalModifiers,
+                    base_db::tr!(
+                        "接口抽象方法不能有方法体",
+                        "interface abstract methods cannot have body"
+                    ),
+                ));
+                return;
+            }
+        } else if has_body_modifier && !is_annotation {
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                base_db::tr!(
+                    "缺少方法体，或者声明为 abstract",
+                    "missing method body, or declare abstract"
+                ),
+            ));
+            return;
+        }
     }
     if is_abstract && method.body().is_some() {
         out.push(error(

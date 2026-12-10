@@ -6825,6 +6825,104 @@ interface I {
         assert!(illegal.is_empty(), "{diags:?}");
     }
 
+    /// #268：接口方法的方法体规则（JLS 9.4）。没有 default / static / private 的方法
+    /// （含显式 abstract）隐式 abstract，不能有方法体；default / static / private 方法
+    /// 必须有方法体；注解类型元素也不能有方法体。
+    #[test]
+    fn rejects_issue_268_interface_method_bodies() {
+        let diags = check(
+            r#"
+interface I {
+    void f() { }
+    private void g();
+    default void h();
+    static void s();
+    private static void ps();
+    abstract void e() { }
+}
+@interface A {
+    int value() { return 1; }
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            illegal,
+            ["f", "g", "h", "s", "ps", "e", "value"],
+            "{diags:?}"
+        );
+    }
+
+    /// #268 的文案要和 javac 一致：隐式 abstract 带方法体（含注解类型元素）是
+    /// `interface abstract methods cannot have body`，default / static / private 缺方法体是
+    /// `missing method body, or declare abstract`。
+    #[test]
+    fn interface_method_body_messages() {
+        let messages: Vec<_> = check_messages(
+            r#"
+interface I {
+    void f() { }
+    default void h();
+}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(
+            messages,
+            [
+                base_db::tr!(
+                    "接口抽象方法不能有方法体",
+                    "interface abstract methods cannot have body"
+                ),
+                base_db::tr!(
+                    "缺少方法体，或者声明为 abstract",
+                    "missing method body, or declare abstract"
+                ),
+            ]
+        );
+    }
+
+    /// #268 合法的接口 / 注解类型方法体写法：default / static / private（含组合）带方法体，
+    /// 显式 / 隐式 abstract 不带方法体，注解类型元素（含默认值）没有方法体；嵌套类里的
+    /// abstract / native 方法不是接口成员，照常合法。
+    #[test]
+    fn accepts_legal_interface_method_bodies() {
+        let diags = check(
+            r#"
+interface I {
+    default void d() {}
+    static void s() {}
+    private void p() {}
+    private static void ps() {}
+    abstract void a();
+    void i();
+    public void pub();
+    @interface A {
+        int value();
+        int withDefault() default 0;
+        public abstract int other();
+    }
+    abstract class Nested {
+        abstract void a();
+        native void n();
+    }
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .collect();
+        assert!(illegal.is_empty(), "{diags:?}");
+    }
+
     /// 每个文件里错误级的诊断（提示和警告不算）。
     fn errors_in_all_files(text: &str) -> Vec<(String, DiagnosticCode, String)> {
         let fx = fixture(text);
