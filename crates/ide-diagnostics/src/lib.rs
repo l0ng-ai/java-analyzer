@@ -5531,6 +5531,73 @@ class Main {
         );
     }
 
+    /// #299：隐式默认构造器调用父类构造器时，父类声明的受检异常也要在 `new` 处检查。
+    #[test]
+    fn default_constructor_inherits_checked_exceptions() {
+        let diags = check(
+            r#"
+class E1 extends Exception {}
+class B { B() throws E1 {} }
+class D extends B {}
+class Use { void u() { new D(); } }
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["D"], "{diags:?}");
+    }
+
+    #[test]
+    fn default_constructor_inherited_checked_exceptions_handled() {
+        let diags = check(
+            r#"
+class E1 extends Exception {}
+class B { B() throws E1 {} }
+class D extends B { D() throws E1 {} }
+class Plain {}
+class Sub extends Plain {}
+class Use {
+    void caught() { try { new D(); } catch (E1 e) { } }
+    void declared() throws E1 { new D(); }
+    void plain() { new Sub(); }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert!(unhandled.is_empty(), "{diags:?}");
+    }
+
+    /// 没有声明构造器的类链：每一层默认构造器都继承上一层抛出的受检异常。
+    #[test]
+    fn default_constructor_inherits_checked_exceptions_through_chain() {
+        let diags = check(
+            r#"
+class E1 extends Exception {}
+class B { B() throws E1 {} }
+class C extends B {}
+class D extends C {}
+class Use {
+    void c() { new C(); }
+    void d() { new D(); }
+    void caught() { try { new D(); } catch (E1 e) { } }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["C", "D"], "{diags:?}");
+    }
+
     #[test]
     fn checked_exceptions_in_initializer_blocks() {
         let diags = check(
