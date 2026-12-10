@@ -784,6 +784,20 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::InvalidPattern,
                 ),
+                InferDiagnosticKind::NewTypeVariable { ty } => (
+                    base_db::tr!(
+                        "不能实例化类型变量 `{ty}`：`new` 后面需要类类型",
+                        "Unexpected type: cannot instantiate the type variable `{ty}`"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::ClassLiteralTypeVariable { ty } => (
+                    base_db::tr!(
+                        "不能从类型变量 `{ty}` 上取类字面量",
+                        "Cannot select from a type variable `{ty}`"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
             };
             out.push(Diagnostic {
                 range: diag.range,
@@ -10284,6 +10298,130 @@ class Outer {
         assert_eq!(
             cycles,
             ["A", "B", "Self", "I", "J", "C", "D", "Local"],
+            "{diags:?}"
+        );
+    }
+
+    /// #398：类型参数的上界成环（`T extends T`、`T extends U, U extends T`）报循环继承，
+    /// 和类一样只报在环上声明最靠前的那个上；F-bounded 的 `T extends Comparable<T>`、
+    /// 上界里的类类型实参不构成环。
+    #[test]
+    fn cyclic_type_parameter_bounds_are_reported() {
+        let diags = check(
+            r#"
+class Self<T extends T> {}
+class Mutual<T extends U, U extends T> {}
+class Chain<T extends U, U extends V, V extends T> {}
+class TwoCycles<T extends T, U extends U> {}
+class Fine<T extends Comparable<T>> {}
+class Fine2<T extends U, U extends java.util.List<T>> {}
+class Fine3<T extends U & Comparable<T>, U extends Object> {}
+"#,
+        );
+        let cycles: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::CyclicInheritance)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(cycles, ["T", "T", "T", "T", "U"], "{diags:?}");
+        assert_eq!(diags.len(), 5, "{diags:?}");
+    }
+
+    /// #399 / #400：`new T()` 和 `T.class`（含 `T[].class`）都不合法；
+    /// `new Object()`、`Integer.class` 在泛型类里合法。
+    #[test]
+    fn rejects_type_variable_instantiation_and_class_literal() {
+        let diags = check(
+            r#"
+class New<T> {
+    Object a = new T();
+    Object b = T.class;
+    Object c = T[].class;
+    Object ok = new Object();
+    Class<?> ok2 = Integer.class;
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["T", "T.class", "T[].class"], "{diags:?}");
+        assert_eq!(diags.len(), 3, "{diags:?}");
+    }
+
+    /// #402：类型实参个数和类型参数对不上（`java.util.List<String, Integer>`），带限定名的
+    /// 类型也算；正确的个数、限定类型里每一段的正确个数都不报。
+    #[test]
+    fn wrong_number_of_type_arguments() {
+        let diags = check(
+            r#"
+class Main {
+    java.util.List<String, Integer> bad;
+    java.util.Map<String> bad2;
+    java.util.List<String> ok;
+    java.util.Map<String, Integer> ok2;
+    Outer<String>.Inner<Integer> ok3;
+}
+class Outer<T> { class Inner<U> {} }
+"#,
+        );
+        let messages: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 报在类型实参列表上
+        assert_eq!(messages, ["<String, Integer>", "<String>"], "{diags:?}");
+        assert_eq!(diags.len(), 2, "{diags:?}");
+    }
+
+    /// #401：通配符参数化类型上的成员访问先做捕获转换。
+    /// `List<? extends Number>.add(1)`、把 `List<? super Integer>.get(0)` 赋给 `Integer`
+    /// 都报错；读到上界、写到下界、同一个捕获变量之间传值不报。
+    #[test]
+    fn wildcard_capture_on_member_access() {
+        let diags = check(
+            r#"
+import java.util.List;
+class Cap {
+    void write(List<? extends Number> up) { up.add(1); }
+    void read(List<? super Integer> down) { Integer i = down.get(0); }
+    void okRead(List<? extends Number> up) { Number n = up.get(0); }
+    void okWrite(List<? super Integer> down) { down.add(1); }
+}
+class Box<T extends Number> {
+    T get() { return null; }
+    void set(T value) {}
+    void read(Box<? super Integer> box) { Integer i = box.get(); }
+    void okRead(Box<? super Integer> box) { Number n = box.get(); }
+    void okWrite(Box<? super Integer> box) { box.set(1); }
+    void badWrite(Box<? super Integer> box) { box.set(1.0); }
+    void badExtends(Box<? extends Integer> box) { box.set(1); }
+}
+"#,
+        );
+        // 未使用的局部变量另有 UnusedLocal，这里只看类型错误
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::ArgumentMismatch, "add"),
+                (DiagnosticCode::TypeMismatch, "down.get(0)"),
+                (DiagnosticCode::TypeMismatch, "box.get()"),
+                (DiagnosticCode::ArgumentMismatch, "set"),
+                (DiagnosticCode::ArgumentMismatch, "set"),
+            ],
             "{diags:?}"
         );
     }

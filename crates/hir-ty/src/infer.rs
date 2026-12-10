@@ -370,6 +370,14 @@ pub enum InferDiagnosticKind {
         required: String,
         found: String,
     },
+    /// `new T()`：用类型变量创建实例（JLS 15.9 要求类型是类类型）
+    NewTypeVariable {
+        ty: String,
+    },
+    /// `T.class`：在类型变量上取类字面量（JLS 15.8.2 要求是可具体化的类型）
+    ClassLiteralTypeVariable {
+        ty: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]

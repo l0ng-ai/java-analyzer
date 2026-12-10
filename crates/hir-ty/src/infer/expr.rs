@@ -46,6 +46,16 @@ fn is_diamond_anonymous(arg: &ast::Expr) -> bool {
     matches!(arg, ast::Expr::NewExpr(new) if new.body().is_some()) && is_diamond_new(arg)
 }
 
+/// 类字面量的类型里的类型变量（`T.class`、`T[].class`）：javac 报 cannot select from a
+/// type variable。数组一直往里看，别的类型实参位置不算（`List<T>.class` 是另一条规则）。
+fn class_literal_type_param(ty: &Ty) -> Option<hir_def::TypeParamId> {
+    match ty {
+        Ty::TypeParam(param) => Some(*param),
+        Ty::Array(element) => class_literal_type_param(element),
+        _ => None,
+    }
+}
+
 /// 方法引用（`Foo::bar`、`Foo::new`）在同名候选里选中的那一个：函数类型的形参个数对得上、
 /// 各形参都能传进去的候选里最具体的；没有时退到形参个数对得上的，最后是第一个。
 /// 函数类型未知时取第一个。`takes_receiver`：候选把函数类型的第一个形参当接收者
@@ -548,6 +558,16 @@ impl InferCtx<'_> {
                     _ => None,
                 };
                 let ty = inner_of_qualifier.unwrap_or_else(|| self.lower_ty(&ty_node));
+                if let Ty::TypeParam(param) = &ty {
+                    if !self.suppress_unresolved {
+                        self.diagnostic(
+                            ty_node.syntax().text_range(),
+                            InferDiagnosticKind::NewTypeVariable {
+                                ty: crate::ty::type_param_name(db, *param),
+                            },
+                        );
+                    }
+                }
                 let (diamond, key) = match &ty_node {
                     ast::Type::ClassType(class_ty) => (
                         class_ty
@@ -718,16 +738,41 @@ impl InferCtx<'_> {
                 expected.cloned().unwrap_or(Ty::Unknown)
             }
             ast::Expr::ClassLiteral(it) => {
+                let mut type_var = None;
                 let inner = if let Some(t) = it.ty() {
-                    self.lower_ty(&t)
+                    let inner = self.lower_ty(&t);
+                    type_var = class_literal_type_param(&inner);
+                    inner
                 } else if let Some(e) = it.expr() {
-                    match self.infer_value(&e, None) {
+                    // `T.class` 解析成 `CLASS_LITERAL(NameExpr)`：名字的解析结果还是类型变量时
+                    // 它没有被局部变量或字段遮住
+                    let value = self.infer_value(&e, None);
+                    if let ast::Expr::NameExpr(name) = &e {
+                        if let Some(name_ref) = name.name_ref() {
+                            if let Some(Resolution::TypeParam(param)) =
+                                self.result.resolutions.get(&name_ref.syntax().text_range())
+                            {
+                                type_var = Some(*param);
+                            }
+                        }
+                    }
+                    match value {
                         Value::Type(class) => Ty::class(class),
                         _ => Ty::Unknown,
                     }
                 } else {
                     Ty::Unknown
                 };
+                if let Some(param) = type_var {
+                    if !self.suppress_unresolved {
+                        self.diagnostic(
+                            it.syntax().text_range(),
+                            InferDiagnosticKind::ClassLiteralTypeVariable {
+                                ty: crate::ty::type_param_name(db, param),
+                            },
+                        );
+                    }
+                }
                 match lookup_class(db, "java/lang/Class") {
                     Some(class) => Ty::class_with_args(class, vec![inner.boxed(db)]),
                     None => Ty::Unknown,
@@ -2843,10 +2888,21 @@ impl InferCtx<'_> {
                 if generic {
                     return true;
                 }
+                let param = &formals[idx];
+                // 捕获变量：实参必须落在它的下界里（`? super L` 收 L 的子类型），
+                // `? extends` 捕获出来的变量只收 null 和它自己
+                if let Ty::Wildcard(crate::ty::Wildcard::Capture { upper, .. }) = param {
+                    if self.type_is_certain(&arg_exprs[idx])
+                        && !arg.contains_unknown()
+                        && self.capture_upper_is_certain(upper)
+                    {
+                        return !crate::subtype::is_assignable(db, arg, param);
+                    }
+                    return false;
+                }
                 let Some(arg) = self.erased_arg(arg, &arg_exprs[idx]) else {
                     return false;
                 };
-                let param = &formals[idx];
                 let param = match param {
                     Ty::Primitive(_) => param.clone(),
                     Ty::Class(class, _) if self.hierarchy_is_reliable(*class) => Ty::class(*class),
@@ -3501,19 +3557,47 @@ impl InferCtx<'_> {
         if !matches!(receiver, Ty::Class(..) | Ty::TypeParam(_)) {
             return false;
         }
-        let Some(found) = crate::subtype::find_super_keeping_raw(self.db, receiver, declaring)
+        // 成员类型用的代换先做捕获转换：通配符实参不再原样代换，声明上界已经并进捕获变量
+        let captured = crate::ty::Subst::capture_receiver(self.db, receiver);
+        let Some(found) = crate::subtype::find_super_keeping_raw(self.db, &captured, declaring)
         else {
             return false;
         };
-        // 通配符实参原样代换进成员类型，丢了捕获变量的声明上界：`Segment<K, V, E extends
+        // 通配符实参原样代换进成员类型时丢了捕获变量的声明上界：`Segment<K, V, E extends
         // Entry<K, V, E>, ..>` 的 `seg.table` 在 `Segment<.., ?, ..>` 上实际是
-        // `AtomicReferenceArray<CAP extends Entry<..>>`，代换出来却成了 `AtomicReferenceArray<?>`
+        // `AtomicReferenceArray<CAP extends Entry<..>>`。捕获变量（上界已经算好、没有未知
+        // 部分）是可靠的，别的通配符只在类型参数没有声明上界时才算可靠。
         !found.type_args().is_empty()
             && found
                 .type_args()
                 .iter()
                 .zip(&data.type_params)
-                .all(|(arg, param)| !arg.is_wildcard() || param.bounds.is_empty())
+                .all(|(arg, param)| {
+                    !arg.is_wildcard()
+                        || param.bounds.is_empty()
+                        || matches!(arg, Ty::Wildcard(crate::ty::Wildcard::Capture { .. }))
+                            && !arg.contains_unknown()
+                })
+    }
+
+    /// 捕获变量的上界完全确定：涉及的类层次结构可靠，没有未知部分和不在作用域里的类型参数。
+    fn capture_upper_is_certain(&self, upper: &Ty) -> bool {
+        match upper {
+            Ty::Class(class, args) => {
+                self.hierarchy_is_reliable(*class)
+                    && args.iter().all(|arg| self.capture_upper_is_certain(arg))
+            }
+            Ty::Intersection(parts) => parts.iter().all(|part| self.capture_upper_is_certain(part)),
+            Ty::TypeParam(param) => self.type_param_in_scope(*param),
+            Ty::Wildcard(crate::ty::Wildcard::Capture { upper, lower }) => {
+                self.capture_upper_is_certain(upper)
+                    && lower
+                        .as_ref()
+                        .is_none_or(|lower| self.capture_upper_is_certain(lower))
+            }
+            Ty::Unknown => false,
+            _ => true,
+        }
     }
 
     /// 不带限定符地访问 `declaring` 类的实例成员（接收者是某一层的 `this`）时，成员的类型是确定的。

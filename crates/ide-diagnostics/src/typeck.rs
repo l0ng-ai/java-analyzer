@@ -5235,12 +5235,12 @@ fn type_arg_shape(db: &dyn Db, ty: &Ty, class_ty: &ast::ClassType, out: &mut Vec
             ));
         }
     }
-    // 带限定符的类型（`Outer<A>.Inner<B>`）各段的类型实参分属不同的类，这里只看单段的
-    if class_ty.qualifier().is_some()
-        || class_ty
-            .syntax()
-            .parent()
-            .is_some_and(|p| p.kind() == SyntaxKind::CLASS_TYPE)
+    // 限定类型里的每一段是单独的 CLASS_TYPE 节点，最外层节点只看最后一段（`java.util.List`、
+    // `Outer<A>.Inner<B>` 都按解析出的那个类检查）；作为别的类型限定符的那一段由它自己的节点检查
+    if class_ty
+        .syntax()
+        .parent()
+        .is_some_and(|p| p.kind() == SyntaxKind::CLASS_TYPE)
     {
         return;
     }
@@ -5680,6 +5680,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         if node.kind() == SyntaxKind::TYPE_PARAM_LIST {
             duplicate_type_params(&node, out);
+            type_param_bound_cycles(db, sema, file, &node, out);
             if !escaped {
                 type_var_followed_by_bounds(&node, out);
             }
@@ -6910,6 +6911,88 @@ fn type_param_owner(list: &SyntaxNode) -> (&'static str, String) {
         );
     }
     (base_db::trs!("类型", "type"), String::new())
+}
+
+/// 类型参数的上界成环（`T extends T`、`T extends U, U extends T`）：javac 报
+/// cyclic inheritance involving T。上界里的类类型实参不构成依赖（`T extends Comparable<T>`
+/// 合法）：只有上界本身就是类型变量（或者交叉类型里的成员是）才算一条边。
+fn type_param_bound_cycles(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    list: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let scope = sema.type_scope(file, list);
+    let params: Vec<(ast::TypeParam, hir::TypeParamId)> = list
+        .children()
+        .filter_map(ast::TypeParam::cast)
+        .filter_map(|param| {
+            let name = param.name()?;
+            match hir::resolve_simple_type(db, &scope, name.text().as_str())? {
+                hir::TypeNs::TypeParam(id) => Some((param, id)),
+                hir::TypeNs::Class(_) => None,
+            }
+        })
+        .collect();
+    let mut reported: FxHashSet<hir::TypeParamId> = FxHashSet::default();
+    for (param, id) in &params {
+        if reported.contains(id) {
+            continue;
+        }
+        let reachable = type_param_reachable(db, *id);
+        if !reachable.contains(id) {
+            continue;
+        }
+        // 同一个环（强连通分量）只报一次，报在声明里最靠前的那个上（javac 的行为）
+        for (_, other) in &params {
+            if reachable.contains(other) && type_param_reachable(db, *other).contains(id) {
+                reported.insert(*other);
+            }
+        }
+        let Some(name) = param.name() else { continue };
+        out.push(error(
+            name.syntax().text_range(),
+            DiagnosticCode::CyclicInheritance,
+            base_db::tr!(
+                "循环继承：`{}`",
+                "cyclic inheritance involving `{}`",
+                name.text()
+            ),
+        ));
+    }
+}
+
+/// 从 `start` 沿着上界里的类型变量依赖能到达的类型参数（成环时包含 `start` 自己）。
+fn type_param_reachable(db: &dyn Db, start: hir::TypeParamId) -> FxHashSet<hir::TypeParamId> {
+    let mut seen: FxHashSet<hir::TypeParamId> = FxHashSet::default();
+    let mut stack = type_param_bound_targets(db, start);
+    while let Some(current) = stack.pop() {
+        if current == start {
+            seen.insert(current);
+            continue;
+        }
+        if seen.insert(current) {
+            stack.extend(type_param_bound_targets(db, current));
+        }
+    }
+    seen
+}
+
+/// 类型参数的上界直接依赖的类型参数：上界是类型变量，或者交叉类型里有类型变量。
+fn type_param_bound_targets(db: &dyn Db, id: hir::TypeParamId) -> Vec<hir::TypeParamId> {
+    fn collect(ty: &Ty, out: &mut Vec<hir::TypeParamId>) {
+        match ty {
+            Ty::TypeParam(param) => out.push(*param),
+            Ty::Intersection(parts) => parts.iter().for_each(|part| collect(part, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for bound in type_param_bounds(db, id).iter() {
+        collect(bound, &mut out);
+    }
+    out
 }
 
 /// 记录声明里同名的组件（JLS 8.10.1）。

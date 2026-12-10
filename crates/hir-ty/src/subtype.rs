@@ -201,12 +201,18 @@ pub fn is_subtype(db: &dyn Db, sub: &Ty, sup: &Ty) -> bool {
         (Ty::Primitive(a), Ty::Primitive(b)) => primitive_widens(*a, *b),
         (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
         (Ty::Null, _) => true,
+        // 捕获变量是它上界的子类型（`CAP extends Number` 可以当作 Number 用）
+        (Ty::Wildcard(Wildcard::Capture { upper, .. }), _) => is_subtype(db, upper, sup),
         // 还没推断出来的类型参数：从宽
         (_, Ty::TypeParam(_)) => true,
         (_, Ty::Intersection(parts)) => parts.iter().all(|p| is_subtype(db, sub, p)),
         (_, Ty::Wildcard(Wildcard::Unbounded)) => true,
         (_, Ty::Wildcard(Wildcard::Extends(bound))) => is_subtype(db, sub, bound),
         (_, Ty::Wildcard(Wildcard::Super(bound))) => is_subtype(db, bound, sub),
+        // 赋给捕获变量：只有当值在下界之内（`? super L` 捕获出来的变量收 L 及其子类型）
+        (_, Ty::Wildcard(Wildcard::Capture { lower, .. })) => lower
+            .as_ref()
+            .is_some_and(|lower| is_subtype(db, sub, lower)),
         (_, Ty::Class(class, _)) if is_object(db, *class) => true,
         (Ty::Array(a), Ty::Array(b)) => {
             if a.is_primitive() || b.is_primitive() {
@@ -359,6 +365,11 @@ impl<'a> Incompatibility<'a> {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
                 in_args && self.plain(bound, true)
             }
+            // 捕获变量是真正的类型：上下界都确定就可以拿来下结论
+            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+                self.plain(upper, true)
+                    && lower.as_ref().is_none_or(|lower| self.plain(lower, true))
+            }
             Ty::TypeParam(param) => in_args || (self.in_scope)(*param),
             Ty::Unknown => in_args,
             _ => false,
@@ -397,9 +408,21 @@ impl<'a> Incompatibility<'a> {
         if depth > 8 || self.is_unknown(sub) || self.is_unknown(sup) {
             return false;
         }
+        if sub == sup {
+            return false;
+        }
         let db = self.db;
         match (sub, sup) {
             (Ty::TypeParam(a), Ty::TypeParam(b)) if a == b => false,
+            // 捕获变量是它上界的子类型
+            (Ty::Wildcard(Wildcard::Capture { upper, .. }), _) => {
+                self.not_subtype(upper, sup, depth + 1)
+            }
+            // 值不是捕获变量的子类型，除非它在捕获变量的下界之内
+            (_, Ty::Wildcard(Wildcard::Capture { lower, .. })) => match lower {
+                Some(lower) => self.not_subtype(sub, lower, depth + 1),
+                None => true,
+            },
             // 类型变量是它的某个上界的子类型时才可能是 `sup` 的子类型
             (Ty::TypeParam(a), _) => self
                 .bounds_of(*a)
@@ -540,9 +563,27 @@ impl<'a> Incompatibility<'a> {
     /// 捕获变量的上界：通配符的界和类型参数声明的上界（的交）。上界提到了类型参数
     /// （`T extends Comparable<T>`）时代换出来的是捕获变量，不深究，给 `None`。
     fn capture_uppers(&self, param: hir_def::TypeParamId, wildcard: &Ty) -> Option<Vec<Ty>> {
+        fn flatten(ty: &Ty, out: &mut Vec<Ty>) {
+            match ty {
+                Ty::Intersection(parts) => parts.iter().for_each(|part| flatten(part, out)),
+                other => out.push(other.clone()),
+            }
+        }
         let mut uppers: Vec<Ty> = Vec::new();
-        if let Ty::Wildcard(Wildcard::Extends(w)) = wildcard {
-            uppers.push((**w).clone());
+        match wildcard {
+            Ty::Wildcard(Wildcard::Extends(w)) => uppers.push((**w).clone()),
+            // 捕获变量的上界已经把声明上界并进去了
+            Ty::Wildcard(Wildcard::Capture { upper, .. }) => {
+                flatten(upper, &mut uppers);
+                if uppers.iter().any(|upper| !self.is_plain(upper)) {
+                    return None;
+                }
+                if uppers.is_empty() {
+                    uppers.push(Ty::object(self.db));
+                }
+                return Some(uppers);
+            }
+            _ => {}
         }
         for declared in type_param_bounds(self.db, param).iter() {
             if crate::method_resolution::mentions_type_param(declared) || !self.is_plain(declared) {
