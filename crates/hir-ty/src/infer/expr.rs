@@ -4889,10 +4889,22 @@ impl InferCtx<'_> {
         {
             return;
         }
+        // 多版本 jar 换掉的类（另加的重载、泛型与否、函数类型的形参）这里只看得到基础版本
+        let versioned = || {
+            crate::subtype::all_super_tys(db, &receiver)
+                .into_iter()
+                .chain(target.cloned())
+                .any(|ty| matches!(ty, Ty::Class(c, _) if hir_def::has_versioned_copy(db, c)))
+        };
         let range = method_ref.syntax().text_range();
         let generic_class = class_header(db, *class).is_some_and(|d| !d.type_params.is_empty());
         if method_ref.is_constructor() {
-            if is_type && generic_class && !written_args && has_type_args(method_ref.syntax()) {
+            if is_type
+                && generic_class
+                && !written_args
+                && has_type_args(method_ref.syntax())
+                && !versioned()
+            {
                 self.diagnostic(
                     range,
                     InferDiagnosticKind::InvalidMethodRef {
@@ -5002,7 +5014,7 @@ impl InferCtx<'_> {
                         _ => false,
                     })
         };
-        if let Some(reason) = reason.filter(|_| !has_ignorable()) {
+        if let Some(reason) = reason.filter(|_| !has_ignorable() && !versioned()) {
             self.diagnostic(range, InferDiagnosticKind::InvalidMethodRef { reason });
         }
     }

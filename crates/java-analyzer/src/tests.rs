@@ -5090,3 +5090,100 @@ fn find_usages_without_a_symbol_is_null() {
     assert_eq!(result, Value::Null);
     client.shutdown();
 }
+
+/// 多版本 jar 的 `META-INF/versions/N/` 可以给类换掉方法（javac 按 `--release` 读那一份），
+/// 只看基础版本时候选不全，方法引用的静态性和参数个数不能下结论。
+#[test]
+fn method_ref_shape_skips_classes_replaced_in_multi_release_jars() {
+    let config = "\
+[[module]]
+name = \"app\"
+root = \"app\"
+sources = [\"src\"]
+classpath = [\"../lib/api-0.jar\", \"../lib/api-1.jar\"]
+";
+    let main = "package app;\nimport api.G;\nimport api.H;\nimport api.K;\nimport api.S;\nimport java.util.function.ToIntBiFunction;\nimport java.util.function.ToIntFunction;\nclass Main {\n    ToIntFunction<G> versioned = G::m;\n    ToIntFunction<H> plain = H::m;\n    ToIntFunction<K> earlier = K::m;\n    ToIntBiFunction<Sub, Object> inherited = Sub::m;\n}\nclass Sub extends S {\n    static int m() { return 0; }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+    ]);
+    // Java 25 版本里的 `m` 是实例方法：`G::m` 对 javac 合法
+    let mut instance = class_bytes_with_static_method("api/G", "m", "()I");
+    let flags = instance.len() - 10;
+    instance[flags..flags + 2].copy_from_slice(&0x0001u16.to_be_bytes());
+    // 父类 `S` 的 Java 25 版本才有实例方法 `m(Object)`：`Sub::m` 对 javac 合法
+    let mut s_instance = class_bytes_with_static_method("api/S", "m", "(Ljava/lang/Object;)I");
+    let flags = s_instance.len() - 10;
+    s_instance[flags..flags + 2].copy_from_slice(&0x0001u16.to_be_bytes());
+    write_jar(
+        &project.path("lib/api-1.jar"),
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n".to_vec(),
+            ),
+            (
+                "api/G.class",
+                class_bytes_with_static_method("api/G", "m", "()I"),
+            ),
+            (
+                "api/H.class",
+                class_bytes_with_static_method("api/H", "m", "()I"),
+            ),
+            (
+                "api/K.class",
+                class_bytes_with_static_method("api/K", "m", "()I"),
+            ),
+            (
+                "api/S.class",
+                class_bytes_with_static_method("api/S", "x", "()I"),
+            ),
+            ("META-INF/versions/25/api/G.class", instance),
+            ("META-INF/versions/25/api/S.class", s_instance),
+        ],
+    );
+
+    // 类路径上更靠前的 jar 只在版本目录里有 `K`：javac 用的是它，不是后面 jar 的基础版本
+    let mut k_instance = class_bytes_with_static_method("api/K", "m", "()I");
+    let flags = k_instance.len() - 10;
+    k_instance[flags..flags + 2].copy_from_slice(&0x0001u16.to_be_bytes());
+    write_jar(
+        &project.path("lib/api-0.jar"),
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n".to_vec(),
+            ),
+            ("META-INF/versions/25/api/K.class", k_instance),
+        ],
+    );
+    let mut client = Client::start_with_locale(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "semanticTokens": { "refreshSupport": true } }
+        }),
+        Value::Null,
+        Some("en"),
+    );
+    let url = project.url("app/src/app/Main.java");
+    client.open(&url, main);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let lines: Vec<u64> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Invalid method reference"))
+        })
+        .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, vec![9], "{report}");
+    client.shutdown();
+}

@@ -570,6 +570,34 @@ pub fn class_decl_file(db: &dyn Db, id: ClassId) -> Option<SourceFile> {
     }
 }
 
+/// 多版本 jar 里覆盖 `name` 的条目（不带扩展名）：`META-INF/versions/N/<name>`。
+pub(crate) fn versioned_entries(name: &str) -> impl Iterator<Item = String> + '_ {
+    (9..=30).map(move |v| format!("META-INF/versions/{v}/{name}"))
+}
+
+/// 类路径上的类可能被多版本 jar 换掉：类路径上有容器带着它的 `META-INF/versions/N/` 版本。
+/// javac 按 `--release` 用那一份（也会用更靠前的 jar 里只有版本目录的那一份），这里只读基础版本。
+/// 源码类和 JDK 的类不算。
+pub fn has_versioned_copy(db: &dyn Db, id: ClassId) -> bool {
+    has_versioned_copy_tracked(db, workspace(db), id)
+}
+
+// 每次探测要把类路径上每个 jar 的每个版本目录都问一遍，按类缓存
+#[salsa::tracked]
+fn has_versioned_copy_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> bool {
+    let Some(ClassOrigin::Binary { container }) = class_origin(db, id) else {
+        return false;
+    };
+    let class_path = workspace(db).class_path(db);
+    let name = id.binary_name(db);
+    !class_path.is_jdk_container(container)
+        && versioned_entries(&name).any(|entry| {
+            !class_path
+                .read_resources(&format!("{entry}.class"))
+                .is_empty()
+        })
+}
+
 /// 类所在的源码文件（二进制类返回 `None`）。
 pub fn class_source_file(db: &dyn Db, id: ClassId) -> Option<SourceFile> {
     match class_origin(db, id)? {
