@@ -395,6 +395,29 @@ pub enum InferDiagnosticKind {
     ClassLiteralTypeVariable {
         ty: String,
     },
+    /// 方法引用的两个候选同样适用，谁也不比谁更具体（`Character::toString`：静态的
+    /// `toString(char)` 和实例的 `toString()`）
+    AmbiguousMethodRef {
+        name: Name,
+        /// 两个候选，形如 `Character.toString(char)`
+        first: String,
+        second: String,
+    },
+    /// 绑定查找（`expr::m`、`super::m`）引用静态方法：静态方法没有接收者（JLS 15.13.1）
+    StaticMethodInBoundLookup {
+        name: Name,
+        method: String,
+    },
+    /// 方法引用指向当前代码访问不到的成员
+    InaccessibleMethodRef {
+        name: Name,
+        class: String,
+    },
+    /// 泛型方法调用的类型参数只能由 lambda / 方法引用的形参类型推断，又没有函数式接口上界
+    CannotInferTypeVars {
+        name: Name,
+        vars: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]

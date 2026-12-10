@@ -3307,6 +3307,13 @@ fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
     }
 }
 
+fn overrides(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
+    overridden_methods(db, method)
+        .methods
+        .iter()
+        .any(|o| o.method == other)
+}
+
 /// 两个方法确定互不覆写：覆写关系已经算过，并且两个方向都没有判断不了的部分
 /// （[`hir::Overridden::undecided`] / [`hir::Overridden::uncertain`]）。
 fn certainly_not_overriding(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
@@ -3314,13 +3321,6 @@ fn certainly_not_overriding(db: &dyn Db, method: MethodId, other: MethodId) -> b
     !relation.methods.iter().any(|o| o.method == other)
         && !relation.undecided
         && !relation.uncertain
-}
-
-fn overrides(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
-    overridden_methods(db, method)
-        .methods
-        .iter()
-        .any(|o| o.method == other)
 }
 
 fn params_text(db: &dyn Db, params: &[Ty]) -> String {

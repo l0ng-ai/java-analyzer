@@ -19,7 +19,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   check reports only when that interface resolves from the JDK; with no resolvable JDK nothing is
   reported.
 - **Generic inference**: type parameters that cannot be inferred stay unknown (no error, but some
-  completions may be missing).
+  completions may be missing). A lambda or method reference argument that only an unbound type
+  variable without a functional-interface bound could accept is reported (`List.of(() -> {})`);
+  when the target type or another argument may still determine it, nothing is reported.
 - **Duplicate top-level classes** are compared per compile context: the same module and the same
   kind of source root (main vs test / generated) count as one javac invocation, and files outside
   any known source root count as one context together. Generated sources are leniently grouped

@@ -833,6 +833,38 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
+                InferDiagnosticKind::AmbiguousMethodRef {
+                    name,
+                    first,
+                    second,
+                } => (
+                    base_db::tr!(
+                        "方法引用 `{name}` 不明确：`{first}` 和 `{second}` 都匹配",
+                        "Method reference `{name}` is ambiguous: both `{first}` and `{second}` match"
+                    ),
+                    DiagnosticCode::AmbiguousCall,
+                ),
+                InferDiagnosticKind::StaticMethodInBoundLookup { name, method } => (
+                    base_db::tr!(
+                        "方法引用不能通过实例限定符引用静态方法 `{method}`",
+                        "Static method `{method}` cannot be referenced through a bound lookup (`{name}`)"
+                    ),
+                    DiagnosticCode::UnresolvedMethod,
+                ),
+                InferDiagnosticKind::InaccessibleMethodRef { name, class } => (
+                    base_db::tr!(
+                        "方法 `{name}` 在 `{class}` 中不可访问",
+                        "`{name}` is not accessible in `{class}`"
+                    ),
+                    DiagnosticCode::InaccessibleMember,
+                ),
+                InferDiagnosticKind::CannotInferTypeVars { name, vars } => (
+                    base_db::tr!(
+                        "无法推断 `{name}` 的类型参数 {vars}：实参不是函数式接口",
+                        "Cannot infer type-variable(s) {vars} for `{name}`: argument is not a functional interface"
+                    ),
+                    DiagnosticCode::ArgumentMismatch,
+                ),
             };
             out.push(Diagnostic {
                 range: diag.range,
@@ -13086,6 +13118,175 @@ class Main {
                 .iter()
                 .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
             "{diags:?}"
+        );
+    }
+    /// #525：`Type::toString` 同时匹配静态 `toString(T)` 和实例 `toString()`，谁也不比谁更
+    /// 具体时报歧义。只有一边适用时（静态方法的形参是包装类、实例的接收者正好是这个类、
+    /// 绑定引用）保持安静。
+    #[test]
+    fn ambiguous_method_reference_between_static_and_instance() {
+        let diags = check(
+            r#"
+import java.util.function.Function;
+import java.util.function.Supplier;
+class Boxed {
+    static String toString(int x) { return ""; }
+    public String toString() { return ""; }
+}
+class Ambiguous {
+    static String toString(Ambiguous x) { return ""; }
+    public String toString() { return ""; }
+}
+class Inherited {
+    static String toString(Inherited x) { return ""; }
+}
+class Main {
+    void m(Boxed b) {
+        Function<Ambiguous, String> f = Ambiguous::toString;
+        Function<Inherited, String> j = Inherited::toString;
+        Function<Integer, String> g = Boxed::toString;
+        Function<Boxed, String> h = Boxed::toString;
+        Function<StringBuilder, String> k = StringBuilder::toString;
+        Supplier<String> i = b::toString;
+    }
+}
+"#,
+        );
+        let ambiguous: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AmbiguousCall)
+            .collect();
+        assert_eq!(
+            ambiguous,
+            [
+                (
+                    DiagnosticCode::AmbiguousCall,
+                    "Ambiguous::toString".to_owned()
+                ),
+                (
+                    DiagnosticCode::AmbiguousCall,
+                    "Inherited::toString".to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// #526：`super::gs` 是绑定查找，静态方法没有接收者；实例方法的 `super::g` 合法。
+    #[test]
+    fn static_method_in_bound_lookup_is_invalid() {
+        let diags = check(
+            r#"
+class A { static void gs() { } void g() { } }
+class B extends A {
+    Runnable ok = super::g;
+    Runnable r = super::gs;
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedMethod)
+            .collect();
+        assert_eq!(
+            errors,
+            [(DiagnosticCode::UnresolvedMethod, "super::gs".to_owned())]
+        );
+    }
+
+    /// #527：类型参数只能由 lambda / 方法引用的形参类型推断、又没有函数式接口上界时，
+    /// javac 推断失败；有目标类型或显式类型实参时是合法的，lambda 的类型也不能是 `?`。
+    #[test]
+    fn cannot_infer_type_variable_from_lambda_argument() {
+        let diags = check(
+            r#"
+interface IntSupplier { int getAsInt(); }
+class Main {
+    static <T> T id(T t) { return t; }
+    static <T extends Runnable> T run(T t) { return t; }
+    static <T extends Number> T num(T t) { return t; }
+    void m() {
+        var a = id(() -> {});
+        var b = java.util.List.of(() -> {});
+        var c = java.util.Optional.of(() -> {});
+        var d = num(() -> {});
+        var e = run(() -> {});
+        java.util.List<Runnable> ok = java.util.List.of(() -> {});
+        java.util.Optional<Runnable> ok2 = java.util.Optional.of(() -> {});
+        java.util.List<Runnable> ok3 = java.util.List.<Runnable>of(() -> {});
+        java.util.List<IntSupplier> ok4 = java.util.List.of(() -> 1);
+        java.util.List<? extends Runnable> ok5 = java.util.List.of(() -> {});
+        java.util.Optional<? extends Runnable> ok6 = java.util.Optional.of(() -> {});
+        java.util.List<? super Runnable> ok7 = java.util.List.of(() -> {});
+        Runnable ok8 = id(() -> {});
+        java.util.List<?> bad1 = java.util.List.of(() -> {});
+        java.util.List<? extends Number> bad2 = java.util.List.of(() -> {});
+        Object bad3 = id(() -> {});
+    }
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "num".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
+            ]
+        );
+    }
+
+    /// #528：强制转换也是 lambda 的目标类型：`(Runnable) () -> 1` 的体是值，和 void 的
+    /// `run()` 不兼容；`(Runnable) () -> {}` 和 `(IntSupplier) () -> 1` 合法。
+    #[test]
+    fn value_lambda_body_under_void_cast() {
+        let diags = check(
+            r#"
+interface IntSupplier { int getAsInt(); }
+class Main {
+    void m() {
+        Runnable ok = (Runnable) () -> {};
+        IntSupplier ok2 = (IntSupplier) () -> 1;
+        var q = (Runnable) () -> 1;
+    }
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert_eq!(errors, [(DiagnosticCode::TypeMismatch, "1".to_owned())]);
+    }
+
+    /// #529：方法引用也要检查成员访问权限；同一个类里的 `this::pm` 合法。
+    #[test]
+    fn method_reference_checks_member_access() {
+        let diags = check(
+            r#"
+import java.util.function.Consumer;
+class A { private void pm() { } void in() { Runnable r = this::pm; } }
+class B { void bad(A f) { Runnable r = f::pm; } }
+class C { void also(A f) { Consumer<A> c = A::pm; } }
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::InaccessibleMember, "f::pm".to_owned()),
+                (DiagnosticCode::InaccessibleMember, "A::pm".to_owned()),
+            ]
         );
     }
 
