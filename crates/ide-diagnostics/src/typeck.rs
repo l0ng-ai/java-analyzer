@@ -21,7 +21,7 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, class_data, class_header, is_accessible, is_accessible_via,
+    all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_assignable,
     is_constructor_accessible, is_subtype, lower_modifiers, method_sig, type_param_bounds, BodyId,
     ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name,
     PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
@@ -2193,6 +2193,18 @@ fn constant_case_labels(
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
     {
+        let selector = block
+            .parent()
+            .and_then(|switch| switch.children().find_map(ast::Expr::cast));
+        let selector_ty = selector
+            .as_ref()
+            .and_then(|selector| result.type_of(selector.syntax().text_range()));
+        // 选择器类型不可信时不下结论：局部类会遮蔽同名的 JDK 类（方法后面声明的
+        // `class String {}` 让 `String s` 选择器解析成局部类），简单名又可能被 switch 里
+        // 更早的 colon 分支模式变量遮蔽（inference 在 default 组里仍用绑定类型）。
+        if selector_is_untrusted(db, &selector, selector_ty, &block) {
+            continue;
+        }
         for label in block
             .children()
             .filter_map(ast::SwitchCase::cast)
@@ -2207,9 +2219,152 @@ fn constant_case_labels(
                         base_db::tr!("case 标签必须是常量表达式", "constant expression required")
                             .to_owned(),
                     ));
+                    continue;
+                }
+                // `case null` 对引用类型的选择器总是合法的
+                if expr.syntax().text() == "null" {
+                    continue;
+                }
+                let Some(selector_ty) = &selector_ty else {
+                    continue;
+                };
+                if selector_ty.contains_unknown() {
+                    continue;
+                }
+                // 这些选择器在推断里已经做过赋值相容性检查（`infer_case_constant`），不重复报
+                let checked_elsewhere = selector_ty
+                    .unboxed(db)
+                    .is_some_and(|p| p != PrimitiveType::Boolean)
+                    || is_string(db, selector_ty);
+                if checked_elsewhere {
+                    continue;
+                }
+                let Some(expr_ty) = case_label_type(db, result, selector_ty, &expr) else {
+                    continue;
+                };
+                if case_label_compatible(db, selector_ty, &expr_ty) == Some(false) {
+                    out.push(error(
+                        expr.syntax().text_range(),
+                        DiagnosticCode::IncompatibleCaseLabel,
+                        base_db::tr!(
+                            "常量标签的类型 `{}` 与 switch 选择器类型 `{}` 不兼容",
+                            "constant label of type `{}` is not compatible with switch selector type `{}`",
+                            expr_ty.display(db),
+                            selector_ty.display(db)
+                        ),
+                    ));
                 }
             }
         }
+    }
+}
+
+/// switch 选择器的类型是否不可信，见调用处。只看确定会误导的两种形状。
+fn selector_is_untrusted(
+    db: &dyn Db,
+    selector: &Option<ast::Expr>,
+    selector_ty: Option<&Ty>,
+    block: &SyntaxNode,
+) -> bool {
+    let Some(Ty::Class(class, _)) = selector_ty else {
+        return false;
+    };
+    // 局部类 / 匿名类：同名 JDK 类可能被方法后面声明的类遮蔽
+    if hir::local_class_owner(db, *class).is_some() {
+        return true;
+    }
+    // `switch (count)` 里的 `count` 可能被前面 case 的模式变量遮蔽
+    let Some(ast::Expr::NameExpr(name)) = selector else {
+        return false;
+    };
+    let text = name.syntax().text().to_string();
+    // 外层 switch 的 colon 分支里的绑定也可能遮蔽这个名字，所以看所有外层 switch 块
+    block
+        .ancestors()
+        .filter_map(ast::SwitchBlock::cast)
+        .flat_map(|block| block.cases())
+        .filter_map(|case| case.label())
+        .flat_map(|label| label.patterns())
+        .any(|pattern| pattern_binds(&pattern, &text))
+}
+
+/// 模式（含嵌套的记录模式）里有没有绑定这个名字。
+fn pattern_binds(pattern: &ast::Pattern, name: &str) -> bool {
+    match pattern {
+        ast::Pattern::TypePattern(it) => it.name().is_some_and(|bound| bound.text() == name),
+        ast::Pattern::RecordPattern(it) => it.patterns().any(|sub| pattern_binds(&sub, name)),
+        ast::Pattern::UnnamedPattern(_) => false,
+    }
+}
+
+fn is_string(db: &dyn Db, ty: &Ty) -> bool {
+    matches!(ty, Ty::Class(class, _) if class.binary_name(db) == "java/lang/String")
+}
+
+fn is_enum_class(db: &dyn Db, class: ClassId) -> bool {
+    class_header(db, class).is_some_and(|d| d.kind == ClassKind::Enum)
+}
+
+/// `case` 常量表达式的类型。枚举常量的简单名不一定有类型记录，它的类型就是选择器的类型。
+fn case_label_type(
+    db: &dyn Db,
+    result: &InferenceResult,
+    selector: &Ty,
+    expr: &ast::Expr,
+) -> Option<Ty> {
+    if let Some(ty) = result.type_of(expr.syntax().text_range()) {
+        return Some(ty.clone());
+    }
+    match (expr.syntax().kind(), selector) {
+        (SyntaxKind::NAME_EXPR, Ty::Class(class, _)) if is_enum_class(db, *class) => {
+            Some(selector.clone())
+        }
+        _ => None,
+    }
+}
+
+/// 常量标签的类型能否转换成 switch 选择器的类型（JLS 14.11），和 javac 的检查一致。
+/// `None` 表示拿不准（类型参数、数组、选择器类型未知等），不报。
+fn case_label_compatible(db: &dyn Db, selector: &Ty, constant: &Ty) -> Option<bool> {
+    if selector.contains_unknown() || constant.contains_unknown() {
+        return None;
+    }
+    match constant {
+        // `case null` 对引用类型的选择器总是合法的
+        Ty::Null => Some(true),
+        _ => match selector {
+            // 枚举选择器只接受这个枚举的常量
+            Ty::Class(select, _) if is_enum_class(db, *select) => match constant {
+                Ty::Class(constant_class, _) if is_enum_class(db, *constant_class) => {
+                    Some(is_subtype(db, constant, selector))
+                }
+                Ty::Primitive(_) | Ty::Class(..) | Ty::Array(_) => Some(false),
+                _ => None,
+            },
+            // 其它引用类型：可赋值的枚举常量；基本类型常量必须是选择器拆箱后的同一个类型
+            // （`Long` 对 `1L`、`Boolean` 对 `true`），`Object` / `Number` 等对任何基本类型常量都
+            // 不兼容（javac 不接受 `switch (Object) { case 1 }`，即使 int 可以装箱成 Integer）
+            Ty::Class(..) => match constant {
+                Ty::Class(constant_class, _) => {
+                    if is_enum_class(db, *constant_class) {
+                        Some(is_assignable(db, constant, selector))
+                    } else if is_string(db, constant) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                Ty::Primitive(p) => Some(selector.unboxed(db) == Some(*p)),
+                _ => None,
+            },
+            // 基本类型选择器（能转换成 int 的和 String 的已经在调用处跳过）
+            Ty::Primitive(p) => match constant {
+                Ty::Primitive(c) => Some(c == p),
+                Ty::Class(..) | Ty::Array(_) => Some(false),
+                _ => None,
+            },
+            _ => None,
+        },
     }
 }
 

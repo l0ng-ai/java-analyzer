@@ -220,6 +220,8 @@ pub enum DiagnosticCode {
     DuplicateCaseLabel,
     /// `case` 标签不是常量表达式
     NonConstantCaseLabel,
+    /// `case` 常量标签的类型不能转换成 switch 选择器的类型
+    IncompatibleCaseLabel,
     /// JLS 14.7：嵌套作用域里重复声明的同名标签
     DuplicateLabel,
     /// `this(...)` / `super(...)` 在构造器里重复出现
@@ -378,6 +380,7 @@ impl DiagnosticCode {
             DiagnosticCode::MisplacedReturn => "misplaced-return",
             DiagnosticCode::DuplicateCaseLabel => "duplicate-case-label",
             DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
+            DiagnosticCode::IncompatibleCaseLabel => "incompatible-case-label",
             DiagnosticCode::DuplicateLabel => "duplicate-label",
             DiagnosticCode::RedundantConstructorCall => "redundant-constructor-call",
             DiagnosticCode::MisplacedConstructorCall => "misplaced-constructor-call",
@@ -9704,6 +9707,62 @@ class Main {
         assert_eq!(found(25), [var(), var(), var(), var(), mixed.clone()]);
         // 语言级别 10 之前 `var` 是普通的类型名：只剩省略类型和写明类型的混用
         assert_eq!(found(8), [mixed]);
+    }
+
+    /// 常量 `case` 标签的类型必须能转换成 switch 选择器的类型（JLS 14.11，javac：
+    /// `constant label of type String is not compatible with switch selector type Object`）。
+    #[test]
+    fn incompatible_constant_case_labels() {
+        let diags = check(
+            r#"
+class Main {
+    enum E { X, Y }
+    enum F { Z }
+    static int f(Object o) {
+        return switch (o) {
+            case "a" -> 1;
+            case 1 -> 2;
+            case 'c' -> 3;
+            case E.X -> 4;
+            case null -> 5;
+            default -> 6;
+        };
+    }
+    static void g(E e, Number n) {
+        switch (e) { case 1 -> {} default -> {} }
+        switch (e) { case "a" -> {} default -> {} }
+        switch (e) { case F.Z -> {} default -> {} }
+        switch (n) { case 1 -> {} default -> {} }
+    }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IncompatibleCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            reported,
+            ["\"a\"", "1", "'c'", "1", "\"a\"", "F.Z", "1"],
+            "{diags:?}"
+        );
+    }
+
+    /// 报错文案是双语文案，和 javac 的 `constant label of type ... is not compatible ...` 对应。
+    #[test]
+    fn incompatible_constant_case_label_message() {
+        let messages = messages_with_code(
+            r#"class T { void m(Object o) { switch (o) { case 1 -> {} default -> {} } } }"#,
+            DiagnosticCode::IncompatibleCaseLabel,
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0] == "常量标签的类型 `int` 与 switch 选择器类型 `Object` 不兼容"
+                || messages[0]
+                    == "constant label of type `int` is not compatible with switch selector type `Object`",
+            "{messages:?}"
+        );
     }
 
     /// lambda 实参对所有候选都不适用时，和 javac 一样报"没有可以接受实参的重载"，而不是
