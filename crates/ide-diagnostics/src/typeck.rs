@@ -5,6 +5,7 @@
 //! - `void` 方法里 `return 值;`、非 `void` 方法里空的 `return;`；
 //! - 静态上下文里用简单名引用实例成员；
 //! - 非抽象类没有实现继承来的抽象方法；
+//! - 继承来的默认方法冲突：两个不相关的默认方法，或者默认方法和抽象方法；
 //! - 覆写时收窄了访问级别、覆写了 `final` 方法、返回类型不兼容（父类型的类型实参代换之后
 //!   比较）；从父类继承来、用来实现接口方法的方法不合格；
 //! - 继承 sealed 类型却不在它允许的子类型里（包括匿名类和局部类）；
@@ -2465,6 +2466,7 @@ fn missing_implementation(
         return;
     };
     method_clashes(db, class, &methods, range, out);
+    default_method_conflicts(db, class, &methods, range, out);
     if !matches!(
         data.kind,
         ClassKind::Class | ClassKind::Record | ClassKind::Enum
@@ -3094,14 +3096,21 @@ fn unimplemented_abstract_methods(
     let mut missing: Vec<String> = methods
         .iter()
         .filter(|m| m.is_abstract() && !settled_by_superclass.contains(&m.owner))
+        // 被更具体的声明覆写的抽象方法不再要求实现（`J extends I` 重新声明了默认方法）
+        .filter(|m| !overridden_by_inherited(db, class, m, methods))
         // 私有方法不被继承，也不要求子类实现（javac 只在方法上报修饰符错误）
         .filter(|m| m.flags.visibility() != Visibility::Private)
         .filter(|m| {
             !is_object_method(&m.name, m.keys.len())
                 && is_accessible(db, m.flags, m.owner, Some(class))
-                && !methods
-                    .iter()
-                    .any(|c| !c.is_abstract() && inherited_implements(db, c, m))
+                // 接口的默认方法不算实现了另一个接口的抽象方法（JLS §8.4.8.4）：
+                // 真正覆写了它的话，抽象方法已经在上面被过滤掉了
+                && !methods.iter().any(|c| {
+                    !c.is_abstract()
+                        && !c.owner_is_interface
+                        && is_inherited(db, class, c)
+                        && inherited_implements(db, c, m)
+                })
                 && !implemented_in_superclass(db, class, methods, m)
         })
         .map(|m| m.name.to_string())
@@ -3109,6 +3118,167 @@ fn unimplemented_abstract_methods(
     missing.sort();
     missing.dedup();
     missing
+}
+
+/// `method` 是否被 `methods` 里另一个继承得到的实例方法真正覆写（形参覆写等价、返回类型
+/// 兼容）。被覆写的声明既不再要求实现（`interface J extends I { default void f() {} }`
+/// 里的 `I.f`），也不能再算作实现（`interface O extends K { void f(); }` 里的 `K.f`）。
+/// 返回类型不兼容的“覆写”不算：javac 仍报缺少实现（另报覆写错误）。
+fn overridden_by_inherited(
+    db: &dyn Db,
+    class: ClassId,
+    method: &InheritedMethod,
+    methods: &[InheritedMethod],
+) -> bool {
+    methods.iter().any(|other| {
+        other.id != method.id
+            && other.name == method.name
+            && other.keys.len() == method.keys.len()
+            && !other.flags.is_static()
+            && !(other.owner_is_interface && other.flags.visibility() == Visibility::Private)
+            && is_inherited(db, class, other)
+            && overrides(db, other.id, method.id)
+            && inherited_implements(db, other, method)
+    })
+}
+
+/// 接口的默认方法（有方法体、不是静态 / 私有）。
+fn is_default_method(method: &InheritedMethod) -> bool {
+    method.owner_is_interface
+        && !method.flags.is_abstract()
+        && !method.flags.is_static()
+        && method.flags.visibility() != Visibility::Private
+}
+
+/// 继承来的默认方法冲突（JLS §8.4.8.4、§9.4.1.3）：同一个签名从互不相关的接口继承了
+/// 两个默认方法，或者同时继承了默认方法和抽象方法。
+///
+/// 类自己声明了同签名的方法时冲突已经由显式覆写解决；父类声明了同签名的方法时接口方法
+/// 不参与继承（抽象方法由缺少实现的检查负责）。具体类的“默认方法 + 抽象方法”只报缺少
+/// 实现，不报冲突（javac 也是如此）。
+fn default_method_conflicts(
+    db: &dyn Db,
+    class: ClassId,
+    methods: &[InheritedMethod],
+    range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(data) = class_data(db, class) else {
+        return;
+    };
+    // 同一个方法可能经由多条继承路径出现；签名不确定时不报
+    let mut seen = FxHashSet::default();
+    let mut uncertain_own: FxHashSet<(String, usize)> = FxHashSet::default();
+    let mut groups: Vec<Vec<&InheritedMethod>> = Vec::new();
+    'methods: for method in methods {
+        if !seen.insert(method.id) || is_object_method(&method.name, method.keys.len()) {
+            continue;
+        }
+        let uncertain = method.keys.iter().any(Option::is_none)
+            || method
+                .params
+                .iter()
+                .any(|p| p.contains_unknown() || p.mentions_params_where(&|_| true));
+        if method.owner == class {
+            // 自己的声明进组用来压制冲突；签名说不准时保守地跳过整组
+            if uncertain {
+                uncertain_own.insert((method.name.to_string(), method.params.len()));
+                continue;
+            }
+        } else if uncertain
+            || method.flags.is_static()
+            || (method.owner_is_interface && method.flags.visibility() == Visibility::Private)
+            || !is_inherited(db, class, method)
+        {
+            continue;
+        }
+        for group in &mut groups {
+            if group[0].name == method.name && group[0].same_params(db, method) {
+                group.push(method);
+                continue 'methods;
+            }
+        }
+        groups.push(vec![method]);
+    }
+    for group in groups {
+        if !group.iter().any(|m| is_default_method(m))
+            || uncertain_own.contains(&(group[0].name.to_string(), group[0].params.len()))
+        {
+            continue;
+        }
+        // 类自己声明了这个签名的方法：显式覆写（是否合法由覆写检查负责）
+        if group.iter().any(|m| m.owner == class) {
+            continue;
+        }
+        // 父类声明的方法压过接口方法
+        if group
+            .iter()
+            .any(|m| !m.owner_is_interface && !m.flags.is_static())
+        {
+            continue;
+        }
+        // 互相覆写的声明只留最具体的那个
+        let effective: Vec<&InheritedMethod> = group
+            .iter()
+            .copied()
+            .filter(|m| {
+                !group
+                    .iter()
+                    .any(|n| n.id != m.id && overrides(db, n.id, m.id))
+            })
+            .collect();
+        let defaults: Vec<&InheritedMethod> = effective
+            .iter()
+            .copied()
+            .filter(|m| is_default_method(m))
+            .collect();
+        let abstracts: Vec<&InheritedMethod> = effective
+            .iter()
+            .copied()
+            .filter(|m| m.is_abstract())
+            .collect();
+        let class_name = class_header(db, class).map_or_else(
+            || class.binary_name(db).to_string(),
+            |header| header.name.to_string(),
+        );
+        let owner_name = |id: ClassId| {
+            class_header(db, id).map_or_else(
+                || id.binary_name(db).to_string(),
+                |header| header.name.to_string(),
+            )
+        };
+        let method_name =
+            |m: &InheritedMethod| format!("{}({})", m.name, params_text(db, &m.params));
+        if let [first, second, ..] = defaults.as_slice() {
+            let first_owner = owner_name(first.owner);
+            let second_owner = owner_name(second.owner);
+            let method = method_name(first);
+            out.push(error(
+                range,
+                DiagnosticCode::IncompatibleDefaults,
+                base_db::tr!(
+                    "类型 `{first_owner}` 和 `{second_owner}` 不兼容：`{class_name}` 从这两个类型继承了不相关的默认方法 `{method}`",
+                    "Types `{first_owner}` and `{second_owner}` are incompatible; `{class_name}` inherits unrelated defaults for `{method}`"
+                ),
+            ));
+        } else if let ([default], [abstract_method, ..]) =
+            (defaults.as_slice(), abstracts.as_slice())
+        {
+            if data.is_interface() || data.flags.is_abstract() {
+                let default_owner = owner_name(default.owner);
+                let abstract_owner = owner_name(abstract_method.owner);
+                let method = method_name(default);
+                out.push(error(
+                    range,
+                    DiagnosticCode::IncompatibleDefaults,
+                    base_db::tr!(
+                        "类型 `{default_owner}` 和 `{abstract_owner}` 不兼容：`{class_name}` 同时继承了 `{method}` 的默认方法和抽象声明",
+                        "Types `{default_owner}` and `{abstract_owner}` are incompatible; `{class_name}` inherits abstract and default for `{method}`"
+                    ),
+                ));
+            }
+        }
+    }
 }
 
 /// 从父类继承来、实现某个抽象方法的方法不合格时的说明（javac 的 `checkImplementations`）。

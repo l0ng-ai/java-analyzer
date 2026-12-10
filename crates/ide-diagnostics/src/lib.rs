@@ -107,6 +107,8 @@ pub enum DiagnosticCode {
     StaticContext,
     MissingImplementation,
     InvalidOverride,
+    /// 继承来的默认方法之间有冲突，或者默认方法和抽象方法冲突（JLS §8.4.8.4、§9.4.1）
+    IncompatibleDefaults,
     /// 非法的修饰符组合，或在不允许的位置用了修饰符
     IllegalModifiers,
     /// 字面量的词法错误：下划线位置、转义字符、二进制字面量没有数字等
@@ -274,6 +276,7 @@ impl DiagnosticCode {
             DiagnosticCode::StaticContext => "static-context",
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
+            DiagnosticCode::IncompatibleDefaults => "incompatible-defaults",
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
             DiagnosticCode::IllegalLiteral => "illegal-literal",
             DiagnosticCode::NameClash => "name-clash",
@@ -7229,6 +7232,106 @@ class Main {
 "#,
         );
         assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 默认方法冲突（#262，JLS §8.4.8.4 / §9.4.1.3）：两个不相关的默认方法，
+    /// 或者默认方法和抽象方法同时继承。类自己覆写、父类提供具体方法、接口重新声明
+    /// 默认方法、同一个默认方法只经由一条路径继承时不报。
+    #[test]
+    fn reports_default_method_conflicts() {
+        let diags = check(
+            r#"
+interface D1 { default void f() { } }
+interface D2 { default void f() { } }
+interface A1 { void f(); }
+
+interface DRedecl extends D1, D2 { default void f() { } }
+interface DSub extends D1 { }
+interface DSubRedecl extends D1 { default void f() { } }
+
+class ProvidesConcrete { public void f() { } }
+class ProvidesDefault implements D1 { }
+abstract class ProvidesAbstract { public abstract void f(); }
+abstract class AbstractIface implements A1 { }
+
+class CUnrelated implements D1, D2 { }
+interface IUnrelated extends D1, D2 { }
+abstract class CUnrelatedAbstract implements D1, D2 { }
+class COneDefault implements D1 { }
+
+class CDefaultAbstract implements D1, A1 { }
+abstract class CDefaultAbstractAbstract implements D1, A1 { }
+interface IDefaultAbstract extends D1, A1 { }
+
+interface OAbstract extends D1 { void f(); }
+class PImplementsOAbstract implements OAbstract { }
+abstract class PImplementsOAbstractAbstract implements OAbstract { }
+
+class COverrides implements D1, D2 { public void f() { } }
+class COverridesDefault implements D1, A1 { public void f() { } }
+class CSubclassConcrete extends ProvidesConcrete implements D1, D2 { }
+class CSubclassInheritsDefault extends ProvidesDefault implements D2 { }
+class CSubinterface implements D1, DSub { }
+class CSubinterfaceRedecl implements D1, DSubRedecl { }
+
+class CSuperAbstract extends ProvidesAbstract implements D1 { }
+abstract class ASuperAbstract extends ProvidesAbstract implements D1 { }
+class CAbstractViaSuper extends AbstractIface implements D2 { }
+"#,
+        );
+        let mut found: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::MissingImplementation | DiagnosticCode::IncompatibleDefaults
+                )
+            })
+            .collect();
+        found.sort_by(|a, b| a.1.cmp(&b.1));
+        let expected = vec![
+            (
+                DiagnosticCode::MissingImplementation,
+                "CAbstractViaSuper".to_owned(),
+            ),
+            (
+                DiagnosticCode::MissingImplementation,
+                "CDefaultAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "CDefaultAbstractAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "CSubclassInheritsDefault".to_owned(),
+            ),
+            (
+                DiagnosticCode::MissingImplementation,
+                "CSuperAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "CUnrelated".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "CUnrelatedAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "IDefaultAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "IUnrelated".to_owned(),
+            ),
+            (
+                DiagnosticCode::MissingImplementation,
+                "PImplementsOAbstract".to_owned(),
+            ),
+        ];
+        assert_eq!(found, expected, "{found:#?}");
     }
 
     /// 菱形匿名类没有登记成类，但它的方法仍要按推断出的父类型检查覆写，类仍要检查抽象方法
