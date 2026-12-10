@@ -2539,6 +2539,12 @@ impl InferCtx<'_> {
             && self.hierarchy_is_resolved(class))
         .then(|| class_header(db, class).map(|d| d.name.clone()))
         .flatten();
+        // `new <T> C<>(..)` 本身就是错误（菱形不能和显式构造器类型实参一起用），已经另外报过，
+        // 不再按显式类型实参检查实参
+        if diamond && !explicit_type_args.is_empty() {
+            self.report_inapplicable = None;
+            self.report_argument_mismatch = None;
+        }
         self.call_receiver = if diamond {
             super::CallReceiver::Uncertain
         } else {
