@@ -376,7 +376,18 @@ impl Checker<'_> {
     /// 声明了同名方法（解析到的可能是父类型里的版本），或者类的继承链没有完全解析（真正
     /// 调用的可能是没解析出来的父类型里的方法，而不是外层类的同名方法）。
     fn unreliable_local_call(&self, call: &ast::MethodCall) -> bool {
-        let unqualified = match call.receiver() {
+        let name = call.name_ref().map(|n| n.text());
+        self.unreliable_local_member(call.syntax(), call.receiver(), name.as_deref())
+    }
+
+    /// 同 `unreliable_local_call`，也用于方法引用（`this::m`）。
+    fn unreliable_local_member(
+        &self,
+        node: &SyntaxNode,
+        receiver: Option<ast::Expr>,
+        name: Option<&str>,
+    ) -> bool {
+        let unqualified = match receiver {
             None => true,
             Some(ast::Expr::ThisExpr(this)) => this.qualifier().is_none(),
             Some(_) => false,
@@ -384,10 +395,10 @@ impl Checker<'_> {
         if !unqualified {
             return false;
         }
-        let Some(name) = call.name_ref().map(|n| n.text()) else {
+        let Some(name) = name else {
             return true;
         };
-        for body in call.syntax().ancestors().filter_map(ast::ClassBody::cast) {
+        for body in node.ancestors().filter_map(ast::ClassBody::cast) {
             let Some(owner) = body.syntax().parent() else {
                 return true;
             };
@@ -957,6 +968,23 @@ pub(crate) fn exception_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
             });
         }
 
+        let mut from_refs = Vec::new();
+        checker.method_ref_thrown(body, &result, &mut from_refs);
+        for (range, name, ty) in from_refs {
+            out.push(Diagnostic {
+                range,
+                message: base_db::tr!(
+                    "方法引用 `{}` 会抛出异常 `{}`，但函数式接口的方法没有声明它",
+                    "Method reference `{}` throws `{}`, which the functional interface method does not declare",
+                    name,
+                    ty.display(db)
+                ),
+                severity: Severity::Error,
+                code: DiagnosticCode::UnhandledException,
+                unused: false,
+            });
+        }
+
         let mut found = Vec::new();
         checker.never_thrown_catches(body, &result, &mut found);
         for (range, ty) in found {
@@ -1004,6 +1032,161 @@ pub fn unhandled_exceptions(db: &dyn Db, file: SourceFile) -> Vec<UnhandledExcep
 }
 
 impl Checker<'_> {
+    /// 方法引用的受检异常要由目标函数式接口方法的 `throws` 声明，外面的 try
+    /// 和所在方法的 `throws` 管不到。只看能确定的情形：接收者是写出来的类型、按类名解析的名字或
+    /// 不带限定的 `this`，接收者类上只有这一个同名方法，目标函数式接口确定（同 lambda）。
+    fn method_ref_thrown(
+        &self,
+        body: &FileBody,
+        result: &InferenceResult,
+        out: &mut Vec<(TextRange, String, Ty)>,
+    ) {
+        if has_sneaky_throws(&body.node) {
+            return;
+        }
+        for node in body.node.descendants() {
+            let Some(method_ref) = ast::MethodRef::cast(node.clone()) else {
+                continue;
+            };
+            // 匿名类、局部类型的类体里简单名的查找顺序推断时不一定和 javac 一样（局部类型
+            // 也不按块作用域找）
+            let in_local_body = node.ancestors().any(|a| match a.kind() {
+                SyntaxKind::NEW_EXPR => ast::NewExpr::cast(a).is_some_and(|n| n.body().is_some()),
+                SyntaxKind::ENUM_CONSTANT => true,
+                _ => {
+                    ast::TypeDecl::cast(a.clone()).is_some()
+                        && a.parent().is_some_and(|p| {
+                            !matches!(
+                                p.kind(),
+                                SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT
+                            )
+                        })
+                }
+            });
+            if in_local_body {
+                continue;
+            }
+            let Some(name_ref) = method_ref.name_ref() else {
+                continue;
+            };
+            let Some(&Resolution::Method(method)) =
+                result.resolution(name_ref.syntax().text_range())
+            else {
+                continue;
+            };
+            // 继承来的同签名抽象方法，有效的 `throws` 是各个声明的交集，这里只拿到其中一个
+            if hir::method_data(self.db, method).is_none_or(|m| m.flags.is_abstract())
+                || hir::class_header(self.db, method.class).is_none_or(|d| d.is_interface())
+            {
+                continue;
+            }
+            if self.unreliable_local_member(
+                &node,
+                method_ref.receiver_expr(),
+                Some(&name_ref.text()),
+            ) {
+                continue;
+            }
+            let Some(receiver) = self.method_ref_receiver(&method_ref, result) else {
+                continue;
+            };
+            // 局部类型：同名的可能在别的块里或者在后面才声明
+            let local = hir::class_header(self.db, receiver).is_none_or(|d| {
+                d.binary_name
+                    .split('$')
+                    .skip(1)
+                    .any(|segment| segment.starts_with(|ch: char| ch.is_ascii_digit()))
+            });
+            if local {
+                continue;
+            }
+            let name = name_ref.text();
+            let candidates = lookup_methods(self.db, &Ty::class(receiver), &name);
+            // 查找结果按代换后的形参去重，原始类型、通配符下父类的另一个重载可能被并掉，
+            // 所以要整条继承链上只声明过这一个同名方法
+            let same_name = std::iter::once(receiver)
+                .chain(hir::all_supers(self.db, receiver).iter().copied())
+                .filter_map(|class| hir::class_header(self.db, class))
+                .map(|d| d.methods.iter().filter(|m| m.name == name).count())
+                .sum::<usize>();
+            if candidates.len() != 1
+                || candidates[0].id != method
+                || same_name != 1
+                || !hierarchy_is_resolved(self.db, receiver)
+            {
+                continue;
+            }
+            let Some(declared) = self.lambda_throws(&node, result) else {
+                continue;
+            };
+            for thrown in self.method_throws(method) {
+                if self.checkedness(&thrown) == Some(true)
+                    && !declared
+                        .iter()
+                        .any(|declared| is_subtype(self.db, &thrown, declared))
+                {
+                    out.push((node.text_range(), name.to_string(), thrown));
+                }
+            }
+        }
+    }
+
+    /// 方法引用的接收者类，只在它确定就是 javac 用的那个时给出。
+    fn method_ref_receiver(
+        &self,
+        method_ref: &ast::MethodRef,
+        result: &InferenceResult,
+    ) -> Option<hir::ClassId> {
+        let class_named = |name_ref: Option<ast::NameRef>| {
+            let name_ref = name_ref?;
+            match result.resolution(name_ref.syntax().text_range())? {
+                Resolution::Class(class)
+                    if hir::class_header(self.db, *class)
+                        .is_some_and(|d| d.name == name_ref.text()) =>
+                {
+                    Some(*class)
+                }
+                _ => None,
+            }
+        };
+        if let Some(ty) = method_ref.receiver_type() {
+            let ast::Type::ClassType(class_ty) = ty else {
+                return None;
+            };
+            if class_ty.qualifier().is_some() {
+                return None;
+            }
+            return class_named(class_ty.name_ref());
+        }
+        match method_ref.receiver_expr()? {
+            ast::Expr::ThisExpr(this) if this.qualifier().is_none() => {
+                match result.type_of(this.syntax().text_range())? {
+                    Ty::Class(class, _) => Some(*class),
+                    _ => None,
+                }
+            }
+            ast::Expr::NameExpr(name) => class_named(name.name_ref()),
+            ast::Expr::FieldAccess(access) => {
+                // 限定部分也得是包名或类名：`T.N` 里的类型变量会按擦除去找成员类型
+                let mut qualifier = access.receiver();
+                while let Some(expr) = qualifier {
+                    let (name_ref, next) = match expr {
+                        ast::Expr::NameExpr(name) => (name.name_ref(), None),
+                        ast::Expr::FieldAccess(inner) => (inner.name_ref(), inner.receiver()),
+                        _ => return None,
+                    };
+                    match result.resolution(name_ref?.syntax().text_range())? {
+                        Resolution::Class(_) | Resolution::Package(_) => {}
+                        _ => return None,
+                    }
+                    qualifier = next;
+                }
+                class_named(access.name_ref())
+            }
+            _ => None,
+        }
+    }
+
     fn unhandled_in_body(
         &self,
         body: &FileBody,
