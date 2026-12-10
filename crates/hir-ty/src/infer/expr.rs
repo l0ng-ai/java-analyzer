@@ -100,22 +100,53 @@ fn method_ref_target<'a>(
             (formals.len() + usize::from(takes_receiver(c)) == params.len()).then_some((c, formals))
         })
         .collect();
-    let applicable: Vec<&(&MethodCandidate, Vec<Ty>)> = shaped
-        .iter()
-        .filter(|(candidate, formals)| {
-            let receiver_ok = !takes_receiver(candidate)
-                || receiver.is_some_and(|receiver| {
-                    params
-                        .first()
-                        .is_some_and(|first| crate::subtype::is_assignable(db, first, receiver))
-                });
-            receiver_ok
-                && params[params.len() - formals.len()..]
-                    .iter()
-                    .zip(formals)
-                    .all(|(actual, formal)| crate::subtype::is_assignable(db, actual, formal))
-        })
-        .collect();
+    // 严格调用（JLS 15.12.2.2）：只允许子类型和基本类型拓宽，不装箱拆箱
+    let strict = |from: &Ty, to: &Ty| match (from, to) {
+        (Ty::Primitive(a), Ty::Primitive(b)) => a == b || primitive_widens(*a, *b),
+        (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
+        _ => is_subtype(db, from, to),
+    };
+    let loose = |from: &Ty, to: &Ty| crate::subtype::is_assignable(db, from, to);
+    // 第一个形参当接收者时它必须是接收者类型的子类型（JLS 15.13.1，不装箱）：
+    // `Integer::toString` 当作 `IntFunction` 时没有第二次搜索
+    let receiver_fits = |first: &Ty, receiver: &Ty| {
+        strict(first, receiver)
+            || ((first.contains_unknown() || receiver.contains_unknown()) && loose(first, receiver))
+    };
+    let applicable_in = |second_search: bool,
+                         fits: &dyn Fn(&Ty, &Ty) -> bool|
+     -> Vec<&(&MethodCandidate, Vec<Ty>)> {
+        shaped
+            .iter()
+            .filter(|(candidate, formals)| {
+                takes_receiver(candidate) == second_search
+                    && (!second_search
+                        || receiver.is_some_and(|receiver| {
+                            params
+                                .first()
+                                .is_some_and(|first| receiver_fits(first, receiver))
+                        }))
+                    && params[params.len() - formals.len()..]
+                        .iter()
+                        .zip(formals)
+                        .all(|(actual, formal)| fits(actual, formal))
+            })
+            .collect()
+    };
+    // `Type::m` 有两次独立的搜索（JLS 15.13.1）：函数类型的形参全当实参（静态方法），以及第一个
+    // 形参当接收者、其余当实参（实例方法）。每次搜索里按阶段找适用的候选：不装箱就适用的优先，
+    // 没有时才允许装箱拆箱（`Sink::accept` 当作 `DoubleConsumer`：`accept(double)` 优先于
+    // `accept(T)`）。两次搜索都有结果时由下面的"更具体"判断，判断不了就是歧义。
+    let phased = |second_search: bool| {
+        let phase1 = applicable_in(second_search, &strict);
+        if phase1.is_empty() {
+            applicable_in(second_search, &loose)
+        } else {
+            phase1
+        }
+    };
+    let mut applicable = phased(false);
+    applicable.extend(phased(true));
     // 形参完全确定时才敢说"歧义"：未知类型和类型变量和什么都相容
     let certain = params
         .iter()
@@ -137,14 +168,9 @@ fn method_ref_target<'a>(
             if a_params.len() != b_params.len() {
                 return false;
             }
-            let a_sub_b = a_params
-                .iter()
-                .zip(b_params)
-                .all(|(x, y)| is_subtype(db, x, y));
-            let b_sub_a = b_params
-                .iter()
-                .zip(a_params)
-                .all(|(y, x)| is_subtype(db, y, x));
+            // 基本类型之间按拓宽算子类型（`int` 比 `long` 更具体，JLS 4.10.1）
+            let a_sub_b = a_params.iter().zip(b_params).all(|(x, y)| strict(x, y));
+            let b_sub_a = b_params.iter().zip(a_params).all(|(y, x)| strict(y, x));
             if !a_sub_b {
                 return false;
             }
@@ -2535,7 +2561,7 @@ impl InferCtx<'_> {
             .flatten();
         self.report_argument_mismatch = (!self.suppress_unresolved
             && !self.extension_methods
-            && class_source_file(db, class).is_some()
+            && !hidden_ctor_params
             && self.hierarchy_is_resolved(class))
         .then(|| class_header(db, class).map(|d| d.name.clone()))
         .flatten();
@@ -2946,7 +2972,17 @@ impl InferCtx<'_> {
                 info.throws = Some(call.throws());
             }
         }
-        if let Some(name) = &report_inapplicable {
+        // 调用本身是另一个调用的实参（`Map.ofEntries(Map.entry(k, Foo::bar))`）且没有目标类型时，
+        // 类型参数可能由外层调用的推断定下来，不下结论
+        let nested_argument = expected.is_none()
+            && arg_list
+                .syntax()
+                .parent()
+                .into_iter()
+                .flat_map(|call| call.ancestors().skip(1))
+                .find(|node| node.kind() != SyntaxKind::PAREN_EXPR)
+                .is_some_and(|node| node.kind() == SyntaxKind::ARG_LIST);
+        if let Some(name) = report_inapplicable.as_ref().filter(|_| !nested_argument) {
             self.check_uninferable_functional_args(
                 &call,
                 &arg_exprs,
