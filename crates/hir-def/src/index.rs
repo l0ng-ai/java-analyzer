@@ -7,7 +7,7 @@
 
 use std::{cell::RefCell, sync::Arc};
 
-use base_db::{workspace, Db, FileKind, SourceFile};
+use base_db::{workspace, Db, FileKind, SourceFile, SourceRootKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -129,8 +129,11 @@ pub struct SourceClassIndex {
     /// 主副本：`(文件, 下标, 文件的角色)`
     classes: FxHashMap<SmolStr, (SourceFile, u32, FileKind)>,
     package_classes: FxHashMap<SmolStr, Vec<Name>>,
-    subpackages: FxHashMap<SmolStr, Vec<Name>>,
     packages: FxHashSet<SmolStr>,
+    /// 补全用的包：源码根下的目录结构（或无法核对目录时的声明）支持的包。
+    /// 包声明放错文件时，它声明的包不在这里，补全也就不会给出并不存在的包。
+    backed_packages: FxHashSet<SmolStr>,
+    backed_subpackages: FxHashMap<SmolStr, Vec<Name>>,
     /// 同一个二进制名在别的文件里的重复声明（多个模块里有同名的类），按文件号顺序
     shadowed: FxHashMap<SmolStr, Vec<(SourceFile, u32)>>,
 }
@@ -191,9 +194,9 @@ impl SourceClassIndex {
         self.classes.len()
     }
 
-    /// 工作区源码里出现过的包（含祖先包），斜杠形式。
+    /// 工作区源码里出现过的包（含祖先包），斜杠形式。补全用：只算目录支持的包。
     pub fn packages(&self) -> impl Iterator<Item = &str> {
-        self.packages.iter().map(SmolStr::as_str)
+        self.backed_packages.iter().map(SmolStr::as_str)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -201,18 +204,42 @@ impl SourceClassIndex {
     }
 
     fn register_package(&mut self, package: &str) {
+        // 只登记包本身和祖先：`package_exists` 用。补全的子包见 `register_backed_package`。
         let mut current = package;
         while !current.is_empty() && self.packages.insert(SmolStr::new(current)) {
-            let (parent, last) = match current.rfind('/') {
-                Some(i) => (&current[..i], &current[i + 1..]),
-                None => ("", current),
+            current = match current.rfind('/') {
+                Some(i) => &current[..i],
+                None => "",
             };
-            self.subpackages
-                .entry(SmolStr::new(parent))
-                .or_default()
-                .push(Name::new(last));
-            current = parent;
         }
+    }
+
+    fn register_backed_package(&mut self, package: &str) {
+        insert_package(
+            &mut self.backed_packages,
+            &mut self.backed_subpackages,
+            package,
+        );
+    }
+}
+
+/// 把 `package` 和它的所有祖先包插进集合，并记录每层的直接子包。
+fn insert_package(
+    packages: &mut FxHashSet<SmolStr>,
+    subpackages: &mut FxHashMap<SmolStr, Vec<Name>>,
+    package: &str,
+) {
+    let mut current = package;
+    while !current.is_empty() && packages.insert(SmolStr::new(current)) {
+        let (parent, last) = match current.rfind('/') {
+            Some(i) => (&current[..i], &current[i + 1..]),
+            None => ("", current),
+        };
+        subpackages
+            .entry(SmolStr::new(parent))
+            .or_default()
+            .push(Name::new(last));
+        current = parent;
     }
 }
 
@@ -336,6 +363,7 @@ fn source_class_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<Sourc
     for (file, kind, names) in files {
         let (file, kind) = (*file, *kind);
         index.register_package(&names.package);
+        register_backed_packages(&mut index, db, file, kind, &names.package);
         for (idx, (binary_name, name, top_level)) in names.classes.iter().enumerate() {
             if index.classes.contains_key(binary_name) {
                 index
@@ -360,11 +388,43 @@ fn source_class_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<Sourc
     for names in index.package_classes.values_mut() {
         names.sort_unstable();
     }
-    for names in index.subpackages.values_mut() {
+    for names in index.backed_subpackages.values_mut() {
         names.sort_unstable();
         names.dedup();
     }
     Arc::new(index)
+}
+
+/// 登记文件真正支持的包：源码根下的相对目录就是包；目录无法核对时（散落文件、
+/// 不在任何源码根下的文件）相信声明。生成代码的目录结构不可靠，声明也算。
+/// 声明和目录不一致的文件只登记目录，不登记声明。
+fn register_backed_packages(
+    index: &mut SourceClassIndex,
+    db: &dyn Db,
+    file: SourceFile,
+    kind: FileKind,
+    declared: &str,
+) {
+    let mut add = |package: &str| {
+        if !package.is_empty() {
+            index.register_backed_package(package);
+        }
+    };
+    match kind {
+        FileKind::Workspace {
+            module: Some(_), ..
+        } => match base_db::source_root_package_dir(db, file) {
+            Some((root, relative)) => {
+                add(&relative);
+                if root == SourceRootKind::Generated {
+                    add(declared);
+                }
+            }
+            None => add(declared),
+        },
+        FileKind::Workspace { module: None, .. } => add(declared),
+        FileKind::Library { .. } => {}
+    }
 }
 
 /// 按二进制名查找类的主副本；不存在返回 `None`。
@@ -644,9 +704,15 @@ pub fn package_classes(db: &dyn Db, package: &str) -> Vec<Name> {
 }
 
 /// 直接子包的最后一段名字；`""` 表示根。
+///
+/// 源码部分只用目录（或与目录一致的声明）支持的包：一个放错文件的包声明不能造出补全里的包。
 pub fn subpackages(db: &dyn Db, package: &str) -> Vec<Name> {
     let index = source_class_index(db);
-    let mut res: Vec<Name> = index.subpackages.get(package).cloned().unwrap_or_default();
+    let mut res: Vec<Name> = index
+        .backed_subpackages
+        .get(package)
+        .cloned()
+        .unwrap_or_default();
     res.extend(
         workspace(db)
             .class_path(db)

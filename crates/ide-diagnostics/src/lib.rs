@@ -52,6 +52,7 @@ mod may_be_static;
 mod module_access;
 mod nullness;
 mod optionals;
+mod package_mismatch;
 mod pattern_rules;
 mod pattern_vars;
 mod placement;
@@ -293,6 +294,8 @@ pub enum DiagnosticCode {
     MisplacedDeclaration,
     /// 构造器序言（`super(...)` / `this(...)` 之前）引用了正在构造的实例，或给有初值的字段赋值
     ConstructorPrologue,
+    /// 包声明和文件在源码根下的目录不对应（IDEA 也会报，javac 不报）
+    PackageMismatch,
 }
 
 impl DiagnosticCode {
@@ -443,6 +446,7 @@ impl DiagnosticCode {
             DiagnosticCode::UnderscoreNotAllowed => "underscore-not-allowed",
             DiagnosticCode::MisplacedDeclaration => "misplaced-declaration",
             DiagnosticCode::ConstructorPrologue => "constructor-prologue",
+            DiagnosticCode::PackageMismatch => "package-mismatch",
         }
     }
 }
@@ -2086,6 +2090,12 @@ fn compute_diagnostics(
             });
         }
     }
+    if config.semantic && is_workspace_file {
+        // 不需要 JDK：只比对包声明和文件在源码根下的目录
+        timing::timed("package_mismatch", || {
+            package_mismatch::package_mismatch_diagnostics(db, file, &mut res)
+        });
+    }
     timing::timed("suppress::remove_suppressed", || {
         suppress::remove_suppressed(&base_db::parse(db, file).syntax_node(), &mut res)
     });
@@ -2957,6 +2967,66 @@ class F implements K { public void g() { K.super.g(); } }
                     scope: Scope::Compile,
                 });
         }
+        ws.set_project(db).to(Arc::new(project));
+    }
+
+    /// 给 fixture 里的文件装上模块和源码根：文件按路径落在哪个根下取得对应的
+    /// [`SourceRootKind`]，没落在任何根下的算 main。包声明和目录的检查靠它拿到目录。
+    fn assign_source_roots(fx: &mut test_fixture::Fixture, roots: &[(&str, SourceRootKind)]) {
+        let source_roots: Vec<base_db::SourceRoot> = roots
+            .iter()
+            .map(|(path, kind)| base_db::SourceRoot {
+                path: std::path::PathBuf::from(path),
+                kind: *kind,
+            })
+            .collect();
+        let mut entries = Vec::new();
+        for file in &fx.files {
+            let dir = base_db::file_dir(&file.path);
+            let root = source_roots
+                .iter()
+                .filter(|root| {
+                    let path = root.path.to_string_lossy().replace('\\', "/");
+                    base_db::dir_is_within(&dir, path.trim_end_matches('/'))
+                })
+                .max_by_key(|root| root.path.components().count())
+                .map(|root| root.kind)
+                .unwrap_or(SourceRootKind::Main);
+            entries.push((
+                file.file_id,
+                FileEntry {
+                    source: file.source,
+                    kind: FileKind::Workspace {
+                        module: Some(ModuleId(0)),
+                        root,
+                    },
+                },
+            ));
+        }
+        let module = ModuleData {
+            name: "app".to_owned(),
+            root: std::path::PathBuf::from("/app"),
+            source_roots,
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            transitive_dependencies: false,
+        };
+        let project = ProjectGraph {
+            modules: vec![module],
+            ..ProjectGraph::default()
+        };
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut all = (**ws.files(db)).clone();
+        for (file_id, entry) in entries {
+            all.insert(file_id, entry);
+        }
+        ws.set_files(db).to(Arc::new(all));
         ws.set_project(db).to(Arc::new(project));
     }
 
@@ -13098,6 +13168,135 @@ class Dia {
             mismatches,
             ["(java.util.List.of(1))", "(java.util.List.of(1L))"],
             "{diags:?}"
+        );
+    }
+
+    /// 包声明和文件在源码根下的目录不一致：IDEA 报，javac 不报。
+    #[test]
+    fn package_declaration_must_match_the_source_root_directory() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.bbb.demo;
+
+class Wrong {}
+"#,
+        );
+        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
+        assert_eq!(
+            check_fixture(fx),
+            [(
+                DiagnosticCode::PackageMismatch,
+                "package com.bbb.demo;".to_owned()
+            )]
+        );
+    }
+
+    /// 目录和包声明一致（包括文件就在源码根下、用默认包）时不报。
+    #[test]
+    fn matching_package_and_default_package_are_clean() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/com/example/Ok.java
+package com.example;
+
+class Ok {}
+//- /app/src/main/java/Main.java
+class Main {}
+"#,
+        );
+        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
+        // check_path 不装工程，这里直接看第一个文件之外的：整个 fixture 一起检查
+        for path in [
+            "/app/src/main/java/com/example/Ok.java",
+            "/app/src/main/java/Main.java",
+        ] {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert!(diags.is_empty(), "{path}: {diags:?}");
+        }
+    }
+
+    /// test 源码根也按它自己的目录检查（同一个相对路径，main 和 test 是两棵树）。
+    #[test]
+    fn package_declaration_is_checked_in_test_source_roots() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/test/java/com/example/WrongTest.java
+package com.bbb.test;
+
+class WrongTest {}
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                ("/app/src/test/java", SourceRootKind::Test),
+            ],
+        );
+        assert_eq!(
+            check_fixture(fx),
+            [(
+                DiagnosticCode::PackageMismatch,
+                "package com.bbb.test;".to_owned()
+            )]
+        );
+    }
+
+    /// 生成代码的目录结构不可靠，不检查。
+    #[test]
+    fn generated_source_roots_are_skipped() {
+        let mut fx = fixture(
+            r#"
+//- /app/target/generated-sources/com/example/Gen.java
+package com.bbb.gen;
+
+class Gen {}
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[("/app/target/generated-sources", SourceRootKind::Generated)],
+        );
+        assert!(check_fixture(fx).is_empty());
+    }
+
+    /// 散落文件（不属于任何源码根）没有目录可核对，相信声明。
+    #[test]
+    fn package_outside_a_source_root_is_not_checked() {
+        let diags = check(
+            r#"
+package com.bbb.demo;
+
+class Main {}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 报文同时给出声明的包和文件实际所在的包。
+    #[test]
+    fn package_mismatch_message_names_both_packages() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.bbb.demo;
+
+class Wrong {}
+"#,
+        );
+        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
+        let file = fx.file().source;
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        let message = diags
+            .iter()
+            .find(|d| d.code == DiagnosticCode::PackageMismatch)
+            .map(|d| d.message.as_str())
+            .unwrap_or_else(|| panic!("没有 package-mismatch: {diags:?}"));
+        assert!(
+            message.contains("com.bbb.demo") && message.contains("com.example"),
+            "{message}"
         );
     }
 
