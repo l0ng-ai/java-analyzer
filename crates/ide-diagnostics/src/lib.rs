@@ -4499,6 +4499,39 @@ public class Main {
         );
     }
 
+    /// 数组实参的擦除类型就是它自己：能不能交给基本类型 / 类形参只取决于它是数组。
+    /// `new C(new String[0])` 对 `C(Collection)`、`C(int)` 都确定不适用；交给 `Object` 形参
+    /// 仍然合法，不报。
+    #[test]
+    fn array_arguments_are_checked_against_constructor_parameters() {
+        let diags = check(
+            r#"
+import java.util.Collection;
+
+class C<E> {
+    C(Collection<? extends E> c) {}
+    C(int n) {}
+    void bad() {
+        new C<String>(new String[0]);
+        new C<String>(new int[0]);
+    }
+}
+
+class D {
+    D(Object o) {}
+    void good() { new D(new String[0]); }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::ArgumentMismatch, "C".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "C".to_owned()),
+            ]
+        );
+    }
+
     #[test]
     fn annotations_outside_their_target() {
         let diags = check(

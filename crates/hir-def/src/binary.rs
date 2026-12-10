@@ -374,4 +374,53 @@ mod tests {
         assert_eq!(data.methods[0].ret, TypeRef::TypeVar(Name::new("K")));
         assert_eq!(data.fields[0].ty, TypeRef::Primitive(PrimitiveType::Int));
     }
+
+    /// 非静态成员类的构造器在描述符里带着外层实例形参，源码里看不到：降级时去掉，
+    /// 有泛型签名时签名本身就不含它。
+    #[test]
+    fn inner_class_constructor_drops_the_outer_instance_parameter() {
+        let inner = |signature: Option<&str>, descriptor: &str| ClassFile {
+            access: access::PUBLIC,
+            name: "p/Outer$Inner".into(),
+            super_name: Some("java/lang/Object".into()),
+            signature: Some("<T:Ljava/lang/Object;>Ljava/lang/Object;".into()),
+            inner_classes: vec![InnerClassInfo {
+                inner: "p/Outer$Inner".into(),
+                outer: Some("p/Outer".into()),
+                inner_name: Some("Inner".into()),
+                access: access::PUBLIC,
+            }],
+            methods: vec![MethodInfo {
+                access: access::PUBLIC,
+                name: "<init>".into(),
+                descriptor: descriptor.into(),
+                signature: signature.map(str::to_owned),
+                ..MethodInfo::default()
+            }],
+            ..ClassFile::default()
+        };
+
+        // 描述符 `(Lp/Outer;I)V`：第一个形参是外层实例，去掉
+        let data = lower_class_file(&inner(None, "(Lp/Outer;I)V"));
+        assert_eq!(data.outer.as_deref(), Some("p/Outer"));
+        assert!(!data.flags.is_static());
+        let (_, ctor) = data.constructors().next().expect("构造器");
+        assert_eq!(ctor.params.len(), 1);
+        assert_eq!(ctor.params[0].ty, TypeRef::Primitive(PrimitiveType::Int));
+
+        // 泛型签名 `(Ljava/util/List<TT;>;)V` 不含外层实例，保留它写出的形参
+        let data = lower_class_file(&inner(
+            Some("(Ljava/util/List<TT;>;)V"),
+            "(Lp/Outer;Ljava/util/List;)V",
+        ));
+        let (_, ctor) = data.constructors().next().expect("构造器");
+        assert_eq!(ctor.params.len(), 1);
+        assert_eq!(
+            ctor.params[0].ty,
+            TypeRef::Class {
+                name: "java/util/List".into(),
+                args: vec![TypeRef::TypeVar(Name::new("T"))],
+            }
+        );
+    }
 }
