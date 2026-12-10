@@ -2156,12 +2156,18 @@ impl InferCtx<'_> {
             {
                 continue;
             }
-            // 已经由实参定下来的类型参数：目标类型要求的值必须能和它同时满足
+            // 已经由实参定下来的类型参数：目标类型要求的值必须能和它同时满足。实参本身可能是
+            // 泛型调用（`collect(List.collector())`），它的类型实参还能按目标调整，所以只比较
+            // 擦除后的类
             if let Some(binding) = call.inference.bindings.get(param) {
+                let erased = |ty: &Ty| match ty {
+                    Ty::Class(class, _) => Ty::Class(*class, std::sync::Arc::from([])),
+                    other => other.clone(),
+                };
                 if !call.inference.approximate.contains(&param)
                     && !binding.contains_unknown()
                     && !mentions_type_param(binding)
-                    && self.upper_bounds_incompatible(binding, required)
+                    && self.upper_bounds_incompatible(&erased(binding), &erased(required))
                 {
                     return Some((required.clone(), binding.clone()));
                 }
@@ -3701,17 +3707,18 @@ impl InferCtx<'_> {
             })
     }
 
-    /// 泛型调用的结果 `arg` 即使按形参 `param` 调整类型实参也传不进去：把 `arg` 投影到
-    /// `param` 的类上，有一位形参的类型实参是具体类型 `B` 或 `? extends B`，而实参那一位
-    /// 不是 `B` 的子类型（`List.of(1)` 传给 `Collection<? extends String>`）。实参那一位只能
+    /// 泛型调用的结果 `arg` 即使按形参 `param` 调整类型实参也传不进去（已知擦除后不兼容时
+    /// 直接成立）：把 `arg` 投影到 `param` 的类上，有一位形参的类型实参是具体类型 `B` 或
+    /// `? extends B`，而实参那一位不是 `B` 的子类型（`List.of(1)` 传给 `Collection<? extends String>`）。实参那一位只能
     /// 往父类型调，`? super B`、`?` 总能满足。
     fn poly_result_unadaptable(&self, arg: &Ty, param: &Ty) -> bool {
         let db = self.db;
+        // 形参是数组、或者类本身就不兼容：调整类型实参也没用
         let Ty::Class(param_class, param_args) = param else {
-            return false;
+            return true;
         };
         let Some(Ty::Class(_, lifted)) = crate::subtype::find_super(db, arg, *param_class) else {
-            return false;
+            return true;
         };
         lifted.len() == param_args.len()
             && lifted.iter().zip(param_args.iter()).any(|(a, p)| {

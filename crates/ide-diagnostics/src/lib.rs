@@ -11725,6 +11725,35 @@ class Main {
         );
     }
 
+    /// 实参本身是泛型调用时，它推出的绑定还能按目标类型调整：`collect(collector())` 的
+    /// `Z` 可以定成目标要求的 `Tree`。
+    #[test]
+    fn bindings_from_generic_call_arguments_adapt_to_the_target() {
+        let diags = check(
+            r#"
+interface Collector<T, A, R> { }
+interface Stream<T> { <R, A> R collect(Collector<? super T, A, R> c); }
+class Tree { }
+class Decl extends Tree { }
+class JList<E> {
+    static <Z> Collector<Z, ?, JList<Z>> collector() { return null; }
+}
+
+class Main {
+    JList<Tree> gen(Stream<Decl> decls) {
+        return decls.collect(JList.collector());
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+    }
+
     /// 泛型调用的结果作为实参时还会按形参调整类型实参：`of(sub, sub)` 能传给 `Box<Base>`；
     /// 调整也救不回来时（`Integer` 不是 `String` 的子类型）才报没有适用的方法。
     #[test]
