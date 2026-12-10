@@ -313,6 +313,16 @@ pub enum InferDiagnosticKind {
         target: String,
         expected: String,
     },
+    /// lambda 的目标类型不是函数式接口（类、没有抽象方法的接口、有多个抽象方法的接口）
+    NotFunctionalInterface {
+        target: String,
+    },
+    /// 显式写出的 lambda 形参类型和函数式方法的形参类型不兼容
+    LambdaParameterMismatch {
+        target: String,
+        expected: String,
+        found: String,
+    },
     /// 在基本类型或 void 的值上访问成员（`x.foo()`、`voidCall().toString()`）
     PrimitiveDereference {
         ty: String,

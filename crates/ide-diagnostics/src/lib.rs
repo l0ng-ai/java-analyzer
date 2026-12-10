@@ -685,6 +685,24 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
+                InferDiagnosticKind::NotFunctionalInterface { target } => (
+                    base_db::tr!(
+                        "`{target}` 不是函数式接口",
+                        "`{target}` is not a functional interface"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::LambdaParameterMismatch {
+                    target,
+                    expected,
+                    found,
+                } => (
+                    base_db::tr!(
+                        "lambda 形参类型不兼容：`{target}` 的方法需要 `{expected}`，实际是 `{found}`",
+                        "Incompatible parameter types in lambda expression: `{target}` expects `{expected}`, found `{found}`"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
                 InferDiagnosticKind::PrimitiveDereference { ty, method } => (
                     base_db::tr!(
                         "`{ty}` 不是引用类型，不能访问它的成员",
@@ -10380,6 +10398,220 @@ class Main {
         assert_eq!(found(25), [var(), var(), var(), var(), mixed.clone()]);
         // 语言级别 10 之前 `var` 是普通的类型名：只剩省略类型和写明类型的混用
         assert_eq!(found(8), [mixed]);
+    }
+
+    /// javac: sealed class must have subclasses。有 permits 子句、或者工作区里有子类型时
+    /// 不报；嵌套的 sealed 类型各自检查。
+    #[test]
+    fn sealed_type_needs_subclasses() {
+        let diags = check(
+            r#"
+sealed class Root { }
+sealed interface Shape { }
+sealed class WithPermits permits Leaf { }
+final class Leaf extends WithPermits { }
+sealed class WithSubclass { }
+final class Sub extends WithSubclass { }
+class Outer {
+    sealed class Nested { }
+    sealed class NestedOk { }
+    final class NestedSub extends NestedOk { }
+}
+"#,
+        );
+        let sealed: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::SealedSubtype)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(sealed, ["Root", "Shape", "Nested"], "{diags:?}");
+        assert_eq!(diags.len(), 3, "{diags:?}");
+    }
+
+    /// 子类型在同一个模块的别的文件里：sealed 类型有子类型，不报。
+    #[test]
+    fn sealed_type_with_subclass_in_another_file_is_clean() {
+        let diags = check_path(
+            r#"
+//- /app/Root.java
+package app;
+sealed class Root { }
+//- /app/Leaf.java
+package app;
+final class Leaf extends Root { }
+"#,
+            "/app/Root.java",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 返回值的函数式接口：块体必须每条路径都 return 值（或 throw / 停不下来）。
+    /// javac: incompatible types: bad return type in lambda expression, missing return value。
+    #[test]
+    fn lambda_block_must_return_a_value_on_every_path() {
+        let diags = check(
+            r#"
+import java.util.function.*;
+class Main {
+    static boolean flag = true;
+    Supplier<Integer> missing = () -> { if (flag) return 1; };
+    Supplier<Integer> empty = () -> { };
+    Supplier<Integer> bare = () -> { return; };
+    Supplier<Integer> partial = () -> { if (flag) return 1; else return; };
+    Supplier<Integer> complete = () -> { if (flag) return 1; return 2; };
+    Supplier<Integer> throwsOnly = () -> { throw new RuntimeException(); };
+    Supplier<Integer> loops = () -> { while (true) { } };
+    Supplier<Integer> ifElse = () -> { if (flag) return 1; else throw new RuntimeException(); };
+    Runnable ok = () -> { if (flag) return; };
+    Runnable bad = () -> { if (flag) return 1; return; };
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "{ if (flag) return 1; }",
+                "{ }",
+                "{ return; }",
+                "{ if (flag) return 1; else return; }",
+                "{ if (flag) return 1; return; }",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 显式写出的 lambda 形参类型必须和函数式方法的形参类型一致：不装箱、不拓宽；
+    /// 函数类型形参是通配符时按包含关系比较。javac: incompatible parameter types in lambda expression。
+    #[test]
+    fn explicit_lambda_parameter_types_match_the_function_type() {
+        let diags = check(
+            r#"
+import java.util.*;
+import java.util.function.*;
+class Main {
+    Function<Integer, Integer> ok = (Integer x) -> x;
+    Function<Integer, Integer> boxed = (int x) -> x;
+    Function<Integer, Integer> unrelated = (Number x) -> 1;
+    Function<Number, Integer> narrowed = (Integer x) -> 1;
+    Consumer<Object> narrower = (String s) -> {};
+    Consumer<String> wider = (Object s) -> {};
+    Function<? super Integer, Integer> lower = (Number x) -> 1;
+    Function<? extends Number, Integer> upper = (Integer x) -> 1;
+    Function<? extends Number, Integer> upperTooWide = (Object x) -> 1;
+    Consumer<?> unbounded1 = (String s) -> {};
+    Consumer<?> unbounded2 = (Object s) -> {};
+    Function<Long, Integer> primitiveWiden = (int x) -> 1;
+    Function<Integer, Integer> primitiveNarrow = (long x) -> 1;
+    Function<int[], Integer> varargs = (int... x) -> 1;
+    Function<int[], Integer> array = (int[] x) -> 1;
+    Function<List<? extends Number>, Integer> nested = (List<Number> x) -> 1;
+    Function<List<? extends Number>, Integer> nestedExact = (List<? extends Number> x) -> 1;
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "(int x) -> x",
+                "(Number x) -> 1",
+                "(Integer x) -> 1",
+                "(String s) -> {}",
+                "(Object s) -> {}",
+                "(Object x) -> 1",
+                "(int x) -> 1",
+                "(long x) -> 1",
+                "(List<Number> x) -> 1",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// lambda 的目标类型必须是函数式接口。javac: X is not a functional interface。
+    #[test]
+    fn lambda_target_must_be_a_functional_interface() {
+        let diags = check(
+            r#"
+interface NotFn { }
+interface DefaultOnly { default void m() {} }
+interface StaticOnly { static void m() {} }
+interface ObjectOnly { boolean equals(Object o); }
+interface Two { void a(); void b(); }
+abstract class OneAbstract { abstract void m(); }
+@interface Ann { }
+enum En { A }
+class Main {
+    NotFn a = () -> { };
+    DefaultOnly b = () -> 1;
+    StaticOnly c = (x) -> { };
+    ObjectOnly d = () -> null;
+    Two e = () -> { };
+    OneAbstract f = () -> 0;
+    En h = () -> { };
+    Object i = () -> { };
+    Runnable ok = () -> { };
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "() -> { }",
+                "() -> 1",
+                "(x) -> { }",
+                "() -> null",
+                "() -> { }",
+                "() -> 0",
+                "() -> { }",
+                "() -> { }",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 字段初值里引用正在声明的字段（包括 lambda 体里）是 self-reference；
+    /// 用 `this.` 限定、或者引用别的字段不算。
+    #[test]
+    fn field_initializer_self_reference_inside_lambda() {
+        let diags = check(
+            r#"
+import java.util.function.*;
+class Main {
+    Function<Integer, Integer> ok = x -> x;
+    Function<Integer, Integer> other = x -> ok.apply(x);
+    Function<Integer, Integer> self = x -> self.apply(x);
+    Function<Integer, Integer> qualified = x -> this.qualified.apply(x);
+    static Function<Integer, Integer> staticSelf = x -> staticSelf.apply(x);
+    Supplier<Integer> block = () -> { return block.get(); };
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::IllegalForwardReference, "self".to_owned()),
+                (
+                    DiagnosticCode::IllegalForwardReference,
+                    "staticSelf".to_owned()
+                ),
+                (DiagnosticCode::IllegalForwardReference, "block".to_owned()),
+            ],
+            "{diags:?}"
+        );
     }
 
     /// `_` 只能在无名变量 / 模式的位置声明：赋值目标、读取、方法形参都报。

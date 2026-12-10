@@ -4532,6 +4532,34 @@ fn sealed_modifier_checks(
             ),
         ));
     }
+
+    // sealed 类型必须至少有一个子类型（javac: sealed class must have subclasses）。
+    // 只在工作区源码上下结论：依赖库附带的源码不完整，可能还有没打开的子类型。
+    if data.flags.contains(Modifiers::SEALED)
+        && decl.permits_clause().is_none()
+        && hir::source_subclasses(db, class).is_empty()
+        && hir::permitted_subclasses(db, class).is_some_and(|permitted| permitted.is_empty())
+        && hir::class_source_file(db, class).is_some_and(|file| {
+            base_db::workspace(db)
+                .files(db)
+                .get(file.file_id(db))
+                .is_some_and(|entry| matches!(entry.kind, base_db::FileKind::Workspace { .. }))
+        })
+    {
+        let range = decl.name().map_or_else(
+            || decl.syntax().text_range(),
+            |name| name.syntax().text_range(),
+        );
+        out.push(error(
+            range,
+            DiagnosticCode::SealedSubtype,
+            base_db::trs!(
+                "sealed 类型必须有子类型",
+                "sealed class must have subclasses"
+            )
+            .to_owned(),
+        ));
+    }
 }
 
 /// `class` 的直接父类型里有没有 sealed 的。父类型解析不全或涉及 Lombok 时返回 `None`。

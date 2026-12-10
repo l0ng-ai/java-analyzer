@@ -298,18 +298,45 @@ fn lambda_shape_fits(lambda: &ast::LambdaExpr, returns_value: bool) -> Option<bo
                     without_value = true;
                 }
             }
-            // 可能不能正常结束的块对两种函数类型都兼容，判断起来太细，放弃
-            SyntaxKind::THROW_STMT
-            | SyntaxKind::WHILE_STMT
-            | SyntaxKind::FOR_STMT
-            | SyntaxKind::DO_WHILE_STMT => return None,
             _ => {}
         }
     }
-    match (with_value, without_value) {
-        (true, false) => Some(returns_value),
-        (false, _) => Some(!returns_value),
-        (true, true) => None,
+    if returns_value {
+        // 值兼容（JLS §15.27.2）：每个 return 都带值，并且块不能正常结束
+        // （每条路径都 return、throw 或停不下来）
+        if without_value {
+            return Some(false);
+        }
+        match super::pattern_scope::can_complete_normally(&ast::Stmt::Block(block)) {
+            Some(false) => Some(true),
+            Some(true) => Some(false),
+            None => None,
+        }
+    } else {
+        // void 兼容：只要没有带值的 return（不能正常结束的块也行：`throw`、死循环）
+        Some(!with_value)
+    }
+}
+
+/// 显式写出的 lambda 形参类型能否用作函数类型形参 `formal`：不是通配符时两者必须相同
+/// （不装箱、不拓宽）；通配符按包含关系（JLS §4.5.1）比较。判断不了时返回 `None`。
+fn lambda_param_fits(db: &dyn base_db::Db, declared: &Ty, formal: &Ty) -> Option<bool> {
+    if declared.contains_unknown() || formal.contains_unknown() {
+        return None;
+    }
+    if matches!(declared, Ty::Wildcard(_)) {
+        return None;
+    }
+    match formal {
+        Ty::Wildcard(crate::ty::Wildcard::Unbounded) => Some(true),
+        Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => (!mentions_type_param(bound)
+            && !bound.contains_unknown())
+        .then(|| is_subtype(db, declared, bound)),
+        Ty::Wildcard(crate::ty::Wildcard::Super(bound)) => (!mentions_type_param(bound)
+            && !bound.contains_unknown())
+        .then(|| is_subtype(db, bound, declared)),
+        _ if mentions_type_param(formal) => None,
+        _ => Some(is_subtype(db, declared, formal) && is_subtype(db, formal, declared)),
     }
 }
 
@@ -3920,6 +3947,13 @@ impl InferCtx<'_> {
             return;
         };
         let Some(method) = functional_method(db, target) else {
+            // 层次结构完整、也不是泛型推断中拿不准的类型：目标确实没有函数式方法
+            self.diagnostic(
+                lambda.syntax().text_range(),
+                InferDiagnosticKind::NotFunctionalInterface {
+                    target: target.display(db),
+                },
+            );
             return;
         };
         let sig = method_sig(db, method.id);
@@ -3938,6 +3972,40 @@ impl InferCtx<'_> {
                 },
             );
             return;
+        }
+        // 显式写出的形参类型必须和函数式方法的形参类型一致（不装箱、不拓宽）：
+        // 函数类型形参是通配符时，声明的类型要落在通配符的范围里。
+        if let Some(list) = lambda.param_list() {
+            let params: Vec<Ty> = sig.params.iter().map(|p| p.subst(&method.subst)).collect();
+            for (param, formal) in list.params().zip(&params) {
+                let Some(ty) = param.ty() else {
+                    continue;
+                };
+                if lower_type(&ty).is_var() {
+                    continue;
+                }
+                let mut declared = self.lower_ty(&ty);
+                for _ in 0..param.extra_dims() {
+                    declared = Ty::array(declared);
+                }
+                if param.is_varargs() {
+                    declared = Ty::array(declared);
+                }
+                let Some(fits) = lambda_param_fits(db, &declared, formal) else {
+                    continue;
+                };
+                if !fits {
+                    self.diagnostic(
+                        lambda.syntax().text_range(),
+                        InferDiagnosticKind::LambdaParameterMismatch {
+                            target: target.display(db),
+                            expected: formal.display(db),
+                            found: declared.display(db),
+                        },
+                    );
+                    break;
+                }
+            }
         }
         let ret = if shape_only {
             sig.ret.clone()
