@@ -71,6 +71,28 @@ fn diagnostics_of(db: &RootDatabase, file: SourceFile) -> (Vec<String>, QueryExe
     (rendered, executions)
 }
 
+/// 预热时对全部文件算条目树，不经过 `parse` 查询：语法树用完即丢，不会留到下一个 revision。
+/// 最近解析过的文件（正在编辑的）仍然走 `parse`，编辑后复用块级增量重解析。
+#[test]
+fn item_trees_of_cold_files_keep_no_syntax_trees() {
+    let mut fx = fixture(MAIN);
+    let main = source(&fx, "/p/Main.java");
+    let other = source(&fx, "/p/Other.java");
+    let (_, executions) = record_executions(&fx.db, || {
+        for file in [main, other] {
+            hir::item_tree(&fx.db, file);
+        }
+    });
+    assert_eq!(executions.count("item_tree_and_map"), 2, "{executions:?}");
+    assert_eq!(executions.count("parse"), 0, "{executions:?}");
+
+    base_db::parse(&fx.db, main);
+    replace(&mut fx.db, main, "a + 1", "a + 2");
+    let (_, executions) = record_executions(&fx.db, || hir::item_tree(&fx.db, main));
+    assert_eq!(executions.count("item_tree_and_map"), 1, "{executions:?}");
+    assert_eq!(executions.count("parse"), 1, "{executions:?}");
+}
+
 fn warm(fx: &Fixture) {
     for file in [source(fx, "/p/Main.java"), source(fx, "/p/Other.java")] {
         ide_diagnostics::diagnostics(&fx.db, file, &DiagnosticsConfig::default());

@@ -584,7 +584,8 @@ fn proxyable(method: &ast::MethodDecl) -> bool {
 fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
     let file_id = file.file_id(db);
     let sema = Semantics::new(db);
-    let root = base_db::parse(db, file).syntax_node();
+    // 要扫工作区的每个文件：不把语法树留到下一个 revision
+    let root = base_db::parse_uncached(db, file).syntax_node();
     let mut res = Vec::new();
     for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
         let Some(class) = sema.class_of_decl(file, &decl) else {

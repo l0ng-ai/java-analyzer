@@ -240,6 +240,19 @@ pub fn parse(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {
     parse
 }
 
+/// 解析一个文件，语法树用完即丢。给只从语法树里提取摘要、不返回语法节点的逐文件扫描用
+/// （预热时的条目树、全工程的接口 / 连接点扫描）：[`parse`] 的结果要到下一个 revision 才按 LRU
+/// 淘汰，一次扫过整个工作区会把所有文件的语法树同时留在内存里。
+///
+/// 最近解析过的文件（正在编辑的）仍然走 [`parse`]，复用块级增量重解析和已有的结果。两种方式
+/// 得到的树完全相同，走哪一条不影响查询结果。
+pub fn parse_uncached(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {
+    if db.parse_cache().contains(file.file_id(db)) {
+        return parse(db, file);
+    }
+    ast::CompilationUnit::parse(file.text(db))
+}
+
 #[salsa::tracked]
 pub fn line_index(db: &dyn Db, file: SourceFile) -> Arc<LineIndex> {
     Arc::new(LineIndex::new(file.text(db)))

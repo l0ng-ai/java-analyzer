@@ -28,6 +28,13 @@ impl ParseCache {
             .cloned()
     }
 
+    pub fn contains(&self, file_id: FileId) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&file_id)
+    }
+
     pub fn put(&self, file_id: FileId, text: Arc<str>, parse: Parse<ast::CompilationUnit>) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.len() >= CAPACITY && !entries.contains_key(&file_id) {

@@ -34,7 +34,8 @@ pub enum ClassOrigin {
 
 #[salsa::tracked]
 pub fn item_tree_and_map(db: &dyn Db, file: SourceFile) -> (Arc<ItemTree>, Arc<SourceMap>) {
-    let parse = base_db::parse(db, file);
+    // 预热时对全部文件算条目树：不把语法树留到下一个 revision
+    let parse = base_db::parse_uncached(db, file);
     let config = lombok_config(db, file.dir(db).clone());
     let (tree, map) = lower_file_with(&parse.tree(), || file.name(db).clone(), config);
     (Arc::new(tree), Arc::new(map))
