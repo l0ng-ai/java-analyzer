@@ -923,6 +923,23 @@ impl Checker<'_> {
     }
 }
 
+/// 既没有 catch、finally，也没有资源声明的 `try`（javac 在语法上就拒绝），标在 `try` 上。
+fn bare_tries(body: &FileBody, out: &mut Vec<TextRange>) {
+    for try_stmt in body.node.descendants().filter_map(ast::TryStmt::cast) {
+        let bare = try_stmt.resource_list().is_none()
+            && try_stmt.catch_clauses().next().is_none()
+            && try_stmt.finally_clause().is_none()
+            && try_stmt.body().is_some_and(|b| b.r_curly_token().is_some());
+        let keyword = try_stmt
+            .syntax()
+            .first_token()
+            .filter(|t| t.kind() == SyntaxKind::TRY_KW);
+        if let Some(keyword) = keyword.filter(|_| bare) {
+            out.push(keyword.text_range());
+        }
+    }
+}
+
 fn has_sneaky_throws(callable: &SyntaxNode) -> bool {
     callable
         .children()
@@ -947,6 +964,25 @@ pub struct UnhandledException {
 
 pub(crate) fn exception_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
+    // 分词器可能和 javac 不一样的文件里，注释可能被当成代码
+    if !crate::view::has_unusual_escape(db, view.file) {
+        for body in &view.bodies {
+            let mut tries = Vec::new();
+            bare_tries(body, &mut tries);
+            for range in tries {
+                out.push(Diagnostic {
+                    range,
+                    message: base_db::tr!(
+                        "try 语句需要 catch、finally 或资源声明",
+                        "`try` without `catch`, `finally` or resource declarations"
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::TryWithoutCatchOrFinally,
+                    unused: false,
+                });
+            }
+        }
+    }
     let Some(checker) = Checker::new(view) else {
         return;
     };

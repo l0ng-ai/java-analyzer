@@ -141,6 +141,8 @@ pub enum DiagnosticCode {
     ExceptionNeverThrown,
     /// 前面的 catch 已经接住了这个异常
     UnreachableCatch,
+    /// `try` 既没有 catch、finally，也没有资源声明
+    TryWithoutCatchOrFinally,
     /// `final` 字段没有被初值、初始化块或构造器赋值
     UninitializedFinalField,
     /// 初始化式里读取后面才声明的字段，或者读取正在初始化的字段自己
@@ -298,6 +300,7 @@ impl DiagnosticCode {
             DiagnosticCode::UnhandledException => "unhandled-exception",
             DiagnosticCode::ExceptionNeverThrown => "exception-never-thrown",
             DiagnosticCode::UnreachableCatch => "unreachable-catch",
+            DiagnosticCode::TryWithoutCatchOrFinally => "try-without-catch-or-finally",
             DiagnosticCode::UninitializedFinalField => "uninitialized-final-field",
             DiagnosticCode::IllegalForwardReference => "illegal-forward-reference",
             DiagnosticCode::IllegalEnumStaticReference => "illegal-enum-static-reference",
