@@ -4024,6 +4024,8 @@ impl InferCtx<'_> {
             return false;
         }
         match (from, to) {
+            // `(int) null`：null 只能转换成引用类型（`(int[]) null`、`(Throwable) null` 合法）
+            (Ty::Null, Ty::Primitive(_)) => true,
             (Ty::Primitive(a), Ty::Primitive(b)) => {
                 (*a == PrimitiveType::Boolean) != (*b == PrimitiveType::Boolean)
             }

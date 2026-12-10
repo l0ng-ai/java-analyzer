@@ -11432,6 +11432,191 @@ class Main {
         assert_eq!(found(8), [mixed]);
     }
 
+    /// 只保留类型不匹配的诊断，返回诊断覆盖的源码文本。
+    fn mismatches(text: &str) -> Vec<String> {
+        check(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// 没有类型层面的错误（类型不匹配、实参不匹配、调用不明确）。
+    fn assert_clean(text: &str) {
+        let diags = check(text);
+        let wrong: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::ArgumentMismatch
+                        | DiagnosticCode::AmbiguousCall
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{diags:?}");
+    }
+
+    /// #443：`null` 既不是数组也不是 `Iterable`，增强 for 不能遍历它。
+    #[test]
+    fn enhanced_for_rejects_null() {
+        assert_eq!(
+            mismatches("class M2 { void m() { for (int i : null) { } } }"),
+            ["null"]
+        );
+        // 数组（基本类型数组的元素可以装箱）和 Iterable 仍然合法
+        assert_clean(
+            r#"
+class Main {
+    void m(java.util.List<String> list, String[] names, int[] numbers) {
+        for (int i : numbers) { }
+        for (Integer i : numbers) { }
+        for (String s : names) { }
+        for (String s : list) { }
+    }
+}
+"#,
+        );
+    }
+
+    /// #444：`int a[], b;` 里括号只属于 `a`，`b` 是 `int`，数组值不能赋给它。
+    #[test]
+    fn c_style_declarator_array_rhs_is_checked() {
+        assert_eq!(
+            mismatches(
+                r#"
+class M3 {
+    void m() {
+        int a[], b;
+        b = new int[1];
+    }
+    void ok() {
+        int[] c, d;
+        int e, f[];
+        c = new int[1];
+        d = new int[1];
+        e = 1;
+        f = new int[1];
+    }
+}
+"#
+            ),
+            ["new int[1]"]
+        );
+    }
+
+    /// #445：数组的 `.clone()` 返回数组本身的类型，赋给别的类型要报错。
+    #[test]
+    fn array_clone_assignment_is_checked() {
+        assert_eq!(
+            mismatches(
+                r#"
+class M5 {
+    void m() {
+        String[] s3 = new int[] {1}.clone();
+        String s = new int[] {2}.clone();
+    }
+    void ok() {
+        int[] c = new int[] {1}.clone();
+        Object o = new int[] {1}.clone();
+        Cloneable cl = new String[] {"a"}.clone();
+        String[] s = new String[] {"a"}.clone();
+        Object[] objs = new String[] {"a"}.clone();
+    }
+}
+"#
+            ),
+            ["new int[] {1}.clone()", "new int[] {2}.clone()"]
+        );
+    }
+
+    /// #446：泛型方法推出的结果也要和目标类型核对，不能因为调用本身成立就放过赋值。
+    #[test]
+    fn generic_call_result_assignment_is_checked() {
+        assert_eq!(
+            mismatches(
+                r#"
+class M6 {
+    static <T> T[] id(T[] x) { return x; }
+    static <T> T id2(T x) { return x; }
+    static <T> T[] copy(T[] x, int n) { return x; }
+    void m() {
+        long[] c3 = id(new int[] {1});
+        int[] c4 = id(new int[] {2});
+        long[] c5 = copy(new int[] {1}, 2);
+    }
+    void ok() {
+        Integer[] a = id(new Integer[] {1});
+        int[] b = id2(new int[] {2});
+        Integer[] c = copy(new Integer[] {1}, 2);
+        Object[] d = copy(new String[] {"a"}, 1);
+    }
+}
+"#
+            ),
+            [
+                "id(new int[] {1})",
+                "id(new int[] {2})",
+                "copy(new int[] {1}, 2)"
+            ]
+        );
+    }
+
+    /// #447：赋值表达式作条件时，结果也必须是 boolean。
+    #[test]
+    fn assignment_conditions_must_be_boolean() {
+        assert_eq!(
+            mismatches(
+                r#"
+class M7 {
+    void m(int x) { if (x = 1) { } }
+    void n(int x) { while (x = 2) ; }
+    void o(int x) { do { } while (x = 3); }
+    void p(int x) { for (; x = 4; ) { } }
+    void q(String s) { while (s = "a") { } }
+    void r(int x) { if ((x = 5)) { } }
+    void ok(boolean b, int x, String s) {
+        if (b = true) { }
+        while (b = false) { }
+        if ((b = true)) { }
+        if ((x = 1) == 1) { }
+        for (; (s = "a").isEmpty(); ) { }
+    }
+}
+"#
+            ),
+            ["x = 1", "x = 2", "x = 3", "x = 4", "s = \"a\"", "(x = 5)"]
+        );
+    }
+
+    /// #448：`null` 不能转换成基本类型，只能转换成引用类型。
+    #[test]
+    fn null_cast_to_primitive_is_rejected() {
+        assert_eq!(
+            mismatches(
+                r#"
+class M9 {
+    void m() {
+        int f = (int) null;
+        double g = (double) null;
+        boolean h = (boolean) null;
+    }
+    void ok() {
+        Object a = (int[]) null;
+        Object b = (Throwable) null;
+        Integer c = (Integer) null;
+        Object d = (Object) null;
+        int e = (int) (Integer) null;
+        long l = (long) (Long) null;
+    }
+}
+"#
+            ),
+            ["null", "null", "null"]
+        );
+    }
+
     /// 语言级别和语法诊断，用来测 Java 8 前后的规则。
     fn level_diags(text: &str, level: u32) -> Vec<(DiagnosticCode, String)> {
         check_fixture(test_fixture::fixture_with_level(text, level))

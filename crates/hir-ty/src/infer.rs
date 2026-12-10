@@ -1171,14 +1171,23 @@ impl<'a> InferCtx<'a> {
     /// 推断条件表达式，类型确定不是 boolean 时报错。
     pub(crate) fn infer_condition(&mut self, cond: &ast::Expr) {
         let ty = self.infer_expr(cond, Some(&Ty::BOOLEAN));
+        // 括号不改变表达式的类型（`if ((x = 1))`）
+        let mut inner = cond.clone();
+        while let ast::Expr::ParenExpr(paren) = &inner {
+            match paren.expr() {
+                Some(e) => inner = e,
+                None => break,
+            }
+        }
         let definite = matches!(
-            cond,
+            inner,
             ast::Expr::Literal(_)
                 | ast::Expr::NameExpr(_)
                 | ast::Expr::FieldAccess(_)
                 | ast::Expr::MethodCall(_)
                 | ast::Expr::NewExpr(_)
                 | ast::Expr::BinaryExpr(_)
+                | ast::Expr::AssignExpr(_)
         );
         if definite
             && self.is_simple_ty(&ty)
@@ -1269,6 +1278,30 @@ impl<'a> InferCtx<'a> {
                 );
             }
             return;
+        }
+        // 数组类型没有类型实参：两边的类型都完全确定时，能否赋值直接由元素类型决定
+        // （`int[]` 不能赋给 `int` 或 `String[]`，可以赋给 `Object`、`Object[]`、`Cloneable`）。
+        // 泛型方法的结果也可能推成确定的数组类型（`<T> T[] id(T[])` 收 `int[]` 推出 `Integer[]`）。
+        if matches!(from, Ty::Array(_)) || matches!(to, Ty::Array(_)) {
+            let certain = !from.contains_unknown()
+                && !to.contains_unknown()
+                && !crate::method_resolution::mentions_type_param(from)
+                && !crate::method_resolution::mentions_type_param(to)
+                && !matches!(from, Ty::Wildcard(_))
+                && !matches!(to, Ty::Wildcard(_));
+            let impossible = matches!(from, Ty::Array(_)) && to.is_primitive()
+                || from.is_primitive() && matches!(to, Ty::Array(_))
+                || self.certainly_incompatible(from, to);
+            if certain && impossible {
+                self.diagnostic(
+                    range,
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: to.display(self.db),
+                        actual: from.display(self.db),
+                    },
+                );
+                return;
+            }
         }
         if !self.is_definite_assign_ty(from) || !self.is_definite_assign_ty(to) {
             // 带类型实参的类型只在 `new Foo<A>(..)`（写明了类型实参，不是菱形、不是匿名类）
@@ -1922,6 +1955,8 @@ impl<'a> InferCtx<'a> {
             return;
         };
         let wrong = match ty {
+            // `for (int i : null)`：null 既不是数组也不是 Iterable
+            Ty::Null => true,
             Ty::Primitive(_) => true,
             Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
                 !is_assignable(self.db, &Ty::class(class), &Ty::class(iterable))
