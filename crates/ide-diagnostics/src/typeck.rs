@@ -5013,7 +5013,7 @@ fn constructor_invocations(
 }
 
 /// 构造器体里第一条顶层显式构造器调用。
-fn first_explicit_call(block: &ast::Block) -> Option<ast::ExplicitConstructorCall> {
+pub(crate) fn first_explicit_call(block: &ast::Block) -> Option<ast::ExplicitConstructorCall> {
     block.statements().find_map(|stmt| {
         let ast::Stmt::ExprStmt(stmt) = stmt else {
             return None;

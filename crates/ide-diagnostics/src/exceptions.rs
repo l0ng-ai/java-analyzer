@@ -10,20 +10,23 @@
 //! 能抛出、这个 catch 接得住、前面的 catch 又没接住的那些受检异常；方法形参和显式声明类型的
 //! 局部变量按声明的类型。
 //!
+//! 字段初值和实例初始化块里的异常由构造器决定：每个会执行它们的构造器（不走 `this(...)`
+//! 转调的那个，转调点的异常另算）都声明了 `throws` 才算处理；没有显式构造器时默认构造器
+//! 什么也不声明。匿名类的成员初值算在创建表达式上，由创建表达式所在的位置决定；枚举常量
+//! 类体的初值在静态初始化里执行。静态字段初值和静态初始化块不能声明 `throws`。
+//!
 //! 只报能确定的情形，下面这些一律跳过：
 //! - 目标函数式接口确定不了的 lambda（类型未知、重载里有多个个数相同的候选、
 //!   接口方法的 `throws` 是类型变量）；
-//! - 字段初值、实例初始化块里的代码（实例初始化块的异常由构造器的 `throws` 决定），
-//!   以及匿名类 / 局部类的字段初值和初始化块；静态初始化块不能声明 `throws`，照常检查；
 //! - 抛出的类型是类型变量，或者任何一步解析不出来；
-//! - 标了 Lombok `@SneakyThrows` 的方法。
+//! - 标了 Lombok `@SneakyThrows` 的方法，以及可能有 Lombok 生成构造器的类。
 
 use std::{cell::RefCell, sync::Arc};
 
 use base_db::{Db, SourceFile};
 use hir::{
-    is_subclass_of, is_subtype, lookup_class, lookup_methods, method_sig, BodyId, InferenceResult,
-    LocalId, LocalKind, MethodId, Resolution, Ty,
+    is_subclass_of, is_subtype, lookup_class, lookup_methods, method_sig, BodyId, ClassId,
+    InferenceResult, LocalId, LocalKind, MethodId, Resolution, Ty,
 };
 use rustc_hash::FxHashMap;
 use syntax::{
@@ -46,6 +49,14 @@ struct Thrown {
     types: Vec<Ty>,
     /// 每个抛出点都解析清楚了；为 false 时 `types` 只是其中一部分
     complete: bool,
+}
+
+/// 字段初值 / 初始化块的异常往外走时的处理方式。
+enum MemberCheck {
+    /// 匿名类的成员初值：异常算在创建表达式上，继续往外看
+    Creation,
+    /// 已经能判断：`Some(true)` 处理了，`Some(false)` 没处理，`None` 拿不准
+    Handled(Option<bool>),
 }
 
 struct Checker<'a> {
@@ -206,15 +217,28 @@ impl<'a> Checker<'a> {
     }
 
     /// 方法 / 构造器的 `throws` 能否接住 `thrown`。静态初始化块不能声明 `throws`，一定接不住；
-    /// 实例初始化块（异常由构造器的 `throws` 决定）、字段初值或者拿不准时为 `None`。
+    /// 实例初始化块和字段初值看执行它们的构造器；拿不准时为 `None`。
     fn declared_covers(&self, callable: &SyntaxNode, thrown: &Ty) -> Option<bool> {
         let throws = if let Some(method) = ast::MethodDecl::cast(callable.clone()) {
             method.throws_clause()
         } else if let Some(constructor) = ast::ConstructorDecl::cast(callable.clone()) {
             constructor.throws_clause()
-        } else if ast::InitializerBlock::cast(callable.clone()).is_some_and(|b| b.is_static()) {
-            // 静态初始化块没有 `throws`，逃出来的受检异常一定是错误
-            return Some(false);
+        } else if ast::InitializerBlock::cast(callable.clone()).is_some() {
+            let body = callable.parent().and_then(ast::ClassBody::cast)?;
+            return match self.member_initializer(&body, callable, thrown) {
+                MemberCheck::Handled(handled) => handled,
+                // 初始化块本身就是一个体，不会走创建表达式那条路
+                MemberCheck::Creation => None,
+            };
+        } else if ast::VariableDeclarator::cast(callable.clone()).is_some() {
+            let field = callable
+                .parent()
+                .filter(|parent| parent.kind() == SyntaxKind::FIELD_DECL)?;
+            let body = field.parent().and_then(ast::ClassBody::cast)?;
+            return match self.member_initializer(&body, &field, thrown) {
+                MemberCheck::Handled(handled) => handled,
+                MemberCheck::Creation => None,
+            };
         } else {
             return None;
         };
@@ -240,18 +264,26 @@ impl<'a> Checker<'a> {
         let mut inner = site.clone();
         for ancestor in site.ancestors().skip(1) {
             match ancestor.kind() {
-                // 匿名类 / 局部类里的方法和构造器看它自己的 `throws`；
-                // 它们的静态初始化块不能声明 `throws`，实例初始化块由构造器的 `throws` 决定
+                // 匿名类 / 局部类里的方法和构造器看它自己的 `throws`
                 SyntaxKind::CLASS_BODY => {
-                    return match inner.kind() {
-                        SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
-                            if !has_sneaky_throws(&inner) =>
-                        {
-                            self.declared_covers(&inner, thrown)
+                    let class_body = ast::ClassBody::cast(ancestor.clone())?;
+                    match inner.kind() {
+                        SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {
+                            return if has_sneaky_throws(&inner) {
+                                None
+                            } else {
+                                self.declared_covers(&inner, thrown)
+                            };
                         }
-                        SyntaxKind::INITIALIZER_BLOCK => self.declared_covers(&inner, thrown),
-                        _ => None,
-                    };
+                        SyntaxKind::INITIALIZER_BLOCK | SyntaxKind::FIELD_DECL => {
+                            match self.member_initializer(&class_body, &inner, thrown) {
+                                MemberCheck::Handled(handled) => return handled,
+                                // 匿名类的成员初值算在创建表达式上，继续往外看
+                                MemberCheck::Creation => {}
+                            }
+                        }
+                        _ => return None,
+                    }
                 }
                 // lambda 体里的异常由函数式接口方法的 `throws` 决定
                 SyntaxKind::LAMBDA_EXPR => {
@@ -276,6 +308,158 @@ impl<'a> Checker<'a> {
             inner = ancestor;
         }
         self.declared_covers(callable, thrown)
+    }
+
+    /// 类体里的字段初值 / 初始化块抛出的 `thrown` 有没有被处理。匿名类的算在创建表达式上，
+    /// 继续往外看；枚举常量类体的在静态初始化里；具名类（含局部类）的看执行它们的构造器。
+    fn member_initializer(
+        &self,
+        body: &ast::ClassBody,
+        member: &SyntaxNode,
+        thrown: &Ty,
+    ) -> MemberCheck {
+        let Some(owner) = body.syntax().parent() else {
+            return MemberCheck::Handled(None);
+        };
+        match owner.kind() {
+            // 匿名类的成员初值在创建表达式里执行：异常由创建表达式所在的位置决定
+            SyntaxKind::NEW_EXPR => return MemberCheck::Creation,
+            // 枚举常量的类体在枚举的静态初始化里执行，不能声明 `throws`
+            SyntaxKind::ENUM_CONSTANT => return MemberCheck::Handled(Some(false)),
+            _ => {}
+        }
+        let Some(decl) = ast::TypeDecl::cast(owner) else {
+            return MemberCheck::Handled(None);
+        };
+        let in_interface = matches!(
+            decl,
+            ast::TypeDecl::InterfaceDecl(_) | ast::TypeDecl::AnnotationTypeDecl(_)
+        );
+        if in_interface && member.kind() == SyntaxKind::INITIALIZER_BLOCK {
+            // 接口里的初始化块本身就不合法，另有诊断
+            return MemberCheck::Handled(None);
+        }
+        if member_is_static(member, in_interface) {
+            // 静态初始化不能声明 `throws`
+            return MemberCheck::Handled(Some(false));
+        }
+        if matches!(decl, ast::TypeDecl::RecordDecl(_)) {
+            // 记录不允许实例字段初值和实例初始化块
+            return MemberCheck::Handled(None);
+        }
+        // Lombok 可能生成这里看不到的构造器
+        if self.lombok_involved(&decl) {
+            return MemberCheck::Handled(None);
+        }
+        let Some(class) = self.class_of_type_decl(&decl) else {
+            return MemberCheck::Handled(None);
+        };
+        MemberCheck::Handled(self.constructors_cover(class, thrown))
+    }
+
+    /// 类里的构造器是否都声明了 `thrown`（或它的父类型）。`this(...)` 转调的构造器不
+    /// 执行字段初值和实例初始化块（异常在那个调用点检查），没有显式构造器时默认构造器
+    /// 什么也不声明。
+    fn constructors_cover(&self, class: ClassId, thrown: &Ty) -> Option<bool> {
+        let data = hir::class_data(self.db, class)?;
+        let constructors: Vec<MethodId> = data
+            .methods
+            .iter()
+            .enumerate()
+            .filter(|(_, method)| method.is_constructor)
+            .map(|(idx, _)| MethodId {
+                class,
+                idx: idx as u32,
+            })
+            .collect();
+        if constructors.is_empty() {
+            return Some(false);
+        }
+        let mut unsure = false;
+        let mut terminal = false;
+        for ctor in constructors {
+            // 单独检查一个体时类的其他成员不在体的树里，从文件里取构造器的语法
+            let node = hir::body_syntax(self.db, BodyId::Method(ctor)).map(|(_, node)| node);
+            if node.as_ref().is_some_and(has_sneaky_throws) {
+                return None;
+            }
+            let delegates = node
+                .as_ref()
+                .and_then(|node| ast::ConstructorDecl::cast(node.clone()))
+                .and_then(|ctor| ctor.body())
+                .and_then(|block| crate::typeck::first_explicit_call(&block))
+                .is_some_and(|call| !call.is_super());
+            if delegates {
+                continue;
+            }
+            terminal = true;
+            match self.throws_cover(&method_sig(self.db, ctor).throws, thrown) {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => unsure = true,
+            }
+        }
+        // 只有 `this(...)` 环：代码本身不合法
+        if !terminal {
+            return None;
+        }
+        if unsure {
+            None
+        } else {
+            Some(true)
+        }
+    }
+
+    /// 已解析的 `throws` 类型能否接住 `thrown`。类型变量不按子类型算（具体异常一般不是
+    /// 它的子类型，javac 也报），解析不出来的类型算拿不准。
+    fn throws_cover(&self, throws: &[Ty], thrown: &Ty) -> Option<bool> {
+        let mut unsure = false;
+        for declared in throws {
+            if declared.contains_unknown() {
+                unsure = true;
+            } else if !matches!(declared, Ty::TypeParam(_)) && is_subtype(self.db, thrown, declared)
+            {
+                return Some(true);
+            }
+        }
+        if unsure {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// 类或它所在的文件用了 Lombok：可能有这里看不到的构造器。
+    fn lombok_involved(&self, decl: &ast::TypeDecl) -> bool {
+        if hir::file_scope(self.db, self.view.file).imports_lombok() {
+            return true;
+        }
+        self.class_of_type_decl(decl)
+            .is_some_and(|class| crate::typeck::lombok_involved(self.db, class))
+    }
+
+    /// 类型声明对应的类：成员类和局部类分别用各自的查询。
+    fn class_of_type_decl(&self, decl: &ast::TypeDecl) -> Option<ClassId> {
+        self.view
+            .sema
+            .class_of_decl(self.view.file, decl)
+            .or_else(|| self.view.sema.local_class_of_decl(self.view.file, decl))
+    }
+}
+
+/// 字段 / 初始化块的静态性：接口里的成员都隐含静态。
+fn member_is_static(member: &SyntaxNode, in_interface: bool) -> bool {
+    match member.kind() {
+        SyntaxKind::INITIALIZER_BLOCK => {
+            ast::InitializerBlock::cast(member.clone()).is_some_and(|block| block.is_static())
+        }
+        SyntaxKind::FIELD_DECL => {
+            in_interface
+                || ast::FieldDecl::cast(member.clone())
+                    .and_then(|field| field.modifier_list())
+                    .is_some_and(|mods| mods.has(SyntaxKind::STATIC_KW))
+        }
+        _ => false,
     }
 }
 
@@ -994,8 +1178,8 @@ pub(crate) fn exception_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
             out.push(Diagnostic {
                 range: unhandled.range,
                 message: base_db::tr!(
-                    "未处理的异常 `{}`：需要捕获，或在方法上声明 throws",
-                    "Unhandled exception `{}`: catch it or declare it in the method's throws clause",
+                    "未处理的异常 `{}`：需要捕获，或声明在 throws 里",
+                    "Unhandled exception `{}`: catch it or declare it in a throws clause",
                     unhandled.ty.display(db)
                 ),
                 severity: Severity::Error,

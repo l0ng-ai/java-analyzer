@@ -4836,8 +4836,174 @@ class Main {
             .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
             .map(|(_, text)| text.as_str())
             .collect();
-        // 静态初始化块报未处理的异常；实例初始化块由构造器的 throws 决定，不判断
+        // 静态初始化不能声明 throws；实例初始化块由执行它的构造器决定
         assert_eq!(unhandled, ["thrower", "E1", "e"], "{diags:?}");
+    }
+
+    /// #298：字段初值、实例初始化块和匿名类字段初值抛出的受检异常也要处理。
+    #[test]
+    fn checked_exceptions_in_field_and_instance_initializers() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int x = f();
+    { int y = f(); }
+    void m() { Object o = new Object() { int z = f(); }; }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f", "f", "f"], "{diags:?}");
+    }
+
+    /// 静态字段初值和静态初始化块一样不能声明 throws（接口的字段隐含静态）。
+    #[test]
+    fn checked_exceptions_in_static_field_initializers() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    static int x = f();
+    static { int y = f(); }
+    static Object anon = new Object() { int z = f(); };
+    static int caught;
+    static { try { caught = f(); } catch (E1 e) { } }
+
+    interface Fields {
+        int z = Main.f();
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f", "f", "f", "f"], "{diags:?}");
+    }
+
+    /// 字段初值和实例初始化块要每个会执行它们的构造器都声明；`this(...)` 转调的构造器
+    /// 不执行它们，它自己的异常在那个调用点检查。
+    #[test]
+    fn initializer_exceptions_need_every_running_constructor_to_declare_them() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int x = f();
+    Main() throws E1 {}
+    Main(int n) {}
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f"], "{diags:?}");
+    }
+
+    #[test]
+    fn delegating_constructor_reports_at_the_call_not_the_initializer() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int x = f();
+    Main() throws E1 {}
+    Main(int n) { this(); }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["this()"], "{diags:?}");
+    }
+
+    /// 构造器 / 创建表达式所在的方法声明了异常、或者初始化块自己捕获了，就不报。
+    #[test]
+    fn handled_initializer_exceptions() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int declared = f();
+    { int alsoDeclared = f(); }
+    Object outer = new Object() { int z = f(); };
+    Main() throws E1 {}
+    Main(int n) throws E1 { this(); }
+
+    int caught;
+    { try { caught = f(); } catch (E1 e) { } }
+
+    void anonymousThrows() throws E1 { Object o = new Object() { int z = f(); }; }
+    void anonymousCaught() {
+        try { Object o = new Object() { int z = f(); }; } catch (E1 e) { }
+    }
+}
+"#,
+        );
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::UnhandledException),
+            "{diags:?}"
+        );
+    }
+
+    /// 局部类、成员类的字段初值看它们自己的构造器，不看外层方法的 `throws`。
+    #[test]
+    fn initializer_exceptions_use_the_enclosing_class_constructors() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int x = f();
+    class Inner { int y = f(); }
+    Main() throws E1 { }
+
+    void local() throws E1 {
+        class Declared {
+            int z = f();
+            Declared() throws E1 { }
+        }
+        class Default {
+            int z = f();
+        }
+        new Declared();
+        new Default();
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f", "f"], "{diags:?}");
     }
 
     #[test]
