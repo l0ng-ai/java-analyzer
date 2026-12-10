@@ -45,6 +45,7 @@ mod lambda_rules;
 mod lambdas;
 mod language_level;
 mod literals;
+mod lombok_rules;
 mod loops;
 mod map_api;
 mod may_be_static;
@@ -257,6 +258,8 @@ pub enum DiagnosticCode {
     /// 注解的使用方式或声明方式不对：元素名不存在、重复、缺少默认值、值的类型不兼容、
     /// 单元素简写用错，元素类型 / 形参 / 循环类型 / 默认值 / @Repeatable 容器不合法
     InvalidAnnotation,
+    /// Lombok 注解用在它不支持的声明上、参数互相冲突，或者 `val` 推断不出类型
+    InvalidLombok,
     /// lambda 写在了没有目标类型的位置（运算符的操作数、调用的接收者等）
     MisplacedLambda,
     /// 未经检查的转换、调用和强制转换（javac 的 `-Xlint:unchecked`）
@@ -415,6 +418,7 @@ impl DiagnosticCode {
             DiagnosticCode::DuplicateCondition => "duplicate-condition",
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
             DiagnosticCode::InvalidAnnotation => "invalid-annotation",
+            DiagnosticCode::InvalidLombok => "invalid-lombok",
             DiagnosticCode::MisplacedLambda => "misplaced-lambda",
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
@@ -1872,6 +1876,9 @@ fn compute_diagnostics(
             });
             timing::timed("annotation_use::annotation_use_diagnostics", || {
                 annotation_use::annotation_use_diagnostics(db, file, &mut res)
+            });
+            timing::timed("lombok_rules::lombok_diagnostics", || {
+                lombok_rules::lombok_diagnostics(db, file, &mut res)
             });
             timing::timed("typeck::initializer_references", || {
                 typeck::initializer_references(&View::file(db, file), &mut res)
@@ -7216,6 +7223,335 @@ class B {
                 || message == "`A()` has private access in `A`",
             "unexpected message: {message}"
         );
+    }
+
+    /// #468：`val` 局部变量要有能推断类型的初值：无初值、`null`、lambda 都报，
+    /// 带强转的 `null` / lambda、条件表达式、for-each 等合法写法不报。
+    #[test]
+    fn lombok_val_requires_inferable_initializer() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/val.java
+package lombok;
+public @interface val {}
+//- /app/V.java
+package app;
+import lombok.val;
+class V {
+    void a() { val /*@noinit*/x; }
+    void b() { val /*@null*/z = null; }
+    void c() { val /*@paren*/p = (() -> {}); }
+    void d() { val /*@lambda*/f = () -> {}; }
+    void ok(String s) {
+        val a = s;
+        val b = (String) null;
+        val c = (Runnable) () -> {};
+        val d = true ? 1 : 2;
+        for (val item : java.util.List.of(s)) {
+            item.length();
+        }
+    }
+}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(path, code, _)| {
+                path == "/app/V.java" && *code == DiagnosticCode::InvalidLombok
+            })
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(invalid, ["x", "z", "p", "f"], "{errors:#?}");
+    }
+
+    /// #468：`val` 的报错文案是双语的。
+    #[test]
+    fn lombok_val_messages_are_bilingual() {
+        let messages: Vec<String> = check_messages(
+            r#"
+//- /app/V.java
+package app;
+class V {
+    void a() { lombok.val x; }
+}
+//- /lombok/val.java
+package lombok;
+public @interface val {}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::InvalidLombok)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let message = &messages[0];
+        assert!(
+            message == "局部变量上的 `val` 需要初始化表达式"
+                || message == "'val' on a local variable requires an initializer expression",
+            "unexpected message: {message}"
+        );
+    }
+
+    /// #469：Lombok 生成的构造器按注解里配置的访问级别参与 `new` 的访问检查。
+    #[test]
+    fn lombok_generated_constructor_access_is_checked() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/AccessLevel.java
+package lombok;
+public enum AccessLevel { PUBLIC, MODULE, PROTECTED, PACKAGE, PRIVATE, NONE }
+//- /lombok/AllArgsConstructor.java
+package lombok;
+public @interface AllArgsConstructor { String staticName() default ""; AccessLevel access() default AccessLevel.PUBLIC; }
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor { String staticName() default ""; AccessLevel access() default AccessLevel.PUBLIC; }
+//- /lombok/NoArgsConstructor.java
+package lombok;
+public @interface NoArgsConstructor { AccessLevel access() default AccessLevel.PUBLIC; }
+//- /app/Point.java
+package app;
+import lombok.AccessLevel;
+import lombok.AllArgsConstructor;
+import lombok.RequiredArgsConstructor;
+import lombok.NoArgsConstructor;
+@AllArgsConstructor(access = AccessLevel.PRIVATE)
+class Point {
+    private int x;
+    private int y;
+}
+@RequiredArgsConstructor(staticName = "of")
+class Req {
+    private final int x;
+}
+@NoArgsConstructor(access = AccessLevel.PRIVATE)
+class No {
+    private int x;
+}
+@AllArgsConstructor
+class Pub {
+    private int x;
+}
+//- /app/Use.java
+package app;
+class Use {
+    Point a() { return new /*@private_all*/Point(1, 2); }
+    Req b() { return new /*@private_static*/Req(1); }
+    No c() { return new /*@private_no*/No(); }
+    Pub d() { return new Pub(1); }
+}
+"#,
+        );
+        let inaccessible: Vec<&str> = errors
+            .iter()
+            .filter(|(path, code, _)| {
+                path == "/app/Use.java" && *code == DiagnosticCode::InaccessibleMember
+            })
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(inaccessible, ["Point", "Req", "No"], "{errors:#?}");
+    }
+
+    /// #470：`@UtilityClass` 里声明的构造器、以及 `new` 一个工具类都报错；
+    /// 通过类名调用静态成员不报。
+    #[test]
+    fn lombok_utility_class_rejects_constructor_and_instantiation() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/experimental/UtilityClass.java
+package lombok.experimental;
+public @interface UtilityClass {}
+//- /app/BadUtil.java
+package app;
+import lombok.experimental.UtilityClass;
+@UtilityClass
+class BadUtil {
+    /*@declared*/BadUtil() {
+    }
+    String twice(String s) { return s + s; }
+}
+//- /app/Util.java
+package app;
+import lombok.experimental.UtilityClass;
+@UtilityClass
+class Util {
+    String pick(String s) { return s; }
+}
+//- /app/Use.java
+package app;
+class Use {
+    String a() { return BadUtil.twice("x"); }
+    String b() { return Util.pick("y"); }
+    Util c() { return new /*@new_util*/Util(); }
+}
+"#,
+        );
+        let mut invalid: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidLombok | DiagnosticCode::InaccessibleMember
+                )
+            })
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        invalid.sort();
+        assert_eq!(
+            invalid,
+            [("/app/BadUtil.java", "BadUtil"), ("/app/Use.java", "Util")],
+            "{errors:#?}"
+        );
+    }
+
+    /// #471：`@Data` / `@Getter` / `@ToString` / `@EqualsAndHashCode` 写在 Lombok
+    /// 不支持的声明（记录、接口）上要报；记录上的 `@Builder` / `@With` 是合法的。
+    #[test]
+    fn lombok_annotations_reject_unsupported_targets() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/ToString.java
+package lombok;
+public @interface ToString {}
+//- /lombok/EqualsAndHashCode.java
+package lombok;
+public @interface EqualsAndHashCode {}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /lombok/With.java
+package lombok;
+public @interface With {}
+//- /app/RecD.java
+package app;
+import lombok.Data;
+@/*@data*/Data
+record RecD(int n) {
+}
+//- /app/RecG.java
+package app;
+import lombok.Getter;
+@/*@record_getter*/Getter
+record RecG(int n) {
+}
+//- /app/RecB.java
+package app;
+import lombok.Builder;
+@Builder
+record RecB(int n) {
+}
+//- /app/RecW.java
+package app;
+import lombok.With;
+@With
+record RecW(int n) {
+}
+//- /app/RecT.java
+package app;
+import lombok.EqualsAndHashCode;
+import lombok.ToString;
+@/*@tostring*/ToString
+@/*@eqhash*/EqualsAndHashCode
+record RecT(int n) {
+}
+//- /app/GIface.java
+package app;
+import lombok.Getter;
+@/*@iface_getter*/Getter
+interface GIface {
+    String getName();
+}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InvalidLombok)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            ["Data", "Getter", "ToString", "EqualsAndHashCode", "Getter"],
+            "{errors:#?}"
+        );
+    }
+
+    /// #472：同一个字段上的 `@Singular` + `@Builder.Default`、类上旧式
+    /// `@ToString(exclude/of)` + 成员上新式 `@ToString.Include/Exclude` 互相冲突；
+    /// 单独使用时都合法。
+    #[test]
+    fn lombok_conflicting_options_are_rejected() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {
+    @interface Default {}
+}
+//- /lombok/Singular.java
+package lombok;
+public @interface Singular { String value() default ""; }
+//- /lombok/ToString.java
+package lombok;
+public @interface ToString {
+    String[] exclude() default {};
+    String[] of() default {};
+    boolean onlyExplicitlyIncluded() default false;
+    @interface Exclude {}
+    @interface Include {}
+}
+//- /app/User.java
+package app;
+import java.util.List;
+import lombok.Builder;
+import lombok.Singular;
+@Builder
+class User {
+    @Singular
+    @/*@mixed*/Builder.Default
+    private List<String> groups = java.util.List.of("g");
+}
+//- /app/Kid.java
+package app;
+import lombok.ToString;
+@/*@old_style*/ToString(exclude = "hidden")
+class Kid {
+    @ToString.Exclude
+    private String hidden;
+    private String shown;
+}
+//- /app/Kid2.java
+package app;
+import lombok.ToString;
+@ToString(onlyExplicitlyIncluded = true)
+class Kid2 {
+    @ToString.Include
+    private String shown;
+}
+//- /app/Kid3.java
+package app;
+import lombok.Builder;
+import lombok.Singular;
+@Builder
+class Kid3 {
+    @Singular
+    private java.util.List<String> groups;
+    @Builder.Default
+    private int count = 1;
+}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InvalidLombok)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(invalid, ["Builder.Default", "ToString"], "{errors:#?}");
     }
 
     #[test]
