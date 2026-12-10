@@ -836,6 +836,47 @@ fn statement_expr_at_caret(ctx: &AssistCtx<'_>) -> Option<ast::Expr> {
 }
 
 /// 选中的表达式提取成局部变量；没有选区时，光标所在的整条调用 / `new` 语句赋值给新的局部变量。
+/// `node` 所在的具名类及其外层类：这些类的类型参数在这里可以直接写出来。
+fn enclosing_classes(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> Vec<ClassId> {
+    let mut classes = Vec::new();
+    let mut current = ctx.sema.enclosing_class(ctx.file, node);
+    while let Some(class) = current {
+        classes.push(class);
+        current = hir::outer_class(ctx.db, class);
+    }
+    classes
+}
+
+/// 菱形构造在没有目标类型时（`new HashMap<>().var`）推断不出被构造类的类型实参，类型里残留着
+/// 那个类自己的类型参数 `HashMap<K, V>`，照写会生成作用域里没有的类型：换成 `Object`。
+/// 提取位置在那个类里面时类型参数在作用域里，保留。
+fn fill_unbound_class_params(db: &dyn Db, ty: &Ty, scope: &[ClassId]) -> Ty {
+    match ty {
+        Ty::Class(class, args) => {
+            let unbound = |arg: &Ty| {
+                matches!(arg, Ty::TypeParam(param)
+                    if param.owner == GenericOwner::Class(*class) && !scope.contains(class))
+            };
+            Ty::Class(
+                *class,
+                args.iter()
+                    .map(|arg| {
+                        if unbound(arg) {
+                            Ty::object(db)
+                        } else {
+                            fill_unbound_class_params(db, arg, scope)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        Ty::Array(element) => Ty::Array(std::sync::Arc::new(fill_unbound_class_params(
+            db, element, scope,
+        ))),
+        other => other.clone(),
+    }
+}
+
 fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let from_caret = ctx.range.is_empty();
     let (expr, range) = if from_caret {
@@ -919,13 +960,8 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let ty_text = match &ty {
         Some(Ty::Void) => return,
         Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
-            // 孤立的 `new HashMap<>()` 推断出的类型残留未绑定的 K/V，直接 display 会把
-            // 声明处的参数名（如 `map`）写出来，生成非法声明。按 IDEA 用 `Object` 填充。
-            if ty.mentions_type_param() {
-                ty.erase_type_params(ctx.db).display(ctx.db)
-            } else {
-                ty.display(ctx.db)
-            }
+            let scope = enclosing_classes(ctx, expr.syntax());
+            fill_unbound_class_params(ctx.db, ty, &scope).display(ctx.db)
         }
         // `var` 要 Java 10，更低的级别退回 `Object`
         _ if ide_diagnostics::language_level(ctx.db, ctx.file).is_some_and(|l| l < 10) => {

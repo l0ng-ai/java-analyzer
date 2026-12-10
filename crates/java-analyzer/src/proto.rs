@@ -738,11 +738,16 @@ mod tests {
             change: Default::default(),
         };
         assert_eq!(
-            assist_code_action_kind(&assist("extract_variable", ide::AssistKind::RefactorExtract)).as_str(),
+            assist_code_action_kind(&assist(
+                "extract_variable",
+                ide::AssistKind::RefactorExtract
+            ))
+            .as_str(),
             "refactor.extract.variable"
         );
         assert_eq!(
-            assist_code_action_kind(&assist("extract_method", ide::AssistKind::RefactorExtract)).as_str(),
+            assist_code_action_kind(&assist("extract_method", ide::AssistKind::RefactorExtract))
+                .as_str(),
             "refactor.extract.method"
         );
         assert_eq!(

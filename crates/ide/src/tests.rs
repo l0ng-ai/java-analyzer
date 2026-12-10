@@ -2315,6 +2315,24 @@ fn assist_extract_variable() {
 }
 
 #[test]
+fn assist_extract_variable_fills_unbound_diamond_arguments() {
+    // A diamond without a target type leaves the constructed class's own type parameters; they
+    // are not in scope at the declaration, so they become `Object`. Type variables that are in
+    // scope stay.
+    let source = "import java.util.HashMap;\nimport java.util.List;\nclass Main {\n    <T> void f(List<T> items) {\n        new HashMap<>();\n        items.get(0);\n    }\n}\n";
+    let text = assist_on_selection(source, "new HashMap<>()", "extract_variable").unwrap();
+    assert!(
+        text.contains("HashMap<Object, Object> hashMap = new HashMap<>();"),
+        "{text}"
+    );
+    let text = assist_on_selection(source, "items.get(0)", "extract_variable").unwrap();
+    assert!(
+        text.contains("T t = items.get(0);") || text.contains("T get = items.get(0);"),
+        "{text}"
+    );
+}
+
+#[test]
 fn assist_extract_variable_from_a_whole_statement() {
     // `holder.getNames();` on its own (also what the `.var` postfix template selects): the
     // statement becomes the declaration.
