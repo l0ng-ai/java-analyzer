@@ -681,6 +681,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     base_db::tr!("`{name}` 不是外层类", "`{name}` is not an enclosing class"),
                     DiagnosticCode::NotEnclosingClass,
                 ),
+                InferDiagnosticKind::StaticMethodViaSuper { name, qualifier } => (
+                    base_db::tr!(
+                        "`{qualifier}` 的静态接口方法 `{name}` 不能通过 super 调用",
+                        "Static interface method `{name}` of `{qualifier}` cannot be invoked via super"
+                    ),
+                    DiagnosticCode::StaticContext,
+                ),
                 InferDiagnosticKind::InstanceofTypeParam { ty } => (
                     base_db::tr!(
                         "`instanceof` 后面需要具体类型，不能是类型变量 `{ty}`",
@@ -2458,6 +2465,118 @@ class O {
             ],
             "{diags:?}"
         );
+    }
+
+    /// 限定 super（`I.super.f()`、`O.super.f()`）的限定符必须是直接父接口或词法外层类
+    /// （JLS 15.11.2 / 15.12.1，#271）。javac：not an enclosing class: X。
+    #[test]
+    fn qualified_super_enclosing_type() {
+        // issue 271 的复现：I 不是 C 的父接口、A 只是 B 的父接口（不是 D 的直接父接口）
+        let diags = check(
+            r#"
+interface I { default void f() { } static void s() { } }
+interface J { }
+class C implements J {
+    public void f() { I.super.f(); }
+    public void g() { I.super.s(); }
+}
+interface A { default void f() { } }
+interface B extends A { }
+class D implements B { public void f() { A.super.f(); } }
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["I", "I", "A"], "{diags:?}");
+
+        // 类限定符必须是词法外层类：父类不是外层类
+        let diags = check(
+            r#"
+class A { void f() { } }
+class B extends A { void g() { A.super.f(); } }
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["A"], "{diags:?}");
+
+        // 接口限定符只看最内层类的直接父接口：外层类实现了 I，内层类不算；
+        // 接口嵌套在自己里面、内层类直接实现它时是合法的
+        let diags = check(
+            r#"
+interface I { default void f() { } }
+class O implements I {
+    class N {
+        void a() { I.super.f(); }
+    }
+}
+interface Outer {
+    default void f() { }
+    class Inner implements Outer {
+        void b() { Outer.super.f(); }
+    }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["I"], "{diags:?}");
+
+        // 直接父接口但方法是 static：javac：illegal static interface method call
+        let diags = check(
+            r#"
+interface S { static void s() { } }
+class E implements S { void g() { S.super.s(); } }
+"#,
+        );
+        let static_super: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(static_super, ["s"], "{diags:?}");
+    }
+
+    /// 合法的限定 super：直接实现的接口里的 default 方法；内层类里用外层类的 `X.super`
+    /// 访问 X 的父类成员；直接实现的接口用 `A.super.f()`。都不该报错。
+    #[test]
+    fn qualified_super_allowed() {
+        let diags = check(
+            r#"
+interface I { default void f() { } }
+class C implements I {
+    public void f() { I.super.f(); }
+    class Inner {
+        String s() { return C.super.toString(); }
+    }
+}
+interface A { default void f() { } }
+class E implements A { public void f() { A.super.f(); } }
+interface J { default void g() { } }
+interface K extends J { }
+class F implements K { public void g() { K.super.g(); } }
+"#,
+        );
+        let codes: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::NotEnclosingClass | DiagnosticCode::StaticContext
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(codes, Vec::<(DiagnosticCode, &str)>::new(), "{diags:?}");
     }
 
     /// 按路径给 fixture 里的文件指定模块和源码根（没列出的都算模块 0 的 main 源码根），

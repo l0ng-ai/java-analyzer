@@ -1,9 +1,9 @@
 //! 表达式的推断。
 
 use hir_def::{
-    all_supers, class_header, class_source_file, lookup_class, lower_type, member_type,
-    package_exists, resolve_qualified_class_from, resolve_simple_type, ClassId, GenericOwner,
-    MethodId, Modifiers, Name, PrimitiveType, TypeNs,
+    all_supers, class_header, class_source_file, direct_supers, lookup_class, lower_type,
+    member_type, package_exists, resolve_qualified_class_from, resolve_simple_type, ClassId,
+    GenericOwner, MethodId, Modifiers, Name, PrimitiveType, TypeNs,
 };
 use syntax::{
     ast::{self, AstNode},
@@ -442,9 +442,21 @@ impl InferCtx<'_> {
                 None => self.this_ty(),
             },
             ast::Expr::SuperExpr(it) => match it.qualifier() {
-                // `Iface.super.method()`
+                // `Iface.super.method()` / `Outer.super.method()`
                 Some(qualifier) => match self.infer_value(&qualifier, None) {
-                    Value::Type(class) => this_ty(db, class),
+                    Value::Type(class) => {
+                        if self.qualified_super_is_enclosing(&qualifier, class) == Some(false) {
+                            // `X.super`：X 既不是直接父接口，也不是词法外层类
+                            // （JLS 15.11.2 / 15.12.1，javac：not an enclosing class: X）
+                            self.diagnostic(
+                                qualifier.syntax().text_range(),
+                                InferDiagnosticKind::NotAnEnclosingClass {
+                                    name: qualifier_name(&qualifier),
+                                },
+                            );
+                        }
+                        this_ty(db, class)
+                    }
                     _ => Ty::Unknown,
                 },
                 None => self.super_ty(),
@@ -1582,6 +1594,28 @@ impl InferCtx<'_> {
             expected,
         ) {
             Some(mut resolved) => {
+                // `I.super.s()`：静态接口方法不能通过 super 调用（javac：illegal static
+                // interface method call）。限定符本身不合法时只报"不是外层类"，不重复报。
+                if let (Some(ast::Expr::SuperExpr(sup)), Some(Ty::Class(class, _))) =
+                    (&receiver_expr, &receiver_ty)
+                {
+                    if let Some(qualifier) = sup.qualifier() {
+                        let is_interface =
+                            class_header(db, *class).is_some_and(|data| data.is_interface());
+                        if is_interface
+                            && self.qualified_super_is_enclosing(&qualifier, *class) == Some(true)
+                            && method_flags(self, resolved.method).is_static()
+                        {
+                            self.diagnostic(
+                                name_range,
+                                InferDiagnosticKind::StaticMethodViaSuper {
+                                    name: name.clone(),
+                                    qualifier: qualifier_name(&qualifier),
+                                },
+                            );
+                        }
+                    }
+                }
                 if let Some(expected) = expected.filter(|_| declared_target) {
                     self.check_target_typed_call(
                         &resolved,
@@ -3419,6 +3453,55 @@ impl InferCtx<'_> {
             }
             current = self.outer_class(current)?;
         }
+    }
+
+    /// `X.super` 的限定符 `X` 是否合法（JLS 15.11.2 / 15.12.1）：
+    ///
+    /// - `X` 是接口：必须是当前所在类（最内层那一帧）的**直接**父接口；
+    /// - `X` 是类：必须是当前所在类的词法外层类（`X.super` 访问 X 的父类成员）。
+    ///
+    /// `None`：判断不了（类型变量、父类型没解析全、没登记成类的匿名类……），不下结论。
+    fn qualified_super_is_enclosing(&self, qualifier: &ast::Expr, class: ClassId) -> Option<bool> {
+        let db = self.db;
+        let header = class_header(db, class)?;
+        // Lombok 会凭空生成成员：不拿它下结论
+        if self.file_scope.imports_lombok() {
+            return None;
+        }
+        // 类型变量作限定符（`T.super.m()`）：不是外层类，但这里不拿它下结论
+        let is_type_param = qualifier
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .any(|name_ref| {
+                matches!(
+                    self.result.resolutions.get(&name_ref.syntax().text_range()),
+                    Some(Resolution::TypeParam(_))
+                )
+            });
+        if is_type_param {
+            return None;
+        }
+        if !header.is_interface() {
+            return self.lexically_encloses(class);
+        }
+        let current = match self.this_ty() {
+            Ty::Class(current, _) => current,
+            _ => return None,
+        };
+        // 没登记成类的匿名类：`this_ty` 记的是它的父类型，直接父类型不是那个
+        if self.frames.last().is_some_and(|frame| frame.anonymous) {
+            return None;
+        }
+        // 直接父类型没解析全（缺依赖、没有 JDK）时，不能断定 X 不是直接父接口
+        let declared = class_header(db, current).map_or(0, |data| {
+            data.superclass.iter().count() + data.interfaces.len()
+        });
+        let direct = direct_supers(db, current);
+        if direct.len() != declared {
+            return None;
+        }
+        Some(direct.contains(&class))
     }
 
     /// 待推断的类型参数里有当前作用域里也看得见的（递归调用自己、在类里面用菱形构造自己）：
