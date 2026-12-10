@@ -1719,6 +1719,124 @@ fn constructor_selection_is_certain(
     fitting.next().is_some_and(|candidate| candidate.id == ctor) && fitting.next().is_none()
 }
 
+/// 从语法就能确定简单名 `name_ref` 指类型参数：它在泛型方法 / 构造器的签名或方法体里（方法的类型参数比类的成员类型近），
+/// 方法体里也没有同名的局部类型。类体里的名字还可能是成员类型、继承来的成员类型，这里不认。
+fn is_type_param_lexically(name_ref: &SyntaxNode) -> bool {
+    let name = name_ref.text().to_string();
+    let declares = |list: Option<ast::TypeParamList>| {
+        list.is_some_and(|l| {
+            l.type_params()
+                .any(|p| p.name().is_some_and(|n| n.text() == name.as_str()))
+        })
+    };
+    for a in name_ref.ancestors() {
+        if matches!(a.kind(), SyntaxKind::ANNOTATION | SyntaxKind::CLASS_BODY) {
+            return false;
+        }
+        let method_params = ast::MethodDecl::cast(a.clone())
+            .and_then(|m| m.type_param_list())
+            .or_else(|| ast::ConstructorDecl::cast(a.clone()).and_then(|c| c.type_param_list()));
+        if declares(method_params) {
+            return !a
+                .descendants()
+                .filter_map(ast::TypeDecl::cast)
+                .any(|decl| decl.name().is_some_and(|n| n.text() == name.as_str()));
+        }
+    }
+    false
+}
+
+fn is_diamond_list(list: &ast::TypeArgList) -> bool {
+    list.args().next().is_none()
+        && list
+            .syntax()
+            .text()
+            .to_string()
+            .replace(char::is_whitespace, "")
+            == "<>"
+}
+
+/// `new` 表达式里类型实参写法本身不合法（JLS 15.9、15.10.1）：
+/// - 数组创建带构造器类型实参（`new <T> X[n]`）或 `<>`（`new X<>[n]`）；
+/// - 数组的元素类型不可具体化：写了不是通配符的类型实参（`new List<String>[n]`），或是类型参数（`new T[n]`）；
+/// - `<>` 同时写了构造器类型实参（`new <T> X<>()`）。
+///
+/// 通配符实参（`? extends Object` 也被 javac 当作无界）和泛型类里的内部类（`new Inner[n]`）不报；
+/// `new T[n]` 只在语法上就能确定 `T` 是类型参数时报。
+fn creation_type_args(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for creation in node.descendants() {
+        let explicit = creation.children().find_map(ast::TypeArgList::cast);
+        if let Some(array) = ast::ArrayCreationExpr::cast(creation.clone()) {
+            if let Some(list) = explicit {
+                out.push(error(
+                    list.syntax().text_range(),
+                    DiagnosticCode::TypeMismatch,
+                    base_db::tr!(
+                        "创建数组时不能写类型实参",
+                        "Cannot create an array with type arguments"
+                    ),
+                ));
+                continue;
+            }
+            let Some(ast::Type::ClassType(class_ty)) = array.element_type() else {
+                continue;
+            };
+            let mut segments = Vec::new();
+            let mut cur = Some(class_ty.clone());
+            while let Some(segment) = cur {
+                cur = segment.qualifier();
+                segments.push(segment);
+            }
+            let lists: Vec<_> = segments.iter().filter_map(|s| s.type_arg_list()).collect();
+            if let Some(list) = lists.iter().find(|l| is_diamond_list(l)) {
+                out.push(error(
+                    list.syntax().text_range(),
+                    DiagnosticCode::TypeMismatch,
+                    base_db::tr!("创建数组时不能用 `<>`", "Cannot create an array with `<>`"),
+                ));
+                continue;
+            }
+            let concrete_arg = lists
+                .iter()
+                .flat_map(|l| l.args())
+                .any(|arg| !matches!(arg, ast::Type::WildcardType(_)));
+            let type_param = lists.is_empty()
+                && class_ty.qualifier().is_none()
+                && class_ty
+                    .name_ref()
+                    .is_some_and(|n| is_type_param_lexically(n.syntax()));
+            if concrete_arg || type_param {
+                out.push(error(
+                    class_ty.syntax().text_range(),
+                    DiagnosticCode::TypeMismatch,
+                    base_db::tr!(
+                        "不能创建泛型数组：元素类型 `{}` 不可具体化",
+                        "Generic array creation: element type `{}` is not reifiable",
+                        class_ty.syntax().text()
+                    ),
+                ));
+            }
+        } else if let Some(new) = ast::NewExpr::cast(creation) {
+            let Some(ast::Type::ClassType(class_ty)) = new.ty() else {
+                continue;
+            };
+            let Some(diamond) = class_ty.type_arg_list().filter(is_diamond_list) else {
+                continue;
+            };
+            if explicit.is_some() {
+                out.push(error(
+                    diamond.syntax().text_range(),
+                    DiagnosticCode::TypeMismatch,
+                    base_db::tr!(
+                        "写了构造器的类型实参时不能用 `<>`",
+                        "Cannot use `<>` with explicit type arguments for the constructor"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 /// `break` / `continue` 不在循环（`break` 也可以在 switch 语句）里，或者标签不存在。
 fn misplaced_jumps(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     for jump in node.descendants() {
@@ -5778,6 +5896,8 @@ fn record_declaration_checks(
 /// 逐个体的检查。
 fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, sema, file) = (view.db, &view.sema, view.file);
+    // 分词器可能和 javac 翻译得不一样的 `\u` 转义会挪动注释边界，creation_type_args 不做
+    let escaped = crate::view::has_unusual_escape(db, file);
     for file_body in &view.bodies {
         db.unwind_if_revision_cancelled();
         let body = file_body.id;
@@ -5791,6 +5911,9 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
         constructor_access(db, sema, file, &node, &result, out);
+        if !escaped {
+            creation_type_args(&node, out);
+        }
         misplaced_jumps(&node, out);
         misplaced_returns(&node, out);
         misplaced_constructor_calls(&node, out);
