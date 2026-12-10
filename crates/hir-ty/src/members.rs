@@ -1,6 +1,7 @@
 //! 成员查找：字段、方法（含继承）、构造器、函数式接口的抽象方法。
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use base_db::Db;
 use hir_def::{
@@ -13,7 +14,7 @@ use rustc_hash::FxHashSet;
 use crate::{
     lower::{field_ty, method_data, method_sig, type_param_bounds},
     subtype::all_super_tys,
-    ty::{Subst, Ty},
+    ty::{Subst, Ty, Wildcard},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,6 +348,50 @@ pub fn functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
     })
 }
 
+/// 比较签名时把方法自己的类型参数换成与具体方法无关的占位：不同接口里声明的
+/// `<T> T m()` 是同一个签名（JLS §8.4.2 按重命名后的类型参数比较），直接比较
+/// 会因类型参数属于不同的方法而不相等。占位的 owner 用 `idx = u32::MAX` 标记，
+/// 只用于相等比较。
+fn canonical_params(params: &[Ty], method: MethodId, class: ClassId) -> Vec<Ty> {
+    fn canonical(ty: &Ty, owner: GenericOwner, class: ClassId) -> Ty {
+        match ty {
+            Ty::TypeParam(param) if param.owner == owner => Ty::TypeParam(TypeParamId {
+                owner: GenericOwner::Method(MethodId {
+                    class,
+                    idx: u32::MAX,
+                }),
+                idx: param.idx,
+            }),
+            Ty::Class(c, args) => Ty::Class(
+                *c,
+                args.iter()
+                    .map(|arg| canonical(arg, owner, class))
+                    .collect(),
+            ),
+            Ty::Array(element) => Ty::Array(Arc::new(canonical(element, owner, class))),
+            Ty::Wildcard(Wildcard::Unbounded) => Ty::Wildcard(Wildcard::Unbounded),
+            Ty::Wildcard(Wildcard::Extends(bound)) => {
+                Ty::Wildcard(Wildcard::Extends(Arc::new(canonical(bound, owner, class))))
+            }
+            Ty::Wildcard(Wildcard::Super(bound)) => {
+                Ty::Wildcard(Wildcard::Super(Arc::new(canonical(bound, owner, class))))
+            }
+            Ty::Intersection(parts) => Ty::Intersection(
+                parts
+                    .iter()
+                    .map(|part| canonical(part, owner, class))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let owner = GenericOwner::Method(method);
+    params
+        .iter()
+        .map(|param| canonical(param, owner, class))
+        .collect()
+}
+
 /// 接口（按类判断，和类型实参无关）的那个唯一的抽象方法。
 ///
 /// 按类缓存，并且只看各个接口的签名：用到 lambda 的体依赖它，而不是接口和它的父接口的全部签名。
@@ -358,9 +403,23 @@ fn functional_method_id(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) ->
     }
 
     let mut found: Option<MethodId> = None;
-    let mut found_key: Option<(Name, usize)> = None;
-    // 被 default 方法实现掉的抽象方法不算
-    let mut implemented: Vec<(Name, usize)> = Vec::new();
+    // 方法签名（名字 + 代换到 `class` 处的形参类型）
+    let mut found_key: Option<(Name, Vec<Ty>)> = None;
+    // 被 default 方法实现掉的抽象方法：只有签名相同（JLS §8.4.2）才算实现，
+    // 同名的重载不算（`default boolean m(Integer)` 不实现 `boolean m(String)`）
+    let mut implemented: Vec<(Name, Vec<Ty>)> = Vec::new();
+
+    // 各接口在 `class` 处的类型实参，用来把继承来的签名代换到同一个视角下
+    let super_tys = all_super_tys(db, &Ty::class(class));
+    let subst_of = |sup_class: ClassId| -> Subst {
+        match super_tys.iter().find_map(|ty| match ty {
+            Ty::Class(c, args) if *c == sup_class => Some(args.clone()),
+            _ => None,
+        }) {
+            Some(args) => Subst::for_class(db, sup_class, &args),
+            None => Subst::empty(),
+        }
+    };
 
     let all_supers = hir_def::all_supers(db, class);
     let supers = std::iter::once(class).chain(all_supers.iter().copied());
@@ -371,11 +430,25 @@ fn functional_method_id(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) ->
         if !sup_data.is_interface() {
             continue;
         }
+        let subst = subst_of(sup_class);
         for (idx, method) in sup_data.methods.iter().enumerate() {
-            let key = (method.name.clone(), method.params.len());
             if method.flags.is_static() {
                 continue;
             }
+            let id = MethodId {
+                class: sup_class,
+                idx: idx as u32,
+            };
+            let params = canonical_params(
+                &method_sig(db, id)
+                    .params
+                    .iter()
+                    .map(|param| param.subst(&subst))
+                    .collect::<Vec<_>>(),
+                id,
+                class,
+            );
+            let key = (method.name.clone(), params);
             if !method.flags.is_abstract() {
                 implemented.push(key);
                 continue;
@@ -390,10 +463,7 @@ fn functional_method_id(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) ->
                 Some(_) => return None,
                 None => {
                     found_key = Some(key);
-                    found = Some(MethodId {
-                        class: sup_class,
-                        idx: idx as u32,
-                    });
+                    found = Some(id);
                 }
             }
         }

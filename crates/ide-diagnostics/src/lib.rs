@@ -10261,6 +10261,198 @@ public class Main {
 
     /// `Consumer<?>` 交给 `Consumer<? super K1>`（`K1` 是被调用方法还没推断的类型变量）：
     /// JLS 18.2.3 由 `CAP#1 <: ? super K1` 得到 `K1 <: CAP#1`，取 `K1 = CAP#1` 就适用。javac 编译通过。
+    /// 只看和类型、重载决议有关的诊断，忽略未使用变量之类的风格提示。
+    fn type_diags(diags: Vec<(DiagnosticCode, String)>) -> Vec<(DiagnosticCode, String)> {
+        diags
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::ArgumentMismatch
+                        | DiagnosticCode::AmbiguousCall
+                        | DiagnosticCode::TypeArgOutOfBounds
+                        | DiagnosticCode::UnresolvedMethod
+                        | DiagnosticCode::UnresolvedName
+                        | DiagnosticCode::UnresolvedType
+                        | DiagnosticCode::BadOperand
+                )
+            })
+            .collect()
+    }
+
+    /// `fx` 里文本恰好是 `needle` 的第一个表达式的类型（显示成 `List<Proc>` 这样）。
+    fn expr_types(fx: &test_fixture::Fixture, needles: &[&str]) -> Vec<String> {
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        let exprs: Vec<ast::Expr> = root.descendants().filter_map(ast::Expr::cast).collect();
+        needles
+            .iter()
+            .map(|needle| {
+                exprs
+                    .iter()
+                    .find(|expr| expr.syntax().text().to_string().as_str() == *needle)
+                    .and_then(|expr| sema.type_of_expr(file, expr))
+                    .map(|ty| ty.display(&fx.db).to_string())
+                    .unwrap_or_else(|| "?".to_owned())
+            })
+            .collect()
+    }
+
+    /// #164：同一个类型参数被多个实参约束时取它们的最小上界，而不是保留第一个实参的绑定。
+    /// javac 里 `asList(PA, PB)` 是 `List<Proc>`、`choose(PA, PB)` 是 `Proc`（两个类的公共接口），
+    /// 所以 `xs.set(0, PB)` 合法、`pick(choose(PA, PB))` 选 `pick(Proc)`。
+    #[test]
+    fn generic_method_inference_combines_all_argument_bounds() {
+        let fx = fixture(
+            r#"
+class Main {
+    interface Proc {}
+    static class A implements Proc {}
+    static class B implements Proc {}
+    static final A PA = new A();
+    static final B PB = new B();
+    static final Object OBJ = new Object();
+    static <T> T choose(T a, T b) { return a; }
+    static String pick(A a) { return ""; }
+    static int pick(Proc p) { return 0; }
+    static <T> java.util.List<T> asList(T... a) { return null; }
+    static <K, V> V get(K key, java.util.Map<K, V> map) { return map.get(key); }
+    static void consume(java.util.Collection<Proc> procs) {}
+    void m() {
+        var xs = asList(PA, PB);
+        xs.set(0, PB);
+        int chosen = pick(choose(PA, PB));
+        java.util.List<Proc> lp = asList(PA, PB);
+        consume(asList(PA, PB));
+        Object o = choose(OBJ, PB);
+    }
+    void reverse(java.util.Map<Object, String> map) {
+        String s = get("key", map);
+    }
+}
+"#,
+        );
+        let types = expr_types(
+            &fx,
+            &[
+                "asList(PA, PB)",
+                "choose(PA, PB)",
+                "xs",
+                "choose(OBJ, PB)",
+                "get(\"key\", map)",
+            ],
+        );
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            types,
+            [
+                "List<Main.Proc>",
+                "Main.Proc",
+                "List<Main.Proc>",
+                "Object",
+                "String"
+            ],
+        );
+    }
+
+    /// #168：绑定的类型里带着类型变量时也要检查方法类型参数的上界。`Iterable<X>` 不可能是
+    /// `Throwable`，`f(T extends Throwable)` 不适用；javac 三次都选 `f(Iterable<? extends E>)`。
+    #[test]
+    fn bounded_generic_overload_rejects_a_type_variable_binding_it_cannot_satisfy() {
+        let fx = fixture(
+            r#"
+class Main {
+    static <T> String f(T a) { return ""; }
+    static <E> Integer f(Iterable<? extends E> a) { return 1; }
+    static <T extends Throwable> Long f(T a) { return 1L; }
+    static <X> void g(Iterable<? extends Number> w, Iterable<X> v, Iterable<? extends X> it) {
+        var r1 = f(w);
+        var r2 = f(v);
+        var r3 = f(it);
+        r2.intValue();
+    }
+    static <X extends Throwable> Long accepted(X x) { return f(x); }
+}
+"#,
+        );
+        let types = expr_types(&fx, &["f(w)", "f(v)", "f(it)", "f(x)"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["Integer", "Integer", "Integer", "Long"]);
+    }
+
+    /// #169：函数式接口的方法查找按签名而不是名字加参数个数去重：
+    /// `default boolean m(Integer)` 不实现 `boolean m(String)`，不论谁先声明，
+    /// lambda 的参数都应是 `String`。
+    #[test]
+    fn default_overload_does_not_hide_the_functional_method() {
+        let fx = fixture(
+            r#"
+interface F2 { default boolean m(Integer i) { return true; } boolean m(String s); }
+interface F3 { boolean m(String s); default boolean m(Integer i) { return true; } }
+interface A { boolean m(String s); }
+interface B extends A { default boolean m(Integer i) { return true; } }
+
+class Main {
+    void f() {
+        F2 f2 = p2 -> p2.isEmpty();
+        F3 f3 = p3 -> p3.isEmpty();
+        B b = p -> p.isEmpty();
+    }
+}
+"#,
+        );
+        let types = expr_types(&fx, &["p2", "p3", "p"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["String", "String", "String"]);
+    }
+
+    /// #169 的另一面：两个接口各自声明同一个泛型抽象方法（类型参数分别声明）时算同一个，
+    /// 不能因此把接口判成非函数式。
+    #[test]
+    fn generic_abstract_methods_from_two_interfaces_are_one() {
+        let fx = fixture(
+            r#"
+interface A { <T> void m(T t, String s); }
+interface B { <T> void m(T t, String s); }
+interface C extends A, B {}
+
+class Main {
+    void f() {
+        C c = (x, s) -> s.isEmpty();
+    }
+}
+"#,
+        );
+        assert_eq!(expr_types(&fx, &["s"]), ["String"]);
+    }
+
+    /// #169 的泛型形式：`H` 里 `default boolean m(String)` 实现的是 `G<String>.m(T)`，
+    /// 剩下的抽象方法 `other(String)` 才是函数式方法。按擦除比较会误以为没有实现。
+    #[test]
+    fn default_implements_an_inherited_generic_method() {
+        let fx = fixture(
+            r#"
+interface G<T> { boolean m(T t); void other(String s); }
+interface H extends G<String> { default boolean m(String s) { return true; } }
+
+class Main {
+    void f() {
+        H h = q -> q.isEmpty();
+    }
+}
+"#,
+        );
+        let types = expr_types(&fx, &["q"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["String"]);
+    }
+
     #[test]
     fn capture_satisfies_a_super_bound_on_an_inferred_type_variable() {
         let diags = check(

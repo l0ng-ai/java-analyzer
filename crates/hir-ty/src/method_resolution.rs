@@ -15,7 +15,7 @@ use hir_def::{GenericOwner, MethodId, TypeParamId};
 use crate::{
     lower::{method_sig, type_param_bounds, MethodSig},
     members::{functional_method, MethodCandidate},
-    subtype::{find_super, find_super_keeping_raw, is_assignable, is_subtype},
+    subtype::{find_super, find_super_keeping_raw, is_assignable, is_subtype, lub},
     ty::{Subst, Ty},
 };
 
@@ -97,14 +97,14 @@ impl Inference {
         self.owners.contains(&param.owner) && !self.bindings.contains(param)
     }
 
-    /// 实参给出的绑定能否写入：还没有绑定，或者现有的绑定只是 `Object`
-    /// （多半来自 `Class<?>` 这类不带信息的实参）或者还不完整，后面更具体的实参可以覆盖它。
-    fn can_bind_from_arg(&self, db: &dyn Db, param: TypeParamId) -> bool {
+    /// 实参给出的绑定能否直接写入：还没有绑定，或者现有的绑定来自通配符实参
+    /// （`Class<?>` 这类不带信息的实参）或者还不完整，后面更具体的实参可以覆盖它。
+    fn can_bind_from_arg(&self, param: TypeParamId) -> bool {
         self.owners.contains(&param.owner)
             && self
                 .bindings
                 .get(param)
-                .is_none_or(|bound| *bound == Ty::object(db) || bound.contains_unknown())
+                .is_none_or(|bound| bound.contains_unknown() || self.approximate.contains(&param))
     }
 
     /// 让形参类型 `formal` 去匹配实参类型 `actual`，记录由此得到的类型参数绑定。
@@ -114,7 +114,7 @@ impl Inference {
         }
         match formal {
             Ty::TypeParam(param) => {
-                if self.can_bind_from_arg(db, *param) {
+                if self.can_bind_from_arg(*param) {
                     // 类型实参不能是基本类型；通配符取它的界来近似捕获转换
                     self.bindings
                         .set(*param, actual.wildcard_bound(db).boxed(db));
@@ -131,6 +131,22 @@ impl Inference {
                         }
                     } else {
                         self.from_raw.retain(|p| p != param);
+                    }
+                } else if self.owners.contains(&param.owner) {
+                    // 同一个类型参数被多个实参约束：JLS §18 把它们都当作下界，取最小上界
+                    // （`asList(a, b)` 里 `T` 是 `lub(A, B)`）。合并不出确定的单个类型时
+                    // 保留已有的绑定，和以前一样；任一侧带着类型变量时也不合并
+                    // （`lub` 对类型变量只能按声明的上界近似，可能丢信息）。
+                    let Some(existing) = self.bindings.get(*param).cloned() else {
+                        return;
+                    };
+                    if mentions_type_param(&existing) || mentions_type_param(actual) {
+                        return;
+                    }
+                    let actual = actual.wildcard_bound(db).boxed(db);
+                    let combined = lub(db, &[existing, actual]);
+                    if !combined.contains_unknown() {
+                        self.bindings.set(*param, combined);
                     }
                 }
             }
@@ -668,8 +684,9 @@ pub(crate) fn mentions_type_param(ty: &Ty) -> bool {
 
 /// 方法自己的类型参数目前的绑定是否满足声明的上界（`<T extends Number>`）。
 ///
-/// 绑定或上界里有推断不出来的部分、绑定本身是（外层的）类型变量、绑定是由通配符实参近似
-/// 得到的时候从宽，视为满足。
+/// 绑定或上界里有推断不出来的部分、绑定是由通配符实参近似得到的时候从宽，视为满足。
+/// 绑定里带着（外层的）类型变量时仍按 [`is_subtype`] 检查：它本身对未知的类型参数从宽，
+/// 但 `Iterable<X>` 不可能满足 `T extends Throwable`，这样的候选不适用。
 fn bounds_satisfied(db: &dyn Db, call: &Call) -> bool {
     bound_violation(db, call).is_none()
 }
@@ -683,7 +700,7 @@ fn bound_violation(db: &dyn Db, call: &Call) -> Option<(Ty, Ty)> {
             return None;
         }
         let binding = call.inference.bindings.get(param)?;
-        if binding.contains_unknown() || mentions_type_param(binding) {
+        if binding.contains_unknown() {
             return None;
         }
         type_param_bounds(db, param).iter().find_map(|bound| {
