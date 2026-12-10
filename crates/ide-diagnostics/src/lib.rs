@@ -4883,6 +4883,127 @@ class Main {
         );
     }
 
+    /// 数组和接口类型需要 `java.lang.Cloneable` / `java.io.Serializable`，minicore 里没有。
+    fn check_with_array_supertypes(text: &str) -> Vec<(DiagnosticCode, String)> {
+        check_fixture(fixture(&format!(
+            r#"
+//- /main/Main.java
+{text}
+//- /src/java/lang/Cloneable.java
+package java.lang;
+public interface Cloneable {{}}
+//- /src/java/io/Serializable.java
+package java.io;
+public interface Serializable {{}}
+"#
+        )))
+    }
+
+    /// 确定不可能成立的强制转换（JLS §5.5，#273）：基本类型数组转引用数组、不兼容的参数化
+    /// 类型、有界类型变量转成和上界无关的类型。javac 全部拒绝。
+    #[test]
+    fn impossible_casts_are_rejected() {
+        let diags = check_with_array_supertypes(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main<T extends Number, U extends Number> {
+    void f(T t, U u, T[] ts, int[] ints, List<Object> objects) {
+        Object[] a = (Object[]) ints;
+        Integer[] b = (Integer[]) new int[0];
+        long[] c = (long[]) new int[0];
+        List<Integer> d = (List<Integer>) new ArrayList<String>();
+        List<Integer> e = (List<Integer>) objects;
+        String g = (String) t;
+        Runnable h = (Runnable) ints;
+        String[] i = (String[]) ts;
+        int[] j = (int[]) "s";
+        U k = (U) 1;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "ints",
+                "new int[0]",
+                "new int[0]",
+                "new ArrayList<String>()",
+                "objects",
+                "t",
+                "ints",
+                "ts",
+                "\"s\"",
+                "1"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 可能成立的强制转换不报（JLS §5.5）：数组转 `Object` / `Cloneable` / `Serializable`、
+    /// 兼容的参数化类型、通配符、原始类型、无界类型变量、以及上界相关的有界类型变量。
+    #[test]
+    fn possible_casts_are_accepted() {
+        let diags = check_with_array_supertypes(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+abstract class AbstractList<E> { }
+class TreeList extends AbstractList { }
+
+class Main<T, U extends Number> {
+    @SuppressWarnings("unchecked")
+    void f(T t, U u, ArrayList<String> strings, List raw, List<? extends Number> numbers, int[] ints, TreeList treeList) {
+        List<String> rawChain = (List<String>) treeList;
+        Object a = (Object) ints;
+        Cloneable b = (Cloneable) ints;
+        java.io.Serializable c = (java.io.Serializable) ints;
+        List<String> d = (List<String>) strings;
+        List<?> e = (List<?>) strings;
+        List f = (List) strings;
+        List<String> g = (List<String>) raw;
+        List<Integer> h = (List<Integer>) raw;
+        List<Integer> i = (List<Integer>) numbers;
+        String j = (String) t;
+        Object k = (Object) t;
+        Integer l = (Integer) u;
+        Comparable<?> m = (Comparable<?>) u;
+        Runnable n = (Runnable) u;
+        Object[] o = (Object[]) new String[0];
+        String[] p = (String[]) new Object[0];
+        Comparable[] q = (Comparable[]) new Number[0];
+        Object r = (Object) 1;
+        Number s = (Number) 1;
+        int[] v = (int[]) (Object) ints;
+        Integer w = (Integer) 1;
+    }
+}
+
+class Recursive<T extends Comparable<T>> {
+    void f(T t) {
+        String a = (String) t;
+        Comparable<String> b = (Comparable<String>) t;
+        Comparable<T> c = (Comparable<T>) t;
+        Number d = (Number) t;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert!(mismatches.is_empty(), "{diags:?}");
+    }
+
     /// 同一个 try 里，后面的 catch 参数是前面某个 catch 参数的子类型时，javac 报
     /// `except.already.caught`；运行时异常也一样。多 catch 按备选分别判断。
     #[test]

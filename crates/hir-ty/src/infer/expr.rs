@@ -3114,10 +3114,13 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 表达式的类型不依赖目标类型：声明出来的类型、字面量、运算结果、非泛型方法的调用。
+    /// 表达式的类型不依赖目标类型：声明出来的类型、字面量、运算结果、数组创建、非泛型方法的调用。
     pub(super) fn has_target_free_type(&self, expr: &ast::Expr) -> bool {
         match expr {
-            ast::Expr::Literal(_) | ast::Expr::BinaryExpr(_) | ast::Expr::UnaryExpr(_) => true,
+            ast::Expr::Literal(_)
+            | ast::Expr::BinaryExpr(_)
+            | ast::Expr::UnaryExpr(_)
+            | ast::Expr::ArrayCreationExpr(_) => true,
             ast::Expr::ParenExpr(paren) => {
                 paren.expr().is_some_and(|e| self.has_target_free_type(&e))
             }
@@ -3465,14 +3468,24 @@ impl InferCtx<'_> {
         }
     }
 
-    /// `from` 类型的值确定不能强制转换成 `to`（JLS §5.5）。只对基本类型和类型完全已知的类下结论；
-    /// 数组、类型变量、交叉类型一律放过。
+    /// `from` 类型的值确定不能强制转换成 `to`（JLS §5.5）。只在类型完全已知、类的层次结构可靠时
+    /// 下结论；类型变量只看当前作用域里的声明上界，交叉类型一律放过。
     fn cast_is_impossible(&self, from: &Ty, to: &Ty) -> bool {
+        self.cast_is_impossible_at(from, to, 0)
+    }
+
+    fn cast_is_impossible_at(&self, from: &Ty, to: &Ty, depth: u32) -> bool {
         let db = self.db;
+        // 递归的类型（`T extends Comparable<T>`）不深究
+        if depth > 8 || from == to {
+            return false;
+        }
         match (from, to) {
             (Ty::Primitive(a), Ty::Primitive(b)) => {
                 (*a == PrimitiveType::Boolean) != (*b == PrimitiveType::Boolean)
             }
+            // 基本类型和数组之间没有转换，装箱也不行
+            (Ty::Primitive(_), Ty::Array(_)) | (Ty::Array(_), Ty::Primitive(_)) => true,
             // 装箱后拓宽：`(Object) 1`、`(Number) 1`
             (Ty::Primitive(_), Ty::Class(..)) => match self.reliable_class(to) {
                 Some(class) => !is_subtype(db, &from.boxed(db), &Ty::class(class)),
@@ -3486,19 +3499,61 @@ impl InferCtx<'_> {
                 },
                 None => false,
             },
-            (Ty::Class(_, from_args), Ty::Class(_, to_args)) => {
-                let (Some(a), Some(b)) = (self.reliable_class(from), self.reliable_class(to))
-                else {
+            // 基本类型不能强制转换成类型变量（装箱后的类型只是上界的子类型，不一定是 T）
+            (Ty::Primitive(_), Ty::TypeParam(_)) => true,
+            // 类型变量能是任何上界的子类型：每个上界都转换不过去时才下结论。没有上界（等价于
+            // `Object`）的类型变量什么都能转（`(String) t` 对无界的 `T` 合法）。
+            (Ty::TypeParam(param), _) => {
+                self.type_param_bounds_are_certain(*param)
+                    && self
+                        .type_param_bounds_or_object(*param)
+                        .iter()
+                        .all(|bound| self.cast_is_impossible_at(bound, to, depth + 1))
+            }
+            (_, Ty::TypeParam(param)) => {
+                self.type_param_bounds_are_certain(*param)
+                    && self
+                        .type_param_bounds_or_object(*param)
+                        .iter()
+                        .all(|bound| self.cast_is_impossible_at(from, bound, depth + 1))
+            }
+            // 数组之间：基本类型成分只能转成相同的基本类型数组，引用成分按引用转换判断
+            (Ty::Array(a), Ty::Array(b)) => match (&**a, &**b) {
+                (x, y) if x.contains_unknown() || y.contains_unknown() => false,
+                (Ty::Primitive(x), Ty::Primitive(y)) => x != y,
+                (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => true,
+                (x, y) => self.cast_is_impossible_at(x, y, depth + 1),
+            },
+            // 数组的类层次只有 Object、Cloneable、Serializable，别的类/接口都不可能是数组
+            (Ty::Array(_), Ty::Class(class, _)) | (Ty::Class(class, _), Ty::Array(_)) => {
+                if !self.hierarchy_is_reliable(*class) {
+                    return false;
+                }
+                !matches!(
+                    &*class.binary_name(db),
+                    "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+                )
+            }
+            (Ty::Class(..), Ty::Class(..)) => {
+                let (Ty::Class(a, _), Ty::Class(b, _)) = (from, to) else {
                     return false;
                 };
-                let (raw_a, raw_b) = (Ty::class(a), Ty::class(b));
-                if is_subtype(db, &raw_a, &raw_b) || is_subtype(db, &raw_b, &raw_a) {
-                    // 同一个泛型类的两套类型实参：不变的位置上确定对不上时不可转换
-                    // （`List<String>` 和 `List<Integer>`）。通配符、未知类型、类型变量
-                    // 和原始类型都不下结论。
-                    return a == b && self.type_args_definitely_distinct(from_args, to_args);
+                if !self.hierarchy_is_reliable(*a) || !self.hierarchy_is_reliable(*b) {
+                    return false;
                 }
-                let (Some(data_a), Some(data_b)) = (class_header(db, a), class_header(db, b))
+                let (raw_a, raw_b) = (Ty::class(*a), Ty::class(*b));
+                if is_subtype(db, &raw_a, &raw_b) || is_subtype(db, &raw_b, &raw_a) {
+                    // 原始类型相关时类型实参仍可能确定不兼容（`List<Integer>` 和
+                    // `ArrayList<String>`）。两边都没有类型变量、继承链上也没有原始类型
+                    // （那只是未经检查的转换）时才下结论。
+                    return !mentions_type_param(from)
+                        && !mentions_type_param(to)
+                        && !crate::subtype::involves_raw(db, from)
+                        && !crate::subtype::involves_raw(db, to)
+                        && self.certainly_incompatible(from, to)
+                        && self.certainly_incompatible(to, from);
+                }
+                let (Some(data_a), Some(data_b)) = (class_header(db, *a), class_header(db, *b))
                 else {
                     return false;
                 };
@@ -3513,25 +3568,14 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 同一个泛型类的两套类型实参确定互不相容：某个不变位置上两边都不是通配符，也没有
-    /// 未知类型或类型变量，并且谁也不包含谁（`String` 和 `Integer`）。有一边是另一边的
-    /// 子类型时仍然可能是合法的向下转换，不报。
-    fn type_args_definitely_distinct(&self, from: &[Ty], to: &[Ty]) -> bool {
-        if from.is_empty() || to.is_empty() || from.len() != to.len() {
-            // 原始类型：未经检查的转换
-            return false;
+    /// 类型变量的上界；没写上界时是 `Object`。
+    fn type_param_bounds_or_object(&self, param: hir_def::TypeParamId) -> Vec<Ty> {
+        let bounds = crate::lower::type_param_bounds(self.db, param);
+        if bounds.is_empty() {
+            vec![Ty::object(self.db)]
+        } else {
+            bounds.to_vec()
         }
-        let db = self.db;
-        from.iter().zip(to).any(|(a, b)| {
-            !a.is_wildcard()
-                && !b.is_wildcard()
-                && !a.contains_unknown()
-                && !b.contains_unknown()
-                && !mentions_type_param(a)
-                && !mentions_type_param(b)
-                && !is_subtype(db, a, b)
-                && !is_subtype(db, b, a)
-        })
     }
 
     /// 引用的是 catch 形参：多重 catch 的形参类型是并集类型，推断里只用最小上界近似。
