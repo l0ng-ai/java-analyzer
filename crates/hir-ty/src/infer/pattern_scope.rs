@@ -38,6 +38,19 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
             }
         }
     }
+    // switch 标签里的模式变量只在它所在的分支里有效（JLS §6.3.1）：旧式 `case X:` 的各组
+    // 语句共用一个块作用域，但不同组的模式变量互不可见。
+    for label in body.descendants().filter_map(ast::SwitchLabel::cast) {
+        let Some(case) = label.syntax().ancestors().find_map(ast::SwitchCase::cast) else {
+            continue;
+        };
+        let region = case.syntax().text_range();
+        for pattern in label.patterns() {
+            for name in pattern_names(&pattern) {
+                scopes.entry(name).or_default().push(region);
+            }
+        }
+    }
     if scopes.is_empty() {
         return scopes;
     }

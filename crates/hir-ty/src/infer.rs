@@ -824,7 +824,8 @@ impl<'a> InferCtx<'a> {
         let text = name.text();
         let decl_range = name.syntax().text_range();
         // 局部变量不能遮蔽同一个方法体里的另一个局部变量或形参（JLS §6.4）。
-        // 模式变量的作用域取决于控制流，这里不建模，不参与判断。
+        // 模式变量也是局部变量（JLS §6.3、§14.30），但它的作用域取决于控制流：
+        // 只在真正可见时才和别的声明算重名。
         let declares_variable = matches!(
             kind,
             LocalKind::Local
@@ -832,24 +833,37 @@ impl<'a> InferCtx<'a> {
                 | LocalKind::CatchParam
                 | LocalKind::ForeachVar
                 | LocalKind::Resource
+                | LocalKind::Pattern
         );
         if declares_variable && text != "_" {
+            let offset = decl_range.start();
             let base = self.frame_scope_base.last().copied().unwrap_or(0);
             let clash = self.scopes[base.min(self.scopes.len())..]
                 .iter()
                 .rev()
-                .find_map(|scope| scope.get(text.as_str()).copied())
-                .is_some_and(|existing| {
-                    matches!(
-                        self.result.locals[existing as usize].kind,
+                .filter_map(|scope| scope.get(text.as_str()).copied())
+                .find(|&existing| {
+                    let data = &self.result.locals[existing as usize];
+                    // 模式变量只在它的流作用域里可见：`if (o instanceof String s) { }`
+                    // 之后的 else 分支里可以再声明 `s`。
+                    if data.kind == LocalKind::Pattern
+                        && !pattern_scope::in_scope(&self.pattern_scopes, data.decl_range, offset)
+                    {
+                        return false;
+                    }
+                    match data.kind {
                         LocalKind::Param
-                            | LocalKind::Local
-                            | LocalKind::LambdaParam
-                            | LocalKind::CatchParam
-                            | LocalKind::ForeachVar
-                            | LocalKind::Resource
-                    )
-                });
+                        | LocalKind::Local
+                        | LocalKind::LambdaParam
+                        | LocalKind::CatchParam
+                        | LocalKind::ForeachVar
+                        | LocalKind::Resource => true,
+                        // 同一个条件里的两个模式变量重名由 `pattern_rules` 报（它懂匹配绑定）
+                        LocalKind::Pattern => kind != LocalKind::Pattern,
+                        LocalKind::LocalClassField | LocalKind::LocalClassMethod => false,
+                    }
+                })
+                .is_some();
             if clash {
                 self.diagnostic(
                     decl_range,

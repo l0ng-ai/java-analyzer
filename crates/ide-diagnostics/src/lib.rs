@@ -7537,6 +7537,91 @@ class Main {
         );
     }
 
+    /// 模式变量就是局部变量（JLS §6.3、§14.30）：不能遮蔽已有的局部变量，它的作用域里
+    /// 也不能再声明同名局部变量；字段、不同 case 分支、不同方法里的同名不算。
+    #[test]
+    fn pattern_variables_collide_with_locals() {
+        let duplicates = |text: &str| -> Vec<String> {
+            check(text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+                .map(|(_, text)| text)
+                .collect()
+        };
+        // javac: variable s is already defined in method ...
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { String s = "a"; if (o instanceof String s) { } } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { if (o instanceof String s) { String s = "a"; } } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { static int f(Object o) { String s = "a"; return switch (o) { case String s -> 1; default -> 2; }; } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { switch (o) { case String s -> { String s = "a"; } default -> {} } } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { while (o instanceof String s) { String s = "x"; } } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { if (!(o instanceof String s)) return; String s = "a"; } }"#
+            ),
+            ["s"]
+        );
+        // javac 接受：else 分支不在模式变量的作用域里，之后重新声明也可以；不同 case、
+        // 不同方法、块外、字段互不相干。
+        let clean = r#"
+class Main {
+    String s;
+    void elseBranch(Object o) {
+        if (o instanceof String s) { } else { String s = "a"; }
+    }
+    void afterIf(Object o) {
+        if (o instanceof String s) { }
+        String s = "a";
+    }
+    int cases(Object o) {
+        return switch (o) { case String s -> 1; case Integer s -> 2; default -> 3; };
+    }
+    int colonCases(Object o) {
+        switch (o) { case String s: return 1; case Integer s: return 2; default: return 3; }
+    }
+    void first(Object o) { if (o instanceof String s) { } }
+    void second(Object o) { if (o instanceof Integer s) { } }
+    void laterBlock(Object o) {
+        { if (o instanceof String s) { } }
+        String s = "a";
+    }
+    void afterWhile(Object o) {
+        while (o instanceof String s) { }
+        String s = "a";
+    }
+    void afterReturn(Object o) {
+        if (o instanceof String s) return;
+        String s = "a";
+    }
+}
+"#;
+        assert_eq!(duplicates(clean), Vec::<String>::new());
+    }
+
     /// case 标签里的 `null`、`default`、守卫和模式从 Java 21 开始才有：之前的语言级别不按它们的规则报错。
     #[test]
     fn case_label_rules_need_java_21() {
