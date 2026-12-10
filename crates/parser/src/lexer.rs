@@ -75,8 +75,8 @@ impl Translated {
 
 /// 对一小段原文单独做同样的 JLS 3.3 翻译。
 ///
-/// 只用于不含裸 `\` 的 token 文本（标识符里的转义已随翻译消耗掉，token 范围
-/// 内转义前的反斜杠数只会是 0），单独翻译与全文翻译的结果一致。
+/// 用于 token 文本：结果和全文翻译一致的前提是 token 开头之前的反斜杠不影响它。标识符里的转义
+/// 已随翻译消耗掉；字面量以引号开头，里面的反斜杠串不会跨出 token。
 pub fn translate_span(text: &str) -> String {
     let mut chars = Vec::new();
     let mut raw = Vec::new();

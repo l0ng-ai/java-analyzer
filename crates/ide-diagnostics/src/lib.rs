@@ -42,6 +42,7 @@ mod jumps;
 mod lambda_rules;
 mod lambdas;
 mod language_level;
+mod literals;
 mod loops;
 mod map_api;
 mod may_be_static;
@@ -108,6 +109,8 @@ pub enum DiagnosticCode {
     InvalidOverride,
     /// 非法的修饰符组合，或在不允许的位置用了修饰符
     IllegalModifiers,
+    /// 字面量的词法错误：下划线位置、转义字符、二进制字面量没有数字等
+    IllegalLiteral,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -270,6 +273,7 @@ impl DiagnosticCode {
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
+            DiagnosticCode::IllegalLiteral => "illegal-literal",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalVar => "illegal-var",
@@ -1870,6 +1874,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("var_usage::var_diagnostics", || {
         var_usage::var_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("literals::literal_diagnostics", || {
+        literals::literal_diagnostics(view, &mut groups.typeck)
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {

@@ -11,7 +11,7 @@ mod ptr;
 
 use std::{marker::PhantomData, sync::Arc};
 
-pub use parser::{is_connector_punctuation, SyntaxKind, T};
+pub use parser::{is_connector_punctuation, translate_span, SyntaxKind, T};
 pub use rowan::{
     Direction, GreenNode, GreenToken, NodeOrToken, TextRange, TextSize, TokenAtOffset, WalkEvent,
 };

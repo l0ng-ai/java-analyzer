@@ -293,3 +293,41 @@ pub(crate) fn has_unusual_escape(db: &dyn Db, file: SourceFile) -> bool {
         }
     })
 }
+
+/// 文件内容可能和 javac 读到的字符不一样。读文件时内容能按 UTF-8 解码就按 UTF-8 读，解码不了才用模块
+/// 声明的编码或者有损解码，构建配置里的编码（`-encoding`、IDE 设置）不一定读得到：模块声明了别的编码；
+/// GBK、Big5、Shift_JIS 的第二个字节可以是 `\`，按 UTF-8 读时它紧跟在一个非 ASCII 字符后面；有损解码
+/// 留下 U+FFFD；ISO-2022 系列带 ESC 等控制字符。只看语法的检查在这样的文件里不报。
+#[salsa::tracked]
+pub(crate) fn may_be_misdecoded(db: &dyn Db, file: SourceFile) -> bool {
+    let ws = base_db::workspace(db);
+    let declared = ws
+        .files(db)
+        .get(file.file_id(db))
+        .and_then(|entry| match entry.kind {
+            base_db::FileKind::Workspace {
+                module: Some(module),
+                ..
+            } => ws
+                .project(db)
+                .modules
+                .get(module.0 as usize)
+                .and_then(|m| m.encoding.clone()),
+            _ => None,
+        });
+    if declared
+        .as_deref()
+        .is_some_and(|e| !e.eq_ignore_ascii_case("utf-8") && !e.eq_ignore_ascii_case("utf8"))
+    {
+        return true;
+    }
+    let text = file.text(db);
+    let mut prev = ' ';
+    text.chars().any(|c| {
+        let suspicious = (c == '\\' && !prev.is_ascii())
+            || c == '\u{fffd}'
+            || (c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c'));
+        prev = c;
+        suspicious
+    })
+}
