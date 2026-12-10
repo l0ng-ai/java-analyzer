@@ -17,7 +17,9 @@ use crate::{
         constructors, functional_method, lookup_field, lookup_methods, FieldCandidate,
         MethodCandidate,
     },
-    method_resolution::{certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call},
+    method_resolution::{
+        certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call, Inference,
+    },
     subtype::{binary_numeric_promotion, is_subtype, primitive_widens},
     ty::{Subst, Ty},
 };
@@ -2533,6 +2535,8 @@ impl InferCtx<'_> {
                     .insert(arg.syntax().text_range(), arg_ty);
             }
         }
+        // 目标类型、lambda 的结果都没定下来的类型参数，按 `? super T` 的上界取
+        call.inference.resolve_upper_bounds(db);
         // lambda 的返回值等可能在选定方法之后才确定类型参数，抛出类型按最终的代换更新
         if call.applicable && call.ambiguous.is_none() {
             if let Some(info) = self.result.calls.get_mut(&arg_list.syntax().text_range()) {
@@ -2954,7 +2958,7 @@ impl InferCtx<'_> {
             && self.generic_constraints_conflict(
                 candidate,
                 sig,
-                fixed,
+                args.len(),
                 args,
                 arg_exprs,
                 call_receiver,
@@ -3003,51 +3007,78 @@ impl InferCtx<'_> {
                     .collect(),
             )
         };
-        (0..fixed).any(|idx| match &args[idx] {
+        // 可变参数展开之后多出来的实参按最后一个形参的元素类型检查（`String.join(",", xs)`
+        // 的 `xs` 对 `CharSequence...` 是 `CharSequence`）。实参个数和形参相同时，最后一个
+        // 实参既可能是数组本身也可能是单个元素，两种都传不进才算
+        let formal_options = |idx: usize| -> Vec<Ty> {
+            if idx < fixed {
+                return formals.get(idx).cloned().into_iter().collect();
+            }
+            let Some(last) = formals.last() else {
+                return Vec::new();
+            };
+            let element = match last {
+                Ty::Array(element) => (**element).clone(),
+                other => other.clone(),
+            };
+            if args.len() == formals.len() {
+                vec![last.clone(), element]
+            } else {
+                vec![element]
+            }
+        };
+        let arg_rejects = |idx: usize, arg: &Ty, param: &Ty| -> bool {
+            let generic = !self.suppress_unresolved
+                && !self.inference_overlaps_scope(&[owner])
+                && self.candidate_subst_certain(call_receiver, candidate.id)
+                && (self.type_is_certain(&arg_exprs[idx])
+                    || self.call_result_is_certain(&arg_exprs[idx]))
+                && self.certainly_incompatible_inferring(arg, param, &inferred);
+            if generic {
+                return true;
+            }
+            // 捕获变量：实参必须落在它的下界里（`? super L` 收 L 的子类型），
+            // `? extends` 捕获出来的变量只收 null 和它自己
+            if let Ty::Wildcard(crate::ty::Wildcard::Capture { upper, .. }) = param {
+                if self.type_is_certain(&arg_exprs[idx])
+                    && !arg.contains_unknown()
+                    && self.capture_upper_is_certain(upper)
+                {
+                    return !crate::subtype::is_assignable(db, arg, param);
+                }
+                return false;
+            }
+            let Some(arg) = self.erased_arg(arg, &arg_exprs[idx]) else {
+                return false;
+            };
+            let param = match param {
+                Ty::Primitive(_) => param.clone(),
+                Ty::Class(class, _) if self.hierarchy_is_reliable(*class) => Ty::class(*class),
+                _ => return false,
+            };
+            !crate::subtype::is_assignable(db, &arg, &param)
+        };
+        (0..args.len()).any(|idx| match &args[idx] {
             Arg::Lambda {
                 arity,
                 void_compatible,
                 value_compatible,
                 ret,
                 ..
-            } => self.lambda_candidate_rejects(
-                &formals[idx],
-                *arity,
-                *void_compatible,
-                *value_compatible,
-                ret.as_ref(),
-            ),
+            } => {
+                idx < fixed
+                    && self.lambda_candidate_rejects(
+                        &formals[idx],
+                        *arity,
+                        *void_compatible,
+                        *value_compatible,
+                        ret.as_ref(),
+                    )
+            }
             Arg::MethodRef { .. } => false,
             Arg::Ty(arg) => {
-                let generic = !self.suppress_unresolved
-                    && !self.inference_overlaps_scope(&[owner])
-                    && self.candidate_subst_certain(call_receiver, candidate.id)
-                    && self.type_is_certain(&arg_exprs[idx])
-                    && self.certainly_incompatible_inferring(arg, &formals[idx], &inferred);
-                if generic {
-                    return true;
-                }
-                let param = &formals[idx];
-                // 捕获变量：实参必须落在它的下界里（`? super L` 收 L 的子类型），
-                // `? extends` 捕获出来的变量只收 null 和它自己
-                if let Ty::Wildcard(crate::ty::Wildcard::Capture { upper, .. }) = param {
-                    if self.type_is_certain(&arg_exprs[idx])
-                        && !arg.contains_unknown()
-                        && self.capture_upper_is_certain(upper)
-                    {
-                        return !crate::subtype::is_assignable(db, arg, param);
-                    }
-                    return false;
-                }
-                let Some(arg) = self.erased_arg(arg, &arg_exprs[idx]) else {
-                    return false;
-                };
-                let param = match param {
-                    Ty::Primitive(_) => param.clone(),
-                    Ty::Class(class, _) if self.hierarchy_is_reliable(*class) => Ty::class(*class),
-                    _ => return false,
-                };
-                !crate::subtype::is_assignable(db, &arg, &param)
+                let options = formal_options(idx);
+                !options.is_empty() && options.iter().all(|param| arg_rejects(idx, arg, param))
             }
         })
     }
@@ -3113,7 +3144,7 @@ impl InferCtx<'_> {
         &self,
         candidate: &MethodCandidate,
         sig: &crate::lower::MethodSig,
-        fixed: usize,
+        n_args: usize,
         args: &[Arg],
         arg_exprs: &[ast::Expr],
         call_receiver: &super::CallReceiver,
@@ -3126,8 +3157,9 @@ impl InferCtx<'_> {
         {
             return false;
         }
+        let fixed = sig.params.len().saturating_sub(usize::from(sig.varargs));
         let mut constraints: Vec<(u32, Ty, Bound)> = Vec::new();
-        for idx in 0..fixed {
+        for idx in 0..n_args {
             let Arg::Ty(arg) = &args[idx] else {
                 continue;
             };
@@ -3146,9 +3178,19 @@ impl InferCtx<'_> {
             if !usable || !self.type_is_certain(&arg_exprs[idx]) {
                 continue;
             }
-            let Some(formal) = sig.params.get(idx).map(|p| p.subst(&candidate.subst)) else {
-                continue;
+            let raw = if sig.varargs && idx >= fixed {
+                match sig.params.last() {
+                    Some(Ty::Array(element)) => (**element).clone(),
+                    Some(other) => other.clone(),
+                    None => continue,
+                }
+            } else {
+                match sig.params.get(idx) {
+                    Some(param) => param.clone(),
+                    None => continue,
+                }
             };
+            let formal = raw.subst(&candidate.subst);
             if formal.contains_unknown() || formal.mentions_params_where(&|p| p.owner != owner) {
                 continue;
             }
@@ -3552,6 +3594,38 @@ impl InferCtx<'_> {
                     .count()
                     == 1
             })
+    }
+
+    /// 实参是方法调用时，结果类型是否已经完全定下来：选中的方法已解析，结果里没有未知部分，
+    /// 也没有无目标时按上界补出来的 `Object` 占位（`List.of()` 的 `List<Object>` 可能只是
+    /// 推断不出来时的退路）。接收者要能独立确定。用来判断 `addAll(List.of(1))` 这类实参的。
+    fn call_result_is_certain(&self, expr: &ast::Expr) -> bool {
+        let ast::Expr::MethodCall(call) = expr else {
+            return false;
+        };
+        let Some(name) = call.name_ref() else {
+            return false;
+        };
+        if !matches!(
+            self.result.resolution(name.syntax().text_range()),
+            Some(Resolution::Method(_))
+        ) {
+            return false;
+        }
+        let Some(ty) = self.result.type_of(call.syntax().text_range()) else {
+            return false;
+        };
+        if ty.contains_unknown()
+            || mentions_type_param(ty)
+            || self.mentions_raw(ty)
+            || has_object_arg(self.db, ty)
+        {
+            return false;
+        }
+        match call.receiver() {
+            Some(receiver) => self.has_target_free_type(&receiver),
+            None => true,
+        }
     }
 
     /// 表达式的类型完全确定：不依赖目标类型，也不依赖可能出错的推断（泛型方法、菱形、`var`、
@@ -4878,13 +4952,62 @@ impl InferCtx<'_> {
                 let raw_generic_receiver = is_type
                     && matches!(&receiver, Ty::Class(class, args) if args.is_empty()
                         && hir_def::class_header(db, *class).is_some_and(|d| !d.type_params.is_empty()));
-                // 返回类型不涉及类的类型参数时（`List::size`）不受影响
-                if raw_generic_receiver && mentions_type_param(&method_sig(db, candidate.id).ret) {
+                // 返回类型不涉及类的类型参数时（`List::size`）不受影响；方法自己的类型参数
+                // （`List::of` 的 `E`）由下面的推断确定
+                if raw_generic_receiver
+                    && matches!(&receiver, Ty::Class(class, _)
+                        if method_sig(db, candidate.id)
+                            .ret
+                            .mentions_params_of(GenericOwner::Class(*class)))
+                {
                     return Ty::Unknown;
                 }
-                candidate
-                    .ret_ty(db)
-                    .erase_params_of(GenericOwner::Method(candidate.id))
+                let sig = method_sig(db, candidate.id);
+                // 泛型方法引用（`map(List::of)`）：被引用方法的类型参数由函数类型的形参推断，
+                // 和普通调用一样先按定长形式、再按可变参数展开合一，最后用返回类型对齐目标。
+                // 不推断时 `List::of` 的 `E` 只能擦成未知，`toList()` 就得到 `List<?>`。
+                let ret = if sig.n_type_params > 0 {
+                    let mut inference = Inference::new(vec![GenericOwner::Method(candidate.id)]);
+                    if let Some((params, fn_ret)) = target.and_then(|t| self.functional_sig(t)) {
+                        let takes_receiver =
+                            is_type && !method_flags(self, candidate.id).is_static();
+                        let method_params = if takes_receiver {
+                            params.get(1..).unwrap_or_default()
+                        } else {
+                            params.as_slice()
+                        };
+                        let formals = |expanded: bool, idx: usize| -> Option<Ty> {
+                            let declared = if expanded && sig.varargs {
+                                match (sig.params.len().checked_sub(1), sig.params.last()) {
+                                    (Some(last), Some(Ty::Array(element))) if idx >= last => {
+                                        (**element).clone()
+                                    }
+                                    _ => sig.params.get(idx)?.clone(),
+                                }
+                            } else {
+                                sig.params.get(idx)?.clone()
+                            };
+                            Some(declared.subst(&candidate.subst))
+                        };
+                        for expanded in [false, true] {
+                            if expanded && !sig.varargs {
+                                break;
+                            }
+                            for (idx, actual) in method_params.iter().enumerate() {
+                                if let Some(formal) = formals(expanded, idx) {
+                                    inference.unify(db, &formal, actual);
+                                }
+                            }
+                        }
+                        inference.incorporate_bounds(db, &candidate.subst);
+                        let ret = sig.ret.subst(&candidate.subst);
+                        inference.unify(db, &ret, &fn_ret);
+                    }
+                    sig.ret.subst(&candidate.subst).subst(&inference.bindings)
+                } else {
+                    candidate.ret_ty(db)
+                };
+                ret.erase_params_of(GenericOwner::Method(candidate.id))
             }
             None => Ty::Unknown,
         }
@@ -5053,6 +5176,22 @@ fn qualifier_name(qualifier: &ast::Expr) -> Name {
         }
     }
     name.unwrap_or_else(|| qualifier.syntax().text().to_string().into())
+}
+
+/// 类型里有没有 `Object`（任何深度）：泛型调用推不出来的类型参数会按上界补成它。
+fn has_object_arg(db: &dyn base_db::Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Class(class, args) => {
+            args.is_empty() && class.binary_name(db) == "java/lang/Object"
+                || args.iter().any(|arg| has_object_arg(db, arg))
+        }
+        Ty::Intersection(args) => args.iter().any(|arg| has_object_arg(db, arg)),
+        Ty::Array(element) => has_object_arg(db, element),
+        Ty::Wildcard(crate::ty::Wildcard::Extends(bound) | crate::ty::Wildcard::Super(bound)) => {
+            has_object_arg(db, bound)
+        }
+        _ => false,
+    }
 }
 
 /// 表达式的类型直接来自声明，不依赖推断：变量、字段、`this`、强制转换、显式写出类型实参

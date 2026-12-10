@@ -55,6 +55,9 @@ pub struct Inference {
     /// 目标类型可以把变量定成它的参数化父类型（`T data` 接收 `new TreeList()`，目标要求
     /// `T = List<String>`，靠未经检查的转换适用）
     pub from_raw: Vec<TypeParamId>,
+    /// 由 `? super T` 形参得到的上界 `(T, 上界)`：`T` 必须是它们的子类型。先记下来，
+    /// 等别的约束（下界、目标类型）都试过之后再取，免得把 `T` 定得太宽。
+    pub upper_bounds: Vec<(TypeParamId, Ty)>,
 }
 
 impl Inference {
@@ -64,6 +67,29 @@ impl Inference {
             bindings: Subst::empty(),
             approximate: Vec::new(),
             from_raw: Vec::new(),
+            upper_bounds: Vec::new(),
+        }
+    }
+
+    /// 别的约束都没定下来的类型参数按 `? super T` 给出的上界定下来（取最具体的那个）。
+    pub fn resolve_upper_bounds(&mut self, db: &dyn Db) {
+        let uppers = self.upper_bounds.clone();
+        for (param, _) in &uppers {
+            if self.bindings.contains(*param) {
+                continue;
+            }
+            let all: Vec<Ty> = uppers
+                .iter()
+                .filter(|(p, _)| p == param)
+                .map(|(_, ty)| ty.subst(&self.bindings))
+                .filter(|ty| !ty.contains_unknown() && !mentions_type_param(ty))
+                .collect();
+            if let Some(best) = all
+                .iter()
+                .find(|candidate| all.iter().all(|other| is_subtype(db, candidate, other)))
+            {
+                self.bindings.set(*param, best.clone());
+            }
         }
     }
 
@@ -107,6 +133,45 @@ impl Inference {
                         self.from_raw.retain(|p| p != param);
                     }
                 }
+            }
+            Ty::Wildcard(crate::ty::Wildcard::Super(bound)) => {
+                // `? super X` 要求 actual 是 `X` 的超类型：`X <: actual`。
+                // actual 是待推断的类型参数时把它定成 `X`（最小的解，和 javac 由
+                // `Stream<String>` 的下游 `Collector<? super T, ..>` 取 `T = String` 一样）。
+                if let Ty::TypeParam(param) = actual {
+                    if self.can_bind_from_arg(db, *param) && !bound.contains_unknown() {
+                        self.bindings.set(*param, (**bound).clone());
+                    } else if let Ty::TypeParam(bound_param) = &**bound {
+                        if self.owners.contains(&bound_param.owner)
+                            && !self
+                                .upper_bounds
+                                .iter()
+                                .any(|(p, ty)| p == bound_param && ty == &Ty::TypeParam(*param))
+                        {
+                            self.upper_bounds
+                                .push((*bound_param, Ty::TypeParam(*param)));
+                        }
+                    }
+                    return;
+                }
+                // `X` 本身待推断时不急着定成 actual：那只是上界，后面可能有更具体的下界
+                // （`groupingBy(s -> ..., joining())` 里 `T` 不能定成 `CharSequence`）。
+                // 先记下来，等这次调用的其它约束都试过之后再取（见 `resolve_upper_bounds`）。
+                if let Ty::TypeParam(param) = &**bound {
+                    if self.owners.contains(&param.owner) {
+                        let upper = actual.wildcard_bound(db);
+                        if !upper.contains_unknown()
+                            && !self
+                                .upper_bounds
+                                .iter()
+                                .any(|(p, ty)| p == param && ty == &upper)
+                        {
+                            self.upper_bounds.push((*param, upper));
+                        }
+                        return;
+                    }
+                }
+                self.unify(db, bound, &actual.wildcard_bound(db));
             }
             Ty::Wildcard(_) => {
                 // `?` 不提供任何信息

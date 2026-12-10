@@ -9772,6 +9772,178 @@ class Main {
         assert!(errors.is_empty(), "{errors:#?}");
     }
 
+    /// 泛型推断测试用的最小声明：收集器、流、带通配符界的接收者。
+    const INFERENCE_STUBS: &str = r#"
+import java.util.*;
+import java.util.function.*;
+
+interface Collector<T, A, R> {}
+
+class Collectors {
+    static <T> Collector<T, ?, List<T>> toList() { return null; }
+    static <T, K, A, D> Collector<T, ?, Map<K, D>> groupingBy(
+            Function<? super T, ? extends K> classifier,
+            Collector<? super T, A, D> downstream) { return null; }
+    static Collector<CharSequence, ?, String> joining(CharSequence delimiter) { return null; }
+    static Collector<CharSequence, ?, String> joining(
+            CharSequence delimiter, CharSequence prefix, CharSequence suffix) { return null; }
+}
+
+class Flow<T> {
+    <R> R collect(Collector<? super T, ?, R> collector) { return null; }
+    <R> Flow<R> map(Function<? super T, ? extends R> mapper) { return null; }
+    List<T> toList() { return null; }
+}
+
+interface Fn<T, R> {
+    R apply(T t);
+    default <V> Fn<T, V> andThen(Fn<? super R, ? extends V> after) { return null; }
+    default <V> Fn<V, R> compose(Fn<? super V, ? extends T> before) { return null; }
+}
+
+class Fut<T> {
+    static <U> Fut<U> supplyAsync(Supplier<U> supplier) { return null; }
+    <U> Fut<U> thenApply(Function<? super T, ? extends U> fn) { return null; }
+}
+
+interface Sink<E> {
+    boolean addAll(Collection<? extends E> c);
+}
+
+class MapSink<K, V> {
+    void putAll(Map<? extends K, ? extends V> m) {}
+}
+
+class Joiner {
+    static String join(CharSequence delimiter, CharSequence... elements) { return ""; }
+    static String join(CharSequence delimiter, Iterable<? extends CharSequence> elements) { return ""; }
+}
+
+class Maps {
+    static <K, V> Map<K, V> of(K k, V v) { return null; }
+    static <K, V> Map<K, V> of() { return null; }
+}
+
+class Sets {
+    static <T> Set<T> of(T... elements) { return null; }
+}
+"#;
+
+    /// #464：调用链的结果类型是对的，但没和赋值目标比较。目标类型只差一个可以放宽的
+    /// 类型实参时不报（`List<Object>` 收 `List<String>`，javac 接受）。
+    #[test]
+    fn checks_generic_call_chain_results_against_the_assignment_target() {
+        let diags = check(&format!(
+            r#"
+{INFERENCE_STUBS}
+class Main {{
+    void m(Flow<String> flow, Fn<String, Integer> f, Fn<Integer, String> g) {{
+        List<Integer> a = flow.collect(Collectors.toList());
+        Fut<String> b = Fut.supplyAsync(() -> "a").thenApply(x -> x.length() + 1);
+        Fn<Integer, Integer> c = f.andThen(g).andThen(f);
+        Fn<Integer, String> d = f.andThen(g).compose(f);
+        List<Integer> e = flow.map(x -> List.of(x)).toList();
+        List<String> ok1 = flow.collect(Collectors.toList());
+        List<Object> ok2 = flow.collect(Collectors.toList());
+        Fut<Integer> ok3 = Fut.supplyAsync(() -> "a").thenApply(x -> x.length());
+        Fn<String, Integer> ok4 = f.andThen(g).andThen(f);
+        System.out.println("" + a + b + c + d + e + ok1 + ok2 + ok3 + ok4);
+    }}
+}}
+"#
+        ));
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches.len(), 5, "{diags:?}");
+    }
+
+    /// #465：`groupingBy` 的分类器 lambda 形参来自流的元素类型，不是下游收集器的
+    /// 输入类型（`joining()` 的 `CharSequence`）。
+    #[test]
+    fn grouping_by_classifier_uses_the_stream_element_type() {
+        let diags = check(&format!(
+            r#"
+{INFERENCE_STUBS}
+class Main {{
+    void m(Flow<String> flow) {{
+        Map<String, String> a = flow.collect(Collectors.groupingBy(s -> s.substring(0, 1), Collectors.joining(",")));
+        Map<String, String> b = flow.collect(Collectors.groupingBy(s -> s.substring(0, 1), Collectors.joining("", "[", "]")));
+        Map<Integer, String> bad = flow.collect(Collectors.groupingBy(s -> s.substring(0, 1), Collectors.joining(",")));
+        System.out.println("" + a + b + bad);
+    }}
+}}
+"#
+        ));
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches.len(), 1, "{diags:?}");
+    }
+
+    /// #466：泛型方法引用（`List::of`）的元素类型由流的元素类型推断，`toList()` 得到
+    /// `List<List<String>>` 而不是 `List<?>`。
+    #[test]
+    fn generic_method_reference_element_type_comes_from_the_stream() {
+        let diags = check(&format!(
+            r#"
+{INFERENCE_STUBS}
+class Main {{
+    void m(Flow<String> flow) {{
+        List<List<String>> a = flow.map(List::of).toList();
+        List<Set<String>> b = flow.map(Sets::of).toList();
+        List<Integer> bad = flow.map(List::of).toList();
+        System.out.println("" + a + b  + bad);
+    }}
+}}
+"#
+        ));
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches.len(), 1, "{diags:?}");
+    }
+
+    /// #467：实参本身是调用时，形参（代换后）的通配符界也要检查。
+    #[test]
+    fn wildcard_bounds_are_checked_for_call_arguments() {
+        let diags = check(&format!(
+            r#"
+{INFERENCE_STUBS}
+class Main {{
+    void m(Sink<String> sink, MapSink<String, Integer> sinkMap) {{
+        sink.addAll(List.of(1));
+        sinkMap.putAll(Maps.of(1, 2));
+        Joiner.join(",", List.of(1, 2));
+        Joiner.join(",", new ArrayList<Object>());
+        sink.addAll(List.of("a"));
+        sink.addAll(List.of());
+        sinkMap.putAll(Maps.of("a", 1));
+        Joiner.join(",", List.of("a"));
+        Joiner.join(",", List.of());
+        Joiner.join(",", new ArrayList<String>());
+    }}
+}}
+"#
+        ));
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["addAll", "putAll", "join", "join"],
+            "{diags:?}"
+        );
+    }
+
     /// 菱形构造作实参，形参是有上界的方法类型变量（`<T extends Collection<String>> T f(T)`）：
     /// 菱形的类型实参由形参推断，`new TreeSet<>(Comparator<CharSequence>)` 推成
     /// `TreeSet<String>`，不能按构造器实参得到的 `TreeSet<CharSequence>` 判断违反上界。javac 编译通过。

@@ -30,9 +30,19 @@ use syntax::{
 use crate::{
     lower::{class_supertypes, field_ty, lower_type_ref, method_sig, this_ty},
     members::MethodCandidate,
-    subtype::{find_super, is_assignable, lub},
+    subtype::{find_super, is_assignable, is_subtype, lub},
     ty::Ty,
 };
+
+/// 类型里有没有通配符（任何深度）。
+fn contains_wildcard(ty: &Ty) -> bool {
+    match ty {
+        Ty::Wildcard(_) => true,
+        Ty::Class(_, args) | Ty::Intersection(args) => args.iter().any(contains_wildcard),
+        Ty::Array(element) => contains_wildcard(element),
+        _ => false,
+    }
+}
 
 /// int 字面量（可以带一元负号）的值。
 fn int_literal_value(expr: &ast::Expr) -> Option<i64> {
@@ -1288,6 +1298,22 @@ impl<'a> InferCtx<'a> {
                         actual: from.display(self.db),
                     },
                 );
+                return;
+            }
+            // 结果类型完全已知、但来自带泛型方法的调用链（`stream().collect(toList())`）：
+            // 目标类型可能通过调整链上的推断变量来兼容，只在确定没有共同的实例化时才报。
+            if matches!(inner, ast::Expr::MethodCall(_))
+                && !self.target_uncertain
+                && !self.type_is_certain(&inner)
+                && self.certainly_unadaptable(from, to, &inner)
+            {
+                self.diagnostic(
+                    range,
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: to.display(self.db),
+                        actual: from.display(self.db),
+                    },
+                );
             }
             return;
         }
@@ -1394,6 +1420,87 @@ impl<'a> InferCtx<'a> {
         crate::subtype::Incompatibility::new(self.db, &reliable, &in_scope)
             .with_inferred(inferred)
             .not_assignable(from, to)
+    }
+
+    /// `from` 确定不能赋给 `to`，即使调用链上的泛型方法推断还可以调整类型实参：两边的类型
+    /// 完全已知，并且某个不变位置的类型实参互不为子类型（`List<String>` 和 `List<Integer>`）。
+    /// `List<String>` 和 `List<Object>` 不算：把推断变量定成 `Object` 就兼容了
+    /// （`List<Object> x = strings.stream().collect(Collectors.toList())` javac 接受）。
+    fn certainly_unadaptable(&self, from: &Ty, to: &Ty, expr: &ast::Expr) -> bool {
+        let db = self.db;
+        if self.suppress_unresolved || is_assignable(db, from, to) || self.chain_involves_raw(expr)
+        {
+            return false;
+        }
+        let mention = crate::method_resolution::mentions_type_param;
+        if from.contains_unknown()
+            || to.contains_unknown()
+            || contains_wildcard(from)
+            || contains_wildcard(to)
+            || mention(from)
+            || mention(to)
+        {
+            return false;
+        }
+        let (Ty::Class(from_class, from_args), Ty::Class(to_class, to_args)) = (from, to) else {
+            return false;
+        };
+        if !self.hierarchy_is_reliable(*from_class) || !self.hierarchy_is_reliable(*to_class) {
+            return false;
+        }
+        let distinct = |a: &Ty, b: &Ty| !is_subtype(db, a, b) && !is_subtype(db, b, a);
+        if from_class == to_class {
+            return !from_args.is_empty()
+                && from_args.len() == to_args.len()
+                && from_args
+                    .iter()
+                    .zip(to_args.iter())
+                    .any(|(a, b)| distinct(a, b));
+        }
+        // 不同的类：from 确实沿父类型链到达 to 时，才谈得上调整链上的类型实参；
+        // 到不了就是确定不兼容
+        let Some(lifted) = crate::subtype::find_super_keeping_raw(db, from, *to_class) else {
+            return true;
+        };
+        let lifted_args = lifted.type_args();
+        !lifted_args.is_empty()
+            && lifted_args.len() == to_args.len()
+            && lifted_args
+                .iter()
+                .zip(to_args.iter())
+                .any(|(a, b)| distinct(a, b))
+    }
+
+    /// 调用的接收者链上有没有原始类型。原始类型上的成员类型是擦除后的
+    /// （`rawMap.entrySet()` 是 `Set<Entry<Object, Object>>`），实参可以靠未经检查的转换传进去，
+    /// 不能拿来下"不兼容"的结论。
+    fn chain_involves_raw(&self, expr: &ast::Expr) -> bool {
+        let mut current = expr.clone();
+        loop {
+            let receiver = match &current {
+                ast::Expr::ParenExpr(paren) => match paren.expr() {
+                    Some(inner) => inner,
+                    None => return false,
+                },
+                ast::Expr::MethodCall(call) => match call.receiver() {
+                    Some(receiver) => receiver,
+                    None => return false,
+                },
+                ast::Expr::FieldAccess(access) => match access.receiver() {
+                    Some(receiver) => receiver,
+                    None => return false,
+                },
+                _ => return false,
+            };
+            if self
+                .result
+                .type_of(receiver.syntax().text_range())
+                .is_some_and(|ty| self.mentions_raw(ty))
+            {
+                return true;
+            }
+            current = receiver;
+        }
     }
 
     /// 类型变量属于当前方法，或者当前类及其外层类（不是某个函数式接口等别处的类型参数）。
