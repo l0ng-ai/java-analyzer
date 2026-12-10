@@ -704,7 +704,6 @@ impl DefiniteAssignment<'_> {
         }
     }
 
-
     /// 按求值顺序走一遍表达式（或任何不含需要单独处理的语句的节点）。
     pub(crate) fn expr(&mut self, node: &SyntaxNode) {
         match node.kind() {
@@ -996,8 +995,11 @@ impl DefiniteAssignment<'_> {
                     }
                     // yield 把状态交给最近的 switch 表达式
                     SyntaxKind::YIELD_STMT => {
-                        if let Some(frame) =
-                            self.jumps.iter_mut().rev().find(|frame| frame.is_switch_expr)
+                        if let Some(frame) = self
+                            .jumps
+                            .iter_mut()
+                            .rev()
+                            .find(|frame| frame.is_switch_expr)
                         {
                             frame.breaks.push(assigned);
                         }
