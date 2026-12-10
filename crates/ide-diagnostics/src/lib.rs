@@ -733,6 +733,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
+                InferDiagnosticKind::RecordPatternArity { required, found } => (
+                    base_db::tr!(
+                        "记录模式的嵌套模式个数不对：需要 {required}，实际是 {found}",
+                        "Incorrect number of nested patterns (required: {required}) (found: {found})"
+                    ),
+                    DiagnosticCode::InvalidPattern,
+                ),
             };
             out.push(Diagnostic {
                 range: diag.range,
@@ -9236,6 +9243,98 @@ class Main {
 }
 "#;
         assert_eq!(duplicates(clean), Vec::<String>::new());
+    }
+
+    /// issue #318：记录模式的规则（JLS 14.30.3）。嵌套模式的个数、组件的类型、
+    /// 选择器的类型和显式类型实参都要对得上。
+    #[test]
+    fn record_patterns_are_checked() {
+        let diags = check(
+            r#"
+class C {
+    record Point(int x, int y) { }
+    record Line(Point a, Point b) { }
+    record Box<T>(T v) { }
+    void f(Object o, Box<String> b) {
+        if (o instanceof Point(int x)) { }
+        if (o instanceof Point(String x, int y)) { }
+        if (o instanceof Line(Point(int x, int x), Point p)) { }
+        if ("x" instanceof Point(int x, int y)) { }
+        if (b instanceof Box(Integer i)) { }
+        if (b instanceof Box<Integer>(var v)) { }
+    }
+}
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidPattern
+                        | DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::DuplicateVariable
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            relevant,
+            [
+                (DiagnosticCode::InvalidPattern, "Point"),
+                (DiagnosticCode::TypeMismatch, "String"),
+                (DiagnosticCode::DuplicateVariable, "x"),
+                (DiagnosticCode::TypeMismatch, "Point"),
+                (DiagnosticCode::TypeMismatch, "Integer"),
+                (DiagnosticCode::TypeMismatch, "Box<Integer>"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// issue #318：合法的记录模式不报错：嵌套、泛型（含通配符）、`var` 组件、
+    /// 匹配的类型实参、选择器的父类型，以及 switch 标签里的记录模式。
+    #[test]
+    fn legal_record_patterns_are_clean() {
+        let diags = check(
+            r#"
+class C {
+    record Point(int x, int y) { }
+    record Line(Point a, Point b) { }
+    record Box<T>(T v) { }
+    void f(Object o, Box<String> b, Line line, Box<? extends Number> n) {
+        if (o instanceof Point(int x, int y)) { }
+        if (o instanceof Point(var x, var y)) { }
+        if (line instanceof Line(Point(int x, int y), Point p)) { }
+        if (line instanceof Line(Point(var x, int y), var p)) { }
+        if (b instanceof Box(var v)) { }
+        if (b instanceof Box<String>(String s)) { }
+        if (b instanceof Box<? extends CharSequence>(CharSequence s)) { }
+        if (n instanceof Box(Number x)) { }
+        if (b instanceof Object) { }
+    }
+    void g(Object o) {
+        switch (o) {
+            case Point(int x, int y) -> { }
+            case Box(String s) -> { }
+            default -> { }
+        }
+    }
+}
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidPattern
+                        | DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::DuplicateVariable
+                )
+            })
+            .collect();
+        assert!(relevant.is_empty(), "{diags:?}");
     }
 
     /// case 标签里的 `null`、`default`、守卫和模式从 Java 21 开始才有：之前的语言级别不按它们的规则报错。

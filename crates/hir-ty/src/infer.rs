@@ -18,7 +18,7 @@ use std::sync::Arc;
 use base_db::{Db, SourceFile};
 use hir_def::{
     class_data, class_decl_file, class_header, file_scope, lower_type, source_map, ClassId,
-    DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId, TypeScope,
+    ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId, TypeScope,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -136,6 +136,16 @@ fn is_unary_minus_operand(lit: &ast::Literal) -> bool {
                 .op_token()
                 .is_some_and(|op| op.kind() == SyntaxKind::MINUS)
         })
+}
+
+/// 模式里写的类型（`var` 也照写），用于记录模式个数不对的提示。
+fn pattern_written_type(pattern: &ast::Pattern) -> String {
+    let ty = match pattern {
+        ast::Pattern::TypePattern(it) => it.ty(),
+        ast::Pattern::RecordPattern(it) => it.ty(),
+        ast::Pattern::UnnamedPattern(_) => None,
+    };
+    ty.map_or_else(|| "_".to_owned(), |t| t.syntax().text().to_string())
 }
 
 /// 常量值能否不丢失地收窄成 byte / short / char。
@@ -344,6 +354,11 @@ pub enum InferDiagnosticKind {
     InstanceofPatternUnchecked {
         from: String,
         to: String,
+    },
+    /// 记录模式的嵌套模式个数和记录的组件个数对不上
+    RecordPatternArity {
+        required: String,
+        found: String,
     },
 }
 
@@ -2349,39 +2364,121 @@ impl<'a> InferCtx<'a> {
             }
             ast::Pattern::RecordPattern(it) => {
                 let record_ty = it.ty().map_or(Ty::Unknown, |t| self.lower_ty(&t));
-                // 记录组件 = 该类按声明顺序的实例字段
-                let components: Vec<Ty> = match &record_ty {
-                    Ty::Class(class, args) => {
-                        let subst = crate::ty::Subst::for_class(self.db, *class, args);
-                        class_data(self.db, *class)
-                            .map(|data| {
-                                data.fields
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, f)| !f.flags.is_static())
-                                    .map(|(idx, _)| {
-                                        field_ty(
-                                            self.db,
-                                            FieldId {
-                                                class: *class,
-                                                idx: idx as u32,
-                                            },
-                                        )
-                                        .subst(&subst)
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
+                // 记录组件 = 该类按声明顺序的实例字段。模式写成原始类型（没写类型实参）时，
+                // 组件类型按选择器到该记录类的父类型的类型实参算：
+                // `Box<String> b instanceof Box(var v)` 里的 `v` 是 String。
+                let mut components: Vec<Ty> = Vec::new();
+                let mut is_record = false;
+                if let Ty::Class(class, args) = &record_ty {
+                    if let Some(data) = class_data(self.db, *class) {
+                        if data.kind == ClassKind::Record {
+                            is_record = true;
+                            let selector_super = if args.is_empty() {
+                                find_super(self.db, matched, *class)
+                            } else {
+                                None
+                            };
+                            let effective: &[Ty] = if args.is_empty() {
+                                selector_super.as_ref().map_or(&[], |ty| ty.type_args())
+                            } else {
+                                args
+                            };
+                            let subst = crate::ty::Subst::for_class(self.db, *class, effective);
+                            components = data
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, f)| !f.flags.is_static())
+                                .map(|(idx, _)| {
+                                    field_ty(
+                                        self.db,
+                                        FieldId {
+                                            class: *class,
+                                            idx: idx as u32,
+                                        },
+                                    )
+                                    .subst(&subst)
+                                })
+                                .collect();
+                        }
                     }
-                    _ => Vec::new(),
-                };
-                for (i, sub) in it.patterns().enumerate() {
+                }
+                let nested: Vec<ast::Pattern> = it.patterns().collect();
+                let type_range = it
+                    .ty()
+                    .map(|t| t.syntax().text_range())
+                    .unwrap_or_else(|| it.syntax().text_range());
+                if is_record {
+                    // 模式类型和选择器（或外层组件）的类型必须能相互转换（JLS 14.30.3）：
+                    // 类型实参对不上（`Box<String> b instanceof Box<Integer>(...)`）也在这里报
+                    if !self.suppress_unresolved
+                        && !matched.contains_unknown()
+                        && self.cast_is_impossible(matched, &record_ty)
+                    {
+                        self.diagnostic(
+                            type_range,
+                            InferDiagnosticKind::TypeMismatch {
+                                expected: record_ty.display(self.db),
+                                actual: matched.display(self.db),
+                            },
+                        );
+                    }
+                    if nested.len() != components.len() {
+                        let required = components
+                            .iter()
+                            .map(|ty| ty.display(self.db))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let found = nested
+                            .iter()
+                            .map(pattern_written_type)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        self.diagnostic(
+                            type_range,
+                            InferDiagnosticKind::RecordPatternArity { required, found },
+                        );
+                    }
+                }
+                for (i, sub) in nested.into_iter().enumerate() {
                     let component = components.get(i).cloned().unwrap_or(Ty::Unknown);
+                    if is_record {
+                        self.check_component_pattern(&sub, &component);
+                    }
                     self.bind_pattern(&sub, &component);
                 }
             }
             ast::Pattern::UnnamedPattern(_) => {}
         }
+    }
+
+    /// 记录模式的分量模式写了明确的类型时，它必须和组件类型能相互转换：
+    /// `Point(String x, int y)` 里 int 组件配 String 模式。
+    fn check_component_pattern(&mut self, pattern: &ast::Pattern, component: &Ty) {
+        let ast::Pattern::TypePattern(it) = pattern else {
+            return;
+        };
+        let Some(t) = it.ty() else {
+            return;
+        };
+        if lower_type(&t).is_var() {
+            return;
+        }
+        let pattern_ty = self.lower_ty(&t);
+        if self.suppress_unresolved
+            || component.contains_unknown()
+            || pattern_ty.contains_unknown()
+            || !self.cast_is_impossible(component, &pattern_ty)
+        {
+            return;
+        }
+        self.diagnostic(
+            t.syntax().text_range(),
+            InferDiagnosticKind::TypeMismatch {
+                expected: pattern_ty.display(self.db),
+                actual: component.display(self.db),
+            },
+        );
     }
 
     /// 体里的类（局部类、它的成员类和匿名类）的声明节点对应的类。

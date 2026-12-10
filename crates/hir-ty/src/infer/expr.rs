@@ -3656,7 +3656,7 @@ impl InferCtx<'_> {
 
     /// `from` 类型的值确定不能强制转换成 `to`（JLS §5.5）。只在类型完全已知、类的层次结构可靠时
     /// 下结论；类型变量只看当前作用域里的声明上界，交叉类型一律放过。
-    fn cast_is_impossible(&self, from: &Ty, to: &Ty) -> bool {
+    pub(super) fn cast_is_impossible(&self, from: &Ty, to: &Ty) -> bool {
         self.cast_is_impossible_at(from, to, 0)
     }
 
