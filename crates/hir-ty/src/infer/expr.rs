@@ -3709,8 +3709,8 @@ impl InferCtx<'_> {
 
     /// 泛型调用的结果 `arg` 即使按形参 `param` 调整类型实参也传不进去（已知擦除后不兼容时
     /// 直接成立）：把 `arg` 投影到 `param` 的类上，有一位形参的类型实参是具体类型 `B` 或
-    /// `? extends B`，而实参那一位不是 `B` 的子类型（`List.of(1)` 传给 `Collection<? extends String>`）。实参那一位只能
-    /// 往父类型调，`? super B`、`?` 总能满足。
+    /// `? extends B`，而实参那一位不是 `B` 的子类型（`List.of(1)` 传给
+    /// `Collection<? extends String>`）。实参那一位只能往父类型调，`? super B`、`?` 总能满足。
     fn poly_result_unadaptable(&self, arg: &Ty, param: &Ty) -> bool {
         let db = self.db;
         // 形参是数组、或者类本身就不兼容：调整类型实参也没用
@@ -3749,6 +3749,17 @@ impl InferCtx<'_> {
             self.result.resolution(name.syntax().text_range()),
             Some(Resolution::Method(_))
         ) {
+            return false;
+        }
+        // 没有适用的候选、或者有歧义时选中的方法只是退路，结果类型不可靠
+        // （`throws` 只在调用可用且无歧义时才记下）
+        let resolved = call.arg_list().is_some_and(|args| {
+            self.result
+                .calls
+                .get(&args.syntax().text_range())
+                .is_some_and(|info| info.throws.is_some())
+        });
+        if !resolved {
             return false;
         }
         let Some(ty) = self.result.type_of(call.syntax().text_range()) else {

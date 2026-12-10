@@ -11725,6 +11725,37 @@ class Main {
         );
     }
 
+    /// 内层调用没有适用的候选（这里是因为 `of(t)` 推出的 `JList<TVar>` 没按形参调整）时，
+    /// 选中的方法只是退路，它的结果类型不能拿来排除外层调用的候选。
+    #[test]
+    fn fallback_overload_results_do_not_reject_outer_candidates() {
+        let diags = check(
+            r#"
+class Ty { }
+class TVar extends Ty { void setUpper(Ty t) { } }
+class JList<A> {
+    static <A> JList<A> of(A x1) { return null; }
+}
+
+class Main {
+    JList<Ty> subst(JList<Ty> ts, JList<Ty> from, JList<Ty> to) { return null; }
+    Ty subst(Ty t, JList<Ty> from, JList<Ty> to) { return null; }
+
+    void f(TVar t, Ty bound) {
+        TVar tv = new TVar();
+        tv.setUpper(subst(bound, JList.of(t), JList.of(tv)));
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::ArgumentMismatch),
+            "{diags:?}"
+        );
+    }
+
     /// 实参本身是泛型调用时，它推出的绑定还能按目标类型调整：`collect(collector())` 的
     /// `Z` 可以定成目标要求的 `Tree`。
     #[test]
