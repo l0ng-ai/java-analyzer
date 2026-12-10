@@ -1312,8 +1312,16 @@ fn instance_available(
             SyntaxKind::FIELD_DECL => barrier |= has_static_modifier(&ancestor),
             // 枚举常量的实参在静态上下文里；类体自己的实例由里面的匿名类提供
             SyntaxKind::ENUM_CONSTANT => barrier = true,
-            SyntaxKind::CLASS_BODY => {
-                let class = class_of_body_scope(sema, file, &ancestor)?;
+            SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT => {
+                let class = if ancestor.kind() == SyntaxKind::CLASS_BODY {
+                    class_of_body_scope(sema, file, &ancestor)?
+                } else {
+                    // 紧凑源文件：编译单元就是隐式类的“类体”，顶层成员都是它的成员
+                    let Some(class) = sema.implicit_class(file) else {
+                        continue;
+                    };
+                    class
+                };
                 let related = class == target
                     || (!exact && is_subtype(db, &Ty::class(class), &Ty::class(target)));
                 if related {
@@ -5517,6 +5525,10 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let escaped = crate::view::has_unusual_escape(db, file);
     let lombok = view.file_contains("lombok");
     for node in view.nodes() {
+        if node.kind() == SyntaxKind::COMPILATION_UNIT {
+            compact_source_member_checks(db, sema, file, &node, out);
+            continue;
+        }
         if node.kind() == SyntaxKind::CLASS_BODY {
             record_declaration_checks(db, sema, file, &node, out);
             duplicate_declarations(db, sema, file, &node, out);
@@ -5694,12 +5706,80 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 override_checks(db, id, name.syntax().text_range(), override_range, out);
             }
         } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
+            // 顶层的 `Name(...)` 不是构造器（隐式类不能声明构造器）：javac 把它当成缺少返回类型的
+            // 方法声明，只报这一条，不再报构造器上的修饰符问题。
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::COMPILATION_UNIT)
+            {
+                if let Some(name) = ctor.name() {
+                    out.push(error(
+                        name.syntax().text_range(),
+                        DiagnosticCode::CompactSourceFile,
+                        base_db::trs!(
+                            "无效的方法声明；需要返回类型",
+                            "Invalid method declaration; return type required"
+                        )
+                        .to_owned(),
+                    ));
+                }
+                continue;
+            }
             constructor_modifier_checks(&ctor, out);
             remaining_modifier_checks(&node, out);
         } else if node.kind() == SyntaxKind::FIELD_DECL {
             remaining_modifier_checks(&node, out);
         }
     }
+}
+
+/// 紧凑源文件的隐式类：它是具体类（不是抽象类），所以顶层的抽象方法必须和普通类一样报
+/// 没有实现。隐式类没有名字节点，诊断报在第一个抽象顶层方法的名字上；没有时退回到第一个
+/// 顶层成员的名字（和 `compact_source_diagnostics` 的锚点一致）。
+fn compact_source_member_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(cu) = ast::CompilationUnit::cast(node.clone()) else {
+        return;
+    };
+    if !hir::is_compact_source(&cu) {
+        return;
+    }
+    let Some(class) = sema.implicit_class(file) else {
+        return;
+    };
+    let Some(data) = class_data(db, class) else {
+        return;
+    };
+    let anchor = cu
+        .syntax()
+        .children()
+        .filter_map(ast::MethodDecl::cast)
+        .find(|method| {
+            method
+                .modifier_list()
+                .is_some_and(|list| list.has(SyntaxKind::ABSTRACT_KW))
+        })
+        .and_then(|method| method.name())
+        .map(|name| name.syntax().text_range())
+        .or_else(|| {
+            cu.syntax()
+                .children()
+                .filter(|n| matches!(n.kind(), SyntaxKind::METHOD_DECL | SyntaxKind::FIELD_DECL))
+                .find_map(|n| {
+                    n.descendants()
+                        .find(|d| d.kind() == SyntaxKind::NAME)
+                        .map(|name| name.text_range())
+                })
+        });
+    let Some(range) = anchor else {
+        return;
+    };
+    missing_implementation(db, class, data.name.as_str(), range, out);
 }
 
 /// 节点是接口 / 注解类型类体的直接成员时，返回宿主声明的种类（INTERFACE_DECL /

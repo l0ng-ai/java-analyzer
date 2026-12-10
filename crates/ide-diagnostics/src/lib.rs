@@ -9709,6 +9709,86 @@ class Main {
         assert_eq!(found(8), [mixed]);
     }
 
+    /// 紧凑源文件的隐式类：不能声明构造器（顶层 `Name(...)` 是缺少返回类型的方法声明），
+    /// 不是抽象类（顶层的抽象方法必须实现），顶层字段和方法是实例成员（#454-#456）。
+    #[test]
+    fn compact_source_file_member_rules() {
+        // 隐式类没有构造器；名字和文件派生的隐式类名相同也一样
+        assert_eq!(
+            check("Compact() { }\nvoid main() { }\n"),
+            [(DiagnosticCode::CompactSourceFile, "Compact".to_owned())]
+        );
+        assert_eq!(
+            check("Main() { }\nvoid main() { }\n"),
+            [(DiagnosticCode::CompactSourceFile, "Main".to_owned())]
+        );
+        // 修饰符不改变它是一条缺少返回类型的方法声明：不再报构造器上的修饰符问题
+        assert_eq!(
+            check("static final Compact() { }\nvoid main() { }\n"),
+            [(DiagnosticCode::CompactSourceFile, "Compact".to_owned())]
+        );
+        // 隐式类是具体类：抽象方法没有实现
+        assert_eq!(
+            check("abstract void absM();\nvoid main() { }\n"),
+            [(DiagnosticCode::MissingImplementation, "absM".to_owned())]
+        );
+        // 顶层字段、方法是隐式类的实例成员：静态方法里不能用简单名引用
+        assert_eq!(
+            check(
+                r#"
+int field = 1;
+void instanceMethod() { }
+static void s() {
+    instanceMethod();
+    System.out.println(field);
+}
+void main() { }
+"#
+            ),
+            [
+                (DiagnosticCode::StaticContext, "instanceMethod".to_owned()),
+                (DiagnosticCode::StaticContext, "field".to_owned()),
+            ]
+        );
+        // 合法的写法：实例成员在实例方法里、静态成员在静态方法里，native / synchronized
+        // 方法，和文件同名但有返回类型的方法，嵌套的抽象类和接口
+        assert!(check(
+            r#"
+static int sf = 1;
+int f = 2;
+static void sm() { }
+void im() { }
+void use() { im(); System.out.println(f); }
+static void useStatic() { sm(); System.out.println(sf); }
+native void n();
+synchronized void sy() { }
+void Main() { }
+abstract class A { abstract void m(); }
+interface I { void m(); }
+class Inner { void read() { System.out.println(f); } }
+void main() { }
+"#
+        )
+        .is_empty());
+    }
+
+    /// 紧凑源文件的构造器报错文案和 javac 的 `invalid method declaration; return type required` 对应。
+    #[test]
+    fn compact_source_file_constructor_message() {
+        let messages: Vec<String> = check_messages("Compact() { }\nvoid main() { }\n")
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::CompactSourceFile)
+            .map(|(_, message)| message)
+            .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0] == "无效的方法声明；需要返回类型"
+                || messages[0] == "Invalid method declaration; return type required",
+            "unexpected message: {}",
+            messages[0]
+        );
+    }
+
     /// 常量 `case` 标签的类型必须能转换成 switch 选择器的类型（JLS 14.11，javac：
     /// `constant label of type String is not compatible with switch selector type Object`）。
     #[test]
