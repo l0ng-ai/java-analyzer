@@ -3787,6 +3787,48 @@ impl InferCtx<'_> {
         (!arities.is_empty()).then_some(arities)
     }
 
+    /// 方法引用的接收者类型确定就是 javac 用的那个：写出来的类型、指向类的（限定）名字，
+    /// 或者不带限定的 `this`。别的接收者表达式（局部变量、参数、字段、匿名类、条件表达式、
+    /// 模式变量、`super`）推断出的类型可能比真实的宽或者不对。
+    fn method_ref_receiver_is_certain(
+        &self,
+        method_ref: &ast::MethodRef,
+        receiver: &Ty,
+        is_type: bool,
+    ) -> bool {
+        if method_ref.receiver_type().is_some() {
+            return true;
+        }
+        let Some(receiver_expr) = method_ref.receiver_expr() else {
+            return false;
+        };
+        if let ast::Expr::ThisExpr(this) = &receiver_expr {
+            return this.qualifier().is_none();
+        }
+        // 名字按类型去查（和 `(N n) -> n.m()` 一样）也得到这个类：表达式里的名字解析在匿名类体、
+        // 类型变量限定（`T.N`）等处和类型查找的顺序不同
+        fn path(expr: &ast::Expr, out: &mut Vec<hir_def::PathSegment>) -> Option<()> {
+            let name_ref = match expr {
+                ast::Expr::NameExpr(name) => name.name_ref()?,
+                ast::Expr::FieldAccess(access) => {
+                    path(&access.receiver()?, out)?;
+                    access.name_ref()?
+                }
+                _ => return None,
+            };
+            out.push(hir_def::PathSegment {
+                name: name_ref.text(),
+                args: Vec::new(),
+            });
+            Some(())
+        }
+        let mut segments = Vec::new();
+        is_type
+            && path(&receiver_expr, &mut segments).is_some()
+            && matches!((receiver, self.lower_ref(&hir_def::TypeRef::Path(segments))),
+                (Ty::Class(class, _), Ty::Class(looked_up, _)) if *class == looked_up)
+    }
+
     /// 解析方法引用，返回被引用方法的返回类型（构造器引用返回被构造的类型）。
     fn infer_method_ref(&mut self, method_ref: &ast::MethodRef, target: Option<&Ty>) -> Ty {
         let db = self.db;
@@ -3827,6 +3869,7 @@ impl InferCtx<'_> {
         let Some(name_ref) = method_ref.name_ref() else {
             return Ty::Unknown;
         };
+        let written = receiver.clone();
         // `List::stream` 用在函数类型的第一个形参是 `List<Integer>` 的地方：接收者是这个参数化
         // （JLS §15.13.1），不是原始类型
         let receiver = match &receiver {
@@ -3846,6 +3889,26 @@ impl InferCtx<'_> {
             _ => receiver,
         };
         let candidates = lookup_methods(db, &receiver, &name_ref.text());
+        if candidates.is_empty() {
+            // 和调用一样，接收者的成员确定完整时才报找不到；同一个方法引用可能推断不止一遍
+            let range = name_ref.syntax().text_range();
+            // 按函数类型换成的参数化接收者可能是 classpath 上另一份同名类，只在还是同一个类时报
+            if matches!((&written, &receiver), (Ty::Class(a, _), Ty::Class(b, _)) if a == b)
+                && self.method_ref_receiver_is_certain(method_ref, &written, is_type)
+                && !self.in_local_class_with_this(&receiver)
+                && self.can_report_missing_member(&receiver)
+                && !self.result.diagnostics.iter().any(|d| d.range == range)
+            {
+                self.diagnostic(
+                    range,
+                    InferDiagnosticKind::UnresolvedMethod {
+                        name: name_ref.text(),
+                        receiver: Some(receiver.display(db)),
+                    },
+                );
+            }
+            return Ty::Unknown;
+        }
 
         // `Type::instanceMethod`：函数类型的第一个形参当接收者
         let takes_receiver =
