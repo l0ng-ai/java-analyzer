@@ -65,6 +65,7 @@ mod suspicious_calls;
 mod switch_rules;
 pub mod timing;
 mod try_resources;
+mod type_declarations;
 mod typeck;
 mod unchecked;
 mod var_usage;
@@ -121,6 +122,10 @@ pub enum DiagnosticCode {
     NotAllowedHere,
     /// 数组创建或数组初始化器的写法不对
     InvalidArrayCreation,
+    /// 公共顶层类型和文件名不一致
+    PublicTypeFileName,
+    /// import 之间多余的分号（Java 21 起）
+    ExtraneousSemicolon,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -255,7 +260,7 @@ pub enum DiagnosticCode {
     /// 多 catch 的备选类型有子类关系（JLS 14.20）
     MulticatchSubclass,
     /// `extends` / `implements` 里的类型类别不对：类写在 `implements` 里、类写在接口的
-    /// `extends` 里、接口写在类的 `extends` 里、继承枚举
+    /// `extends` 里、接口写在类的 `extends` 里、继承枚举，以及重复的接口
     InvalidSupertype,
     /// `B.this` 的 `B` 不是当前类的词法外层类（JLS 15.8.4）
     NotEnclosingClass,
@@ -290,6 +295,8 @@ impl DiagnosticCode {
             DiagnosticCode::InvalidDeclaration => "invalid-declaration",
             DiagnosticCode::NotAllowedHere => "not-allowed-here",
             DiagnosticCode::InvalidArrayCreation => "invalid-array-creation",
+            DiagnosticCode::PublicTypeFileName => "public-type-file-name",
+            DiagnosticCode::ExtraneousSemicolon => "extraneous-semicolon",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalVar => "illegal-var",
@@ -1914,6 +1921,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("placement::placement_diagnostics", || {
         placement::placement_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("type_declarations::type_declaration_diagnostics", || {
+        type_declarations::type_declaration_diagnostics(view, &mut groups.typeck)
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
@@ -7871,7 +7881,7 @@ public class Main {
             r#"
 interface Consumer<T> { void accept(T t); }
 
-public class G<K> {
+class G<K> {
     <K1 extends K> G<K1> f(Consumer<? super K1> c) { return null; }
     static void t(Consumer<?> c, G<Object> g) { g.f(c); }
     static void u(Consumer<? extends Number> c, G<Object> g) { g.f(c); }
