@@ -13212,4 +13212,60 @@ class Main {
             "{diags:?}"
         );
     }
+
+    #[test]
+    fn lombok_enum_required_args_constructor_with_varargs_overload() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {}
+//- /java/util/Set.java
+package java.util;
+public interface Set<E> {}
+//- /java/util/HashSet.java
+package java.util;
+public class HashSet<E> implements Set<E> {}
+//- /java/util/Collections.java
+package java.util;
+public class Collections {
+    public static <T> Set<T> emptySet() { return null; }
+}
+//- /app/Sets.java
+package app;
+import java.util.HashSet;
+public class Sets {
+    public static <E> HashSet<E> newHashSet(E... elements) { return null; }
+}
+//- /app/OrderStatus.java
+package app;
+import lombok.Getter;
+import lombok.RequiredArgsConstructor;
+import java.util.Collections;
+import java.util.Set;
+
+@Getter
+@RequiredArgsConstructor
+public enum OrderStatus {
+    CREATED(1, "created", 10, 20),
+    AUDIT_PASS(2, "pass");
+    private final Integer code;
+    private final String name;
+    private final Set<Integer> useList;
+
+    OrderStatus(Integer code, String name) {
+        this(code, name, Collections.emptySet());
+    }
+
+    OrderStatus(Integer code, String name, Integer... useType) {
+        this(code, name, Sets.newHashSet(useType));
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 }
