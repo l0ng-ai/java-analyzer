@@ -366,6 +366,13 @@ pub enum InferDiagnosticKind {
         name: Name,
         qualifier: Name,
     },
+    /// 限定符的类型里没有要创建的成员类（`a.new I()`，但 `A` 里没有 `I`）
+    MissingMemberType {
+        name: Name,
+        outer: String,
+    },
+    /// 交叉类型里非首位组件是类（JLS 4.4 / 15.16：其余组件必须是接口）
+    InterfaceExpected,
     /// `instanceof` 的测试类型是类型变量（`x instanceof T`）
     InstanceofTypeParam {
         ty: String,

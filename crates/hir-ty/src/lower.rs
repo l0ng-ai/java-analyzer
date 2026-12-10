@@ -179,6 +179,27 @@ fn method_sig_tracked(db: &dyn Db, _ws: base_db::Workspace, method: MethodId) ->
     })
 }
 
+/// 交叉类型（或类型参数上界列表）里所有确定不是接口的非首位组件的下标。
+///
+/// JLS 4.4 / 15.16：交叉类型至多有一个类，且必须是第一个组件，其余组件都必须是接口。
+/// 只看解析成具名类的组件：未知类型、类型变量等拿不准的组件跳过；类自己的声明缺失时
+/// 也不下结论（是不是接口只看它自己的声明，不看父类型）。
+pub fn non_interface_components(db: &dyn Db, parts: &[Ty]) -> Vec<usize> {
+    parts
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(idx, part)| {
+            let Ty::Class(class, _) = part else {
+                return None;
+            };
+            class_header(db, *class)
+                .is_some_and(|data| !data.is_interface())
+                .then_some(idx)
+        })
+        .collect()
+}
+
 /// 类型参数的上界；没写约束时为空（即 `Object`）。
 pub fn type_param_bounds(db: &dyn Db, param: TypeParamId) -> Arc<Vec<Ty>> {
     type_param_bounds_tracked(db, base_db::workspace(db), param)

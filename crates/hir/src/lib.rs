@@ -32,9 +32,10 @@ pub use hir_ty::{
     constructors, field_data, field_flags, field_ty, find_super, find_super_keeping_raw,
     functional_method, infer, is_accessible, is_accessible_via, is_assignable,
     is_constructor_accessible, is_subtype, lookup_field, lookup_methods, lower_type_ref,
-    method_data, method_flags, method_sig, this_ty, type_param_bounds, type_param_name, BodyId,
-    BodyTree, CallInfo, FieldCandidate, InferDiagnostic, InferDiagnosticKind, InferenceResult,
-    LocalData, LocalId, LocalKind, MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,
+    method_data, method_flags, method_sig, non_interface_components, this_ty, type_param_bounds,
+    type_param_name, BodyId, BodyTree, CallInfo, FieldCandidate, InferDiagnostic,
+    InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind, MethodCandidate,
+    MethodSig, Resolution, Subst, Ty, Wildcard,
 };
 
 pub use crate::{

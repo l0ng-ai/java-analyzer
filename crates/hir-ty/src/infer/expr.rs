@@ -12,7 +12,7 @@ use syntax::{
 
 use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution, ResultTy};
 use crate::{
-    lower::{class_supertypes, method_sig, this_ty},
+    lower::{class_supertypes, method_sig, non_interface_components, this_ty},
     members::{
         constructors, functional_method, lookup_field, lookup_methods, FieldCandidate,
         MethodCandidate,
@@ -551,14 +551,40 @@ impl InferCtx<'_> {
                     return Value::Ty(Ty::Unknown);
                 };
                 // `outer.new Inner()`：`Inner` 是 `outer` 的类型的成员类，不按词法作用域解析
+                let mut missing_member = None;
                 let inner_of_qualifier = match (&qualifier_ty, &ty_node) {
-                    (Some(Ty::Class(outer, _)), ast::Type::ClassType(class_ty)) => class_ty
-                        .name_ref()
-                        .and_then(|name| member_type(db, *outer, &name.text()))
-                        .map(Ty::class),
+                    (Some(receiver @ Ty::Class(outer, _)), ast::Type::ClassType(class_ty)) => {
+                        match class_ty
+                            .name_ref()
+                            .as_ref()
+                            .and_then(|name| member_type(db, *outer, &name.text()))
+                        {
+                            Some(inner) => Some(Ty::class(inner)),
+                            // 限定符的类型是已知的类、继承链可靠却没有这个成员类：javac 报
+                            // cannot find symbol，不能再按词法作用域解析（外层类的同名成员类不算）
+                            None => match class_ty.name_ref() {
+                                Some(name) if self.can_report_missing_member(receiver) => {
+                                    missing_member = Some((
+                                        name.text(),
+                                        name.syntax().text_range(),
+                                        receiver.display(db),
+                                    ));
+                                    Some(Ty::Unknown)
+                                }
+                                // 拿不准：保持原来的词法解析
+                                _ => None,
+                            },
+                        }
+                    }
                     (Some(_), _) => Some(Ty::Unknown),
                     _ => None,
                 };
+                if let Some((name, range, outer)) = missing_member {
+                    self.diagnostic(
+                        range,
+                        InferDiagnosticKind::MissingMemberType { name, outer },
+                    );
+                }
                 let ty = inner_of_qualifier.unwrap_or_else(|| self.lower_ty(&ty_node));
                 if let Ty::TypeParam(param) = &ty {
                     if !self.suppress_unresolved {
@@ -1048,7 +1074,24 @@ impl InferCtx<'_> {
 
     #[inline(never)]
     fn infer_cast(&mut self, it: &ast::CastExpr) -> Ty {
-        let ty = it.ty().map_or(Ty::Unknown, |t| self.lower_ty(&t));
+        let ty_node = it.ty();
+        let ty = ty_node.as_ref().map_or(Ty::Unknown, |t| self.lower_ty(t));
+        // JLS 15.16：交叉类型里至多一个类，且必须是第一个组件
+        if let Ty::Intersection(parts) = &ty {
+            let bad = non_interface_components(self.db, parts);
+            if !bad.is_empty() {
+                let cast_types: Vec<ast::Type> = match &ty_node {
+                    Some(ast::Type::IntersectionType(list)) => list.types().collect(),
+                    _ => Vec::new(),
+                };
+                for idx in bad {
+                    let range = cast_types
+                        .get(idx)
+                        .map_or_else(|| it.syntax().text_range(), |t| t.syntax().text_range());
+                    self.diagnostic(range, InferDiagnosticKind::InterfaceExpected);
+                }
+            }
+        }
         if let Some(operand) = it.expr() {
             let actual = self.infer_expr(&operand, Some(&ty));
             self.check_castable(&operand, &actual, &ty);

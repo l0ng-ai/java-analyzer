@@ -11,6 +11,7 @@
 //! - 继承 sealed 类型却不在它允许的子类型里（包括匿名类和局部类）；
 //! - 对枚举的 switch 表达式没有覆盖所有常量；
 //! - 泛型类的类型实参不在类型参数的上界之内（`Box<String>`，而 `Box<T extends Number>`）；
+//! - 交叉类型里非首位组件是类：类型参数上界和强制转换（JLS 4.4、15.16）；
 //! - 类型实参是基本类型或个数不对，静态上下文里引用外层类的类型参数；
 //! - 父类没有无参构造器，子类却隐式调用 `super()`；
 //! - `throws` 子句里的类型不是 `Throwable` 的子类型（类型变量看上界）；
@@ -23,6 +24,7 @@ use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_assignable,
     is_constructor_accessible, is_subtype, lower_modifiers, lower_type_ref, method_sig,
+    non_interface_components,
     type_param_bounds, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult,
     MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, TypeNs, TypeScope,
     Visibility, Wildcard,
@@ -6171,6 +6173,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         if node.kind() == SyntaxKind::TYPE_PARAM_LIST {
             duplicate_type_params(&node, out);
+            intersection_bound_checks(db, sema, file, &node, out);
             type_param_bound_cycles(db, sema, file, &node, out);
             if !escaped {
                 type_var_followed_by_bounds(&node, out);
@@ -7367,6 +7370,38 @@ fn duplicate_type_params(list: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                     kind,
                     owner
                 ),
+            ));
+        }
+    }
+}
+
+/// 类型参数的上界：交叉类型里至多一个类，且必须是第一个组件（JLS 4.4）。
+/// `T extends String & Number` 的 `Number` 是第二个类，javac 报 interface expected here。
+/// 解析不了的类型、类型变量跳过。
+fn intersection_bound_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(list) = ast::TypeParamList::cast(node.clone()) else {
+        return;
+    };
+    for param in list.type_params() {
+        let bounds: Vec<ast::Type> = param.bounds().collect();
+        if bounds.len() < 2 {
+            continue;
+        }
+        let lowered: Vec<Ty> = bounds
+            .iter()
+            .map(|bound| sema.resolve_type(file, bound))
+            .collect();
+        for idx in non_interface_components(db, &lowered) {
+            out.push(error(
+                bounds[idx].syntax().text_range(),
+                DiagnosticCode::TypeMismatch,
+                base_db::trs!("此处需要接口", "Interface expected here").to_owned(),
             ));
         }
     }

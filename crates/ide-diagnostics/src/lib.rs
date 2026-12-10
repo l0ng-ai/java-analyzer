@@ -769,6 +769,17 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::StaticContext,
                 ),
+                InferDiagnosticKind::MissingMemberType { name, outer } => (
+                    base_db::tr!(
+                        "无法解析符号 `{name}`：`{outer}` 里没有这个成员类",
+                        "Cannot resolve symbol `{name}`: `{outer}` has no such member type"
+                    ),
+                    DiagnosticCode::UnresolvedType,
+                ),
+                InferDiagnosticKind::InterfaceExpected => (
+                    base_db::trs!("此处需要接口", "Interface expected here").to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                ),
                 InferDiagnosticKind::InstanceofTypeParam { ty } => (
                     base_db::tr!(
                         "`instanceof` 后面需要具体类型，不能是类型变量 `{ty}`",
@@ -10603,6 +10614,107 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(reported, ["Inner", "Inner"], "{diags:?}");
+    }
+
+    /// `outer.new Inner()`：限定符的类型是已知的类、继承链可靠却没有这个成员类时报告
+    /// （javac: cannot find symbol），外层类的同名成员类不算数。限定符上有这个成员类
+    /// （含继承来的）、没有限定符的 `new Inner()` 都不报。
+    #[test]
+    fn qualified_new_requires_the_inner_class_on_the_qualifier() {
+        let diags = check(
+            r#"
+class A {}
+class B {
+    class I {}
+    void bad(A a) { a.new I(); }
+}
+class Outer { class I {} }
+class Use {
+    void ok(Outer o) { o.new I(); }
+    void okChained() { new Outer().new I(); }
+    class Own {}
+    void okThis() { this.new Own(); }
+}
+class Sub extends Outer {
+    void okInherited(Sub s) { s.new I(); }
+}
+class Holder {
+    class Inner {}
+    Inner okInstance() { return new Inner(); }
+}
+class LocalHolder {
+    void okLocal() {
+        class Local { class Inner {} }
+        Local l = new Local();
+        l.new Inner();
+    }
+}
+class G<T extends Outer> {
+    void okTypeParam(T t) { t.new I(); }
+}
+"#,
+        );
+        let unresolved: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unresolved, ["I"], "{diags:?}");
+    }
+
+    /// 类型参数上界里的交叉类型：至多一个类，且必须是第一个组件（JLS 4.4）。
+    /// `T extends String & Number` 的 `Number` 是第二个类，javac 报 interface expected here。
+    #[test]
+    fn intersection_bounds_need_interfaces_after_the_first_component() {
+        let diags = check(
+            r#"
+class BadBound<T extends String & Number> {}
+class BadBound2<T extends Number & String> {}
+class BadBound3<T extends Runnable & String & Number> {}
+class GoodBound<T extends Runnable & AutoCloseable> {}
+class GoodBound2<T extends String & Runnable> {}
+class GoodBound3<T extends Number & Comparable<Number>> {}
+class MethodBound {
+    <T extends Runnable & Number> void bad() {}
+    <T extends Runnable & AutoCloseable> void good() {}
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            reported,
+            ["Number", "String", "String", "Number", "Number"],
+            "{diags:?}"
+        );
+    }
+
+    /// 强制转换里的交叉类型：同样至多一个类且必须在第一位（JLS 15.16）。
+    #[test]
+    fn intersection_casts_need_interfaces_after_the_first_component() {
+        let diags = check(
+            r#"
+class Casts {
+    void bad() {
+        Object a = (Runnable & String) null;
+        Object b = (String & Number) null;
+    }
+    void good() {
+        Object a = (Runnable & AutoCloseable) null;
+        Object b = (String & Runnable) null;
+    }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["String", "Number"], "{diags:?}");
     }
 
     /// 名字、形参个数相同，形参擦除之后也相同、又互不覆写的方法是 javac 的 name clash：
