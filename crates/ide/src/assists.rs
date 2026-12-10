@@ -906,7 +906,15 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let ty = ctx.sema.type_of_expr(ctx.file, &expr);
     let ty_text = match &ty {
         Some(Ty::Void) => return,
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => ty.display(ctx.db),
+        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
+            // 孤立的 `new HashMap<>()` 推断出的类型残留未绑定的 K/V，直接 display 会把
+            // 声明处的参数名（如 `map`）写出来，生成非法声明。按 IDEA 用 `Object` 填充。
+            if ty.mentions_type_param() {
+                ty.erase_type_params(ctx.db).display(ctx.db)
+            } else {
+                ty.display(ctx.db)
+            }
+        }
         // `var` 要 Java 10，更低的级别退回 `Object`
         _ if ide_diagnostics::language_level(ctx.db, ctx.file).is_some_and(|l| l < 10) => {
             "Object".to_owned()

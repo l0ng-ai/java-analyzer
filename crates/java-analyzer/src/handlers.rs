@@ -968,7 +968,7 @@ pub fn code_action(
         }
     }
     for assist in assists {
-        let kind = proto::code_action_kind(assist.kind);
+        let kind = proto::assist_code_action_kind(&assist);
         let accepted = wanted.is_none_or(|only| {
             only.iter().any(|prefix| {
                 let (kind, prefix) = (kind.as_str(), prefix.as_str());

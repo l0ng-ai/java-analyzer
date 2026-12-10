@@ -346,6 +346,27 @@ pub fn code_action_kind(kind: ide::AssistKind) -> lsp_types::CodeActionKind {
     }
 }
 
+/// LSP `CodeActionKind` with a stable, host-readable suffix for extract refactorings.
+///
+/// The assist's `id` is stable while its `label` is localized (`提取为局部变量` /
+/// `Extract local variable`). Clients map extract kinds to their own refactorings by
+/// the kind suffix, so they work in every UI language.
+pub fn assist_code_action_kind(assist: &ide::Assist) -> lsp_types::CodeActionKind {
+    let base = code_action_kind(assist.kind);
+    if assist.kind != ide::AssistKind::RefactorExtract {
+        return base;
+    }
+    match assist.id {
+        "extract_variable" => lsp_types::CodeActionKind::new("refactor.extract.variable"),
+        "extract_method" => lsp_types::CodeActionKind::new("refactor.extract.method"),
+        "extract_constant" => lsp_types::CodeActionKind::new("refactor.extract.constant"),
+        "extract_field" => lsp_types::CodeActionKind::new("refactor.extract.field"),
+        "extract_interface" => lsp_types::CodeActionKind::new("refactor.extract.interface"),
+        "introduce_parameter" => lsp_types::CodeActionKind::new("refactor.extract.parameter"),
+        _ => base,
+    }
+}
+
 /// 跳转目标在磁盘上的位置。
 pub struct NavLocation {
     pub url: Url,
@@ -707,6 +728,32 @@ pub fn utf16_offset(text: &str, byte_offset: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_assist_kinds_carry_a_stable_suffix() {
+        let assist = |id: &'static str, kind| ide::Assist {
+            id,
+            label: "提取为局部变量".to_owned(),
+            kind,
+            change: Default::default(),
+        };
+        assert_eq!(
+            assist_code_action_kind(&assist("extract_variable", ide::AssistKind::RefactorExtract)).as_str(),
+            "refactor.extract.variable"
+        );
+        assert_eq!(
+            assist_code_action_kind(&assist("extract_method", ide::AssistKind::RefactorExtract)).as_str(),
+            "refactor.extract.method"
+        );
+        assert_eq!(
+            assist_code_action_kind(&assist("unknown", ide::AssistKind::RefactorExtract)).as_str(),
+            "refactor.extract"
+        );
+        assert_eq!(
+            assist_code_action_kind(&assist("add_import", ide::AssistKind::QuickFix)).as_str(),
+            "quickfix"
+        );
+    }
 
     fn token(delta_line: u32, delta_start: u32) -> lsp_types::SemanticToken {
         lsp_types::SemanticToken {

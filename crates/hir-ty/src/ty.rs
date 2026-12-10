@@ -86,6 +86,56 @@ impl Ty {
         }
     }
 
+    /// 类型里是否残留未绑定的类型参数（如孤立的 `new HashMap<>()` 推断出的 K/V）。
+    pub fn mentions_type_param(&self) -> bool {
+        match self {
+            Ty::TypeParam(_) => true,
+            Ty::Class(_, args) | Ty::Intersection(args) => {
+                args.iter().any(Ty::mentions_type_param)
+            }
+            Ty::Array(element) => element.mentions_type_param(),
+            Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+                bound.mentions_type_param()
+            }
+            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+                upper.mentions_type_param()
+                    || lower.as_ref().is_some_and(|lower| lower.mentions_type_param())
+            }
+            _ => false,
+        }
+    }
+
+    /// 把残留的类型参数换成 `Object`，保留外层的泛型结构。
+    ///
+    /// 生成能独立成立的声明时用（如 Introduce Variable）：diamond 在没有赋值目标时推断出的
+    /// `HashMap<K,V>` 里 K/V 并未绑定到任何具体类型，直接 display 会把它们打印成声明处的
+    /// 参数名，写出在作用域里根本不存在的类型。IDEA 在这种情况下按 `Object` 填充。
+    pub fn erase_type_params(&self, db: &dyn Db) -> Ty {
+        match self {
+            Ty::TypeParam(_) => Ty::object(db),
+            Ty::Class(id, args) => {
+                Ty::Class(*id, args.iter().map(|a| a.erase_type_params(db)).collect())
+            }
+            Ty::Array(element) => Ty::Array(Arc::new(element.erase_type_params(db))),
+            Ty::Wildcard(Wildcard::Extends(bound)) => {
+                Ty::Wildcard(Wildcard::Extends(Arc::new(bound.erase_type_params(db))))
+            }
+            Ty::Wildcard(Wildcard::Super(bound)) => {
+                Ty::Wildcard(Wildcard::Super(Arc::new(bound.erase_type_params(db))))
+            }
+            Ty::Wildcard(Wildcard::Capture { upper, lower }) => Ty::Wildcard(Wildcard::Capture {
+                upper: Arc::new(upper.erase_type_params(db)),
+                lower: lower
+                    .as_ref()
+                    .map(|lower| Arc::new(lower.erase_type_params(db))),
+            }),
+            Ty::Intersection(parts) => {
+                Ty::Intersection(parts.iter().map(|p| p.erase_type_params(db)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
     pub fn is_primitive(&self) -> bool {
         matches!(self, Ty::Primitive(_))
     }
