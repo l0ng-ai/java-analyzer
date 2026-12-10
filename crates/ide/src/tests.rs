@@ -800,6 +800,77 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
 }
 
 #[test]
+fn hover_substitutes_inferred_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Bo$0x<>("d");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Box(String t)");
+}
+
+#[test]
+fn hover_keeps_constructor_signature_with_explicit_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Bo$0x<String>("d");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Box(String t)");
+}
+
+#[test]
+fn hover_keeps_method_signature_for_generic_method_calls() {
+    let fx = fixture(
+        r#"
+class Main {
+    static <T> T id(T t) { return t; }
+    void f() {
+        String s = id$0("x");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "static String id(String t)");
+}
+
+#[test]
+fn signature_help_substitutes_inferred_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Box<>($0"d");
+    }
+}
+"#,
+    );
+    let help = signature_help::signature_help(&fx.db, position(&fx)).unwrap();
+    assert_eq!(help.signatures.len(), 1);
+    assert_eq!(help.signatures[0].label, "Box(String t)");
+}
+
+#[test]
 fn signature_help_tracks_active_parameter() {
     let fx = fixture(
         r#"

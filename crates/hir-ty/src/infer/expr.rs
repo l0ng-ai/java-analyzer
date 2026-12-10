@@ -2333,16 +2333,60 @@ impl InferCtx<'_> {
                         Some(class),
                     );
                 }
-                if standalone && expected.is_none() {
+                let ty = if standalone && expected.is_none() {
                     let n_args = args.args().count();
-                    return resolved.finish_standalone(db, &this_ty(db, class), n_args);
-                }
-                resolved.finish_ty(db, &this_ty(db, class), expected)
+                    resolved.finish_standalone(db, &this_ty(db, class), n_args)
+                } else {
+                    resolved.finish_ty(db, &this_ty(db, class), expected)
+                };
+                self.record_constructor_subst(
+                    args,
+                    resolved.method,
+                    &ty,
+                    &resolved.inference.bindings,
+                );
+                ty
             }
             Some(_) => class_ty.clone(),
             None if diamond => diamond_fallback(),
             None => class_ty.clone(),
         }
+    }
+
+    /// 菱形构造的类型实参是在决议之后才由实参、目标类型定下来的，`finish_call` 记下的
+    /// 候选里还没有它们：补进选中的候选，悬停 / 签名帮助才能显示代入后的构造器签名。
+    /// 类型没定全（原始类型、带未知）时不补，保持原来的显示。
+    fn record_constructor_subst(
+        &mut self,
+        args: &ast::ArgList,
+        method: MethodId,
+        ty: &Ty,
+        bindings: &Subst,
+    ) {
+        let Ty::Class(actual_class, actual_args) = ty else {
+            return;
+        };
+        let n_class = class_data(self.db, method.class).map_or(0, |d| d.type_params.len());
+        if *actual_class != method.class
+            || actual_args.len() != n_class
+            || actual_args.iter().any(|arg| arg.contains_unknown())
+        {
+            return;
+        }
+        let Some(candidate) = self
+            .result
+            .calls
+            .get_mut(&args.syntax().text_range())
+            .and_then(|info| {
+                info.candidates
+                    .iter_mut()
+                    .find(|candidate| candidate.id == method)
+            })
+        else {
+            return;
+        };
+        candidate.subst = Subst::for_receiver(self.db, ty);
+        candidate.subst.extend(bindings);
     }
 
     /// 重载决议 + 实参推断。lambda 和方法引用延后到选定方法之后，以形参类型为目标类型来推断。
