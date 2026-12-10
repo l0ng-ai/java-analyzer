@@ -2385,6 +2385,11 @@ class Main {
 
 /// 选中 `needle` 后取指定的代码操作并应用。
 fn assist_on_selection(source: &str, needle: &str, id: &str) -> Option<String> {
+    assist_on_selection_nth(source, needle, id, 0)
+}
+
+/// 同上，取同一个 id 的第 `nth`（从 0 数）个：提取的"替换全部"变体排在单个之后。
+fn assist_on_selection_nth(source: &str, needle: &str, id: &str, nth: usize) -> Option<String> {
     let fx = fixture(source);
     let start = source.find(needle).expect("fixture 里没有要选中的文本") as u32;
     let range = crate::FileRange {
@@ -2393,8 +2398,24 @@ fn assist_on_selection(source: &str, needle: &str, id: &str) -> Option<String> {
     };
     let found = crate::assists::assists(&fx.db, range)
         .into_iter()
-        .find(|a| a.id == id)?;
+        .filter(|a| a.id == id)
+        .nth(nth)?;
     Some(apply_change(&fx, &found.change).remove(0).1)
+}
+
+/// 选中 `needle` 后同一个 id 的代码操作有几个、带什么标题。
+fn assist_labels_on_selection(source: &str, needle: &str, id: &str) -> Vec<String> {
+    let fx = fixture(source);
+    let start = source.find(needle).expect("fixture 里没有要选中的文本") as u32;
+    let range = crate::FileRange {
+        file_id: fx.file().file_id,
+        range: TextRange::new(start.into(), (start + needle.len() as u32).into()),
+    };
+    crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .filter(|a| a.id == id)
+        .map(|a| a.label)
+        .collect()
 }
 
 #[test]
@@ -2490,6 +2511,88 @@ fn assist_extract_constant() {
         "{text}"
     );
     assert!(assist_on_selection(source, "a * 1024", "extract_constant").is_none());
+}
+
+#[test]
+fn assist_extract_constant_replace_all_occurrences() {
+    let source =
+        "class Main {\n    int f(int a) {\n        return a + 1024 + 1024 * 1024;\n    }\n}\n";
+    let labels = assist_labels_on_selection(source, "1024", "extract_constant");
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert!(
+        labels[1].contains('3') && (labels[1].contains("全部") || labels[1].contains("all")),
+        "替换全部的标题带出现次数: {labels:?}"
+    );
+    let text = assist_on_selection_nth(source, "1024", "extract_constant", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f(int a) {\n        return a + EXTRACTED + EXTRACTED * EXTRACTED;\n    }\n\n    private static final int EXTRACTED = 1024;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_constant_replace_all_skips_shadowed_name() {
+    // 同名的局部变量会遮住常量，替换进去就变成另一个符号了。
+    let source = "class Main {\n    int f() {\n        int EXTRACTED = 1;\n        return EXTRACTED + 1024 + 1024;\n    }\n}\n";
+    assert_eq!(
+        assist_labels_on_selection(source, "1024", "extract_constant").len(),
+        1
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_method_calls() {
+    let source = "class Main {\n    int calc(int x) { return x * 2; }\n    int f(int n) {\n        return calc(n) + calc(n);\n    }\n}\n";
+    let text = assist_on_selection_nth(source, "calc(n)", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int calc(int x) { return x * 2; }\n    int f(int n) {\n        int calc = calc(n);\n        return calc + calc;\n    }\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_respects_resolution() {
+    // 嵌套块里的 `value` 是局部变量，块外的两个 `value` 是字段：只替换解析到同一字段的那些。
+    let source = "class Main {\n    int f() {\n        int result = value;\n        {\n            int value = 1;\n            result += value;\n        }\n        result += value;\n        return result;\n    }\n    int value;\n}\n";
+    let text = assist_on_selection_nth(source, "value", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f() {\n        int extracted = value;\n        int result = extracted;\n        {\n            int value = 1;\n            result += value;\n        }\n        result += extracted;\n        return result;\n    }\n    int value;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_stops_at_writes() {
+    // 字段在两次出现之间被重新赋值：后面那次不能换成第一次提取的值。
+    let source = "class Main {\n    int f() {\n        int result = value + value;\n        value = 2;\n        return result + value;\n    }\n    int value;\n}\n";
+    let text = assist_on_selection_nth(source, "value", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f() {\n        int extracted = value;\n        int result = extracted + extracted;\n        value = 2;\n        return result + value;\n    }\n    int value;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_single_occurrence_has_no_replace_all_variant() {
+    let source = "class Main {\n    int f(int a) {\n        return a * 1024;\n    }\n}\n";
+    assert_eq!(
+        assist_labels_on_selection(source, "1024", "extract_constant").len(),
+        1
+    );
+    assert_eq!(
+        assist_labels_on_selection(source, "a * 1024", "extract_variable").len(),
+        1
+    );
+}
+
+#[test]
+fn assist_extract_field_replace_all_occurrences() {
+    let source = "class Main {\n    int f() {\n        return size() + size();\n    }\n    int size() { return 1; }\n}\n";
+    let text = assist_on_selection_nth(source, "size()", "extract_field", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    private final int size = size();\n\n    int f() {\n        return size + size;\n    }\n    int size() { return 1; }\n}\n"
+    );
 }
 
 #[test]

@@ -29,6 +29,7 @@ mod fields;
 mod fixes;
 mod intentions;
 mod introduce;
+mod occurrences;
 mod quick_fixes;
 mod records;
 mod refactor;
@@ -928,19 +929,31 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let stmt_start = stmt_range.start();
     let indent = ctx.indent_at(stmt_start);
     let expr_text = expr.syntax().text().to_string();
-    let edits = if whole_statement {
-        vec![TextEdit::insert(
-            range.start(),
-            format!("{ty_text} {name} = "),
-        )]
-    } else {
-        vec![
-            TextEdit::insert(
-                stmt_start,
-                format!("{ty_text} {name} = {expr_text};\n{indent}"),
-            ),
-            TextEdit::replace(range, name.as_str()),
-        ]
+    let other_occurrences = occurrences::equivalent_occurrences(ctx, &expr, Some(&stmt));
+    let make_edits = |replace_all: bool| {
+        let mut edits = if whole_statement {
+            vec![TextEdit::insert(
+                range.start(),
+                format!("{ty_text} {name} = "),
+            )]
+        } else {
+            vec![
+                TextEdit::insert(
+                    stmt_start,
+                    format!("{ty_text} {name} = {expr_text};\n{indent}"),
+                ),
+                TextEdit::replace(range, name.as_str()),
+            ]
+        };
+        if replace_all {
+            edits.extend(
+                other_occurrences
+                    .iter()
+                    .map(|range| TextEdit::replace(*range, name.as_str())),
+            );
+        }
+        edits.sort_by_key(|e| e.range.start());
+        edits
     };
     let label = if from_caret {
         base_db::trs!(
@@ -954,8 +967,30 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         "extract_variable",
         label,
         AssistKind::RefactorExtract,
-        edits,
+        make_edits(false),
     ));
+    let count = other_occurrences.len() + 1;
+    if count > 1 {
+        let label = if from_caret {
+            base_db::tr!(
+                "将语句赋值给新的局部变量（替换全部 {} 处）",
+                "Assign statement to new local variable (replace all {} occurrences)",
+                count
+            )
+        } else {
+            base_db::tr!(
+                "提取为局部变量（替换全部 {} 处）",
+                "Extract local variable (replace all {} occurrences)",
+                count
+            )
+        };
+        out.push(ctx.assist(
+            "extract_variable",
+            label,
+            AssistKind::RefactorExtract,
+            make_edits(true),
+        ));
+    }
 }
 
 /// 把 `expr` 提到 `stmt` 之前，它是否仍然恰好在原来的时机求值一次。
