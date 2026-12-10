@@ -252,7 +252,10 @@ pub enum DiagnosticCode {
     DuplicateCondition,
     /// 注解的 `@Target` 不允许用在这种声明上
     AnnotationNotApplicable,
-    /// 注解的使用方式不对：元素名不存在、重复、缺少默认值、值的类型不兼容、单元素简写用错
+    /// 注解的使用方式或声明方式不对：元素名不存在、重复、缺少默认值、值的类型不兼容、
+    /// 单元素简写用错，元素类型 / 形参 / 循环类型 / 默认值 / @Repeatable 容器不合法
+    /// 注解的使用方式或声明方式不对：元素名不存在、重复、缺少默认值、值的类型不兼容、
+    /// 单元素简写用错，元素类型 / 形参 / 循环类型 / 默认值 / @Repeatable 容器不合法
     InvalidAnnotation,
     /// lambda 写在了没有目标类型的位置（运算符的操作数、调用的接收者等）
     MisplacedLambda,
@@ -8212,6 +8215,188 @@ interface I {
             }
         }
         res
+    }
+
+    fn invalid_annotation_diags(text: &str) -> Vec<String> {
+        check(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    fn invalid_annotation_messages(text: &str) -> Vec<String> {
+        check_messages(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, message)| message)
+            .collect()
+    }
+
+    /// #421：注解元素只能是基本类型（不是 void）、String、Class、枚举、注解或它们的一维数组。
+    #[test]
+    fn annotation_element_types() {
+        let diags = invalid_annotation_diags(
+            r#"
+class Box<T> { }
+@interface Ann { }
+enum E { X }
+@interface A1 { Object v(); }
+@interface A2 { Box<String> v(); }
+@interface A3 { Integer v(); }
+@interface A4 { void v(); }
+@interface A5 { int[][] v(); }
+@interface A6 { String[][] v(); }
+@interface A7 { Integer[] v(); }
+@interface A8 { Object[] v(); }
+@interface A9 { Ann[][] v(); }
+@interface Ok1 { int v(); }
+@interface Ok2 { int[] v(); }
+@interface Ok3 { String v(); }
+@interface Ok4 { String[] v(); }
+@interface Ok5 { Class<?> v(); }
+@interface Ok6 { Class v(); }
+@interface Ok7 { Class<String> v(); }
+@interface Ok8 { Class<?>[] v(); }
+@interface Ok9 { E v(); }
+@interface Ok10 { E[] v(); }
+@interface Ok11 { Ann v(); }
+@interface Ok12 { Ann[] v(); }
+@interface Ok13 { boolean v(); }
+@interface Ok14 { char[] v(); }
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                "Object",
+                "Box<String>",
+                "Integer",
+                "void",
+                "int[][]",
+                "String[][]",
+                "Integer[]",
+                "Object[]",
+                "Ann[][]"
+            ]
+        );
+    }
+
+    /// #422：注解元素不能声明形参。
+    #[test]
+    fn annotation_element_parameters() {
+        let diags = invalid_annotation_diags(
+            r#"
+@interface Ann { int value(int x); }
+@interface Ok { int value(); }
+"#,
+        );
+        assert_eq!(diags, ["(int x)"]);
+    }
+
+    /// #423：元素类型不能是注解自己（数组也算），别的注解可以。
+    #[test]
+    fn cyclic_annotation_element_types() {
+        let diags = invalid_annotation_diags(
+            r#"
+@interface Ann { Ann value(); }
+@interface Ann2 { Ann2[] values(); }
+@interface Other { Ann a(); }
+"#,
+        );
+        assert_eq!(diags, ["Ann", "Ann2[]"]);
+    }
+
+    /// #424：默认值必须是常量表达式；方法调用和 null 不是。
+    #[test]
+    fn annotation_default_values() {
+        let diags = invalid_annotation_diags(
+            r#"
+class Const { static final int C = 3; }
+enum E { X }
+@interface A1 { int f(); int value() default f(); }
+@interface A2 { String value() default null; }
+@interface A3 { int value() default 1; }
+@interface A4 { String value() default "x"; }
+@interface A5 { int[] value() default {1, 2}; }
+@interface A6 { int[] value() default 1; }
+@interface A7 { int value() default Const.C; }
+@interface A8 { E value() default E.X; }
+@interface A9 { Class<?> value() default String.class; }
+@interface A10 { int value() default 1 + 2; }
+@interface A11 { int value() default -1; }
+"#,
+        );
+        assert_eq!(diags, ["f()", "null"]);
+    }
+
+    /// #425：同一个声明上重复使用不是 @Repeatable 的注解。
+    #[test]
+    fn repeated_non_repeatable_annotations() {
+        let diags = invalid_annotation_diags(
+            r#"
+@interface A { }
+@A @A class C { }
+@A class D { }
+@interface B { }
+@B @B @B class E { }
+"#,
+        );
+        assert_eq!(diags, ["@A", "@B", "@B"]);
+    }
+
+    /// #426：合法的 @Repeatable 容器和重复使用都不报。
+    #[test]
+    fn valid_repeatable_annotation() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+import java.lang.annotation.Repeatable;
+@Repeatable(AList.class) @interface A { }
+@interface AList { A[] value(); int other() default 1; }
+@A @A @A class C { }
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// #426：容器没有 value()、value() 类型不对、其余元素没有默认值都要报，
+    /// 重复使用这个注解时再多一条“不是合法的可重复注解”。
+    #[test]
+    fn invalid_repeatable_annotation_containers() {
+        let messages = invalid_annotation_messages(
+            r#"
+//- /Main.java
+import java.lang.annotation.Repeatable;
+@Repeatable(NoValue.class) @interface A { }
+@interface NoValue { }
+@Repeatable(AList.class) @interface B { }
+@interface AList { B[] value(); int other(); }
+@B @B class C { }
+@Repeatable(NotAnnotation.class) @interface D { }
+class NotAnnotation { }
+@Repeatable(WrongValue.class) @interface E { }
+@interface WrongValue { int value(); }
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+"#,
+        );
+        assert_eq!(
+            messages,
+            [
+                "NoValue 不是合法的 @Repeatable：没有声明 value 元素方法",
+                "包含注解接口（AList）没有为元素 other() 提供默认值",
+                "注解 B 不是合法的可重复注解",
+                "NotAnnotation 不是合法的 @Repeatable：没有声明 value 元素方法",
+                "包含注解接口（WrongValue）必须声明名为 'value'、类型为 E[] 的元素",
+            ]
+            .map(|m| m.to_owned())
+            .to_vec()
+        );
     }
 
     // 下面几组都是在 JDK 源码上跑全量分析时遇到过的误报，写法取自真实代码。

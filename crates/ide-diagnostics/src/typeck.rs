@@ -22,9 +22,10 @@
 use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_assignable,
-    is_constructor_accessible, is_subtype, lower_modifiers, method_sig, type_param_bounds, BodyId,
-    ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name,
-    PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
+    is_constructor_accessible, is_subtype, lower_modifiers, lower_type_ref, method_sig,
+    type_param_bounds, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult,
+    MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, TypeNs, TypeScope,
+    Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -5612,6 +5613,12 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
             continue;
         }
+        if matches!(
+            node.kind(),
+            SyntaxKind::MODIFIER_LIST | SyntaxKind::ENUM_CONSTANT | SyntaxKind::TYPE_PARAM
+        ) {
+            repeated_annotation_checks(db, sema, file, &node, out);
+        }
         if let Some(field) = ast::FieldDecl::cast(node.clone()) {
             field_modifier_checks(&field, out);
         }
@@ -5622,6 +5629,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
             type_decl_modifier_checks(&decl, out);
             remaining_modifier_checks(&node, out);
+            if let ast::TypeDecl::AnnotationTypeDecl(ann) = &decl {
+                annotation_type_declaration_checks(db, sema, file, ann, out);
+            }
             // 局部类（及其成员类）：class_of_decl 拿不到，按声明节点找
             let is_local = node
                 .ancestors()
@@ -6611,6 +6621,515 @@ fn class_kind_label(kind: ClassKind) -> &'static str {
         ClassKind::Enum => base_db::trs!("枚举", "enum"),
         ClassKind::Record => base_db::trs!("记录", "record"),
         ClassKind::Annotation => base_db::trs!("类", "class"),
+    }
+}
+
+// ===================================================================
+// 注解类型声明（JLS 9.6）
+// ===================================================================
+
+/// 注解类型声明上的规则：
+///
+/// - 元素方法的返回类型只能是基本类型（不是 void）、String、Class、枚举、注解，
+///   或者这些类型的一维数组（#421）；
+/// - 元素方法不能有形参（#422）；
+/// - 元素类型不能循环（#423）；
+/// - 默认值必须是常量表达式（#424）；
+/// - `@Repeatable` 指向的容器注解必须合法（#426）。
+///
+/// 类型解析不出来时一律跳过，宁可漏报也不误报。
+fn annotation_type_declaration_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    ann: &ast::AnnotationTypeDecl,
+    out: &mut Vec<Diagnostic>,
+) {
+    let decl = ast::TypeDecl::AnnotationTypeDecl(ann.clone());
+    let self_class = sema.class_of_decl(file, &decl);
+    let ann_name = decl.name().map(|name| name.text().to_string());
+    let Some(body) = ann
+        .syntax()
+        .children()
+        .find(|node| node.kind() == SyntaxKind::CLASS_BODY)
+    else {
+        return;
+    };
+    for method in body.children().filter_map(ast::MethodDecl::cast) {
+        annotation_element_checks(
+            db,
+            sema,
+            file,
+            &method,
+            self_class,
+            ann_name.as_deref(),
+            out,
+        );
+    }
+    if let Some(class) = self_class {
+        repeatable_declaration_checks(db, sema, file, ann, class, out);
+    }
+}
+
+/// 注解类型里的一个元素方法。
+fn annotation_element_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    method: &ast::MethodDecl,
+    self_class: Option<ClassId>,
+    ann_name: Option<&str>,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 元素不能有形参（JLS 9.6.1）
+    if let Some(params) = method.param_list() {
+        if params.params().next().is_some() {
+            out.push(error(
+                params.syntax().text_range(),
+                DiagnosticCode::InvalidAnnotation,
+                base_db::trs!(
+                    "注解接口声明里的元素不能声明形参",
+                    "elements in annotation interface declarations cannot declare formal parameters"
+                )
+                .to_owned(),
+            ));
+        }
+    }
+    let Some(ret) = method.return_type() else {
+        return;
+    };
+    let mut ty = sema.resolve_type(file, &ret);
+    for _ in 0..method.extra_dims() {
+        ty = Ty::array(ty);
+    }
+    if annotation_element_type_valid(db, &ty) == Some(false) {
+        out.push(error(
+            ret.syntax().text_range(),
+            DiagnosticCode::InvalidAnnotation,
+            base_db::trs!(
+                "注解元素的类型无效",
+                "invalid type for annotation interface element"
+            )
+            .to_owned(),
+        ));
+    }
+    // 元素类型不能是注解自己（数组也算）
+    if let (Some(class), Some(ann_name)) = (self_class, ann_name) {
+        if element_type_mentions(&ty, class) {
+            out.push(error(
+                ret.syntax().text_range(),
+                DiagnosticCode::InvalidAnnotation,
+                base_db::tr!(
+                    "元素 {} 的类型是循环的",
+                    "type of element {} is cyclic",
+                    ann_name
+                ),
+            ));
+        }
+    }
+    if let Some(default) = method.default_value() {
+        annotation_default_checks(&default, out);
+    }
+}
+
+/// 注解元素类型是否合法：`Some(true)` 合法，`Some(false)` 确定不合法，
+/// `None` 拿不准（类型解析不出来）。
+fn annotation_element_type_valid(db: &dyn Db, ty: &Ty) -> Option<bool> {
+    match ty {
+        Ty::Unknown => None,
+        Ty::Primitive(_) => Some(true),
+        Ty::Void | Ty::Null => Some(false),
+        Ty::Class(class, _) => annotation_element_class_valid(db, *class),
+        Ty::Array(inner) => match &**inner {
+            Ty::Array(_) | Ty::Void | Ty::Null => Some(false),
+            inner => annotation_element_type_valid(db, inner),
+        },
+        // 注解不能是泛型的，类型变量 / 通配符 / 交叉类型都不是合法的元素类型
+        Ty::TypeParam(_) | Ty::Wildcard(_) | Ty::Intersection(_) => Some(false),
+    }
+}
+
+fn annotation_element_class_valid(db: &dyn Db, class: ClassId) -> Option<bool> {
+    let data = class_header(db, class)?;
+    // String 和 Class 是仅有的两个例外的普通类（Class 的实参不限）
+    if matches!(
+        data.binary_name.as_str(),
+        "java/lang/String" | "java/lang/Class"
+    ) {
+        return Some(true);
+    }
+    Some(matches!(data.kind, ClassKind::Enum | ClassKind::Annotation))
+}
+
+/// 元素类型是不是（隔着若干层数组）注解 `class` 自己。
+fn element_type_mentions(ty: &Ty, class: ClassId) -> bool {
+    match ty {
+        Ty::Class(found, _) => *found == class,
+        Ty::Array(inner) => element_type_mentions(inner, class),
+        _ => false,
+    }
+}
+
+/// 元素默认值必须是常量表达式：方法调用不是注解值，`null` 不是常量。
+/// 数组、括号、一元 / 二元 / 条件 / 强制转换表达式递归检查；名字、枚举常量、
+/// 类字面量可能是常量，保守放过。
+fn annotation_default_checks(default: &ast::DefaultValue, out: &mut Vec<Diagnostic>) {
+    // `default @A` 的嵌套注解不是 Expr，单独放过
+    let Some(expr) = default.expr() else {
+        return;
+    };
+    annotation_value_checks(&expr, out);
+}
+
+fn annotation_value_checks(expr: &ast::Expr, out: &mut Vec<Diagnostic>) {
+    match expr {
+        ast::Expr::Literal(literal) => {
+            if literal.kind() == Some(SyntaxKind::NULL_KW) {
+                out.push(error(
+                    literal.syntax().text_range(),
+                    DiagnosticCode::InvalidAnnotation,
+                    base_db::trs!(
+                        "元素值必须是常量表达式",
+                        "element value must be a constant expression"
+                    )
+                    .to_owned(),
+                ));
+            }
+        }
+        ast::Expr::MethodCall(call) => {
+            out.push(error(
+                call.syntax().text_range(),
+                DiagnosticCode::InvalidAnnotation,
+                base_db::trs!(
+                    "注解值里不允许表达式",
+                    "expression not allowed as annotation value"
+                )
+                .to_owned(),
+            ));
+        }
+        ast::Expr::ParenExpr(it) => {
+            if let Some(expr) = it.expr() {
+                annotation_value_checks(&expr, out);
+            }
+        }
+        ast::Expr::UnaryExpr(it) => {
+            if let Some(operand) = it.operand() {
+                annotation_value_checks(&operand, out);
+            }
+        }
+        ast::Expr::BinaryExpr(it) => {
+            if let Some(lhs) = it.lhs() {
+                annotation_value_checks(&lhs, out);
+            }
+            if let Some(rhs) = it.rhs() {
+                annotation_value_checks(&rhs, out);
+            }
+        }
+        ast::Expr::ConditionalExpr(it) => {
+            for expr in [it.condition(), it.then_expr(), it.else_expr()]
+                .into_iter()
+                .flatten()
+            {
+                annotation_value_checks(&expr, out);
+            }
+        }
+        ast::Expr::CastExpr(it) => {
+            if let Some(expr) = it.expr() {
+                annotation_value_checks(&expr, out);
+            }
+        }
+        ast::Expr::ArrayInitializer(it) => {
+            for expr in it.exprs() {
+                annotation_value_checks(&expr, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `@Repeatable(Container.class)` 的容器注解检查（JLS 9.6.3）：
+/// 容器必须是注解类型，声明 `value()` 返回被重复注解的数组，其余元素都要有默认值。
+fn repeatable_declaration_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    ann: &ast::AnnotationTypeDecl,
+    class: ClassId,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(list) = ast::TypeDecl::AnnotationTypeDecl(ann.clone()).modifier_list() else {
+        return;
+    };
+    for annotation in list.annotations() {
+        let Some(resolved) = resolve_annotation_class(db, sema, file, &annotation) else {
+            continue;
+        };
+        if &*resolved.binary_name(db) != "java/lang/annotation/Repeatable" {
+            continue;
+        }
+        let Some(container) = repeatable_container(db, sema, file, &annotation) else {
+            continue;
+        };
+        for message in repeatable_container_problems(db, class, container) {
+            out.push(error(
+                annotation.syntax().text_range(),
+                DiagnosticCode::InvalidAnnotation,
+                message,
+            ));
+        }
+    }
+}
+
+/// 同一个声明上重复使用同一个注解（JLS 9.6.3）：不是 `@Repeatable` 的注解只能出现一次；
+/// `@Repeatable` 的容器不合法时，重复使用报 `not a valid repeatable annotation`。
+fn repeated_annotation_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    owner: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let annotations: Vec<ast::Annotation> =
+        owner.children().filter_map(ast::Annotation::cast).collect();
+    if annotations.len() < 2 {
+        return;
+    }
+    let mut groups: FxHashMap<ClassId, Vec<ast::Annotation>> = FxHashMap::default();
+    for annotation in annotations {
+        if let Some(class) = resolve_annotation_class(db, sema, file, &annotation) {
+            groups.entry(class).or_default().push(annotation);
+        }
+    }
+    for (class, uses) in groups {
+        if uses.len() < 2 {
+            continue;
+        }
+        let Some(name) = class_header(db, class).map(|data| data.name.to_string()) else {
+            continue;
+        };
+        match repeatability(db, sema, class) {
+            Repeatability::NotRepeatable => {
+                for extra in &uses[1..] {
+                    out.push(error(
+                        extra.syntax().text_range(),
+                        DiagnosticCode::InvalidAnnotation,
+                        base_db::tr!(
+                            "{} 不是可重复使用的注解接口",
+                            "{} is not a repeatable annotation interface",
+                            name
+                        ),
+                    ));
+                }
+            }
+            Repeatability::Invalid => {
+                out.push(error(
+                    uses[0].syntax().text_range(),
+                    DiagnosticCode::InvalidAnnotation,
+                    base_db::tr!(
+                        "注解 {} 不是合法的可重复注解",
+                        "annotation {} is not a valid repeatable annotation",
+                        name
+                    ),
+                ));
+            }
+            Repeatability::Repeatable | Repeatability::Unknown => {}
+        }
+    }
+}
+
+/// 一个注解类型能否重复使用。
+#[derive(Debug)]
+enum Repeatability {
+    NotRepeatable,
+    Repeatable,
+    /// 写了 `@Repeatable`，但容器注解不合法
+    Invalid,
+    /// 容器信息看不出来（例如来自 class 文件），保守当作可重复
+    Unknown,
+}
+
+fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatability {
+    let Some(data) = class_header(db, class) else {
+        return Repeatability::Unknown;
+    };
+    if data.kind != ClassKind::Annotation || !data.has_annotation("Repeatable") {
+        return Repeatability::NotRepeatable;
+    }
+    // class 文件里只有注解名，拿不到 @Repeatable 的实参
+    if !data.is_source {
+        return Repeatability::Unknown;
+    }
+    let Some((file, annotation)) = repeatable_annotation_of(db, sema, class) else {
+        return Repeatability::NotRepeatable;
+    };
+    let Some(container) = repeatable_container(db, sema, file, &annotation) else {
+        return Repeatability::Unknown;
+    };
+    if repeatable_container_problems(db, class, container).is_empty() {
+        Repeatability::Repeatable
+    } else {
+        Repeatability::Invalid
+    }
+}
+
+/// 注解类型声明上的 `@Repeatable` 注解。
+fn repeatable_annotation_of(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    class: ClassId,
+) -> Option<(SourceFile, ast::Annotation)> {
+    let (file, decl) = annotation_type_decl_of(db, class)?;
+    let list = ast::TypeDecl::AnnotationTypeDecl(decl).modifier_list()?;
+    for annotation in list.annotations() {
+        let Some(resolved) = resolve_annotation_class(db, sema, file, &annotation) else {
+            continue;
+        };
+        if &*resolved.binary_name(db) == "java/lang/annotation/Repeatable" {
+            return Some((file, annotation));
+        }
+    }
+    None
+}
+
+/// 源码里的注解类型声明。
+fn annotation_type_decl_of(
+    db: &dyn Db,
+    class: ClassId,
+) -> Option<(SourceFile, ast::AnnotationTypeDecl)> {
+    let source = Definition::Class(class).source(db)?;
+    let root = base_db::parse(db, source.file).syntax_node();
+    let node = root
+        .descendants()
+        .find(|node| node.text_range() == source.full_range)?;
+    Some((source.file, ast::AnnotationTypeDecl::cast(node)?))
+}
+
+/// `@Repeatable(X.class)` 里的 `X`。
+fn repeatable_container(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    annotation: &ast::Annotation,
+) -> Option<ClassId> {
+    let arg = annotation.arg_list()?.args().next()?;
+    let ast::Expr::ClassLiteral(literal) = arg.value_expr()? else {
+        return None;
+    };
+    // `int.class` 这类基本类型不是注解类型
+    if let Some(ty) = literal.ty() {
+        return match sema.resolve_type(file, &ty) {
+            Ty::Class(class, _) => Some(class),
+            _ => None,
+        };
+    }
+    // `Foo.class` / `a.b.Foo.class` 在表达式位置上是名字（NameExpr / FieldAccess）
+    let segments = class_literal_segments(&literal.expr()?)?;
+    let scope = sema.type_scope(file, literal.syntax());
+    match hir::resolve_type_path(db, &scope, &segments)? {
+        TypeNs::Class(class) => Some(class),
+        TypeNs::TypeParam(_) => None,
+    }
+}
+
+/// `Foo` / `a.b.Foo` 表达式的各段名字。
+fn class_literal_segments(expr: &ast::Expr) -> Option<Vec<syntax::SmolStr>> {
+    match expr {
+        ast::Expr::NameExpr(it) => Some(vec![it.name_ref()?.text()]),
+        ast::Expr::FieldAccess(it) => {
+            let mut segments = class_literal_segments(&it.receiver()?)?;
+            segments.push(it.name_ref()?.text());
+            Some(segments)
+        }
+        _ => None,
+    }
+}
+
+/// 容器注解的问题；空表示合法。和 javac 一样，`value()` 不合法时不再检查其余元素的默认值。
+fn repeatable_container_problems(
+    db: &dyn Db,
+    repeated: ClassId,
+    container: ClassId,
+) -> Vec<String> {
+    let repeated_name = class_header(db, repeated)
+        .map(|data| data.name.to_string())
+        .unwrap_or_default();
+    let Some(container_data) = class_header(db, container) else {
+        return Vec::new();
+    };
+    let container_name = container_data.name.to_string();
+    if container_data.kind != ClassKind::Annotation {
+        return vec![base_db::tr!(
+            "{} 不是合法的 @Repeatable：没有声明 value 元素方法",
+            "{} is not a valid @Repeatable, no value element method declared",
+            container_name
+        )];
+    }
+    if container_data.methods_named("value").next().is_none() {
+        return vec![base_db::tr!(
+            "{} 不是合法的 @Repeatable：没有声明 value 元素方法",
+            "{} is not a valid @Repeatable, no value element method declared",
+            container_name
+        )];
+    }
+    let scope = TypeScope::class(db, container);
+    let has_value = container_data.methods_named("value").any(|(_, method)| {
+        method.params.is_empty()
+            && matches!(
+                lower_type_ref(db, &scope, &method.ret),
+                Ty::Array(inner)
+                    if matches!(&*inner, Ty::Class(class, args) if *class == repeated && args.is_empty())
+            )
+    });
+    if !has_value {
+        return vec![base_db::tr!(
+            "包含注解接口（{}）必须声明名为 'value'、类型为 {}[] 的元素",
+            "containing annotation interface ({}) must declare an element named 'value' of type {}[]",
+            container_name,
+            repeated_name
+        )];
+    }
+    // 其余元素都要有默认值。javac 对同一位置只留最后一条，这里也只报最后一个。
+    if let Some((_, decl)) = annotation_type_decl_of(db, container) {
+        if let Some(body) = decl
+            .syntax()
+            .children()
+            .find(|node| node.kind() == SyntaxKind::CLASS_BODY)
+        {
+            let missing = body
+                .children()
+                .filter_map(ast::MethodDecl::cast)
+                .filter(|method| method.name().is_some_and(|name| name.text() != "value"))
+                .filter(|method| method.default_value().is_none())
+                .last();
+            if let Some(method) = missing {
+                let element = method
+                    .name()
+                    .map(|name| name.text().to_string())
+                    .unwrap_or_default();
+                return vec![base_db::tr!(
+                    "包含注解接口（{}）没有为元素 {}() 提供默认值",
+                    "containing annotation interface ({}) does not have a default value for element {}()",
+                    container_name,
+                    element
+                )];
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// 注解名指向的注解类型。
+fn resolve_annotation_class(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    annotation: &ast::Annotation,
+) -> Option<ClassId> {
+    let name = annotation.name()?;
+    let scope = sema.type_scope(file, annotation.syntax());
+    match hir::resolve_type_path(db, &scope, &name.segments())? {
+        TypeNs::Class(class) => Some(class),
+        TypeNs::TypeParam(_) => None,
     }
 }
 
