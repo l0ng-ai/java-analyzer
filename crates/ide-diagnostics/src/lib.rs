@@ -8683,6 +8683,114 @@ class Main {
         );
     }
 
+    /// 跨包引用包私有的顶层类 / 成员类型，以及不满足访问规则的 protected 成员类型（#308）。
+    /// javac 在 import 行和每次使用处都报错；这里只在使用处报。
+    #[test]
+    fn reports_inaccessible_types_across_packages() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/S.java
+package app.a;
+class S { }
+//- /app/a/A.java
+package app.a;
+public class A { static class N { } }
+//- /app/a/P.java
+package app.a;
+public class P { protected static class M { } }
+//- /app/b/C.java
+package app.b;
+import app.a.S;
+import app.a.A;
+import app.a.P;
+class C extends S { }
+class D { A.N n; P.M m; }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                (
+                    "/app/b/C.java".to_owned(),
+                    DiagnosticCode::InaccessibleMember,
+                    "S".to_owned()
+                ),
+                (
+                    "/app/b/C.java".to_owned(),
+                    DiagnosticCode::InaccessibleMember,
+                    "N".to_owned()
+                ),
+                (
+                    "/app/b/C.java".to_owned(),
+                    DiagnosticCode::InaccessibleMember,
+                    "M".to_owned()
+                ),
+            ],
+            "{errors:#?}"
+        );
+    }
+
+    /// 同包、public 的嵌套类型、在声明类 / 子类里使用的 protected 成员类型都合法。
+    #[test]
+    fn accepts_accessible_types() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/S.java
+package app.a;
+class S { }
+//- /app/a/A.java
+package app.a;
+public class A { public static class N { } }
+//- /app/a/P.java
+package app.a;
+public class P {
+    protected static class M { }
+    protected class I { }
+    M own;
+    class Inner { M m; I i; }
+}
+//- /app/a/Use.java
+package app.a;
+class Use { S s; A.N n; P.M m; P.I i; }
+//- /app/b/Sub.java
+package app.b;
+import app.a.P;
+class Sub extends P {
+    M m;
+    I i;
+    P.M pm;
+    P.I pi;
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 别的类的私有成员类型在类外也访问不到。
+    #[test]
+    fn reports_private_member_type_from_outside() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/A.java
+package app.a;
+public class A { private static class Hidden { } }
+//- /app/b/B.java
+package app.b;
+import app.a.A;
+class B { A.Hidden h; }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [(
+                "/app/b/B.java".to_owned(),
+                DiagnosticCode::InaccessibleMember,
+                "Hidden".to_owned()
+            )],
+            "{errors:#?}"
+        );
+    }
+
     /// 报错文案是双语文案，且和 javac 的 `return outside method` 一致。
     #[test]
     fn return_outside_method_message() {

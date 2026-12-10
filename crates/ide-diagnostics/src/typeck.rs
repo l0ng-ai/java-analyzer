@@ -4444,10 +4444,114 @@ fn mentions_type_param(ty: &Ty) -> bool {
     }
 }
 
+/// 错误信息里类型的所有者：嵌套类型是外层类型（由外到内用 `.` 连接），顶层类是包名。
+fn type_owner_name(db: &dyn Db, class: ClassId) -> String {
+    let mut outers = Vec::new();
+    let mut current = class;
+    while let Some(outer) = hir::outer_class(db, current) {
+        outers.push(outer);
+        current = outer;
+    }
+    if outers.is_empty() {
+        return class
+            .binary_name(db)
+            .rsplit_once('/')
+            .map_or_else(String::new, |(package, _)| package.replace('/', "."));
+    }
+    outers
+        .iter()
+        .rev()
+        .filter_map(|outer| class_header(db, *outer))
+        .map(|data| data.name.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// 类型引用本身的可访问性（JLS 6.6）：跨包引用包私有的顶层类 / 成员类型，或者不满足
+/// 访问规则的 protected / private 成员类型。
+fn type_access(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    class_ty: &ast::ClassType,
+    ty: &Ty,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Ty::Class(class, _) = ty else {
+        return;
+    };
+    let class = *class;
+    let Some(data) = class_header(db, class) else {
+        return;
+    };
+    let visibility = data.flags.visibility();
+    if visibility == Visibility::Public {
+        return;
+    }
+    let Some(name) = class_ty.name_ref() else {
+        return;
+    };
+    let Some(from) = class_at(sema, file, class_ty.syntax()) else {
+        return;
+    };
+    // 无名包里的类型不能被具名包引用：javac 报 cannot find symbol，由 unresolved-type 负责。
+    // 二进制名没有 `/` 就是无名包里的类（顶层类或它的嵌套类）。
+    if !class.binary_name(db).contains('/') && from.binary_name(db).contains('/') {
+        return;
+    }
+    // protected / private 的成员类型由声明它的那个类给出访问规则，而不是成员类型自己
+    let declaring = hir::outer_class(db, class).unwrap_or(class);
+    // 涉及 Lombok 或包名比较不可靠时不报
+    if lombok_involved(db, class)
+        || lombok_involved(db, from)
+        || !package_is_certain(db, declaring, from)
+    {
+        return;
+    }
+    // protected 的判断依赖继承链；链没解析全时不报
+    if visibility == Visibility::Protected
+        && (!hierarchy_is_resolved(db, declaring) || !hierarchy_is_resolved(db, from))
+    {
+        return;
+    }
+    // 类型名不像实例成员那样受接收者规则约束：JLS 6.6.2.1 的接收者规则只针对实例字段 /
+    // 方法，子类里 `P.I` 形式的成员类型引用 javac 也接受。访问处的各层外层类都算。
+    let accessible = enclosing_classes(db, sema, file, class_ty.syntax(), from)
+        .into_iter()
+        .any(|from| is_accessible(db, data.flags, declaring, Some(from)));
+    if accessible {
+        return;
+    }
+    let owner = type_owner_name(db, class);
+    let message = match visibility {
+        Visibility::Private => base_db::tr!(
+            "`{}` 是 `{owner}` 的私有类型，这里不能访问",
+            "`{}` has private access in `{owner}`",
+            name.text()
+        ),
+        Visibility::Package => base_db::tr!(
+            "`{}` 在 `{owner}` 中不是 public 的，不能在包外访问",
+            "`{}` is not public in `{owner}`; cannot be accessed from outside package",
+            name.text()
+        ),
+        Visibility::Protected => base_db::tr!(
+            "`{}` 是 `{owner}` 的 protected 类型，这里不能访问",
+            "`{}` has protected access in `{owner}`",
+            name.text()
+        ),
+        Visibility::Public => return,
+    };
+    out.push(error(
+        name.syntax().text_range(),
+        DiagnosticCode::InaccessibleMember,
+        message,
+    ));
+}
+
 /// `Box<String>`：写明的类型实参是否在类型参数的上界之内。
 ///
 /// 只看实参和（代换后的）上界都是已知的具体类型的情形；通配符、类型变量、继承链解析不全的跳过。
-/// 类型引用上的检查。三项检查共用一次类型解析；明显用不到解析结果的跳过解析。
+/// 类型引用上的检查。几项检查共用一次类型解析。
 fn class_type_checks(
     db: &dyn Db,
     sema: &Semantics<'_>,
@@ -4457,6 +4561,8 @@ fn class_type_checks(
     lombok: bool,
     out: &mut Vec<Diagnostic>,
 ) {
+    let ty = sema.resolve_type(file, &ast::Type::ClassType(class_ty.clone()));
+    type_access(db, sema, file, class_ty, &ty, out);
     let has_args = class_ty
         .type_arg_list()
         .is_some_and(|list| list.args().next().is_some());
@@ -4511,7 +4617,6 @@ fn class_type_checks(
             return;
         }
     }
-    let ty = sema.resolve_type(file, &ast::Type::ClassType(class_ty.clone()));
     if has_args {
         type_arg_shape(db, &ty, class_ty, out);
         type_arg_bounds(db, &ty, class_ty, out);
