@@ -52,6 +52,7 @@ mod nullness;
 mod optionals;
 mod pattern_rules;
 mod pattern_vars;
+mod placement;
 mod probable_bugs;
 mod raw_types;
 mod recursion;
@@ -116,6 +117,10 @@ pub enum DiagnosticCode {
     IllegalLiteral,
     /// 语法树接受、javac 拒绝的声明写法：没有返回类型的方法、参数表的写法、缺少方法体等
     InvalidDeclaration,
+    /// 声明放在 javac 不接受的位置：if 分支、循环体里的声明，局部注解类型，接口里的初始化块
+    NotAllowedHere,
+    /// 数组创建或数组初始化器的写法不对
+    InvalidArrayCreation,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -283,6 +288,8 @@ impl DiagnosticCode {
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
             DiagnosticCode::IllegalLiteral => "illegal-literal",
             DiagnosticCode::InvalidDeclaration => "invalid-declaration",
+            DiagnosticCode::NotAllowedHere => "not-allowed-here",
+            DiagnosticCode::InvalidArrayCreation => "invalid-array-creation",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalVar => "illegal-var",
@@ -1901,8 +1908,12 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("literals::literal_diagnostics", || {
         literals::literal_diagnostics(view, &mut groups.typeck)
+    });
     timing::timed("declaration_syntax::declaration_diagnostics", || {
         declaration_syntax::declaration_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("placement::placement_diagnostics", || {
+        placement::placement_diagnostics(view, &mut groups.typeck)
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
