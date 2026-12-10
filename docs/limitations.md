@@ -7,8 +7,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   every type involved is known, never through raw types, `var`, implicitly typed lambda parameters
   without a target, members inherited through a raw supertype or unsolved inference variables.
   `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters, generic
-  array creation and varargs declarations. Module visibility is checked only for imports in main
-  sources of modules with a `module-info.java`, not against automatic modules. Blank `final`
+  array creation and varargs declarations. Module visibility is checked for imports (including
+  `import module`) and type references in main sources of modules with a `module-info.java`, not
+  against automatic modules; a method reference's target interface is not checked, only a
+  lambda's. Blank `final`
   fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
   `extends`, an interface in a class's `extends`, extending an enum or a final class), but
