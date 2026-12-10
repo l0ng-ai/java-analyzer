@@ -653,6 +653,17 @@ pub(crate) struct DefiniteAssignment<'a> {
     pub(crate) bad_reads: Vec<TextRange>,
     /// 还没走到目标语句的 `break 标签`：(标签, 跳转时是否已赋值)
     pub(crate) labeled_breaks: Vec<(SmolStr, bool)>,
+    /// 还没走到目标循环 / switch 的普通 `break` / `continue`，每层一个栈帧
+    pub(crate) jumps: Vec<JumpState>,
+}
+
+/// 一层循环 / switch 收集到的普通跳转：(跳转时是否已赋值)。
+#[derive(Default)]
+pub(crate) struct JumpState {
+    /// 这一层是不是循环：`continue` 只跳到最近的循环，`switch` 只接 `break`
+    is_loop: bool,
+    breaks: Vec<bool>,
+    continues: Vec<bool>,
 }
 
 impl DefiniteAssignment<'_> {
@@ -861,9 +872,12 @@ impl DefiniteAssignment<'_> {
             return;
         }
         let before = self.assigned;
+        // switch 自己的 `break` 不影响外层循环的退出状态
+        self.push_jumps(false);
         for child in node.children() {
             self.expr(&child);
         }
+        self.pop_jumps();
         // 每个分支都以跳转结束的 switch 之后的代码不可达，按"已赋值"处理
         self.assigned = before || switch_cannot_complete(node);
     }
@@ -875,6 +889,32 @@ impl DefiniteAssignment<'_> {
             self.expr(&node);
         }
         std::mem::replace(&mut self.assigned, entry)
+    }
+
+    fn push_jumps(&mut self, is_loop: bool) {
+        self.jumps.push(JumpState {
+            is_loop,
+            ..JumpState::default()
+        });
+    }
+
+    fn pop_jumps(&mut self) -> JumpState {
+        self.jumps.pop().unwrap_or_default()
+    }
+
+    /// 所有跳转路径都确定已赋值才算已赋值；没有跳转时真空成立。
+    fn all_assigned(states: &[bool]) -> bool {
+        states.iter().all(|assigned| *assigned)
+    }
+
+    /// 跳转是否途经带 `finally` 的 `try`：`finally` 里的赋值也算数，这里不建模，按已赋
+    /// 值处理。
+    fn through_finally(node: &SyntaxNode) -> bool {
+        node.ancestors().any(|a| {
+            ast::TryStmt::cast(a)
+                .and_then(|t| t.finally_clause())
+                .is_some_and(|f| !f.syntax().text_range().contains_range(node.text_range()))
+        })
     }
 
     fn stmt(&mut self, node: &SyntaxNode) {
@@ -893,17 +933,32 @@ impl DefiniteAssignment<'_> {
                 for child in node.children() {
                     self.expr(&child);
                 }
-                if let Some(label) = ast::BreakStmt::cast(node.clone()).and_then(|b| b.label()) {
-                    // 途经 finally 时 finally 里的赋值也算数，这里不建模，按已赋值处理
-                    let through_finally = node.ancestors().any(|a| {
-                        ast::TryStmt::cast(a)
-                            .and_then(|t| t.finally_clause())
-                            .is_some_and(|f| {
-                                !f.syntax().text_range().contains_range(node.text_range())
-                            })
-                    });
-                    self.labeled_breaks
-                        .push((label.text(), self.assigned || through_finally));
+                let assigned = self.assigned || Self::through_finally(node);
+                match node.kind() {
+                    SyntaxKind::BREAK_STMT => {
+                        match ast::BreakStmt::cast(node.clone()).and_then(|b| b.label()) {
+                            Some(label) => self.labeled_breaks.push((label.text(), assigned)),
+                            None => {
+                                if let Some(frame) = self.jumps.last_mut() {
+                                    frame.breaks.push(assigned);
+                                }
+                            }
+                        }
+                    }
+                    SyntaxKind::CONTINUE_STMT => {
+                        // `continue 标签` 的目标在标签里侧的循环，跨着语句结构，这里不建模
+                        if ast::ContinueStmt::cast(node.clone())
+                            .and_then(|c| c.label())
+                            .is_none()
+                        {
+                            if let Some(frame) =
+                                self.jumps.iter_mut().rev().find(|frame| frame.is_loop)
+                            {
+                                frame.continues.push(assigned);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 self.assigned = true;
             }
@@ -945,28 +1000,39 @@ impl DefiniteAssignment<'_> {
                 let Some(while_stmt) = ast::WhileStmt::cast(node.clone()) else {
                     return;
                 };
-                let endless = is_constant_true(while_stmt.condition(), self.bool_constants);
                 let (when_true, when_false) = match while_stmt.condition() {
                     Some(condition) => self.condition(condition.syntax()),
                     None => (self.assigned, self.assigned),
                 };
+                self.push_jumps(true);
                 self.branch(while_stmt.body().map(|s| s.syntax().clone()), when_true);
-                // 条件为假时循环体一次都不执行；`while (true)` 只能经 break 离开
-                self.assigned = when_false || endless;
+                let jumps = self.pop_jumps();
+                // 条件为假时循环体一次都不执行；`while (true)` 只能经 break 离开，
+                // 此时条件为假的路径不可达（真空成立）。经 break 离开的路径也要已赋值。
+                let endless = is_constant_true(while_stmt.condition(), self.bool_constants);
+                self.assigned = (endless || when_false) && Self::all_assigned(&jumps.breaks);
             }
             SyntaxKind::DO_WHILE_STMT => {
                 let Some(do_while) = ast::DoWhileStmt::cast(node.clone()) else {
                     return;
                 };
-                if let Some(body) = do_while.body() {
-                    self.expr(body.syntax());
-                }
+                self.push_jumps(true);
+                let body_end = match do_while.body() {
+                    Some(body) => {
+                        self.expr(body.syntax());
+                        self.assigned
+                    }
+                    None => self.assigned,
+                };
+                let jumps = self.pop_jumps();
+                // `continue` 跳到条件：正常结束和 continue 的路径都确定已赋值才轮到条件求值
+                self.assigned = body_end && Self::all_assigned(&jumps.continues);
                 let when_false = match do_while.condition() {
                     Some(condition) => self.condition(condition.syntax()).1,
                     None => self.assigned,
                 };
-                // 循环在条件为假时结束
-                self.assigned = when_false;
+                // 循环在条件为假时结束，或者经 break 离开
+                self.assigned = when_false && Self::all_assigned(&jumps.breaks);
             }
             SyntaxKind::FOR_STMT => {
                 let Some(for_stmt) = ast::ForStmt::cast(node.clone()) else {
@@ -975,18 +1041,21 @@ impl DefiniteAssignment<'_> {
                 if let Some(init) = for_stmt.init() {
                     self.expr(init.syntax());
                 }
-                let endless = match for_stmt.condition() {
-                    None => true,
-                    condition => is_constant_true(condition, self.bool_constants),
-                };
                 let (when_true, when_false) = match for_stmt.condition() {
                     Some(condition) => self.condition(condition.syntax()),
                     None => (self.assigned, self.assigned),
                 };
+                self.push_jumps(true);
                 let after_body =
                     self.branch(for_stmt.body().map(|s| s.syntax().clone()), when_true);
                 self.branch(for_stmt.update().map(|u| u.syntax().clone()), after_body);
-                self.assigned = when_false || endless;
+                let jumps = self.pop_jumps();
+                // 没有条件或条件恒为真时只能经 break 离开
+                let endless = match for_stmt.condition() {
+                    None => true,
+                    condition => is_constant_true(condition, self.bool_constants),
+                };
+                self.assigned = (endless || when_false) && Self::all_assigned(&jumps.breaks);
             }
             SyntaxKind::FOREACH_STMT => {
                 // 最后一个子语句是循环体，之前的是变量声明和被遍历的表达式
@@ -1000,7 +1069,11 @@ impl DefiniteAssignment<'_> {
                     }
                 }
                 let entry = self.assigned;
+                self.push_jumps(true);
                 self.branch(body, entry);
+                let jumps = self.pop_jumps();
+                // 可能一次都不迭代（正常退出），break 出来的路径也要已赋值
+                self.assigned = entry && Self::all_assigned(&jumps.breaks);
             }
             SyntaxKind::LABELED_STMT => {
                 let label = ast::LabeledStmt::cast(node.clone())
@@ -1231,6 +1304,7 @@ fn uninitialized_reads(
             reportable: None,
             bad_reads: Vec::new(),
             labeled_breaks: Vec::new(),
+            jumps: Vec::new(),
         };
         // 同一条声明里靠后的声明符（`int a, b = a;`）
         for later in decl

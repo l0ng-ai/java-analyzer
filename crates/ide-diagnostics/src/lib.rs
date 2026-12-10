@@ -4697,6 +4697,133 @@ class Main {
         );
     }
 
+    /// 循环经普通 `break` 离开时，break 路径上的赋值状态也要参与循环之后的合并（#287）。
+    #[test]
+    fn loop_break_paths_keep_definite_assignment() {
+        let diags = check(
+            r#"
+class Main {
+    static boolean flag = true;
+    static int n;
+
+    void whileTrue() {
+        int x;
+        while (true) { if (flag) break; x = 1; }
+        int y = x;
+    }
+
+    void doWhileTrue() {
+        int x;
+        do { if (flag) break; x = 1; } while (true);
+        int y = x;
+    }
+
+    void forEver() {
+        int x;
+        for (;;) { if (flag) break; x = 1; }
+        int y = x;
+    }
+
+    void whileFlag() {
+        int x;
+        while (flag) { x = 1; break; }
+        int y = x;
+    }
+
+    void doContinue() {
+        int x;
+        do { if (flag) continue; x = 1; } while (flag);
+        int y = x;
+    }
+
+    void doContinueInSwitch() {
+        int x;
+        do {
+            switch (n) {
+                case 1: continue;
+                default: break;
+            }
+            x = 1;
+        } while (flag);
+        int y = x;
+    }
+
+    void clean() {
+        int a;
+        while (true) { a = 1; break; }
+        int b = a;
+        int c;
+        lbl: while (true) { c = 1; if (flag) break lbl; }
+        int d = c;
+        int e;
+        do { e = 1; if (flag) continue; } while (flag);
+        int f = e;
+        int g;
+        while (true) {
+            switch (n) { case 1: break; default: break; }
+            g = 1;
+            break;
+        }
+        int h = g;
+    }
+}
+"#,
+        );
+        let uninit: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // while / do-while / for / while(flag) / do-while 的 continue（含 switch 里的）各一处；其余都干净
+        assert_eq!(uninit, ["x", "x", "x", "x", "x", "x"], "{diags:?}");
+    }
+
+    /// blank final：break 路径没赋值时构造器仍算没初始化；有一条 break 路径赋值过时，
+    /// 循环之后的再次赋值是重复赋值（#287）。
+    #[test]
+    fn blank_finals_through_loop_breaks() {
+        let diags = check(
+            r#"
+class Main {
+    static class Ctor {
+        final int f;
+        Ctor(boolean c) { while (true) { if (c) break; f = 1; break; } }
+    }
+
+    static class CleanCtor {
+        final int f;
+        CleanCtor(boolean c) { while (true) { f = 1; break; } }
+    }
+
+    static class TwiceCtor {
+        final int f;
+        TwiceCtor(boolean c) { while (true) { if (c) { f = 1; break; } break; } f = 2; }
+    }
+
+    void localTwice(boolean c) {
+        final int f;
+        while (true) { if (c) { f = 1; break; } break; }
+        f = 2;
+    }
+}
+"#,
+        );
+        let uninit_fields: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 只有 Ctor：break 路径跳过了 `f = 1`
+        assert_eq!(uninit_fields.len(), 1, "{diags:?}");
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // TwiceCtor 和 localTwice 的第二条路径上的 `f = 2`
+        assert_eq!(assigns, ["f", "f"], "{diags:?}");
+    }
+
     /// 断言可以被禁用，条件和消息里的赋值不能让局部变量在之后算作已赋值（#290）。
     /// 断言里的读取照常报，并且和 javac 一样，条件里报过之后后面的读取还会再报。
     #[test]
