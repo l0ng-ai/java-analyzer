@@ -13083,6 +13083,259 @@ class Main {
         );
     }
 
+    /// 表达式后面紧跟 `/*@名字*/` 时记录它的类型。
+    fn marked_types(text: &str) -> FxHashMap<String, String> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        let source = file.text(&fx.db);
+        let mut result = FxHashMap::default();
+        for expr in root.descendants().filter_map(ast::Expr::cast) {
+            let end = usize::from(expr.syntax().text_range().end());
+            let Some(rest) = source[end..].strip_prefix("/*@") else {
+                continue;
+            };
+            let Some(close) = rest.find("*/") else {
+                continue;
+            };
+            let ty = sema
+                .type_of_expr(file, &expr)
+                .map(|ty| ty.display(&fx.db))
+                .unwrap_or_else(|| "?".to_owned());
+            result.insert(rest[..close].to_owned(), ty);
+        }
+        result
+    }
+
+    /// 每个实例创建表达式选中的构造器（所在类，下标）和表达式的类型。
+    fn new_call_info(text: &str) -> Vec<(String, Option<u32>, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        let mut result = Vec::new();
+        for new in root.descendants().filter_map(ast::NewExpr::cast) {
+            let Some(args) = new.arg_list() else {
+                continue;
+            };
+            let Some(body) = sema.body_of(file, new.syntax()) else {
+                continue;
+            };
+            let inference = sema.infer(body);
+            let chosen = inference
+                .call_info(args.syntax().text_range())
+                .and_then(|info| info.chosen);
+            let ty = inference
+                .type_of(new.syntax().text_range())
+                .map(|ty| ty.display(&fx.db))
+                .unwrap_or_default();
+            result.push((
+                chosen.map_or_else(String::new, |m| m.class.binary_name(&fx.db).to_string()),
+                chosen.map(|m| m.idx),
+                ty,
+            ));
+        }
+        result
+    }
+
+    /// #473：`Outer<String>.Inner` 的成员用外层类的类型实参代换，创建表达式的类型也带上它们。
+    #[test]
+    fn inner_class_of_generic_outer_substitutes_outer_args() {
+        let text = r#"
+class Main {
+    void m() {
+        OuterQ<String> o = new OuterQ<>();
+        OuterQ<String>.Inner i = o.new Inner();
+        String a = i.get()/*@get*/;
+        String b = i.v/*@field*/;
+        OuterQ<String>.Inner c = o.new Inner()/*@create*/;
+        String d = new OuterQ<String>().new Inner().get()/*@chain*/;
+        OuterQ<String>.Inner e = o.new Inner<>()/*@diamond*/;
+    }
+}
+
+class OuterQ<T> {
+    class Inner { T v; T get() { return null; } }
+}
+"#;
+        let types = marked_types(text);
+        assert_eq!(types["get"], "String");
+        assert_eq!(types["field"], "String");
+        assert_eq!(types["create"], "OuterQ<String>.Inner");
+        assert_eq!(types["chain"], "String");
+        assert_eq!(types["diamond"], "OuterQ<String>.Inner");
+        let errors: Vec<_> = check(text)
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::UnresolvedField
+                        | DiagnosticCode::UnresolvedMethod
+                )
+            })
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// #473：自己的类型实参在前、外层类的在后；继承来的成员也要代换。
+    #[test]
+    fn inner_class_args_mix_own_and_outer() {
+        let text = r#"
+class Main {
+    void m() {
+        OuterQ<String> o = new OuterQ<>();
+        OuterQ<String>.Inner<Integer> i = o.new Inner<Integer>();
+        String a = i.getT()/*@t*/;
+        Integer b = i.getU()/*@u*/;
+        OuterQ<String>.Child c = o.new Child();
+        String d = c.inherited()/*@inherited*/;
+        String e = c.inheritedField/*@inheritedField*/;
+        OuterQ<String>.Inner<String> f = o.new Inner<>()/*@diamond*/;
+    }
+}
+
+class Base<T> {
+    T inherited() { return null; }
+    T inheritedField;
+}
+
+class OuterQ<T> {
+    class Inner<U> { T getT() { return null; } U getU() { return null; } }
+    class Child extends Base<T> {}
+}
+"#;
+        let types = marked_types(text);
+        assert_eq!(types["t"], "String");
+        assert_eq!(types["u"], "Integer");
+        assert_eq!(types["inherited"], "String");
+        assert_eq!(types["inheritedField"], "String");
+        assert_eq!(types["diamond"], "OuterQ<String>.Inner<String>");
+    }
+
+    /// #473：构造器形参里的外层类型参数也要代换。
+    #[test]
+    fn inner_constructor_params_use_outer_args() {
+        let text = r#"
+class Main {
+    void m(OuterQ<String> o) {
+        new OuterQ<String>().new Inner("x");
+        new OuterQ<String>().new Inner(1);
+    }
+}
+
+class OuterQ<T> {
+    class Inner { Inner(T t) {} }
+}
+"#;
+        let diags = check(text);
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // `new Inner("x")` 接受；`new Inner(1)` 的 `T` 是 `String`，不适用
+        assert_eq!(mismatches, ["Inner"], "{diags:?}");
+    }
+
+    /// #474：`new C<Explicit>(..)` 按实例化后的类的构造器决议，不认成类型实参的类。
+    #[test]
+    fn explicit_new_type_args_choose_the_constructor() {
+        let calls = new_call_info(
+            r#"
+class Two<T> {
+    <X> Two(X x) {}
+    Two(String s) {}
+}
+
+class Main {
+    void m() {
+        Two<String> a = new Two<String>("a");
+        Two<String> b = new Two<>("a");
+    }
+}
+"#,
+        );
+        // 两个都是 `Two(String)`（下标 1），类型都是 `Two<String>`
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        for (class, idx, ty) in &calls {
+            assert_eq!(class, "Two");
+            assert_eq!(*idx, Some(1));
+            assert_eq!(ty, "Two<String>");
+        }
+    }
+
+    /// #475：`? super X` 上的读是捕获变量（上界 Object、下界 X），不是通配符本身。
+    #[test]
+    fn lower_bounded_wildcard_reads_are_captures() {
+        let text = r#"
+import java.util.*;
+import java.util.function.Supplier;
+
+class Main {
+    void m(
+        List<? super Integer> sink,
+        Iterator<? super Integer> it,
+        Optional<? super Integer> opt,
+        Supplier<? super Integer> sup,
+        List<? extends Number> nums,
+        List<List<? extends Number>> nested
+    ) {
+        Object a = sink.get(0)/*@sinkGet*/;
+        Object b = it.next()/*@iterNext*/;
+        Object c = opt.get()/*@optGet*/;
+        Object d = sup.get()/*@supGet*/;
+        Number e = nums.get(0)/*@extends*/;
+        Number f = nested.get(0).get(0)/*@nested*/;
+    }
+}
+"#;
+        let types = marked_types(text);
+        for marker in ["sinkGet", "iterNext", "optGet", "supGet"] {
+            // 捕获变量按它的界显示：上界 Object、下界 Integer
+            assert_eq!(types[marker], "? super Integer", "{marker}");
+        }
+        // 上界有界的通配符捕获后上界就是那个界，赋给它是安全的
+        assert_eq!(types["extends"], "? extends Number");
+        assert_eq!(types["nested"], "? extends Number");
+    }
+
+    /// #475：捕获变量能赋给 Object，不能赋给下界以外的具体类型。
+    #[test]
+    fn lower_bounded_wildcard_reads_check_the_capture() {
+        let diags = check(
+            r#"
+import java.util.*;
+
+class Main {
+    static <T> void takeT(T t) {}
+    void m(List<? super Integer> sink, List<? extends Integer> source) {
+        Object a = sink.get(0);
+        sink.add(1);
+        sink.addAll(null);
+        takeT(sink.get(0));
+        Integer b = sink.get(0);
+        Number c = sink.get(0);
+        String d = sink.get(0);
+        Integer e = source.get(0);
+        System.out.println(a + "" + b + c + d + e);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["sink.get(0)", "sink.get(0)", "sink.get(0)"],
+            "{diags:?}"
+        );
+    }
+
     /// 内层调用没有适用的候选（这里是因为 `of(t)` 推出的 `JList<TVar>` 没按形参调整）时，
     /// 选中的方法只是退路，它的结果类型不能拿来排除外层调用的候选。
     #[test]
