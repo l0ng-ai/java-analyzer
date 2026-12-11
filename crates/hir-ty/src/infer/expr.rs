@@ -263,8 +263,9 @@ struct VariableArity<'a> {
     explicit_type_args: &'a [Ty],
     /// 目标函数类型带通配符（`Sam<?, R>`）：函数类型的形参是近似出来的，不可靠
     wildcard_target: bool,
-    /// 只有这些候选参与可变参数阶段（构造器引用用来排除访问不到的构造器）
-    accessible: &'a dyn Fn(&MethodCandidate) -> bool,
+    /// 候选能不能参与可变参数阶段：`Some(false)` 排除（构造器引用里访问不到的构造器），
+    /// `None` 说不准（包外的 protected 构造器），这时保留原来的选择
+    access: &'a dyn Fn(&MethodCandidate) -> Option<bool>,
 }
 
 /// 方法引用的可变参数阶段（JLS 15.12.2.4）：前两个阶段都找不到适用的候选时，把 `T...` 展开成
@@ -286,11 +287,17 @@ fn variable_arity_target<'a>(
     if variable_arity.wildcard_target {
         return None;
     }
+    let mut access = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        access.push((variable_arity.access)(candidate)?);
+    }
     let determinate = |ty: &Ty| !ty.contains_unknown() && !mentions_type_param(ty);
     // （候选，展开后的形参，可变参数的元素类型）
     let expanded: Vec<(&MethodCandidate, Vec<Ty>, Ty)> = candidates
         .iter()
-        .filter(|c| method_sig(db, c.id).varargs && (variable_arity.accessible)(c))
+        .zip(access)
+        .filter(|(c, accessible)| *accessible && method_sig(db, c.id).varargs)
+        .map(|(c, _)| c)
         .filter_map(|c| {
             let n = params.len().checked_sub(usize::from(takes_receiver(c)))?;
             let mut formals = c.param_tys(db);
@@ -5872,11 +5879,12 @@ impl InferCtx<'_> {
             // `Foo::new`：按函数类型的形参选构造器，记在整个方法引用上（跳转、悬停用）
             if let Ty::Class(class, _) = &receiver {
                 let candidates = constructors(db, *class, &crate::ty::Subst::empty());
-                // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器
+                // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
+                // 包外的 protected 构造器在匿名类里 javac 也会选，说不准
                 let from_classes = self.access_sites();
-                let accessible = |candidate: &MethodCandidate| {
+                let access = |candidate: &MethodCandidate| {
                     let flags = method_flags(self, candidate.id);
-                    from_classes.iter().any(|from| {
+                    let accessible = from_classes.iter().any(|from| {
                         crate::members::is_constructor_accessible(
                             db,
                             flags,
@@ -5884,7 +5892,9 @@ impl InferCtx<'_> {
                             *from,
                             false,
                         )
-                    })
+                    });
+                    (accessible || flags.visibility() != hir_def::Visibility::Protected)
+                        .then_some(accessible)
                 };
                 let choice = method_ref_target(
                     db,
@@ -5895,7 +5905,7 @@ impl InferCtx<'_> {
                     VariableArity {
                         explicit_type_args: &explicit_type_args,
                         wildcard_target,
-                        accessible: &accessible,
+                        access: &access,
                     },
                 );
                 if let Some(chosen) = choice.chosen {
@@ -6019,7 +6029,7 @@ impl InferCtx<'_> {
             VariableArity {
                 explicit_type_args: &explicit_type_args,
                 wildcard_target,
-                accessible: &|_| true,
+                access: &|_| Some(true),
             },
         );
         // 歧义只在接收者类型完全确定时下结论
