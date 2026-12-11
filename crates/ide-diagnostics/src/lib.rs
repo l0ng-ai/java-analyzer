@@ -1099,8 +1099,9 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// Lombok 的 javac7 onX 写法：构造器注解的 `onConstructor`，Getter/Setter/With/Wither/WithBy
-/// 的 `onMethod`，以及 Setter/With/Wither/EqualsAndHashCode 的 `onParam`。
+/// Lombok 的 javac7/8 onX 写法：构造器注解的 `onConstructor`/`onConstructor_`，
+/// Getter/Setter/With/Wither/WithBy 的 `onMethod`/`onMethod_`，以及
+/// Setter/With/Wither/EqualsAndHashCode 的 `onParam`/`onParam_`。
 /// Lombok 在 javac 解析注解类型前移除 `@__` 包装，因此 `__` 无需解析。
 fn is_lombok_onx_placeholder(db: &dyn Db, scope: &hir::TypeScope, node: &SyntaxNode) -> bool {
     let Some(arg) = node.parent().and_then(ast::AnnotationArg::cast) else {
@@ -1124,20 +1125,7 @@ fn is_lombok_onx_placeholder(db: &dyn Db, scope: &hir::TypeScope, node: &SyntaxN
     else {
         return false;
     };
-    matches!(
-        (class.binary_name(db).as_str(), key.text().as_str()),
-        (
-            "lombok/RequiredArgsConstructor"
-                | "lombok/AllArgsConstructor"
-                | "lombok/NoArgsConstructor",
-            "onConstructor"
-        ) | ("lombok/Getter" | "lombok/experimental/WithBy", "onMethod")
-            | (
-                "lombok/Setter" | "lombok/With" | "lombok/experimental/Wither",
-                "onMethod" | "onParam"
-            )
-            | ("lombok/EqualsAndHashCode", "onParam")
-    )
+    hir::lombok_onx_element(&class.binary_name(db), key.text().as_str()).is_some()
 }
 
 /// 节点在没有登记成类的匿名类（菱形 `new T<>() { ... }`、`outer.new Inner() { ... }`）
@@ -5367,6 +5355,71 @@ class C {}
 "#,
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn lombok_onx_underscore_annotations_are_accepted() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {
+    AnyAnnotation[] onConstructor() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {
+    AnyAnnotation[] onMethod() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Setter.java
+package lombok;
+public @interface Setter {
+    AnyAnnotation[] onMethod() default {};
+    AnyAnnotation[] onParam() default {};
+    @interface AnyAnnotation {}
+}
+//- /app/Main.java
+package app;
+import lombok.*;
+
+@interface Lazy {}
+@interface Inject {}
+
+@RequiredArgsConstructor(onConstructor_ = @Lazy)
+class ValidSingle {
+    @Getter(onMethod_ = {@Lazy, @Deprecated})
+    @Setter(onMethod_ = @Inject, onParam_ = @Lazy)
+    private String field;
+
+    @RequiredArgsConstructor(onConstructor = @__(@Lazy))
+    static class ValidJava7 {}
+}
+
+@RequiredArgsConstructor(onConstructor_ = "bad")
+class InvalidString {}
+
+@RequiredArgsConstructor(onConstructor = @Lazy)
+class MissingUnderscore {}
+
+@RequiredArgsConstructor(onMethod_ = @Lazy)
+class WrongElement {}
+
+@RequiredArgsConstructor(onConstructor = @__(@Lazy), onConstructor_ = @Lazy)
+class DuplicateOnx {}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            ["\"bad\"", "@Lazy", "onMethod_", "onConstructor_"],
+            "{errors:?}"
+        );
     }
 
     #[test]

@@ -3533,6 +3533,60 @@ fn goto_definition_in_annotation_values() {
     }
 }
 
+#[test]
+fn goto_definition_in_lombok_onx_annotation_arg() {
+    let cases = [
+        (
+            "@RequiredArgsConstructor(onConstru$0ctor_ = @Lazy) class Main {}",
+            "onConstructor",
+        ),
+        (
+            "class Main { @Getter(onMeth$0od_ = @Lazy) int x; }",
+            "onMethod",
+        ),
+        (
+            "class Main { @Setter(onPar$0am_ = @Lazy) int x; }",
+            "onParam",
+        ),
+    ];
+    for (usage, expected) in cases {
+        let fx = fixture(&format!(
+            r#"
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {{
+    AnyAnnotation[] onConstructor() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {{
+    AnyAnnotation[] onMethod() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /lombok/Setter.java
+package lombok;
+public @interface Setter {{
+    AnyAnnotation[] onMethod() default {{}};
+    AnyAnnotation[] onParam() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /app/Lazy.java
+package app;
+public @interface Lazy {{}}
+//- /app/Main.java
+package app;
+import lombok.*;
+{usage}
+"#
+        ));
+        let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+        let nav = &result.info[0];
+        assert_eq!(slice(&fx, &nav.file, nav.focus_range), expected, "{usage}");
+        assert_eq!(nav.kind, SymbolKind::Method, "{usage}");
+    }
+}
+
 /// 光标处调用跳到的方法 / 构造器声明的开头。
 fn constructor_target(text: &str) -> String {
     let fx = fixture(text);

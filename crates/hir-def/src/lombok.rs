@@ -28,6 +28,37 @@ use crate::data::{
     PrimitiveType, TypeParamData, TypeRef, Visibility, WildcardBound,
 };
 
+/// Lombok 的 `onX` / `onX_` 参数名映射到字节码里实际的注解元素名（去掉 Java 8+ 的尾随 `_`）。
+///
+/// 构造器注解对应 `onConstructor`，Getter/Setter/With/Wither/WithBy 对应 `onMethod`，
+/// Setter/With/Wither/EqualsAndHashCode 对应 `onParam`。
+pub fn lombok_onx_element(class_binary_name: &str, name: &str) -> Option<&'static str> {
+    match (class_binary_name, name.strip_suffix('_').unwrap_or(name)) {
+        (
+            "lombok/RequiredArgsConstructor"
+            | "lombok/AllArgsConstructor"
+            | "lombok/NoArgsConstructor",
+            "onConstructor",
+        ) => Some("onConstructor"),
+        (
+            "lombok/Getter"
+            | "lombok/Setter"
+            | "lombok/With"
+            | "lombok/experimental/WithBy"
+            | "lombok/experimental/Wither",
+            "onMethod",
+        ) => Some("onMethod"),
+        (
+            "lombok/Setter"
+            | "lombok/With"
+            | "lombok/experimental/Wither"
+            | "lombok/EqualsAndHashCode",
+            "onParam",
+        ) => Some("onParam"),
+        _ => None,
+    }
+}
+
 fn simple(annotation: &str) -> &str {
     annotation
         .rsplit(['.', '/', '$'])
