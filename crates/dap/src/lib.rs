@@ -13,6 +13,7 @@ mod breakpoints;
 mod completions;
 mod eval;
 mod evaluator;
+mod hibernate;
 mod hotswap;
 pub mod jdwp;
 mod launch;

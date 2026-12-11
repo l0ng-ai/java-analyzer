@@ -66,6 +66,8 @@ pub(crate) enum VarRef {
         entries: bool,
         start: i64,
     },
+    /// Hibernate 还没加载的集合或代理（lazy 变量）：要值时加载，值是对象本身
+    Load(u64),
     /// `Map` 的一个条目：子节点是 `key` 和 `value`
     Entry {
         key: jdwp::Value,

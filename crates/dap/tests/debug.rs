@@ -707,6 +707,294 @@ fn collections_expand_to_their_elements() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// 模仿 Hibernate 的类：包名、类名和字段名和真的一样，加载时给 `demo.Lazy.loads` 加一。
+const HIBERNATE_SOURCES: &[(&str, &str)] = &[
+    (
+        "org/hibernate/LazyInitializationException.java",
+        r#"package org.hibernate;
+
+public class LazyInitializationException extends RuntimeException {
+    public LazyInitializationException(String message) { super(message); }
+}
+"#,
+    ),
+    (
+        "org/hibernate/collection/spi/AbstractPersistentCollection.java",
+        r#"package org.hibernate.collection.spi;
+
+import java.util.AbstractCollection;
+
+public abstract class AbstractPersistentCollection<E> extends AbstractCollection<E> {
+    private boolean initialized;
+    public Object session = "open";
+    public boolean allowLoadOutsideTransaction;
+    protected abstract void load();
+    public final void forceInitialization() {
+        if (!initialized) { load(); initialized = true; demo.Lazy.loads++; }
+    }
+    protected final void read() { forceInitialization(); }
+}
+"#,
+    ),
+    (
+        "org/hibernate/collection/spi/PersistentSet.java",
+        r#"package org.hibernate.collection.spi;
+
+import java.util.*;
+
+public class PersistentSet<E> extends AbstractPersistentCollection<E> implements Set<E> {
+    protected Set<E> set;
+    private final Collection<E> source;
+    public PersistentSet(Collection<E> source) { this.source = source; }
+    @Override protected void load() {
+        if (source == null) {
+            throw new org.hibernate.LazyInitializationException("failed to lazily initialize a collection: no Session");
+        }
+        set = new LinkedHashSet<>(source);
+    }
+    @Override public Iterator<E> iterator() { read(); return set.iterator(); }
+    @Override public int size() { read(); return set.size(); }
+}
+"#,
+    ),
+    (
+        "org/hibernate/proxy/HibernateProxy.java",
+        r#"package org.hibernate.proxy;
+
+public interface HibernateProxy {}
+"#,
+    ),
+    (
+        "org/hibernate/proxy/AbstractLazyInitializer.java",
+        r#"package org.hibernate.proxy;
+
+public class AbstractLazyInitializer {
+    private Object id;
+    private Object target;
+    private boolean initialized;
+    public Object session = "open";
+    public boolean allowLoadOutsideTransaction;
+    private final Object source;
+    public AbstractLazyInitializer(Object id, Object source) { this.id = id; this.source = source; }
+    public final void initialize() {
+        if (!initialized) {
+            if (source == null) {
+                throw new org.hibernate.LazyInitializationException("could not initialize proxy - no Session");
+            }
+            target = source; initialized = true; demo.Lazy.loads++;
+        }
+    }
+}
+"#,
+    ),
+];
+
+const HIBERNATE_JAVA: &str = r#"package demo;
+
+import java.util.Arrays;
+import org.hibernate.collection.spi.PersistentSet;
+import org.hibernate.proxy.AbstractLazyInitializer;
+import org.hibernate.proxy.HibernateProxy;
+
+public class Lazy {
+    public static int loads = 0;
+
+    static class Thing {
+        String name;
+        Thing(String name) { this.name = name; }
+    }
+
+    static class ThingProxy extends Thing implements HibernateProxy {
+        final AbstractLazyInitializer $$_hibernate_interceptor;
+        ThingProxy(AbstractLazyInitializer initializer) { super(null); $$_hibernate_interceptor = initializer; }
+    }
+
+    public static void main(String[] args) {
+        PersistentSet<String> loaded = new PersistentSet<>(Arrays.asList("a", "b"));
+        loaded.forceInitialization();
+        PersistentSet<String> pending = new PersistentSet<>(Arrays.asList("x", "y", "z"));
+        PersistentSet<String> closed = new PersistentSet<>(null);
+        ThingProxy ready = new ThingProxy(new AbstractLazyInitializer(7L, new Thing("t7")));
+        ready.$$_hibernate_interceptor.initialize();
+        Thing waiting = new ThingProxy(new AbstractLazyInitializer(8L, new Thing("t8")));
+        Thing broken = new ThingProxy(new AbstractLazyInitializer(9L, null));
+        PersistentSet<String> detached = new PersistentSet<>(Arrays.asList("d")); detached.session = null;
+        PersistentSet<String> noTrans = new PersistentSet<>(Arrays.asList("n")); noTrans.session = null; noTrans.allowLoadOutsideTransaction = true;
+        ThingProxy gone = new ThingProxy(new AbstractLazyInitializer(10L, new Thing("t10"))); gone.$$_hibernate_interceptor.session = null;
+        System.out.println("stop " + loads);
+    }
+}
+"#;
+
+/// 局部变量的原始 DAP 变量（带 `presentationHint`）。
+fn raw_locals(client: &mut Client, frame: i64) -> Vec<Value> {
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reference = scopes["scopes"][0]["variablesReference"].clone();
+    let body = client.request("variables", json!({"variablesReference": reference}));
+    body["variables"].as_array().unwrap().clone()
+}
+
+fn raw_var<'a>(vars: &'a [Value], name: &str) -> &'a Value {
+    vars.iter()
+        .find(|v| v["name"] == json!(name))
+        .unwrap_or_else(|| panic!("没有变量 {name}: {vars:?}"))
+}
+
+fn is_lazy(var: &Value) -> bool {
+    var["presentationHint"]["lazy"] == json!(true)
+}
+
+/// Hibernate 的集合和代理：显示和展开不加载，没加载的是 lazy 变量，要值时才加载。
+#[test]
+fn hibernate_collections_and_proxies_load_only_when_asked() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("hibernate");
+    let mut sources = Vec::new();
+    for (path, text) in HIBERNATE_SOURCES {
+        let path = dir.join("src").join(path);
+        write(&path, text);
+        sources.push(path);
+    }
+    let source = dir.join("src/demo/Lazy.java");
+    write(&source, HIBERNATE_JAVA);
+    sources.push(source.clone());
+    let out = dir.join("out");
+    let refs: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    javac(&jdk, &out, &refs);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Lazy",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 33}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, line, _) = client.top_frame(thread);
+    assert_eq!(line, 33);
+    assert_eq!(client.evaluate(frame, "loads"), "2");
+    let locals = raw_locals(&mut client, frame);
+    let reference = |var: &Value| var["variablesReference"].as_i64().unwrap();
+
+    // 加载过的集合照常按元素展开，不再查询
+    let loaded = raw_var(&locals, "loaded");
+    assert_eq!(
+        after_id(loaded["value"].as_str().unwrap(), "PersistentSet"),
+        "size=2"
+    );
+    assert!(!is_lazy(loaded), "{loaded}");
+    let elements: Vec<String> = client
+        .variables(reference(loaded))
+        .into_iter()
+        .map(|(_, v, _)| v)
+        .collect();
+    assert_eq!(elements, ["\"a\"", "\"b\""]);
+
+    // 加载过的代理显示成它代理的实体
+    let ready = raw_var(&locals, "ready");
+    assert_eq!(after_id(ready["value"].as_str().unwrap(), "Lazy$Thing"), "");
+    assert_eq!(
+        value_of(&client.variables(reference(ready)), "name").1,
+        "\"t7\""
+    );
+
+    // 没加载的是 lazy 变量
+    let pending = raw_var(&locals, "pending").clone();
+    assert_eq!(
+        after_id(pending["value"].as_str().unwrap(), "PersistentSet"),
+        "not initialized"
+    );
+    assert!(is_lazy(&pending), "{pending}");
+    let waiting = raw_var(&locals, "waiting").clone();
+    assert_eq!(
+        after_id(waiting["value"].as_str().unwrap(), "Lazy$ThingProxy"),
+        "not initialized, id=8"
+    );
+    assert!(is_lazy(&waiting), "{waiting}");
+    let closed = raw_var(&locals, "closed").clone();
+    let broken = raw_var(&locals, "broken").clone();
+    assert!(is_lazy(&closed) && is_lazy(&broken));
+
+    // 会话已经关闭（Hibernate 清掉了 session）：加载只会失败，所以不提供，展开显示字段
+    let detached = raw_var(&locals, "detached").clone();
+    assert_eq!(
+        after_id(detached["value"].as_str().unwrap(), "PersistentSet"),
+        "not initialized, no session"
+    );
+    assert!(!is_lazy(&detached), "{detached}");
+    let fields = client.variables(reference(&detached));
+    assert_eq!(value_of(&fields, "initialized").1, "false");
+    let gone = raw_var(&locals, "gone").clone();
+    assert_eq!(
+        after_id(gone["value"].as_str().unwrap(), "Lazy$ThingProxy"),
+        "not initialized, id=10, no session"
+    );
+    assert!(!is_lazy(&gone), "{gone}");
+    // 开了 hibernate.enable_lazy_load_no_trans：没有会话也能加载
+    let no_trans = raw_var(&locals, "noTrans").clone();
+    assert_eq!(
+        after_id(no_trans["value"].as_str().unwrap(), "PersistentSet"),
+        "not initialized"
+    );
+    assert!(is_lazy(&no_trans), "{no_trans}");
+
+    // 到这里显示和展开都没有加载
+    assert_eq!(client.evaluate(frame, "loads"), "2");
+
+    // 悬停不加载，也不是 lazy 变量：显示字段
+    let hover = client.request(
+        "evaluate",
+        json!({"expression": "pending", "frameId": frame, "context": "hover"}),
+    );
+    assert!(!is_lazy(&hover), "{hover}");
+    let fields = client.variables(hover["variablesReference"].as_i64().unwrap());
+    assert_eq!(value_of(&fields, "initialized").1, "false");
+
+    // 要值时加载：集合变成普通集合，代理变成实体
+    let value = client.variables(reference(&pending));
+    assert_eq!(value.len(), 1, "{value:?}");
+    assert_eq!(after_id(&value[0].1, "PersistentSet"), "size=3");
+    assert_eq!(client.variables(value[0].2).len(), 3);
+    assert_eq!(client.evaluate(frame, "loads"), "3");
+
+    let value = client.variables(reference(&waiting));
+    assert_eq!(value.len(), 1, "{value:?}");
+    after_id(&value[0].1, "Lazy$Thing");
+    assert_eq!(value_of(&client.variables(value[0].2), "name").1, "\"t8\"");
+    assert_eq!(client.evaluate(frame, "loads"), "4");
+
+    // 加载失败（比如会话已经关闭）：报出 Hibernate 的异常
+    for var in [&closed, &broken] {
+        let response = client.response("variables", json!({"variablesReference": reference(var)}));
+        assert_eq!(response["success"], json!(false), "{response}");
+        let message = response["message"].as_str().unwrap();
+        assert!(
+            message.contains("LazyInitializationException") && message.contains("no Session"),
+            "{message}"
+        );
+    }
+    assert_eq!(client.evaluate(frame, "loads"), "4");
+
+    let value = client.variables(reference(&no_trans));
+    assert_eq!(after_id(&value[0].1, "PersistentSet"), "size=1");
+    assert_eq!(client.evaluate(frame, "loads"), "5");
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("stop 5"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const EVAL_JAVA: &str = r#"package demo;
 
 import java.util.ArrayList;
