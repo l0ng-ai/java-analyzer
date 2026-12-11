@@ -446,6 +446,19 @@ fn contains_lambda(arg: &ast::Expr) -> bool {
         .any(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
 }
 
+/// 方法引用实参的目标类型。函数类型的返回类型只是类型参数 `V` 的下界（见
+/// [`Call::lower_bounded_return`]）、`V` 又已经由别的实参推出来时，先把 `V` 换成 `Unknown`：
+/// 推出来的 `V` 只是别的下界，不是方法引用返回类型要满足的上界（`set(Person::getName, 2)`）。
+#[inline(never)]
+fn method_ref_arg_target(call: &Call, idx: usize, lower_bounded: Option<TypeParamId>) -> Ty {
+    let Some(param) = lower_bounded.filter(|param| call.inference.bindings.contains(*param)) else {
+        return call.param_ty(idx);
+    };
+    let mut bindings = call.inference.bindings.clone();
+    bindings.set(param, Ty::Unknown);
+    call.formal_param_ty(idx).subst(&bindings)
+}
+
 /// 括号里的 lambda 实参仍然是 lambda（JLS 15.12.2.1），照样参与重载决议、按形参类型推断：
 /// 返回括号里的 lambda，不是 lambda 时原样返回。
 fn unparen_lambda(arg: ast::Expr) -> ast::Expr {
@@ -3093,9 +3106,18 @@ impl InferCtx<'_> {
         // 的接收者类型给出第一个形参（`comparing(Person::getName)`）
         self.bind_functional_inputs(&mut call, &arg_exprs, expected);
 
-        let mut functional_args = false;
+        let functional: Vec<bool> = arg_exprs
+            .iter()
+            .map(|arg| matches!(arg, ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_)))
+            .collect();
+        let functional_args = functional.contains(&true);
         for (idx, arg) in arg_exprs.iter().enumerate() {
-            functional_args |= matches!(arg, ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_));
+            // 结果类型只是某个类型参数的下界（`set(Person::getName, 2)` 的 `V`）
+            let lower_bounded = if functional[idx] {
+                call.lower_bounded_return(db, idx, &functional, !explicit_type_args.is_empty())
+            } else {
+                None
+            };
             let produced = match arg {
                 ast::Expr::LambdaExpr(lambda) => {
                     let target = call.param_ty(idx);
@@ -3127,7 +3149,7 @@ impl InferCtx<'_> {
                     Some((produced, target))
                 }
                 ast::Expr::MethodRef(method_ref) => {
-                    let target = call.param_ty(idx);
+                    let target = method_ref_arg_target(&call, idx, lower_bounded);
                     let mut produced = self.infer_method_ref(method_ref, Some(&target));
                     if method_ref.is_constructor() {
                         produced =
@@ -3159,12 +3181,17 @@ impl InferCtx<'_> {
                 }
                 _ => None,
             };
-            if let Some((produced_ty, target)) = produced {
+            if let Some((produced_ty, mut target)) = produced {
                 // 函数体的结果类型反过来约束方法的类型参数（`map(x -> x.length())` 推出 R）
                 if !matches!(produced_ty, Ty::Void | Ty::Unknown) {
-                    if let Some((_, functional_ret)) = self.functional_sig(&target) {
+                    if let Some(param) = lower_bounded {
+                        call.inference.add_lower_bound(db, param, &produced_ty);
+                    } else if let Some((_, functional_ret)) = self.functional_sig(&target) {
                         call.inference.unify(db, &functional_ret, &produced_ty);
                     }
+                }
+                if lower_bounded.is_some() {
+                    target = call.param_ty(idx);
                 }
                 let arg_ty = call.finish_ty(db, &target, None);
                 self.record_arg_ty(arg, arg_ty);
@@ -3201,7 +3228,8 @@ impl InferCtx<'_> {
                 match self.functional_sig(&call.formal_param_ty(idx)) {
                     // 第一遍只能绑定成原始类型或者不完整的类型，这里直接改写
                     Some((_, Ty::TypeParam(param)))
-                        if call.inference.owners.contains(&param.owner) =>
+                        if call.inference.owners.contains(&param.owner)
+                            && !call.inference.conflicting.contains(&param) =>
                     {
                         call.inference.bindings.set(param, produced);
                     }

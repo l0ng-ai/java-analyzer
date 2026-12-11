@@ -15522,4 +15522,56 @@ class Main {{
             .collect();
         assert_eq!(mismatches.len(), 1, "{diags:?}");
     }
+
+    #[test]
+    fn functional_arg_result_is_only_a_lower_bound_of_the_type_variable() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+interface Func1<P, R> { R call(P p); }
+class Entity {
+    String getName() { return ""; }
+    Integer getAge() { return 1; }
+    Long getId() { return 1L; }
+}
+class Chain<T> {
+    <V> Chain<T> set(Function<T, V> field, V value) { return this; }
+    <V> Chain<T> in(Function<T, V> field, List<V> values) { return this; }
+}
+class Main {
+    static <P, R> void ignore(Func1<P, R>... funcs) {}
+    static <V> V pick(Supplier<V> first, V second) { return second; }
+    void m(Chain<Entity> c, List<Integer> ints) {
+        c.set(Entity::getName, 2).set(Entity::getAge, "x").set(e -> e.getName(), 2);
+        ignore(Entity::getAge, Entity::getName);
+        ignore(Entity::getAge, Entity::getName, Entity::getId);
+        Object o = pick(Entity::getName, 2);
+        c.<Integer>set(Entity::getName, 2);
+        c.in(Entity::getName, ints);
+    }
+}
+"#,
+        );
+        let flagged: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            flagged,
+            [
+                (DiagnosticCode::TypeMismatch, "Entity::getName"),
+                (DiagnosticCode::TypeMismatch, "Entity::getName"),
+            ],
+            "{diags:?}"
+        );
+    }
 }
