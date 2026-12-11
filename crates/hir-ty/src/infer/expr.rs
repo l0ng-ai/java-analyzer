@@ -819,7 +819,20 @@ impl InferCtx<'_> {
                     .as_ref()
                     .and_then(|name| member_type(db, *outer, &name.text()))
                 {
-                    Some(inner) => Some(self.member_class_ty(inner, class_ty, outer_args)),
+                    Some(inner) => {
+                        // 限定符的类型是声明 `Inner` 的类的子类（`new Sub().new Inner()`）：
+                        // 外层实参来自把它看成那个类
+                        let outer_args =
+                            if hir_def::outer_class(db, inner).is_some_and(|declaring| {
+                                crate::subtype::same_class(db, *outer, declaring)
+                            }) {
+                                outer_args.to_vec()
+                            } else {
+                                crate::lower::outer_args_via(db, inner, receiver)
+                                    .unwrap_or_default()
+                            };
+                        Some(self.member_class_ty(inner, class_ty, &outer_args))
+                    }
                     // 限定符的类型是已知的类、继承链可靠却没有这个成员类：javac 报
                     // cannot find symbol，不能再按词法作用域解析（外层类的同名成员类不算）
                     None => match class_ty.name_ref() {

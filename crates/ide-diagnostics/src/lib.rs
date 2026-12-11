@@ -13292,6 +13292,126 @@ class OuterQ<T> {
         assert_eq!(mismatches, ["Inner"], "{diags:?}");
     }
 
+    /// 文件里的 error 级诊断。
+    fn error_diagnostics(text: &str) -> Vec<(DiagnosticCode, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let source: &str = file.text(&fx.db);
+        diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (d.code, source[range].to_owned())
+            })
+            .collect()
+    }
+
+    /// #565：经由子类拿到的内部类，外层实参来自把使用处的类、限定符的类型或限定的类型
+    /// 看成声明它的类（`Sub extends Base<String>` 里的 `Inner` 是 `Base<String>.Inner`）。
+    #[test]
+    fn inner_class_through_subclass_takes_outer_args_from_supertype() {
+        let text = r#"
+import java.util.List;
+
+class Base<T> {
+    class Inner {
+        T get() { return null; }
+    }
+}
+class Sub extends Base<String> {}
+class Mid extends Sub {}
+class GenSub<U> extends Base<List<U>> {}
+class RawSub extends Base {}
+
+class Use extends Mid {
+    Inner field;
+    void f(GenSub<Integer> g, RawSub r) {
+        String a = new Inner().get()/*@implicit*/;
+        String b = this.new Inner().get()/*@this*/;
+        String c = new Sub().new Inner().get()/*@qualified*/;
+        Inner i = null;
+        String d = i.get()/*@simpleName*/;
+        Sub.Inner j = null;
+        String e = j.get()/*@qualifiedName*/;
+        Base<String>.Inner k = null;
+        String h = k.get()/*@explicit*/;
+        String m = field.get()/*@field*/;
+        Base<String>.Inner n = new Inner()/*@create*/;
+        List<Integer> o = g.new Inner().get()/*@generic*/;
+        GenSub<Integer>.Inner p = null;
+        List<Integer> q = p.get()/*@genericName*/;
+        Object s = r.new Inner().get()/*@raw*/;
+        RawSub.Inner t = null;
+        Object u = t.get()/*@rawName*/;
+        Object w = new Sub() {
+            String x = new Inner().get()/*@anonymous*/;
+        };
+    }
+    class Deep {
+        String v = new Inner().get()/*@nested*/;
+    }
+}
+
+class GenUse<V> extends GenSub<V> {
+    List<V> g = new Inner().get()/*@genericSite*/;
+}
+"#;
+        let types = marked_types(text);
+        for key in [
+            "implicit",
+            "this",
+            "qualified",
+            "simpleName",
+            "qualifiedName",
+            "explicit",
+            "field",
+            "anonymous",
+            "nested",
+        ] {
+            assert_eq!(types[key], "String", "{key}");
+        }
+        assert_eq!(types["create"], "Base<String>.Inner");
+        assert_eq!(types["generic"], "List<Integer>");
+        assert_eq!(types["genericName"], "List<Integer>");
+        assert_eq!(types["genericSite"], "List<V>");
+        assert_eq!(types["raw"], "Object");
+        assert_eq!(types["rawName"], "Object");
+        let errors = error_diagnostics(text);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// #565：外层类自己里面写的 `Inner`（不带外层实参）和经由子类拿到的（带着）可以互相赋值，
+    /// 放进泛型实参里也一样。
+    #[test]
+    fn inner_class_with_and_without_outer_args_are_compatible() {
+        let text = r#"
+import java.util.List;
+
+class Base<T> {
+    class Inner {}
+    Inner make() { return null; }
+    List<Inner> all() { return null; }
+    void take(Inner i) {}
+    void takeAll(List<Inner> l) {}
+}
+class Sub extends Base<String> {}
+
+class Use extends Sub {
+    void f() {
+        Inner a = make();
+        List<Inner> b = all();
+        take(new Inner());
+        takeAll(b);
+        Base<String>.Inner c = new Sub().new Inner();
+        take(c);
+    }
+}
+"#;
+        let errors = error_diagnostics(text);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
     /// #474：`new C<Explicit>(..)` 按实例化后的类的构造器决议，不认成类型实参的类。
     #[test]
     fn explicit_new_type_args_choose_the_constructor() {

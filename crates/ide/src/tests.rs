@@ -4430,6 +4430,43 @@ fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
     }
 }
 
+/// #565：经由子类拿到的内部类（`Sub extends Base<String>` 里的 `Inner`）的成员按外层实参
+/// 代换：悬停显示 `String`，`a.length()` 能跳转。
+#[test]
+fn inner_class_through_subclass_substitutes_outer_args() {
+    let base = "
+//- /p/Base.java
+package p;
+class Base<T> {
+    class Inner {
+        T get() { return null; }
+    }
+}
+class Sub extends Base<String> {}
+";
+    for body in [
+        "var a = new Inner().get();",
+        "var a = this.new Inner().get();",
+        "var a = new Sub().new Inner().get();",
+        "Inner i = null; var a = i.get();",
+        "Sub.Inner j = null; var a = j.get();",
+        "Base<String>.Inner k = null; var a = k.get();",
+    ] {
+        let source = format!(
+            "{base}//- /p/Use.java\npackage p;\nclass Use extends Sub {{\n    void f() {{\n        {body}\n        a.length();\n    }}\n}}\n"
+        );
+        let fx = fixture(&source);
+        let hover = hover::hover(&fx.db, position_at(&fx, "a = ")).unwrap();
+        assert_eq!(hover.info.signature, "String a", "{body}");
+        let result = navigation::goto_definition(&fx.db, position_at(&fx, "length()"))
+            .unwrap_or_else(|| panic!("{body}: 没有跳转目标"));
+        assert_eq!(result.info.len(), 1, "{body}");
+        let nav = &result.info[0];
+        assert_eq!(nav.kind, SymbolKind::Method, "{body}");
+        assert_eq!(nav.container.as_deref(), Some("java.lang.String"), "{body}");
+    }
+}
+
 #[test]
 fn references_to_varargs_overload_include_method_reference() {
     let fx = fixture(

@@ -20,7 +20,11 @@ pub fn lower_type_ref(db: &dyn Db, scope: &TypeScope, ty: &TypeRef) -> Ty {
             let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
             match resolve_type_path(db, scope, &names) {
                 Some(TypeNs::Class(class)) => {
-                    Ty::Class(class, path_type_args(db, scope, class, segments).into())
+                    let mut args = path_type_args(db, scope, class, segments);
+                    if let Some(outer) = inherited_outer_args(db, scope, class, segments, &args) {
+                        args.extend(outer);
+                    }
+                    Ty::Class(class, args.into())
                 }
                 Some(TypeNs::TypeParam(param)) => Ty::TypeParam(param),
                 None => Ty::Unknown,
@@ -113,6 +117,118 @@ fn path_type_args(
         }
     }
     args
+}
+
+/// 路径没有写出外层实参、而它指向的内部类是经由子类拿到的（`class Sub extends Base<String>`
+/// 里的 `Inner`、`Sub.Inner`）：外层实参来自把使用处的类或限定的类型看成声明它的外层类
+/// （javac 的 `Types.asEnclosingSuper`）。在外层类自己里面（或者找不到这样的子类）时返回
+/// `None`，保持原样。
+fn inherited_outer_args(
+    db: &dyn Db,
+    scope: &TypeScope,
+    class: ClassId,
+    segments: &[hir_def::PathSegment],
+    args: &[Ty],
+) -> Option<Vec<Ty>> {
+    let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+    // 本类自己是原始类型，或者已经写了外层实参
+    if args.len() != n || !is_inner_member(db, class) || !outer_chain_is_generic(db, class) {
+        return None;
+    }
+    let outer = hir_def::outer_class(db, class)?;
+    match segments.split_last() {
+        // `Sub.Inner`：限定的类型看成外层类
+        Some((_, qualifier)) if !qualifier.is_empty() => {
+            let names: Vec<&str> = qualifier.iter().map(|s| s.name.as_str()).collect();
+            let Some(TypeNs::Class(site)) = resolve_type_path(db, scope, &names) else {
+                return None;
+            };
+            let site_ty = Ty::Class(site, path_type_args(db, scope, site, qualifier).into());
+            outer_args_via(db, class, &site_ty)
+        }
+        // 简单名：从使用处往外找第一个是外层类（或它的子类）的类
+        _ => {
+            let mut current = if scope.in_class_header {
+                scope.class.and_then(|c| hir_def::outer_class(db, c))
+            } else {
+                scope.class
+            };
+            while let Some(site) = current {
+                if crate::subtype::same_class(db, site, outer) {
+                    return None;
+                }
+                if let Some(found) = outer_args_via(db, class, &this_ty(db, site)) {
+                    return Some(found);
+                }
+                current = hir_def::outer_class(db, site);
+            }
+            None
+        }
+    }
+}
+
+/// 非静态的成员类：外层类的类型参数在它里面可见，类型里带外层实参（见 [`Ty::Class`]）。
+fn is_inner_member(db: &dyn Db, class: ClassId) -> bool {
+    let Some(data) = class_header(db, class) else {
+        return false;
+    };
+    data.outer.is_some()
+        && !data.flags.is_static()
+        && !data.is_interface()
+        && !matches!(
+            data.kind,
+            hir_def::ClassKind::Enum | hir_def::ClassKind::Record
+        )
+        && hir_def::outer_class(db, class)
+            .and_then(|outer| class_header(db, outer))
+            .is_some_and(|outer| !outer.is_interface())
+}
+
+/// 某一层外层类有类型参数。
+fn outer_chain_is_generic(db: &dyn Db, class: ClassId) -> bool {
+    let mut current = hir_def::outer_class(db, class);
+    while let Some(c) = current {
+        if class_header(db, c).is_some_and(|data| !data.type_params.is_empty()) {
+            return true;
+        }
+        current = hir_def::outer_class(db, c);
+    }
+    false
+}
+
+/// 内部类 `inner` 经由 `site`（外层实例的类型或限定的类型）拿到时外层类的类型实参：把
+/// `site` 看成声明 `inner` 的外层类（javac 的 `Types.asOuterSuper`）。`Sub extends Base<String>`
+/// 上的 `Inner` 是 `[String]`；继承链经过原始类型时外层类型参数擦除。`site` 就是外层类本身、
+/// 不是它的子类或者 `inner` 不是内部类时返回 `None`。
+pub fn outer_args_via(db: &dyn Db, inner: ClassId, site: &Ty) -> Option<Vec<Ty>> {
+    let Ty::Class(site_class, _) = site else {
+        return None;
+    };
+    let outer = hir_def::outer_class(db, inner)?;
+    if crate::subtype::same_class(db, *site_class, outer)
+        || !is_inner_member(db, inner)
+        || !outer_chain_is_generic(db, inner)
+    {
+        return None;
+    }
+    let found = crate::subtype::find_super_keeping_raw(db, site, outer)?;
+    let args = found.type_args();
+    let n = class_header(db, outer).map_or(0, |data| data.type_params.len());
+    if args.len() >= n {
+        return (!args.is_empty()).then(|| args.to_vec());
+    }
+    // 原始类型：外层类的类型参数擦除
+    Some(
+        (0..n)
+            .map(|idx| {
+                Ty::TypeParam(TypeParamId {
+                    owner: GenericOwner::Class(outer),
+                    idx: idx as u32,
+                })
+                .erasure(db)
+            })
+            .collect(),
+    )
 }
 
 /// `class` 往上第 `level` 层的外层类（0 是它自己）。
