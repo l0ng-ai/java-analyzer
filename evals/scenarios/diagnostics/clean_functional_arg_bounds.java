@@ -46,6 +46,8 @@ public class Lib {
 //- /p/Use.java
 package p;
 
+import java.io.IOException;
+import java.sql.SQLException;
 import java.util.function.Consumer;
 
 public class Use {
@@ -59,6 +61,8 @@ public class Use {
         String getName() { return ""; }
         Long getId() { return 1L; }
     }
+
+    static void io() throws IOException {}
 
     static void hit(String x) {}
 
@@ -80,5 +84,20 @@ public class Use {
 
     @SuppressWarnings("rawtypes")
     Lib.F a = Lib.mix(() -> Lib.g(), x -> { hit(x); return x; });
+
+    static void thrown() throws Exception {
+        try {
+            Lib.run2(Use::io, new SQLException());
+        } catch (IOException e) {
+        }
+        try {
+            Lib.run2(Use::io, new IOException());
+        } catch (IOException e) {
+        }
+        try {
+            Lib.run2(() -> io(), new SQLException());
+        } catch (IOException e) {
+        }
+    }
 }
 //? diag none

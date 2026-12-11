@@ -3190,6 +3190,9 @@ impl InferCtx<'_> {
                         call.inference.unify(db, &functional_ret, &produced_ty);
                     }
                 }
+                if functional[idx] && explicit_type_args.is_empty() {
+                    self.bound_thrown_by_functional_arg(&mut call, idx, arg);
+                }
                 if lower_bounded.is_some() {
                     target = call.param_ty(idx);
                 }
@@ -3321,6 +3324,105 @@ impl InferCtx<'_> {
             );
         }
         Some(call)
+    }
+
+    /// lambda / 方法引用实参的函数类型 `throws` 一个本次调用待推断、又已经由别的实参推出来的
+    /// 类型参数 `E`（`<E extends Exception> void run(Thrower<E> t, E e) throws E`）：实参抛出的
+    /// 受检异常也是 `E` 的下界（JLS §18.2.5），和别的下界一起取最小上界
+    /// （`run(C::io, new SQLException())` 里 `E` 是 `Exception`）。方法引用按选中方法声明的
+    /// `throws` 算；lambda 体抛出什么这里算不出来，体里可能抛异常时 `E` 定成未知。
+    #[inline(never)]
+    fn bound_thrown_by_functional_arg(&self, call: &mut Call, idx: usize, arg: &ast::Expr) {
+        let db = self.db;
+        let Some(functional) = functional_method(db, &call.formal_param_ty(idx)) else {
+            return;
+        };
+        let subst = functional.subst.map_types(|ty| ty.wildcard_bound(db));
+        let params: Vec<TypeParamId> = method_sig(db, functional.id)
+            .throws
+            .iter()
+            .filter_map(|ty| match ty.subst(&subst) {
+                Ty::TypeParam(param)
+                    if call.inference.owners.contains(&param.owner)
+                        && call
+                            .inference
+                            .bindings
+                            .get(param)
+                            .is_some_and(|bound| !bound.contains_unknown()) =>
+                {
+                    Some(param)
+                }
+                _ => None,
+            })
+            .collect();
+        if params.is_empty() {
+            return;
+        }
+        // `None`：抛出的异常不确定
+        let thrown: Option<Vec<Ty>> = match arg {
+            ast::Expr::MethodRef(method_ref) => {
+                let key = match method_ref.name_ref() {
+                    Some(name_ref) if !method_ref.is_constructor() => {
+                        name_ref.syntax().text_range()
+                    }
+                    _ => method_ref.syntax().text_range(),
+                };
+                match self.result.resolutions.get(&key) {
+                    Some(Resolution::Method(method)) => {
+                        let unchecked: Vec<Ty> = ["java/lang/RuntimeException", "java/lang/Error"]
+                            .into_iter()
+                            .filter_map(|name| lookup_class(db, name))
+                            .map(Ty::class)
+                            .collect();
+                        let throws = &method_sig(db, *method).throws;
+                        throws
+                            .iter()
+                            .all(|ty| {
+                                matches!(ty, Ty::Class(..))
+                                    && !ty.contains_unknown()
+                                    && !mentions_type_param(ty)
+                            })
+                            .then(|| {
+                                throws
+                                    .iter()
+                                    .filter(|ty| {
+                                        !unchecked.iter().any(|sup| is_subtype(db, ty, sup))
+                                    })
+                                    .cloned()
+                                    .collect()
+                            })
+                    }
+                    _ => None,
+                }
+            }
+            ast::Expr::LambdaExpr(lambda) => {
+                let may_throw = lambda.syntax().descendants().skip(1).any(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::METHOD_CALL
+                            | SyntaxKind::NEW_EXPR
+                            | SyntaxKind::THROW_STMT
+                            | SyntaxKind::RESOURCE
+                            | SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL
+                    )
+                });
+                (!may_throw).then(Vec::new)
+            }
+            _ => return,
+        };
+        for param in params {
+            match &thrown {
+                Some(thrown) => {
+                    for ty in thrown {
+                        call.inference.add_lower_bound(db, param, ty);
+                    }
+                }
+                None => {
+                    call.inference.bindings.set(param, Ty::Unknown);
+                    call.inference.conflicting.push(param);
+                }
+            }
+        }
     }
 
     /// 泛型方法的类型参数只能由 lambda / 方法引用的形参类型推断，又没有函数式接口上界时，

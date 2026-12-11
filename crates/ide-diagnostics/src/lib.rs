@@ -15610,4 +15610,63 @@ class Main {
             .collect();
         assert_eq!(flagged, [(DiagnosticCode::TypeMismatch, "x")], "{diags:?}");
     }
+
+    #[test]
+    fn method_ref_throws_bound_a_thrown_type_variable() {
+        let diags = check(
+            r#"
+import java.io.IOException;
+
+class SqlEx extends Exception {}
+interface Thrower<E extends Exception> { void run() throws E; }
+class Main {
+    static <E extends Exception> void run2(Thrower<E> t, E e) throws E {}
+    static void io() throws IOException {}
+    static void quiet() {}
+    static void widened() throws Exception {
+        try {
+            run2(Main::io, new SqlEx());
+        } catch (IOException e) {
+        }
+        try {
+            run2(() -> io(), new SqlEx());
+        } catch (IOException e) {
+        }
+    }
+    static void exact() {
+        try {
+            run2(Main::io, new IOException());
+        } catch (SqlEx e) {
+        } catch (IOException e) {
+        }
+        try {
+            run2(Main::quiet, new IOException());
+        } catch (IOException e) {
+        }
+    }
+    static void unhandled() {
+        run2(Main::io, new SqlEx());
+    }
+}
+"#,
+        );
+        let flagged: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnhandledException | DiagnosticCode::ExceptionNeverThrown
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            flagged,
+            [
+                (DiagnosticCode::ExceptionNeverThrown, "SqlEx"),
+                (DiagnosticCode::UnhandledException, "run2"),
+            ],
+            "{diags:?}"
+        );
+    }
 }
