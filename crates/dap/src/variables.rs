@@ -2,12 +2,12 @@
 
 use std::rc::Rc;
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use base_db::{tr, trs};
 use serde_json::{json, Value as Json};
 
 use crate::{
-    evaluator::{Cx, Val},
+    evaluator::{is_subtype, Cx, Val, OBJECT},
     jdwp::{self, signature_to_type_name, simple_name, tag, FieldInfo, Value, Vm},
     session::{FrameRef, Session, VarRef},
 };
@@ -25,6 +25,65 @@ const BOXED: &[&str] = &[
     "java.lang.Float",
     "java.lang.Double",
 ];
+
+const COLLECTION: &str = "Ljava/util/Collection;";
+const MAP: &str = "Ljava/util/Map;";
+
+/// 包装别的集合的字段：`HashSet.map`、`TreeSet.m`、`Collections.unmodifiableList` 的 `c`、
+/// Hibernate 的 `PersistentSet.set` 等。集合自己没有 `size` 字段时从这里读大小
+const DELEGATES: &[&str] = &["map", "m", "c", "set", "list", "bag"];
+
+/// 范围视图（`TreeMap.subMap`、`TreeSet.subSet` 等）：包装的是整个集合，大小不一样
+const RANGE_VIEWS: &[&str] = &[
+    "Ljava/util/TreeMap$NavigableSubMap;",
+    "Ljava/util/concurrent/ConcurrentSkipListMap$SubMap;",
+];
+
+/// 只相信 JDK 和 Hibernate 声明的 `size` 和包装字段：应用自己的类可以声明同名字段，意思不一样
+fn trusted(vm: &Vm, class: u64) -> anyhow::Result<bool> {
+    let signature = vm.class_signature(class)?;
+    Ok(signature.starts_with("Ljava/") || signature.starts_with("Lorg/hibernate/"))
+}
+
+/// 不调用方法能读出的集合大小：`size` 字段，或者被包装的集合（最多 `depth` 层）的大小。
+/// 读不出可靠的大小时返回 `None`。
+fn field_size(vm: &Vm, id: u64, depth: u32) -> anyhow::Result<Option<i32>> {
+    let class = vm.object_type(id)?;
+    let signature = vm.class_signature(class)?;
+    for view in RANGE_VIEWS {
+        if is_subtype(vm, class, &signature, view)? {
+            return Ok(None);
+        }
+    }
+    if let Some((owner, field)) = find_field(vm, class, "size")? {
+        if !trusted(vm, owner)? {
+            return Ok(None);
+        }
+        if field.signature == "I" && !field.is_static() {
+            if let Some(Value::Int(size)) = vm.object_values(id, &[field.id])?.first() {
+                return Ok(Some(*size));
+            }
+        }
+    }
+    if depth == 0 {
+        return Ok(None);
+    }
+    for name in DELEGATES {
+        let Some((owner, field)) = find_field(vm, class, name)? else {
+            continue;
+        };
+        if field.is_static() || !field.signature.starts_with('L') || !trusted(vm, owner)? {
+            continue;
+        }
+        let inner = vm.object_values(id, &[field.id])?;
+        if let Some(inner) = inner.first().and_then(Value::object_id) {
+            if let Some(size) = field_size(vm, inner, depth - 1)? {
+                return Ok(Some(size));
+            }
+        }
+    }
+    Ok(None)
+}
 
 /// 值在界面上的样子。
 pub(crate) struct Described {
@@ -164,6 +223,7 @@ impl Session {
         }
         let chain = vm.class_chain(class)?;
         let mut display = format!("{}@{id}", simple_name(&type_name));
+        let mut reference = VarRef::Object(id);
         let is_enum = chain
             .iter()
             .skip(1)
@@ -178,20 +238,34 @@ impl Session {
                     display = vm.string_value(name)?;
                 }
             }
-        } else if type_name.starts_with("java.util.") {
-            // 集合只显示字段，但在摘要里带上大小
-            if let Some((_, field)) = find_field(vm, class, "size")? {
-                if field.signature == "I" && !field.is_static() {
-                    if let Some(Value::Int(size)) = vm.object_values(id, &[field.id])?.first() {
-                        display = format!("{} (size={size})", simple_name(&type_name));
-                    }
+        } else {
+            // 集合按元素展开（和 IntelliJ IDEA 一样），摘要带上大小：`ArrayList@12 size=3`
+            // 空集合不能展开（IntelliJ IDEA 用 `!isEmpty()` 判断）
+            let collection = is_subtype(vm, class, &signature, COLLECTION)?
+                || is_subtype(vm, class, &signature, MAP)?;
+            let mut size = None;
+            if collection || type_name.starts_with("java.util.") {
+                size = field_size(vm, id, 3)?;
+                if let Some(size) = size {
+                    display = format!("{display} size={size}");
                 }
+            }
+            if collection && !self.hovering {
+                if size == Some(0) {
+                    return Ok(Described {
+                        value: display,
+                        type_name,
+                        reference: None,
+                        indexed: None,
+                    });
+                }
+                reference = VarRef::Collection(id);
             }
         }
         Ok(Described {
             value: display,
             type_name,
-            reference: Some(VarRef::Object(id)),
+            reference: Some(reference),
             indexed: None,
         })
     }
@@ -310,11 +384,28 @@ impl Session {
                 "缺少 variablesReference",
                 "Missing variablesReference"
             ))?;
-        let target = self.vars.get(&reference).cloned().context(trs!(
+        let mut target = self.vars.get(&reference).cloned().context(trs!(
             "变量已经失效（程序已经继续运行）",
             "The variable is no longer valid (the program has resumed)"
         ))?;
         let mut result = Vec::new();
+        if let VarRef::Collection(id) = target {
+            // 取不到元素（比如 Hibernate 的延迟加载集合抛出异常）时显示原因和字段
+            target = match self.collection_elements(&vm, id) {
+                Ok(elements) => {
+                    self.vars.insert(reference, elements.clone());
+                    elements
+                }
+                Err(err) => {
+                    result.push(json!({
+                        "name": trs!("<元素>", "<elements>"),
+                        "value": format!("<{err:#}>"),
+                        "variablesReference": 0,
+                    }));
+                    VarRef::Object(id)
+                }
+            };
+        }
         match target {
             VarRef::Locals(frame) => {
                 let this = vm.this_object(frame.thread, frame.frame)?;
@@ -375,7 +466,7 @@ impl Session {
                     ));
                 }
             }
-            VarRef::Object(id) => {
+            VarRef::Object(id) | VarRef::Collection(id) => {
                 let class = vm.object_type(id)?;
                 for class in vm.class_chain(class)? {
                     let fields: Vec<FieldInfo> = vm
@@ -401,32 +492,133 @@ impl Session {
                 }
             }
             VarRef::Array { id, signature } => {
-                let len = vm.array_length(id)? as i64;
-                let start = args
-                    .get("start")
-                    .and_then(Json::as_i64)
-                    .unwrap_or(0)
-                    .clamp(0, len);
-                let count = args
+                let element = signature.strip_prefix('[').unwrap_or(OBJECT).to_owned();
+                for (index, value) in array_slice(&vm, id, args)? {
+                    let name = format!("[{index}]");
+                    result.push(self.variable_json(&vm, &name, &value, Some(&element), None));
+                }
+            }
+            VarRef::Elements {
+                array,
+                entries,
+                start,
+            } => {
+                // 客户端不分页时一次显示 MAX_ARRAY_ELEMENTS 个，剩下的放进最后一行，展开再显示
+                let paged = args
                     .get("count")
                     .and_then(Json::as_i64)
-                    .filter(|&c| c > 0)
-                    .unwrap_or(MAX_ARRAY_ELEMENTS)
-                    .min(len - start);
-                let element = signature
-                    .strip_prefix('[')
-                    .unwrap_or("Ljava/lang/Object;")
-                    .to_owned();
-                if count > 0 {
-                    let values = vm.array_values(id, start as i32, count as i32)?;
-                    for (i, value) in values.iter().enumerate() {
-                        let name = format!("[{}]", start + i as i64);
-                        result.push(self.variable_json(&vm, &name, value, Some(&element), None));
-                    }
+                    .is_some_and(|count| count > 0);
+                let window = match paged {
+                    true => args.clone(),
+                    false => json!({ "start": start }),
+                };
+                for (index, value) in array_slice(&vm, array, &window)? {
+                    let name = format!("[{index}]");
+                    let json = match value.object_id() {
+                        Some(entry) if entries => self.entry_json(&vm, &name, entry)?,
+                        _ => self.variable_json(&vm, &name, &value, Some(OBJECT), None),
+                    };
+                    result.push(json);
                 }
+                let len = vm.array_length(array)? as i64;
+                let next = start + MAX_ARRAY_ELEMENTS;
+                if !paged && next < len {
+                    let handle = self.new_handle();
+                    self.vars.insert(
+                        handle,
+                        VarRef::Elements {
+                            array,
+                            entries,
+                            start: next,
+                        },
+                    );
+                    result.push(json!({
+                        "name": format!("[{next}…{}]", len - 1),
+                        "value": tr!("还有 {} 个元素", "{} more elements", len - next),
+                        "variablesReference": handle,
+                    }));
+                }
+            }
+            VarRef::Entry { key, value } => {
+                result.push(self.variable_json(&vm, "key", &key, Some(OBJECT), None));
+                result.push(self.variable_json(&vm, "value", &value, Some(OBJECT), None));
             }
         }
         Ok(json!({ "variables": result }))
+    }
+
+    /// 集合的元素：`toArray()`，`Map` 是 `entrySet().toArray()`。在最近停下的线程上调用。
+    fn collection_elements(&mut self, vm: &Rc<Vm>, id: u64) -> anyhow::Result<VarRef> {
+        let frame = self.last_frame(vm).context(trs!(
+            "程序没有停下，不能调用方法",
+            "The program is not stopped; cannot call methods"
+        ))?;
+        let mut cx = Cx::new(vm.clone(), frame, true);
+        let class = vm.object_type(id)?;
+        let entries = is_subtype(vm, class, &vm.class_signature(class)?, MAP)?;
+        let source = if entries {
+            self.call_no_arg(&mut cx, id, "entrySet", "()Ljava/util/Set;")?
+                .object_id()
+                .context(trs!("entrySet() 返回了 null", "entrySet() returned null"))?
+        } else {
+            id
+        };
+        let array = self
+            .call_no_arg(&mut cx, source, "toArray", "()[Ljava/lang/Object;")?
+            .object_id()
+            .context(trs!("toArray() 返回了 null", "toArray() returned null"))?;
+        Ok(VarRef::Elements {
+            array,
+            entries,
+            start: 0,
+        })
+    }
+
+    /// `Map` 的条目，像调试器写 `Map.Entry` 那样显示：`HashMap$Node@12 "k":42`。
+    fn entry_json(&mut self, vm: &Rc<Vm>, name: &str, entry: u64) -> anyhow::Result<Json> {
+        let (key, value) = self.entry_parts(vm, entry)?;
+        let class = vm.object_type(entry)?;
+        let type_name = signature_to_type_name(&vm.class_signature(class)?);
+        let shown = format!(
+            "{}@{entry} {}:{}",
+            simple_name(&type_name),
+            self.describe(vm, &key, None).value,
+            self.describe(vm, &value, None).value
+        );
+        let handle = self.new_handle();
+        self.vars.insert(handle, VarRef::Entry { key, value });
+        Ok(json!({
+            "name": name,
+            "value": shown,
+            "type": type_name,
+            "variablesReference": handle,
+        }))
+    }
+
+    /// 条目的键和值：先读字段（`HashMap.Node`、`TreeMap.Entry` 都有 `key` 和 `value`/`val`），
+    /// 读不到时调用 `getKey()` 和 `getValue()`。
+    fn entry_parts(&mut self, vm: &Rc<Vm>, entry: u64) -> anyhow::Result<(Value, Value)> {
+        let class = vm.object_type(entry)?;
+        let key = find_field(vm, class, "key")?;
+        let value = match find_field(vm, class, "value")? {
+            Some(field) => Some(field),
+            None => find_field(vm, class, "val")?,
+        };
+        if let (Some((_, key)), Some((_, value))) = (&key, &value) {
+            if !key.is_static() && !value.is_static() {
+                if let [key, value] = vm.object_values(entry, &[key.id, value.id])?[..] {
+                    return Ok((key, value));
+                }
+            }
+        }
+        let frame = self.last_frame(vm).context(trs!(
+            "程序没有停下，不能调用方法",
+            "The program is not stopped; cannot call methods"
+        ))?;
+        let mut cx = Cx::new(vm.clone(), frame, true);
+        let key = self.call_no_arg(&mut cx, entry, "getKey", "()Ljava/lang/Object;")?;
+        let value = self.call_no_arg(&mut cx, entry, "getValue", "()Ljava/lang/Object;")?;
+        Ok((key, value))
     }
 
     // ---------------------------------------------------------------
@@ -478,7 +670,7 @@ impl Session {
                 vm.set_frame_value(frame.thread, frame.frame, var.slot, &value)?;
                 (value, var.signature)
             }
-            VarRef::Object(id) => {
+            VarRef::Object(id) | VarRef::Collection(id) => {
                 let class = vm.object_type(id)?;
                 let (declaring, field) = find_field(&vm, class, name)?
                     .with_context(|| tr!("找不到字段 `{name}`", "Cannot find field `{name}`"))?;
@@ -522,6 +714,10 @@ impl Session {
                 vm.set_array_value(id, index, &value)?;
                 (value, element)
             }
+            VarRef::Elements { .. } | VarRef::Entry { .. } => bail!(tr!(
+                "不能修改集合元素 `{name}`",
+                "Cannot modify the collection element `{name}`"
+            )),
         };
         let described = self.describe(&vm, &new_value, Some(&signature));
         let mut result = json!({
@@ -638,7 +834,9 @@ impl Session {
             }
             val => self.materialize(&cx, val)?,
         };
+        self.hovering = !allow_invoke;
         let mut json = self.variable_json(&vm, expression, &value, signature.as_deref(), None);
+        self.hovering = false;
         let mut result = json!({
             "result": json["value"].take(),
             "type": json["type"].take(),
@@ -705,6 +903,27 @@ impl Session {
         let value = *vm.object_values(exception, &[field.id]).ok()?.first()?;
         vm.string_value(value.object_id()?).ok()
     }
+}
+
+/// 数组里客户端要的那一段 `(下标, 值)`：`start`、`count`，没有分页时最多 `MAX_ARRAY_ELEMENTS` 个。
+fn array_slice(vm: &Vm, id: u64, args: &Json) -> anyhow::Result<Vec<(i64, Value)>> {
+    let len = vm.array_length(id)? as i64;
+    let start = args
+        .get("start")
+        .and_then(Json::as_i64)
+        .unwrap_or(0)
+        .clamp(0, len);
+    let count = args
+        .get("count")
+        .and_then(Json::as_i64)
+        .filter(|&c| c > 0)
+        .unwrap_or(MAX_ARRAY_ELEMENTS)
+        .min(len - start);
+    if count <= 0 {
+        return Ok(Vec::new());
+    }
+    let values = vm.array_values(id, start as i32, count as i32)?;
+    Ok((start..).zip(values).collect())
 }
 
 fn unescape(text: &str) -> String {

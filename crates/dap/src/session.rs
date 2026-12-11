@@ -53,7 +53,24 @@ pub(crate) enum VarRef {
     Locals(FrameRef),
     Statics(u64),
     Object(u64),
-    Array { id: u64, signature: String },
+    Array {
+        id: u64,
+        signature: String,
+    },
+    /// `Collection` 或 `Map`：展开时显示元素（`Map` 显示条目），还没调用过 `toArray()`
+    Collection(u64),
+    /// 展开过的集合：`toArray()`（`Map` 是 `entrySet().toArray()`）得到的数组
+    /// `start`：从这个下标开始显示（元素太多时分段，见 `MAX_ARRAY_ELEMENTS`）
+    Elements {
+        array: u64,
+        entries: bool,
+        start: i64,
+    },
+    /// `Map` 的一个条目：子节点是 `key` 和 `value`
+    Entry {
+        key: jdwp::Value,
+        value: jdwp::Value,
+    },
 }
 
 /// 线程的 JDWP 对象 ID 和 DAP 线程号之间的对应。DAP 的数字在 JS 客户端里是双精度浮点，
@@ -176,6 +193,8 @@ pub struct Session {
     pub(crate) abort_exception: Option<u64>,
     /// 求值时新建的对象：禁止回收，程序继续运行时放开
     pub(crate) pinned: Vec<u64>,
+    /// 正在回答悬停求值：结果里的集合不按元素展开（展开要调用方法）
+    pub(crate) hovering: bool,
     pub(crate) vm: Option<Rc<Vm>>,
     debuggee: Option<Debuggee>,
     /// 客户端支持 `runInTerminal`（`initialize` 的 `supportsRunInTerminalRequest`）
@@ -234,6 +253,7 @@ impl Session {
             invoking: None,
             abort_exception: None,
             pinned: Vec::new(),
+            hovering: false,
             vm: None,
             debuggee: None,
             run_in_terminal: false,
