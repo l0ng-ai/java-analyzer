@@ -5261,3 +5261,104 @@ classpath = [\"../lib/api-0.jar\", \"../lib/api-1.jar\"]
     assert_eq!(lines, vec![9], "{report}");
     client.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// 依赖文件的诊断：客户端不知道的改动
+// ---------------------------------------------------------------------------
+
+const META: &str = "package app;\n\npublic class Meta {\n    private String extObj;\n}\n";
+
+const META_WITH_SETTER: &str = "package app;\n\npublic class Meta {\n    private String extObj;\n\n    public void setExtObj(String extObj) {\n        this.extObj = extObj;\n    }\n}\n";
+
+const CALLER: &str = "package app;\n\npublic class Caller {\n    void run(Meta meta) {\n        meta.setExtObj(\"x\");\n    }\n}\n";
+
+/// 用 pull 诊断、能刷新的客户端打开 `Caller.java`，等到导入完成、`setExtObj` 报错。
+fn start_with_caller(project: &TempProject) -> (Client, Url) {
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "diagnostics": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let caller = project.url("src/app/Caller.java");
+    client.open(&caller, CALLER);
+    // 导入完成时的那次刷新
+    client.wait_server_request("workspace/diagnostic/refresh");
+    wait_pulled_unresolved(&mut client, &caller, 1);
+    (client, caller)
+}
+
+/// 反复拉取诊断，直到 `unresolved-method` 的个数是 `expected`。没有 JDK 时不报语义诊断，不检查。
+fn wait_pulled_unresolved(client: &mut Client, url: &Url, expected: usize) {
+    if std::env::var_os("JAVA_HOME").is_none() {
+        return;
+    }
+    for () in polling() {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        let unresolved = report["items"].as_array().map_or(0, |items| {
+            items
+                .iter()
+                .filter(|d| d["code"] == "unresolved-method")
+                .count()
+        });
+        if unresolved == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("unresolved-method 一直不是 {expected} 个");
+}
+
+#[test]
+fn files_changed_on_disk_refresh_pulled_diagnostics() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Meta.java", META),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    let (mut client, caller) = start_with_caller(&project);
+
+    // 没打开的声明在磁盘上变了（git、外部工具）：客户端不知道，要请它重新拉取
+    std::fs::write(project.path("src/app/Meta.java"), META_WITH_SETTER).unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("src/app/Meta.java"), "type": 2 }] }),
+    );
+    client.wait_server_request("workspace/diagnostic/refresh");
+    wait_pulled_unresolved(&mut client, &caller, 0);
+    client.shutdown();
+}
+
+#[test]
+fn discarded_unsaved_edits_refresh_pulled_diagnostics() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Meta.java", META),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    let (mut client, caller) = start_with_caller(&project);
+    let meta = project.url("src/app/Meta.java");
+    client.open(&meta, META);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": meta, "version": 2 },
+            "contentChanges": [{ "text": META_WITH_SETTER }],
+        }),
+    );
+    wait_pulled_unresolved(&mut client, &caller, 0);
+
+    // 不保存就关闭：声明回到磁盘上的版本
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": meta } }),
+    );
+    client.wait_server_request("workspace/diagnostic/refresh");
+    wait_pulled_unresolved(&mut client, &caller, 1);
+    client.shutdown();
+}
