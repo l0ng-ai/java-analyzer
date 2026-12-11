@@ -24,7 +24,7 @@ use syntax::{
 };
 
 use crate::{
-    endpoints::{annotations, attribute_strings},
+    endpoints::{annotations, attribute_strings, literal_concat},
     navigation::{to_nav, NavFile, NavigationTarget},
 };
 
@@ -141,10 +141,29 @@ fn has_modifier(node: &SyntaxNode, kind: SyntaxKind) -> bool {
         .is_some_and(|m| m.has(kind))
 }
 
+/// 注解里单个字符串属性（或不带名字的唯一实参）的值。值必须整个是字符串字面量或字面量
+/// 拼接：拼上常量或数字的（`@Qualifier("async" + 1)`）只能拿到其中一部分字面量，按那一部
+/// 分匹配会比真实值宽，这时当作没有这个属性。
 fn first_string(annotation: &ast::Annotation, keys: &[&str]) -> Option<SmolStr> {
-    attribute_strings(annotation, keys)
-        .into_iter()
-        .find(|s| !s.is_empty())
+    let args: Vec<ast::AnnotationArg> = annotation.arg_list()?.args().collect();
+    let expr = if args.iter().all(|arg| arg.name_ref().is_none()) {
+        if !keys.contains(&"value") {
+            return None;
+        }
+        let [arg] = args.as_slice() else {
+            return None;
+        };
+        arg.value_expr()?
+    } else {
+        args.iter()
+            .find(|arg| {
+                arg.name_ref()
+                    .is_some_and(|name| keys.contains(&name.text().as_str()))
+            })?
+            .value_expr()?
+    };
+    literal_concat(&expr)
+        .filter(|s| !s.is_empty())
         .map(SmolStr::from)
 }
 
@@ -212,6 +231,38 @@ fn is_spring_data(db: &dyn Db, class: ClassId) -> bool {
         .any(|sup| sup.binary_name(db) == "org/springframework/data/repository/Repository")
 }
 
+/// 类的 `@Qualifier` 值：类自己写了的优先，自己没有才按父类型（广度优先，父类在接口前）
+/// 找最近的那个；父类在依赖库里、读不到源码里的注解值时跳过它继续找。
+fn class_qualifier(
+    db: &dyn Db,
+    class: ClassId,
+    list: &[(String, ast::Annotation)],
+) -> Vec<SmolStr> {
+    if let Some(annotation) = find(list, &["Qualifier"]) {
+        return first_string(annotation, &["value"]).into_iter().collect();
+    }
+    for sup in hir::all_supers(db, class).iter().copied() {
+        if !class_data(db, sup).is_some_and(|data| data.has_annotation("Qualifier")) {
+            continue;
+        }
+        let Some(source) = Definition::Class(sup).source(db) else {
+            continue;
+        };
+        let root = base_db::parse(db, source.file).syntax_node();
+        let Some(decl) = root
+            .covering_element(source.full_range)
+            .ancestors()
+            .find_map(ast::TypeDecl::cast)
+        else {
+            continue;
+        };
+        if let Some(annotation) = find(&annotations(decl.syntax()), &["Qualifier"]) {
+            return first_string(annotation, &["value"]).into_iter().collect();
+        }
+    }
+    Vec::new()
+}
+
 /// 类本身是不是 Bean（不含 `@Bean` 方法）。
 fn class_bean(
     db: &dyn Db,
@@ -241,10 +292,7 @@ fn class_bean(
         Some(name) => name,
         None => decapitalize(&decl.name()?.text()),
     };
-    let qualifiers = find(list, &["Qualifier"])
-        .and_then(|a| first_string(a, &["value"]))
-        .into_iter()
-        .collect();
+    let qualifiers = class_qualifier(db, class, list);
     Some((vec![name], qualifiers, find(list, &["Primary"]).is_some()))
 }
 
@@ -1021,6 +1069,58 @@ class Consumer { @Autowired Service serv$0ice; }
                 assert!(refs.contains(&target.range), "{marker:?} {refs:?}");
             }
         }
+    }
+
+    /// 父类上的 `@Qualifier` 应让子类 Bean 能被按限定符注入；子类自己写了的优先，
+    /// 拼了非字符串字面量的限定符不取其中任何一片段。
+    #[test]
+    fn marker_resolves_inherited_qualifier_from_parent_class() {
+        let fx = test_fixture::fixture(
+            r#"
+@interface Component { String value() default ""; }
+@interface Autowired {}
+@interface Qualifier { String value() default ""; }
+class ThreadPoolTaskExecutor {}
+@Qualifier("asyncPool")
+abstract class BasePool extends ThreadPoolTaskExecutor {}
+@Component
+class FastAsyncPool extends BasePool {}
+@Qualifier("special")
+@Component
+class OwnPool extends BasePool {}
+@Qualifier("frag" + 1)
+abstract class FragBase extends ThreadPoolTaskExecutor {}
+@Component
+class FragLeaf extends FragBase {}
+class Consumer {
+    @Autowired @Qualifier("asyncPool") ThreadPoolTaskExecutor asyncPool;
+    @Autowired @Qualifier("special") ThreadPoolTaskExecutor special;
+    @Autowired @Qualifier("frag") ThreadPoolTaskExecutor frag;
+}
+"#,
+        );
+        let file = fx.file();
+        let markers = super::bean_markers(&fx.db, file.source);
+        let text = file.source.text(&fx.db);
+        let resolved: Vec<(String, String)> = markers
+            .iter()
+            .filter(|m| m.direction == super::BeanMarkerDirection::ToBean)
+            .flat_map(|m| {
+                m.targets.iter().map(move |t| {
+                    (
+                        m.name.to_string(),
+                        text[usize::from(t.range.start())..usize::from(t.range.end())].to_owned(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            [
+                ("asyncPool".to_owned(), "FastAsyncPool".to_owned()),
+                ("special".to_owned(), "OwnPool".to_owned()),
+            ]
+        );
     }
 
     #[test]
