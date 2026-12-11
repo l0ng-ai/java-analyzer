@@ -447,7 +447,11 @@ impl Session {
             self.vm.is_none(),
             trs!("已经在调试中", "A debug session is already running")
         );
-        let args = LaunchArgs::parse(args)?;
+        let mut args = LaunchArgs::parse(args)?;
+        if !self.run_in_terminal {
+            // 客户端不能在终端里启动：由调试器启动 JVM 并转发输出
+            args.console = None;
+        }
         let main_class = args
             .main_class
             .clone()
@@ -512,7 +516,7 @@ impl Session {
                 file.class_path
             );
         }
-        match args.terminal_kind().filter(|_| self.run_in_terminal) {
+        match args.terminal_kind() {
             // 程序在客户端的终端里运行：输入输出都在那里，进程也由客户端管
             Some(kind) => {
                 let title = main_class.rsplit('.').next().unwrap_or(&main_class);

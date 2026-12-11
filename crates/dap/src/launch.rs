@@ -536,6 +536,7 @@ pub fn accept_debuggee(
 /// 调试目标的标准输出 / 标准错误按 UTF-8 读（见 `forward`），让 JVM 也按 UTF-8 写。
 /// 不指定时 JDK 19 起按 `stdout.encoding`（默认是本地编码，中文 Windows 上是 GBK），
 /// 之前的 JDK 按 `sun.stdout.encoding`，没有它时按 `file.encoding`；两组都给上，各版本都认。
+/// 在客户端的终端里运行时输出直接写到终端，不经过调试器，这时不指定，按终端的编码写。
 const OUTPUT_ENCODING_PROPERTIES: [&str; 4] = [
     "stdout.encoding",
     "stderr.encoding",
@@ -721,7 +722,8 @@ fn write_class_path_jar(class_path: &[String], cwd: &Path) -> anyhow::Result<Arg
 /// 拼出启动 JVM 的命令。`address` 是调试器监听的 `127.0.0.1:端口`。
 /// `encoding` 是工程的源文件编码：`vmArgs` 里没有 `-Dfile.encoding=` 时加上它，
 /// 否则 JVM 用平台默认编码（例如中文 Windows 上 JDK 17 及以前的 GBK）。
-/// 标准输出和标准错误的编码总是 UTF-8，除非 `vmArgs` 里自己指定了。
+/// 标准输出和标准错误由调试器转发时编码是 UTF-8，除非 `vmArgs` 里自己指定了；
+/// 在客户端的终端里运行（`console` 是终端）时不指定，JVM 按终端的编码写。
 /// 类路径很长时，JDK 9 及以后的版本把类路径写进参数文件；更早的版本（或者认不出版本的
 /// `java`）不支持参数文件，类路径写进一个只有清单的 jar。
 pub fn build_command(
@@ -752,7 +754,8 @@ pub fn build_command(
             command.arg(format!("-Dfile.encoding={encoding}"));
         }
     }
-    for property in OUTPUT_ENCODING_PROPERTIES {
+    let in_terminal = args.terminal_kind().is_some();
+    for property in OUTPUT_ENCODING_PROPERTIES.iter().filter(|_| !in_terminal) {
         let prefix = format!("-D{property}=");
         if !vm_args.iter().any(|a| a.starts_with(&prefix)) {
             command.arg(format!("{prefix}UTF-8"));
@@ -1019,6 +1022,14 @@ mod tests {
                 "-Dstdout.encoding=GBK",
             ]
         );
+        // 在客户端的终端里运行：输出直接写到终端，按终端的编码写（中文 Windows 上是 GBK）
+        let terminal = LaunchArgs {
+            console: Some("integratedTerminal".to_owned()),
+            ..LaunchArgs::default()
+        };
+        let line = command_line(&terminal, Some("UTF-8"));
+        assert!(output_encodings(&line).is_empty());
+        assert_eq!(encodings(&line), ["-Dfile.encoding=UTF-8"]);
         assert_eq!(
             encodings(&command_line(&args(None), Some("UTF-8"))),
             ["-Dfile.encoding=UTF-8"]
