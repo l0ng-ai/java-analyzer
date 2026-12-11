@@ -617,7 +617,7 @@ fn file_shapes(db: &dyn Db, file: SourceFile) -> Arc<Vec<TypeShape>> {
     {
         return Arc::new(Vec::new());
     }
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_uncached(db, file).syntax_node();
     Arc::new(
         root.descendants()
             .filter_map(ast::TypeDecl::cast)
@@ -905,7 +905,7 @@ fn file_endpoints(db: &dyn Db, file: SourceFile) -> Arc<Vec<Endpoint>> {
     if !text.contains("Mapping") && !text.contains("@Path") && !text.contains("Exchange") {
         return Arc::new(Vec::new());
     }
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_uncached(db, file).syntax_node();
     let mut res = Vec::new();
     for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
         type_endpoints(&decl, file.file_id(db), &mut res);
@@ -913,21 +913,42 @@ fn file_endpoints(db: &dyn Db, file: SourceFile) -> Arc<Vec<Endpoint>> {
     Arc::new(res)
 }
 
+/// 文本里可能有 Spring MVC 或 JAX-RS 的映射注解（`@GetMapping`、`@RequestMapping`、`@Path`、
+/// 从 `javax.ws.rs` / `jakarta.ws.rs` 导入的 `@GET` 等）。`Mapping` 只算注解里的：
+/// `CharsetMapping` 这样的普通类名很常见。
+fn may_mention_mapping(text: &str) -> bool {
+    text.contains("@Path")
+        || text.contains("ws.rs")
+        || text.match_indices("Mapping").any(|(at, _)| {
+            text[..at]
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                .ends_with('@')
+        })
+}
+
 /// 工作区里的全部端点（服务端和客户端）。
 #[salsa::tracked]
 fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
     let files = workspace(db).files(db);
+    let workspace_files = files.workspace_files();
+    // 契约接口的方法上一定有映射注解。没有一个文件提到映射注解时（不是 Web 工程）就没有契约，
+    // 不必为找它的实现类解析每个继承了别的类型的文件
+    let contracts_possible = workspace_files
+        .iter()
+        .any(|(_, file)| may_mention_mapping(file.text(db)));
     let mut res = Vec::new();
     let mut shapes = Vec::new();
-    for (file_id, file) in files.workspace_files() {
+    for (file_id, file) in workspace_files {
         db.unwind_if_revision_cancelled();
         let module = match files.get(file_id).map(|entry| entry.kind) {
             Some(FileKind::Workspace { module, .. }) => module,
             _ => None,
         };
-        let file_shapes = file_shapes(db, file);
-        if !file_shapes.is_empty() {
-            shapes.push((file_id, module, file_shapes));
+        if contracts_possible {
+            let file_shapes = file_shapes(db, file);
+            if !file_shapes.is_empty() {
+                shapes.push((file_id, module, file_shapes));
+            }
         }
         let found = file_endpoints(db, file);
         if found.is_empty() {
@@ -1394,8 +1415,24 @@ pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{attribute_strings, join_path, match_score, segments, url_path};
+    use super::{
+        attribute_strings, join_path, match_score, may_mention_mapping, segments, url_path,
+    };
     use syntax::ast::{self, AstNode};
+
+    #[test]
+    fn mapping_mentions_are_annotations() {
+        assert!(may_mention_mapping("@GetMapping(\"/x\") String x();"));
+        assert!(may_mention_mapping(
+            "@org.springframework.web.bind.annotation.RequestMapping"
+        ));
+        assert!(may_mention_mapping("import jakarta.ws.rs.GET;"));
+        assert!(may_mention_mapping("@Path(\"/x\")"));
+        assert!(!may_mention_mapping(
+            "class CharsetMapping { ByteMapping m; }"
+        ));
+        assert!(!may_mention_mapping("Mapping"));
+    }
 
     /// 普通方法：悬停和跳转都不计算整个工作区的端点。控制器方法：跳转只用这个文件的端点
     /// （只有客户端端点需要跨文件匹配），悬停要列出继承来的路由，仍然查整个工作区。
@@ -1470,6 +1507,39 @@ package p;
         let docs = found.unwrap().info.docs.unwrap_or_default();
         assert!(docs.contains("GET /x"), "{docs}");
         assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
+    }
+
+    /// 工作区里没有映射注解时没有契约接口：在实现了接口的类的方法上悬停，只看光标所在的文件，
+    /// 不为找契约的实现逐个解析继承了别的类型的文件。
+    #[test]
+    fn non_web_workspace_skips_contract_shapes() {
+        use crate::{hover, FilePosition};
+        let text = r#"
+//- /p/Shape.java
+package p;
+interface Shape { double area(); }
+//- /p/CharsetMapping.java
+package p;
+class CharsetMapping {}
+//- /p/Square.java
+package p;
+class Square implements Shape { public double area() { return 4; } }
+//- /p/Circle.java
+package p;
+class Circle implements Shape {
+    static final CharsetMapping MAPPING = null;
+    public double area() { return 3; }
+    double twice() { return 2 * are$0a(); }
+}
+"#;
+        let fx = test_fixture::fixture(text);
+        let (_, file_id, offset) = fx.position();
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, FilePosition { file_id, offset })
+        });
+        assert!(found.is_some());
+        assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
+        assert_eq!(executions.count("file_shapes"), 1, "{executions:?}");
     }
 
     /// 文件里第一个 `name` 的位置。
