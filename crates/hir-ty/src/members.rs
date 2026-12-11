@@ -336,7 +336,7 @@ pub fn functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
     Some(functional_candidate(db, ty, id))
 }
 
-/// 函数式接口的抽象方法是泛型方法时返回它：这样的接口不能作为 lambda / 方法引用的目标
+/// 函数式接口的抽象方法是泛型方法时返回它：这样的接口不能作为 lambda 的目标
 /// （JLS §15.27.3），诊断里要点出是哪个方法。
 pub fn generic_functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
     let class = ty.as_class()?;

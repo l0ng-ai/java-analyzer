@@ -5570,24 +5570,6 @@ impl InferCtx<'_> {
         let fn_params = target
             .and_then(|t| self.functional_sig(t))
             .map(|(params, _)| params);
-        // 目标接口的抽象方法是泛型方法：方法引用不能实现它
-        if let Some(target) = target {
-            if !target.contains_unknown() {
-                if let Some(generic) = generic_functional_method(db, target) {
-                    let name = crate::lower::method_data(db, generic.id)
-                        .map(|m| m.name.to_string())
-                        .unwrap_or_default();
-                    self.diagnostic(
-                        method_ref.syntax().text_range(),
-                        InferDiagnosticKind::GenericFunctionalMethod {
-                            target: target.display(db),
-                            method: name,
-                        },
-                    );
-                }
-            }
-        }
-
         // (接收者类型, 接收者是否是类型名)
         let (receiver, is_type) = if let Some(t) = method_ref.receiver_type() {
             (self.lower_ty(&t), true)

@@ -735,7 +735,7 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 ),
                 InferDiagnosticKind::GenericFunctionalMethod { target, method } => (
                     base_db::tr!(
-                        "`{target}` 的抽象方法 `{method}` 是泛型方法，不能作为 lambda 或方法引用的目标类型",
+                        "`{target}` 的抽象方法 `{method}` 是泛型方法，不能作为 lambda 的目标类型",
                         "Invalid functional descriptor: method `{method}` in interface `{target}` is generic"
                     ),
                     DiagnosticCode::TypeMismatch,
@@ -13246,8 +13246,8 @@ class D<T extends Number & Comparable<T>> {
         );
     }
 
-    /// #503：抽象方法自己是泛型方法的接口不是函数式接口，lambda 和方法引用都不能用它；
-    /// 匿名类实现、非泛型 SAM 的方法引用照常。
+    /// #503：抽象方法自己是泛型方法时 lambda 不能实现它（JLS 15.27.3），方法引用和构造器引用
+    /// 可以（JLS 15.13.2）；匿名类实现、非泛型 SAM 的方法引用照常。
     #[test]
     fn generic_sam_is_not_functional() {
         let diags = without_unused(check(
@@ -13265,8 +13265,13 @@ class U {
     void ok() {
         Fn<String> good = String::length;
         G anon = new G() { public <T> void f(T t) { } };
+        G ref = U::any;
+        Make make = Box::new;
     }
+    static <T> void any(T t) { }
 }
+interface Make { <K> Box<K> make(); }
+class Box<K> { }
 "#,
         ));
         assert_eq!(
