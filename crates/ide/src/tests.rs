@@ -4302,3 +4302,63 @@ mod class_path_reads_in_queries {
         check(true);
     }
 }
+
+/// 方法引用按固定个数找不到适用的重载时，按可变参数展开再找（JLS 15.13.1、15.12.2.4），
+/// 不能退回第一个声明的重载。
+#[test]
+fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
+    for (source, want) in [
+        (
+            "interface One { void accept(String s); }\nclass Use {\n    void f(Integer... a) {}\n    void f(String... a) {}\n    One one = this::f$0;\n}\n",
+            "void f(String... a)",
+        ),
+        (
+            "interface Exec { void run(); }\nclass Use {\n    @SafeVarargs static <T> T m(java.util.Comparator<T> c, T... xs) { return null; }\n    @SafeVarargs static <T> T m(T... xs) { return null; }\n    Exec exec = Use::m$0;\n}\n",
+            "@SafeVarargs static <T> T m(T... xs)",
+        ),
+        // commons-lang ObjectUtilsTest: `assertIllegalArgumentException(ObjectUtils::<String>median)`
+        (
+            "interface Executable { void execute() throws Throwable; }\nclass ObjectUtils {\n    @SafeVarargs static <T> T median(java.util.Comparator<T> c, T... items) { return null; }\n    @SafeVarargs static <T extends Comparable<? super T>> T median(T... items) { return null; }\n}\nclass ObjectUtilsTest {\n    static void assertIllegalArgumentException(Executable e) {}\n    void test() { assertIllegalArgumentException(ObjectUtils::<String>med$0ian); }\n}\n",
+            "@SafeVarargs static <T extends Comparable<? super T>> T median(T... items)",
+        ),
+        // 元素类型也比：`f(String...)` 比 `f(String, Object...)` 具体
+        (
+            "interface Sam { void run(String s); }\nclass D {\n    static void f(String x, Object... xs) {}\n    static void f(String... xs) {}\n    Sam s = D::f$0;\n}\n",
+            "static void f(String... xs)",
+        ),
+        // 以下防退化：固定个数适用的重载优先
+        (
+            "interface Two { void accept(String a, String b); }\nclass P {\n    static void g(String... a) {}\n    static void g(String a, Object b) {}\n    Two t = P::g$0;\n}\n",
+            "static void g(String a, Object b)",
+        ),
+        // 要推断候选自己的类型参数才能判断时，保留原来的选择（javac 选 `f(Object...)`）
+        (
+            "interface Sam { void run(String s); }\nclass GenericBound {\n    static <T extends Number> void f(T x, T... xs) {}\n    static void f(Object... xs) {}\n    Sam task = GenericBound::f$0;\n}\n",
+            "static void f(Object... xs)",
+        ),
+        // 函数类型的形参是类型变量时前两个阶段的结论不可靠，保留原来的选择（javac 选 `f(int)`）
+        (
+            "class FixedGenericUnbox {\n    static void f(int x) {}\n    static void f(Number... xs) {}\n    interface Sam<T extends Integer> { void run(T x); }\n    static <T extends Integer> Sam<T> bind() { return FixedGenericUnbox::f$0; }\n}\n",
+            "static void f(int x)",
+        ),
+    ] {
+        let fx = fixture(source);
+        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.len(), 1, "{source}");
+        let nav = &result.info[0];
+        let target = slice(&fx, &nav.file, nav.full_range);
+        assert!(target.starts_with(want), "{source}: {target}");
+    }
+}
+
+#[test]
+fn references_to_varargs_overload_include_method_reference() {
+    let fx = fixture(
+        "interface One { void accept(String s); }\nclass Use {\n    void f(Integer... a) {}\n    void f(String... a) {}\n    One one = this::f;\n}\n",
+    );
+    assert_eq!(
+        reference_lines(&fx, "f(String", false),
+        vec!["One one = this::f;"]
+    );
+    assert!(reference_lines(&fx, "f(Integer", false).is_empty());
+}

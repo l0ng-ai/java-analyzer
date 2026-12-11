@@ -114,24 +114,28 @@ fn method_ref_target<'a>(
         strict(first, receiver)
             || ((first.contains_unknown() || receiver.contains_unknown()) && loose(first, receiver))
     };
+    let fits_search = |second_search: bool,
+                       fits: &dyn Fn(&Ty, &Ty) -> bool,
+                       candidate: &MethodCandidate,
+                       formals: &[Ty]| {
+        takes_receiver(candidate) == second_search
+            && (!second_search
+                || receiver.is_some_and(|receiver| {
+                    params
+                        .first()
+                        .is_some_and(|first| receiver_fits(first, receiver))
+                }))
+            && params[params.len() - formals.len()..]
+                .iter()
+                .zip(formals)
+                .all(|(actual, formal)| fits(actual, formal))
+    };
     let applicable_in = |second_search: bool,
                          fits: &dyn Fn(&Ty, &Ty) -> bool|
      -> Vec<&(&MethodCandidate, Vec<Ty>)> {
         shaped
             .iter()
-            .filter(|(candidate, formals)| {
-                takes_receiver(candidate) == second_search
-                    && (!second_search
-                        || receiver.is_some_and(|receiver| {
-                            params
-                                .first()
-                                .is_some_and(|first| receiver_fits(first, receiver))
-                        }))
-                    && params[params.len() - formals.len()..]
-                        .iter()
-                        .zip(formals)
-                        .all(|(actual, formal)| fits(actual, formal))
-            })
+            .filter(|(candidate, formals)| fits_search(second_search, fits, candidate, formals))
             .collect()
     };
     // `Type::m` 有两次独立的搜索（JLS 15.13.1）：函数类型的形参全当实参（静态方法），以及第一个
@@ -148,6 +152,23 @@ fn method_ref_target<'a>(
     };
     let mut applicable = phased(false);
     applicable.extend(phased(true));
+    if applicable.is_empty() {
+        if let Some(chosen) = variable_arity_target(
+            db,
+            candidates,
+            params,
+            receiver,
+            &shaped,
+            |c, f| fits_search(false, &loose, c, f) || fits_search(true, &loose, c, f),
+            takes_receiver,
+            &strict,
+        ) {
+            return MethodRefChoice {
+                chosen: Some(chosen),
+                ambiguous: None,
+            };
+        }
+    }
     // 形参完全确定时才敢说"歧义"：未知类型和类型变量和什么都相容
     let certain = params
         .iter()
@@ -229,6 +250,84 @@ fn method_ref_target<'a>(
             .or_else(|| shaped.first().map(|(candidate, _)| *candidate))
             .or_else(|| candidates.first()),
         ambiguous: None,
+    }
+}
+
+/// 方法引用的可变参数阶段（JLS 15.12.2.4）：前两个阶段都找不到适用的候选时，把 `T...` 展开成
+/// 函数类型需要的个数再找，比较谁更具体时也比可变参数的元素类型（JLS 15.12.2.5，
+/// `f(String...)` 比 `f(String, Object...)` 具体）。这里不推断候选自己的类型参数，所以只在比较
+/// 到的类型都确定、只有一次搜索有结果、最具体的候选唯一时给出结果，否则返回 `None`，保留原来的选择。
+#[allow(clippy::too_many_arguments)]
+fn variable_arity_target<'a>(
+    db: &dyn base_db::Db,
+    candidates: &'a [MethodCandidate],
+    params: &[Ty],
+    receiver: Option<&Ty>,
+    shaped: &[(&'a MethodCandidate, Vec<Ty>)],
+    applicable: impl Fn(&MethodCandidate, &[Ty]) -> bool,
+    takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
+    strict: &dyn Fn(&Ty, &Ty) -> bool,
+) -> Option<&'a MethodCandidate> {
+    let determinate = |ty: &Ty| !ty.contains_unknown() && !mentions_type_param(ty);
+    // （候选，展开后的形参，可变参数的元素类型）
+    let expanded: Vec<(&MethodCandidate, Vec<Ty>, Ty)> = candidates
+        .iter()
+        .filter(|c| method_sig(db, c.id).varargs)
+        .filter_map(|c| {
+            let n = params.len().checked_sub(usize::from(takes_receiver(c)))?;
+            let mut formals = c.param_tys(db);
+            let Some(Ty::Array(element)) = formals.pop() else {
+                return None;
+            };
+            if n < formals.len() {
+                return None;
+            }
+            formals.resize(n, (*element).clone());
+            Some((c, formals, (*element).clone()))
+        })
+        .collect();
+    // 前两个阶段的"不适用"也要可靠：形参、接收者和定长候选的形参都确定
+    let settled = params.iter().all(determinate)
+        && receiver.is_none_or(determinate)
+        && shaped
+            .iter()
+            .all(|(_, formals)| formals.iter().all(determinate))
+        && expanded
+            .iter()
+            .all(|(_, formals, _)| formals.iter().all(determinate));
+    if !settled {
+        return None;
+    }
+    let found: Vec<_> = expanded
+        .iter()
+        .filter(|(c, formals, _)| applicable(c, formals))
+        .collect();
+    // 静态和实例两次搜索都有结果时要比接收者，这里不判断
+    if found.iter().any(|(c, ..)| takes_receiver(c))
+        && found.iter().any(|(c, ..)| !takes_receiver(c))
+    {
+        return None;
+    }
+    if found.len() > 1 && !found.iter().all(|(.., element)| determinate(element)) {
+        return None;
+    }
+    let specificity = |(_, formals, element): &(&MethodCandidate, Vec<Ty>, Ty)| {
+        formals.iter().chain([element]).cloned().collect::<Vec<_>>()
+    };
+    let more_specific = |a: &[Ty], b: &[Ty]| a.iter().zip(b).all(|(x, y)| strict(x, y));
+    let best: Vec<_> = found
+        .iter()
+        .filter(|a| {
+            found.iter().all(|b| {
+                a.0.id == b.0.id
+                    || (more_specific(&specificity(a), &specificity(b))
+                        && !more_specific(&specificity(b), &specificity(a)))
+            })
+        })
+        .collect();
+    match best.as_slice() {
+        [(chosen, ..)] => Some(*chosen),
+        _ => None,
     }
 }
 
