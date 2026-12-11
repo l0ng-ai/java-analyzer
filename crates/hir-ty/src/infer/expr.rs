@@ -5833,6 +5833,20 @@ impl InferCtx<'_> {
             // `Foo::new`：按函数类型的形参选构造器，记在整个方法引用上（跳转、悬停用）
             if let Ty::Class(class, _) = &receiver {
                 let candidates = constructors(db, *class, &crate::ty::Subst::empty());
+                // 访问不到的构造器不参与选择（JLS 15.13.1），全都访问不到时保留
+                let accessible: Vec<MethodCandidate> = candidates
+                    .iter()
+                    .filter(|candidate| {
+                        self.is_method_ref_accessible(candidate, &receiver, None)
+                            .is_none_or(|ok| ok)
+                    })
+                    .cloned()
+                    .collect();
+                let candidates = if accessible.is_empty() {
+                    candidates
+                } else {
+                    accessible
+                };
                 let choice =
                     method_ref_target(db, &candidates, fn_params.as_deref(), &|_| false, None);
                 if let Some(chosen) = choice.chosen {
