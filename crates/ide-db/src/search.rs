@@ -14,6 +14,7 @@ use syntax::{
 };
 
 use crate::definition_flags;
+use crate::overrides::overridden_methods;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReferenceKind {
@@ -36,6 +37,19 @@ pub struct Reference {
     pub file_id: FileId,
     pub range: TextRange,
     pub kind: ReferenceKind,
+}
+
+/// 形参类型在覆写比较里是否可能相同：快速排除明显不同的重载（数组按元素类型递归比较），
+/// 真正的覆写关系再由 [`overridden_methods`] 按父类型实参代换后确认。
+fn maybe_same_param(db: &dyn Db, a: &hir::Ty, b: &hir::Ty) -> bool {
+    match (a, b) {
+        (hir::Ty::Class(a, _), hir::Ty::Class(b, _)) => a.binary_name(db) == b.binary_name(db),
+        (hir::Ty::Primitive(x), hir::Ty::Primitive(y)) => x == y,
+        (hir::Ty::Array(a), hir::Ty::Array(b)) => maybe_same_param(db, a, b),
+        (hir::Ty::TypeParam(_), _) | (_, hir::Ty::TypeParam(_)) => true,
+        (hir::Ty::Unknown, _) | (_, hir::Ty::Unknown) => true,
+        _ => false,
+    }
 }
 
 /// 两个方法是否处于同一条覆写链上（同名、同参数个数与类型、所在类有继承关系）。
@@ -61,24 +75,32 @@ fn same_method_family(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
     {
         return false;
     }
+    // 同一个类里的两个方法只是重载，不可能互相覆写
+    if a.class == b.class {
+        return false;
+    }
     if !is_subclass_of(db, a.class, b.class) && !is_subclass_of(db, b.class, a.class) {
         return false;
     }
-    // 形参类型按"类是否相同"粗略比较，足以区分重载
     let a_sig = method_sig(db, a);
     let b_sig = method_sig(db, b);
-    a_sig
+    if !a_sig
         .params
         .iter()
         .zip(b_sig.params.iter())
-        .all(|(pa, pb)| match (pa, pb) {
-            (hir::Ty::Class(ca, _), hir::Ty::Class(cb, _)) => ca == cb,
-            (hir::Ty::Primitive(x), hir::Ty::Primitive(y)) => x == y,
-            (hir::Ty::Array(_), hir::Ty::Array(_)) => true,
-            (hir::Ty::TypeParam(_), _) | (_, hir::Ty::TypeParam(_)) => true,
-            (hir::Ty::Unknown, _) | (_, hir::Ty::Unknown) => true,
-            _ => false,
-        })
+        .all(|(pa, pb)| maybe_same_param(db, pa, pb))
+    {
+        return false;
+    }
+    // 签名要按父类型实参代换之后相同（泛型方法自己的类型参数按位置对应），
+    // 数组元素类型也就递归比较了
+    let overrides = |sub: MethodId, sup: MethodId| {
+        overridden_methods(db, sub)
+            .methods
+            .iter()
+            .any(|m| m.method == sup)
+    };
+    overrides(a, b) || overrides(b, a)
 }
 
 /// `found`（某处名字解析到的定义）是否算作对 `target` 的引用。

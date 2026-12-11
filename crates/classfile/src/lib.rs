@@ -70,6 +70,26 @@ pub fn package_of(binary_name: &str) -> &str {
     binary_name.rfind('/').map_or("", |i| &binary_name[..i])
 }
 
+/// 去掉路径里的 `.` 和 `..`（只按字面，不访问文件系统）。
+pub fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // 根目录的 `..` 还是根目录；相对路径开头的 `..` 保留。用 has_root 而不是
+                // is_absolute：Windows 上 `/x` 有根但没有盘符前缀，`..` 同样不能越过根
+                if !out.pop() && !path.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 struct ClassEntry {
     container: u32,
@@ -310,11 +330,13 @@ impl ClassPath {
         self.containers.get(idx).map(|c| c.path())
     }
 
-    /// 磁盘路径为 `path` 的容器下标。
+    /// 磁盘路径为 `path` 的容器下标。路径按字面规整（去掉 `.` / `..`）后比较：
+    /// `java-analyzer.toml` 里的 `../lib/x.jar` 和客户端拿到的绝对路径指的是同一个 jar。
     pub fn container_index(&self, path: &std::path::Path) -> Option<u32> {
+        let path = lexically_normal(path);
         self.containers
             .iter()
-            .position(|c| c.path() == path)
+            .position(|c| lexically_normal(c.path()) == path)
             .map(|i| i as u32)
     }
 
@@ -404,6 +426,22 @@ mod tests {
         assert_eq!(simple_name("Foo"), "Foo");
         assert_eq!(package_of("java/util/Map$Entry"), "java/util");
         assert_eq!(package_of("Foo"), "");
+    }
+
+    #[test]
+    fn lexical_path_normalization() {
+        use std::path::Path;
+        assert_eq!(
+            lexically_normal(Path::new("/a/b/../c/./d.jar")),
+            Path::new("/a/c/d.jar")
+        );
+        assert_eq!(
+            lexically_normal(Path::new("../lib/x.jar")),
+            Path::new("../lib/x.jar")
+        );
+        // 根目录的 `..` 还是根目录
+        assert_eq!(lexically_normal(Path::new("/../x")), Path::new("/x"));
+        assert_eq!(lexically_normal(Path::new("a/../../b")), Path::new("../b"));
     }
 
     /// 只导出一个包的 `module-info.class`。

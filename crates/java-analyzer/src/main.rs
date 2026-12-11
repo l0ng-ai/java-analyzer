@@ -133,7 +133,22 @@ fn raise_open_file_limit() {
 #[cfg(not(unix))]
 fn raise_open_file_limit() {}
 
+/// 按需提交 mimalloc 的 arena，不在保留时整块提交。Linux 上默认整块提交，常驻内存因此多出
+/// 几十到上百 MB；按需提交对速度没有可见的影响（其它平台默认就是按需）。
+///
+/// 默认值已经由 `.cargo/config.toml` 编进 mimalloc；这里给自带 `CFLAGS` 的构建环境兜底。
+/// 运行到这里时 mimalloc 已经初始化，只对之后新建的 arena 生效。
+fn tune_allocator() {
+    extern "C" {
+        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // `mi_option_arena_eager_commit`
+    const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
+    unsafe { mi_option_set(ARENA_EAGER_COMMIT, 0) };
+}
+
 fn main() {
+    tune_allocator();
     // 日志只能写到 stderr：stdout 是 LSP / DAP 的传输通道
     let filter = std::env::var("JA_LOG").unwrap_or_else(|_| "warn".to_owned());
     tracing_subscriber::fmt()

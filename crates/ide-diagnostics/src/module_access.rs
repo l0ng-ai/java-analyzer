@@ -1,9 +1,11 @@
 //! 模块可见性（JLS §7.7、§6.6.1）：命名模块里的代码只能用它读得到的模块导出的包。
 //!
-//! 只在有 `module-info.java` 的工程模块的主源码里检查 import，并且只认得清归属的包：
+//! 只在有 `module-info.java` 的工程模块的主源码里检查 import 和类型引用，并且只认得清归属的包：
 //! JDK 和带模块描述的 jar 按 `exports` 里列出的包认（只限定导出给别的模块的包也列在里面），
 //! 工作区里的类按所在工程模块的 `module-info.java` 认。自动模块（普通 jar）的名字是推出来的，
 //! 可能和构建工具用的不一致，不检查；`requires` 了找不到的模块时整个文件都不检查。
+
+use std::sync::Arc;
 
 use base_db::{Db, FileKind, ModuleId, SourceFile, SourceRootKind};
 use hir::Name as SmolStr;
@@ -11,10 +13,18 @@ use hir::{ClassId, ClassOrigin, ModuleGraph};
 use rustc_hash::FxHashSet;
 
 /// 文件所在的命名模块和它读得到的模块。
+#[derive(PartialEq, Eq)]
 pub(crate) struct ModuleAccess {
     own: SmolStr,
     project_module: ModuleId,
     readable: FxHashSet<SmolStr>,
+}
+
+/// 文件所在命名模块的可见性信息。整个文件只算一次：import、类型引用、lambda 目标类型共用。
+#[salsa::tracked]
+pub(crate) fn module_access(db: &dyn Db, file: SourceFile) -> Option<Arc<ModuleAccess>> {
+    let graph = hir::module_graph(db);
+    ModuleAccess::for_file(db, file, &graph).map(Arc::new)
 }
 
 /// 工程模块主源码根下的 `module-info.java` 声明的模块。一个工程模块里有好几个
@@ -84,6 +94,16 @@ impl ModuleAccess {
         })
     }
 
+    /// 这个文件所在模块的名字。
+    pub(crate) fn own(&self) -> &str {
+        &self.own
+    }
+
+    /// 模块 `module` 是不是这个文件所在的模块读得到的。
+    pub(crate) fn reads(&self, module: &str) -> bool {
+        self.readable.contains(module)
+    }
+
     /// 包 `package`（斜杠形式）归哪个模块：工作区的类看所在工程模块，类路径上的看谁导出它。
     fn owner_of_package(&self, graph: &ModuleGraph, package: &str) -> Option<SmolStr> {
         let mut owners = graph
@@ -127,6 +147,18 @@ impl ModuleAccess {
     pub(crate) fn check_package(&self, graph: &ModuleGraph, package: &str) -> Option<String> {
         let owner = self.owner_of_package(graph, package)?;
         self.check(graph, package, &owner)
+    }
+
+    /// `import module module;`：当前模块必须读取 `module`（javac：`module m.app does not read: m.other`）。
+    pub(crate) fn check_module_import(&self, module: &str) -> Option<String> {
+        if self.readable.contains(module) {
+            return None;
+        }
+        let own = &self.own;
+        Some(base_db::tr!(
+            "模块 `{own}` 没有读取 `{module}`",
+            "module {own} does not read: {module}"
+        ))
     }
 
     fn check(&self, graph: &ModuleGraph, package: &str, owner: &str) -> Option<String> {

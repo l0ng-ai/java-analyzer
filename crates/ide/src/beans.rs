@@ -161,7 +161,7 @@ fn file_annotation_types(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec
     if !text.contains("@interface") {
         return Arc::new(Vec::new());
     }
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_uncached(db, file).syntax_node();
     Arc::new(
         root.descendants()
             .filter(|n| n.kind() == SyntaxKind::ANNOTATION_TYPE_DECL)

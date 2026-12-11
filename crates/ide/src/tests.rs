@@ -12,6 +12,49 @@ fn position(fx: &Fixture) -> FilePosition {
     FilePosition { file_id, offset }
 }
 
+/// 第一个包含 `needle` 的文件里的位置。
+fn position_at(fx: &Fixture, needle: &str) -> FilePosition {
+    for file in &fx.files {
+        let text: &str = file.source.text(&fx.db);
+        if let Some(idx) = text.find(needle) {
+            return FilePosition {
+                file_id: file.file_id,
+                offset: syntax::TextSize::from(idx as u32),
+            };
+        }
+    }
+    panic!("fixture 里没有 `{needle}`");
+}
+
+/// 引用所在行的文本（去掉缩进）。
+fn reference_lines(fx: &Fixture, needle: &str, include_declaration: bool) -> Vec<String> {
+    let refs =
+        references::find_all_refs(&fx.db, position_at(fx, needle), include_declaration).unwrap();
+    let file = fx.file();
+    let text: &str = file.source.text(&fx.db);
+    refs.iter()
+        .map(|r| {
+            let start = usize::from(r.range.start());
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            text[line_start..line_end].trim().to_owned()
+        })
+        .collect()
+}
+
+/// 跳转到实现的目标（名字）。
+fn implementation_names(fx: &Fixture, needle: &str) -> Vec<String> {
+    navigation::goto_implementation(&fx.db, position_at(fx, needle))
+        .map(|result| {
+            result
+                .info
+                .iter()
+                .map(|nav| slice(fx, &nav.file, nav.focus_range).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn slice<'a>(fx: &'a Fixture, file: &NavFile, range: TextRange) -> &'a str {
     let NavFile::Source(file_id) = file else {
         panic!("目标不在源码里")
@@ -168,6 +211,91 @@ fn goto_implementation_of_methods_that_cannot_be_overridden() {
         let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
         assert_eq!(result.info.len(), expected, "{source}");
     }
+}
+
+/// 只有数组元素类型不同的重载不是同一条覆写链（#154）。
+const ARRAY_OVERLOADS: &str = r#"
+class Arr {
+    void take(int[] a) {}
+    void take(String[] a) {}
+    void opts(Integer... a) {}
+    void opts(String... a) {}
+    void use(Sub s) {
+        take(new int[0]);
+        take(new String[0]);
+        opts(1, 2);
+        opts("a", "b");
+        s.take(new long[0]);
+    }
+}
+class Sub extends Arr {
+    void take(long[] a) {}
+}
+"#;
+
+#[test]
+fn references_separate_array_element_overloads() {
+    let fx = fixture(ARRAY_OVERLOADS);
+    assert_eq!(
+        reference_lines(&fx, "take(int[] a)", false),
+        vec!["take(new int[0]);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "take(String[] a)", false),
+        vec!["take(new String[0]);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "opts(Integer... a)", false),
+        vec!["opts(1, 2);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "opts(String... a)", false),
+        vec!["opts(\"a\", \"b\");".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "take(long[] a)", false),
+        vec!["s.take(new long[0]);".to_owned()]
+    );
+}
+
+#[test]
+fn goto_implementation_separates_array_element_overloads() {
+    let fx = fixture(ARRAY_OVERLOADS);
+    assert!(implementation_names(&fx, "take(int[] a)").is_empty());
+    assert!(implementation_names(&fx, "take(String[] a)").is_empty());
+    assert!(implementation_names(&fx, "opts(Integer... a)").is_empty());
+    assert!(implementation_names(&fx, "opts(String... a)").is_empty());
+    assert!(implementation_names(&fx, "take(long[] a)").is_empty());
+}
+
+#[test]
+fn override_family_follows_supertype_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    void put(T value) {}
+}
+class Sub extends Base<String> {
+    void put(String value) {}
+    void use(Sub s) {
+        s.put("x");
+    }
+}
+class User {
+    void use(Base<String> b) {
+        b.put("y");
+    }
+}
+"#,
+    );
+    assert_eq!(
+        reference_lines(&fx, "put(T value)", false),
+        vec!["s.put(\"x\");".to_owned(), "b.put(\"y\");".to_owned()]
+    );
+    assert_eq!(
+        implementation_names(&fx, "put(T value)"),
+        vec!["put".to_owned()]
+    );
 }
 
 #[test]
@@ -669,6 +797,77 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         hover::hover_for_definition(&fx.db, &def).docs.as_deref(),
         Some("Order operations."),
     );
+}
+
+#[test]
+fn hover_substitutes_inferred_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Bo$0x<>("d");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Box(String t)");
+}
+
+#[test]
+fn hover_keeps_constructor_signature_with_explicit_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Bo$0x<String>("d");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Box(String t)");
+}
+
+#[test]
+fn hover_keeps_method_signature_for_generic_method_calls() {
+    let fx = fixture(
+        r#"
+class Main {
+    static <T> T id(T t) { return t; }
+    void f() {
+        String s = id$0("x");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "static String id(String t)");
+}
+
+#[test]
+fn signature_help_substitutes_inferred_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Box<>($0"d");
+    }
+}
+"#,
+    );
+    let help = signature_help::signature_help(&fx.db, position(&fx)).unwrap();
+    assert_eq!(help.signatures.len(), 1);
+    assert_eq!(help.signatures[0].label, "Box(String t)");
 }
 
 #[test]
@@ -1687,6 +1886,69 @@ fn import_candidates(fx: &Fixture) -> Vec<String> {
         .collect()
 }
 
+/// 注解位置（`@Value`）只提供注解类型：Jackson 那些同名的嵌套 `Value` 不是注解，
+/// 不能占满候选名额，把 Spring 的 `@Value` 挤掉。
+#[test]
+fn assist_add_import_on_annotation_offers_only_annotation_types() {
+    let mut text = String::new();
+    for i in 0..10 {
+        text.push_str(&format!(
+            "//- /jackson/C{i}.java\npackage com.fasterxml.jackson.annotation;\npublic class C{i} {{ public static class Value {{}} }}\n"
+        ));
+    }
+    text.push_str(
+        "//- /spring/Value.java\npackage org.springframework.beans.factory.annotation;\npublic @interface Value { String value() default \"\"; }\n",
+    );
+    text.push_str(
+        "//- /app/Main.java\npackage app;\n\nclass Main {\n    @Val$0ue(\"${spring.data.redis.host}\")\n    String host;\n}\n",
+    );
+    let fx = fixture(&text);
+    assert_eq!(
+        import_candidates(&fx),
+        ["org.springframework.beans.factory.annotation.Value"]
+    );
+    let text = assist(&fx, "add_import").expect("应当提供导入");
+    assert!(
+        text.contains("import org.springframework.beans.factory.annotation.Value;"),
+        "{text}"
+    );
+}
+
+/// 不是注解名的位置照旧提供所有同名类，不过滤。
+#[test]
+fn assist_add_import_outside_annotation_keeps_all_kinds() {
+    let fx = fixture(
+        "//- /a/Value.java\npackage a;\npublic class Value {}\n//- /b/Value.java\npackage b;\npublic @interface Value {}\n//- /app/Main.java\npackage app;\n\nclass Main {\n    Val$0ue v;\n}\n",
+    );
+    assert_eq!(import_candidates(&fx), ["a.Value", "b.Value"]);
+}
+
+/// 注解位置没有注解类型可导入时，仍然提供“新建注解”的兜底操作。
+#[test]
+fn assist_add_import_on_annotation_without_annotation_type_keeps_create_annotation() {
+    let fx = fixture(
+        "//- /jackson/JacksonInject.java\npackage com.fasterxml.jackson.annotation;\npublic class JacksonInject { public static class Value {} }\n//- /app/Main.java\npackage app;\n\nclass Main {\n    @Val$0ue(\"x\")\n    String host;\n}\n",
+    );
+    assert!(import_candidates(&fx).is_empty());
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    let create = crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .find(|a| a.id == "create_annotation")
+        .expect("没有注解类型时应当提供新建注解");
+    assert_eq!(create.change.file_creates.len(), 1);
+    assert!(
+        create.change.file_creates[0]
+            .2
+            .contains("public @interface Value"),
+        "{:?}",
+        create.change.file_creates
+    );
+}
+
 /// 未解析的简单名限定了成员访问时，声明了这个静态成员的同名类排在最前；
 /// 别的同名类仍然提供，纯类型用法和找不到成员时保持原来的顺序。
 #[test]
@@ -2053,6 +2315,24 @@ fn assist_extract_variable() {
 }
 
 #[test]
+fn assist_extract_variable_fills_unbound_diamond_arguments() {
+    // A diamond without a target type leaves the constructed class's own type parameters; they
+    // are not in scope at the declaration, so they become `Object`. Type variables that are in
+    // scope stay.
+    let source = "import java.util.HashMap;\nimport java.util.List;\nclass Main {\n    <T> void f(List<T> items) {\n        new HashMap<>();\n        items.get(0);\n    }\n}\n";
+    let text = assist_on_selection(source, "new HashMap<>()", "extract_variable").unwrap();
+    assert!(
+        text.contains("HashMap<Object, Object> hashMap = new HashMap<>();"),
+        "{text}"
+    );
+    let text = assist_on_selection(source, "items.get(0)", "extract_variable").unwrap();
+    assert!(
+        text.contains("T t = items.get(0);") || text.contains("T get = items.get(0);"),
+        "{text}"
+    );
+}
+
+#[test]
 fn assist_extract_variable_from_a_whole_statement() {
     // `holder.getNames();` on its own (also what the `.var` postfix template selects): the
     // statement becomes the declaration.
@@ -2194,6 +2474,11 @@ class Main {
 
 /// 选中 `needle` 后取指定的代码操作并应用。
 fn assist_on_selection(source: &str, needle: &str, id: &str) -> Option<String> {
+    assist_on_selection_nth(source, needle, id, 0)
+}
+
+/// 同上，取同一个 id 的第 `nth`（从 0 数）个：提取的"替换全部"变体排在单个之后。
+fn assist_on_selection_nth(source: &str, needle: &str, id: &str, nth: usize) -> Option<String> {
     let fx = fixture(source);
     let start = source.find(needle).expect("fixture 里没有要选中的文本") as u32;
     let range = crate::FileRange {
@@ -2202,8 +2487,24 @@ fn assist_on_selection(source: &str, needle: &str, id: &str) -> Option<String> {
     };
     let found = crate::assists::assists(&fx.db, range)
         .into_iter()
-        .find(|a| a.id == id)?;
+        .filter(|a| a.id == id)
+        .nth(nth)?;
     Some(apply_change(&fx, &found.change).remove(0).1)
+}
+
+/// 选中 `needle` 后同一个 id 的代码操作有几个、带什么标题。
+fn assist_labels_on_selection(source: &str, needle: &str, id: &str) -> Vec<String> {
+    let fx = fixture(source);
+    let start = source.find(needle).expect("fixture 里没有要选中的文本") as u32;
+    let range = crate::FileRange {
+        file_id: fx.file().file_id,
+        range: TextRange::new(start.into(), (start + needle.len() as u32).into()),
+    };
+    crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .filter(|a| a.id == id)
+        .map(|a| a.label)
+        .collect()
 }
 
 #[test]
@@ -2299,6 +2600,88 @@ fn assist_extract_constant() {
         "{text}"
     );
     assert!(assist_on_selection(source, "a * 1024", "extract_constant").is_none());
+}
+
+#[test]
+fn assist_extract_constant_replace_all_occurrences() {
+    let source =
+        "class Main {\n    int f(int a) {\n        return a + 1024 + 1024 * 1024;\n    }\n}\n";
+    let labels = assist_labels_on_selection(source, "1024", "extract_constant");
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert!(
+        labels[1].contains('3') && (labels[1].contains("全部") || labels[1].contains("all")),
+        "替换全部的标题带出现次数: {labels:?}"
+    );
+    let text = assist_on_selection_nth(source, "1024", "extract_constant", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f(int a) {\n        return a + EXTRACTED + EXTRACTED * EXTRACTED;\n    }\n\n    private static final int EXTRACTED = 1024;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_constant_replace_all_skips_shadowed_name() {
+    // 同名的局部变量会遮住常量，替换进去就变成另一个符号了。
+    let source = "class Main {\n    int f() {\n        int EXTRACTED = 1;\n        return EXTRACTED + 1024 + 1024;\n    }\n}\n";
+    assert_eq!(
+        assist_labels_on_selection(source, "1024", "extract_constant").len(),
+        1
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_method_calls() {
+    let source = "class Main {\n    int calc(int x) { return x * 2; }\n    int f(int n) {\n        return calc(n) + calc(n);\n    }\n}\n";
+    let text = assist_on_selection_nth(source, "calc(n)", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int calc(int x) { return x * 2; }\n    int f(int n) {\n        int calc = calc(n);\n        return calc + calc;\n    }\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_respects_resolution() {
+    // 嵌套块里的 `value` 是局部变量，块外的两个 `value` 是字段：只替换解析到同一字段的那些。
+    let source = "class Main {\n    int f() {\n        int result = value;\n        {\n            int value = 1;\n            result += value;\n        }\n        result += value;\n        return result;\n    }\n    int value;\n}\n";
+    let text = assist_on_selection_nth(source, "value", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f() {\n        int extracted = value;\n        int result = extracted;\n        {\n            int value = 1;\n            result += value;\n        }\n        result += extracted;\n        return result;\n    }\n    int value;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_stops_at_writes() {
+    // 字段在两次出现之间被重新赋值：后面那次不能换成第一次提取的值。
+    let source = "class Main {\n    int f() {\n        int result = value + value;\n        value = 2;\n        return result + value;\n    }\n    int value;\n}\n";
+    let text = assist_on_selection_nth(source, "value", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f() {\n        int extracted = value;\n        int result = extracted + extracted;\n        value = 2;\n        return result + value;\n    }\n    int value;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_single_occurrence_has_no_replace_all_variant() {
+    let source = "class Main {\n    int f(int a) {\n        return a * 1024;\n    }\n}\n";
+    assert_eq!(
+        assist_labels_on_selection(source, "1024", "extract_constant").len(),
+        1
+    );
+    assert_eq!(
+        assist_labels_on_selection(source, "a * 1024", "extract_variable").len(),
+        1
+    );
+}
+
+#[test]
+fn assist_extract_field_replace_all_occurrences() {
+    let source = "class Main {\n    int f() {\n        return size() + size();\n    }\n    int size() { return 1; }\n}\n";
+    let text = assist_on_selection_nth(source, "size()", "extract_field", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    private final int size = size();\n\n    int f() {\n        return size + size;\n    }\n    int size() { return 1; }\n}\n"
+    );
 }
 
 #[test]

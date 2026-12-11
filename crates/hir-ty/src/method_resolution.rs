@@ -481,15 +481,20 @@ impl Call {
                 }
                 let bounds = type_param_bounds(db, id);
                 let mut parts = Vec::new();
+                let mut self_referential = false;
                 for bound in bounds.iter() {
                     let bound = bound.subst(&self.receiver_subst).subst(&bindings);
-                    if bound.contains_unknown()
-                        || self
-                            .inference
-                            .owners
-                            .iter()
-                            .any(|owner| bound.mentions_params_of(*owner))
+                    if bound.contains_unknown() {
+                        parts.clear();
+                        break;
+                    }
+                    if self
+                        .inference
+                        .owners
+                        .iter()
+                        .any(|owner| bound.mentions_params_of(*owner))
                     {
+                        self_referential = true;
                         parts.clear();
                         break;
                     }
@@ -497,6 +502,44 @@ impl Call {
                 }
                 let filled = match (bounds.is_empty(), parts.len()) {
                     (true, _) => Ty::object(db),
+                    // 上界只提到还在推断的类型参数（`P extends Prop<P>`）：javac 把 P 定成
+                    // 上界为这个上界的新类型变量（JLS 18.4）。这里近似：作为结果的类型实参时
+                    // 用无界通配符（`BEnt<Person, ?>`），作为结果类型本身时用把自引用换成
+                    // `?` 的上界（`Prop<?>`）。比 `Unknown` 保守：后面的调用能按上界继续推。
+                    (false, 0) if self_referential => {
+                        let mut unresolved = Subst::empty();
+                        for owner in &self.inference.owners {
+                            for idx in 0..n_type_params_of(db, *owner, &self.sig) {
+                                let param = TypeParamId { owner: *owner, idx };
+                                if !bindings.contains(param) {
+                                    unresolved.insert(
+                                        param,
+                                        Ty::Wildcard(crate::ty::Wildcard::Unbounded),
+                                    );
+                                }
+                            }
+                        }
+                        if mentions_as_type_arg(ty, id) {
+                            Ty::Wildcard(crate::ty::Wildcard::Unbounded)
+                        } else {
+                            let replaced: Vec<Ty> = bounds
+                                .iter()
+                                .map(|bound| {
+                                    bound
+                                        .subst(&self.receiver_subst)
+                                        .subst(&bindings)
+                                        .subst(&unresolved)
+                                })
+                                .collect();
+                            match replaced.len() {
+                                1 => replaced
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or_else(|| Ty::object(db)),
+                                _ => Ty::Intersection(replaced.into()),
+                            }
+                        }
+                    }
                     (false, 0) => continue,
                     (false, 1) => parts.pop().unwrap_or_else(|| Ty::object(db)),
                     (false, _) => Ty::Intersection(parts.into()),
@@ -522,6 +565,22 @@ impl Call {
             res = res.erase_params_of(*owner);
         }
         res
+    }
+}
+
+/// `ty` 是否在类型实参的位置提到 `id`（`List<P>`、`Map<String, P[]>`）。`P` 本身和
+/// `P[]` 不算：那里 P 是结果类型的一部分，可以用带 `?` 的上界近似。
+fn mentions_as_type_arg(ty: &Ty, id: TypeParamId) -> bool {
+    match ty {
+        Ty::Class(_, args) => args.iter().any(|arg| {
+            arg.mentions_params_where(&|param| param == id) || mentions_as_type_arg(arg, id)
+        }),
+        Ty::Array(element) => mentions_as_type_arg(element, id),
+        Ty::Wildcard(crate::ty::Wildcard::Extends(bound) | crate::ty::Wildcard::Super(bound)) => {
+            mentions_as_type_arg(bound, id)
+        }
+        Ty::Intersection(parts) => parts.iter().any(|part| mentions_as_type_arg(part, id)),
+        _ => false,
     }
 }
 
@@ -556,6 +615,12 @@ pub fn resolve_call(
 
     for candidate in candidates {
         let sig = method_sig(db, candidate.id);
+        // 显式写出的类型实参个数必须和方法的类型参数个数相同，否则这个方法不适用
+        // （JLS §15.12.2.1、§15.9.3）：`new <String> G(null)` 不会选 `<T, U> G(String)`
+        if !explicit_type_args.is_empty() && explicit_type_args.len() != sig.n_type_params as usize
+        {
+            continue;
+        }
         let method_owner = GenericOwner::Method(candidate.id);
         let mut owners = vec![method_owner];
         owners.extend_from_slice(extra_owners);
@@ -797,6 +862,13 @@ fn args_applicable(db: &dyn Db, call: &Call, args: &[Arg], allow_boxing: bool) -
         match arg {
             Arg::Ty(arg_ty) => {
                 let fits = |param: &Ty| {
+                    // 固定的类型变量（不是这次调用正在推断的）：具体类型即使满足上界也
+                    // 不能传进去，装箱之后也不行（`T extends Number` 收 `Integer` 是错误）
+                    if let Ty::TypeParam(p) = param {
+                        if !call.inference.owners.contains(&p.owner) {
+                            return fixed_type_param_accepts(arg_ty);
+                        }
+                    }
                     if allow_boxing {
                         is_assignable(db, arg_ty, param)
                     } else {
@@ -864,6 +936,16 @@ fn lambda_return_fits(
         return true;
     }
     is_assignable(db, ret, &expected)
+}
+
+/// 固定的类型变量（不是本次调用正在推断的那个）能接受哪些实参：只有类型变量本身、
+/// 它的子类型变量、`null` 和未知类型。具体类型即使满足上界也不行（JLS §4.10.2：
+/// 类型变量是它上界的子类型，反过来不成立），装箱之后也不行。交叉类型和通配符保守放行。
+fn fixed_type_param_accepts(arg: &Ty) -> bool {
+    matches!(
+        arg,
+        Ty::TypeParam(_) | Ty::Null | Ty::Unknown | Ty::Intersection(_) | Ty::Wildcard(_)
+    )
 }
 
 /// 没有谁比别人都具体的候选里，没有别的候选比它更具体的那些（按方法去重）。

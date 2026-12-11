@@ -206,7 +206,7 @@ fn module_annotations_tracked(
     let class_path = workspace(db).class_path(db);
     // 多版本 jar 常把 `module-info.class` 放在 `META-INF/versions/N/` 下
     let file = std::iter::once("module-info".to_owned())
-        .chain((9..=30).map(|v| format!("META-INF/versions/{v}/module-info")))
+        .chain(crate::index::versioned_entries("module-info"))
         .find_map(|name| class_path.load_from(container, &name));
     let annotations = file
         .map(|file| annotations_of(&file.annotations, &file.annotation_args))

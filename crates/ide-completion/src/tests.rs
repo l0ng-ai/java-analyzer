@@ -734,3 +734,76 @@ fn class_header_keywords_follow_the_clauses_written() {
         );
     }
 }
+
+/// 包声明放错文件时，它声明的包不能出现在 import 补全里：补全只给目录支持的包。
+#[test]
+fn import_completion_ignores_a_misdeclared_package() {
+    use base_db::{
+        salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
+        SourceRoot, SourceRootKind,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.bbb.demo;
+
+class Wrong {}
+//- /app/src/main/java/com/example/Main.java
+import com.$0;
+
+class Main {}
+"#,
+    );
+    let roots = [SourceRoot {
+        path: PathBuf::from("/app/src/main/java"),
+        kind: SourceRootKind::Main,
+    }];
+    let entries: Vec<_> = fx
+        .files
+        .iter()
+        .map(|file| {
+            (
+                file.file_id,
+                FileEntry {
+                    source: file.source,
+                    kind: FileKind::Workspace {
+                        module: Some(ModuleId(0)),
+                        root: SourceRootKind::Main,
+                    },
+                },
+            )
+        })
+        .collect();
+    let project = ProjectGraph {
+        modules: vec![ModuleData {
+            name: "app".to_owned(),
+            root: PathBuf::from("/app"),
+            source_roots: roots.to_vec(),
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            transitive_dependencies: false,
+        }],
+        ..ProjectGraph::default()
+    };
+    let db = &mut fx.db;
+    let ws = workspace(db);
+    let mut all = (**ws.files(db)).clone();
+    for (file_id, entry) in entries {
+        all.insert(file_id, entry);
+    }
+    ws.set_files(db).to(Arc::new(all));
+    ws.set_project(db).to(Arc::new(project));
+
+    let (file, _, offset) = fx.position();
+    let items = completions(&fx.db, file, offset, &CompletionConfig::default()).items;
+    let labels = labels(&items);
+    assert!(labels.contains(&"example"), "{labels:?}");
+    assert!(!labels.contains(&"bbb"), "{labels:?}");
+}

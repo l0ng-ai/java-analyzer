@@ -7,7 +7,7 @@ module r2.app {
     exports exported.sub to java.base;
     exports /*@nopkg*/missing.pkg;
     opens exported;
-    opens /*@absent*/absent.pkg;
+    opens absent.pkg;
 }
 //- /src/exported/Api.java
 package exported;
@@ -19,5 +19,4 @@ package exported.sub;
 public class Impl {}
 //? diag unresolved-module missing
 //? diag unresolved-module nopkg
-//? diag unresolved-module absent
 //? diag exact

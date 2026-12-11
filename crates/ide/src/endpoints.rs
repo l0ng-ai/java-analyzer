@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile};
 use hir::Definition;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
@@ -466,6 +466,8 @@ enum Role {
     Contract,
     /// 实现接口的具体类（控制器、JAX-RS 资源类）
     Implementation,
+    /// 抽象基类：具体子类继承它的处理方法（抽象类本身不会被注册成端点）
+    Base,
     /// `@FeignClient` 接口：服务名和 url / path 拼出的前缀
     Feign {
         service: Option<String>,
@@ -489,11 +491,24 @@ struct MethodShape {
 struct TypeShape {
     name: String,
     role: Role,
-    /// `extends` / `implements` 里的简单名
-    supers: Vec<String>,
+    /// `extends` 子句里的简单名：类是父类，接口是父接口
+    extends: Vec<String>,
+    /// `implements` 子句里的简单名
+    implements: Vec<String>,
     /// 类型上的 `@RequestMapping` / `@Path`
     prefixes: Option<Vec<String>>,
     methods: Vec<MethodShape>,
+}
+
+impl TypeShape {
+    /// `extends` 和 `implements` 里写到的类型（契约匹配用）。
+    fn supers(&self) -> impl Iterator<Item = &String> {
+        self.extends.iter().chain(&self.implements)
+    }
+
+    fn is_class(&self) -> bool {
+        matches!(self.role, Role::Base | Role::Implementation)
+    }
 }
 
 fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
@@ -505,23 +520,21 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
             .map(|(_, a)| a)
     };
     let is_interface = decl.syntax().kind() == SyntaxKind::INTERFACE_DECL;
-    let supers: Vec<String> = decl
-        .syntax()
-        .children()
-        .filter(|c| {
-            matches!(
-                c.kind(),
-                SyntaxKind::EXTENDS_CLAUSE | SyntaxKind::IMPLEMENTS_CLAUSE
-            )
-        })
-        .flat_map(|clause| {
+    let mut extends = Vec::new();
+    let mut implements = Vec::new();
+    for clause in decl.syntax().children() {
+        let target = match clause.kind() {
+            SyntaxKind::EXTENDS_CLAUSE => &mut extends,
+            SyntaxKind::IMPLEMENTS_CLAUSE => &mut implements,
+            _ => continue,
+        };
+        target.extend(
             clause
                 .children()
                 .filter_map(ast::ClassType::cast)
-                .collect::<Vec<_>>()
-        })
-        .filter_map(|t| t.name_ref().map(|n| n.text().to_string()))
-        .collect();
+                .filter_map(|t| t.name_ref().map(|n| n.text().to_string())),
+        );
+    }
     let prefixes = find("RequestMapping")
         .map(|a| paths_of(a, &["value", "path"]))
         .or_else(|| find("Path").map(|a| paths_of(a, &["value"])));
@@ -541,8 +554,10 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
         });
     }
     let name = decl.name()?.text().to_string();
+    let has_supers = !extends.is_empty() || !implements.is_empty();
+    let has_mapping = prefixes.is_some() || methods.iter().any(|m| !m.verbs.is_empty());
     let role = if let Some(feign) = find("FeignClient") {
-        if supers.is_empty() {
+        if !has_supers {
             return None;
         }
         let service = attribute_strings(feign, &["value", "name"])
@@ -566,16 +581,26 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
             .children()
             .find_map(ast::ModifierList::cast)
             .is_some_and(|m| m.has(SyntaxKind::ABSTRACT_KW));
-        // Feign 的降级实现也实现同一个接口，但不是服务端
-        if supers.is_empty() || is_abstract || name.ends_with("Fallback") {
+        // 抽象基类本身不会被注册，但具体子类继承它的映射：没有父类型也没有可继承的映射时不用记。
+        // 具体类没有父类型时只在它有映射（可能被别的类继承）时保留。
+        if !has_supers && !has_mapping {
             return None;
         }
-        Role::Implementation
+        // Feign 的降级实现也实现同一个接口，但不是服务端
+        if !is_abstract && name.ends_with("Fallback") {
+            return None;
+        }
+        if is_abstract {
+            Role::Base
+        } else {
+            Role::Implementation
+        }
     };
     Some(TypeShape {
         name,
         role,
-        supers,
+        extends,
+        implements,
         prefixes,
         methods,
     })
@@ -592,7 +617,7 @@ fn file_shapes(db: &dyn Db, file: SourceFile) -> Arc<Vec<TypeShape>> {
     {
         return Arc::new(Vec::new());
     }
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_uncached(db, file).syntax_node();
     Arc::new(
         root.descendants()
             .filter_map(ast::TypeDecl::cast)
@@ -604,26 +629,54 @@ fn file_shapes(db: &dyn Db, file: SourceFile) -> Arc<Vec<TypeShape>> {
 /// 一个文件里的类型形状，连同文件和所属模块。
 type FileShapes = (FileId, Option<ModuleId>, Arc<Vec<TypeShape>>);
 
-/// 契约接口带来的端点：实现它的类上的方法是服务端端点（映射注解从接口继承），
-/// 继承它的 Feign 客户端调用这些端点（客户端端点的位置就是契约里的方法声明）。
+/// 一个端点的身份（不含类名）：同一条路由在同一个方法声明上只算一个。
+type EndpointKey = (FileId, TextRange, SmolStr, String, bool);
+
+fn endpoint_key(e: &Endpoint) -> EndpointKey {
+    (
+        e.file_id,
+        e.focus_range,
+        e.verb.clone(),
+        e.path.clone(),
+        e.is_client(),
+    )
+}
+
+/// 契约接口和基类继承带来的端点。
+///
+/// 契约：实现接口的类上的方法是服务端端点（映射注解从接口继承），继承它的 Feign 客户端
+/// 调用这些端点（客户端端点的位置就是契约里的方法声明）。
+///
+/// 继承：具体控制器沿父类链找到带映射的方法，用具体类的类级前缀生成端点。覆写不带映射时
+/// 继承父类的映射，带映射时替换它，重载各算一个。
 fn contract_endpoints(shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
-    let mut contracts: rustc_hash::FxHashMap<&str, Vec<(FileId, &TypeShape)>> = Default::default();
+    let mut contracts: FxHashMap<&str, Vec<(FileId, &TypeShape)>> = Default::default();
+    let mut types: FxHashMap<&str, Vec<(FileId, &TypeShape)>> = Default::default();
     for (file_id, _, file_shapes) in shapes {
-        for shape in file_shapes.iter().filter(|s| s.role == Role::Contract) {
-            contracts
-                .entry(shape.name.as_str())
-                .or_default()
-                .push((*file_id, shape));
+        for shape in file_shapes.iter() {
+            match shape.role {
+                Role::Contract => contracts
+                    .entry(shape.name.as_str())
+                    .or_default()
+                    .push((*file_id, shape)),
+                Role::Base | Role::Implementation => {
+                    types
+                        .entry(shape.name.as_str())
+                        .or_default()
+                        .push((*file_id, shape));
+                }
+                Role::Feign { .. } => {}
+            }
         }
     }
-    if contracts.is_empty() {
-        return;
-    }
-    for (file_id, module, file_shapes) in shapes {
+    // Feign 客户端：契约里的每个映射方法都是一个客户端端点，位置在契约的方法声明上
+    for (_, module, file_shapes) in shapes {
         for shape in file_shapes.iter() {
+            let Role::Feign { service, base } = &shape.role else {
+                continue;
+            };
             for (contract_file, contract) in shape
-                .supers
-                .iter()
+                .supers()
                 .filter_map(|name| contracts.get(name.as_str()))
                 .flatten()
             {
@@ -631,56 +684,175 @@ fn contract_endpoints(shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
                     .prefixes
                     .clone()
                     .unwrap_or_else(|| vec![String::new()]);
-                let mapped = contract.methods.iter().filter(|m| !m.verbs.is_empty());
-                match &shape.role {
-                    Role::Implementation => {
-                        // 类自己的 `@RequestMapping` 优先，没有时用接口上的
-                        let prefixes = shape.prefixes.clone().unwrap_or(contract_prefixes);
-                        for cm in mapped {
-                            let Some(m) = shape.methods.iter().find(|m| {
-                                m.name == cm.name && m.params == cm.params && m.verbs.is_empty()
-                            }) else {
-                                continue;
-                            };
-                            push_endpoints(
-                                out,
-                                *file_id,
-                                *module,
-                                Side::Server,
-                                &shape.name,
-                                m,
-                                cm,
-                                &prefixes,
-                                Vec::new(),
-                            );
-                        }
-                    }
-                    Role::Feign { service, base } => {
-                        let prefixes: Vec<String> = shape
-                            .prefixes
-                            .clone()
-                            .unwrap_or(contract_prefixes)
-                            .iter()
-                            .map(|p| join_path(base, p))
-                            .collect();
-                        let side = Side::Client {
-                            service: service.clone(),
-                        };
-                        for cm in mapped {
-                            push_endpoints(
-                                out,
-                                *contract_file,
-                                *module,
-                                side.clone(),
-                                &shape.name,
-                                cm,
-                                cm,
-                                &prefixes,
-                                cm.literals.clone(),
-                            );
-                        }
-                    }
-                    Role::Contract => {}
+                let prefixes: Vec<String> = shape
+                    .prefixes
+                    .clone()
+                    .unwrap_or(contract_prefixes)
+                    .iter()
+                    .map(|p| join_path(base, p))
+                    .collect();
+                let side = Side::Client {
+                    service: service.clone(),
+                };
+                for cm in contract.methods.iter().filter(|m| !m.verbs.is_empty()) {
+                    push_endpoints(
+                        out,
+                        *contract_file,
+                        *module,
+                        side.clone(),
+                        &shape.name,
+                        cm,
+                        cm,
+                        &prefixes,
+                        cm.literals.clone(),
+                    );
+                }
+            }
+        }
+    }
+    // 具体控制器：父类链上继承的方法
+    let mut inherited = Vec::new();
+    for (file_id, module, file_shapes) in shapes {
+        for shape in file_shapes
+            .iter()
+            .filter(|s| s.role == Role::Implementation)
+        {
+            inherited_endpoints(&types, &contracts, shape, *file_id, *module, &mut inherited);
+        }
+    }
+    if inherited.is_empty() {
+        return;
+    }
+    // 同一个方法上同一条路由只留一个（不同子类、基类自己都算出来时）；具体子类的排在后面，
+    // 优先于基类自己的那条（抽象类本身不会被注册）。
+    let mut seen = FxHashSet::default();
+    let mut kept = Vec::new();
+    for endpoint in inherited.into_iter().rev() {
+        if seen.insert(endpoint_key(&endpoint)) {
+            kept.push(endpoint);
+        }
+    }
+    let keys: FxHashSet<EndpointKey> = kept.iter().map(endpoint_key).collect();
+    out.retain(|e| !keys.contains(&endpoint_key(e)));
+    out.extend(kept);
+}
+
+/// 父类链：自己、父类、祖父类……（按简单名，防环），连同每个声明所在的文件。
+fn class_chain<'a>(
+    types: &FxHashMap<&str, Vec<(FileId, &'a TypeShape)>>,
+    shape: &'a TypeShape,
+    file_id: FileId,
+) -> Vec<(FileId, &'a TypeShape)> {
+    let mut chain = vec![(file_id, shape)];
+    let mut seen: FxHashSet<&str> = FxHashSet::default();
+    seen.insert(shape.name.as_str());
+    let mut current = shape;
+    while let Some(parent) = current.extends.first() {
+        let Some(&(next_file, next)) = types
+            .get(parent.as_str())
+            .and_then(|shapes| shapes.iter().find(|(_, s)| s.is_class()))
+        else {
+            break;
+        };
+        if !seen.insert(next.name.as_str()) {
+            break;
+        }
+        chain.push((next_file, next));
+        current = next;
+    }
+    chain
+}
+
+/// 具体控制器 `shape` 从父类链继承的端点：父类上带映射的方法、覆写继承的映射、契约的映射。
+fn inherited_endpoints(
+    types: &FxHashMap<&str, Vec<(FileId, &TypeShape)>>,
+    contracts: &FxHashMap<&str, Vec<(FileId, &TypeShape)>>,
+    shape: &TypeShape,
+    file_id: FileId,
+    module: Option<ModuleId>,
+    out: &mut Vec<Endpoint>,
+) {
+    let chain = class_chain(types, shape, file_id);
+    // 最近的类级 `@RequestMapping`：子类优先，然后父类
+    let prefix = chain.iter().find_map(|(_, s)| s.prefixes.clone());
+    // 链上任一类型实现的契约
+    let implemented: Vec<&TypeShape> = chain
+        .iter()
+        .flat_map(|(_, s)| s.supers())
+        .filter_map(|name| contracts.get(name.as_str()))
+        .flatten()
+        .map(|(_, contract)| *contract)
+        .collect();
+    if chain.len() == 1 && implemented.is_empty() {
+        return;
+    }
+    // 每个签名只处理链上最近的声明：更近的覆写挡住更远的同名同参数方法
+    let mut seen: FxHashSet<(SmolStr, usize)> = FxHashSet::default();
+    for (depth, (decl_file, current)) in chain.iter().enumerate() {
+        for method in &current.methods {
+            if !seen.insert((method.name.clone(), method.params)) {
+                continue;
+            }
+            // 自己声明的映射由 `type_endpoints` 处理
+            if depth == 0 && !method.verbs.is_empty() {
+                continue;
+            }
+            let inherited = chain[depth + 1..]
+                .iter()
+                .flat_map(|(_, a)| a.methods.iter())
+                .find(|m| {
+                    m.name == method.name && m.params == method.params && !m.verbs.is_empty()
+                });
+            if !method.verbs.is_empty() {
+                let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
+                push_endpoints(
+                    out,
+                    *decl_file,
+                    module,
+                    Side::Server,
+                    &shape.name,
+                    method,
+                    method,
+                    &prefixes,
+                    Vec::new(),
+                );
+            } else if let Some(mapping) = inherited {
+                let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
+                push_endpoints(
+                    out,
+                    *decl_file,
+                    module,
+                    Side::Server,
+                    &shape.name,
+                    method,
+                    mapping,
+                    &prefixes,
+                    Vec::new(),
+                );
+            } else {
+                for contract in &implemented {
+                    let Some(cm) = contract.methods.iter().find(|m| {
+                        m.name == method.name && m.params == method.params && !m.verbs.is_empty()
+                    }) else {
+                        continue;
+                    };
+                    let contract_prefixes = contract
+                        .prefixes
+                        .clone()
+                        .unwrap_or_else(|| vec![String::new()]);
+                    // 类自己的 `@RequestMapping` 优先，没有时用接口上的
+                    let prefixes = prefix.clone().unwrap_or(contract_prefixes);
+                    push_endpoints(
+                        out,
+                        *decl_file,
+                        module,
+                        Side::Server,
+                        &shape.name,
+                        method,
+                        cm,
+                        &prefixes,
+                        Vec::new(),
+                    );
                 }
             }
         }
@@ -733,7 +905,7 @@ fn file_endpoints(db: &dyn Db, file: SourceFile) -> Arc<Vec<Endpoint>> {
     if !text.contains("Mapping") && !text.contains("@Path") && !text.contains("Exchange") {
         return Arc::new(Vec::new());
     }
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_uncached(db, file).syntax_node();
     let mut res = Vec::new();
     for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
         type_endpoints(&decl, file.file_id(db), &mut res);
@@ -741,21 +913,42 @@ fn file_endpoints(db: &dyn Db, file: SourceFile) -> Arc<Vec<Endpoint>> {
     Arc::new(res)
 }
 
+/// 文本里可能有 Spring MVC 或 JAX-RS 的映射注解（`@GetMapping`、`@RequestMapping`、`@Path`、
+/// 从 `javax.ws.rs` / `jakarta.ws.rs` 导入的 `@GET` 等）。`Mapping` 只算注解里的：
+/// `CharsetMapping` 这样的普通类名很常见。
+fn may_mention_mapping(text: &str) -> bool {
+    text.contains("@Path")
+        || text.contains("ws.rs")
+        || text.match_indices("Mapping").any(|(at, _)| {
+            text[..at]
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                .ends_with('@')
+        })
+}
+
 /// 工作区里的全部端点（服务端和客户端）。
 #[salsa::tracked]
 fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
     let files = workspace(db).files(db);
+    let workspace_files = files.workspace_files();
+    // 契约接口的方法上一定有映射注解。没有一个文件提到映射注解时（不是 Web 工程）就没有契约，
+    // 不必为找它的实现类解析每个继承了别的类型的文件
+    let contracts_possible = workspace_files
+        .iter()
+        .any(|(_, file)| may_mention_mapping(file.text(db)));
     let mut res = Vec::new();
     let mut shapes = Vec::new();
-    for (file_id, file) in files.workspace_files() {
+    for (file_id, file) in workspace_files {
         db.unwind_if_revision_cancelled();
         let module = match files.get(file_id).map(|entry| entry.kind) {
             Some(FileKind::Workspace { module, .. }) => module,
             _ => None,
         };
-        let file_shapes = file_shapes(db, file);
-        if !file_shapes.is_empty() {
-            shapes.push((file_id, module, file_shapes));
+        if contracts_possible {
+            let file_shapes = file_shapes(db, file);
+            if !file_shapes.is_empty() {
+                shapes.push((file_id, module, file_shapes));
+            }
         }
         let found = file_endpoints(db, file);
         if found.is_empty() {
@@ -1022,17 +1215,48 @@ fn endpoint_ranges(db: &dyn Db, file: SourceFile) -> Arc<Vec<TextRange>> {
         }
     }
     // 只收 `contract_endpoints` 可能放端点的位置：契约里带映射的方法（客户端端点，连同映射字符串）
-    // 和实现类里不带映射的方法名；Feign 接口的端点都在契约文件里
+    // 和实现类 / 基类里不带映射的方法名；Feign 接口的端点都在契约文件里。
+    // 没有父类型又没有映射的类型不会继承出端点，它的普通方法不必进闸门。
     for shape in file_shapes(db, file).iter() {
+        let linked = shape.supers().next().is_some();
         for m in &shape.methods {
             match shape.role {
                 Role::Contract if !m.verbs.is_empty() => push(m.focus_range, &m.literals),
-                Role::Implementation if m.verbs.is_empty() => push(m.focus_range, &[]),
+                Role::Implementation | Role::Base if linked && m.verbs.is_empty() => {
+                    push(m.focus_range, &[]);
+                }
                 _ => {}
             }
         }
     }
     Arc::new(ranges)
+}
+
+/// 文件所属的模块（端点带上它，匹配服务名和 context-path 时用）。
+fn file_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId> {
+    match workspace(db).files(db).get(file_id).map(|entry| entry.kind) {
+        Some(FileKind::Workspace { module, .. }) => module,
+        _ => None,
+    }
+}
+
+/// 文件自己声明的端点（`file_endpoints`）里满足 `hit` 的，补上模块。
+/// 契约 / 父类推导出来的端点在别的文件里，这时返回空，由调用方决定要不要查整个工作区。
+fn endpoints_in_file(
+    db: &dyn Db,
+    file: SourceFile,
+    hit: impl Fn(&Endpoint) -> bool,
+) -> Vec<Endpoint> {
+    let module = file_module(db, file.file_id(db));
+    file_endpoints(db, file)
+        .iter()
+        .filter(|e| hit(e))
+        .cloned()
+        .map(|mut e| {
+            e.module = module;
+            e
+        })
+        .collect()
 }
 
 /// 文件的端点范围里有没有 `hit` 的。没有时不必算整个工作区的端点：第一次在普通方法上悬停或
@@ -1054,6 +1278,11 @@ fn endpoints_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Vec<Endpoint
     if !may_have_endpoint(db, file, |range| range.contains_inclusive(offset)) {
         return Vec::new();
     }
+    // 文件里直接声明的端点先算：普通控制器方法只需要这个文件，不扫整个工作区
+    let direct = endpoints_in_file(db, file, |e| e.contains(offset));
+    if !direct.is_empty() {
+        return direct;
+    }
     let file_id = file.file_id(db);
     // 契约接口里的方法上可能有推出来的客户端端点：从整个工作区的端点里找
     workspace_endpoints(db)
@@ -1074,6 +1303,7 @@ fn endpoints_of_method(db: &dyn Db, def: &Definition) -> Vec<Endpoint> {
     if !may_have_endpoint(db, source.file, |range| range == source.focus_range) {
         return Vec::new();
     }
+    // 悬停要列出继承来的路由（具体子类的端点也在基类的方法声明上），所以这里查整个工作区
     let file_id = source.file.file_id(db);
     workspace_endpoints(db)
         .iter()
@@ -1185,11 +1415,27 @@ pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{attribute_strings, join_path, match_score, segments, url_path};
+    use super::{
+        attribute_strings, join_path, match_score, may_mention_mapping, segments, url_path,
+    };
     use syntax::ast::{self, AstNode};
 
-    /// 光标所在文件里没有端点相关的方法时，悬停和跳转不计算整个工作区的端点；
-    /// 控制器方法上照样算，悬停仍列出路由。
+    #[test]
+    fn mapping_mentions_are_annotations() {
+        assert!(may_mention_mapping("@GetMapping(\"/x\") String x();"));
+        assert!(may_mention_mapping(
+            "@org.springframework.web.bind.annotation.RequestMapping"
+        ));
+        assert!(may_mention_mapping("import jakarta.ws.rs.GET;"));
+        assert!(may_mention_mapping("@Path(\"/x\")"));
+        assert!(!may_mention_mapping(
+            "class CharsetMapping { ByteMapping m; }"
+        ));
+        assert!(!may_mention_mapping("Mapping"));
+    }
+
+    /// 普通方法：悬停和跳转都不计算整个工作区的端点。控制器方法：跳转只用这个文件的端点
+    /// （只有客户端端点需要跨文件匹配），悬停要列出继承来的路由，仍然查整个工作区。
     #[test]
     fn plain_methods_skip_workspace_endpoints() {
         use crate::{hover, navigation, FilePosition};
@@ -1198,7 +1444,8 @@ mod tests {
 package p;
 @interface GetMapping { String[] value() default {}; }
 @interface RestController {}
-@RestController class Api { @GetMapping("/x") String x() { return ""; } }
+@interface FeignClient { String value() default ""; String name() default ""; }
+@RestController class Api { @GetMapping("/x") String x() { return ""; } void helper() {} }
 //- /p/Plain.java
 package p;
 class Plain {
@@ -1218,15 +1465,81 @@ class Plain {
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
 
-        let fx =
-            test_fixture::fixture(&text.replace("$0", "").replace("String x()", "String $0x()"));
-        let (_, file_id, offset) = fx.position();
+        // 控制器文件里的普通方法：同文件有端点，但它不是端点，也不扫
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, FilePosition { file_id, offset })
+            hover::hover(&fx.db, at(&fx, "/p/Api.java", "helper"))
+        });
+        assert!(found.is_some());
+        assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
+
+        // 控制器方法：悬停仍要查继承来的路由
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, at(&fx, "/p/Api.java", "x()"))
         });
         let docs = found.unwrap().info.docs.unwrap_or_default();
         assert!(docs.contains("GET /x"), "{docs}");
         assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
+        // 跳转只看客户端端点：服务端方法不需要扫整个工作区
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            navigation::goto_definition(&fx.db, at(&fx, "/p/Api.java", "x()"))
+        });
+        assert!(found.is_some());
+        assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
+
+        // Feign 客户端方法：服务端端点在别的文件，必须查整个工作区。
+        // 单独一个 fixture：工作区端点在同一个数据库里算过一次之后就命中缓存了。
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Api.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+@interface FeignClient { String value() default ""; String name() default ""; }
+@RestController class Api { @GetMapping("/x") String x() { return ""; } }
+//- /p/Client.java
+package p;
+@FeignClient(name = "api") interface Client { @GetMapping("/x") String call(); }
+"#,
+        );
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, at(&fx, "/p/Client.java", "call"))
+        });
+        let docs = found.unwrap().info.docs.unwrap_or_default();
+        assert!(docs.contains("GET /x"), "{docs}");
+        assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
+    }
+
+    /// 工作区里没有映射注解时没有契约接口：在实现了接口的类的方法上悬停，只看光标所在的文件，
+    /// 不为找契约的实现逐个解析继承了别的类型的文件。
+    #[test]
+    fn non_web_workspace_skips_contract_shapes() {
+        use crate::{hover, FilePosition};
+        let text = r#"
+//- /p/Shape.java
+package p;
+interface Shape { double area(); }
+//- /p/CharsetMapping.java
+package p;
+class CharsetMapping {}
+//- /p/Square.java
+package p;
+class Square implements Shape { public double area() { return 4; } }
+//- /p/Circle.java
+package p;
+class Circle implements Shape {
+    static final CharsetMapping MAPPING = null;
+    public double area() { return 3; }
+    double twice() { return 2 * are$0a(); }
+}
+"#;
+        let fx = test_fixture::fixture(text);
+        let (_, file_id, offset) = fx.position();
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, FilePosition { file_id, offset })
+        });
+        assert!(found.is_some());
+        assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
+        assert_eq!(executions.count("file_shapes"), 1, "{executions:?}");
     }
 
     /// 文件里第一个 `name` 的位置。
@@ -1237,6 +1550,252 @@ class Plain {
             file_id: file.file_id,
             offset: (offset as u32).into(),
         }
+    }
+
+    /// 工作区里的服务端端点：`(路由, 类名)`。
+    fn routes(fx: &test_fixture::Fixture) -> Vec<(String, Option<String>)> {
+        super::workspace_endpoints(&fx.db)
+            .iter()
+            .filter(|e| !e.is_client())
+            .map(|e| (e.route(), e.class_name.clone()))
+            .collect()
+    }
+
+    fn has_route(routes: &[(String, Option<String>)], route: &str, class: &str) -> bool {
+        routes
+            .iter()
+            .any(|(r, c)| r == route && c.as_deref() == Some(class))
+    }
+
+    /// #182：抽象基类上的处理方法，用具体子类的类级前缀，端点在基类的方法声明上。
+    /// 基类自己的那条仍然保留。
+    #[test]
+    fn inherited_handler_uses_concrete_prefix() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Web.java
+package p;
+@interface RequestMapping { String[] value() default {}; }
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+//- /p/BaseCrud.java
+package p;
+public abstract class BaseCrud<T> {
+    @GetMapping("/list") public T list() { return null; }
+}
+//- /p/OrderController.java
+package p;
+@RestController
+@RequestMapping("/orders")
+public class OrderController extends BaseCrud<String> {}
+//- /p/UserController.java
+package p;
+@RestController
+@RequestMapping("/users")
+public class UserController extends BaseCrud<String> {}
+"#,
+        );
+        let routes = routes(&fx);
+        assert!(
+            has_route(&routes, "GET /orders/list", "OrderController"),
+            "{routes:?}"
+        );
+        assert!(
+            has_route(&routes, "GET /users/list", "UserController"),
+            "{routes:?}"
+        );
+        assert!(has_route(&routes, "GET /list", "BaseCrud"), "{routes:?}");
+    }
+
+    /// 子类没有自己的前缀时，基类的那条路由只列一次，归到具体子类。
+    #[test]
+    fn inherited_route_is_not_listed_twice() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Web.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+//- /p/Base.java
+package p;
+public abstract class Base {
+    @GetMapping("/list") public String list() { return ""; }
+}
+//- /p/ChildController.java
+package p;
+public class ChildController extends Base {}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let list: Vec<_> = all.iter().filter(|e| e.route() == "GET /list").collect();
+        assert_eq!(list.len(), 1, "{all:?}");
+        assert_eq!(list[0].class_name.as_deref(), Some("ChildController"));
+    }
+
+    /// 多级继承：最近的类级 `@RequestMapping` 生效；子类没有再往上找。
+    #[test]
+    fn inherited_mapping_walks_multiple_levels() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Web.java
+package p;
+@interface RequestMapping { String[] value() default {}; }
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+//- /p/Base.java
+package p;
+public abstract class Base<T> {
+    @GetMapping("/list") public T list() { return null; }
+}
+//- /p/Middle.java
+package p;
+@RequestMapping("/middle")
+public abstract class Middle<T> extends Base<T> {}
+//- /p/OrderController.java
+package p;
+@RestController
+@RequestMapping("/orders")
+public class OrderController extends Middle<String> {}
+//- /p/PlainController.java
+package p;
+@RestController
+public class PlainController extends Middle<String> {}
+"#,
+        );
+        let routes = routes(&fx);
+        assert!(
+            has_route(&routes, "GET /orders/list", "OrderController"),
+            "{routes:?}"
+        );
+        assert!(
+            has_route(&routes, "GET /middle/list", "PlainController"),
+            "{routes:?}"
+        );
+    }
+
+    /// 覆写带映射时替换继承的映射；不带映射时继承；重载各算一个。
+    #[test]
+    fn inherited_override_and_overload_rules() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Web.java
+package p;
+@interface RequestMapping { String[] value() default {}; }
+@interface GetMapping { String[] value() default {}; }
+@interface PostMapping { String[] value() default {}; }
+@interface RestController {}
+//- /p/Base.java
+package p;
+public abstract class Base {
+    @GetMapping("/list") public String list() { return ""; }
+    @GetMapping("/{id}") public String list(int id) { return ""; }
+    @GetMapping("/find") public String find() { return ""; }
+}
+//- /p/OrderController.java
+package p;
+@RestController
+@RequestMapping("/orders")
+public class OrderController extends Base {
+    @Override @PostMapping("/create") public String list() { return ""; }
+    @Override public String find() { return ""; }
+}
+"#,
+        );
+        let routes = routes(&fx);
+        assert!(
+            has_route(&routes, "POST /orders/create", "OrderController"),
+            "{routes:?}"
+        );
+        assert!(
+            !has_route(&routes, "GET /orders/list", "OrderController"),
+            "{routes:?}"
+        );
+        // 重载：父类的另一个 list(int) 还在
+        assert!(
+            has_route(&routes, "GET /orders/{id}", "OrderController"),
+            "{routes:?}"
+        );
+        // 覆写不带映射：继承父类的映射，端点在覆写的方法上
+        assert!(
+            has_route(&routes, "GET /orders/find", "OrderController"),
+            "{routes:?}"
+        );
+    }
+
+    /// 契约接口的方法由抽象基类实现时，具体子类也得到端点，前缀用子类的。
+    #[test]
+    fn inherited_contract_handler() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Web.java
+package p;
+@interface RequestMapping { String[] value() default {}; }
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+//- /p/UserApi.java
+package p;
+@RequestMapping("/api")
+public interface UserApi {
+    @GetMapping("/{id}") String get(long id);
+}
+//- /p/Base.java
+package p;
+public abstract class Base implements UserApi {
+    public String get(long id) { return ""; }
+}
+//- /p/OrderController.java
+package p;
+@RestController
+@RequestMapping("/orders")
+public class OrderController extends Base {}
+"#,
+        );
+        let routes = routes(&fx);
+        assert!(
+            has_route(&routes, "GET /orders/{id}", "OrderController"),
+            "{routes:?}"
+        );
+    }
+
+    /// Feign 客户端调用继承来的路由时，跳转到基类的方法声明。
+    #[test]
+    fn feign_client_navigates_to_inherited_handler() {
+        use crate::navigation::{self, NavFile};
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Web.java
+package p;
+@interface RequestMapping { String[] value() default {}; }
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+@interface FeignClient { String value() default ""; String name() default ""; }
+//- /p/BaseCrud.java
+package p;
+public abstract class BaseCrud<T> {
+    @GetMapping("/list") public T list() { return null; }
+}
+//- /p/OrderController.java
+package p;
+@RestController
+@RequestMapping("/orders")
+public class OrderController extends BaseCrud<String> {}
+//- /p/OrderClient.java
+package p;
+@FeignClient(name = "orders")
+public interface OrderClient {
+    @GetMapping("/orders/list") String list();
+}
+"#,
+        );
+        let base = at(&fx, "/p/BaseCrud.java", "list()");
+        let found = navigation::goto_definition(&fx.db, at(&fx, "/p/OrderClient.java", "list()"))
+            .expect("client method navigates");
+        assert_eq!(found.info.len(), 1, "{:?}", found.info);
+        let target = &found.info[0];
+        assert_eq!(
+            target.file,
+            NavFile::Source(fx.file_by_path("/p/BaseCrud.java").file_id)
+        );
+        assert_eq!(target.focus_range.start(), base.offset);
     }
 
     /// 编辑之后闸门跟着文件变：改了的路由、新加的映射都照样查得到。

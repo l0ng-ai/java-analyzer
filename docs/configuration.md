@@ -134,7 +134,11 @@ set `preview = true`.
   exports source directories, compile class paths, project group and name for each subproject.
   It resolves dependencies without compiling. Both Groovy and Kotlin DSL builds work.
   Unresolved dependencies are recorded for workspace linking, while resolved dependencies
-  remain on the class path. The cached model is reused when the build files are unchanged.
+  remain on the class path. When something is unresolved, the importer retries offline and
+  merges artifacts still present in the Gradle cache, so an unreachable repository does not
+  drop changing/SNAPSHOT dependencies (or the rest of a subproject's class path). A source set
+  left with an empty class path and unresolved dependencies is reported as a warning.
+  The cached model is reused when the build files are unchanged.
   - When an older wrapper cannot run on the JDK from `JAVA_HOME` or `java` on `PATH`, the
     importer tries the newest installed JDK that can run it. Gradle handles
     `org.gradle.java.home` from project or user `gradle.properties` itself.

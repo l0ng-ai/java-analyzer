@@ -372,6 +372,8 @@ impl<'a> Incompatibility<'a> {
                     && lower.as_ref().is_none_or(|lower| self.plain(lower, true))
             }
             Ty::TypeParam(param) => in_args || (self.in_scope)(*param),
+            // 基本类型是完全确定的：能不能转换成别的类型只看它自己
+            Ty::Primitive(_) => true,
             Ty::Unknown => in_args,
             _ => false,
         }
@@ -429,8 +431,9 @@ impl<'a> Incompatibility<'a> {
                 .bounds_of(*a)
                 .iter()
                 .all(|bound| self.is_plain(bound) && self.not_subtype(bound, sup, depth + 1)),
-            // 具体的类型不是任何类型变量的子类型
-            (Ty::Class(..) | Ty::Array(_), Ty::TypeParam(_)) => true,
+            // 具体的类型不是任何类型变量的子类型（基本类型连装箱后也不行：目标变量可能是
+            // 别的包装类型）
+            (Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_), Ty::TypeParam(_)) => true,
             (Ty::Array(a), Ty::Array(b)) => match (&**a, &**b) {
                 (a, b) if self.is_unknown(a) || self.is_unknown(b) => false,
                 (Ty::Primitive(x), Ty::Primitive(y)) => x != y,

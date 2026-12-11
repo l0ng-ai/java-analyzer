@@ -29,6 +29,7 @@ mod fields;
 mod fixes;
 mod intentions;
 mod introduce;
+mod occurrences;
 mod quick_fixes;
 mod records;
 mod refactor;
@@ -234,6 +235,11 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(parent) = name_ref.syntax().parent() else {
         return;
     };
+    // 注解名（`@Value`）的位置：只可能是注解类型，普通类写在这里编译不过
+    let annotation_position = parent.kind() == SyntaxKind::QUALIFIED_NAME
+        && parent
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::ANNOTATION);
     let is_simple_name = match parent.kind() {
         SyntaxKind::CLASS_TYPE => {
             ast::ClassType::cast(parent.clone()).is_some_and(|t| t.qualifier().is_none())
@@ -241,9 +247,7 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         SyntaxKind::NAME_EXPR => true,
         SyntaxKind::QUALIFIED_NAME => {
             ast::QualifiedName::cast(parent.clone()).is_some_and(|q| q.qualifier().is_none())
-                && parent
-                    .parent()
-                    .is_some_and(|p| p.kind() == SyntaxKind::ANNOTATION)
+                && annotation_position
         }
         _ => false,
     };
@@ -283,6 +287,14 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             // 只提供这个文件看得到的类（所在模块不依赖的模块和库里的不算）
             let visible =
                 hir::lookup_class_from(ctx.db, Some(ctx.file), &class.binary_name(ctx.db))?;
+            // 注解位置只提供注解类型：同名的嵌套类（Jackson 的 `*.Value`）不能当注解用，
+            // 还会把真正的注解挤出候选上限
+            if annotation_position
+                && !class_data(ctx.db, visible)
+                    .is_some_and(|data| data.kind == ClassKind::Annotation)
+            {
+                return None;
+            }
             Some((
                 ide_db::imports::importable_name(ctx.db, *class)?,
                 Some(visible),
@@ -824,6 +836,47 @@ fn statement_expr_at_caret(ctx: &AssistCtx<'_>) -> Option<ast::Expr> {
 }
 
 /// 选中的表达式提取成局部变量；没有选区时，光标所在的整条调用 / `new` 语句赋值给新的局部变量。
+/// `node` 所在的具名类及其外层类：这些类的类型参数在这里可以直接写出来。
+fn enclosing_classes(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> Vec<ClassId> {
+    let mut classes = Vec::new();
+    let mut current = ctx.sema.enclosing_class(ctx.file, node);
+    while let Some(class) = current {
+        classes.push(class);
+        current = hir::outer_class(ctx.db, class);
+    }
+    classes
+}
+
+/// 菱形构造在没有目标类型时（`new HashMap<>().var`）推断不出被构造类的类型实参，类型里残留着
+/// 那个类自己的类型参数 `HashMap<K, V>`，照写会生成作用域里没有的类型：换成 `Object`。
+/// 提取位置在那个类里面时类型参数在作用域里，保留。
+fn fill_unbound_class_params(db: &dyn Db, ty: &Ty, scope: &[ClassId]) -> Ty {
+    match ty {
+        Ty::Class(class, args) => {
+            let unbound = |arg: &Ty| {
+                matches!(arg, Ty::TypeParam(param)
+                    if param.owner == GenericOwner::Class(*class) && !scope.contains(class))
+            };
+            Ty::Class(
+                *class,
+                args.iter()
+                    .map(|arg| {
+                        if unbound(arg) {
+                            Ty::object(db)
+                        } else {
+                            fill_unbound_class_params(db, arg, scope)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        Ty::Array(element) => Ty::Array(std::sync::Arc::new(fill_unbound_class_params(
+            db, element, scope,
+        ))),
+        other => other.clone(),
+    }
+}
+
 fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let from_caret = ctx.range.is_empty();
     let (expr, range) = if from_caret {
@@ -906,7 +959,10 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let ty = ctx.sema.type_of_expr(ctx.file, &expr);
     let ty_text = match &ty {
         Some(Ty::Void) => return,
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => ty.display(ctx.db),
+        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
+            let scope = enclosing_classes(ctx, expr.syntax());
+            fill_unbound_class_params(ctx.db, ty, &scope).display(ctx.db)
+        }
         // `var` 要 Java 10，更低的级别退回 `Object`
         _ if ide_diagnostics::language_level(ctx.db, ctx.file).is_some_and(|l| l < 10) => {
             "Object".to_owned()
@@ -917,19 +973,31 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let stmt_start = stmt_range.start();
     let indent = ctx.indent_at(stmt_start);
     let expr_text = expr.syntax().text().to_string();
-    let edits = if whole_statement {
-        vec![TextEdit::insert(
-            range.start(),
-            format!("{ty_text} {name} = "),
-        )]
-    } else {
-        vec![
-            TextEdit::insert(
-                stmt_start,
-                format!("{ty_text} {name} = {expr_text};\n{indent}"),
-            ),
-            TextEdit::replace(range, name.as_str()),
-        ]
+    let other_occurrences = occurrences::equivalent_occurrences(ctx, &expr, Some(&stmt));
+    let make_edits = |replace_all: bool| {
+        let mut edits = if whole_statement {
+            vec![TextEdit::insert(
+                range.start(),
+                format!("{ty_text} {name} = "),
+            )]
+        } else {
+            vec![
+                TextEdit::insert(
+                    stmt_start,
+                    format!("{ty_text} {name} = {expr_text};\n{indent}"),
+                ),
+                TextEdit::replace(range, name.as_str()),
+            ]
+        };
+        if replace_all {
+            edits.extend(
+                other_occurrences
+                    .iter()
+                    .map(|range| TextEdit::replace(*range, name.as_str())),
+            );
+        }
+        edits.sort_by_key(|e| e.range.start());
+        edits
     };
     let label = if from_caret {
         base_db::trs!(
@@ -943,8 +1011,30 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         "extract_variable",
         label,
         AssistKind::RefactorExtract,
-        edits,
+        make_edits(false),
     ));
+    let count = other_occurrences.len() + 1;
+    if count > 1 {
+        let label = if from_caret {
+            base_db::tr!(
+                "将语句赋值给新的局部变量（替换全部 {} 处）",
+                "Assign statement to new local variable (replace all {} occurrences)",
+                count
+            )
+        } else {
+            base_db::tr!(
+                "提取为局部变量（替换全部 {} 处）",
+                "Extract local variable (replace all {} occurrences)",
+                count
+            )
+        };
+        out.push(ctx.assist(
+            "extract_variable",
+            label,
+            AssistKind::RefactorExtract,
+            make_edits(true),
+        ));
+    }
 }
 
 /// 把 `expr` 提到 `stmt` 之前，它是否仍然恰好在原来的时机求值一次。
