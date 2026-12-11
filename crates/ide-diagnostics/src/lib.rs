@@ -15574,4 +15574,40 @@ class Main {
             "{diags:?}"
         );
     }
+
+    #[test]
+    fn raw_target_does_not_decide_a_functional_arg_type() {
+        let diags = check(
+            r#"
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+interface F<X> { X apply(X x); }
+interface G extends F<String> {}
+class Main {
+    static <T extends Consumer<String>> T checked(T t) { return t; }
+    static <T> T mix(Supplier<T> a, T b) { return b; }
+    static G g() { return null; }
+    static void hit(String x) {}
+    @SuppressWarnings("rawtypes")
+    Consumer c = checked(x -> { String s = x; });
+    @SuppressWarnings("rawtypes")
+    F a = mix(() -> g(), x -> { hit(x); return x; });
+    @SuppressWarnings("rawtypes")
+    Consumer bad = checked(x -> { Integer i = x; });
+}
+"#,
+        );
+        let flagged: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(flagged, [(DiagnosticCode::TypeMismatch, "x")], "{diags:?}");
+    }
 }

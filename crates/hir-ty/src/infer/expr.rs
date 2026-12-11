@@ -3519,9 +3519,25 @@ impl InferCtx<'_> {
                 // （`Collector<T, ?, R>` 里的 `?` 不能把累加器类型定成 `Object`）
                 probe.unify_with_expected(db, &ret, &lower_bounds_only(expected));
                 for param in inputs {
-                    if let Some(ty) = probe.bindings.get(param).filter(|t| !t.contains_unknown()) {
-                        call.inference.bindings.insert(param, ty.clone());
-                    }
+                    let Some(ty) = probe
+                        .bindings
+                        .get(param)
+                        .filter(|t| !t.contains_unknown())
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    // 目标类型是原始类型时它只是 `T` 的上界
+                    let ty = if ret == Ty::TypeParam(param) && crate::subtype::involves_raw(db, &ty)
+                    {
+                        match self.input_from_raw_target(call, param, &ty) {
+                            Some(bound) => bound,
+                            None => continue,
+                        }
+                    } else {
+                        ty
+                    };
+                    call.inference.bindings.insert(param, ty);
                 }
             }
         }
@@ -3569,6 +3585,29 @@ impl InferCtx<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// 返回类型就是类型参数 `T`、目标类型是原始类型（`Consumer c = checked(x -> ...)`）：目标
+    /// 只给出上界 `T <: Consumer`，javac 按 `T` 的各个上界的下确界定下它。`T` 声明的上界是这个
+    /// 原始类型的参数化子类型（`T extends Consumer<String>`）时就是那个上界；否则 `T` 要由别的
+    /// 实参决定（`mix(() -> g(), x -> ...)`），不按目标类型定。
+    #[inline(never)]
+    fn input_from_raw_target(&self, call: &Call, param: TypeParamId, raw: &Ty) -> Option<Ty> {
+        let db = self.db;
+        type_param_bounds(db, param).iter().find_map(|bound| {
+            let bound = bound
+                .subst(&call.receiver_subst)
+                .subst(&call.inference.bindings);
+            let usable = !bound.contains_unknown()
+                && !call
+                    .inference
+                    .owners
+                    .iter()
+                    .any(|owner| bound.mentions_params_of(*owner))
+                && !crate::subtype::involves_raw(db, &bound)
+                && is_subtype(db, &bound.erasure(db), &raw.erasure(db));
+            usable.then_some(bound)
+        })
     }
 
     /// 方法引用 `Type::method` 引用的是 `Type` 唯一的、非泛型、非可变参数的实例方法，并且

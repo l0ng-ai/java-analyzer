@@ -46,6 +46,8 @@ public class Lib {
 //- /p/Use.java
 package p;
 
+import java.util.function.Consumer;
+
 public class Use {
     static class VehAssetUpdate {
         public String getBusinessStatus() { return null; }
@@ -57,6 +59,8 @@ public class Use {
         String getName() { return ""; }
         Long getId() { return 1L; }
     }
+
+    static void hit(String x) {}
 
     void chains() {
         Lib.table(VehAssetUpdate.class)
@@ -70,5 +74,11 @@ public class Use {
         Lib.ignore(Person::getAge, Person::getId);
         Object o = Lib.pick(Person::new, "x").toString();
     }
+
+    @SuppressWarnings("rawtypes")
+    Consumer c = Lib.checked(x -> { String s = x; });
+
+    @SuppressWarnings("rawtypes")
+    Lib.F a = Lib.mix(() -> Lib.g(), x -> { hit(x); return x; });
 }
 //? diag none
