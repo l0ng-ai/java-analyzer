@@ -13393,7 +13393,28 @@ class Main {
         java.util.List<?> bad1 = java.util.List.of(() -> {});
         java.util.List<? extends Number> bad2 = java.util.List.of(() -> {});
         Object bad3 = id(() -> {});
+        java.io.Serializable ok9 = orElse(Main::task, x -> {});
+        Object ok10 = orElse(() -> task(), x -> {});
+        java.util.function.Consumer<String> ok11 = switch (bad3.hashCode()) {
+            case 1 -> id(x -> x.length());
+            default -> { yield id(x -> x.isEmpty()); }
+        };
+        set(ok11 == null ? java.util.Optional.of(() -> "x") : java.util.Optional.empty());
+        Nested ok12 = orElse(() -> nested(), () -> id(() -> "x"));
+        Nested ok13 = orElse(() -> nested(), () -> { return id(() -> "x"); });
+        var bad4 = java.util.List.of(() -> {}, () -> {});
+        switch (bad3.hashCode()) {
+            case 1 -> id(() -> {});
+            default -> { }
+        }
     }
+    interface Task extends java.io.Serializable { void run(String s); }
+    static Task task() { return null; }
+    interface Nested { Object get(); }
+    interface SubNested extends Nested { java.util.function.Supplier<String> get(); }
+    static SubNested nested() { return null; }
+    static <T> T orElse(java.util.function.Supplier<T> fallback, T value) { return value; }
+    void set(java.util.Optional<java.util.function.Supplier<String>> o) { }
 }
 "#,
         );
@@ -13409,6 +13430,8 @@ class Main {
                 (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "num".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
             ]

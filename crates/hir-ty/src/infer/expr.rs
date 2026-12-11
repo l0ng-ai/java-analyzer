@@ -2972,8 +2972,8 @@ impl InferCtx<'_> {
                 info.throws = Some(call.throws());
             }
         }
-        // 调用本身是另一个调用的实参（`Map.ofEntries(Map.entry(k, Foo::bar))`）且没有目标类型时，
-        // 类型参数可能由外层调用的推断定下来，不下结论
+        // 调用本身是另一个调用的实参（`Map.ofEntries(Map.entry(k, Foo::bar))`）、条件表达式的分支或
+        // switch 表达式的结果，且没有目标类型时，类型参数可能由外层的目标类型定下来，不下结论
         let nested_argument = expected.is_none()
             && arg_list
                 .syntax()
@@ -2981,8 +2981,55 @@ impl InferCtx<'_> {
                 .into_iter()
                 .flat_map(|call| call.ancestors().skip(1))
                 .find(|node| node.kind() != SyntaxKind::PAREN_EXPR)
-                .is_some_and(|node| node.kind() == SyntaxKind::ARG_LIST);
-        if let Some(name) = report_inapplicable.as_ref().filter(|_| !nested_argument) {
+                .is_some_and(|node| match node.kind() {
+                    SyntaxKind::ARG_LIST | SyntaxKind::CONDITIONAL_EXPR => true,
+                    // `case 1 -> expr;` 的 expr 包在 EXPR_STMT 里，switch 语句的规则不算
+                    SyntaxKind::EXPR_STMT
+                        if !node
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == SyntaxKind::SWITCH_CASE) =>
+                    {
+                        false
+                    }
+                    SyntaxKind::EXPR_STMT | SyntaxKind::YIELD_STMT => node
+                        .ancestors()
+                        .find(|n| {
+                            matches!(n.kind(), SyntaxKind::SWITCH_EXPR | SyntaxKind::SWITCH_STMT)
+                        })
+                        .is_some_and(|n| n.kind() == SyntaxKind::SWITCH_EXPR),
+                    _ => false,
+                });
+        // 调用是 lambda 的结果，而 lambda 本身是另一个调用的实参（`mix(() -> b(), () -> id(() -> x))`）：
+        // lambda 的目标还在外层推断中，这里拿到的目标类型不可靠，不下结论
+        let not_paren = |node: &SyntaxNode| node.kind() != SyntaxKind::PAREN_EXPR;
+        let lambda_result_in_argument = arg_list
+            .syntax()
+            .parent()
+            .into_iter()
+            .flat_map(|call| call.ancestors().skip(1))
+            .find(not_paren)
+            .and_then(|node| match node.kind() {
+                SyntaxKind::LAMBDA_EXPR => Some(node),
+                SyntaxKind::RETURN_STMT => node
+                    .ancestors()
+                    .find(|n| {
+                        matches!(
+                            n.kind(),
+                            SyntaxKind::LAMBDA_EXPR
+                                | SyntaxKind::METHOD_DECL
+                                | SyntaxKind::CONSTRUCTOR_DECL
+                                | SyntaxKind::INITIALIZER_BLOCK
+                        )
+                    })
+                    .filter(|n| n.kind() == SyntaxKind::LAMBDA_EXPR),
+                _ => None,
+            })
+            .and_then(|lambda| lambda.ancestors().skip(1).find(not_paren))
+            .is_some_and(|node| node.kind() == SyntaxKind::ARG_LIST);
+        if let Some(name) = report_inapplicable
+            .as_ref()
+            .filter(|_| !nested_argument && !lambda_result_in_argument)
+        {
             self.check_uninferable_functional_args(
                 &call,
                 &arg_exprs,
@@ -3036,6 +3083,17 @@ impl InferCtx<'_> {
                 {
                     continue;
                 }
+            }
+            // 别的 lambda / 方法引用实参的形参类型里也有它（`mix(Supplier<T>, T)` 的 `Foo::make`）：
+            // 它的结果可能定下这个类型参数，不下结论
+            if arg_exprs.iter().enumerate().any(|(other, expr)| {
+                let formal = call.formal_param_ty(other);
+                other != idx
+                    && matches!(expr, ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_))
+                    && !matches!(formal, Ty::TypeParam(p) if p == param)
+                    && formal.mentions_params_where(&|p| p == param)
+            }) {
+                continue;
             }
             // 目标类型里提到了它（包括 `List<? extends Runnable>` 这种只给上界的）：
             // 可能由目标定下来，不下结论
