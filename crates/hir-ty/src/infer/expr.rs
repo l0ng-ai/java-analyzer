@@ -264,6 +264,9 @@ struct VariableArity<'a> {
     /// 目标函数类型带通配符（`Sam<?, R>`）或者是原始类型（包括经过原始父接口）：函数类型的
     /// 形参是近似出来的，不可靠
     approximate_target: bool,
+    /// 候选的成员签名说不准：接收者是原始类型（成员签名要擦除），或者候选隐藏、覆盖了父类型里
+    /// 的可变参数方法（`static void f(String[] xs)` 隐藏 `f(String... xs)`，被隐藏的不在候选里）
+    uncertain_members: bool,
     /// 候选能不能参与可变参数阶段：`Some(false)` 排除（构造器引用里访问不到的构造器），
     /// `None` 说不准（包外的 protected 构造器），这时保留原来的选择
     access: &'a dyn Fn(&MethodCandidate) -> Option<bool>,
@@ -285,7 +288,7 @@ fn variable_arity_target<'a>(
     takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
     strict: &dyn Fn(&Ty, &Ty) -> bool,
 ) -> Option<&'a MethodCandidate> {
-    if variable_arity.approximate_target {
+    if variable_arity.approximate_target || variable_arity.uncertain_members {
         return None;
     }
     let mut access = Vec::with_capacity(candidates.len());
@@ -367,6 +370,19 @@ fn variable_arity_target<'a>(
     match best.as_slice() {
         [(chosen, ..)] => Some(*chosen),
         _ => None,
+    }
+}
+
+/// 类型是原始类型或经过原始类型，类型变量、交集和通配符看它们的上界。
+fn involves_raw_bound(db: &dyn base_db::Db, ty: &Ty, depth: u8) -> bool {
+    match ty {
+        _ if depth > 8 => false,
+        Ty::TypeParam(param) => crate::lower::type_param_bounds(db, *param)
+            .iter()
+            .any(|bound| involves_raw_bound(db, bound, depth + 1)),
+        Ty::Intersection(parts) => parts.iter().any(|p| involves_raw_bound(db, p, depth + 1)),
+        Ty::Wildcard(_) => involves_raw_bound(db, &ty.upper_bound(db), depth + 1),
+        _ => crate::subtype::involves_raw(db, ty),
     }
 }
 
@@ -5907,6 +5923,7 @@ impl InferCtx<'_> {
                     VariableArity {
                         explicit_type_args: &explicit_type_args,
                         approximate_target,
+                        uncertain_members: false,
                         access: &access,
                     },
                 );
@@ -6022,6 +6039,24 @@ impl InferCtx<'_> {
         // `Type::instanceMethod`：函数类型的第一个形参当接收者
         let takes_receiver =
             |candidate: &MethodCandidate| is_type && !method_flags(self, candidate.id).is_static();
+        let raw_receiver = candidates.iter().any(|c| !is_type || takes_receiver(c))
+            && involves_raw_bound(db, &receiver, 0);
+        let hides_varargs = candidates.iter().any(|c| {
+            let sig = method_sig(db, c.id);
+            !sig.varargs
+                && matches!(sig.params.last(), Some(Ty::Array(_)))
+                && crate::lower::class_supertypes(db, c.id.class)
+                    .iter()
+                    .any(|sup| {
+                        lookup_methods(db, sup, &name_ref.text()).iter().any(|m| {
+                            let hidden = method_sig(db, m.id);
+                            hidden.varargs
+                                && hidden.params.len() == sig.params.len()
+                                && !candidates.iter().any(|x| x.id == m.id)
+                        })
+                    })
+        });
+        let uncertain_members = raw_receiver || hides_varargs;
         let choice = method_ref_target(
             db,
             &candidates,
@@ -6031,6 +6066,7 @@ impl InferCtx<'_> {
             VariableArity {
                 explicit_type_args: &explicit_type_args,
                 approximate_target,
+                uncertain_members,
                 access: &|_| Some(true),
             },
         );

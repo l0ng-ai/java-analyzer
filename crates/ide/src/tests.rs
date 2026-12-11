@@ -4346,6 +4346,16 @@ fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
             "class W {\n    static <T extends CharSequence> String f(String... xs) { return \"\"; }\n    static <T extends Number> Integer f(Object... xs) { return 0; }\n    interface Sam<T extends String, R> { R run(T x0); }\n    static <R> R use(Sam<?, R> f) { return null; }\n    String test() { var x = use(W::<String>f$0); return x.substring(0); }\n}\n",
             "static <T extends CharSequence> String f(String... xs)",
         ),
+        // 原始接收者的成员签名要擦除，保留原来的选择（javac 选 `f(List<T>...)`）
+        (
+            "import java.util.List;\nclass RawReceiver<T> {\n    <U extends T> void f(List<T>... xs) {}\n    void f(Object... xs) {}\n    interface Sam { void run(List<String> x); }\n    static Sam bind(RawReceiver r) { return r::<String>f$0; }\n}\n",
+            "<U extends T> void f(List<T>... xs)",
+        ),
+        // 隐藏了父类的可变参数方法，被隐藏的不在候选里，保留原来的选择（javac 选 `f(String[])`）
+        (
+            "class HideParent {\n    static void f(String... xs) {}\n    static void f(Number... ns) {}\n}\nclass Hide extends HideParent {\n    static void f(String[] xs) {}\n    static void f(Object x, Object... rest) {}\n    interface Sam { void run(String x); }\n    Sam s = Hide::f$0;\n}\n",
+            "static void f(String[] xs)",
+        ),
         // 目标是原始类型时函数类型的形参是近似的，保留原来的选择（javac 选 `f(List<String>)`）
         (
             "import java.util.List;\nclass RawTarget {\n    static <T> void f(List<String> x) {}\n    static void f(Object... xs) {}\n    interface Sam<T> { void run(List<T> x); }\n    Sam s = RawTarget::<String>f$0;\n}\n",
