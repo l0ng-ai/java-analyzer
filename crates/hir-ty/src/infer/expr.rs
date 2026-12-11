@@ -2762,7 +2762,7 @@ impl InferCtx<'_> {
                     ret: self.lambda_result_ty(lambda),
                 },
                 ast::Expr::MethodRef(method_ref) => Arg::MethodRef {
-                    arities: self.method_ref_arities(method_ref),
+                    candidates: self.method_ref_candidates(method_ref),
                 },
                 other => Arg::Ty(self.infer_expr(other, None)),
             })
@@ -3966,7 +3966,7 @@ impl InferCtx<'_> {
             .iter()
             .map(|arg| match arg {
                 ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_) => {
-                    Arg::MethodRef { arities: None }
+                    Arg::MethodRef { candidates: None }
                 }
                 other => Arg::Ty(
                     self.result
@@ -5303,10 +5303,13 @@ impl InferCtx<'_> {
         Some(ty)
     }
 
-    /// 方法引用能匹配哪些函数类型形参个数（JLS 15.12.2.1）：`Type::m` 的静态方法取 m 的
-    /// 形参个数，实例方法再加上接收者；`expr::m` 只看实例方法；`Type::new` 看构造器。
+    /// 方法引用在重载决议时提供的候选形状：`Type::m` 的静态方法直接取 m 的形参，
+    /// 实例方法把接收者作为第一个形参；`expr::m` 只看实例方法；`Type::new` 看构造器。
     /// 接收者、候选可能不全时返回 `None`。
-    fn method_ref_arities(&mut self, method_ref: &ast::MethodRef) -> Option<Vec<(usize, bool)>> {
+    fn method_ref_candidates(
+        &mut self,
+        method_ref: &ast::MethodRef,
+    ) -> Option<Vec<crate::method_resolution::MethodRefCandidate>> {
         let db = self.db;
         let (receiver, is_type) = if let Some(t) = method_ref.receiver_type() {
             (self.lower_ty(&t), true)
@@ -5328,12 +5331,15 @@ impl InferCtx<'_> {
                 Value::Package(_) => return None,
             }
         };
-        let Ty::Class(class, _) = &receiver else {
+        let Ty::Class(class, args) = &receiver else {
             return None;
         };
-        if receiver.contains_unknown() || !self.hierarchy_is_reliable(*class) {
+        if receiver.contains_unknown() || !self.hierarchy_is_resolved(*class) {
             return None;
         }
+        let raw_receiver = is_type
+            && args.is_empty()
+            && class_header(db, *class).is_some_and(|d| !d.type_params.is_empty());
         let constructor = method_ref.is_constructor();
         let candidates = if constructor {
             if !is_type {
@@ -5343,23 +5349,30 @@ impl InferCtx<'_> {
         } else {
             lookup_methods(db, &receiver, &method_ref.name_ref()?.text())
         };
-        let mut arities = Vec::new();
+        let mut out = Vec::new();
         for candidate in &candidates {
             let sig = method_sig(db, candidate.id);
             let is_static = !constructor && method_flags(self, candidate.id).is_static();
-            let n = match (is_type && !constructor, is_static) {
-                (true, true) | (false, false) => sig.params.len(),
-                (true, false) => sig.params.len() + 1,
+            if !is_type && is_static {
                 // `expr::m` 不能引用静态方法
-                (false, true) => continue,
-            };
-            arities.push(if sig.varargs {
-                (n - 1, true)
+                continue;
+            }
+            let first_is_receiver = is_type && !constructor && !is_static;
+            let mut params = Vec::with_capacity(sig.params.len() + usize::from(first_is_receiver));
+            if first_is_receiver {
+                params.push(receiver.clone());
+            }
+            params.extend(candidate.param_tys(db));
+            let ret = if constructor {
+                receiver.clone()
+            } else if raw_receiver && sig.ret.mentions_params_of(GenericOwner::Class(*class)) {
+                Ty::Unknown
             } else {
-                (n, false)
-            });
+                candidate.ret_ty(db)
+            };
+            out.push((params, ret, sig.varargs, first_is_receiver));
         }
-        (!arities.is_empty()).then_some(arities)
+        (!out.is_empty()).then_some(out)
     }
 
     /// 方法引用的接收者类型确定就是 javac 用的那个：写出来的类型、指向类的（限定）名字，
@@ -5899,10 +5912,27 @@ impl InferCtx<'_> {
                     );
                     return Ty::Unknown;
                 }
+                let uncertain_ret = fn_params.as_deref().is_none_or(|ps| {
+                    ps.iter()
+                        .any(|p| p.contains_unknown() || mentions_type_param(p))
+                }) && {
+                    let first_ret = candidate.ret_ty(db);
+                    candidates.iter().any(|other| {
+                        let arity_ok = fn_params.as_deref().is_none_or(|ps| {
+                            method_sig(db, other.id).params.len()
+                                + usize::from(takes_receiver(other))
+                                == ps.len()
+                        });
+                        arity_ok && other.ret_ty(db) != first_ret
+                    })
+                };
                 self.result.resolutions.insert(
                     name_ref.syntax().text_range(),
                     Resolution::Method(candidate.id),
                 );
+                if uncertain_ret {
+                    return Ty::Unknown;
+                }
                 // `Map.Entry::getKey`：接收者写的是不带实参的泛型类，真正的类型实参要靠
                 // 目标类型推断，这里得不到，按未知处理（否则会当成原始类型擦除成 Object）
                 let raw_generic_receiver = is_type

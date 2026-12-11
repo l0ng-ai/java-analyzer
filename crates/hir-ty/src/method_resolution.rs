@@ -36,12 +36,15 @@ pub enum Arg {
         /// 返回类型是否相容（`() -> 1` 不能实现 `Callable<String>`）
         ret: Option<Ty>,
     },
-    /// 方法引用。`arities`：它能匹配的函数类型形参个数 `(n, 可变参数)`，可变参数时不少于 `n`
-    /// 的都行；不知道时是 `None`
+    /// 方法引用。`candidates`：各候选方法的 `(形参类型含接收者, 返回类型, 可变参数,
+    /// 首个形参为接收者)`；接收者或层次结构不确定时为 `None`
     MethodRef {
-        arities: Option<Vec<(usize, bool)>>,
+        candidates: Option<Vec<MethodRefCandidate>>,
     },
 }
+
+/// 方法引用候选的精简形状：`(形参类型含接收者, 返回类型, 可变参数, 首个形参为接收者)`。
+pub type MethodRefCandidate = (Vec<Ty>, Ty, bool, bool);
 
 /// 合一的上下文：哪些类型参数是待推断的，以及目前推出的绑定。
 #[derive(Clone, Debug)]
@@ -900,21 +903,82 @@ fn args_applicable(db: &dyn Db, call: &Call, args: &[Arg], allow_boxing: bool) -
                 Ty::TypeParam(_) | Ty::Unknown => true,
                 _ => false,
             },
-            // 潜在兼容（JLS 15.12.2.1）：有候选方法能匹配函数类型的形参个数
-            Arg::MethodRef { arities } => match &param {
+            // 潜在兼容（JLS 15.12.2.1）+ 已知形参 / 返回类型下的适用性检查（JLS 15.12.2.2）
+            Arg::MethodRef { candidates } => match &param {
                 Ty::Class(..) => functional_method(db, &param).is_some_and(|method| {
-                    let n = method_sig(db, method.id).params.len();
-                    arities.as_ref().is_none_or(|arities| {
-                        arities
-                            .iter()
-                            .any(|&(min, varargs)| n == min || (varargs && n > min))
-                    })
+                    method_ref_applicable(db, &method, candidates.as_deref(), allow_boxing)
                 }),
                 Ty::TypeParam(_) | Ty::Unknown => true,
                 _ => false,
             },
         }
     })
+}
+
+fn method_ref_applicable(
+    db: &dyn Db,
+    func_method: &MethodCandidate,
+    candidates: Option<&[MethodRefCandidate]>,
+    allow_boxing: bool,
+) -> bool {
+    let func_sig = method_sig(db, func_method.id);
+    let n = func_sig.params.len();
+    let Some(candidates) = candidates else {
+        return true;
+    };
+    let arity_fits = |params_len: usize, varargs: bool| {
+        if varargs {
+            n + 1 >= params_len
+        } else {
+            n == params_len
+        }
+    };
+    if func_sig.n_type_params != 0 {
+        return candidates
+            .iter()
+            .any(|(params, _, varargs, _)| arity_fits(params.len(), *varargs));
+    }
+    let subst = func_method.subst.map_types(|ty| ty.wildcard_bound(db));
+    let fn_params: Vec<Ty> = func_sig.params.iter().map(|p| p.subst(&subst)).collect();
+    let fn_ret = func_sig.ret.subst(&subst);
+    let fits = |actual: &Ty, formal: &Ty, boxing: bool| {
+        actual.contains_unknown()
+            || mentions_type_param(actual)
+            || formal.contains_unknown()
+            || mentions_type_param(formal)
+            || if boxing {
+                is_assignable(db, actual, formal)
+            } else {
+                is_subtype(db, actual, formal)
+            }
+    };
+    candidates
+        .iter()
+        .any(|(params, ret, varargs, first_is_receiver)| {
+            if !arity_fits(params.len(), *varargs) {
+                return false;
+            }
+            let params_ok = fn_params.iter().enumerate().all(|(idx, fn_p)| {
+                if *varargs && idx + 1 >= params.len() {
+                    let Some(last) = params.last() else {
+                        return false;
+                    };
+                    let elem = match last {
+                        Ty::Array(element) => element.as_ref(),
+                        other => other,
+                    };
+                    (idx + 1 == params.len() && n == params.len() && fits(fn_p, last, allow_boxing))
+                        || fits(fn_p, elem, allow_boxing)
+                } else {
+                    fits(
+                        fn_p,
+                        &params[idx],
+                        allow_boxing && !(idx == 0 && *first_is_receiver),
+                    )
+                }
+            });
+            params_ok && (fn_ret == Ty::Void || fits(ret, &fn_ret, allow_boxing))
+        })
 }
 
 /// lambda 体的结果类型已知时，它能否赋给函数式方法的返回类型（JLS 15.12.2.2 里 lambda
