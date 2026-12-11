@@ -2229,6 +2229,80 @@ classpath = [\"../lib/external-1.jar\"]
     client.shutdown();
 }
 
+/// `classFile` 的 `archive` 指定了某个 jar 时，从那个 jar 里读类，而不是类路径上第一个同名的 jar（#172）。
+#[test]
+fn class_file_with_jar_archive_opens_that_jars_copy() {
+    let config = "\
+[[module]]
+name = \"aaa\"
+root = \"aaa\"
+sources = [\"src\"]
+classpath = [\"../lib/provider-1.jar\"]
+
+[[module]]
+name = \"app\"
+root = \"app\"
+sources = [\"src\"]
+classpath = [\"../lib/external-1.jar\"]
+";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("aaa/src/use/UseA.java", "package use;\nclass UseA {}\n"),
+        ("app/src/use/UseB.java", "package use;\nclass UseB {}\n"),
+    ]);
+    for (name, desc, src) in [
+        (
+            "provider-1",
+            "()I",
+            "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n",
+        ),
+        (
+            "external-1",
+            "()J",
+            "package api;\npublic class Same {\n    public static long id() { return 2L; }\n}\n",
+        ),
+    ] {
+        write_jar(
+            &project.path(&format!("lib/{name}.jar")),
+            &[(
+                "api/Same.class",
+                class_bytes_with_static_method("api/Same", "id", desc),
+            )],
+        );
+        write_jar(
+            &project.path(&format!("lib/{name}-sources.jar")),
+            &[("api/Same.java", src.as_bytes().to_vec())],
+        );
+    }
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let resp = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "archive": project.url("lib/external-1.jar"), "entry": "api/Same.class" }),
+    );
+    let uri = Url::parse(resp["uri"].as_str().unwrap_or_else(|| panic!("{resp}"))).unwrap();
+    let text = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": uri }));
+    client.shutdown();
+    assert!(
+        text.contains("long id()"),
+        "expected external-1 sources, got:\n{text}\norigin: {origin}"
+    );
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("lib/external-1-sources.jar")),
+        "{origin}"
+    );
+    assert_eq!(
+        origin["binaryArchive"],
+        json!(project.url("lib/external-1.jar")),
+        "{origin}"
+    );
+}
+
 /// 悬停的最后一行是定义所在的库：有坐标时是坐标，没有时是 jar 的文件名。两个 jar 里有同名类时
 /// 是各自模块用的那一个，打开的库源码文件里也一样。
 #[test]
@@ -5088,5 +5162,203 @@ fn find_usages_without_a_symbol_is_null() {
         }),
     );
     assert_eq!(result, Value::Null);
+    client.shutdown();
+}
+
+/// 多版本 jar 的 `META-INF/versions/N/` 可以给类换掉方法（javac 按 `--release` 读那一份），
+/// 只看基础版本时候选不全，方法引用的静态性和参数个数不能下结论。
+#[test]
+fn method_ref_shape_skips_classes_replaced_in_multi_release_jars() {
+    let config = "\
+[[module]]
+name = \"app\"
+root = \"app\"
+sources = [\"src\"]
+classpath = [\"../lib/api-0.jar\", \"../lib/api-1.jar\"]
+";
+    let main = "package app;\nimport api.G;\nimport api.H;\nimport api.K;\nimport api.S;\nimport java.util.function.ToIntBiFunction;\nimport java.util.function.ToIntFunction;\nclass Main {\n    ToIntFunction<G> versioned = G::m;\n    ToIntFunction<H> plain = H::m;\n    ToIntFunction<K> earlier = K::m;\n    ToIntBiFunction<Sub, Object> inherited = Sub::m;\n}\nclass Sub extends S {\n    static int m() { return 0; }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+    ]);
+    // Java 25 版本里的 `m` 是实例方法：`G::m` 对 javac 合法
+    let mut instance = class_bytes_with_static_method("api/G", "m", "()I");
+    let flags = instance.len() - 10;
+    instance[flags..flags + 2].copy_from_slice(&0x0001u16.to_be_bytes());
+    // 父类 `S` 的 Java 25 版本才有实例方法 `m(Object)`：`Sub::m` 对 javac 合法
+    let mut s_instance = class_bytes_with_static_method("api/S", "m", "(Ljava/lang/Object;)I");
+    let flags = s_instance.len() - 10;
+    s_instance[flags..flags + 2].copy_from_slice(&0x0001u16.to_be_bytes());
+    write_jar(
+        &project.path("lib/api-1.jar"),
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n".to_vec(),
+            ),
+            (
+                "api/G.class",
+                class_bytes_with_static_method("api/G", "m", "()I"),
+            ),
+            (
+                "api/H.class",
+                class_bytes_with_static_method("api/H", "m", "()I"),
+            ),
+            (
+                "api/K.class",
+                class_bytes_with_static_method("api/K", "m", "()I"),
+            ),
+            (
+                "api/S.class",
+                class_bytes_with_static_method("api/S", "x", "()I"),
+            ),
+            ("META-INF/versions/25/api/G.class", instance),
+            ("META-INF/versions/25/api/S.class", s_instance),
+        ],
+    );
+
+    // 类路径上更靠前的 jar 只在版本目录里有 `K`：javac 用的是它，不是后面 jar 的基础版本
+    let mut k_instance = class_bytes_with_static_method("api/K", "m", "()I");
+    let flags = k_instance.len() - 10;
+    k_instance[flags..flags + 2].copy_from_slice(&0x0001u16.to_be_bytes());
+    write_jar(
+        &project.path("lib/api-0.jar"),
+        &[
+            (
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n".to_vec(),
+            ),
+            ("META-INF/versions/25/api/K.class", k_instance),
+        ],
+    );
+    let mut client = Client::start_with_locale(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "semanticTokens": { "refreshSupport": true } }
+        }),
+        Value::Null,
+        Some("en"),
+    );
+    let url = project.url("app/src/app/Main.java");
+    client.open(&url, main);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let lines: Vec<u64> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Invalid method reference"))
+        })
+        .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, vec![9], "{report}");
+    client.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 依赖文件的诊断：客户端不知道的改动
+// ---------------------------------------------------------------------------
+
+const META: &str = "package app;\n\npublic class Meta {\n    private String extObj;\n}\n";
+
+const META_WITH_SETTER: &str = "package app;\n\npublic class Meta {\n    private String extObj;\n\n    public void setExtObj(String extObj) {\n        this.extObj = extObj;\n    }\n}\n";
+
+const CALLER: &str = "package app;\n\npublic class Caller {\n    void run(Meta meta) {\n        meta.setExtObj(\"x\");\n    }\n}\n";
+
+/// 用 pull 诊断、能刷新的客户端打开 `Caller.java`，等到导入完成、`setExtObj` 报错。
+fn start_with_caller(project: &TempProject) -> (Client, Url) {
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "diagnostics": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let caller = project.url("src/app/Caller.java");
+    client.open(&caller, CALLER);
+    // 导入完成时的那次刷新
+    client.wait_server_request("workspace/diagnostic/refresh");
+    wait_pulled_unresolved(&mut client, &caller, 1);
+    (client, caller)
+}
+
+/// 反复拉取诊断，直到 `unresolved-method` 的个数是 `expected`。没有 JDK 时不报语义诊断，不检查。
+fn wait_pulled_unresolved(client: &mut Client, url: &Url, expected: usize) {
+    if std::env::var_os("JAVA_HOME").is_none() {
+        return;
+    }
+    for () in polling() {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        let unresolved = report["items"].as_array().map_or(0, |items| {
+            items
+                .iter()
+                .filter(|d| d["code"] == "unresolved-method")
+                .count()
+        });
+        if unresolved == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("unresolved-method 一直不是 {expected} 个");
+}
+
+#[test]
+fn files_changed_on_disk_refresh_pulled_diagnostics() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Meta.java", META),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    let (mut client, caller) = start_with_caller(&project);
+
+    // 没打开的声明在磁盘上变了（git、外部工具）：客户端不知道，要请它重新拉取
+    std::fs::write(project.path("src/app/Meta.java"), META_WITH_SETTER).unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("src/app/Meta.java"), "type": 2 }] }),
+    );
+    client.wait_server_request("workspace/diagnostic/refresh");
+    wait_pulled_unresolved(&mut client, &caller, 0);
+    client.shutdown();
+}
+
+#[test]
+fn discarded_unsaved_edits_refresh_pulled_diagnostics() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Meta.java", META),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    let (mut client, caller) = start_with_caller(&project);
+    let meta = project.url("src/app/Meta.java");
+    client.open(&meta, META);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": meta, "version": 2 },
+            "contentChanges": [{ "text": META_WITH_SETTER }],
+        }),
+    );
+    wait_pulled_unresolved(&mut client, &caller, 0);
+
+    // 不保存就关闭：声明回到磁盘上的版本
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": meta } }),
+    );
+    client.wait_server_request("workspace/diagnostic/refresh");
+    wait_pulled_unresolved(&mut client, &caller, 1);
     client.shutdown();
 }

@@ -529,6 +529,46 @@ class A {
         assert_eq!(body.opens().next().unwrap().name().unwrap().text(), "a.c");
     }
 
+    /// JLS 7.7.1：`requires` 的 `transitive` / `static` 顺序随意；模块名可以叫 `transitive`。
+    #[test]
+    fn module_requires_modifiers_in_any_order() {
+        let node = check_ok(
+            "module a.b { requires transitive static java.logging; requires static transitive java.sql; }",
+        );
+        let cu = CompilationUnit::cast(node).unwrap();
+        let body = cu.module().unwrap().body().unwrap();
+        let requires: Vec<(String, bool, bool)> = body
+            .requires()
+            .map(|r| {
+                (
+                    r.name().unwrap().text().to_string(),
+                    r.is_transitive(),
+                    r.is_static(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            requires,
+            [
+                ("java.logging".to_owned(), true, true),
+                ("java.sql".to_owned(), true, true)
+            ]
+        );
+
+        let node = check_ok("module a { requires transitive; }");
+        let cu = CompilationUnit::cast(node).unwrap();
+        let requires = cu
+            .module()
+            .unwrap()
+            .body()
+            .unwrap()
+            .requires()
+            .next()
+            .unwrap();
+        assert_eq!(requires.name().unwrap().text(), "transitive");
+        assert!(!requires.is_transitive());
+    }
+
     #[test]
     fn module_imports() {
         let node = check_ok(

@@ -795,14 +795,50 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(insert) = ctx.insert_members(&decl, &[vec![line]]) else {
         return;
     };
-    let mut edits = vec![TextEdit::replace(selection, name), insert];
-    edits.sort_by_key(|e| e.range.start());
+    let other_occurrences = super::occurrences::equivalent_occurrences(ctx, &expr, None);
+    // 常量名被同名的局部变量遮住的地方不能替换
+    let shadowed = ctx
+        .sema
+        .body_of(ctx.file, expr.syntax())
+        .is_some_and(|body| {
+            ctx.sema
+                .infer(body)
+                .locals()
+                .iter()
+                .any(|local| local.name == name)
+        });
+    let make_edits = |replace_all: bool| {
+        let mut edits = vec![TextEdit::replace(selection, name)];
+        if replace_all {
+            edits.extend(
+                other_occurrences
+                    .iter()
+                    .map(|range| TextEdit::replace(*range, name)),
+            );
+        }
+        edits.push(insert.clone());
+        edits.sort_by_key(|e| e.range.start());
+        edits
+    };
     out.push(ctx.assist(
         "extract_constant",
         base_db::trs!("提取为常量", "Extract constant"),
         AssistKind::RefactorExtract,
-        edits,
+        make_edits(false),
     ));
+    let count = other_occurrences.len() + 1;
+    if count > 1 && !shadowed {
+        out.push(ctx.assist(
+            "extract_constant",
+            base_db::tr!(
+                "提取为常量（替换全部 {} 处）",
+                "Extract constant (replace all {} occurrences)",
+                count
+            ),
+            AssistKind::RefactorExtract,
+            make_edits(true),
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------

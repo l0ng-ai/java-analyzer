@@ -12,6 +12,8 @@ node ModuleBody MODULE_BODY
 node RequiresDirective REQUIRES_DIRECTIVE
 node ExportsDirective EXPORTS_DIRECTIVE
 node OpensDirective OPENS_DIRECTIVE
+node UsesDirective USES_DIRECTIVE
+node ProvidesDirective PROVIDES_DIRECTIVE
 node Name NAME
 node NameRef NAME_REF
 node QualifiedName QUALIFIED_NAME

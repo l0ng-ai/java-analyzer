@@ -85,6 +85,36 @@ pub fn dir_is_within(dir: &str, ancestor: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// 工作区文件相对于它所在源码根的目录（`/` 分隔、不带首尾 `/`），以及源码根的种类。
+///
+/// 文件不属于任何已知源码根（散落文件、库源码、没有工程信息）时返回 `None`。
+/// 路径统一按 [`file_dir`] 的形式比较：`\` 换成 `/`，忽略结尾的 `/`。
+pub fn source_root_package_dir(db: &dyn Db, file: SourceFile) -> Option<(SourceRootKind, String)> {
+    let entry = file_entry(db, file.file_id(db))?;
+    let FileKind::Workspace {
+        module: Some(module),
+        ..
+    } = entry.kind
+    else {
+        return None;
+    };
+    let project = workspace(db).project(db);
+    let module = project.modules.get(module.0 as usize)?;
+    let dir = file.dir(db).replace('\\', "/");
+    let dir = dir.trim_end_matches('/');
+    let root = module
+        .source_roots
+        .iter()
+        .filter(|root| {
+            let path = root.path.to_string_lossy().replace('\\', "/");
+            dir_is_within(dir, path.trim_end_matches('/'))
+        })
+        .max_by_key(|root| root.path.components().count())?;
+    let path = root.path.to_string_lossy().replace('\\', "/");
+    let relative = dir[path.trim_end_matches('/').len()..].trim_matches('/');
+    Some((root.kind, relative.to_owned()))
+}
+
 /// 文件在工程里的角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileKind {

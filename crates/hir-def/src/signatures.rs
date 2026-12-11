@@ -283,6 +283,17 @@ pub fn constructor_indices(db: &dyn Db, class: ClassId) -> Vec<u32> {
 // 文件
 // ---------------------------------------------------------------------------
 
+/// 注解名去掉 `@` 和参数部分后的路径：`@Getter(value=NONE)` → `Getter`，
+/// `@Builder.Default` → `Builder.Default`。
+fn annotation_path(annotation: &str) -> &str {
+    annotation
+        .strip_prefix('@')
+        .unwrap_or(annotation)
+        .split('(')
+        .next()
+        .unwrap_or(annotation)
+}
+
 /// 文件的包名、import 和其中的类：解析类型名、判断有没有 Lombok 时用。改成员的签名、新增成员
 /// 都不改变它（新增 import 会）。不复制数据，和文件的签名摘要共用一份；相等只比较这些部分。
 #[derive(Clone)]
@@ -332,6 +343,24 @@ impl FileScope {
             .imports
             .iter()
             .any(|i| i.segments.first().is_some_and(|s| s == "lombok"))
+    }
+
+    /// 注解名（源码里的写法，如 `Data`、`lombok.Data`、`Builder.Default`，或降级时记下的
+    /// 伪注解 `@Getter(value=NONE)`）是不是 Lombok 的：写了 `lombok.` 限定，或者首段简单名
+    /// 由 `import lombok.<名>` / `import lombok.*` 引入。注解按写出来的样子存，只看文本分不出
+    /// `@Data` 是不是 Lombok 的。
+    pub fn is_lombok_annotation(&self, annotation: &str) -> bool {
+        let path = annotation_path(annotation);
+        let mut segments = path.split(['.', '/', '$']);
+        let first = segments.next().unwrap_or(path);
+        if first == "lombok" {
+            return true;
+        }
+        self.0.imports.iter().any(|import| {
+            !import.is_static
+                && import.segments.first().is_some_and(|s| s == "lombok")
+                && (import.is_on_demand || import.segments.last().is_some_and(|s| s == first))
+        })
     }
 
     pub fn static_imports(&self) -> impl Iterator<Item = &Import> {

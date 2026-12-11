@@ -315,7 +315,8 @@ The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be fou
   [Configuration](configuration.md).
 - Workspace classes resolve to their source files. An `archive` that names a module's
   output directory, such as `target/classes` or `build/classes/java/main`, selects that
-  module's copy of any duplicate class.
+  module's copy of any duplicate class. A jar `archive` likewise selects that jar's copy
+  when several jars on the class path contain the same class.
 - A class file outside the workspace and the class path, given as a directory `archive`
   with an `entry` or as the `archive` itself, gets a stub like a library class without
   sources. Only that file is read, so `binaryName` alone does not find it, and nested
