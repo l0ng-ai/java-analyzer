@@ -19,7 +19,8 @@ use crate::{
         FieldCandidate, MethodCandidate,
     },
     method_resolution::{
-        certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call, Inference,
+        certainly_violates_bounds, explicit_type_args_within_bounds, mentions_type_param,
+        resolve_call, Arg, Call, Inference,
     },
     subtype::{binary_numeric_promotion, is_subtype, lub, primitive_widens},
     ty::{Subst, Ty, Wildcard},
@@ -76,7 +77,7 @@ fn method_ref_target<'a>(
     fn_params: Option<&[Ty]>,
     takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
     receiver: Option<&Ty>,
-    explicit_type_args: bool,
+    variable_arity: VariableArity<'_>,
 ) -> MethodRefChoice<'a> {
     let Some(params) = fn_params else {
         return MethodRefChoice {
@@ -159,7 +160,7 @@ fn method_ref_target<'a>(
             candidates,
             params,
             receiver,
-            explicit_type_args,
+            variable_arity,
             &shaped,
             |c, f| fits_search(false, &loose, c, f) || fits_search(true, &loose, c, f),
             takes_receiver,
@@ -255,6 +256,17 @@ fn method_ref_target<'a>(
     }
 }
 
+/// 可变参数阶段（[`variable_arity_target`]）需要的、方法引用本身的信息。
+#[derive(Clone, Copy)]
+struct VariableArity<'a> {
+    /// 写出的类型实参（`Foo::<String>m`）
+    explicit_type_args: &'a [Ty],
+    /// 目标函数类型带通配符（`Sam<?, R>`）：函数类型的形参是近似出来的，不可靠
+    wildcard_target: bool,
+    /// 只有这些候选参与可变参数阶段（构造器引用用来排除访问不到的构造器）
+    accessible: &'a dyn Fn(&MethodCandidate) -> bool,
+}
+
 /// 方法引用的可变参数阶段（JLS 15.12.2.4）：前两个阶段都找不到适用的候选时，把 `T...` 展开成
 /// 函数类型需要的个数再找，比较谁更具体时也比可变参数的元素类型（JLS 15.12.2.5，
 /// `f(String...)` 比 `f(String, Object...)` 具体）。这里不推断候选自己的类型参数，所以只在比较
@@ -265,17 +277,20 @@ fn variable_arity_target<'a>(
     candidates: &'a [MethodCandidate],
     params: &[Ty],
     receiver: Option<&Ty>,
-    explicit_type_args: bool,
+    variable_arity: VariableArity<'_>,
     shaped: &[(&'a MethodCandidate, Vec<Ty>)],
     applicable: impl Fn(&MethodCandidate, &[Ty]) -> bool,
     takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
     strict: &dyn Fn(&Ty, &Ty) -> bool,
 ) -> Option<&'a MethodCandidate> {
+    if variable_arity.wildcard_target {
+        return None;
+    }
     let determinate = |ty: &Ty| !ty.contains_unknown() && !mentions_type_param(ty);
     // （候选，展开后的形参，可变参数的元素类型）
     let expanded: Vec<(&MethodCandidate, Vec<Ty>, Ty)> = candidates
         .iter()
-        .filter(|c| method_sig(db, c.id).varargs)
+        .filter(|c| method_sig(db, c.id).varargs && (variable_arity.accessible)(c))
         .filter_map(|c| {
             let n = params.len().checked_sub(usize::from(takes_receiver(c)))?;
             let mut formals = c.param_tys(db);
@@ -311,11 +326,21 @@ fn variable_arity_target<'a>(
     {
         return None;
     }
-    // 写了类型实参（`Foo::<String>m`）时，候选的类型参数个数和上界也决定适用性，这里不检查
-    if found.len() > 1
-        && (explicit_type_args || !found.iter().all(|(.., element)| determinate(element)))
-    {
+    if found.len() > 1 && !found.iter().all(|(.., element)| determinate(element)) {
         return None;
+    }
+    // 写了类型实参（`Foo::<String>m`）时，候选的类型参数个数和上界也决定适用性：只在唯一的
+    // 候选不是泛型方法，或者个数对得上、上界确定满足时采用
+    let explicit = variable_arity.explicit_type_args;
+    if !explicit.is_empty() {
+        let [(candidate, ..)] = found.as_slice() else {
+            return None;
+        };
+        if method_sig(db, candidate.id).n_type_params > 0
+            && !explicit_type_args_within_bounds(db, candidate, explicit)
+        {
+            return None;
+        }
     }
     let specificity = |(_, formals, element): &(&MethodCandidate, Vec<Ty>, Ty)| {
         formals.iter().chain([element]).cloned().collect::<Vec<_>>()
@@ -5817,10 +5842,13 @@ impl InferCtx<'_> {
     fn infer_method_ref(&mut self, method_ref: &ast::MethodRef, target: Option<&Ty>) -> Ty {
         let db = self.db;
         // `Foo::<String>m`、`Foo::<String>new`
-        let explicit_type_args = method_ref
+        let explicit_type_args: Vec<Ty> = method_ref
             .syntax()
             .children()
-            .any(|c| c.kind() == SyntaxKind::TYPE_ARG_LIST);
+            .find_map(ast::TypeArgList::cast)
+            .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
+            .unwrap_or_default();
+        let wildcard_target = target.is_some_and(super::contains_wildcard);
         let fn_params = target
             .and_then(|t| self.functional_sig(t))
             .map(|(params, _)| params);
@@ -5844,28 +5872,19 @@ impl InferCtx<'_> {
             // `Foo::new`：按函数类型的形参选构造器，记在整个方法引用上（跳转、悬停用）
             if let Ty::Class(class, _) = &receiver {
                 let candidates = constructors(db, *class, &crate::ty::Subst::empty());
-                // 访问不到的构造器不参与选择（JLS 15.13.1），全都访问不到时保留
+                // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器
                 let from_classes = self.access_sites();
-                let accessible: Vec<MethodCandidate> = candidates
-                    .iter()
-                    .filter(|candidate| {
-                        let flags = method_flags(self, candidate.id);
-                        from_classes.iter().any(|from| {
-                            crate::members::is_constructor_accessible(
-                                db,
-                                flags,
-                                candidate.id.class,
-                                *from,
-                                false,
-                            )
-                        })
+                let accessible = |candidate: &MethodCandidate| {
+                    let flags = method_flags(self, candidate.id);
+                    from_classes.iter().any(|from| {
+                        crate::members::is_constructor_accessible(
+                            db,
+                            flags,
+                            candidate.id.class,
+                            *from,
+                            false,
+                        )
                     })
-                    .cloned()
-                    .collect();
-                let candidates = if accessible.is_empty() {
-                    candidates
-                } else {
-                    accessible
                 };
                 let choice = method_ref_target(
                     db,
@@ -5873,7 +5892,11 @@ impl InferCtx<'_> {
                     fn_params.as_deref(),
                     &|_| false,
                     None,
-                    explicit_type_args,
+                    VariableArity {
+                        explicit_type_args: &explicit_type_args,
+                        wildcard_target,
+                        accessible: &accessible,
+                    },
                 );
                 if let Some(chosen) = choice.chosen {
                     self.result.resolutions.insert(
@@ -5993,7 +6016,11 @@ impl InferCtx<'_> {
             fn_params.as_deref(),
             &takes_receiver,
             is_type.then_some(&receiver),
-            explicit_type_args,
+            VariableArity {
+                explicit_type_args: &explicit_type_args,
+                wildcard_target,
+                accessible: &|_| true,
+            },
         );
         // 歧义只在接收者类型完全确定时下结论
         let receiver_certain = match &receiver {

@@ -840,6 +840,46 @@ pub fn certainly_violates_bounds(db: &dyn Db, candidate: &MethodCandidate, args:
     })
 }
 
+/// 写出的类型实参（`Foo::<String>m`）确定满足候选全部类型参数的上界：个数对得上，实参和
+/// 代换后的上界都不含未知类型和类型变量，并且实参是上界的子类型。
+pub fn explicit_type_args_within_bounds(
+    db: &dyn Db,
+    candidate: &MethodCandidate,
+    explicit: &[Ty],
+) -> bool {
+    let sig = method_sig(db, candidate.id);
+    if explicit.len() != sig.n_type_params as usize {
+        return false;
+    }
+    let owner = GenericOwner::Method(candidate.id);
+    let mut bindings = Subst::empty();
+    for (idx, ty) in explicit.iter().enumerate() {
+        bindings.insert(
+            TypeParamId {
+                owner,
+                idx: idx as u32,
+            },
+            ty.clone(),
+        );
+    }
+    let certain = |ty: &Ty| !ty.contains_unknown() && !mentions_type_param(ty);
+    explicit.iter().enumerate().all(|(idx, arg)| {
+        certain(arg)
+            && type_param_bounds(
+                db,
+                TypeParamId {
+                    owner,
+                    idx: idx as u32,
+                },
+            )
+            .iter()
+            .all(|bound| {
+                let bound = bound.subst(&candidate.subst).subst(&bindings);
+                certain(&bound) && is_subtype(db, arg, &bound)
+            })
+    })
+}
+
 /// 未代换的形参类型（考虑可变参数展开）。
 fn raw_param(call: &Call, arg_idx: usize) -> Ty {
     let n = call.sig.params.len();
