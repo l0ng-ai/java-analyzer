@@ -76,6 +76,7 @@ fn method_ref_target<'a>(
     fn_params: Option<&[Ty]>,
     takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
     receiver: Option<&Ty>,
+    explicit_type_args: bool,
 ) -> MethodRefChoice<'a> {
     let Some(params) = fn_params else {
         return MethodRefChoice {
@@ -158,6 +159,7 @@ fn method_ref_target<'a>(
             candidates,
             params,
             receiver,
+            explicit_type_args,
             &shaped,
             |c, f| fits_search(false, &loose, c, f) || fits_search(true, &loose, c, f),
             takes_receiver,
@@ -263,6 +265,7 @@ fn variable_arity_target<'a>(
     candidates: &'a [MethodCandidate],
     params: &[Ty],
     receiver: Option<&Ty>,
+    explicit_type_args: bool,
     shaped: &[(&'a MethodCandidate, Vec<Ty>)],
     applicable: impl Fn(&MethodCandidate, &[Ty]) -> bool,
     takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
@@ -308,7 +311,10 @@ fn variable_arity_target<'a>(
     {
         return None;
     }
-    if found.len() > 1 && !found.iter().all(|(.., element)| determinate(element)) {
+    // 写了类型实参（`Foo::<String>m`）时，候选的类型参数个数和上界也决定适用性，这里不检查
+    if found.len() > 1
+        && (explicit_type_args || !found.iter().all(|(.., element)| determinate(element)))
+    {
         return None;
     }
     let specificity = |(_, formals, element): &(&MethodCandidate, Vec<Ty>, Ty)| {
@@ -5810,6 +5816,11 @@ impl InferCtx<'_> {
     /// 解析方法引用，返回被引用方法的返回类型（构造器引用返回被构造的类型）。
     fn infer_method_ref(&mut self, method_ref: &ast::MethodRef, target: Option<&Ty>) -> Ty {
         let db = self.db;
+        // `Foo::<String>m`、`Foo::<String>new`
+        let explicit_type_args = method_ref
+            .syntax()
+            .children()
+            .any(|c| c.kind() == SyntaxKind::TYPE_ARG_LIST);
         let fn_params = target
             .and_then(|t| self.functional_sig(t))
             .map(|(params, _)| params);
@@ -5834,11 +5845,20 @@ impl InferCtx<'_> {
             if let Ty::Class(class, _) = &receiver {
                 let candidates = constructors(db, *class, &crate::ty::Subst::empty());
                 // 访问不到的构造器不参与选择（JLS 15.13.1），全都访问不到时保留
+                let from_classes = self.access_sites();
                 let accessible: Vec<MethodCandidate> = candidates
                     .iter()
                     .filter(|candidate| {
-                        self.is_method_ref_accessible(candidate, &receiver, None)
-                            .is_none_or(|ok| ok)
+                        let flags = method_flags(self, candidate.id);
+                        from_classes.iter().any(|from| {
+                            crate::members::is_constructor_accessible(
+                                db,
+                                flags,
+                                candidate.id.class,
+                                *from,
+                                false,
+                            )
+                        })
                     })
                     .cloned()
                     .collect();
@@ -5847,8 +5867,14 @@ impl InferCtx<'_> {
                 } else {
                     accessible
                 };
-                let choice =
-                    method_ref_target(db, &candidates, fn_params.as_deref(), &|_| false, None);
+                let choice = method_ref_target(
+                    db,
+                    &candidates,
+                    fn_params.as_deref(),
+                    &|_| false,
+                    None,
+                    explicit_type_args,
+                );
                 if let Some(chosen) = choice.chosen {
                     self.result.resolutions.insert(
                         method_ref.syntax().text_range(),
@@ -5967,6 +5993,7 @@ impl InferCtx<'_> {
             fn_params.as_deref(),
             &takes_receiver,
             is_type.then_some(&receiver),
+            explicit_type_args,
         );
         // 歧义只在接收者类型完全确定时下结论
         let receiver_certain = match &receiver {

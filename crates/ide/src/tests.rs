@@ -4336,6 +4336,11 @@ fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
             "interface Sam { void run(String s); }\nclass GenericBound {\n    static <T extends Number> void f(T x, T... xs) {}\n    static void f(Object... xs) {}\n    Sam task = GenericBound::f$0;\n}\n",
             "static void f(Object... xs)",
         ),
+        // 写了类型实参时还要看类型参数的上界和个数，保留原来的选择（javac 选 `f(Object...)`）
+        (
+            "interface Sam { void run(String x); }\nclass P {\n    static <T extends String> void f(Object... x) {}\n    static <T extends Number> void f(String... x) {}\n    Sam s = P::<String>f$0;\n}\n",
+            "static <T extends String> void f(Object... x)",
+        ),
         // 函数类型的形参是类型变量时前两个阶段的结论不可靠，保留原来的选择（javac 选 `f(int)`）
         (
             "class FixedGenericUnbox {\n    static void f(int x) {}\n    static void f(Number... xs) {}\n    interface Sam<T extends Integer> { void run(T x); }\n    static <T extends Integer> Sam<T> bind() { return FixedGenericUnbox::f$0; }\n}\n",
