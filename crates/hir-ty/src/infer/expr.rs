@@ -261,8 +261,9 @@ fn method_ref_target<'a>(
 struct VariableArity<'a> {
     /// 写出的类型实参（`Foo::<String>m`）
     explicit_type_args: &'a [Ty],
-    /// 目标函数类型带通配符（`Sam<?, R>`）：函数类型的形参是近似出来的，不可靠
-    wildcard_target: bool,
+    /// 目标函数类型带通配符（`Sam<?, R>`）或者是原始类型（包括经过原始父接口）：函数类型的
+    /// 形参是近似出来的，不可靠
+    approximate_target: bool,
     /// 候选能不能参与可变参数阶段：`Some(false)` 排除（构造器引用里访问不到的构造器），
     /// `None` 说不准（包外的 protected 构造器），这时保留原来的选择
     access: &'a dyn Fn(&MethodCandidate) -> Option<bool>,
@@ -284,7 +285,7 @@ fn variable_arity_target<'a>(
     takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
     strict: &dyn Fn(&Ty, &Ty) -> bool,
 ) -> Option<&'a MethodCandidate> {
-    if variable_arity.wildcard_target {
+    if variable_arity.approximate_target {
         return None;
     }
     let mut access = Vec::with_capacity(candidates.len());
@@ -5855,7 +5856,8 @@ impl InferCtx<'_> {
             .find_map(ast::TypeArgList::cast)
             .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
             .unwrap_or_default();
-        let wildcard_target = target.is_some_and(super::contains_wildcard);
+        let approximate_target = target
+            .is_some_and(|t| super::contains_wildcard(t) || crate::subtype::involves_raw(db, t));
         let fn_params = target
             .and_then(|t| self.functional_sig(t))
             .map(|(params, _)| params);
@@ -5904,7 +5906,7 @@ impl InferCtx<'_> {
                     None,
                     VariableArity {
                         explicit_type_args: &explicit_type_args,
-                        wildcard_target,
+                        approximate_target,
                         access: &access,
                     },
                 );
@@ -6028,7 +6030,7 @@ impl InferCtx<'_> {
             is_type.then_some(&receiver),
             VariableArity {
                 explicit_type_args: &explicit_type_args,
-                wildcard_target,
+                approximate_target,
                 access: &|_| Some(true),
             },
         );

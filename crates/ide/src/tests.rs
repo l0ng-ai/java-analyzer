@@ -4346,6 +4346,11 @@ fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
             "class W {\n    static <T extends CharSequence> String f(String... xs) { return \"\"; }\n    static <T extends Number> Integer f(Object... xs) { return 0; }\n    interface Sam<T extends String, R> { R run(T x0); }\n    static <R> R use(Sam<?, R> f) { return null; }\n    String test() { var x = use(W::<String>f$0); return x.substring(0); }\n}\n",
             "static <T extends CharSequence> String f(String... xs)",
         ),
+        // 目标是原始类型时函数类型的形参是近似的，保留原来的选择（javac 选 `f(List<String>)`）
+        (
+            "import java.util.List;\nclass RawTarget {\n    static <T> void f(List<String> x) {}\n    static void f(Object... xs) {}\n    interface Sam<T> { void run(List<T> x); }\n    Sam s = RawTarget::<String>f$0;\n}\n",
+            "static <T> void f(List<String> x)",
+        ),
         // 函数类型的形参是类型变量时前两个阶段的结论不可靠，保留原来的选择（javac 选 `f(int)`）
         (
             "class FixedGenericUnbox {\n    static void f(int x) {}\n    static void f(Number... xs) {}\n    interface Sam<T extends Integer> { void run(T x); }\n    static <T extends Integer> Sam<T> bind() { return FixedGenericUnbox::f$0; }\n}\n",
