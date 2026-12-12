@@ -819,3 +819,59 @@ public class AuditAspect {
     assert_eq!(executions.count("spring_aop_advised"), 1, "{executions:?}");
     assert_eq!(third.len(), 1);
 }
+
+/// 事件标记按文件缓存；没有 Spring 的工程连文件都不扫描。
+#[test]
+fn event_markers_are_cached_between_requests() {
+    let publisher = r#"
+//- /p/org/springframework/context/ApplicationEventPublisher.java
+package org.springframework.context;
+public interface ApplicationEventPublisher { void publishEvent(Object event); }
+"#;
+    let sources = r#"
+//- /p/org/springframework/context/event/EventListener.java
+package org.springframework.context.event;
+public @interface EventListener {}
+//- /p/Placed.java
+package p;
+public class Placed {}
+//- /p/Orders.java
+package p;
+import org.springframework.context.ApplicationEventPublisher;
+class Orders {
+    void place(ApplicationEventPublisher events) { events.publishEvent(new Placed()); }
+}
+//- /p/Mail.java
+package p;
+import org.springframework.context.event.EventListener;
+class Mail {
+    @EventListener void on(Placed event) {}
+}
+"#;
+    let mut fx = fixture(&format!("{publisher}{sources}"));
+    let mail = source(&fx, "/p/Mail.java");
+    let orders = source(&fx, "/p/Orders.java");
+    let markers = |fx: &Fixture| {
+        record_executions(&fx.db, || crate::event_markers::event_markers(&fx.db, mail))
+    };
+    let (first, executions) = markers(&fx);
+    assert_eq!(first.len(), 1);
+    assert!(executions.count("file_events") > 1, "{executions:?}");
+
+    let (second, executions) = markers(&fx);
+    assert_eq!(second, first);
+    assert_eq!(executions.count("event_markers"), 0, "{executions:?}");
+
+    // 改了发布处所在的文件：只重新看那一个文件
+    replace(&mut fx.db, orders, "new Placed()", "new Object()");
+    let (third, executions) = markers(&fx);
+    assert!(third.is_empty());
+    assert_eq!(executions.count("file_events"), 1, "{executions:?}");
+
+    let fx = fixture(sources);
+    let mail = source(&fx, "/p/Mail.java");
+    let (found, executions) =
+        record_executions(&fx.db, || crate::event_markers::event_markers(&fx.db, mail));
+    assert!(found.is_empty());
+    assert_eq!(executions.count("file_events"), 0, "{executions:?}");
+}

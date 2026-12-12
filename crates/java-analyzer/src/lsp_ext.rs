@@ -250,6 +250,59 @@ impl lsp_types::notification::Notification for SpringAopMarkersChanged {
     const METHOD: &'static str = "java-analyzer/springAopMarkersChanged";
 }
 
+/// `java-analyzer/springEventMarkers`：一个已打开文件里的全部 Spring 事件发布处和监听器，两个方向
+/// 一次给出，供编辑器画行侧图标。
+pub enum SpringEventMarkers {}
+
+impl lsp_types::request::Request for SpringEventMarkers {
+    type Params = SpringEventMarkersParams;
+    type Result = SpringEventMarkersResult;
+    const METHOD: &'static str = "java-analyzer/springEventMarkers";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringEventMarkersParams {
+    pub text_document: lsp_types::TextDocumentIdentifier,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SpringEventMarkersResult {
+    pub markers: Vec<SpringEventMarker>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SpringEventMarker {
+    /// 发布处的 `publishEvent`，或监听器的方法名 / 类名
+    pub range: lsp_types::Range,
+    pub name: String,
+    pub direction: SpringEventDirection,
+    /// 总是非空（没有目标的标记不会列出）
+    pub targets: Vec<SpringEventTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpringEventDirection {
+    ToListener,
+    ToPublisher,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SpringEventTarget {
+    pub location: lsp_types::Location,
+    pub label: String,
+}
+
+/// `java-analyzer/springEventMarkersChanged`：服务器应用了 Java 或构建文件的修改、或导入完成后发出，
+/// 客户端重新请求可见文件的标记。只发给在 `capabilities.experimental` 里声明了它的客户端。
+pub enum SpringEventMarkersChanged {}
+
+impl lsp_types::notification::Notification for SpringEventMarkersChanged {
+    type Params = serde_json::Value;
+    const METHOD: &'static str = "java-analyzer/springEventMarkersChanged";
+}
+
 /// 对话框驱动的提取接口：`Info` 返回候选名、包和成员，`extractInterface` 返回编辑和问题。
 /// 服务器不保存状态：`Edit` 必须由当前文档内容重新计算，不依赖 `Info` 被调用过。
 pub enum ExtractInterfaceInfo {}

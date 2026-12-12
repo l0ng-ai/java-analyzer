@@ -6,6 +6,7 @@
 use anyhow::Context;
 use ide::{FileId, FilePosition, NavigationTarget, RangeInfo};
 use lsp_types::{self as lsp, Url};
+use syntax::TextRange;
 
 use crate::{
     global_state::Snapshot,
@@ -1213,35 +1214,46 @@ pub fn spring_bean_markers(
     Ok(lsp_ext::SpringBeanMarkersResult { markers })
 }
 
-/// AOP 目标常在别的文件：每个文件只取一次文本和行索引。
-type AopTargetDocs = std::collections::HashMap<FileId, Option<(Url, Doc)>>;
+/// 标记的目标常在别的文件：每个文件只取一次文本和行索引。
+type TargetDocs = std::collections::HashMap<FileId, Option<(Url, Doc)>>;
+
+/// 目标文件里的范围转成 LSP 位置；文件没有 URL 时为空。
+fn target_location(
+    snap: &Snapshot,
+    docs: &mut TargetDocs,
+    file_id: FileId,
+    range: TextRange,
+) -> anyhow::Result<Option<lsp::Location>> {
+    let entry = match docs.entry(file_id) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let doc = snap
+                .url(file_id)
+                .map(|url| snap.doc(file_id).map(|doc| (url, doc)));
+            e.insert(doc.transpose()?)
+        }
+    };
+    Ok(entry.as_ref().map(|(url, doc)| lsp::Location {
+        uri: url.clone(),
+        range: doc.range(range),
+    }))
+}
 
 /// 把分析层的 AOP 目标转成 LSP 位置，按 order / URI / 范围排序后去重。
 /// `springAopMarkers`（`toAdvice`）和 `springAopAdvised` 共用。
 fn aop_targets(
     snap: &Snapshot,
-    docs: &mut AopTargetDocs,
+    docs: &mut TargetDocs,
     targets: Vec<ide::AopMarkerTarget>,
 ) -> anyhow::Result<Vec<lsp_ext::SpringAopTarget>> {
     use lsp_ext::SpringAopAdviceKind;
     let mut converted = Vec::with_capacity(targets.len());
     for target in targets {
-        let entry = match docs.entry(target.file_id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let url = snap.url(target.file_id);
-                let target_doc = url.map(|url| snap.doc(target.file_id).map(|d| (url, d)));
-                e.insert(target_doc.transpose()?)
-            }
-        };
-        let Some((url, target_doc)) = entry else {
+        let Some(location) = target_location(snap, docs, target.file_id, target.range)? else {
             continue;
         };
         converted.push(lsp_ext::SpringAopTarget {
-            location: lsp::Location {
-                uri: url.clone(),
-                range: target_doc.range(target.range),
-            },
+            location,
             label: target.label,
             advice_kind: target.advice_kind.map(|kind| match kind {
                 ide::AopAdviceKind::Before => SpringAopAdviceKind::Before,
@@ -1287,7 +1299,7 @@ pub fn spring_aop_markers(
     let file_id = snap.file_id(&params.text_document.uri)?;
     let doc = snap.doc(file_id)?;
     let found = snap.analysis.spring_aop_markers(file_id)?;
-    let mut docs = AopTargetDocs::default();
+    let mut docs = TargetDocs::default();
     let mut markers = Vec::with_capacity(found.len());
     for marker in found {
         // 分析层已经不列出数量为 0 的标记；这里再挡一次，协议上 targetCount 总是大于 0
@@ -1316,6 +1328,50 @@ pub fn spring_aop_markers(
     Ok(lsp_ext::SpringAopMarkersResult { markers })
 }
 
+pub fn spring_event_markers(
+    snap: Snapshot,
+    params: lsp_ext::SpringEventMarkersParams,
+) -> anyhow::Result<lsp_ext::SpringEventMarkersResult> {
+    use lsp_ext::SpringEventDirection;
+    let file_id = snap.file_id(&params.text_document.uri)?;
+    let doc = snap.doc(file_id)?;
+    let found = snap.analysis.spring_event_markers(file_id)?;
+    let mut docs = TargetDocs::default();
+    let mut markers = Vec::with_capacity(found.len());
+    for marker in found {
+        let mut targets = Vec::with_capacity(marker.targets.len());
+        for target in marker.targets {
+            if let Some(location) = target_location(&snap, &mut docs, target.file_id, target.range)?
+            {
+                targets.push(lsp_ext::SpringEventTarget {
+                    location,
+                    label: target.label,
+                });
+            }
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        targets.sort_by(|a, b| {
+            let start = |t: &lsp_ext::SpringEventTarget| {
+                let start = t.location.range.start;
+                (start.line, start.character)
+            };
+            (a.location.uri.as_str(), start(a)).cmp(&(b.location.uri.as_str(), start(b)))
+        });
+        markers.push(lsp_ext::SpringEventMarker {
+            range: doc.range(marker.range),
+            name: marker.name.to_string(),
+            direction: match marker.direction {
+                ide::EventMarkerDirection::ToListener => SpringEventDirection::ToListener,
+                ide::EventMarkerDirection::ToPublisher => SpringEventDirection::ToPublisher,
+            },
+            targets,
+        });
+    }
+    Ok(lsp_ext::SpringEventMarkersResult { markers })
+}
+
 /// `java-analyzer/springAopAdvised`：光标所在 advice 方法通知到的全部方法。
 pub fn spring_aop_advised(
     snap: Snapshot,
@@ -1331,7 +1387,7 @@ pub fn spring_aop_advised(
     let found = snap
         .analysis
         .spring_aop_advised(position.file_id, position.offset)?;
-    let targets = aop_targets(&snap, &mut AopTargetDocs::default(), found)?;
+    let targets = aop_targets(&snap, &mut TargetDocs::default(), found)?;
     Ok(lsp_ext::SpringAopAdvisedResult { targets })
 }
 
