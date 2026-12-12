@@ -80,6 +80,19 @@ import java.lang.annotation.*;
 @org.springframework.scheduling.annotation.Async
 @org.springframework.transaction.event.TransactionalEventListener
 public @interface ApplicationModuleListener {}
+//- /com/acme/OnInvoice.java lib:spring
+package com.acme;
+import java.lang.annotation.*;
+import org.springframework.context.event.EventListener;
+@Retention(RetentionPolicy.RUNTIME)
+@EventListener(classes = String.class)
+public @interface OnInvoice {}
+//- /com/acme/AcmeBus.java lib:spring open
+package com.acme;
+import org.springframework.context.ApplicationEventPublisher;
+public class AcmeBus {
+    public void send(ApplicationEventPublisher publisher) { publisher./*@pubLibrary*/publishEvent(42); }
+}
 //- /org/mockito/Mockito.java lib:mockito
 package org.mockito;
 public class Mockito { public static <T> T verify(T mock) { return mock; } }
@@ -104,6 +117,9 @@ class Changed<T> implements org.springframework.core.ResolvableTypeProvider { Ch
 interface Created<T> {}
 class Person {}
 class Order {}
+class Refund {}
+class Nested {}
+class StockMoved extends ApplicationEvent implements DomainEvent { StockMoved(Object source) { super(source); } }
 //- /src/main/java/demo/Publisher.java
 package demo;
 
@@ -153,7 +169,21 @@ class Publisher {
     void anonymous() { new Thread() { public void run() { publisher./*@pubAnonymous*/publishEvent(new OrderPlaced()); } }.start(); }
     void notSpring() { bus./*@pubBus*/publishEvent(new OrderPlaced()); }
     void twoArgs(Wrapper wrapper) { wrapper./*@pubTwo*/publishEvent(new OrderPlaced(), "topic"); }
+    void payloadStock() { publisher./*@pubPayloadStock*/publishEvent(new PayloadApplicationEvent<>(this, new StockChanged(this))); }
+    void payloadMoved() { publisher./*@pubPayloadMoved*/publishEvent(new PayloadApplicationEvent<>(this, new StockMoved(this))); }
+    void array(String[] names) { publisher./*@pubArray*/publishEvent(names); }
+    void string() { publisher./*@pubString*/publishEvent("name"); }
+    void unbound() { java.util.function.BiConsumer<ApplicationEventPublisher, Refund> send = ApplicationEventPublisher::/*@pubUnbound*/publishEvent; }
+    void inherited(InheritingPublisher inheriting) { inheriting./*@pubInherited*/publishEvent(new Refund()); }
+    void inheritedRef(InheritingPublisher inheriting, List<Refund> events) { events.forEach(inheriting::/*@pubInheritedRef*/publishEvent); }
+    void base(BasePublisher base) { base./*@pubBase*/publishEvent(new Refund()); }
     void wrapped(Wrapper wrapper) { wrapper./*@pubWrapper*/publishEvent(new OrderCancelled()); }
+}
+
+class BasePublisher { public void publishEvent(Object event) {} }
+
+class InheritingPublisher extends BasePublisher implements ApplicationEventPublisher {
+    void own() { /*@pubOwn*/publishEvent(new Refund()); }
 }
 
 class Bus { void publishEvent(Object event) {} }
@@ -179,6 +209,30 @@ import org.springframework.core.annotation.AliasFor;
 
 @DomainListener(types = OrderCancelled.class)
 @interface CancelListener {}
+
+@EventListener
+@interface Defaulted {
+    @AliasFor(annotation = EventListener.class, attribute = "classes")
+    Class<?>[] value() default { Invoice.class };
+
+    @AliasFor(annotation = EventListener.class, attribute = "classes")
+    Class<?>[] types() default { Invoice.class };
+}
+
+@EventListener
+@interface MixedAliases {
+    @AliasFor(annotation = EventListener.class, attribute = "value")
+    Class<?>[] value() default { Invoice.class };
+
+    @AliasFor(annotation = EventListener.class, attribute = "classes")
+    Class<?>[] types() default { Invoice.class };
+}
+
+@EventListener(classes = Invoice.class)
+@interface Overridden {
+    @AliasFor(annotation = EventListener.class, attribute = "classes")
+    Class<?>[] value() default {};
+}
 
 @interface NotAListener {}
 
@@ -219,6 +273,17 @@ class Listeners {
     @DomainListener(StockSoldOut.class) void /*@onAliasValue*/onAliasValue() {}
     @CancelListener void /*@onNested*/onNested() {}
     @ApplicationModuleListener void /*@onModule*/onModule(OrderCancelled event) {}
+    @EventListener void /*@onRefund*/onRefund(Refund event) {}
+    @Defaulted(Refund.class) void /*@onDefaulted*/onDefaulted() {}
+    @Defaulted(types = Refund.class) void /*@onDefaultedTypes*/onDefaultedTypes() {}
+    @Defaulted void /*@onDefaultedNone*/onDefaultedNone() {}
+    @Defaulted({}) void /*@onDefaultedEmpty*/onDefaultedEmpty(Refund event) {}
+    @MixedAliases(Refund.class) void /*@onMixed*/onMixed() {}
+    @Overridden void /*@onOverridden*/onOverridden(Refund event) {}
+    @EventListener void /*@onVarargs*/onVarargs(String... names) {}
+    @EventListener void /*@onDims*/onDims(String names[]) {}
+    @EventListener void /*@onString*/onString(String name) {}
+    @com.acme.OnInvoice void /*@onLibrary*/onLibrary(Object event) {}
     @NotAListener void /*@plain*/plain(OrderPlaced event) {}
     @SelfMarked void /*@selfMarked*/selfMarked(OrderPlaced event) {}
 }
@@ -233,6 +298,14 @@ class Chain {
     @EventListener CompletableFuture<Invoice> /*@invoice*/invoice(OrderArchived event) { return null; }
     @Async @EventListener OrderShipped /*@async*/async(Invoice event) { return null; }
     @EventListener Invoice[] /*@invoices*/invoices(OrderArchived event) { return null; }
+}
+
+class Results {
+    @EventListener CompletableFuture<CompletableFuture<Refund>> /*@nestedFuture*/nestedFuture(Nested event) { return null; }
+    @EventListener CompletableFuture<List<Refund>> /*@futureList*/futureList(Nested event) { return null; }
+    @EventListener CompletableFuture<Refund[]> /*@futureArray*/futureArray(Nested event) { return null; }
+    @EventListener int[] /*@ints*/ints(Nested event) { return null; }
+    @EventListener List<List<Refund>> /*@listOfLists*/listOfLists(Nested event) { return null; }
 }
 
 class AsyncChain {
@@ -258,6 +331,10 @@ abstract class GenericBase<E extends ApplicationEvent> implements ApplicationLis
     public void /*@genericBase*/onApplicationEvent(E event) {}
 }
 
+class PlainGeneric<E extends ApplicationEvent> implements ApplicationListener<E> {
+    public void /*@plainGeneric*/onApplicationEvent(E event) {}
+}
+
 class Dynamic implements GenericApplicationListener {
     public void /*@dynamic*/onApplicationEvent(ApplicationEvent event) {}
 }
@@ -276,6 +353,7 @@ class Config {
     @Bean ApplicationListener<StockChanged> /*@beanNew*/beanNew() { return new StockListener(); }
     @Bean StockListener /*@beanConcrete*/beanConcrete() { return new StockListener(); }
     @Bean ApplicationListener<PayloadApplicationEvent<OrderCancelled>> /*@beanPayload*/beanPayload() { return event -> {}; }
+    @Bean ApplicationListener<StockSoldOut> /*@beanGeneric*/beanGeneric() { return new PlainGeneric<StockSoldOut>(); }
     @Bean ApplicationListener<?> /*@beanWildcard*/beanWildcard() { return null; }
     ApplicationListener<StockChanged> /*@notBean*/notBean() { return event -> {}; }
 }
@@ -335,7 +413,7 @@ class PublisherTest {
 //? events pubChangedVariable toListener = onObject
 //? events pubCreated toListener = onCreatedPerson onObject
 //? events onCreatedOrder toPublisher =
-//? events asyncFuture toListener = async onBoundedVariable onObject
+//? events asyncFuture toListener = async onBoundedVariable onDefaultedNone onObject
 //? events asyncFuture toPublisher = archive
 //? events pubBounded toListener = onMany onEmpty onDomain onPayload onComposed onNested onModule beanPayload onObject
 //? events pubUnbounded toListener = onObject
@@ -344,8 +422,28 @@ class PublisherTest {
 //? events pubWrapper toListener = onMany onEmpty onDomain onPayload onComposed onNested onModule beanPayload onObject
 //? events onDefault toPublisher = pubStock pubSoldOut
 //? events pubStock toListener = stockListener onDefault onObject
-//? events pubSoldOut toListener = stockListener onDefault onTxClasses onMany onAlias onAliasValue beanLambda beanAnonymous concrete onObject
+//? events pubSoldOut toListener = stockListener onDefault onTxClasses onMany onAlias onAliasValue beanLambda beanAnonymous beanGeneric concrete onObject
 //? events pubInt toListener = onInteger onObject
+//? events beanGeneric toPublisher = pubSoldOut
+//? events plainGeneric toPublisher =
+//? events pubPayloadStock toListener = onObject
+//? events pubPayloadMoved toListener = onDomain onObject
+//? events pubArray toListener = onVarargs onDims onObject
+//? events pubString toListener = onString onObject
+//? events onVarargs toPublisher = pubArray
+//? events onDims toPublisher = pubArray
+//? events pubUnbound toListener = onRefund onDefaulted onDefaultedTypes onDefaultedEmpty onMixed onOverridden onObject
+//? events onRefund toPublisher = pubUnbound pubInherited pubInheritedRef pubOwn futureList futureArray
+//? events onDefaulted toPublisher = pubUnbound pubInherited pubInheritedRef pubOwn futureList futureArray
+//? events onDefaultedNone toPublisher = invoice invoices asyncFuture
+//? events onMixed toPublisher = pubUnbound pubInherited pubInheritedRef pubOwn futureList futureArray
+//? events onOverridden toPublisher = pubUnbound pubInherited pubInheritedRef pubOwn futureList futureArray
+//? events pubBase toListener =
+//? events nestedFuture toListener = onObject
+//? events listOfLists toListener = onObject
+//? events ints toListener = onInteger onObject
+//? events onLibrary toPublisher =
+//? events pubLibrary toListener =
 //? events pubNull toListener =
 //? events pubBus toListener =
 //? events pubTwo toListener =
@@ -355,7 +453,7 @@ class PublisherTest {
 //? events onTxClasses toPublisher = pubSoldOut
 //? events onMany toPublisher = pubBounded pubPayload pubWrapper pubSoldOut
 //? events onEmpty toPublisher = pubBounded pubPayload pubWrapper
-//? events onDomain toPublisher = pubNew pubVar pubCall pubLambda pubRef pubAnonymous pubGift pubField pubBounded pubPayload pubWrapper
+//? events onDomain toPublisher = pubNew pubVar pubCall pubLambda pubRef pubAnonymous pubGift pubField pubBounded pubPayload pubWrapper pubPayloadMoved
 //? events onNothing toPublisher =
 //? events onTwo toPublisher =
 //? events onMissing toPublisher =
@@ -375,7 +473,7 @@ class PublisherTest {
 //? events onPerson toPublisher = pubPersonEntity
 //? events onAnyEntity toPublisher = pubPerson pubOrder pubRaw pubPersonEntity
 //? events onPayload toPublisher = pubPayload pubWrapper pubBounded
-//? events onInteger toPublisher = pubInt
+//? events onInteger toPublisher = pubInt ints
 //? events onAlias toPublisher = pubSoldOut
 //? events onNested toPublisher = pubBounded pubPayload pubWrapper
 //? events onModule toPublisher = pubBounded pubPayload pubWrapper
@@ -388,8 +486,8 @@ class PublisherTest {
 //? events archive toPublisher = ship testPublish
 //? events archive toListener = invoice invoices asyncFuture onObject
 //? events invoice toPublisher = archive
-//? events invoice toListener = async onBoundedVariable onObject
-//? events invoices toListener = async onBoundedVariable onObject
+//? events invoice toListener = async onBoundedVariable onDefaultedNone onObject
+//? events invoices toListener = async onBoundedVariable onDefaultedNone onObject
 //? events async toPublisher = invoice invoices asyncFuture
 //? events async toListener =
 //? events onBoundedVariable toPublisher = invoice invoices asyncFuture

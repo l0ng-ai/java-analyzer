@@ -13,14 +13,18 @@
 //!
 //! 配对规则和 Spring 的 `ApplicationListenerMethodAdapter` 一样：事件类型能赋给监听的类型；
 //! 不是 `ApplicationEvent` 的对象包成 `PayloadApplicationEvent<T>`，监听 `T` 和监听这个包装都收
-//! 得到。事件的类型实参在运行时会被擦除，只有事件类实现了 `ResolvableTypeProvider`，或者静态类型
-//! 是接口 / 抽象类（实际的子类可以写死实参）时才拿来比较。类型推断不出来的一边不配对。两边所在的模块要能出现在同一个应用里，生产代码里的发布处
-//! 不指向测试里的监听器。条件（`condition`）、Profile、监听器是不是 Bean、依赖库里的发布处和
-//! 监听器都不考虑，所以这里不产生诊断。
+//! 得到（`T` 自己是 `ApplicationEvent` 时 Spring 不拆包装）。事件的类型实参在运行时会被擦除，
+//! 只有事件类实现了 `ResolvableTypeProvider`，或者静态类型是接口 / 抽象类（实际的子类可以写死
+//! 实参）时才拿来比较。类型推断不出来的一边不配对。两边所在的模块要能出现在同一个应用里，生产
+//! 代码里的发布处不指向测试里的监听器。
+//!
+//! 条件（`condition`）、Profile、监听器是不是 Bean、依赖库里的发布处和监听器都不考虑，所以这里
+//! 不产生诊断。依赖库里声明的组合注解不算监听注解：class 文件里的注解不读元素值，看不到它限定
+//! 的事件。
 
 use std::sync::Arc;
 
-use base_db::{workspace, Db, FileId, SourceFile};
+use base_db::{workspace, Db, FileId, FileKind, SourceFile};
 use hir::{
     all_super_tys, class_copies, class_data, class_source_file, is_subtype, lookup_class,
     source_subclasses, ClassId, Definition, Semantics, Ty,
@@ -51,6 +55,8 @@ const DYNAMIC_LISTENERS: &[&str] = &[
 const EVENT_LISTENERS: &[&str] = &[
     "org/springframework/context/event/EventListener",
     "org/springframework/transaction/event/TransactionalEventListener",
+    // Spring Modulith：由前两个组合出来，自己不限定事件类型
+    "org/springframework/modulith/events/ApplicationModuleListener",
 ];
 const ALIAS_FOR: &str = "org/springframework/core/annotation/AliasFor";
 const ASYNC: &str = "org/springframework/scheduling/annotation/Async";
@@ -194,33 +200,20 @@ fn meta_annotations(
     attributes: &ClassAttributes,
 ) -> Vec<(ClassId, ClassAttributes)> {
     let Some((file, node)) = annotation_decl(db, class) else {
-        // class 文件里的注解看不到 `@AliasFor` 的默认值，只取元注解自己写明的类
         return hir::binary_null_annotations(db, class)
             .iter()
             .flat_map(|found| found.class.iter())
             .filter_map(|annotation| {
-                let attributes = annotation
-                    .elements
-                    .iter()
-                    .map(|(name, values)| {
-                        let types = values
-                            .iter()
-                            .map(|value| {
-                                let name =
-                                    value.strip_prefix('L').and_then(|v| v.strip_suffix(';'));
-                                name.map_or(Ty::Unknown, |name| Ty::well_known(db, name))
-                            })
-                            .collect();
-                        (name.clone(), types)
-                    })
-                    .collect();
-                Some((lookup_class(db, &annotation.name)?, attributes))
+                Some((
+                    lookup_class(db, &annotation.name)?,
+                    ClassAttributes::default(),
+                ))
             })
             .collect();
     };
     let mut attributes = attributes.clone();
-    // `(元注解，它的属性，值)`
-    let mut forwarded: Vec<(ClassId, SmolStr, Vec<Ty>)> = Vec::new();
+    // `(元注解，它的属性)` → 值
+    let mut forwarded: FxHashMap<(ClassId, SmolStr), Vec<Ty>> = FxHashMap::default();
     let elements: Vec<(SmolStr, ast::Annotation, Option<ast::DefaultValue>)> =
         ast::TypeDecl::cast(node.clone())
             .and_then(|decl| decl.body())
@@ -256,10 +249,15 @@ fn meta_annotations(
                     }
                 }
                 Some(meta) if !within => {
-                    let value = attributes.get(name).cloned().or_else(|| {
-                        Some(class_literals(db, sema, file, &default.as_ref()?.expr()?))
-                    });
-                    forwarded.extend(value.map(|value| (meta, target, value)));
+                    let key = (meta, canonical_attribute(db, meta, target));
+                    // 几个属性传给同一个目标时，使用处写明的优先于默认值
+                    if let Some(value) = attributes.get(name) {
+                        forwarded.insert(key, value.clone());
+                    } else if let Some(default) = default.as_ref().and_then(|d| d.expr()) {
+                        forwarded
+                            .entry(key)
+                            .or_insert_with(|| class_literals(db, sema, file, &default));
+                    }
                 }
                 _ => {}
             }
@@ -268,16 +266,28 @@ fn meta_annotations(
     resolved_annotations(db, sema, file, &node)
         .into_iter()
         .map(|(meta, annotation)| {
-            let mut attributes = class_attributes(db, sema, file, &annotation);
-            for (_, name, value) in forwarded
-                .iter()
-                .filter(|(target, _, value)| *target == meta && !value.is_empty())
-            {
-                attributes.insert(name.clone(), value.clone());
+            let mut attributes: ClassAttributes = class_attributes(db, sema, file, &annotation)
+                .into_iter()
+                .map(|(name, value)| (canonical_attribute(db, meta, name), value))
+                .collect();
+            // 传过来的值盖过元注解自己写的，空的（不限定事件）也一样
+            for ((target, name), value) in &forwarded {
+                if *target == meta {
+                    attributes.insert(name.clone(), value.clone());
+                }
             }
             (meta, attributes)
         })
         .collect()
+}
+
+/// 监听注解的 `value` 和 `classes` 互为别名，统一成 `classes`。
+fn canonical_attribute(db: &dyn Db, annotation: ClassId, name: SmolStr) -> SmolStr {
+    if name == "value" && EVENT_LISTENERS.contains(&annotation.binary_name(db).as_str()) {
+        SmolStr::new("classes")
+    } else {
+        name
+    }
 }
 
 /// 注解是不是（直接或经过元注解）事件监听注解；是的话给出它限定的事件类型，没有限定时为空。
@@ -298,7 +308,8 @@ fn listener_classes(
                 .unwrap_or_default(),
         );
     }
-    if depth == 0 {
+    // 依赖库里的组合注解看不到限定的事件类型，不猜
+    if depth == 0 || annotation_decl(db, class).is_none() {
         return None;
     }
     meta_annotations(db, sema, class, attributes)
@@ -321,21 +332,24 @@ fn is_annotated_with(
                 .any(|(meta, _)| is_annotated_with(db, sema, *meta, name, depth - 1))
 }
 
-/// 监听器返回值里会被发布的事件类型：数组、集合按元素，`CompletionStage` 和响应式流按结果。
-fn republished_types(db: &dyn Db, ty: &Ty, depth: u32) -> Option<Ty> {
+/// 监听器返回值里会被发布的事件类型：`CompletionStage` 和响应式流取一层结果，再把数组、集合
+/// 拆成元素。每种只拆一层，嵌套在里面的原样当作事件发布。
+fn republished_type(db: &dyn Db, ty: Ty) -> Option<Ty> {
+    let wrapper = FUTURES
+        .iter()
+        .chain(&["org/reactivestreams/Publisher"])
+        .find_map(|name| super_named(db, &ty, name));
+    let ty = match wrapper {
+        Some(wrapper) => wrapper.type_args().first()?.upper_bound(db),
+        None => ty,
+    };
     if let Ty::Array(element) = ty {
-        return (!element.is_primitive()).then(|| (**element).clone());
+        return Some((*element).clone());
     }
-    if let Some(collection) = super_named(db, ty, "java/util/Collection") {
-        return Some(collection.type_args().first()?.upper_bound(db));
+    match super_named(db, &ty, "java/util/Collection") {
+        Some(collection) => Some(collection.type_args().first()?.upper_bound(db)),
+        None => Some(ty),
     }
-    for wrapper in FUTURES.iter().chain(&["org/reactivestreams/Publisher"]) {
-        if let Some(wrapper) = super_named(db, ty, wrapper) {
-            let result = wrapper.type_args().first()?.upper_bound(db);
-            return republished_types(db, &result, depth.checked_sub(1)?);
-        }
-    }
-    Some(ty.clone())
 }
 
 /// 可以拿来配对的事件类型。
@@ -405,8 +419,13 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
-    /// `publishEvent` 这个名字指向 Spring 的发布方法。
-    fn is_publish_method(&self, name: &ast::NameRef) -> bool {
+    /// `publishEvent` 这个名字指向 Spring 的发布方法。方法可以继承自没有实现
+    /// `ApplicationEventPublisher` 的父类，所以也看接收者 `receiver` 的类型；没写接收者时看外面的类。
+    fn is_publish_method(
+        &self,
+        name: &ast::NameRef,
+        receiver: impl FnOnce() -> Option<Ty>,
+    ) -> bool {
         let db = self.db;
         if name.text() != "publishEvent" {
             return false;
@@ -423,7 +442,8 @@ impl Collector<'_> {
                 class.binary_name(db).as_str(),
                 "java/lang/Object" | APPLICATION_EVENT
             )
-        }) && super_named(db, &Ty::class(method.class), PUBLISHER).is_some()
+        }) && (super_named(db, &Ty::class(method.class), PUBLISHER).is_some()
+            || receiver().is_some_and(|ty| super_named(db, &ty, PUBLISHER).is_some()))
     }
 
     /// `verify(publisher)`、`then(publisher).should()` 这样的 Mockito 调用。
@@ -437,6 +457,23 @@ impl Collector<'_> {
             Some(Definition::Method(method))
                 if method.class.binary_name(self.db).starts_with("org/mockito/")
         )
+    }
+
+    /// 不写接收者调用 `method` 时的接收者：外面最近的有这个方法的类。
+    fn implicit_receiver(&self, name: &ast::NameRef) -> Option<Ty> {
+        let Definition::Method(method) = self.sema.classify_name_ref(self.file, name)? else {
+            return None;
+        };
+        name.syntax()
+            .ancestors()
+            .filter_map(ast::TypeDecl::cast)
+            .filter_map(|decl| self.sema.class_of_decl(self.file, &decl))
+            .map(|class| hir::this_ty(self.db, class))
+            .find(|ty| {
+                all_super_tys(self.db, ty)
+                    .iter()
+                    .any(|sup| sup.as_class() == Some(method.class))
+            })
     }
 
     fn publisher(&mut self, name: &ast::NameRef, ty: Option<Ty>) {
@@ -456,18 +493,28 @@ impl Collector<'_> {
         };
         let args: Vec<ast::Expr> = args.args().collect();
         let [arg] = args.as_slice() else { return };
-        if self.is_publish_method(&name) && !self.is_mock_call(call.receiver()) {
+        let receiver = || match call.receiver() {
+            Some(receiver) => self.sema.type_of_expr(self.file, &receiver),
+            None => self.implicit_receiver(&name),
+        };
+        if self.is_publish_method(&name, receiver) && !self.is_mock_call(call.receiver()) {
             let ty = self.sema.type_of_expr(self.file, arg);
             self.publisher(&name, ty);
         }
     }
 
-    /// `events.forEach(publisher::publishEvent)`：事件类型是函数式接口的形参类型。
+    /// `events.forEach(publisher::publishEvent)`：事件类型是函数式接口的形参类型；
+    /// `ApplicationEventPublisher::publishEvent` 的第一个形参是接收者，第二个才是事件。
     fn publish_ref(&mut self, method_ref: &ast::MethodRef) {
         let Some(name) = method_ref.name_ref() else {
             return;
         };
-        if !self.is_publish_method(&name) {
+        let receiver = || match (method_ref.receiver_expr(), method_ref.receiver_type()) {
+            (Some(receiver), _) => self.sema.type_of_expr(self.file, &receiver),
+            (None, Some(ty)) => Some(self.sema.resolve_type(self.file, &ty)),
+            (None, None) => None,
+        };
+        if !self.is_publish_method(&name, receiver) {
             return;
         }
         let expr = ast::Expr::MethodRef(method_ref.clone());
@@ -476,7 +523,7 @@ impl Collector<'_> {
             .type_of_expr(self.file, &expr)
             .and_then(|target| hir::functional_method(self.db, &target))
             .and_then(|method| match method.param_tys(self.db).as_slice() {
-                [param] => Some(param.wildcard_bound(self.db)),
+                [param] | [_, param] => Some(param.wildcard_bound(self.db)),
                 _ => None,
             });
         self.publisher(&name, ty);
@@ -513,21 +560,15 @@ impl Collector<'_> {
             listener_classes(db, &self.sema, *class, &attributes, MAX_META_DEPTH)
         });
         if let Some(classes) = classes {
-            let params: Vec<ast::Param> = method
-                .param_list()
-                .iter()
-                .flat_map(|l| l.params())
-                .collect();
-            let types = match params.as_slice() {
+            let Some(id) = self.sema.method_of_decl(file, method.syntax()) else {
+                return;
+            };
+            let types = match hir::method_sig(db, id).params.as_slice() {
                 // Spring 启动时就会报错的写法
                 [_, _, ..] => return,
-                [] | [_] if !classes.is_empty() => classes,
-                [param] if !param.is_varargs() => param
-                    .ty()
-                    .map(|ty| self.sema.resolve_type(file, &ty))
-                    .into_iter()
-                    .collect(),
-                _ => return,
+                _ if !classes.is_empty() => classes,
+                [param] => vec![param.clone()],
+                [] => return,
             };
             if self.listener(&name, owner_label(name.syntax()), types) {
                 self.republisher(method, &name, &annotations);
@@ -544,11 +585,11 @@ impl Collector<'_> {
             return;
         };
         let ret = self.sema.resolve_type(file, &ret);
-        // 返回具体的监听器类时标记在那个类上
+        // 返回自己有标记的监听器类时标记在那个类上
         if ret
             .as_class()
             .is_none_or(|class| class.binary_name(db) != APPLICATION_LISTENER)
-            || self.returns_source_class(method)
+            || self.returns_marked_class(method)
         {
             return;
         }
@@ -557,8 +598,9 @@ impl Collector<'_> {
         }
     }
 
-    /// `return new OrderListener();`：监听器是工作区里的具名类，它自己有标记。
-    fn returns_source_class(&self, method: &ast::MethodDecl) -> bool {
+    /// `return new OrderListener();`：监听器是工作区里的具名类，它自己有标记。泛型类
+    /// （`new GenericListener<Order>()`）自己不知道收什么事件，没有标记。
+    fn returns_marked_class(&self, method: &ast::MethodDecl) -> bool {
         let Some(body) = method.body() else {
             return false;
         };
@@ -575,8 +617,14 @@ impl Collector<'_> {
                     && new
                         .ty()
                         .and_then(|ty| self.sema.resolve_type(self.file, &ty).as_class())
-                        .and_then(|class| class_data(self.db, class))
-                        .is_some_and(|data| data.is_source)
+                        .is_some_and(|class| {
+                            class_data(self.db, class).is_some_and(|data| data.is_source)
+                                && application_listener_event(
+                                    self.db,
+                                    &hir::this_ty(self.db, class),
+                                )
+                                .is_some()
+                        })
             })
     }
 
@@ -596,7 +644,7 @@ impl Collector<'_> {
             .iter()
             .any(|name| super_named(db, &ret, name).is_some());
         let Some(ty) = event_type(db, ret)
-            .and_then(|ty| republished_types(db, &ty, 4))
+            .and_then(|ty| republished_type(db, ty))
             .and_then(|ty| published_type(db, ty))
         else {
             return;
@@ -713,7 +761,6 @@ fn listener_annotation_names(db: &dyn Db) -> Arc<Vec<SmolStr>> {
         &[
             "EventListener",
             "TransactionalEventListener",
-            // Spring Modulith
             "ApplicationModuleListener",
         ],
     ))
@@ -794,10 +841,12 @@ fn receives(db: &dyn Db, event: &Ty, listened: &Ty) -> bool {
         return true;
     }
     if super_named(db, event, APPLICATION_EVENT).is_some() {
-        // 直接发布的 `PayloadApplicationEvent<T>`：监听 `T` 的也收得到
-        return super_named(db, event, PAYLOAD_EVENT)
-            .and_then(|event| Some(event.type_args().first()?.upper_bound(db)))
-            .is_some_and(|payload| is_subtype(db, &payload, listened));
+        // 直接发布的 `PayloadApplicationEvent<T>`：监听 `T` 的也收得到，但监听的是
+        // `ApplicationEvent` 的子类时 Spring 只看包装本身
+        return super_named(db, listened, APPLICATION_EVENT).is_none()
+            && super_named(db, event, PAYLOAD_EVENT)
+                .and_then(|event| Some(event.type_args().first()?.upper_bound(db)))
+                .is_some_and(|payload| is_subtype(db, &payload, listened));
     }
     lookup_class(db, PAYLOAD_EVENT).is_some_and(|payload| {
         // 类型变量按上界算：`PayloadApplicationEvent<T>` 会和任何实参相容
@@ -839,6 +888,14 @@ pub(crate) fn event_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<EventMarke
         return Arc::default();
     }
     let file_id = file.file_id(db);
+    // 依赖库的源码不是工作区里的发布处，反方向也找不到它
+    if workspace(db)
+        .files(db)
+        .get(file_id)
+        .is_some_and(|entry| matches!(entry.kind, FileKind::Library { .. }))
+    {
+        return Arc::default();
+    }
     let own = file_events(db, file);
     if own.publishers.is_empty() && own.listeners.is_empty() {
         return Arc::default();
