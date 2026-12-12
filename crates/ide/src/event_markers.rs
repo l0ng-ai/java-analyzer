@@ -115,6 +115,7 @@ struct FileEvents {
 
 /// 注解的属性里写的类：属性名 → 类型（认不出来的是 `Unknown`）。
 type ClassAttributes = FxHashMap<SmolStr, Vec<Ty>>;
+type AliasOverrides = FxHashMap<(ClassId, SmolStr), Vec<Ty>>;
 
 /// `ty` 的父类型（含自身）里二进制名是 `name` 的那个，带类型实参。
 fn super_named(db: &dyn Db, ty: &Ty, name: &str) -> Option<Ty> {
@@ -198,6 +199,7 @@ fn meta_annotations(
     sema: &Semantics<'_>,
     class: ClassId,
     attributes: &ClassAttributes,
+    overrides: &mut AliasOverrides,
 ) -> Vec<(ClassId, ClassAttributes)> {
     let Some((file, node)) = annotation_decl(db, class) else {
         return hir::binary_null_annotations(db, class)
@@ -213,7 +215,7 @@ fn meta_annotations(
     };
     let mut attributes = attributes.clone();
     // `(元注解，它的属性)` → 值
-    let mut forwarded: FxHashMap<(ClassId, SmolStr), Vec<Ty>> = FxHashMap::default();
+    let mut forwarded = AliasOverrides::default();
     let elements: Vec<(SmolStr, ast::Annotation, Option<ast::DefaultValue>)> =
         ast::TypeDecl::cast(node.clone())
             .and_then(|decl| decl.body())
@@ -263,6 +265,10 @@ fn meta_annotations(
             }
         }
     }
+    // 别名可以直接指向更深的元注解。保留离使用处最近的一层给出的值。
+    for (key, value) in forwarded {
+        overrides.entry(key).or_insert(value);
+    }
     resolved_annotations(db, sema, file, &node)
         .into_iter()
         .map(|(meta, annotation)| {
@@ -271,7 +277,7 @@ fn meta_annotations(
                 .map(|(name, value)| (canonical_attribute(db, meta, name), value))
                 .collect();
             // 传过来的值盖过元注解自己写的，空的（不限定事件）也一样
-            for ((target, name), value) in &forwarded {
+            for ((target, name), value) in overrides.iter() {
                 if *target == meta {
                     attributes.insert(name.clone(), value.clone());
                 }
@@ -296,6 +302,7 @@ fn listener_classes(
     sema: &Semantics<'_>,
     class: ClassId,
     attributes: &ClassAttributes,
+    inherited: &AliasOverrides,
     depth: u32,
 ) -> Option<Vec<Ty>> {
     if EVENT_LISTENERS.contains(&class.binary_name(db).as_str()) {
@@ -312,9 +319,12 @@ fn listener_classes(
     if depth == 0 || annotation_decl(db, class).is_none() {
         return None;
     }
-    meta_annotations(db, sema, class, attributes)
+    let mut overrides = inherited.clone();
+    meta_annotations(db, sema, class, attributes, &mut overrides)
         .iter()
-        .find_map(|(meta, attributes)| listener_classes(db, sema, *meta, attributes, depth - 1))
+        .find_map(|(meta, attributes)| {
+            listener_classes(db, sema, *meta, attributes, &overrides, depth - 1)
+        })
 }
 
 /// 注解是 `name`，或经过元注解带着 `name`。
@@ -327,9 +337,15 @@ fn is_annotated_with(
 ) -> bool {
     class.binary_name(db) == name
         || depth > 0
-            && meta_annotations(db, sema, class, &ClassAttributes::default())
-                .iter()
-                .any(|(meta, _)| is_annotated_with(db, sema, *meta, name, depth - 1))
+            && meta_annotations(
+                db,
+                sema,
+                class,
+                &ClassAttributes::default(),
+                &mut AliasOverrides::default(),
+            )
+            .iter()
+            .any(|(meta, _)| is_annotated_with(db, sema, *meta, name, depth - 1))
 }
 
 /// 监听器返回值里会被发布的事件类型：`CompletionStage` 和响应式流取一层结果，再把数组、集合
@@ -510,7 +526,18 @@ impl Collector<'_> {
             return;
         };
         let receiver = || match (method_ref.receiver_expr(), method_ref.receiver_type()) {
-            (Some(receiver), _) => self.sema.type_of_expr(self.file, &receiver),
+            (Some(receiver), _) => self.sema.type_of_expr(self.file, &receiver).or_else(|| {
+                // 未绑定引用的接收者也可能被解析为名字表达式，类型名本身没有表达式类型。
+                let name = match receiver {
+                    ast::Expr::NameExpr(name) => name.name_ref()?,
+                    ast::Expr::FieldAccess(access) => access.name_ref()?,
+                    _ => return None,
+                };
+                match self.sema.classify_name_ref(self.file, &name)? {
+                    Definition::Class(class) => Some(Ty::class(class)),
+                    _ => None,
+                }
+            }),
             (None, Some(ty)) => Some(self.sema.resolve_type(self.file, &ty)),
             (None, None) => None,
         };
@@ -557,7 +584,14 @@ impl Collector<'_> {
         }
         let classes = annotations.iter().find_map(|(class, annotation)| {
             let attributes = class_attributes(db, &self.sema, file, annotation);
-            listener_classes(db, &self.sema, *class, &attributes, MAX_META_DEPTH)
+            listener_classes(
+                db,
+                &self.sema,
+                *class,
+                &attributes,
+                &AliasOverrides::default(),
+                MAX_META_DEPTH,
+            )
         });
         if let Some(classes) = classes {
             let Some(id) = self.sema.method_of_decl(file, method.syntax()) else {

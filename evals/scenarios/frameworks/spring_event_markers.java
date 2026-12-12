@@ -174,6 +174,7 @@ class Publisher {
     void array(String[] names) { publisher./*@pubArray*/publishEvent(names); }
     void string() { publisher./*@pubString*/publishEvent("name"); }
     void unbound() { java.util.function.BiConsumer<ApplicationEventPublisher, Refund> send = ApplicationEventPublisher::/*@pubUnbound*/publishEvent; }
+    void inheritedUnbound() { java.util.function.BiConsumer<InheritingPublisher, Refund> send = InheritingPublisher::/*@pubInheritedUnbound*/publishEvent; }
     void inherited(InheritingPublisher inheriting) { inheriting./*@pubInherited*/publishEvent(new Refund()); }
     void inheritedRef(InheritingPublisher inheriting, List<Refund> events) { events.forEach(inheriting::/*@pubInheritedRef*/publishEvent); }
     void base(BasePublisher base) { base./*@pubBase*/publishEvent(new Refund()); }
@@ -203,12 +204,18 @@ import org.springframework.core.annotation.AliasFor;
     @AliasFor(annotation = EventListener.class, attribute = "classes")
     Class<?>[] types() default {};
 
-    @AliasFor("types")
+    @AliasFor(annotation = EventListener.class, attribute = "classes")
     Class<?>[] value() default {};
 }
 
 @DomainListener(types = OrderCancelled.class)
 @interface CancelListener {}
+
+@DomainListener(types = OrderCancelled.class)
+@interface Indirect {
+    @AliasFor(annotation = EventListener.class, attribute = "classes")
+    Class<?>[] value() default {};
+}
 
 @EventListener
 @interface Defaulted {
@@ -274,6 +281,7 @@ class Listeners {
     @CancelListener void /*@onNested*/onNested() {}
     @ApplicationModuleListener void /*@onModule*/onModule(OrderCancelled event) {}
     @EventListener void /*@onRefund*/onRefund(Refund event) {}
+    @Indirect(Refund.class) void /*@onIndirect*/onIndirect() {}
     @Defaulted(Refund.class) void /*@onDefaulted*/onDefaulted() {}
     @Defaulted(types = Refund.class) void /*@onDefaultedTypes*/onDefaultedTypes() {}
     @Defaulted void /*@onDefaultedNone*/onDefaultedNone() {}
@@ -432,12 +440,14 @@ class PublisherTest {
 //? events pubString toListener = onString onObject
 //? events onVarargs toPublisher = pubArray
 //? events onDims toPublisher = pubArray
-//? events pubUnbound toListener = onRefund onDefaulted onDefaultedTypes onDefaultedEmpty onMixed onOverridden onObject
-//? events onRefund toPublisher = pubUnbound pubInherited pubInheritedRef pubOwn futureList futureArray
-//? events onDefaulted toPublisher = pubUnbound pubInherited pubInheritedRef pubOwn futureList futureArray
+//? events pubInheritedUnbound toListener = onRefund onIndirect onDefaulted onDefaultedTypes onDefaultedEmpty onMixed onOverridden onObject
+//? events onIndirect toPublisher = pubUnbound pubInherited pubInheritedRef pubInheritedUnbound pubOwn futureList futureArray
+//? events pubUnbound toListener = onRefund onIndirect onDefaulted onDefaultedTypes onDefaultedEmpty onMixed onOverridden onObject
+//? events onRefund toPublisher = pubUnbound pubInherited pubInheritedRef pubInheritedUnbound pubOwn futureList futureArray
+//? events onDefaulted toPublisher = pubUnbound pubInherited pubInheritedRef pubInheritedUnbound pubOwn futureList futureArray
 //? events onDefaultedNone toPublisher = invoice invoices asyncFuture
-//? events onMixed toPublisher = pubUnbound pubInherited pubInheritedRef pubOwn futureList futureArray
-//? events onOverridden toPublisher = pubUnbound pubInherited pubInheritedRef pubOwn futureList futureArray
+//? events onMixed toPublisher = pubUnbound pubInherited pubInheritedRef pubInheritedUnbound pubOwn futureList futureArray
+//? events onOverridden toPublisher = pubUnbound pubInherited pubInheritedRef pubInheritedUnbound pubOwn futureList futureArray
 //? events pubBase toListener =
 //? events nestedFuture toListener = onObject
 //? events listOfLists toListener = onObject
