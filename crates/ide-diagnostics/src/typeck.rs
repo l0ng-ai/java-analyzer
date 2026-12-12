@@ -2125,20 +2125,33 @@ fn is_statement_expression(expr: &ast::Expr) -> bool {
     }
 }
 
-/// 同一个 switch 里重复的常量标签（字面量、枚举常量、`default`）。
-fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+/// 同一个 switch 里重复的常量标签（字面量、常量表达式、枚举常量、`default`）。
+fn duplicate_case_labels(
+    db: &dyn Db,
+    result: &InferenceResult,
+    node: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 常量表达式先求值再比较：`case A`（`static final int A = 1`）和 `case 1`、
+    // `case 1 + 1` 和 `case 2`、`static final String A = "a"` 和 `case "a"` 都重复。
+    #[derive(PartialEq)]
+    enum Key {
+        Default,
+        Constant(hir::Constant),
+        Text(String),
+    }
     for block in node
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
     {
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: Vec<Key> = Vec::new();
         for label in block
             .children()
             .filter_map(ast::SwitchCase::cast)
             .filter_map(|c| c.label())
         {
             if label.is_default() {
-                if seen.iter().any(|s| s == "default") {
+                if seen.contains(&Key::Default) {
                     out.push(error(
                         label.syntax().text_range(),
                         DiagnosticCode::DuplicateCaseLabel,
@@ -2146,21 +2159,25 @@ fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                             .to_owned(),
                     ));
                 }
-                seen.push("default".to_owned());
+                seen.push(Key::Default);
                 continue;
             }
             for expr in label.exprs() {
-                let key = match &expr {
-                    ast::Expr::Literal(_) | ast::Expr::NameExpr(_) => {
-                        expr.syntax().text().to_string()
-                    }
-                    _ => continue,
+                let key = match hir::expr_constant(db, result, expr.syntax()) {
+                    Some(value) => Key::Constant(value),
+                    None => match &expr {
+                        ast::Expr::Literal(_) | ast::Expr::NameExpr(_) => {
+                            Key::Text(expr.syntax().text().to_string())
+                        }
+                        _ => continue,
+                    },
                 };
                 if seen.contains(&key) {
+                    let text = expr.syntax().text().to_string();
                     out.push(error(
                         expr.syntax().text_range(),
                         DiagnosticCode::DuplicateCaseLabel,
-                        base_db::tr!("重复的 case 标签 `{key}`", "Duplicate case label `{key}`"),
+                        base_db::tr!("重复的 case 标签 `{text}`", "Duplicate case label `{text}`"),
                     ));
                 } else {
                     seen.push(key);
@@ -4255,6 +4272,178 @@ fn record_pattern_is_total(
     Some(true)
 }
 
+/// 记录模式里一个分量子模式覆盖的类型：`_` / `var` 是无条件，类型模式是那个类型。
+#[derive(Clone)]
+enum NestedCoverage {
+    Any,
+    Type(Ty),
+}
+
+/// 记录模式的记录类和各分量模式。分量里再嵌套记录模式时返回 `None`（嵌套记录模式的
+/// 穷尽性由别的检查负责）。
+fn record_pattern_row(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    pattern: &ast::RecordPattern,
+) -> Option<(ClassId, Vec<NestedCoverage>)> {
+    let ty = sema.resolve_type(file, &pattern.ty()?);
+    let Ty::Class(class, _) = ty else {
+        return None;
+    };
+    class_data(sema.db, class).filter(|data| data.kind == ClassKind::Record)?;
+    let row = pattern
+        .patterns()
+        .map(|sub| match sub {
+            ast::Pattern::UnnamedPattern(_) => Some(NestedCoverage::Any),
+            ast::Pattern::TypePattern(type_pattern) => {
+                let written = type_pattern.ty()?;
+                if written.syntax().text() == "var" {
+                    return Some(NestedCoverage::Any);
+                }
+                let ty = sema.resolve_type(file, &written);
+                (!ty.contains_unknown()).then_some(NestedCoverage::Type(ty))
+            }
+            ast::Pattern::RecordPattern(record) => {
+                // 嵌套的记录模式匹配的值都是那个记录类型；只有它本身对组件无条件时
+                // 才能当成一个类型来看（`Root(X())`），否则不参与支配判断。
+                if record_pattern_is_total(sema, file, &record) != Some(true) {
+                    return None;
+                }
+                let ty = sema.resolve_type(file, &record.ty()?);
+                (!ty.contains_unknown()).then_some(NestedCoverage::Type(ty))
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((class, row))
+}
+
+/// 记录组件的声明类型（按声明顺序）。
+fn record_component_tys(db: &dyn Db, class: ClassId) -> Option<Vec<Ty>> {
+    let data = class_data(db, class)?;
+    if data.kind != ClassKind::Record {
+        return None;
+    }
+    data.fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !field.flags.is_static())
+        .map(|(idx, _)| {
+            let ty = hir::field_ty(
+                db,
+                hir::FieldId {
+                    class,
+                    idx: idx as u32,
+                },
+            );
+            (!ty.contains_unknown()).then_some(ty)
+        })
+        .collect()
+}
+
+/// 一个类型的运行时叶子：记录 / 枚举 / `final` 类就是它自己，sealed 抽象类 / 接口是
+/// 所有允许子类型的并集。无法枚举（非 sealed 的类 / 接口等）时返回 `None`。
+fn sealed_leaves(db: &dyn Db, ty: &Ty, depth: u32) -> Option<Vec<Ty>> {
+    if depth > 8 {
+        return None;
+    }
+    let Ty::Class(class, _) = ty else {
+        return Some(vec![ty.clone()]);
+    };
+    let data = class_data(db, *class)?;
+    if data.kind == ClassKind::Record || data.kind == ClassKind::Enum || data.flags.is_final() {
+        return Some(vec![ty.clone()]);
+    }
+    if !(data.is_interface() || data.flags.is_abstract()) {
+        return None;
+    }
+    let subs = hir::permitted_subclasses(db, *class)?;
+    if subs.is_empty() {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    for sub in subs {
+        leaves.extend(sealed_leaves(db, &Ty::class(sub), depth + 1)?);
+    }
+    Some(leaves)
+}
+
+/// 记录模式的各行是否覆盖了记录的所有组件组合。`None` 表示枚举不出来、拿不准。
+fn record_rows_cover(
+    db: &dyn Db,
+    class: ClassId,
+    rows: &[(ClassId, Vec<NestedCoverage>)],
+) -> Option<bool> {
+    let types = record_component_tys(db, class)?;
+    let rows: Vec<&Vec<NestedCoverage>> = rows
+        .iter()
+        .filter(|(row_class, _)| *row_class == class)
+        .map(|(_, row)| row)
+        .collect();
+    if rows.is_empty() {
+        return Some(false);
+    }
+    let mut leaves: Vec<Vec<Ty>> = Vec::new();
+    let mut total = 1usize;
+    for ty in &types {
+        let ty_leaves = sealed_leaves(db, ty, 0)?;
+        if ty_leaves.is_empty() {
+            return None;
+        }
+        total = total.checked_mul(ty_leaves.len())?;
+        if total > 1024 {
+            return None;
+        }
+        leaves.push(ty_leaves);
+    }
+    let covered = |indices: &[usize]| {
+        rows.iter().any(|row| {
+            row.len() == leaves.len()
+                && row.iter().enumerate().all(|(idx, pattern)| match pattern {
+                    NestedCoverage::Any => true,
+                    NestedCoverage::Type(ty) => {
+                        is_unconditional(db, &leaves[idx][indices[idx]], ty) == Some(true)
+                    }
+                })
+        })
+    };
+    if leaves.is_empty() {
+        return Some(covered(&[]));
+    }
+    let mut indices = vec![0usize; leaves.len()];
+    loop {
+        if !covered(&indices) {
+            return Some(false);
+        }
+        let mut idx = 0;
+        loop {
+            indices[idx] += 1;
+            if indices[idx] < leaves[idx].len() {
+                break;
+            }
+            indices[idx] = 0;
+            idx += 1;
+            if idx == indices.len() {
+                return Some(true);
+            }
+        }
+    }
+}
+
+/// 前面的记录模式行是否覆盖后面的行：同样的记录类，每个位置上前面的模式都覆盖后面的。
+fn record_row_dominates(db: &dyn Db, earlier: &[NestedCoverage], later: &[NestedCoverage]) -> bool {
+    earlier.len() == later.len()
+        && earlier
+            .iter()
+            .zip(later)
+            .all(|(earlier, later)| match (earlier, later) {
+                (NestedCoverage::Any, _) => true,
+                (NestedCoverage::Type(_), NestedCoverage::Any) => false,
+                (NestedCoverage::Type(earlier), NestedCoverage::Type(later)) => {
+                    is_unconditional(db, later, earlier) == Some(true)
+                }
+            })
+}
+
 /// switch 表达式（以及带模式的 switch 语句）没有 `default` 时必须穷尽。
 fn switch_exhaustiveness(
     db: &dyn Db,
@@ -4284,6 +4473,7 @@ fn switch_exhaustiveness(
 
         let mut constants: Vec<String> = Vec::new();
         let mut patterns: Vec<Ty> = Vec::new();
+        let mut record_rows: Vec<(ClassId, Vec<NestedCoverage>)> = Vec::new();
         let mut has_pattern = false;
         let mut certain = true;
         let mut has_default = false;
@@ -4314,8 +4504,14 @@ fn switch_exhaustiveness(
                     ast::Pattern::RecordPattern(record) => {
                         match (record_pattern_is_total(sema, file, record), record.ty()) {
                             (Some(true), Some(ty)) => patterns.push(sema.resolve_type(file, &ty)),
-                            (Some(false), _) => {}
-                            _ => certain = false,
+                            (Some(false), _) => match record_pattern_row(sema, file, record) {
+                                Some(row) => record_rows.push(row),
+                                None => certain = false,
+                            },
+                            _ => match record_pattern_row(sema, file, record) {
+                                Some(row) => record_rows.push(row),
+                                None => certain = false,
+                            },
                         }
                     }
                     ast::Pattern::UnnamedPattern(_) => certain = false,
@@ -4332,6 +4528,18 @@ fn switch_exhaustiveness(
                 }
             }
         }
+        // 记录模式的嵌套类型模式（`case Root(A _)`）按组件组合判断覆盖。只有选择器
+        // 本身就是这些记录模式里的记录类时才用得上；`Object` 之类的选择器仍然报未穷尽。
+        let row_covered = match &scrutinee_ty {
+            Ty::Class(class, _) if record_rows.iter().any(|(row_class, _)| row_class == class) => {
+                let covered = record_rows_cover(db, *class, &record_rows);
+                if covered.is_none() {
+                    certain = false;
+                }
+                covered
+            }
+            _ => None,
+        };
         // 普通的 switch 语句不要求穷尽
         if has_default || !certain || (!is_expr && !has_pattern) {
             continue;
@@ -4353,6 +4561,7 @@ fn switch_exhaustiveness(
                         matches!(p, Ty::Primitive(_))
                             && is_unconditional(db, scrutinee_ty, p) == Some(true)
                     }) || is_covered(db, *class, &patterns, &constants, 0)
+                        || row_covered == Some(true)
                 }
             }
             // 基本类型：无条件的模式（精确转换或装箱），或者 boolean 的 `true` 和 `false` 都有
@@ -4431,6 +4640,8 @@ fn switch_dominance(
         }
         // 前面不带守卫的类型模式的类型
         let mut dominators: Vec<Ty> = Vec::new();
+        // 前面不带守卫的记录模式：记录类和每个分量的覆盖
+        let mut record_dominators: Vec<(ClassId, Vec<NestedCoverage>)> = Vec::new();
         let mut default_label: Option<TextRange> = None;
         let mut unconditional: Option<TextRange> = None;
         // 已经出现过 `case null`（含 `case null, default`）：后面的 null 标签是重复，由别的检查负责
@@ -4491,6 +4702,21 @@ fn switch_dominance(
                 {
                     out.push(dominated(range));
                     continue;
+                }
+                // 记录模式的分量子模式也会支配后面的模式：`Root(Object o)` 覆盖
+                // `Root(X())`，`Root(NDB b)` 覆盖 `Root(NDB1 _)`。
+                if let ast::Pattern::RecordPattern(record) = &pattern {
+                    if let Some((class, row)) = record_pattern_row(sema, file, record) {
+                        if record_dominators.iter().any(|(earlier_class, earlier)| {
+                            *earlier_class == class && record_row_dominates(db, earlier, &row)
+                        }) {
+                            out.push(dominated(range));
+                            continue;
+                        }
+                        if !guarded {
+                            record_dominators.push((class, row));
+                        }
+                    }
                 }
                 if type_pattern && !guarded {
                     if is_unconditional(db, scrutinee_ty, &ty) == Some(true) {
@@ -8291,7 +8517,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         not_a_statement(&node, out);
         crate::lambda_rules::lambda_rules(db, file, &node, out);
         crate::switch_rules::switch_rules(db, file, &node, out);
-        duplicate_case_labels(&node, out);
+        duplicate_case_labels(db, &result, &node, out);
         duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
