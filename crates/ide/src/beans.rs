@@ -111,7 +111,7 @@ struct InjectionPoint {
 }
 
 /// 文件所在的模块，以及是不是测试代码。
-fn location(db: &dyn Db, file_id: FileId) -> (Option<ModuleId>, bool) {
+pub(crate) fn location(db: &dyn Db, file_id: FileId) -> (Option<ModuleId>, bool) {
     match workspace(db).files(db).get(file_id).map(|entry| entry.kind) {
         Some(FileKind::Workspace { module, root }) => (module, root == SourceRootKind::Test),
         _ => (None, false),
@@ -205,10 +205,9 @@ fn file_annotation_types(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec
     )
 }
 
-/// 让类成为 Bean 的注解：[`STEREOTYPES`]，加上工作区里（直接或间接）被它们标注的注解。
-#[salsa::tracked]
-fn stereotypes(db: &dyn Db) -> Arc<Vec<SmolStr>> {
-    let mut res: Vec<SmolStr> = STEREOTYPES.iter().map(SmolStr::new).collect();
+/// `seeds`，加上工作区里（直接或间接）被它们标注的注解（都是简单名）。
+pub(crate) fn composed_annotations(db: &dyn Db, seeds: &[&str]) -> Vec<SmolStr> {
+    let mut res: Vec<SmolStr> = seeds.iter().map(SmolStr::new).collect();
     let mut decls = Vec::new();
     for (_, file) in workspace(db).files(db).workspace_files() {
         db.unwind_if_revision_cancelled();
@@ -225,7 +224,13 @@ fn stereotypes(db: &dyn Db) -> Arc<Vec<SmolStr>> {
             break;
         }
     }
-    Arc::new(res)
+    res
+}
+
+/// 让类成为 Bean 的注解：[`STEREOTYPES`]，加上工作区里（直接或间接）被它们标注的注解。
+#[salsa::tracked]
+fn stereotypes(db: &dyn Db) -> Arc<Vec<SmolStr>> {
+    Arc::new(composed_annotations(db, STEREOTYPES))
 }
 
 fn is_stereotyped(list: &[(String, ast::Annotation)], stereotypes: &[SmolStr]) -> bool {
@@ -681,7 +686,7 @@ fn workspace_injection_points(db: &dyn Db) -> Arc<Vec<InjectionPoint>> {
 
 /// 每个模块（按编号）能看到的模块：自己和（间接）依赖的模块。
 #[salsa::tracked]
-fn module_visibility(db: &dyn Db) -> Arc<Vec<Vec<ModuleId>>> {
+pub(crate) fn module_visibility(db: &dyn Db) -> Arc<Vec<Vec<ModuleId>>> {
     let project = workspace(db).project(db);
     let mut res = Vec::new();
     for idx in 0..project.modules.len() {

@@ -118,6 +118,7 @@ impl Client {
             "java-analyzer/springBeanMarkers",
             "java-analyzer/springAopMarkers",
             "java-analyzer/springAopAdvised",
+            "java-analyzer/springEventMarkers",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
@@ -4206,6 +4207,146 @@ fn spring_aop_markers_changed_is_coalesced() {
         }),
     );
     client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
+    client.shutdown();
+}
+
+const EVENT_FILES: &[(&str, &str)] = &[
+    ("java-analyzer.toml", MANUAL_CONFIG),
+    ("src/app/Greeter.java", GREETER),
+    ("src/app/Main.java", MAIN),
+    (
+        "src/org/springframework/context/ApplicationEventPublisher.java",
+        "package org.springframework.context;\npublic interface ApplicationEventPublisher { void publishEvent(Object event); }\n",
+    ),
+    (
+        "src/org/springframework/context/event/EventListener.java",
+        "package org.springframework.context.event;\npublic @interface EventListener { Class<?>[] value() default {}; Class<?>[] classes() default {}; }\n",
+    ),
+    ("src/app/Placed.java", "package app;\nclass Placed {}\n"),
+    ("src/app/Cancelled.java", "package app;\nclass Cancelled {}\n"),
+    ("src/app/Orders.java", ORDERS_PUBLISHER),
+    ("src/app/Mail.java", MAIL_LISTENER),
+];
+
+// `"订单😀"` 在前：列按 UTF-16 计
+const ORDERS_PUBLISHER: &str = "package app;\nimport org.springframework.context.ApplicationEventPublisher;\nclass Orders {\n    ApplicationEventPublisher events;\n    void place() { log(\"订单😀\"); events.publishEvent(new Placed()); }\n    void log(String text) {}\n}\n";
+
+const MAIL_LISTENER: &str = "package app;\nimport org.springframework.context.event.EventListener;\nclass Mail {\n    @EventListener void onPlaced(Placed event) {}\n    @EventListener void onCancelled(Cancelled event) {}\n}\n";
+
+/// 每个标记一行：`名字@行:列 方向 -> 标签@文件:行:列, ...`
+fn event_markers(client: &mut Client, url: &Url) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springEventMarkers",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let start = |range: &serde_json::Value| {
+        format!("{}:{}", range["start"]["line"], range["start"]["character"])
+    };
+    result["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let targets: Vec<String> = m["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    let location = &t["location"];
+                    let uri = location["uri"].as_str().unwrap();
+                    format!(
+                        "{}@{}:{}",
+                        t["label"].as_str().unwrap(),
+                        uri.rsplit('/').next().unwrap(),
+                        start(&location["range"])
+                    )
+                })
+                .collect();
+            format!(
+                "{}@{} {} -> {}",
+                m["name"].as_str().unwrap(),
+                start(&m["range"]),
+                m["direction"].as_str().unwrap(),
+                targets.join(", ")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn spring_event_markers_follow_edits_in_other_files() {
+    let project = TempProject::new(EVENT_FILES);
+    let capabilities =
+        json!({ "experimental": { "java-analyzer/springEventMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let orders = project.url("src/app/Orders.java");
+    client.open(&orders, ORDERS_PUBLISHER);
+    let mail = project.url("src/app/Mail.java");
+    client.open(&mail, MAIL_LISTENER);
+    // 导入完成时通知一次
+    client.wait_notification("java-analyzer/springEventMarkersChanged", |_| true);
+    wait_until_loaded(&mut client, &project);
+    assert_eq!(
+        event_markers(&mut client, &orders),
+        ["publishEvent@4:39 toListener -> Mail.onPlaced@Mail.java:3:24"]
+    );
+    assert_eq!(
+        event_markers(&mut client, &mail),
+        ["onPlaced@3:24 toPublisher -> Orders.place@Orders.java:4:39"]
+    );
+
+    // 没有保存的修改：改成发布另一个事件，两边的标记都跟着变
+    client.notifications.clear();
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": orders, "version": 2 },
+            "contentChanges": [{ "text": ORDERS_PUBLISHER.replace("new Placed()", "new Cancelled()") }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springEventMarkersChanged", |_| true);
+    assert_eq!(
+        event_markers(&mut client, &mail),
+        ["onCancelled@4:24 toPublisher -> Orders.place@Orders.java:4:39"]
+    );
+    assert_eq!(
+        event_markers(&mut client, &orders),
+        ["publishEvent@4:39 toListener -> Mail.onCancelled@Mail.java:4:24"]
+    );
+
+    // 去掉监听器的注解：发布处没有目标，不再有标记
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": mail, "version": 2 },
+            "contentChanges": [{ "text": MAIL_LISTENER.replace("@EventListener ", "") }],
+        }),
+    );
+    assert!(event_markers(&mut client, &orders).is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn spring_event_markers_changed_needs_the_client_capability() {
+    let project = TempProject::new(EVENT_FILES);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let orders = project.url("src/app/Orders.java");
+    client.open(&orders, ORDERS_PUBLISHER);
+    wait_until_loaded(&mut client, &project);
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
+    assert_eq!(event_markers(&mut client, &orders).len(), 1);
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "java-analyzer/springEventMarkersChanged"),
+        "{:?}",
+        client.notifications
+    );
     client.shutdown();
 }
 

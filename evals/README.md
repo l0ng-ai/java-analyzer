@@ -56,6 +56,7 @@ class Account {
 | `usages [all] [declare] m [complete:true\|false] = a[:access[:kind]]...` | Find usages and expect exactly these positions. `all` also searches open dependency sources; `declare` includes the declaration. Each expected marker may pin `access` (`read`, `write`, `readWrite`, `unknown`) and `kind` (`field`, `getter`, `setter`, `builder`, `method`, `type`, `unknown`); `-` skips one. |
 | `beans m toBean = a b?`, `beans m toInjectionPoint = a` | Check exact Spring injection marker targets in the given direction. A `?` suffix denotes a candidate. An empty list expects no marker. |
 | `aop m toAdvice = a b`, `aop m toAdvised = a` | Check exact Spring AOP marker targets in the given direction. An empty list expects no marker. |
+| `events m toListener = a b`, `events m toPublisher = a` | Check exact Spring event marker targets in the given direction. An empty list expects no marker. |
 | `hover m ~ "text"`, `hover m !~ "text"` | Hover contains or omits the given text. This can also check a `var`'s inferred type. |
 | `complete m has a b`, `complete m lacks a b`, `complete m first a` | Completion includes or excludes the labels, or ranks the given label first. |
 | `complete m order a b c` | These labels appear in order. Other items may appear between them. |

@@ -17,6 +17,7 @@ mod code_lens;
 mod config_file;
 mod doc_comment;
 mod endpoints;
+mod event_markers;
 mod formatting;
 mod hierarchy;
 mod hierarchy_refactor;
@@ -80,6 +81,7 @@ pub use crate::{
         ChangeSignatureRequest, SignatureUpdate,
     },
     code_lens::{CodeLens, CodeLensKind},
+    event_markers::{EventMarker, EventMarkerDirection, EventMarkerTarget},
     formatting::{BlankLineOptions, BraceStyle, FormatOptions, SpacingOptions},
     hierarchy::CallItem,
     hierarchy_refactor::{
@@ -1027,6 +1029,15 @@ impl Analysis {
                         .as_ref()
                         .clone()
                 })
+                .unwrap_or_default()
+        })
+    }
+
+    /// 文件里的 Spring 事件发布处和监听器，两个方向（编辑器的行侧图标用）。
+    pub fn spring_event_markers(&self, file_id: FileId) -> Cancellable<Vec<EventMarker>> {
+        self.with_db(|db| {
+            Self::file(db, file_id)
+                .map(|file| event_markers::event_markers(db, file).as_ref().clone())
                 .unwrap_or_default()
         })
     }

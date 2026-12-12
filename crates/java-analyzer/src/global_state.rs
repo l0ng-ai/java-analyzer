@@ -186,6 +186,8 @@ pub struct GlobalState {
     bean_markers_changed_at: Option<Instant>,
     /// 什么时候发 `java-analyzer/springAopMarkersChanged`：这之前的修改合并成一次通知
     aop_markers_changed_at: Option<Instant>,
+    /// 什么时候发 `java-analyzer/springEventMarkersChanged`：这之前的修改合并成一次通知
+    event_markers_changed_at: Option<Instant>,
     /// 什么时候发 `workspace/diagnostic/refresh`：自带的监听器每个文件一个事件，合并成一次请求
     diagnostic_refresh_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
@@ -231,6 +233,7 @@ impl GlobalState {
             shutdown_requested: false,
             bean_markers_changed_at: None,
             aop_markers_changed_at: None,
+            event_markers_changed_at: None,
             diagnostic_refresh_at: None,
             watcher: None,
             pending_skeletons: Vec::new(),
@@ -266,6 +269,10 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let event_markers_timer = match self.event_markers_changed_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             let diagnostic_refresh_timer = match self.diagnostic_refresh_at {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
@@ -296,6 +303,10 @@ impl GlobalState {
                 recv(aop_markers_timer) -> _ => {
                     self.aop_markers_changed_at = None;
                     self.notify::<lsp_ext::SpringAopMarkersChanged>(serde_json::json!({}));
+                }
+                recv(event_markers_timer) -> _ => {
+                    self.event_markers_changed_at = None;
+                    self.notify::<lsp_ext::SpringEventMarkersChanged>(serde_json::json!({}));
                 }
                 recv(diagnostic_refresh_timer) -> _ => {
                     self.diagnostic_refresh_at = None;
@@ -480,6 +491,7 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
+                || request.method == lsp_ext::SpringEventMarkers::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
                 || request.method == lsp_ext::ChangeSignatureInfo::METHOD
@@ -560,6 +572,7 @@ impl GlobalState {
             .on::<lsp_ext::SpringBeanMarkers>(Tier::Background, handlers::spring_bean_markers)
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
             .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
+            .on::<lsp_ext::SpringEventMarkers>(Tier::Background, handlers::spring_event_markers)
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
@@ -1093,6 +1106,9 @@ impl GlobalState {
         }
         if self.config.spring_aop_markers_changed && self.aop_markers_changed_at.is_none() {
             self.aop_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
+        }
+        if self.config.spring_event_markers_changed && self.event_markers_changed_at.is_none() {
+            self.event_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
     }
 
