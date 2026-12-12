@@ -64,7 +64,7 @@ pub fn all_super_tys(db: &dyn Db, ty: &Ty) -> Vec<Ty> {
 ///
 /// javac 在一次编译里只按名字认类：别的模块的签名里出现的同名类和本模块看到的是同一个，
 /// 所以副本之间互相赋值不报错（宁可漏报）。
-fn same_class(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
+pub(crate) fn same_class(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
     a == b || ((a.is_copy() || b.is_copy()) && a.binary_name(db) == b.binary_name(db))
 }
 
@@ -245,6 +245,13 @@ fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_type(db, x, y))
     };
     match (a, b) {
+        (Ty::Class(x, xs), Ty::Class(y, ys)) if xs.len() != ys.len() => {
+            // 内部类的一边带着外层实参、另一边省略了（在外层类自己里面写的 `Inner`）：只比本类
+            // 自己的和两边都有的。本类的实参没写全（原始类型）时仍然算不同
+            let n = hir_def::class_header(db, *x).map_or(0, |d| d.type_params.len());
+            let common = xs.len().min(ys.len());
+            same_class(db, *x, *y) && common >= n && all_same(&xs[..common], &ys[..common])
+        }
         (Ty::Class(x, xs), Ty::Class(y, ys)) => same_class(db, *x, *y) && all_same(xs, ys),
         (Ty::Array(x), Ty::Array(y)) => same_type(db, x, y),
         (Ty::Wildcard(Wildcard::Extends(x)), Ty::Wildcard(Wildcard::Extends(y)))

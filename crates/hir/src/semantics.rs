@@ -607,15 +607,17 @@ impl<'db> Semantics<'db> {
                 }
             }
             SyntaxKind::ANNOTATION_ARG => {
-                // `@Foo(name = ...)`：注解类型的同名元素方法
+                // `@Foo(name = ...)`：注解类型的同名元素方法（含 Lombok `onConstructor_` 等去 `_` 映射）
                 let annotation = parent.ancestors().find_map(ast::Annotation::cast)?;
                 let segments = annotation.name()?.segments();
                 let scope = self.type_scope(file, node);
                 let TypeNs::Class(class) = resolve_type_path(db, &scope, &segments)? else {
                     return None;
                 };
-                let name = name_ref.text();
-                let idx = *methods_named(db, class, &name).first()?;
+                let raw = name_ref.text();
+                let name = hir_def::lombok_onx_element(&class.binary_name(db), &raw)
+                    .unwrap_or(raw.as_str());
+                let idx = *methods_named(db, class, name).first()?;
                 Some(Definition::Method(MethodId { class, idx }))
             }
             _ => self

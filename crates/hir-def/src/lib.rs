@@ -42,7 +42,7 @@ pub use crate::{
         library_class_source, library_method_source, method_param_names, LibraryClassSource,
         LibraryMethodSource,
     },
-    lombok::AccessorKind,
+    lombok::{lombok_onx_element, AccessorKind},
     lower::{
         is_compact_source, lower_file, lower_file_with, lower_modifiers, lower_param_type,
         lower_type, param_null_annotation, SourceMap,

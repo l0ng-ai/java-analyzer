@@ -7,8 +7,9 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    class_header, field_ty, is_assignable, lookup_class, method_sig, resolve_type_path, ClassId,
-    ClassKind, Definition, MethodData, MethodId, Modifiers, PrimitiveType, Semantics, Ty, TypeNs,
+    class_header, field_ty, is_assignable, lombok_onx_element, lookup_class, method_sig,
+    resolve_type_path, ClassId, ClassKind, Definition, MethodData, MethodId, Modifiers,
+    PrimitiveType, Semantics, Ty, TypeNs,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -63,9 +64,14 @@ fn check_annotation(
     if let Some(list) = annotation.arg_list() {
         for arg in list.args() {
             let named = arg.name_ref();
-            let element_name = named
+            let raw_name = named
                 .as_ref()
                 .map_or_else(|| "value".to_owned(), |n| n.text().to_string());
+            let onx_target = named
+                .is_some()
+                .then(|| lombok_onx_element(&data.binary_name, &raw_name))
+                .flatten();
+            let element_name = onx_target.map_or_else(|| raw_name.clone(), str::to_owned);
             let element = data
                 .methods_named(&element_name)
                 .find(|(_, m)| is_element(m));
@@ -79,7 +85,7 @@ fn check_annotation(
                                 "注解 @{} 没有名为 {} 的元素",
                                 "Annotation @{} has no element named '{}'",
                                 data.name,
-                                element_name
+                                raw_name
                             ),
                         ));
                     } else if !seen.insert(element_name.clone()) {
@@ -88,7 +94,7 @@ fn check_annotation(
                             base_db::tr!(
                                 "元素 {} 在注解 @{} 里重复出现",
                                 "duplicate element '{}' in annotation @{}",
-                                element_name,
+                                raw_name,
                                 data.name
                             ),
                         ));
@@ -107,7 +113,8 @@ fn check_annotation(
             }
             if let Some((idx, _)) = element {
                 let expected = method_sig(db, MethodId { class, idx }).ret.clone();
-                check_arg_value(&ctx, &expected, &arg, out);
+                let lombok_onx = onx_target.is_some() && raw_name.ends_with('_');
+                check_arg_value(&ctx, &expected, &arg, lombok_onx, out);
             }
             provided.insert(element_name);
         }
@@ -131,6 +138,14 @@ fn check_annotation(
 /// 方法都不是元素）。
 fn is_element(m: &MethodData) -> bool {
     !m.is_constructor && m.params.is_empty() && m.flags.contains(Modifiers::ABSTRACT)
+}
+
+fn is_lombok_any_annotation(db: &dyn Db, ty: &Ty) -> bool {
+    let Ty::Class(class, _) = ty else {
+        return false;
+    };
+    let name = class.binary_name(db);
+    name.starts_with("lombok/") && name.ends_with("$AnyAnnotation")
 }
 
 fn invalid(range: TextRange, message: String) -> Diagnostic {
@@ -177,12 +192,19 @@ fn check_arg_value(
     ctx: &Ctx<'_, '_>,
     expected: &Ty,
     arg: &ast::AnnotationArg,
+    lombok_onx: bool,
     out: &mut Vec<Diagnostic>,
 ) {
     if let Some(annotation) = arg.value_annotation() {
-        check_value(ctx, expected, &AnnotationValue::Annotation(annotation), out);
+        check_value(
+            ctx,
+            expected,
+            &AnnotationValue::Annotation(annotation),
+            lombok_onx,
+            out,
+        );
     } else if let Some(expr) = arg.value_expr() {
-        check_value(ctx, expected, &AnnotationValue::Expr(expr), out);
+        check_value(ctx, expected, &AnnotationValue::Expr(expr), lombok_onx, out);
     }
 }
 
@@ -192,6 +214,7 @@ fn check_value(
     ctx: &Ctx<'_, '_>,
     expected: &Ty,
     value: &AnnotationValue,
+    lombok_onx: bool,
     out: &mut Vec<Diagnostic>,
 ) {
     if let Ty::Array(component) = expected {
@@ -199,12 +222,18 @@ fn check_value(
             AnnotationValue::Expr(ast::Expr::ArrayInitializer(init)) => {
                 for child in init.syntax().children() {
                     if let Some(value) = AnnotationValue::cast(&child) {
-                        check_value(ctx, component, &value, out);
+                        check_value(ctx, component, &value, lombok_onx, out);
                     }
                 }
             }
-            _ => check_value(ctx, component, value, out),
+            _ => check_value(ctx, component, value, lombok_onx, out),
         }
+        return;
+    }
+    if lombok_onx
+        && matches!(value, AnnotationValue::Annotation(_))
+        && is_lombok_any_annotation(ctx.db, expected)
+    {
         return;
     }
     if let AnnotationValue::Expr(ast::Expr::ArrayInitializer(init)) = value {

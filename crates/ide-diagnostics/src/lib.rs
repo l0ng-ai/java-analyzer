@@ -1099,8 +1099,9 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// Lombok 的 javac7 onX 写法：构造器注解的 `onConstructor`，Getter/Setter/With/Wither/WithBy
-/// 的 `onMethod`，以及 Setter/With/Wither/EqualsAndHashCode 的 `onParam`。
+/// Lombok 的 javac7/8 onX 写法：构造器注解的 `onConstructor`/`onConstructor_`，
+/// Getter/Setter/With/Wither/WithBy 的 `onMethod`/`onMethod_`，以及
+/// Setter/With/Wither/EqualsAndHashCode 的 `onParam`/`onParam_`。
 /// Lombok 在 javac 解析注解类型前移除 `@__` 包装，因此 `__` 无需解析。
 fn is_lombok_onx_placeholder(db: &dyn Db, scope: &hir::TypeScope, node: &SyntaxNode) -> bool {
     let Some(arg) = node.parent().and_then(ast::AnnotationArg::cast) else {
@@ -1124,20 +1125,7 @@ fn is_lombok_onx_placeholder(db: &dyn Db, scope: &hir::TypeScope, node: &SyntaxN
     else {
         return false;
     };
-    matches!(
-        (class.binary_name(db).as_str(), key.text().as_str()),
-        (
-            "lombok/RequiredArgsConstructor"
-                | "lombok/AllArgsConstructor"
-                | "lombok/NoArgsConstructor",
-            "onConstructor"
-        ) | ("lombok/Getter" | "lombok/experimental/WithBy", "onMethod")
-            | (
-                "lombok/Setter" | "lombok/With" | "lombok/experimental/Wither",
-                "onMethod" | "onParam"
-            )
-            | ("lombok/EqualsAndHashCode", "onParam")
-    )
+    hir::lombok_onx_element(&class.binary_name(db), key.text().as_str()).is_some()
 }
 
 /// 节点在没有登记成类的匿名类（菱形 `new T<>() { ... }`、`outer.new Inner() { ... }`）
@@ -5367,6 +5355,71 @@ class C {}
 "#,
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn lombok_onx_underscore_annotations_are_accepted() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {
+    AnyAnnotation[] onConstructor() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {
+    AnyAnnotation[] onMethod() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Setter.java
+package lombok;
+public @interface Setter {
+    AnyAnnotation[] onMethod() default {};
+    AnyAnnotation[] onParam() default {};
+    @interface AnyAnnotation {}
+}
+//- /app/Main.java
+package app;
+import lombok.*;
+
+@interface Lazy {}
+@interface Inject {}
+
+@RequiredArgsConstructor(onConstructor_ = @Lazy)
+class ValidSingle {
+    @Getter(onMethod_ = {@Lazy, @Deprecated})
+    @Setter(onMethod_ = @Inject, onParam_ = @Lazy)
+    private String field;
+
+    @RequiredArgsConstructor(onConstructor = @__(@Lazy))
+    static class ValidJava7 {}
+}
+
+@RequiredArgsConstructor(onConstructor_ = "bad")
+class InvalidString {}
+
+@RequiredArgsConstructor(onConstructor = @Lazy)
+class MissingUnderscore {}
+
+@RequiredArgsConstructor(onMethod_ = @Lazy)
+class WrongElement {}
+
+@RequiredArgsConstructor(onConstructor = @__(@Lazy), onConstructor_ = @Lazy)
+class DuplicateOnx {}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            ["\"bad\"", "@Lazy", "onMethod_", "onConstructor_"],
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -13239,6 +13292,126 @@ class OuterQ<T> {
         assert_eq!(mismatches, ["Inner"], "{diags:?}");
     }
 
+    /// 文件里的 error 级诊断。
+    fn error_diagnostics(text: &str) -> Vec<(DiagnosticCode, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let source: &str = file.text(&fx.db);
+        diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (d.code, source[range].to_owned())
+            })
+            .collect()
+    }
+
+    /// #565：经由子类拿到的内部类，外层实参来自把使用处的类、限定符的类型或限定的类型
+    /// 看成声明它的类（`Sub extends Base<String>` 里的 `Inner` 是 `Base<String>.Inner`）。
+    #[test]
+    fn inner_class_through_subclass_takes_outer_args_from_supertype() {
+        let text = r#"
+import java.util.List;
+
+class Base<T> {
+    class Inner {
+        T get() { return null; }
+    }
+}
+class Sub extends Base<String> {}
+class Mid extends Sub {}
+class GenSub<U> extends Base<List<U>> {}
+class RawSub extends Base {}
+
+class Use extends Mid {
+    Inner field;
+    void f(GenSub<Integer> g, RawSub r) {
+        String a = new Inner().get()/*@implicit*/;
+        String b = this.new Inner().get()/*@this*/;
+        String c = new Sub().new Inner().get()/*@qualified*/;
+        Inner i = null;
+        String d = i.get()/*@simpleName*/;
+        Sub.Inner j = null;
+        String e = j.get()/*@qualifiedName*/;
+        Base<String>.Inner k = null;
+        String h = k.get()/*@explicit*/;
+        String m = field.get()/*@field*/;
+        Base<String>.Inner n = new Inner()/*@create*/;
+        List<Integer> o = g.new Inner().get()/*@generic*/;
+        GenSub<Integer>.Inner p = null;
+        List<Integer> q = p.get()/*@genericName*/;
+        Object s = r.new Inner().get()/*@raw*/;
+        RawSub.Inner t = null;
+        Object u = t.get()/*@rawName*/;
+        Object w = new Sub() {
+            String x = new Inner().get()/*@anonymous*/;
+        };
+    }
+    class Deep {
+        String v = new Inner().get()/*@nested*/;
+    }
+}
+
+class GenUse<V> extends GenSub<V> {
+    List<V> g = new Inner().get()/*@genericSite*/;
+}
+"#;
+        let types = marked_types(text);
+        for key in [
+            "implicit",
+            "this",
+            "qualified",
+            "simpleName",
+            "qualifiedName",
+            "explicit",
+            "field",
+            "anonymous",
+            "nested",
+        ] {
+            assert_eq!(types[key], "String", "{key}");
+        }
+        assert_eq!(types["create"], "Base<String>.Inner");
+        assert_eq!(types["generic"], "List<Integer>");
+        assert_eq!(types["genericName"], "List<Integer>");
+        assert_eq!(types["genericSite"], "List<V>");
+        assert_eq!(types["raw"], "Object");
+        assert_eq!(types["rawName"], "Object");
+        let errors = error_diagnostics(text);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// #565：外层类自己里面写的 `Inner`（不带外层实参）和经由子类拿到的（带着）可以互相赋值，
+    /// 放进泛型实参里也一样。
+    #[test]
+    fn inner_class_with_and_without_outer_args_are_compatible() {
+        let text = r#"
+import java.util.List;
+
+class Base<T> {
+    class Inner {}
+    Inner make() { return null; }
+    List<Inner> all() { return null; }
+    void take(Inner i) {}
+    void takeAll(List<Inner> l) {}
+}
+class Sub extends Base<String> {}
+
+class Use extends Sub {
+    void f() {
+        Inner a = make();
+        List<Inner> b = all();
+        take(new Inner());
+        takeAll(b);
+        Base<String>.Inner c = new Sub().new Inner();
+        take(c);
+    }
+}
+"#;
+        let errors = error_diagnostics(text);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
     /// #474：`new C<Explicit>(..)` 按实例化后的类的构造器决议，不认成类型实参的类。
     #[test]
     fn explicit_new_type_args_choose_the_constructor() {
@@ -15242,5 +15415,258 @@ public enum OrderStatus {
 "#,
         );
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn method_ref_overload_selects_compatible_varargs_over_incompatible_fixed() {
+        let diags = check(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /app/Main.java
+package app;
+import java.util.List;
+import java.util.function.Function;
+import java.util.function.Predicate;
+
+interface Col<T, R> extends Function<T, R> {}
+class FieldMeta {}
+class Query<T> {
+    Query<T> select(Predicate<FieldMeta> p) { return this; }
+    Query<T> select(List<Col<T, ?>> cols) { return this; }
+    Query<T> select(Col<T, ?>... cols) { return this; }
+}
+@lombok.Data
+class Entity {
+    private String code;
+    private boolean flag;
+}
+class Main {
+    void m(Query<Entity> q) {
+        q.select(Entity::getCode);
+        q.select(Entity::isFlag);
+        q.select(Entity::getCode, Entity::isFlag);
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+
+        // 真正不匹配的签名依然报错
+        let bad = check(
+            r#"
+import java.util.function.Predicate;
+class FieldMeta {}
+class Query<T> {
+    Query<T> select(Predicate<FieldMeta> p) { return this; }
+}
+class Entity { String getCode() { return ""; } }
+class Main {
+    void m(Query<Entity> q) { q.select(Entity::getCode); }
+}
+"#,
+        );
+        assert_eq!(
+            bad,
+            [(DiagnosticCode::TypeMismatch, "Entity::getCode".to_owned())],
+            "{bad:?}"
+        );
+    }
+
+    #[test]
+    fn nested_grouping_by_mapping_retargets_overloaded_method_ref() {
+        let diags = check(&format!(
+            r#"
+{INFERENCE_STUBS}
+class Collectors2 {{
+    static <T, U, A, R> Collector<T, ?, R> mapping(
+            Function<? super T, ? extends U> mapper,
+            Collector<? super U, A, R> downstream) {{ return null; }}
+}}
+class PoA {{ String key() {{ return ""; }} }}
+class PoB {{ String key() {{ return ""; }} }}
+class BoOther {{}}
+class BoA {{}}
+class BoB {{}}
+class PoOther {{}}
+class Conv {{
+    static final Conv INSTANCE = new Conv();
+    BoOther toBO(PoOther po) {{ return null; }}
+    BoA toBO(PoA po) {{ return null; }}
+    BoB toBO(PoB po) {{ return null; }}
+}}
+class Main {{
+    void m(Flow<PoA> fa, Flow<PoB> fb) {{
+        Map<String, List<BoA>> a = fa.collect(Collectors.groupingBy(
+                PoA::key,
+                Collectors2.mapping(Conv.INSTANCE::toBO, Collectors.toList())
+        ));
+        Map<String, List<BoB>> b = fb.collect(Collectors.groupingBy(
+                PoB::key,
+                Collectors2.mapping(Conv.INSTANCE::toBO, Collectors.toList())
+        ));
+        Map<String, List<BoOther>> bad = fa.collect(Collectors.groupingBy(
+                PoA::key,
+                Collectors2.mapping(Conv.INSTANCE::toBO, Collectors.toList())
+        ));
+        System.out.println("" + a + b + bad);
+    }}
+}}
+"#
+        ));
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn functional_arg_result_is_only_a_lower_bound_of_the_type_variable() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+interface Func1<P, R> { R call(P p); }
+class Entity {
+    String getName() { return ""; }
+    Integer getAge() { return 1; }
+    Long getId() { return 1L; }
+}
+class Chain<T> {
+    <V> Chain<T> set(Function<T, V> field, V value) { return this; }
+    <V> Chain<T> in(Function<T, V> field, List<V> values) { return this; }
+}
+class Main {
+    static <P, R> void ignore(Func1<P, R>... funcs) {}
+    static <V> V pick(Supplier<V> first, V second) { return second; }
+    void m(Chain<Entity> c, List<Integer> ints) {
+        c.set(Entity::getName, 2).set(Entity::getAge, "x").set(e -> e.getName(), 2);
+        ignore(Entity::getAge, Entity::getName);
+        ignore(Entity::getAge, Entity::getName, Entity::getId);
+        Object o = pick(Entity::getName, 2);
+        c.<Integer>set(Entity::getName, 2);
+        c.in(Entity::getName, ints);
+    }
+}
+"#,
+        );
+        let flagged: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            flagged,
+            [
+                (DiagnosticCode::TypeMismatch, "Entity::getName"),
+                (DiagnosticCode::TypeMismatch, "Entity::getName"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn raw_target_does_not_decide_a_functional_arg_type() {
+        let diags = check(
+            r#"
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+interface F<X> { X apply(X x); }
+interface G extends F<String> {}
+class Main {
+    static <T extends Consumer<String>> T checked(T t) { return t; }
+    static <T> T mix(Supplier<T> a, T b) { return b; }
+    static G g() { return null; }
+    static void hit(String x) {}
+    @SuppressWarnings("rawtypes")
+    Consumer c = checked(x -> { String s = x; });
+    @SuppressWarnings("rawtypes")
+    F a = mix(() -> g(), x -> { hit(x); return x; });
+    @SuppressWarnings("rawtypes")
+    Consumer bad = checked(x -> { Integer i = x; });
+}
+"#,
+        );
+        let flagged: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(flagged, [(DiagnosticCode::TypeMismatch, "x")], "{diags:?}");
+    }
+
+    #[test]
+    fn method_ref_throws_bound_a_thrown_type_variable() {
+        let diags = check(
+            r#"
+import java.io.IOException;
+
+class SqlEx extends Exception {}
+interface Thrower<E extends Exception> { void run() throws E; }
+class Main {
+    static <E extends Exception> void run2(Thrower<E> t, E e) throws E {}
+    static void io() throws IOException {}
+    static void quiet() {}
+    static void widened() throws Exception {
+        try {
+            run2(Main::io, new SqlEx());
+        } catch (IOException e) {
+        }
+        try {
+            run2(() -> io(), new SqlEx());
+        } catch (IOException e) {
+        }
+    }
+    static void exact() {
+        try {
+            run2(Main::io, new IOException());
+        } catch (SqlEx e) {
+        } catch (IOException e) {
+        }
+        try {
+            run2(Main::quiet, new IOException());
+        } catch (IOException e) {
+        }
+    }
+    static void unhandled() {
+        run2(Main::io, new SqlEx());
+    }
+}
+"#,
+        );
+        let flagged: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnhandledException | DiagnosticCode::ExceptionNeverThrown
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            flagged,
+            [
+                (DiagnosticCode::ExceptionNeverThrown, "SqlEx"),
+                (DiagnosticCode::UnhandledException, "run2"),
+            ],
+            "{diags:?}"
+        );
     }
 }

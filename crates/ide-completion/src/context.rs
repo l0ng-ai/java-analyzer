@@ -772,8 +772,10 @@ impl<'a> CompletionContext<'a> {
             .name_ref()
             .map_or(SmolStr::new_static("value"), |name| name.text());
         let (class, _) = self.annotation_of_arg(arg)?;
+        let lookup =
+            hir::lombok_onx_element(&class.binary_name(self.db), &name).unwrap_or(name.as_str());
         let (idx, _) = class_data(self.db, class)?
-            .methods_named(&name)
+            .methods_named(lookup)
             .find(|(_, m)| m.params.is_empty())?;
         match method_sig(self.db, hir::MethodId { class, idx })
             .ret
@@ -791,13 +793,18 @@ impl<'a> CompletionContext<'a> {
         let TypeNs::Class(class) = hir::resolve_type_path(self.db, &self.scope, &segments)? else {
             return None;
         };
+        let binary_name = class.binary_name(self.db);
         let used = annotation
             .arg_list()
             .map(|list| {
                 list.args()
                     .filter(|other| other != arg)
                     .map(|other| match other.name_ref() {
-                        Some(name) => name.text(),
+                        Some(name) => {
+                            let text = name.text();
+                            hir::lombok_onx_element(&binary_name, &text)
+                                .map_or(text, SmolStr::new_static)
+                        }
                         None => SmolStr::new_static("value"),
                     })
                     .collect()

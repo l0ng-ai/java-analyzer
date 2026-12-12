@@ -3533,6 +3533,60 @@ fn goto_definition_in_annotation_values() {
     }
 }
 
+#[test]
+fn goto_definition_in_lombok_onx_annotation_arg() {
+    let cases = [
+        (
+            "@RequiredArgsConstructor(onConstru$0ctor_ = @Lazy) class Main {}",
+            "onConstructor",
+        ),
+        (
+            "class Main { @Getter(onMeth$0od_ = @Lazy) int x; }",
+            "onMethod",
+        ),
+        (
+            "class Main { @Setter(onPar$0am_ = @Lazy) int x; }",
+            "onParam",
+        ),
+    ];
+    for (usage, expected) in cases {
+        let fx = fixture(&format!(
+            r#"
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {{
+    AnyAnnotation[] onConstructor() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {{
+    AnyAnnotation[] onMethod() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /lombok/Setter.java
+package lombok;
+public @interface Setter {{
+    AnyAnnotation[] onMethod() default {{}};
+    AnyAnnotation[] onParam() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /app/Lazy.java
+package app;
+public @interface Lazy {{}}
+//- /app/Main.java
+package app;
+import lombok.*;
+{usage}
+"#
+        ));
+        let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+        let nav = &result.info[0];
+        assert_eq!(slice(&fx, &nav.file, nav.focus_range), expected, "{usage}");
+        assert_eq!(nav.kind, SymbolKind::Method, "{usage}");
+    }
+}
+
 /// 光标处调用跳到的方法 / 构造器声明的开头。
 fn constructor_target(text: &str) -> String {
     let fx = fixture(text);
@@ -4301,4 +4355,126 @@ mod class_path_reads_in_queries {
     fn resources() {
         check(true);
     }
+}
+
+/// 方法引用按固定个数找不到适用的重载时，按可变参数展开再找（JLS 15.13.1、15.12.2.4），
+/// 不能退回第一个声明的重载。
+#[test]
+fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
+    for (source, want) in [
+        (
+            "interface One { void accept(String s); }\nclass Use {\n    void f(Integer... a) {}\n    void f(String... a) {}\n    One one = this::f$0;\n}\n",
+            "void f(String... a)",
+        ),
+        (
+            "interface Exec { void run(); }\nclass Use {\n    @SafeVarargs static <T> T m(java.util.Comparator<T> c, T... xs) { return null; }\n    @SafeVarargs static <T> T m(T... xs) { return null; }\n    Exec exec = Use::m$0;\n}\n",
+            "@SafeVarargs static <T> T m(T... xs)",
+        ),
+        // commons-lang ObjectUtilsTest: `assertIllegalArgumentException(ObjectUtils::<String>median)`
+        (
+            "interface Executable { void execute() throws Throwable; }\nclass ObjectUtils {\n    @SafeVarargs static <T> T median(java.util.Comparator<T> c, T... items) { return null; }\n    @SafeVarargs static <T extends Comparable<? super T>> T median(T... items) { return null; }\n}\nclass ObjectUtilsTest {\n    static void assertIllegalArgumentException(Executable e) {}\n    void test() { assertIllegalArgumentException(ObjectUtils::<String>med$0ian); }\n}\n",
+            "@SafeVarargs static <T extends Comparable<? super T>> T median(T... items)",
+        ),
+        // 元素类型也比：`f(String...)` 比 `f(String, Object...)` 具体
+        (
+            "interface Sam { void run(String s); }\nclass D {\n    static void f(String x, Object... xs) {}\n    static void f(String... xs) {}\n    Sam s = D::f$0;\n}\n",
+            "static void f(String... xs)",
+        ),
+        // 以下防退化：固定个数适用的重载优先
+        (
+            "interface Two { void accept(String a, String b); }\nclass P {\n    static void g(String... a) {}\n    static void g(String a, Object b) {}\n    Two t = P::g$0;\n}\n",
+            "static void g(String a, Object b)",
+        ),
+        // 要推断候选自己的类型参数才能判断时，保留原来的选择（javac 选 `f(Object...)`）
+        (
+            "interface Sam { void run(String s); }\nclass GenericBound {\n    static <T extends Number> void f(T x, T... xs) {}\n    static void f(Object... xs) {}\n    Sam task = GenericBound::f$0;\n}\n",
+            "static void f(Object... xs)",
+        ),
+        // 写了类型实参时还要看类型参数的上界和个数，保留原来的选择（javac 选 `f(Object...)`）
+        (
+            "interface Sam { void run(String x); }\nclass P {\n    static <T extends String> void f(Object... x) {}\n    static <T extends Number> void f(String... x) {}\n    Sam s = P::<String>f$0;\n}\n",
+            "static <T extends String> void f(Object... x)",
+        ),
+        // 目标类型带通配符时函数类型的形参是近似的，保留原来的选择（javac 选 `f(String...)`）
+        (
+            "class W {\n    static <T extends CharSequence> String f(String... xs) { return \"\"; }\n    static <T extends Number> Integer f(Object... xs) { return 0; }\n    interface Sam<T extends String, R> { R run(T x0); }\n    static <R> R use(Sam<?, R> f) { return null; }\n    String test() { var x = use(W::<String>f$0); return x.substring(0); }\n}\n",
+            "static <T extends CharSequence> String f(String... xs)",
+        ),
+        // 原始接收者的成员签名要擦除，保留原来的选择（javac 选 `f(List<T>...)`）
+        (
+            "import java.util.List;\nclass RawReceiver<T> {\n    <U extends T> void f(List<T>... xs) {}\n    void f(Object... xs) {}\n    interface Sam { void run(List<String> x); }\n    static Sam bind(RawReceiver r) { return r::<String>f$0; }\n}\n",
+            "<U extends T> void f(List<T>... xs)",
+        ),
+        // 隐藏了父类的可变参数方法，被隐藏的不在候选里，保留原来的选择（javac 选 `f(String[])`）
+        (
+            "class HideParent {\n    static void f(String... xs) {}\n    static void f(Number... ns) {}\n}\nclass Hide extends HideParent {\n    static void f(String[] xs) {}\n    static void f(Object x, Object... rest) {}\n    interface Sam { void run(String x); }\n    Sam s = Hide::f$0;\n}\n",
+            "static void f(String[] xs)",
+        ),
+        // 目标是原始类型时函数类型的形参是近似的，保留原来的选择（javac 选 `f(List<String>)`）
+        (
+            "import java.util.List;\nclass RawTarget {\n    static <T> void f(List<String> x) {}\n    static void f(Object... xs) {}\n    interface Sam<T> { void run(List<T> x); }\n    Sam s = RawTarget::<String>f$0;\n}\n",
+            "static <T> void f(List<String> x)",
+        ),
+        // 函数类型的形参是类型变量时前两个阶段的结论不可靠，保留原来的选择（javac 选 `f(int)`）
+        (
+            "class FixedGenericUnbox {\n    static void f(int x) {}\n    static void f(Number... xs) {}\n    interface Sam<T extends Integer> { void run(T x); }\n    static <T extends Integer> Sam<T> bind() { return FixedGenericUnbox::f$0; }\n}\n",
+            "static void f(int x)",
+        ),
+    ] {
+        let fx = fixture(source);
+        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.len(), 1, "{source}");
+        let nav = &result.info[0];
+        let target = slice(&fx, &nav.file, nav.full_range);
+        assert!(target.starts_with(want), "{source}: {target}");
+    }
+}
+
+/// #565：经由子类拿到的内部类（`Sub extends Base<String>` 里的 `Inner`）的成员按外层实参
+/// 代换：悬停显示 `String`，`a.length()` 能跳转。
+#[test]
+fn inner_class_through_subclass_substitutes_outer_args() {
+    let base = "
+//- /p/Base.java
+package p;
+class Base<T> {
+    class Inner {
+        T get() { return null; }
+    }
+}
+class Sub extends Base<String> {}
+";
+    for body in [
+        "var a = new Inner().get();",
+        "var a = this.new Inner().get();",
+        "var a = new Sub().new Inner().get();",
+        "Inner i = null; var a = i.get();",
+        "Sub.Inner j = null; var a = j.get();",
+        "Base<String>.Inner k = null; var a = k.get();",
+    ] {
+        let source = format!(
+            "{base}//- /p/Use.java\npackage p;\nclass Use extends Sub {{\n    void f() {{\n        {body}\n        a.length();\n    }}\n}}\n"
+        );
+        let fx = fixture(&source);
+        let hover = hover::hover(&fx.db, position_at(&fx, "a = ")).unwrap();
+        assert_eq!(hover.info.signature, "String a", "{body}");
+        let result = navigation::goto_definition(&fx.db, position_at(&fx, "length()"))
+            .unwrap_or_else(|| panic!("{body}: 没有跳转目标"));
+        assert_eq!(result.info.len(), 1, "{body}");
+        let nav = &result.info[0];
+        assert_eq!(nav.kind, SymbolKind::Method, "{body}");
+        assert_eq!(nav.container.as_deref(), Some("java.lang.String"), "{body}");
+    }
+}
+
+#[test]
+fn references_to_varargs_overload_include_method_reference() {
+    let fx = fixture(
+        "interface One { void accept(String s); }\nclass Use {\n    void f(Integer... a) {}\n    void f(String... a) {}\n    One one = this::f;\n}\n",
+    );
+    assert_eq!(
+        reference_lines(&fx, "f(String", false),
+        vec!["One one = this::f;"]
+    );
+    assert!(reference_lines(&fx, "f(Integer", false).is_empty());
 }

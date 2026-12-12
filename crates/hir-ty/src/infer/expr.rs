@@ -19,7 +19,8 @@ use crate::{
         FieldCandidate, MethodCandidate,
     },
     method_resolution::{
-        certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call, Inference,
+        certainly_violates_bounds, explicit_type_args_within_bounds, mentions_type_param,
+        resolve_call, Arg, Call, Inference,
     },
     subtype::{binary_numeric_promotion, is_subtype, lub, primitive_widens},
     ty::{Subst, Ty, Wildcard},
@@ -76,6 +77,7 @@ fn method_ref_target<'a>(
     fn_params: Option<&[Ty]>,
     takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
     receiver: Option<&Ty>,
+    variable_arity: VariableArity<'_>,
 ) -> MethodRefChoice<'a> {
     let Some(params) = fn_params else {
         return MethodRefChoice {
@@ -114,24 +116,28 @@ fn method_ref_target<'a>(
         strict(first, receiver)
             || ((first.contains_unknown() || receiver.contains_unknown()) && loose(first, receiver))
     };
+    let fits_search = |second_search: bool,
+                       fits: &dyn Fn(&Ty, &Ty) -> bool,
+                       candidate: &MethodCandidate,
+                       formals: &[Ty]| {
+        takes_receiver(candidate) == second_search
+            && (!second_search
+                || receiver.is_some_and(|receiver| {
+                    params
+                        .first()
+                        .is_some_and(|first| receiver_fits(first, receiver))
+                }))
+            && params[params.len() - formals.len()..]
+                .iter()
+                .zip(formals)
+                .all(|(actual, formal)| fits(actual, formal))
+    };
     let applicable_in = |second_search: bool,
                          fits: &dyn Fn(&Ty, &Ty) -> bool|
      -> Vec<&(&MethodCandidate, Vec<Ty>)> {
         shaped
             .iter()
-            .filter(|(candidate, formals)| {
-                takes_receiver(candidate) == second_search
-                    && (!second_search
-                        || receiver.is_some_and(|receiver| {
-                            params
-                                .first()
-                                .is_some_and(|first| receiver_fits(first, receiver))
-                        }))
-                    && params[params.len() - formals.len()..]
-                        .iter()
-                        .zip(formals)
-                        .all(|(actual, formal)| fits(actual, formal))
-            })
+            .filter(|(candidate, formals)| fits_search(second_search, fits, candidate, formals))
             .collect()
     };
     // `Type::m` 有两次独立的搜索（JLS 15.13.1）：函数类型的形参全当实参（静态方法），以及第一个
@@ -148,6 +154,24 @@ fn method_ref_target<'a>(
     };
     let mut applicable = phased(false);
     applicable.extend(phased(true));
+    if applicable.is_empty() {
+        if let Some(chosen) = variable_arity_target(
+            db,
+            candidates,
+            params,
+            receiver,
+            variable_arity,
+            &shaped,
+            |c, f| fits_search(false, &loose, c, f) || fits_search(true, &loose, c, f),
+            takes_receiver,
+            &strict,
+        ) {
+            return MethodRefChoice {
+                chosen: Some(chosen),
+                ambiguous: None,
+            };
+        }
+    }
     // 形参完全确定时才敢说"歧义"：未知类型和类型变量和什么都相容
     let certain = params
         .iter()
@@ -232,6 +256,136 @@ fn method_ref_target<'a>(
     }
 }
 
+/// 可变参数阶段（[`variable_arity_target`]）需要的、方法引用本身的信息。
+#[derive(Clone, Copy)]
+struct VariableArity<'a> {
+    /// 写出的类型实参（`Foo::<String>m`）
+    explicit_type_args: &'a [Ty],
+    /// 目标函数类型带通配符（`Sam<?, R>`）或者是原始类型（包括经过原始父接口）：函数类型的
+    /// 形参是近似出来的，不可靠
+    approximate_target: bool,
+    /// 候选的成员签名说不准：接收者是原始类型（成员签名要擦除），或者候选隐藏、覆盖了父类型里
+    /// 的可变参数方法（`static void f(String[] xs)` 隐藏 `f(String... xs)`，被隐藏的不在候选里）
+    uncertain_members: bool,
+    /// 候选能不能参与可变参数阶段：`Some(false)` 排除（构造器引用里访问不到的构造器），
+    /// `None` 说不准（包外的 protected 构造器），这时保留原来的选择
+    access: &'a dyn Fn(&MethodCandidate) -> Option<bool>,
+}
+
+/// 方法引用的可变参数阶段（JLS 15.12.2.4）：前两个阶段都找不到适用的候选时，把 `T...` 展开成
+/// 函数类型需要的个数再找，比较谁更具体时也比可变参数的元素类型（JLS 15.12.2.5，
+/// `f(String...)` 比 `f(String, Object...)` 具体）。这里不推断候选自己的类型参数，所以只在比较
+/// 到的类型都确定、只有一次搜索有结果、最具体的候选唯一时给出结果，否则返回 `None`，保留原来的选择。
+#[allow(clippy::too_many_arguments)]
+fn variable_arity_target<'a>(
+    db: &dyn base_db::Db,
+    candidates: &'a [MethodCandidate],
+    params: &[Ty],
+    receiver: Option<&Ty>,
+    variable_arity: VariableArity<'_>,
+    shaped: &[(&'a MethodCandidate, Vec<Ty>)],
+    applicable: impl Fn(&MethodCandidate, &[Ty]) -> bool,
+    takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
+    strict: &dyn Fn(&Ty, &Ty) -> bool,
+) -> Option<&'a MethodCandidate> {
+    if variable_arity.approximate_target || variable_arity.uncertain_members {
+        return None;
+    }
+    let mut access = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        access.push((variable_arity.access)(candidate)?);
+    }
+    let determinate = |ty: &Ty| !ty.contains_unknown() && !mentions_type_param(ty);
+    // （候选，展开后的形参，可变参数的元素类型）
+    let expanded: Vec<(&MethodCandidate, Vec<Ty>, Ty)> = candidates
+        .iter()
+        .zip(access)
+        .filter(|(c, accessible)| *accessible && method_sig(db, c.id).varargs)
+        .map(|(c, _)| c)
+        .filter_map(|c| {
+            let n = params.len().checked_sub(usize::from(takes_receiver(c)))?;
+            let mut formals = c.param_tys(db);
+            let Some(Ty::Array(element)) = formals.pop() else {
+                return None;
+            };
+            if n < formals.len() {
+                return None;
+            }
+            formals.resize(n, (*element).clone());
+            Some((c, formals, (*element).clone()))
+        })
+        .collect();
+    // 前两个阶段的"不适用"也要可靠：形参、接收者和定长候选的形参都确定
+    let settled = params.iter().all(determinate)
+        && receiver.is_none_or(determinate)
+        && shaped
+            .iter()
+            .all(|(_, formals)| formals.iter().all(determinate))
+        && expanded
+            .iter()
+            .all(|(_, formals, _)| formals.iter().all(determinate));
+    if !settled {
+        return None;
+    }
+    let found: Vec<_> = expanded
+        .iter()
+        .filter(|(c, formals, _)| applicable(c, formals))
+        .collect();
+    // 静态和实例两次搜索都有结果时要比接收者，这里不判断
+    if found.iter().any(|(c, ..)| takes_receiver(c))
+        && found.iter().any(|(c, ..)| !takes_receiver(c))
+    {
+        return None;
+    }
+    if found.len() > 1 && !found.iter().all(|(.., element)| determinate(element)) {
+        return None;
+    }
+    // 写了类型实参（`Foo::<String>m`）时，候选的类型参数个数和上界也决定适用性：只在唯一的
+    // 候选不是泛型方法，或者个数对得上、上界确定满足时采用
+    let explicit = variable_arity.explicit_type_args;
+    if !explicit.is_empty() {
+        let [(candidate, ..)] = found.as_slice() else {
+            return None;
+        };
+        if method_sig(db, candidate.id).n_type_params > 0
+            && !explicit_type_args_within_bounds(db, candidate, explicit)
+        {
+            return None;
+        }
+    }
+    let specificity = |(_, formals, element): &(&MethodCandidate, Vec<Ty>, Ty)| {
+        formals.iter().chain([element]).cloned().collect::<Vec<_>>()
+    };
+    let more_specific = |a: &[Ty], b: &[Ty]| a.iter().zip(b).all(|(x, y)| strict(x, y));
+    let best: Vec<_> = found
+        .iter()
+        .filter(|a| {
+            found.iter().all(|b| {
+                a.0.id == b.0.id
+                    || (more_specific(&specificity(a), &specificity(b))
+                        && !more_specific(&specificity(b), &specificity(a)))
+            })
+        })
+        .collect();
+    match best.as_slice() {
+        [(chosen, ..)] => Some(*chosen),
+        _ => None,
+    }
+}
+
+/// 类型是原始类型或经过原始类型，类型变量、交集和通配符看它们的上界。
+fn involves_raw_bound(db: &dyn base_db::Db, ty: &Ty, depth: u8) -> bool {
+    match ty {
+        _ if depth > 8 => false,
+        Ty::TypeParam(param) => crate::lower::type_param_bounds(db, *param)
+            .iter()
+            .any(|bound| involves_raw_bound(db, bound, depth + 1)),
+        Ty::Intersection(parts) => parts.iter().any(|p| involves_raw_bound(db, p, depth + 1)),
+        Ty::Wildcard(_) => involves_raw_bound(db, &ty.upper_bound(db), depth + 1),
+        _ => crate::subtype::involves_raw(db, ty),
+    }
+}
+
 /// 候选方法第 `idx` 个形参的类型（可变参数按展开后的元素类型算），代换掉接收者的类型参数。
 fn candidate_param_ty(db: &dyn base_db::Db, candidate: &MethodCandidate, idx: usize) -> Ty {
     let sig = method_sig(db, candidate.id);
@@ -290,6 +444,19 @@ fn contains_lambda(arg: &ast::Expr) -> bool {
     arg.syntax()
         .descendants()
         .any(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
+}
+
+/// 方法引用实参的目标类型。函数类型的返回类型只是类型参数 `V` 的下界（见
+/// [`Call::lower_bounded_return`]）、`V` 又已经由别的实参推出来时，先把 `V` 换成 `Unknown`：
+/// 推出来的 `V` 只是别的下界，不是方法引用返回类型要满足的上界（`set(Person::getName, 2)`）。
+#[inline(never)]
+fn method_ref_arg_target(call: &Call, idx: usize, lower_bounded: Option<TypeParamId>) -> Ty {
+    let Some(param) = lower_bounded.filter(|param| call.inference.bindings.contains(*param)) else {
+        return call.param_ty(idx);
+    };
+    let mut bindings = call.inference.bindings.clone();
+    bindings.set(param, Ty::Unknown);
+    call.formal_param_ty(idx).subst(&bindings)
 }
 
 /// 括号里的 lambda 实参仍然是 lambda（JLS 15.12.2.1），照样参与重载决议、按形参类型推断：
@@ -665,7 +832,20 @@ impl InferCtx<'_> {
                     .as_ref()
                     .and_then(|name| member_type(db, *outer, &name.text()))
                 {
-                    Some(inner) => Some(self.member_class_ty(inner, class_ty, outer_args)),
+                    Some(inner) => {
+                        // 限定符的类型是声明 `Inner` 的类的子类（`new Sub().new Inner()`）：
+                        // 外层实参来自把它看成那个类
+                        let outer_args =
+                            if hir_def::outer_class(db, inner).is_some_and(|declaring| {
+                                crate::subtype::same_class(db, *outer, declaring)
+                            }) {
+                                outer_args.to_vec()
+                            } else {
+                                crate::lower::outer_args_via(db, inner, receiver)
+                                    .unwrap_or_default()
+                            };
+                        Some(self.member_class_ty(inner, class_ty, &outer_args))
+                    }
                     // 限定符的类型是已知的类、继承链可靠却没有这个成员类：javac 报
                     // cannot find symbol，不能再按词法作用域解析（外层类的同名成员类不算）
                     None => match class_ty.name_ref() {
@@ -2762,7 +2942,7 @@ impl InferCtx<'_> {
                     ret: self.lambda_result_ty(lambda),
                 },
                 ast::Expr::MethodRef(method_ref) => Arg::MethodRef {
-                    arities: self.method_ref_arities(method_ref),
+                    candidates: self.method_ref_candidates(method_ref),
                 },
                 other => Arg::Ty(self.infer_expr(other, None)),
             })
@@ -2926,9 +3106,18 @@ impl InferCtx<'_> {
         // 的接收者类型给出第一个形参（`comparing(Person::getName)`）
         self.bind_functional_inputs(&mut call, &arg_exprs, expected);
 
-        let mut functional_args = false;
+        let functional: Vec<bool> = arg_exprs
+            .iter()
+            .map(|arg| matches!(arg, ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_)))
+            .collect();
+        let functional_args = functional.contains(&true);
         for (idx, arg) in arg_exprs.iter().enumerate() {
-            functional_args |= matches!(arg, ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_));
+            // 结果类型只是某个类型参数的下界（`set(Person::getName, 2)` 的 `V`）
+            let lower_bounded = if functional[idx] {
+                call.lower_bounded_return(db, idx, &functional, !explicit_type_args.is_empty())
+            } else {
+                None
+            };
             let produced = match arg {
                 ast::Expr::LambdaExpr(lambda) => {
                     let target = call.param_ty(idx);
@@ -2960,7 +3149,7 @@ impl InferCtx<'_> {
                     Some((produced, target))
                 }
                 ast::Expr::MethodRef(method_ref) => {
-                    let target = call.param_ty(idx);
+                    let target = method_ref_arg_target(&call, idx, lower_bounded);
                     let mut produced = self.infer_method_ref(method_ref, Some(&target));
                     if method_ref.is_constructor() {
                         produced =
@@ -2992,12 +3181,20 @@ impl InferCtx<'_> {
                 }
                 _ => None,
             };
-            if let Some((produced_ty, target)) = produced {
+            if let Some((produced_ty, mut target)) = produced {
                 // 函数体的结果类型反过来约束方法的类型参数（`map(x -> x.length())` 推出 R）
                 if !matches!(produced_ty, Ty::Void | Ty::Unknown) {
-                    if let Some((_, functional_ret)) = self.functional_sig(&target) {
+                    if let Some(param) = lower_bounded {
+                        call.inference.add_lower_bound(db, param, &produced_ty);
+                    } else if let Some((_, functional_ret)) = self.functional_sig(&target) {
                         call.inference.unify(db, &functional_ret, &produced_ty);
                     }
+                }
+                if functional[idx] && explicit_type_args.is_empty() {
+                    self.bound_thrown_by_functional_arg(&mut call, idx, arg);
+                }
+                if lower_bounded.is_some() {
+                    target = call.param_ty(idx);
                 }
                 let arg_ty = call.finish_ty(db, &target, None);
                 self.record_arg_ty(arg, arg_ty);
@@ -3034,7 +3231,8 @@ impl InferCtx<'_> {
                 match self.functional_sig(&call.formal_param_ty(idx)) {
                     // 第一遍只能绑定成原始类型或者不完整的类型，这里直接改写
                     Some((_, Ty::TypeParam(param)))
-                        if call.inference.owners.contains(&param.owner) =>
+                        if call.inference.owners.contains(&param.owner)
+                            && !call.inference.conflicting.contains(&param) =>
                     {
                         call.inference.bindings.set(param, produced);
                     }
@@ -3126,6 +3324,105 @@ impl InferCtx<'_> {
             );
         }
         Some(call)
+    }
+
+    /// lambda / 方法引用实参的函数类型 `throws` 一个本次调用待推断、又已经由别的实参推出来的
+    /// 类型参数 `E`（`<E extends Exception> void run(Thrower<E> t, E e) throws E`）：实参抛出的
+    /// 受检异常也是 `E` 的下界（JLS §18.2.5），和别的下界一起取最小上界
+    /// （`run(C::io, new SQLException())` 里 `E` 是 `Exception`）。方法引用按选中方法声明的
+    /// `throws` 算；lambda 体抛出什么这里算不出来，体里可能抛异常时 `E` 定成未知。
+    #[inline(never)]
+    fn bound_thrown_by_functional_arg(&self, call: &mut Call, idx: usize, arg: &ast::Expr) {
+        let db = self.db;
+        let Some(functional) = functional_method(db, &call.formal_param_ty(idx)) else {
+            return;
+        };
+        let subst = functional.subst.map_types(|ty| ty.wildcard_bound(db));
+        let params: Vec<TypeParamId> = method_sig(db, functional.id)
+            .throws
+            .iter()
+            .filter_map(|ty| match ty.subst(&subst) {
+                Ty::TypeParam(param)
+                    if call.inference.owners.contains(&param.owner)
+                        && call
+                            .inference
+                            .bindings
+                            .get(param)
+                            .is_some_and(|bound| !bound.contains_unknown()) =>
+                {
+                    Some(param)
+                }
+                _ => None,
+            })
+            .collect();
+        if params.is_empty() {
+            return;
+        }
+        // `None`：抛出的异常不确定
+        let thrown: Option<Vec<Ty>> = match arg {
+            ast::Expr::MethodRef(method_ref) => {
+                let key = match method_ref.name_ref() {
+                    Some(name_ref) if !method_ref.is_constructor() => {
+                        name_ref.syntax().text_range()
+                    }
+                    _ => method_ref.syntax().text_range(),
+                };
+                match self.result.resolutions.get(&key) {
+                    Some(Resolution::Method(method)) => {
+                        let unchecked: Vec<Ty> = ["java/lang/RuntimeException", "java/lang/Error"]
+                            .into_iter()
+                            .filter_map(|name| lookup_class(db, name))
+                            .map(Ty::class)
+                            .collect();
+                        let throws = &method_sig(db, *method).throws;
+                        throws
+                            .iter()
+                            .all(|ty| {
+                                matches!(ty, Ty::Class(..))
+                                    && !ty.contains_unknown()
+                                    && !mentions_type_param(ty)
+                            })
+                            .then(|| {
+                                throws
+                                    .iter()
+                                    .filter(|ty| {
+                                        !unchecked.iter().any(|sup| is_subtype(db, ty, sup))
+                                    })
+                                    .cloned()
+                                    .collect()
+                            })
+                    }
+                    _ => None,
+                }
+            }
+            ast::Expr::LambdaExpr(lambda) => {
+                let may_throw = lambda.syntax().descendants().skip(1).any(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::METHOD_CALL
+                            | SyntaxKind::NEW_EXPR
+                            | SyntaxKind::THROW_STMT
+                            | SyntaxKind::RESOURCE
+                            | SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL
+                    )
+                });
+                (!may_throw).then(Vec::new)
+            }
+            _ => return,
+        };
+        for param in params {
+            match &thrown {
+                Some(thrown) => {
+                    for ty in thrown {
+                        call.inference.add_lower_bound(db, param, ty);
+                    }
+                }
+                None => {
+                    call.inference.bindings.set(param, Ty::Unknown);
+                    call.inference.conflicting.push(param);
+                }
+            }
+        }
     }
 
     /// 泛型方法的类型参数只能由 lambda / 方法引用的形参类型推断，又没有函数式接口上界时，
@@ -3324,9 +3621,25 @@ impl InferCtx<'_> {
                 // （`Collector<T, ?, R>` 里的 `?` 不能把累加器类型定成 `Object`）
                 probe.unify_with_expected(db, &ret, &lower_bounds_only(expected));
                 for param in inputs {
-                    if let Some(ty) = probe.bindings.get(param).filter(|t| !t.contains_unknown()) {
-                        call.inference.bindings.insert(param, ty.clone());
-                    }
+                    let Some(ty) = probe
+                        .bindings
+                        .get(param)
+                        .filter(|t| !t.contains_unknown())
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    // 目标类型是原始类型时它只是 `T` 的上界
+                    let ty = if ret == Ty::TypeParam(param) && crate::subtype::involves_raw(db, &ty)
+                    {
+                        match self.input_from_raw_target(call, param, &ty) {
+                            Some(bound) => bound,
+                            None => continue,
+                        }
+                    } else {
+                        ty
+                    };
+                    call.inference.bindings.insert(param, ty);
                 }
             }
         }
@@ -3374,6 +3687,29 @@ impl InferCtx<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// 返回类型就是类型参数 `T`、目标类型是原始类型（`Consumer c = checked(x -> ...)`）：目标
+    /// 只给出上界 `T <: Consumer`，javac 按 `T` 的各个上界的下确界定下它。`T` 声明的上界是这个
+    /// 原始类型的参数化子类型（`T extends Consumer<String>`）时就是那个上界；否则 `T` 要由别的
+    /// 实参决定（`mix(() -> g(), x -> ...)`），不按目标类型定。
+    #[inline(never)]
+    fn input_from_raw_target(&self, call: &Call, param: TypeParamId, raw: &Ty) -> Option<Ty> {
+        let db = self.db;
+        type_param_bounds(db, param).iter().find_map(|bound| {
+            let bound = bound
+                .subst(&call.receiver_subst)
+                .subst(&call.inference.bindings);
+            let usable = !bound.contains_unknown()
+                && !call
+                    .inference
+                    .owners
+                    .iter()
+                    .any(|owner| bound.mentions_params_of(*owner))
+                && !crate::subtype::involves_raw(db, &bound)
+                && is_subtype(db, &bound.erasure(db), &raw.erasure(db));
+            usable.then_some(bound)
+        })
     }
 
     /// 方法引用 `Type::method` 引用的是 `Type` 唯一的、非泛型、非可变参数的实例方法，并且
@@ -3966,7 +4302,7 @@ impl InferCtx<'_> {
             .iter()
             .map(|arg| match arg {
                 ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_) => {
-                    Arg::MethodRef { arities: None }
+                    Arg::MethodRef { candidates: None }
                 }
                 other => Arg::Ty(
                     self.result
@@ -5303,10 +5639,13 @@ impl InferCtx<'_> {
         Some(ty)
     }
 
-    /// 方法引用能匹配哪些函数类型形参个数（JLS 15.12.2.1）：`Type::m` 的静态方法取 m 的
-    /// 形参个数，实例方法再加上接收者；`expr::m` 只看实例方法；`Type::new` 看构造器。
+    /// 方法引用在重载决议时提供的候选形状：`Type::m` 的静态方法直接取 m 的形参，
+    /// 实例方法把接收者作为第一个形参；`expr::m` 只看实例方法；`Type::new` 看构造器。
     /// 接收者、候选可能不全时返回 `None`。
-    fn method_ref_arities(&mut self, method_ref: &ast::MethodRef) -> Option<Vec<(usize, bool)>> {
+    fn method_ref_candidates(
+        &mut self,
+        method_ref: &ast::MethodRef,
+    ) -> Option<Vec<crate::method_resolution::MethodRefCandidate>> {
         let db = self.db;
         let (receiver, is_type) = if let Some(t) = method_ref.receiver_type() {
             (self.lower_ty(&t), true)
@@ -5328,12 +5667,15 @@ impl InferCtx<'_> {
                 Value::Package(_) => return None,
             }
         };
-        let Ty::Class(class, _) = &receiver else {
+        let Ty::Class(class, args) = &receiver else {
             return None;
         };
-        if receiver.contains_unknown() || !self.hierarchy_is_reliable(*class) {
+        if receiver.contains_unknown() || !self.hierarchy_is_resolved(*class) {
             return None;
         }
+        let raw_receiver = is_type
+            && args.is_empty()
+            && class_header(db, *class).is_some_and(|d| !d.type_params.is_empty());
         let constructor = method_ref.is_constructor();
         let candidates = if constructor {
             if !is_type {
@@ -5343,23 +5685,30 @@ impl InferCtx<'_> {
         } else {
             lookup_methods(db, &receiver, &method_ref.name_ref()?.text())
         };
-        let mut arities = Vec::new();
+        let mut out = Vec::new();
         for candidate in &candidates {
             let sig = method_sig(db, candidate.id);
             let is_static = !constructor && method_flags(self, candidate.id).is_static();
-            let n = match (is_type && !constructor, is_static) {
-                (true, true) | (false, false) => sig.params.len(),
-                (true, false) => sig.params.len() + 1,
+            if !is_type && is_static {
                 // `expr::m` 不能引用静态方法
-                (false, true) => continue,
-            };
-            arities.push(if sig.varargs {
-                (n - 1, true)
+                continue;
+            }
+            let first_is_receiver = is_type && !constructor && !is_static;
+            let mut params = Vec::with_capacity(sig.params.len() + usize::from(first_is_receiver));
+            if first_is_receiver {
+                params.push(receiver.clone());
+            }
+            params.extend(candidate.param_tys(db));
+            let ret = if constructor {
+                receiver.clone()
+            } else if raw_receiver && sig.ret.mentions_params_of(GenericOwner::Class(*class)) {
+                Ty::Unknown
             } else {
-                (n, false)
-            });
+                candidate.ret_ty(db)
+            };
+            out.push((params, ret, sig.varargs, first_is_receiver));
         }
-        (!arities.is_empty()).then_some(arities)
+        (!out.is_empty()).then_some(out)
     }
 
     /// 方法引用的接收者类型确定就是 javac 用的那个：写出来的类型、指向类的（限定）名字，
@@ -5711,6 +6060,15 @@ impl InferCtx<'_> {
     /// 解析方法引用，返回被引用方法的返回类型（构造器引用返回被构造的类型）。
     fn infer_method_ref(&mut self, method_ref: &ast::MethodRef, target: Option<&Ty>) -> Ty {
         let db = self.db;
+        // `Foo::<String>m`、`Foo::<String>new`
+        let explicit_type_args: Vec<Ty> = method_ref
+            .syntax()
+            .children()
+            .find_map(ast::TypeArgList::cast)
+            .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
+            .unwrap_or_default();
+        let approximate_target = target
+            .is_some_and(|t| super::contains_wildcard(t) || crate::subtype::involves_raw(db, t));
         let fn_params = target
             .and_then(|t| self.functional_sig(t))
             .map(|(params, _)| params);
@@ -5734,8 +6092,36 @@ impl InferCtx<'_> {
             // `Foo::new`：按函数类型的形参选构造器，记在整个方法引用上（跳转、悬停用）
             if let Ty::Class(class, _) = &receiver {
                 let candidates = constructors(db, *class, &crate::ty::Subst::empty());
-                let choice =
-                    method_ref_target(db, &candidates, fn_params.as_deref(), &|_| false, None);
+                // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
+                // 包外的 protected 构造器在匿名类里 javac 也会选，说不准
+                let from_classes = self.access_sites();
+                let access = |candidate: &MethodCandidate| {
+                    let flags = method_flags(self, candidate.id);
+                    let accessible = from_classes.iter().any(|from| {
+                        crate::members::is_constructor_accessible(
+                            db,
+                            flags,
+                            candidate.id.class,
+                            *from,
+                            false,
+                        )
+                    });
+                    (accessible || flags.visibility() != hir_def::Visibility::Protected)
+                        .then_some(accessible)
+                };
+                let choice = method_ref_target(
+                    db,
+                    &candidates,
+                    fn_params.as_deref(),
+                    &|_| false,
+                    None,
+                    VariableArity {
+                        explicit_type_args: &explicit_type_args,
+                        approximate_target,
+                        uncertain_members: false,
+                        access: &access,
+                    },
+                );
                 if let Some(chosen) = choice.chosen {
                     self.result.resolutions.insert(
                         method_ref.syntax().text_range(),
@@ -5848,12 +6234,36 @@ impl InferCtx<'_> {
         // `Type::instanceMethod`：函数类型的第一个形参当接收者
         let takes_receiver =
             |candidate: &MethodCandidate| is_type && !method_flags(self, candidate.id).is_static();
+        let raw_receiver = candidates.iter().any(|c| !is_type || takes_receiver(c))
+            && involves_raw_bound(db, &receiver, 0);
+        let hides_varargs = candidates.iter().any(|c| {
+            let sig = method_sig(db, c.id);
+            !sig.varargs
+                && matches!(sig.params.last(), Some(Ty::Array(_)))
+                && crate::lower::class_supertypes(db, c.id.class)
+                    .iter()
+                    .any(|sup| {
+                        lookup_methods(db, sup, &name_ref.text()).iter().any(|m| {
+                            let hidden = method_sig(db, m.id);
+                            hidden.varargs
+                                && hidden.params.len() == sig.params.len()
+                                && !candidates.iter().any(|x| x.id == m.id)
+                        })
+                    })
+        });
+        let uncertain_members = raw_receiver || hides_varargs;
         let choice = method_ref_target(
             db,
             &candidates,
             fn_params.as_deref(),
             &takes_receiver,
             is_type.then_some(&receiver),
+            VariableArity {
+                explicit_type_args: &explicit_type_args,
+                approximate_target,
+                uncertain_members,
+                access: &|_| Some(true),
+            },
         );
         // 歧义只在接收者类型完全确定时下结论
         let receiver_certain = match &receiver {
@@ -5899,10 +6309,27 @@ impl InferCtx<'_> {
                     );
                     return Ty::Unknown;
                 }
+                let uncertain_ret = fn_params.as_deref().is_none_or(|ps| {
+                    ps.iter()
+                        .any(|p| p.contains_unknown() || mentions_type_param(p))
+                }) && {
+                    let first_ret = candidate.ret_ty(db);
+                    candidates.iter().any(|other| {
+                        let arity_ok = fn_params.as_deref().is_none_or(|ps| {
+                            method_sig(db, other.id).params.len()
+                                + usize::from(takes_receiver(other))
+                                == ps.len()
+                        });
+                        arity_ok && other.ret_ty(db) != first_ret
+                    })
+                };
                 self.result.resolutions.insert(
                     name_ref.syntax().text_range(),
                     Resolution::Method(candidate.id),
                 );
+                if uncertain_ret {
+                    return Ty::Unknown;
+                }
                 // `Map.Entry::getKey`：接收者写的是不带实参的泛型类，真正的类型实参要靠
                 // 目标类型推断，这里得不到，按未知处理（否则会当成原始类型擦除成 Object）
                 let raw_generic_receiver = is_type

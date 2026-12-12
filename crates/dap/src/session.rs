@@ -53,7 +53,26 @@ pub(crate) enum VarRef {
     Locals(FrameRef),
     Statics(u64),
     Object(u64),
-    Array { id: u64, signature: String },
+    Array {
+        id: u64,
+        signature: String,
+    },
+    /// `Collection` 或 `Map`：展开时显示元素（`Map` 显示条目），还没调用过 `toArray()`
+    Collection(u64),
+    /// 展开过的集合：`toArray()`（`Map` 是 `entrySet().toArray()`）得到的数组
+    /// `start`：从这个下标开始显示（元素太多时分段，见 `MAX_ARRAY_ELEMENTS`）
+    Elements {
+        array: u64,
+        entries: bool,
+        start: i64,
+    },
+    /// Hibernate 还没加载的集合或代理（lazy 变量）：要值时加载，值是对象本身
+    Load(u64),
+    /// `Map` 的一个条目：子节点是 `key` 和 `value`
+    Entry {
+        key: jdwp::Value,
+        value: jdwp::Value,
+    },
 }
 
 /// 线程的 JDWP 对象 ID 和 DAP 线程号之间的对应。DAP 的数字在 JS 客户端里是双精度浮点，
@@ -176,6 +195,8 @@ pub struct Session {
     pub(crate) abort_exception: Option<u64>,
     /// 求值时新建的对象：禁止回收，程序继续运行时放开
     pub(crate) pinned: Vec<u64>,
+    /// 正在回答悬停求值：结果里的集合不按元素展开（展开要调用方法）
+    pub(crate) hovering: bool,
     pub(crate) vm: Option<Rc<Vm>>,
     debuggee: Option<Debuggee>,
     /// 客户端支持 `runInTerminal`（`initialize` 的 `supportsRunInTerminalRequest`）
@@ -234,6 +255,7 @@ impl Session {
             invoking: None,
             abort_exception: None,
             pinned: Vec::new(),
+            hovering: false,
             vm: None,
             debuggee: None,
             run_in_terminal: false,
@@ -425,7 +447,11 @@ impl Session {
             self.vm.is_none(),
             trs!("已经在调试中", "A debug session is already running")
         );
-        let args = LaunchArgs::parse(args)?;
+        let mut args = LaunchArgs::parse(args)?;
+        if !self.run_in_terminal {
+            // 客户端不能在终端里启动：由调试器启动 JVM 并转发输出
+            args.console = None;
+        }
         let main_class = args
             .main_class
             .clone()
@@ -490,7 +516,7 @@ impl Session {
                 file.class_path
             );
         }
-        match args.terminal_kind().filter(|_| self.run_in_terminal) {
+        match args.terminal_kind() {
             // 程序在客户端的终端里运行：输入输出都在那里，进程也由客户端管
             Some(kind) => {
                 let title = main_class.rsplit('.').next().unwrap_or(&main_class);

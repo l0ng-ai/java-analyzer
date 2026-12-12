@@ -1113,11 +1113,19 @@ impl<'a> InferCtx<'a> {
                         .find_map(|frame| match &frame.this_ty {
                             Ty::Class(class, _) => {
                                 hir_def::member_type(self.db, *class, &segment.name)
+                                    .map(|member| (member, &frame.this_ty))
                             }
                             _ => None,
                         });
-                    if let (Some(class), true) = (inherited, segment.args.is_empty()) {
-                        return Ty::class(class);
+                    if let (Some((class, site)), true) = (inherited, segment.args.is_empty()) {
+                        // 经由父类型继承来的内部类：外层实参来自把这一层看成声明它的类。
+                        // 本类自己是泛型时这里是原始类型，不带外层实参
+                        let own_generic = hir_def::class_header(self.db, class)
+                            .is_some_and(|data| !data.type_params.is_empty());
+                        let outer = (!own_generic)
+                            .then(|| crate::lower::outer_args_via(self.db, class, site))
+                            .flatten();
+                        return Ty::Class(class, outer.unwrap_or_default().into());
                     }
                 }
             }
