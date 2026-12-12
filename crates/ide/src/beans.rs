@@ -146,7 +146,7 @@ fn has_modifier(node: &SyntaxNode, kind: SyntaxKind) -> bool {
 /// 分匹配会比真实值宽，这时当作没有这个属性。
 fn first_string(annotation: &ast::Annotation, keys: &[&str]) -> Option<SmolStr> {
     let args: Vec<ast::AnnotationArg> = annotation.arg_list()?.args().collect();
-    let expr = if args.iter().all(|arg| arg.name_ref().is_none()) {
+    let mut expr = if args.iter().all(|arg| arg.name_ref().is_none()) {
         if !keys.contains(&"value") {
             return None;
         }
@@ -162,6 +162,15 @@ fn first_string(annotation: &ast::Annotation, keys: &[&str]) -> Option<SmolStr> 
             })?
             .value_expr()?
     };
+    while let ast::Expr::ParenExpr(paren) = &expr {
+        expr = paren.expr()?;
+    }
+    // 单个字面量仍按源码匹配转义；拼接时才需要排除可能跨片段的转义。
+    if let ast::Expr::Literal(literal) = &expr {
+        let token = literal.token()?;
+        let inner = token.text().strip_prefix('"')?.strip_suffix('"')?;
+        return (!inner.is_empty()).then(|| SmolStr::from(inner));
+    }
     literal_concat(&expr)
         .filter(|s| !s.is_empty())
         .map(SmolStr::from)
@@ -231,36 +240,40 @@ fn is_spring_data(db: &dyn Db, class: ClassId) -> bool {
         .any(|sup| sup.binary_name(db) == "org/springframework/data/repository/Repository")
 }
 
-/// 类的 `@Qualifier` 值：类自己写了的优先，自己没有才按父类型（广度优先，父类在接口前）
-/// 找最近的那个；父类在依赖库里、读不到源码里的注解值时跳过它继续找。
+/// `@Qualifier` 按 Java 的 `@Inherited` 规则只沿父类链找，最近的声明优先。
 fn class_qualifier(
     db: &dyn Db,
     class: ClassId,
     list: &[(String, ast::Annotation)],
-) -> Vec<SmolStr> {
+) -> Option<SmolStr> {
     if let Some(annotation) = find(list, &["Qualifier"]) {
-        return first_string(annotation, &["value"]).into_iter().collect();
+        return first_string(annotation, &["value"]);
     }
-    for sup in hir::all_supers(db, class).iter().copied() {
-        if !class_data(db, sup).is_some_and(|data| data.has_annotation("Qualifier")) {
-            continue;
+    let mut current = class;
+    let mut seen = vec![class];
+    loop {
+        let (parent, data) = hir::direct_supers(db, current).iter().find_map(|&sup| {
+            let data = class_data(db, sup)?;
+            (!data.is_interface()).then_some((sup, data))
+        })?;
+        if seen.contains(&parent) {
+            return None;
         }
-        let Some(source) = Definition::Class(sup).source(db) else {
-            continue;
-        };
-        let root = base_db::parse(db, source.file).syntax_node();
-        let Some(decl) = root
-            .covering_element(source.full_range)
-            .ancestors()
-            .find_map(ast::TypeDecl::cast)
-        else {
-            continue;
-        };
-        if let Some(annotation) = find(&annotations(decl.syntax()), &["Qualifier"]) {
-            return first_string(annotation, &["value"]).into_iter().collect();
+        if data.has_annotation("Qualifier") {
+            let source = Definition::Class(parent).source(db)?;
+            let root = base_db::parse(db, source.file).syntax_node();
+            let decl = root
+                .covering_element(source.full_range)
+                .ancestors()
+                .find_map(ast::TypeDecl::cast)?;
+            return first_string(
+                find(&annotations(decl.syntax()), &["Qualifier"])?,
+                &["value"],
+            );
         }
+        seen.push(parent);
+        current = parent;
     }
-    Vec::new()
 }
 
 /// 类本身是不是 Bean（不含 `@Bean` 方法）。
@@ -292,7 +305,7 @@ fn class_bean(
         Some(name) => name,
         None => decapitalize(&decl.name()?.text()),
     };
-    let qualifiers = class_qualifier(db, class, list);
+    let qualifiers = class_qualifier(db, class, list).into_iter().collect();
     Some((vec![name], qualifiers, find(list, &["Primary"]).is_some()))
 }
 
@@ -1085,6 +1098,11 @@ class ThreadPoolTaskExecutor {}
 abstract class BasePool extends ThreadPoolTaskExecutor {}
 @Component
 class FastAsyncPool extends BasePool {}
+@Qualifier("queued")
+abstract class QueuedPool extends BasePool {}
+abstract class MiddlePool extends QueuedPool {}
+@Component
+class SlowAsyncPool extends MiddlePool {}
 @Qualifier("special")
 @Component
 class OwnPool extends BasePool {}
@@ -1092,10 +1110,23 @@ class OwnPool extends BasePool {}
 abstract class FragBase extends ThreadPoolTaskExecutor {}
 @Component
 class FragLeaf extends FragBase {}
+@Qualifier("fromInterface")
+interface TaggedPool {}
+@Component
+class InterfacePool extends ThreadPoolTaskExecutor implements TaggedPool {}
+@interface Primary {}
+interface Pool {}
+@Component @Qualifier("pool\\east")
+class East implements Pool {}
+@Component @Primary
+class West implements Pool {}
 class Consumer {
     @Autowired @Qualifier("asyncPool") ThreadPoolTaskExecutor asyncPool;
     @Autowired @Qualifier("special") ThreadPoolTaskExecutor special;
+    @Autowired @Qualifier("queued") ThreadPoolTaskExecutor queued;
     @Autowired @Qualifier("frag") ThreadPoolTaskExecutor frag;
+    @Autowired @Qualifier("fromInterface") ThreadPoolTaskExecutor invalid;
+    @Autowired @Qualifier("pool\\east") Pool escaped;
 }
 "#,
         );
@@ -1119,6 +1150,8 @@ class Consumer {
             [
                 ("asyncPool".to_owned(), "FastAsyncPool".to_owned()),
                 ("special".to_owned(), "OwnPool".to_owned()),
+                ("queued".to_owned(), "SlowAsyncPool".to_owned()),
+                ("escaped".to_owned(), "East".to_owned()),
             ]
         );
     }
