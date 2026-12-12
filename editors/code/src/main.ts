@@ -128,6 +128,8 @@ async function start(): Promise<void> {
   const clientOptions: LanguageClientOptions = {
     documentSelector: [
       { scheme: "file", language: "java" },
+      // JSP pages: navigation and completion for the paths they contain (behind `jsp.enable`)
+      { scheme: "file", pattern: "**/*.{jsp,jspx,jspf,tag}" },
       // Spring Boot configuration files; the server ignores other YAML / properties files
       { scheme: "file", pattern: "**/{application,bootstrap}*.{properties,yml,yaml}" },
     ],

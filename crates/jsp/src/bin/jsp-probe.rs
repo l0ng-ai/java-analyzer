@@ -66,7 +66,7 @@ struct Counts {
 
 /// 一个页面：区域统计 + include 解析 + URL 解析。
 fn scan_page(path: &Path, counts: &mut Counts) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(path)?;
+    let text = jsp::read_page(path)?;
     let regions = scan(&text);
     counts.files += 1;
     for region in &regions {
@@ -227,7 +227,7 @@ fn count_urls(root: &Path, misses: bool) -> anyhow::Result<()> {
     }
     if misses {
         for file in &files {
-            let Ok(text) = std::fs::read_to_string(file) else {
+            let Ok(text) = jsp::read_page(file) else {
                 continue;
             };
             let regions = scan(&text);

@@ -32,6 +32,19 @@ java-analyzer 的 JSP 模板扫描：页面的结构、页面里的路径，别�
 - **Java 区域里的 `%>`** 按 Jasper 的 `skipUntil`：字符串字面量和块注释里的不算结束，
   行注释里的算结束。
 
+## 编码
+
+`pageEncoding="…"` 和 `contentType="…; charset=…"` 都会遵循，用的是 `encoding_rs`
+（`vfs` 已经在用的那个 crate）：GBK 页面按 UTF-8 硬读会把每个非 ASCII 字节变成替换字符，
+路径和偏移就全错了。没有声明时按 UTF-8 读，非法字节替换。
+
+## 模糊测试
+
+`fuzz/fuzz_targets/jsp.rs` 对任意输入跑切分和路径解析，校验这些不变量：区域有序且不重叠、
+每个区间都在字符边界上且在文本内、URL 路径以 `/` 开头、解码是确定的。
+`cargo +nightly fuzz run jsp`。同一组不变量也写成单测
+（`scan_invariants_hold_for_awkward_inputs`），普通 `cargo test` 就能跑到。
+
 ## 已知边界
 
 - EL 和标签库不分析（不做类型推断，不做 TLD 补全）。

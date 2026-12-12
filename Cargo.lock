@@ -899,6 +899,7 @@ name = "jsp"
 version = "0.3.21"
 dependencies = [
  "anyhow",
+ "encoding_rs",
 ]
 
 [[package]]

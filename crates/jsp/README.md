@@ -38,6 +38,23 @@ the server needs to answer "where does this path point?".
 - **`%>` inside a Java region** follows Jasper's `skipUntil`: not an end inside
   a string literal or a block comment, an end inside a line comment.
 
+## Encoding
+
+`pageEncoding="…"` and `contentType="…; charset=…"` are honoured through
+`encoding_rs` — the crate `vfs` already depends on — because a GBK page read as
+UTF-8 turns every non-ASCII byte into a replacement character, and then both the
+paths and the offsets are wrong. Without a declaration the bytes are read as
+UTF-8 with replacement.
+
+## Fuzz
+
+`fuzz/fuzz_targets/jsp.rs` slices and resolves arbitrary input and asserts the
+invariants: regions ordered and non-overlapping, every range on a character
+boundary and inside the text, URL paths starting with `/`, and the decode being
+deterministic. `cargo +nightly fuzz run jsp`. The same invariants run as a unit
+test (`scan_invariants_hold_for_awkward_inputs`) so they fail on a normal
+`cargo test` too.
+
 ## Known limits
 
 - EL and tag libraries are not analyzed (no type inference, no TLD completion).

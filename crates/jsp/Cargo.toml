@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# 和 vfs 用的是同一个 crate（已在工作区依赖里），按页面声明的 pageEncoding 解码
+encoding_rs.workspace = true
