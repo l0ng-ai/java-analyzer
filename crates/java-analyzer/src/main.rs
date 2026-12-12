@@ -380,6 +380,7 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::SpringBeanMarkers as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringAopMarkers as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringAopAdvised as lsp::request::Request>::METHOD,
+                <lsp_ext::SpringConfigAssociations as lsp::request::Request>::METHOD,
                 <lsp_ext::SourceOrigin as lsp::request::Request>::METHOD,
                 <lsp_ext::AttachSources as lsp::request::Request>::METHOD,
                 <lsp_ext::ExtractInterfaceInfo as lsp::request::Request>::METHOD,
