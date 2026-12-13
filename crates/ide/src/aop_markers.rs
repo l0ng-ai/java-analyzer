@@ -152,7 +152,7 @@ struct JoinPoint {
 }
 
 /// 节点上直接声明的注解，按解析后的类给出。
-fn resolved_annotations(
+pub(crate) fn resolved_annotations(
     db: &dyn Db,
     sema: &Semantics<'_>,
     file: SourceFile,

@@ -324,6 +324,34 @@ class User {
 }
 
 #[test]
+fn references_keep_repeated_doc_links_separate_from_code() {
+    let fx = fixture(
+        r#"
+class Counter {
+    private int val$0ue;
+    private int value$extra;
+    /** {@link #value} and {@link #value}, not {@link #value$extra}. */
+    int get() { return value + value$extra; }
+}
+"#,
+    );
+    let pos = position(&fx);
+    let refs = references::find_all_refs(&fx.db, pos, false).unwrap();
+    assert_eq!(refs.len(), 3, "{refs:?}");
+    let file = fx.file().source;
+    let text = file.text(&fx.db);
+    let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
+    let code = ide_db::search::find_references(&fx.db, &def);
+    assert_eq!(code.len(), 1);
+    assert_eq!(
+        code[0].range.start(),
+        syntax::TextSize::from(text.find("value +").unwrap() as u32)
+    );
+    assert!(refs.iter().all(|r| &text[r.range] == "value"));
+    assert_eq!(references::highlight_related(&fx.db, pos).unwrap().len(), 4);
+}
+
+#[test]
 fn references_classify_field_access() {
     let fx = fixture(
         r#"
@@ -870,6 +898,50 @@ class Main {
     assert_eq!(help.signatures[0].label, "Box(String t)");
 }
 
+/// #581 审查：继承来的内部类用菱形创建时，构造器签名也要代入自己的类型实参
+/// （`Sub extends Base<String>` 里 `new Inner<>(1)` 的 `U` 是 `Integer`），
+/// 不能因为类型实参列表里还跟着外层实参就放弃。
+#[test]
+fn hover_substitutes_inherited_inner_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+    }
+}
+class Sub extends Base<String> {
+    void f() {
+        new In$0ner<>(1);
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Inner(Integer u)");
+}
+
+#[test]
+fn signature_help_substitutes_inherited_inner_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+    }
+}
+class Sub extends Base<String> {
+    void f() {
+        new Inner<>(1$0);
+    }
+}
+"#,
+    );
+    let help = signature_help::signature_help(&fx.db, position(&fx)).unwrap();
+    assert_eq!(help.signatures.len(), 1);
+    assert_eq!(help.signatures[0].label, "Inner(Integer u)");
+}
+
 #[test]
 fn signature_help_tracks_active_parameter() {
     let fx = fixture(
@@ -1188,6 +1260,29 @@ fn folding_and_matching_brace() {
 }
 
 #[test]
+fn range_highlight_matches_full_highlight_at_token_boundaries() {
+    let fx =
+        fixture("class Foo { void before() {} void run(int α) { var next = α; } void after() {} }");
+    let file = fx.file().source;
+    let full = highlight::highlight(&fx.db, file, None);
+    assert!(full.len() >= 7);
+    for token in &full {
+        for range in [
+            token.range,
+            TextRange::empty(token.range.start()),
+            TextRange::empty(token.range.end()),
+        ] {
+            let expected: Vec<_> = full
+                .iter()
+                .copied()
+                .filter(|hl| range.intersect(hl.range).is_some())
+                .collect();
+            assert_eq!(highlight::highlight(&fx.db, file, Some(range)), expected);
+        }
+    }
+}
+
+#[test]
 fn semantic_highlight_distinguishes_symbols() {
     let fx = fixture(
         r#"
@@ -1255,6 +1350,198 @@ fn assist(fx: &Fixture, id: &str) -> Option<String> {
         .into_iter()
         .find(|a| a.id == id)?;
     Some(apply_change(fx, &found.change).remove(0).1)
+}
+
+/// 给 fixture 里的文件装上模块和源码根：包声明与目录的检查、移动文件都要用到。
+fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind)]) {
+    use base_db::{
+        salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
+        SourceRoot,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let source_roots: Vec<SourceRoot> = roots
+        .iter()
+        .map(|(path, kind)| SourceRoot {
+            path: PathBuf::from(path),
+            kind: *kind,
+        })
+        .collect();
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for file in &fx.files {
+        let dir = base_db::file_dir(&file.path);
+        let root = source_roots
+            .iter()
+            .filter(|root| {
+                let path = root.path.to_string_lossy().replace('\\', "/");
+                base_db::dir_is_within(&dir, path.trim_end_matches('/'))
+            })
+            .max_by_key(|root| root.path.components().count())
+            .map(|root| root.kind)
+            .unwrap_or(base_db::SourceRootKind::Main);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(0)),
+                    root,
+                },
+            },
+        );
+    }
+    let project = ProjectGraph {
+        modules: vec![ModuleData {
+            name: "app".to_owned(),
+            root: PathBuf::from("/app"),
+            source_roots,
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            transitive_dependencies: false,
+        }],
+        ..ProjectGraph::default()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+}
+
+#[test]
+fn assist_package_mismatch_changes_package_to_directory() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.b$0bb.demo;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "change_package").expect("应当提供改包声明的修复");
+    assert_eq!(text, "package com.example;\n\nclass Wrong {}\n");
+}
+
+/// 文件就在源码根下：目录对应的包是默认包，删掉多余的包声明。
+#[test]
+fn assist_package_mismatch_removes_package_in_source_root() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/Wrong.java
+package com.b$0bb.demo;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "change_package").expect("应当提供删除包声明的修复");
+    assert_eq!(text, "class Wrong {}\n");
+}
+
+#[test]
+fn assist_package_mismatch_moves_file_to_declared_package() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/x/y/Wrong.java
+package a.$0b;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let (_, file_id, offset) = fx.position();
+    let assists = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        },
+    );
+    let found = assists
+        .iter()
+        .find(|a| a.id == "move_to_package")
+        .expect("应当提供移动文件的修复");
+    assert!(found.change.edits.is_empty(), "{:?}", found.change);
+    assert_eq!(
+        found.change.file_renames,
+        [(file_id, "../../a/b/Wrong.java".to_owned())]
+    );
+
+    // 只在包声明的诊断范围上提供
+    let class_offset = fx.file().source.text(&fx.db).find("class").unwrap() as u32;
+    let elsewhere = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(class_offset.into()),
+        },
+    );
+    assert!(
+        !elsewhere.iter().any(|a| a.id == "move_to_package"),
+        "{elsewhere:?}"
+    );
+}
+
+/// 目标目录里已经有同名文件时不提供移动，免得覆盖。
+#[test]
+fn assist_package_mismatch_move_is_absent_when_target_exists() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/x/y/Wrong.java
+package a.$0b;
+
+class Wrong {}
+//- /app/src/main/java/a/b/Wrong.java
+package a.b;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let (_, file_id, offset) = fx.position();
+    let assists = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        },
+    );
+    assert!(
+        !assists.iter().any(|a| a.id == "move_to_package"),
+        "{assists:?}"
+    );
+}
+
+#[test]
+fn assist_add_package_declaration_from_directory() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/com/example/Wrong.java
+$0class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "add_package").expect("应当提供添加包声明的修复");
+    assert_eq!(text, "package com.example;\n\nclass Wrong {}\n");
 }
 
 #[test]
@@ -3587,6 +3874,43 @@ import lombok.*;
     }
 }
 
+/// `@FieldNameConstants.Include` 的静态字段也生成 `Fields` 常量，常量解析回字段声明。
+#[test]
+fn goto_definition_of_lombok_field_name_constants() {
+    let fx = fixture(
+        r#"
+//- /lombok/experimental/FieldNameConstants.java
+package lombok.experimental;
+public @interface FieldNameConstants {
+    boolean onlyExplicitlyIncluded() default false;
+    @interface Include {}
+    @interface Exclude {}
+}
+//- /app/Config.java
+package app;
+import lombok.experimental.FieldNameConstants;
+@FieldNameConstants
+public class Config {
+    @FieldNameConstants.Include
+    static String staticKey;
+    @FieldNameConstants.Include
+    String instance;
+}
+//- /app/Main.java
+package app;
+class Main {
+    String run() {
+        return Config.Fields.staticK$0ey + Config.Fields.instance;
+    }
+}
+"#,
+    );
+    let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+    let nav = &result.info[0];
+    assert_eq!(nav.kind, SymbolKind::Field);
+    assert_eq!(slice(&fx, &nav.file, nav.focus_range), "staticKey");
+}
+
 /// 光标处调用跳到的方法 / 构造器声明的开头。
 fn constructor_target(text: &str) -> String {
     let fx = fixture(text);
@@ -4477,4 +4801,380 @@ fn references_to_varargs_overload_include_method_reference() {
         vec!["One one = this::f;"]
     );
     assert!(reference_lines(&fx, "f(Integer", false).is_empty());
+}
+
+/// #595：class 文件字段只有带 `ConstantValue` 属性时才是常量；`static final int X = 初始化方法()`
+/// 不能当 switch 标签或注解值。字段来自 jar，注解类型和用法来自源码。
+#[test]
+fn binary_fields_without_constant_value_are_not_constant_expressions() {
+    use std::{path::Path, sync::Arc};
+
+    use classfile::{access, ClassContainer, ClassPath};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    struct Memory {
+        classes: Vec<(String, Vec<u8>)>,
+    }
+
+    impl ClassContainer for Memory {
+        fn display_name(&self) -> String {
+            "memory".into()
+        }
+        fn path(&self) -> &Path {
+            Path::new("/nonexistent/memory.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            self.classes.iter().map(|(name, _)| name.clone()).collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            self.classes
+                .iter()
+                .find(|(name, _)| name == binary_name)
+                .map(|(_, bytes)| bytes.clone())
+        }
+    }
+
+    fn utf8(out: &mut Vec<u8>, text: &str) {
+        out.push(1);
+        out.extend((text.len() as u16).to_be_bytes());
+        out.extend(text.as_bytes());
+    }
+
+    // `api/Consts`：三个没有 `ConstantValue` 的 final 字段，和一个带 `ConstantValue` 的 int。
+    let mut class = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    class.extend(14u16.to_be_bytes());
+    utf8(&mut class, "api/Consts"); // 1
+    class.extend([7, 0, 1]); // 2
+    utf8(&mut class, "java/lang/Object"); // 3
+    class.extend([7, 0, 3]); // 4
+    utf8(&mut class, "NOT_INT"); // 5
+    utf8(&mut class, "I"); // 6
+    utf8(&mut class, "NOT_STR"); // 7
+    utf8(&mut class, "Ljava/lang/String;"); // 8
+    utf8(&mut class, "BOXED"); // 9
+    utf8(&mut class, "Ljava/lang/Integer;"); // 10
+    utf8(&mut class, "GOOD"); // 11
+    utf8(&mut class, "ConstantValue"); // 12
+    class.push(3); // 13: Integer 3
+    class.extend(3i32.to_be_bytes());
+    class.extend(access::PUBLIC.to_be_bytes());
+    class.extend(2u16.to_be_bytes());
+    class.extend(4u16.to_be_bytes());
+    class.extend(0u16.to_be_bytes()); // interfaces
+    class.extend(4u16.to_be_bytes()); // fields
+    let fields = [
+        (5u16, 6u16, false),
+        (7, 8, false),
+        (9, 10, false),
+        (11, 6, true),
+    ];
+    for (name, descriptor, has_constant) in fields {
+        class.extend((access::PUBLIC | access::STATIC | access::FINAL).to_be_bytes());
+        class.extend(name.to_be_bytes());
+        class.extend(descriptor.to_be_bytes());
+        if has_constant {
+            class.extend(1u16.to_be_bytes()); // attributes_count
+            class.extend(12u16.to_be_bytes()); // ConstantValue
+            class.extend(2u32.to_be_bytes());
+            class.extend(13u16.to_be_bytes());
+        } else {
+            class.extend(0u16.to_be_bytes());
+        }
+    }
+    class.extend(0u16.to_be_bytes()); // methods
+    class.extend(0u16.to_be_bytes()); // class attributes
+
+    let source = r#"
+//- /app/IntAnno.java
+package app;
+@interface IntAnno { int value(); }
+//- /app/CaseInt.java
+package app;
+import api.Consts;
+class CaseInt {
+    static String f(int x) {
+        return switch (x) { case Consts.NOT_INT -> "x"; default -> "o"; };
+    }
+}
+//- /app/CaseStr.java
+package app;
+import api.Consts;
+class CaseStr {
+    static String f(String x) {
+        return switch (x) { case Consts.NOT_STR -> "x"; default -> "o"; };
+    }
+}
+//- /app/CaseBoxed.java
+package app;
+import api.Consts;
+class CaseBoxed {
+    static String f(int x) {
+        return switch (x) { case Consts.BOXED -> "x"; default -> "o"; };
+    }
+}
+//- /app/AnnoValue.java
+package app;
+import api.Consts;
+@IntAnno(Consts.NOT_INT) class AnnoValue { }
+//- /app/OkUse.java
+package app;
+import api.Consts;
+@IntAnno(Consts.GOOD)
+class OkUse {
+    static String f(int x) {
+        return switch (x) { case Consts.GOOD -> "x"; default -> "o"; };
+    }
+}
+"#;
+    let fixture_text = format!("{source}{}", test_fixture::MINICORE);
+    let kind = FileKind::Workspace {
+        module: None,
+        root: base_db::SourceRootKind::Main,
+    };
+    let mut files = Vec::new();
+    let mut ids = std::collections::HashMap::new();
+    for (idx, (path, content)) in test_fixture::split_fixture(&fixture_text)
+        .into_iter()
+        .enumerate()
+    {
+        ids.insert(path.clone(), FileId(idx as u32));
+        files.push((
+            FileId(idx as u32),
+            Some(FileChange::at_path(
+                &path,
+                Arc::from(content.as_str()),
+                kind,
+            )),
+        ));
+    }
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        class_path: Some(Arc::new(ClassPath::build(vec![Arc::new(Memory {
+            classes: vec![("api/Consts".to_owned(), class)],
+        })]))),
+        ..Change::default()
+    });
+    let analysis = host.analysis();
+    let diags = |path: &str| {
+        let file = ids[path];
+        let text = analysis.file_text(file).unwrap().unwrap();
+        analysis
+            .diagnostics(file, &DiagnosticsConfig::default())
+            .unwrap()
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    ide_diagnostics::DiagnosticCode::NonConstantCaseLabel
+                        | ide_diagnostics::DiagnosticCode::InvalidAnnotation
+                )
+            })
+            .map(|d| text[usize::from(d.range.start())..usize::from(d.range.end())].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(diags("/app/CaseInt.java"), ["Consts.NOT_INT"]);
+    assert_eq!(diags("/app/CaseStr.java"), ["Consts.NOT_STR"]);
+    assert_eq!(diags("/app/CaseBoxed.java"), ["Consts.BOXED"]);
+    assert_eq!(diags("/app/AnnoValue.java"), ["Consts.NOT_INT"]);
+    assert!(diags("/app/OkUse.java").is_empty());
+}
+
+/// #593：class 文件的构造器访问级别也要参与重载决议和诊断；包私有类型作为接收者时，
+/// 选它声明的成员或继承来的 `Object` 方法都不能通过。同包使用和 public 重载仍然合法。
+#[test]
+fn binary_constructors_and_hidden_receiver_types_are_checked() {
+    use std::{path::Path, sync::Arc};
+
+    use classfile::{access, ClassContainer, ClassPath};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    struct Memory {
+        classes: Vec<(String, Vec<u8>)>,
+    }
+
+    impl ClassContainer for Memory {
+        fn display_name(&self) -> String {
+            "memory".into()
+        }
+        fn path(&self) -> &Path {
+            Path::new("/nonexistent/access.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            self.classes.iter().map(|(name, _)| name.clone()).collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            self.classes
+                .iter()
+                .find(|(name, _)| name == binary_name)
+                .map(|(_, bytes)| bytes.clone())
+        }
+    }
+
+    fn utf8(out: &mut Vec<u8>, text: &str) {
+        out.push(1);
+        out.extend((text.len() as u16).to_be_bytes());
+        out.extend(text.as_bytes());
+    }
+
+    /// 只有类头和若干方法的 class 文件；方法没有 `Code` 属性，分析用不到字节码。
+    fn class(
+        name: &str,
+        super_name: &str,
+        class_access: u16,
+        methods: &[(u16, &str, &str)],
+    ) -> Vec<u8> {
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        out.extend((5 + 2 * methods.len() as u16).to_be_bytes());
+        utf8(&mut out, name); // 1
+        out.extend([7, 0, 1]); // 2
+        utf8(&mut out, super_name); // 3
+        out.extend([7, 0, 3]); // 4
+        for (_, method_name, descriptor) in methods {
+            utf8(&mut out, method_name);
+            utf8(&mut out, descriptor);
+        }
+        out.extend(class_access.to_be_bytes());
+        out.extend(2u16.to_be_bytes());
+        out.extend(4u16.to_be_bytes());
+        out.extend(0u16.to_be_bytes()); // interfaces
+        out.extend(0u16.to_be_bytes()); // fields
+        out.extend((methods.len() as u16).to_be_bytes());
+        for (idx, (method_access, _, _)) in methods.iter().enumerate() {
+            out.extend(method_access.to_be_bytes());
+            out.extend((5 + 2 * idx as u16).to_be_bytes());
+            out.extend((6 + 2 * idx as u16).to_be_bytes());
+            out.extend(0u16.to_be_bytes()); // method attributes
+        }
+        out.extend(0u16.to_be_bytes()); // class attributes
+        out
+    }
+
+    let classes = vec![
+        (
+            "api/P".to_owned(),
+            class(
+                "api/P",
+                "java/lang/Object",
+                access::PUBLIC,
+                &[
+                    (0, "<init>", "(I)V"),
+                    (access::PUBLIC, "<init>", "(Ljava/lang/String;)V"),
+                ],
+            ),
+        ),
+        (
+            "api/Base".to_owned(),
+            class(
+                "api/Base",
+                "java/lang/Object",
+                access::PUBLIC | access::ABSTRACT,
+                &[(0, "<init>", "(I)V")],
+            ),
+        ),
+        (
+            "api/Hidden".to_owned(),
+            class(
+                "api/Hidden",
+                "java/lang/Object",
+                0,
+                &[(access::PUBLIC, "h", "()Ljava/lang/String;")],
+            ),
+        ),
+        (
+            "api/Factory".to_owned(),
+            class(
+                "api/Factory",
+                "java/lang/Object",
+                access::PUBLIC,
+                &[(access::PUBLIC | access::STATIC, "make", "()Lapi/Hidden;")],
+            ),
+        ),
+    ];
+
+    let source = r#"
+//- /app/UseNew.java
+package app;
+import api.P;
+class UseNew {
+    void bad() { P p = new P(1); }
+    void ok() { P p = new P("s"); }
+}
+//- /app/Sub.java
+package app;
+import api.Base;
+class Sub extends Base {
+    Sub() { super(1); }
+}
+//- /app/UseDeclared.java
+package app;
+import api.Factory;
+class UseDeclared {
+    String bad() { return Factory.make().h(); }
+}
+//- /app/UseObject.java
+package app;
+import api.Factory;
+class UseObject {
+    String bad() { return Factory.make().toString(); }
+}
+//- /api/SamePackage.java
+package api;
+class SamePackage {
+    void ok() {
+        P p = new P(1);
+        Factory.make().h();
+    }
+}
+"#;
+    let fixture_text = format!("{source}{}", test_fixture::MINICORE);
+    let kind = FileKind::Workspace {
+        module: None,
+        root: base_db::SourceRootKind::Main,
+    };
+    let mut files = Vec::new();
+    let mut ids = std::collections::HashMap::new();
+    for (idx, (path, content)) in test_fixture::split_fixture(&fixture_text)
+        .into_iter()
+        .enumerate()
+    {
+        ids.insert(path.clone(), FileId(idx as u32));
+        files.push((
+            FileId(idx as u32),
+            Some(FileChange::at_path(
+                &path,
+                Arc::from(content.as_str()),
+                kind,
+            )),
+        ));
+    }
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        class_path: Some(Arc::new(ClassPath::build(vec![Arc::new(Memory {
+            classes,
+        })]))),
+        ..Change::default()
+    });
+    let analysis = host.analysis();
+    let inaccessible = |path: &str| -> Vec<String> {
+        let file = ids[path];
+        let text = analysis.file_text(file).unwrap().unwrap();
+        analysis
+            .diagnostics(file, &DiagnosticsConfig::default())
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.code == ide_diagnostics::DiagnosticCode::InaccessibleMember)
+            .map(|d| text[usize::from(d.range.start())..usize::from(d.range.end())].to_owned())
+            .collect()
+    };
+    assert_eq!(inaccessible("/app/UseNew.java"), ["P"]);
+    assert_eq!(inaccessible("/app/Sub.java"), ["super"]);
+    assert_eq!(inaccessible("/app/UseDeclared.java"), ["h"]);
+    assert_eq!(inaccessible("/app/UseObject.java"), ["toString"]);
+    assert!(inaccessible("/api/SamePackage.java").is_empty());
 }

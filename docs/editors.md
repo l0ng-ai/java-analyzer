@@ -666,6 +666,137 @@ does not identify an advice method name in the open file, the response is empty.
 The request has the same import, cancellation and content modification behavior as
 `springAopMarkers`.
 
+### `java-analyzer/springEventMarkers`
+
+Return Spring event markers for an open Java file. A `publishEvent` call points to the
+listeners of its event with `toListener`, and a listener points to the places that publish
+its event with `toPublisher`. Both directions use the same matching rules.
+
+```jsonc
+// Parameters
+{ "textDocument": { "uri": "file:///.../OrderService.java" } }
+// Result
+{
+  "markers": [
+    {
+      "range": { "start": { "line": 12, "character": 18 }, "end": { "line": 12, "character": 30 } },
+      "name": "publishEvent",
+      "direction": "toListener",        // or "toPublisher"
+      "targets": [
+        {
+          "location": {
+            "uri": "file:///.../OrderMail.java",
+            "range": { "start": { "line": 8, "character": 9 }, "end": { "line": 8, "character": 17 } }
+          },
+          "label": "OrderMail.onPlaced"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `range` covers `publishEvent`, or the listener's method or class name. Target ranges cover
+  the corresponding names. Positions use the negotiated encoding. Markers sort by range and
+  direction, targets by URI and range. A marker always has targets. When there are no
+  matches, the server omits the marker.
+- A publisher is a call to `ApplicationEventPublisher.publishEvent` on that type or a subtype
+  such as `ApplicationContext`, or a method reference to it. The event type is the static
+  type of the argument. A listener method's return value is published too, as Spring does:
+  arrays and collections by element, `CompletionStage` and reactive publishers by result.
+  Such a method has a marker in both directions. `@Async` listeners publish only the result of
+  a future. Calls on a Mockito call such as `verify(publisher)` are not publishers.
+- A listener is a method annotated with `@EventListener` or `@TransactionalEventListener`,
+  directly or through a composed annotation (`@AliasFor` included), a class that implements
+  `ApplicationListener<E>`, or a `@Bean` method that returns `ApplicationListener<E>`. The
+  annotation's `classes` or `value` takes precedence over the method parameter. A class that
+  inherits `onApplicationEvent` from a generic superclass is marked on its name.
+- A listener matches when the event type is assignable to the type it listens for. The type
+  arguments of the event count only if Spring can see them at run time: its class implements
+  `ResolvableTypeProvider`, or its static type is an interface or an abstract class. An object that is not an `ApplicationEvent` also matches as
+  `PayloadApplicationEvent<T>`.
+- Types that cannot be resolved match nothing. Raw `ApplicationListener`,
+  `SmartApplicationListener` and `GenericApplicationListener` decide at run time and have no
+  markers. Listeners passed to `addApplicationListener` or `addListeners` as lambdas are
+  outside this analysis, as are library classes and Kotlin.
+- Both files must belong to modules that some module depends on together, and publishers in
+  main sources don't point to listeners in test sources. `condition`, profiles and whether
+  the listener's class is registered as a bean are not considered.
+- Requests wait for project import and support `$/cancelRequest`. A workspace change
+  that interrupts a request produces `ContentModified`.
+
+For refreshes, declare `"java-analyzer/springEventMarkersChanged": true` in the client's
+`initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springEventMarkersChanged` with an empty object after Java or build-file
+changes or project import. Updates within about 300 milliseconds are batched into one
+notification.
+
+### `java-analyzer/springConfigAssociations`
+
+Return the Spring configuration associations of one open file in both directions. A
+configuration file (`application*.properties` / `.yml`) returns `keys`: each key with
+the `@ConfigurationProperties` member or metadata that declares it and the Java code
+that reads it. A Java file returns `uses`: each `@Value`, `Environment` lookup or
+`@ConditionalOnProperty` name with the configuration files that define it.
+
+```jsonc
+// Parameters
+{ "textDocument": { "uri": "file:///.../application.properties" } }
+// Result for a configuration file
+{
+  "keys": [
+    {
+      "key": "server.port",
+      "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 11 } },
+      "value": "8080",
+      "profile": null,
+      "metadata": { "type": "java.lang.Integer", "default": "8080", "description": "Server HTTP port.", "deprecated": false },
+      "declarations": [
+        {
+          "location": { "uri": "file:///.../ServerProperties.java", "range": { /* name range */ } },
+          "kind": "configurationProperties",   // or "metadata"
+          "label": "ServerProperties.port"
+        }
+      ],
+      "uses": [
+        {
+          "location": { "uri": "file:///.../SmsService.java", "range": { /* key range */ } },
+          "kind": "value",                     // "value" | "environment" | "conditionalOnProperty"
+          "label": "SmsService.apiKey"
+        }
+      ]
+    }
+  ],
+  "uses": [],
+  "complete": true
+}
+```
+
+- Keys use Spring's relaxed binding: `app.max-size`, `app.maxSize` and
+  `APP_MAX_SIZE` are the same key. A placeholder default (`${app.port:8080}`) is not
+  part of the key. `profile` is the `dev` of `application-dev.yml`; the default file
+  has `null`.
+- `metadata` is `null` for keys no metadata or `@ConfigurationProperties` class
+  describes. `declarations` entries without a `location` come from
+  `spring-configuration-metadata.json` only.
+- For a Java file the shape is `uses`: `key`, `range`, `kind`, `metadata`, the
+  binding `declarations`, and `definitions` (configuration files that set the key,
+  with `value` and `profile`). The arrays that do not apply are empty.
+- `complete` is `false` when the answer depends on dependency metadata or library
+  sources that are not attached. Workspace sources are always complete.
+- Results are in document order. Targets are deduplicated by location and sorted by
+  URI and range. Requests wait for project import, support `$/cancelRequest` and
+  produce `ContentModified` when a workspace change interrupts them.
+- There is no warmup request: after project import the server loads the Spring
+  metadata in the background when the workspace has Spring configuration, so the
+  first request finds warm caches.
+
+To refresh visible files after a Java, build or configuration file edit or after
+project import, declare `"java-analyzer/springConfigAssociationsChanged": true` in the
+client's `initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springConfigAssociationsChanged` with an empty object. Updates within
+about 300 milliseconds are batched into one notification.
+
 ### `java-analyzer/extractInterfaceInfo` and `java-analyzer/extractInterface`
 
 Clients with refactoring dialogs can use these requests to inspect candidates and compute

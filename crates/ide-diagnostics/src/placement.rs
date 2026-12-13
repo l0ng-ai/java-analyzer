@@ -58,8 +58,9 @@ pub(crate) fn placement_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                     .parent()
                     .filter(|p| p.kind() == SyntaxKind::CLASS_BODY)
                     .and_then(|p| p.parent());
-                // 记录里的实例初始化块 javac 报的是另一条
-                if owner.is_some_and(|o| {
+                let is_static = ast::InitializerBlock::cast(node.clone())
+                    .is_some_and(|block| block.is_static());
+                if owner.as_ref().is_some_and(|o| {
                     matches!(
                         o.kind(),
                         SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
@@ -73,6 +74,20 @@ pub(crate) fn placement_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                             "initializers not allowed in interfaces"
                         ),
                     );
+                } else if !is_static
+                    && owner
+                        .as_ref()
+                        .is_some_and(|o| o.kind() == SyntaxKind::RECORD_DECL)
+                {
+                    // 记录里只能有静态初始化块；实例初始化块会在每个构造器之前执行。
+                    push(
+                        range,
+                        DiagnosticCode::NotAllowedHere,
+                        base_db::tr!(
+                            "记录里不能有实例初始化块",
+                            "instance initializers not allowed in records"
+                        ),
+                    );
                 }
             }
             SyntaxKind::ARRAY_CREATION_EXPR => {
@@ -81,6 +96,15 @@ pub(crate) fn placement_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                     .filter(|n| n.kind() == SyntaxKind::DIM_EXPR)
                     .collect();
                 let sized = dims.iter().any(|d| d.children().next().is_some());
+                // 带长度的维度必须都在前面：`new int[][2]` 里第一个维度没有长度
+                let mut seen_unsized = false;
+                let sized_after_unsized = dims.iter().any(|d| {
+                    let dim_sized = d.children().next().is_some();
+                    if !dim_sized {
+                        seen_unsized = true;
+                    }
+                    dim_sized && seen_unsized
+                });
                 let initialized = node
                     .children()
                     .any(|n| n.kind() == SyntaxKind::ARRAY_INITIALIZER);
@@ -90,6 +114,15 @@ pub(crate) fn placement_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                         range,
                         DiagnosticCode::InvalidArrayCreation,
                         base_db::tr!("缺少数组维度", "array dimension missing"),
+                    );
+                } else if !initialized && sized_after_unsized {
+                    push(
+                        range,
+                        DiagnosticCode::InvalidArrayCreation,
+                        base_db::tr!(
+                            "数组维度长度必须写在初始化器里或按顺序给出",
+                            "array dimension missing"
+                        ),
                     );
                 } else if initialized && sized {
                     push(
