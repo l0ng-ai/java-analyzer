@@ -255,6 +255,7 @@ impl decompiler::ClassEnv for StubEnv<'_> {
 struct BodyDecompiler<'a> {
     env: StubEnv<'a>,
     names: decompiler::NameTable,
+    locations: Option<Vec<(usize, classfile::debug_map::DebugLocation)>>,
 }
 
 /// 一个类的反编译器，以及签名模型里第 i 个方法对应的 class 文件方法下标。
@@ -403,13 +404,47 @@ fn render_class(
                         _ => format!("arg{i}"),
                     })
                     .collect();
-                Some(cb.decompiler.method_body(
-                    cb.methods[idx],
-                    Some(&declared),
-                    &mut b.names,
-                    &b.env,
-                    indent + 1,
-                ))
+                let method_index = cb.methods[idx];
+                if let Some(locations) = &mut b.locations {
+                    let method = cb.decompiler.method(method_index);
+                    Some(
+                        cb.decompiler
+                            .mapped_method_body(
+                                method_index,
+                                Some(&declared),
+                                &mut b.names,
+                                &b.env,
+                                indent + 1,
+                            )
+                            .map(|body| {
+                                if let Some(code) = &method.code {
+                                    let hash = classfile::debug_map::fingerprint(&code.bytecode);
+                                    for location in body.locations {
+                                        locations.push((
+                                            out.len() + 1 + location.text_offset,
+                                            classfile::debug_map::DebugLocation {
+                                                line: 0,
+                                                class: data.binary_name.replace('/', "."),
+                                                method: method.name.clone(),
+                                                descriptor: method.descriptor.clone(),
+                                                code_index: location.code_index,
+                                                code_hash: hash.clone(),
+                                            },
+                                        ));
+                                    }
+                                }
+                                body.text
+                            }),
+                    )
+                } else {
+                    Some(cb.decompiler.method_body(
+                        method_index,
+                        Some(&declared),
+                        &mut b.names,
+                        &b.env,
+                        indent + 1,
+                    ))
+                }
             }
             _ => None,
         };
@@ -469,6 +504,16 @@ pub(crate) fn class_stub(
     container: Option<u32>,
     decompile: bool,
 ) -> Option<String> {
+    render_class_stub(db, binary_name, container, decompile, false).map(|(text, _)| text)
+}
+
+pub(crate) fn render_class_stub(
+    db: &dyn Db,
+    binary_name: &str,
+    container: Option<u32>,
+    decompile: bool,
+    track_locations: bool,
+) -> Option<(String, Vec<classfile::debug_map::DebugLocation>)> {
     let outermost = outermost_name(binary_name);
     let class = container
         .and_then(|c| {
@@ -501,6 +546,7 @@ pub(crate) fn class_stub(
                 container,
             },
             names,
+            locations: track_locations.then(Vec::new),
         }
     });
     render_class(db, class, 0, &mut body, bodies.as_mut());
@@ -530,8 +576,27 @@ pub(crate) fn class_stub(
     if !imports.is_empty() {
         out.push('\n');
     }
+    let locations = bodies
+        .and_then(|b| b.locations)
+        .map(|locations| {
+            let mut line = 1 + out.bytes().filter(|&c| c == b'\n').count() as u32;
+            let mut previous = 0;
+            locations
+                .into_iter()
+                .map(|(offset, mut location)| {
+                    line += body.as_bytes()[previous..offset]
+                        .iter()
+                        .filter(|&&c| c == b'\n')
+                        .count() as u32;
+                    previous = offset;
+                    location.line = line;
+                    location
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     out.push_str(&body);
-    Some(out)
+    Some((out, locations))
 }
 
 /// 在一份源码文本里找到 `binary_name` 这个类（及其成员）的声明位置。

@@ -43,6 +43,18 @@ use crate::{
     render::{Printer, Scope},
 };
 
+pub struct MappedMethodBody {
+    pub text: String,
+    pub locations: Vec<StatementLocation>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StatementLocation {
+    /// UTF-8 byte offset of the beginning of the rendered statement line.
+    pub text_offset: usize,
+    pub code_index: u16,
+}
+
 /// 反编译失败的原因（只用于日志和统计）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fail(pub &'static str);
@@ -102,13 +114,21 @@ pub(crate) struct MethodAst {
     pub body: Vec<Stmt>,
     /// 按描述符顺序的形参
     pub params: Vec<VarId>,
+    locations: Vec<(Stmt, u16)>,
 }
 
 /// 一个方法的完整流程（到声明变量为止，不起名）。
 pub(crate) fn decompile_body(cx: &mut MethodCx<'_>) -> Result<MethodAst, Fail> {
+    decompile_body_with_locations(cx, false)
+}
+
+fn decompile_body_with_locations(
+    cx: &mut MethodCx<'_>,
+    track_locations: bool,
+) -> Result<MethodAst, Fail> {
     let method = cx.method;
     let code = method.code.as_ref().ok_or(Fail("没有方法体"))?;
-    let translated = translate::Translator::new(cx, code)?.run()?;
+    let translated = translate::Translator::new(cx, code)?.run(track_locations)?;
     let mut cfg = translated.cfg;
     let params = translated.params;
     // 形参类型：泛型签名优先
@@ -134,7 +154,11 @@ pub(crate) fn decompile_body(cx: &mut MethodCx<'_>) -> Result<MethodAst, Fail> {
     };
     let synthetic: Vec<VarId> = params.iter().take(cx.synthetic_params).copied().collect();
     transform::run(&mut body, cx, &synthetic)?;
-    Ok(MethodAst { body, params })
+    Ok(MethodAst {
+        body,
+        params,
+        locations: translated.locations,
+    })
 }
 
 /// 形参的名字：给定的源码名字（对齐到末尾）、MethodParameters、LocalVariableTable，都没有时 `argN`。
@@ -247,6 +271,31 @@ impl ClassDecompiler {
         env: &dyn ClassEnv,
         indent: usize,
     ) -> Result<String, Fail> {
+        self.render_method_body(idx, declared_names, names, env, indent, false)
+            .map(|body| body.text)
+    }
+
+    /// The offsets refer to the formatting of the returned method body.
+    pub fn mapped_method_body(
+        &self,
+        idx: usize,
+        declared_names: Option<&[String]>,
+        names: &mut NameTable,
+        env: &dyn ClassEnv,
+        indent: usize,
+    ) -> Result<MappedMethodBody, Fail> {
+        self.render_method_body(idx, declared_names, names, env, indent, true)
+    }
+
+    fn render_method_body(
+        &self,
+        idx: usize,
+        declared_names: Option<&[String]>,
+        names: &mut NameTable,
+        env: &dyn ClassEnv,
+        indent: usize,
+        track_locations: bool,
+    ) -> Result<MappedMethodBody, Fail> {
         let method = self.class.methods.get(idx).ok_or(Fail("方法下标越界"))?;
         if method.code.is_none() {
             return Err(Fail("没有方法体"));
@@ -268,18 +317,20 @@ impl ClassDecompiler {
                 raw_ctor: false,
                 synthetic_params: synthetic,
             };
-            decompile_body(&mut cx)?
+            decompile_body_with_locations(&mut cx, track_locations)?
         };
         name_params(&mut vars, &ast.params, method, declared_names);
         vars::name_all(&ast.body, &mut vars, &ast.params);
-        let text = {
-            let scope = Scope::new(&self.class, &vars, &[]);
-            let mut printer = Printer::new(names, env, scope);
-            printer.braced(&ast.body, indent);
-            printer.out
-        };
-        check_syntax(&text, method.name == "<init>")?;
-        Ok(text)
+        let scope = Scope::new(&self.class, &vars, &[]);
+        let mut printer = Printer::new(names, env, scope);
+        printer.track_method_locations(&ast.locations);
+        printer.braced(&ast.body, indent);
+        check_syntax(&printer.out, method.name == "<init>")?;
+        let locations = printer.take_method_locations();
+        Ok(MappedMethodBody {
+            text: printer.out,
+            locations,
+        })
     }
 
     /// 静态初始化块的方法体（`{ ... }`）。没有或者为空时返回 `None`。

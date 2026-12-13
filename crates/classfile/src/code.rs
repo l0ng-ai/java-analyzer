@@ -166,6 +166,8 @@ pub struct Code {
     pub exception_table: Vec<ExceptionEntry>,
     pub local_variables: Vec<LocalVariable>,
     pub local_variable_types: Vec<LocalVariable>,
+    /// Bytecode start offsets and original source lines from LineNumberTable.
+    pub line_numbers: Vec<(u16, u16)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -477,6 +479,11 @@ fn read_code(pool: &ConstantPool, r: &mut Reader<'_>) -> Result<Code> {
                     code.local_variables.extend(vars);
                 }
             }
+            "LineNumberTable" => {
+                if let Ok(lines) = read_line_numbers(&mut body) {
+                    code.line_numbers.extend(lines);
+                }
+            }
             "LocalVariableTypeTable" => {
                 if let Ok(vars) = read_local_variables(pool, &mut body) {
                     code.local_variable_types.extend(vars);
@@ -486,6 +493,13 @@ fn read_code(pool: &ConstantPool, r: &mut Reader<'_>) -> Result<Code> {
         }
     }
     Ok(code)
+}
+
+fn read_line_numbers(reader: &mut Reader<'_>) -> Result<Vec<(u16, u16)>> {
+    let count = reader.u16()?;
+    (0..count)
+        .map(|_| Ok((reader.u16()?, reader.u16()?)))
+        .collect()
 }
 
 /// 完整解析一个 class 文件，连同方法体。

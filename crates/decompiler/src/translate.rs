@@ -110,6 +110,7 @@ pub struct Translated {
     pub cfg: Cfg,
     /// 按描述符顺序的形参变量
     pub params: Vec<VarId>,
+    pub locations: Vec<(Stmt, u16)>,
 }
 
 /// 翻译过程中 `Expr::Var` 里放的是"出现"的编号，带这个标志位，和最终的变量编号
@@ -1108,9 +1109,21 @@ impl<'c, 'a> Translator<'c, 'a> {
     }
 
     /// 翻译整个方法。
-    pub fn run(mut self) -> Result<Translated, Fail> {
+    pub fn run(mut self, track_locations: bool) -> Result<Translated, Fail> {
         let code = self.code;
         let code_len = code.bytecode.len();
+        let mut line_entries = if track_locations {
+            code.line_numbers.clone()
+        } else {
+            Vec::new()
+        };
+        line_entries.sort_unstable();
+        let line_start = |pc: u32| {
+            line_entries[..line_entries.partition_point(|&(start, _)| u32::from(start) <= pc)]
+                .last()
+                .map(|&(start, _)| start)
+        };
+        let mut candidates = Vec::new();
         let mut pc_index = vec![u32::MAX; code_len + 1];
         for (i, insn) in self.insns.iter().enumerate() {
             pc_index[insn.pc as usize] = i as u32;
@@ -1258,7 +1271,18 @@ impl<'c, 'a> Translator<'c, 'a> {
             let end = starts.get(b + 1).copied().unwrap_or(n_insns);
             let mut term = None;
             for insn in &insns[first..end] {
-                if let Some(t) = self.step(insn, &block_of)? {
+                let before = self.stmts.len();
+                let step = self.step(insn, &block_of)?;
+                if let Some(offset) = line_start(insn.pc)
+                    .filter(|&pc| u32::from(pc) >= insns[first].pc && valid(u32::from(pc)))
+                {
+                    candidates
+                        .extend((before..self.stmts.len()).map(|index| (offset, b, Some(index))));
+                    if matches!(step, Some(Term::Return(_) | Term::Throw(_))) {
+                        candidates.push((offset, b, None));
+                    }
+                }
+                if let Some(t) = step {
                     term = Some(t);
                     break;
                 }
@@ -1438,6 +1462,28 @@ impl<'c, 'a> Translator<'c, 'a> {
             .map(|o| var_of[(*o & !OCC) as usize])
             .collect();
 
+        // Several statements can share a source line. Don't guess which one
+        // should bind to the beginning of the original line in that case.
+        candidates.sort_unstable_by_key(|&(pc, _, _)| pc);
+        let locations = candidates
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter_map(|group| {
+                let &[(pc, block, index)] = group else {
+                    return None;
+                };
+                let block = &blocks[block];
+                let stmt = match index {
+                    Some(index) => block.stmts[index].clone(),
+                    None => match &block.term {
+                        Term::Return(expr) => Stmt::Return(expr.clone()),
+                        Term::Throw(expr) => Stmt::Throw(expr.clone()),
+                        _ => return None,
+                    },
+                };
+                Some((stmt, pc))
+            })
+            .collect();
+
         // catch 变量
         let mut catch_vars = FxHashMap::default();
         for (&h, ty) in &handler_types {
@@ -1490,6 +1536,7 @@ impl<'c, 'a> Translator<'c, 'a> {
                 catch_vars,
             },
             params,
+            locations,
         })
     }
 

@@ -124,6 +124,54 @@ fn check(text: &str, needles: &[&str]) {
     }
 }
 
+#[test]
+fn maps_unambiguous_rendered_statements_to_bytecode() {
+    let Some(classes) = compile(
+        "Mapped.java",
+        "class Mapped {\n    int run(int n) {\n        int value = Math.abs(n);\n        System.out.println(value); System.out.println(n);\n        return value;\n    }\n}\n",
+        true,
+    ) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let decompiler = crate::ClassDecompiler::new(&env.classes["Mapped"]).unwrap();
+    let method_id = decompiler
+        .source_methods()
+        .into_iter()
+        .find(|&i| decompiler.method(i).name == "run")
+        .unwrap();
+    let code = decompiler.method(method_id).code.as_ref().unwrap();
+    let body = decompiler
+        .mapped_method_body(method_id, None, &mut crate::NameTable::new(""), &env, 1)
+        .unwrap();
+
+    for (source_line, snippet) in [(3, "Math.abs"), (5, "return value")] {
+        let code_index = code
+            .line_numbers
+            .iter()
+            .find(|&&(_, line)| line == source_line)
+            .unwrap()
+            .0;
+        let location = body
+            .locations
+            .iter()
+            .find(|location| location.code_index == code_index)
+            .unwrap();
+        assert!(body.text[location.text_offset..]
+            .lines()
+            .next()
+            .unwrap()
+            .contains(snippet));
+    }
+    assert!(body.locations.iter().all(|location| {
+        !body.text[location.text_offset..]
+            .lines()
+            .next()
+            .unwrap()
+            .contains("println")
+    }));
+}
+
 const LOOPS: &str = r#"
 import java.util.List;
 

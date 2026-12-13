@@ -395,6 +395,7 @@ impl Session {
             .unwrap_or(false);
         Ok(json!({
             "supportsConfigurationDoneRequest": true,
+            "supportsJavaDecompiledBreakpoints": true,
             "supportsConditionalBreakpoints": true,
             "supportsHitConditionalBreakpoints": true,
             "supportsLogPoints": true,
@@ -1282,18 +1283,23 @@ impl Session {
                 .unwrap_or_else(|_| "?".to_owned());
             let method = vm.method(location.class, location.method).ok().flatten();
             let method_name = method.as_ref().map_or("?", |m| m.name.as_str());
-            let line = vm
-                .line_table(location.class, location.method)
-                .ok()
-                .and_then(|table| table.line_of(location.index))
-                .unwrap_or(0);
+            let mapped = self.mapped_breakpoint_source(location);
+            let line = mapped.as_ref().map(|(_, line)| *line).unwrap_or_else(|| {
+                vm.line_table(location.class, location.method)
+                    .ok()
+                    .and_then(|table| table.line_of(location.index))
+                    .unwrap_or(0)
+            });
             let mut entry = json!({
                 "id": id,
                 "name": format!("{}.{method_name}", simple_name(&class_name)),
                 "line": if line > 0 { self.line_to_client(line) } else { 0 },
                 "column": column,
             });
-            match self.source_of_class(&vm, location.class) {
+            match mapped
+                .map(|(source, _)| source)
+                .or_else(|| self.source_of_class(&vm, location.class))
+            {
                 Some(source) => entry["source"] = source,
                 None => entry["presentationHint"] = json!("subtle"),
             }

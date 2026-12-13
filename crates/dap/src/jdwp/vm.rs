@@ -40,6 +40,7 @@ mod cmd {
     pub const IT_INVOKE_METHOD: (u8, u8) = (5, 1);
     pub const M_LINE_TABLE: (u8, u8) = (6, 1);
     pub const M_VARIABLE_TABLE: (u8, u8) = (6, 2);
+    pub const M_BYTECODES: (u8, u8) = (6, 3);
     pub const OR_REFERENCE_TYPE: (u8, u8) = (9, 1);
     pub const OR_GET_VALUES: (u8, u8) = (9, 2);
     pub const OR_SET_VALUES: (u8, u8) = (9, 3);
@@ -1033,6 +1034,19 @@ impl Vm {
             current = sup;
         }
         Ok(chain)
+    }
+
+    pub fn bytecodes(&self, class: u64, method: u64) -> anyhow::Result<Vec<u8>> {
+        let mut w = self.writer();
+        w.ref_type(class).method(method);
+        let data = self.send(cmd::M_BYTECODES, w.finish())?;
+        let mut reader = Reader::new(&data, self.sizes);
+        let length = reader.count()?;
+        anyhow::ensure!(
+            data.len().checked_sub(4) == Some(length),
+            "Malformed Method.Bytecodes reply"
+        );
+        Ok(data[4..].to_vec())
     }
 
     pub fn line_table(&self, class: u64, method: u64) -> anyhow::Result<Rc<LineTable>> {

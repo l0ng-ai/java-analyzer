@@ -1074,6 +1074,14 @@ impl Analysis {
         self.with_db(|db| library::class_stub(db, binary_name, container, decompile))
     }
 
+    pub fn mapped_class_stub(
+        &self,
+        binary_name: &str,
+        container: Option<u32>,
+    ) -> Cancellable<Option<(String, Vec<classfile::debug_map::DebugLocation>)>> {
+        self.with_db(|db| library::render_class_stub(db, binary_name, container, true, true))
+    }
+
     /// 不在类路径上的 class 文件的桩代码（同 [`Analysis::class_stub`]）：`container` 接在类路径
     /// 最后，放进一个单独的数据库，工作区的数据库不受影响。
     pub fn class_stub_outside_class_path(
