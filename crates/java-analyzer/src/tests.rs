@@ -118,6 +118,7 @@ impl Client {
             "java-analyzer/springBeanMarkers",
             "java-analyzer/springAopMarkers",
             "java-analyzer/springAopAdvised",
+            "java-analyzer/springEventMarkers",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
@@ -1205,6 +1206,116 @@ fn code_actions_at(client: &mut Client, url: &Url, text: &str, needle: &str) -> 
     actions.as_array().cloned().unwrap_or_default()
 }
 
+/// 等到 `needle` 处出现标题包含 `title` 的代码操作（工程导入是异步的）。
+fn wait_for_code_action(
+    client: &mut Client,
+    url: &Url,
+    text: &str,
+    needle: &str,
+    title: &str,
+) -> Vec<Value> {
+    for () in polling() {
+        let actions = code_actions_at(client, url, text, needle);
+        if actions
+            .iter()
+            .any(|action| action["title"].as_str().is_some_and(|t| t.contains(title)))
+        {
+            return actions;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("代码操作 `{title}` 一直没有出现");
+}
+
+const PACKAGE_MISMATCH_CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
+const PACKAGE_MISMATCH: &str = "package a.b;\n\nclass Wrong {}\n";
+
+#[test]
+fn package_mismatch_code_actions() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", PACKAGE_MISMATCH_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/x/y/Wrong.java", PACKAGE_MISMATCH),
+    ]);
+    let caps = json!({
+        "workspace": {
+            "workspaceEdit": {
+                "documentChanges": true,
+                "resourceOperations": ["rename"],
+            },
+        },
+    });
+    let mut client = Client::start(&project.root, caps);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let url = project.url("src/x/y/Wrong.java");
+    client.open(&url, PACKAGE_MISMATCH);
+
+    // 改包声明：目录是 x/y
+    let actions = wait_for_code_action(
+        &mut client,
+        &url,
+        PACKAGE_MISMATCH,
+        "package",
+        "Change package",
+    );
+    let change = actions
+        .iter()
+        .find(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Change package"))
+        })
+        .unwrap_or_else(|| panic!("{actions:?}"));
+    let edits = change["edit"]["changes"][url.as_str()].as_array().unwrap();
+    assert_eq!(edits[0]["newText"], "x.y", "{change}");
+
+    // 移动文件：包 a.b 对应 src/a/b
+    let actions = wait_for_code_action(&mut client, &url, PACKAGE_MISMATCH, "package", "Move file");
+    let action = actions
+        .iter()
+        .find(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Move file"))
+        })
+        .unwrap_or_else(|| panic!("{actions:?}"));
+    let changes = action["edit"]["documentChanges"].as_array().unwrap();
+    let rename = changes
+        .iter()
+        .find(|change| change["kind"] == "rename")
+        .unwrap_or_else(|| panic!("{action}"));
+    assert_eq!(rename["oldUri"], json!(url));
+    assert_eq!(rename["newUri"], json!(project.url("src/a/b/Wrong.java")));
+    client.shutdown();
+
+    // 客户端声明了资源操作但不支持 documentChanges 时也不提供移动文件，改包声明仍然可用
+    let mut client = Client::start(
+        &project.root,
+        json!({ "workspace": { "workspaceEdit": { "resourceOperations": ["rename"] } } }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    client.open(&url, PACKAGE_MISMATCH);
+    let actions = wait_for_code_action(
+        &mut client,
+        &url,
+        PACKAGE_MISMATCH,
+        "package",
+        "Change package",
+    );
+    assert!(
+        !actions.iter().any(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Move file"))
+        }),
+        "{actions:?}"
+    );
+    client.shutdown();
+}
+
 #[test]
 fn code_action_edits_are_resolved_lazily() {
     let project = manual_project();
@@ -1569,6 +1680,79 @@ fn class_bytes(name: &str) -> Vec<u8> {
     bytes
 }
 
+/// 最小 class 文件：`name` 以 `access` 为访问标志、继承 `super_name`、实现 `interfaces`；
+/// `method` 给出时带一个方法（名字，描述符，访问标志）。
+fn class_bytes_full(
+    name: &str,
+    access: u16,
+    super_name: &str,
+    interfaces: &[&str],
+    method: Option<(&str, &str, u16)>,
+) -> Vec<u8> {
+    enum Entry {
+        Utf8(String),
+        Class(u16),
+    }
+    fn utf8_entry(pool: &mut Vec<Entry>, text: &str) -> u16 {
+        pool.push(Entry::Utf8(text.to_owned()));
+        pool.len() as u16
+    }
+    fn write_utf8(bytes: &mut Vec<u8>, text: &str) {
+        bytes.push(1);
+        bytes.extend((text.len() as u16).to_be_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    let mut pool = Vec::new();
+    let this_name = utf8_entry(&mut pool, name);
+    pool.push(Entry::Class(this_name));
+    let this_class = pool.len() as u16;
+    let super_name = utf8_entry(&mut pool, super_name);
+    pool.push(Entry::Class(super_name));
+    let super_class = pool.len() as u16;
+    let mut interface_classes = Vec::new();
+    for interface in interfaces {
+        let name = utf8_entry(&mut pool, interface);
+        pool.push(Entry::Class(name));
+        interface_classes.push(pool.len() as u16);
+    }
+    let method = method.map(|(name, descriptor, access)| {
+        let name = utf8_entry(&mut pool, name);
+        let descriptor = utf8_entry(&mut pool, descriptor);
+        (name, descriptor, access)
+    });
+    let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    bytes.extend((pool.len() as u16 + 1).to_be_bytes());
+    for entry in &pool {
+        match entry {
+            Entry::Utf8(text) => write_utf8(&mut bytes, text),
+            Entry::Class(idx) => {
+                bytes.push(7);
+                bytes.extend(idx.to_be_bytes());
+            }
+        }
+    }
+    bytes.extend(access.to_be_bytes());
+    bytes.extend(this_class.to_be_bytes());
+    bytes.extend(super_class.to_be_bytes());
+    bytes.extend((interface_classes.len() as u16).to_be_bytes());
+    for idx in interface_classes {
+        bytes.extend(idx.to_be_bytes());
+    }
+    bytes.extend(0u16.to_be_bytes()); // 字段
+    match method {
+        Some((name, descriptor, access)) => {
+            bytes.extend(1u16.to_be_bytes());
+            bytes.extend(access.to_be_bytes());
+            bytes.extend(name.to_be_bytes());
+            bytes.extend(descriptor.to_be_bytes());
+            bytes.extend(0u16.to_be_bytes()); // 方法属性
+        }
+        None => bytes.extend(0u16.to_be_bytes()),
+    }
+    bytes.extend(0u16.to_be_bytes()); // 类属性
+    bytes
+}
+
 fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
     use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1580,6 +1764,97 @@ fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
         jar.write_all(bytes).unwrap();
     }
     jar.finish().unwrap();
+}
+
+/// 接口和中间的实现类都在依赖库里：工作区里继承那个中间类的覆写也算接口方法的实现（#578）。
+#[test]
+fn goto_implementation_descends_through_library_classes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/servlet.jar\"]\n";
+    let direct = "package app;\n\nimport jakarta.servlet.Servlet;\n\npublic class DirectServlet implements Servlet {\n    @Override\n    public void service() {}\n}\n";
+    let worker = "package app;\n\nimport jakarta.servlet.GenericServlet;\n\npublic class WorkerServlet extends GenericServlet {\n    @Override\n    public void service() {}\n}\n";
+    let main = "package app;\n\nimport jakarta.servlet.Servlet;\n\nclass Main {\n    void run(Servlet servlet) {\n        servlet.service();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/DirectServlet.java", direct),
+        ("app/src/app/WorkerServlet.java", worker),
+        ("app/src/app/Main.java", main),
+    ]);
+    write_jar(
+        &project.path("lib/servlet.jar"),
+        &[
+            (
+                "jakarta/servlet/Servlet.class",
+                class_bytes_full(
+                    "jakarta/servlet/Servlet",
+                    0x0601, // public interface abstract
+                    "java/lang/Object",
+                    &[],
+                    Some(("service", "()V", 0x0401)), // public abstract
+                ),
+            ),
+            (
+                "jakarta/servlet/GenericServlet.class",
+                class_bytes_full(
+                    "jakarta/servlet/GenericServlet",
+                    0x0421, // public abstract
+                    "java/lang/Object",
+                    &["jakarta/servlet/Servlet"],
+                    None,
+                ),
+            ),
+        ],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    // 等导入完成（`classFile` 请求会等依赖库索引好）
+    client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "jakarta.servlet.Servlet" }),
+    );
+    let main_url = project.url("app/src/app/Main.java");
+    client.open(&main_url, main);
+
+    let implementations =
+        |client: &mut Client, url: &Url, text: &str, needle: &str| -> Vec<(Url, Value)> {
+            let response = client.request_raw(
+                "textDocument/implementation",
+                json!({
+                    "textDocument": { "uri": url },
+                    "position": position_of(text, needle, 0, 0),
+                }),
+            );
+            let mut found: Vec<(Url, Value)> = response
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    (
+                        serde_json::from_value(item["uri"].clone()).unwrap(),
+                        item["range"]["start"].clone(),
+                    )
+                })
+                .collect();
+            found.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+            found
+        };
+    let target =
+        |source: &str, path: &str| (project.url(path), position_of(source, "service", 0, 0));
+    let mut expected = vec![
+        target(direct, "app/src/app/DirectServlet.java"),
+        target(worker, "app/src/app/WorkerServlet.java"),
+    ];
+    expected.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+
+    // 直接实现接口的和经过库中间类继承的都要列出
+    assert_eq!(
+        implementations(&mut client, &main_url, main, "service()"),
+        expected
+    );
+
+    client.shutdown();
 }
 
 /// 语义 token 解码成 `(文本, 修饰符位)`。
@@ -1926,6 +2201,162 @@ fn opening_an_unmodified_file_publishes_its_diagnostics() {
             .is_some_and(|d| !d.is_empty()),
         "{pushed}"
     );
+    client.shutdown();
+}
+
+const METHOD_DECL: &str = "package app;\n\npublic class Decl {\n    public void m() {}\n}\n";
+const METHOD_USE: &str =
+    "package app;\n\npublic class Use {\n    void run(Decl d) {\n        d.m();\n    }\n}\n";
+
+#[test]
+fn dependent_diagnostics_refresh_when_method_declaration_changes() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Decl.java", METHOD_DECL),
+        ("src/app/Use.java", METHOD_USE),
+    ]);
+    // 客户端支持语义 token 刷新：导入完成时服务器会发请求，用它确定类路径（JDK）也准备好了
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let decl_url = project.url("src/app/Decl.java");
+    let use_url = project.url("src/app/Use.java");
+    client.open(&decl_url, METHOD_DECL);
+    client.open(&use_url, METHOD_USE);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    // 没有 JDK 时不报语义诊断（同 `wait_pulled_unresolved`）
+    if std::env::var_os("JAVA_HOME").is_none() {
+        client.shutdown();
+        return;
+    }
+
+    let unresolved_methods = |client: &mut Client| -> usize {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": use_url } }),
+        );
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "unresolved-method")
+            .count()
+    };
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 先只在 Use 里改成不存在的方法：自己的编辑必须让诊断更新
+    let changed_use = METHOD_USE.replace("d.m()", "d.nope()");
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": use_url, "version": 2 },
+            "contentChanges": [{ "text": changed_use }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 1);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": use_url, "version": 3 },
+            "contentChanges": [{ "text": METHOD_USE }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 删掉方法：调用它的文件要报未解析的方法
+    let without = "package app;\n\npublic class Decl {\n}\n";
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": decl_url, "version": 2 },
+            "contentChanges": [{ "text": without }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 1);
+
+    // 再加回来：错误要消失
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": decl_url, "version": 3 },
+            "contentChanges": [{ "text": METHOD_DECL }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 0);
+    client.shutdown();
+}
+
+#[test]
+fn dependent_diagnostics_refresh_when_a_class_path_jar_changes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/deps.jar\"]\n";
+    let caller = "package app;\n\nimport api.Meta;\n\nclass Caller {\n    void run() {\n        Meta.m();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Caller.java", caller),
+    ]);
+    write_jar(
+        &project.path("lib/deps.jar"),
+        &[(
+            "api/Meta.class",
+            class_bytes_with_static_method("api/Meta", "m", "()V"),
+        )],
+    );
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start_with_options(
+        &project.root,
+        capabilities,
+        json!({ "downloadSources": false }),
+    );
+    let caller_url = project.url("app/src/app/Caller.java");
+    client.open(&caller_url, caller);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    // 没有 JDK 时不报语义诊断（同 `wait_pulled_unresolved`）
+    if std::env::var_os("JAVA_HOME").is_none() {
+        client.shutdown();
+        return;
+    }
+
+    let unresolved_methods = |client: &mut Client| -> usize {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": caller_url } }),
+        );
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "unresolved-method")
+            .count()
+    };
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 依赖包在磁盘上换了新版本（构建工具覆盖了同一个 jar），编辑器没有打开它
+    let jar = project.path("lib/deps.jar");
+    write_jar(&jar, &[("api/Meta.class", class_bytes("api/Meta"))]);
+    std::fs::File::options()
+        .write(true)
+        .open(&jar)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+        .unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("lib/deps.jar"), "type": 2 }] }),
+    );
+    // 重建类路径是合并之后做的（见 `class_path_refresh_at`）：刷新请求到了再拉诊断
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    assert_eq!(unresolved_methods(&mut client), 1);
     client.shutdown();
 }
 
@@ -4206,6 +4637,146 @@ fn spring_aop_markers_changed_is_coalesced() {
         }),
     );
     client.wait_notification("java-analyzer/springAopMarkersChanged", |_| true);
+    client.shutdown();
+}
+
+const EVENT_FILES: &[(&str, &str)] = &[
+    ("java-analyzer.toml", MANUAL_CONFIG),
+    ("src/app/Greeter.java", GREETER),
+    ("src/app/Main.java", MAIN),
+    (
+        "src/org/springframework/context/ApplicationEventPublisher.java",
+        "package org.springframework.context;\npublic interface ApplicationEventPublisher { void publishEvent(Object event); }\n",
+    ),
+    (
+        "src/org/springframework/context/event/EventListener.java",
+        "package org.springframework.context.event;\npublic @interface EventListener { Class<?>[] value() default {}; Class<?>[] classes() default {}; }\n",
+    ),
+    ("src/app/Placed.java", "package app;\nclass Placed {}\n"),
+    ("src/app/Cancelled.java", "package app;\nclass Cancelled {}\n"),
+    ("src/app/Orders.java", ORDERS_PUBLISHER),
+    ("src/app/Mail.java", MAIL_LISTENER),
+];
+
+// `"订单😀"` 在前：列按 UTF-16 计
+const ORDERS_PUBLISHER: &str = "package app;\nimport org.springframework.context.ApplicationEventPublisher;\nclass Orders {\n    ApplicationEventPublisher events;\n    void place() { log(\"订单😀\"); events.publishEvent(new Placed()); }\n    void log(String text) {}\n}\n";
+
+const MAIL_LISTENER: &str = "package app;\nimport org.springframework.context.event.EventListener;\nclass Mail {\n    @EventListener void onPlaced(Placed event) {}\n    @EventListener void onCancelled(Cancelled event) {}\n}\n";
+
+/// 每个标记一行：`名字@行:列 方向 -> 标签@文件:行:列, ...`
+fn event_markers(client: &mut Client, url: &Url) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springEventMarkers",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let start = |range: &serde_json::Value| {
+        format!("{}:{}", range["start"]["line"], range["start"]["character"])
+    };
+    result["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let targets: Vec<String> = m["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    let location = &t["location"];
+                    let uri = location["uri"].as_str().unwrap();
+                    format!(
+                        "{}@{}:{}",
+                        t["label"].as_str().unwrap(),
+                        uri.rsplit('/').next().unwrap(),
+                        start(&location["range"])
+                    )
+                })
+                .collect();
+            format!(
+                "{}@{} {} -> {}",
+                m["name"].as_str().unwrap(),
+                start(&m["range"]),
+                m["direction"].as_str().unwrap(),
+                targets.join(", ")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn spring_event_markers_follow_edits_in_other_files() {
+    let project = TempProject::new(EVENT_FILES);
+    let capabilities =
+        json!({ "experimental": { "java-analyzer/springEventMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let orders = project.url("src/app/Orders.java");
+    client.open(&orders, ORDERS_PUBLISHER);
+    let mail = project.url("src/app/Mail.java");
+    client.open(&mail, MAIL_LISTENER);
+    // 导入完成时通知一次
+    client.wait_notification("java-analyzer/springEventMarkersChanged", |_| true);
+    wait_until_loaded(&mut client, &project);
+    assert_eq!(
+        event_markers(&mut client, &orders),
+        ["publishEvent@4:39 toListener -> Mail.onPlaced@Mail.java:3:24"]
+    );
+    assert_eq!(
+        event_markers(&mut client, &mail),
+        ["onPlaced@3:24 toPublisher -> Orders.place@Orders.java:4:39"]
+    );
+
+    // 没有保存的修改：改成发布另一个事件，两边的标记都跟着变
+    client.notifications.clear();
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": orders, "version": 2 },
+            "contentChanges": [{ "text": ORDERS_PUBLISHER.replace("new Placed()", "new Cancelled()") }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springEventMarkersChanged", |_| true);
+    assert_eq!(
+        event_markers(&mut client, &mail),
+        ["onCancelled@4:24 toPublisher -> Orders.place@Orders.java:4:39"]
+    );
+    assert_eq!(
+        event_markers(&mut client, &orders),
+        ["publishEvent@4:39 toListener -> Mail.onCancelled@Mail.java:4:24"]
+    );
+
+    // 去掉监听器的注解：发布处没有目标，不再有标记
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": mail, "version": 2 },
+            "contentChanges": [{ "text": MAIL_LISTENER.replace("@EventListener ", "") }],
+        }),
+    );
+    assert!(event_markers(&mut client, &orders).is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn spring_event_markers_changed_needs_the_client_capability() {
+    let project = TempProject::new(EVENT_FILES);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let orders = project.url("src/app/Orders.java");
+    client.open(&orders, ORDERS_PUBLISHER);
+    wait_until_loaded(&mut client, &project);
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
+    assert_eq!(event_markers(&mut client, &orders).len(), 1);
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "java-analyzer/springEventMarkersChanged"),
+        "{:?}",
+        client.notifications
+    );
     client.shutdown();
 }
 

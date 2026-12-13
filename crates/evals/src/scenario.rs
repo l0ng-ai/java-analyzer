@@ -228,6 +228,12 @@ pub enum Expectation {
         to_advice: bool,
         expected: Vec<String>,
     },
+    /// Spring 事件的行侧标记：`at` 所在的标记、方向和全部目标
+    EventMarkers {
+        at: String,
+        to_listener: bool,
+        expected: Vec<String>,
+    },
     Hover {
         at: String,
         contains: String,
@@ -557,6 +563,22 @@ fn parse_expectation(line: &str) -> Result<Option<Expectation>, String> {
             Expectation::AopMarkers {
                 at,
                 to_advice,
+                expected: head[4..].to_vec(),
+            }
+        }
+        Some("events") => {
+            const USAGE: &str = "格式: events 标记 toListener|toPublisher = 标记...";
+            let to_listener = match arg(2).map(String::as_str) {
+                Some("toListener") => true,
+                Some("toPublisher") => false,
+                _ => return Err(USAGE.to_owned()),
+            };
+            if arg(3).map(String::as_str) != Some("=") {
+                return Err(USAGE.to_owned());
+            }
+            Expectation::EventMarkers {
+                at: word(arg(1))?,
+                to_listener,
                 expected: head[4..].to_vec(),
             }
         }

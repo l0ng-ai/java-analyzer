@@ -126,8 +126,8 @@ type FileChanges = (
     bool,
 );
 
-/// 合并 `java-analyzer/springBeanMarkersChanged`、`java-analyzer/springAopMarkersChanged` 和
-/// `workspace/diagnostic/refresh` 的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
+/// 合并 `java-analyzer/springBeanMarkersChanged`、`java-analyzer/springAopMarkersChanged`、
+/// `workspace/diagnostic/refresh` 和类路径重建的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
 pub(crate) const BEAN_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
@@ -186,8 +186,12 @@ pub struct GlobalState {
     bean_markers_changed_at: Option<Instant>,
     /// 什么时候发 `java-analyzer/springAopMarkersChanged`：这之前的修改合并成一次通知
     aop_markers_changed_at: Option<Instant>,
+    /// 什么时候发 `java-analyzer/springEventMarkersChanged`：这之前的修改合并成一次通知
+    event_markers_changed_at: Option<Instant>,
     /// 什么时候发 `workspace/diagnostic/refresh`：自带的监听器每个文件一个事件，合并成一次请求
     diagnostic_refresh_at: Option<Instant>,
+    /// 什么时候重建类路径：构建工具一次会覆盖很多依赖包，合并成一次重建
+    class_path_refresh_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
     /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件
@@ -231,7 +235,9 @@ impl GlobalState {
             shutdown_requested: false,
             bean_markers_changed_at: None,
             aop_markers_changed_at: None,
+            event_markers_changed_at: None,
             diagnostic_refresh_at: None,
+            class_path_refresh_at: None,
             watcher: None,
             pending_skeletons: Vec::new(),
             skeleton_done: Default::default(),
@@ -266,7 +272,15 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let event_markers_timer = match self.event_markers_changed_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             let diagnostic_refresh_timer = match self.diagnostic_refresh_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
+            let class_path_refresh_timer = match self.class_path_refresh_at {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
@@ -297,9 +311,17 @@ impl GlobalState {
                     self.aop_markers_changed_at = None;
                     self.notify::<lsp_ext::SpringAopMarkersChanged>(serde_json::json!({}));
                 }
+                recv(event_markers_timer) -> _ => {
+                    self.event_markers_changed_at = None;
+                    self.notify::<lsp_ext::SpringEventMarkersChanged>(serde_json::json!({}));
+                }
                 recv(diagnostic_refresh_timer) -> _ => {
                     self.diagnostic_refresh_at = None;
                     self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
+                }
+                recv(class_path_refresh_timer) -> _ => {
+                    self.class_path_refresh_at = None;
+                    self.reload_class_path();
                 }
             }
             self.process_changes();
@@ -480,6 +502,7 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
+                || request.method == lsp_ext::SpringEventMarkers::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
                 || request.method == lsp_ext::ChangeSignatureInfo::METHOD
@@ -560,6 +583,7 @@ impl GlobalState {
             .on::<lsp_ext::SpringBeanMarkers>(Tier::Background, handlers::spring_bean_markers)
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
             .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
+            .on::<lsp_ext::SpringEventMarkers>(Tier::Background, handlers::spring_event_markers)
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
@@ -846,9 +870,12 @@ impl GlobalState {
     /// 不依赖事件类型：监听器的事件可能合并、乱序。
     fn on_paths_changed(&mut self, paths: Vec<PathBuf>) {
         let mut reload = false;
+        let mut class_path_changed = false;
         for path in paths {
             if is_build_file(&path) || self.build_files.contains(&path) {
                 reload = true;
+            } else if self.is_class_path_entry(&path) {
+                class_path_changed = true;
             } else if path.extension().is_some_and(|ext| ext == "java")
                 || vfs::is_resource_file(&path)
             {
@@ -864,9 +891,43 @@ impl GlobalState {
                 self.vfs_mut().set_disk_contents(&path, contents);
             }
         }
+        if class_path_changed && self.class_path_refresh_at.is_none() {
+            self.class_path_refresh_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
+        }
         if reload {
             self.start_project_load();
         }
+    }
+
+    /// 路径是不是类路径上的某个容器（依赖 jar 等）。
+    fn is_class_path_entry(&self, path: &Path) -> bool {
+        if self.class_path.container_index(path).is_some() {
+            return true;
+        }
+        // 客户端给的路径可能没有解析符号链接
+        project_model::canonicalize(path)
+            .ok()
+            .is_some_and(|path| self.class_path.container_index(&path).is_some())
+    }
+
+    /// 类路径上的容器在磁盘上换了内容（构建工具覆盖了同一个 jar）：重建类路径并写进数据库。
+    ///
+    /// 类文件的读取本身会按包的时间戳重新打开，但 `ClassData` 等按类缓存的查询和文件的诊断
+    /// 不会知道依赖包变了。把新的类路径写进输入，依赖它的查询才会重新执行。
+    fn reload_class_path(&mut self) {
+        // 工程正在导入：它结束时会把新的类路径写进来
+        if self.loading {
+            return;
+        }
+        let class_path = Arc::new(project_model::build_class_path(&self.project));
+        self.class_path = class_path.clone();
+        // 物化过的库源码桩来自旧的类，重新打开时再生成
+        self.libraries.clear();
+        self.host.apply_change(Change {
+            class_path: Some(class_path),
+            ..Change::default()
+        });
+        self.refresh_client();
     }
 
     /// 客户端不能替我们监听文件时，自己监听工作区和各源码根。
@@ -877,6 +938,7 @@ impl GlobalState {
             return;
         }
         let tx = self.task_tx.clone();
+        let class_path = self.class_path.clone();
         let handler = move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
             if matches!(event.kind, notify::EventKind::Access(_)) {
@@ -890,7 +952,8 @@ impl GlobalState {
                     !in_git
                         && (is_build_file(path)
                             || vfs::is_resource_file(path)
-                            || path.extension().is_some_and(|ext| ext == "java"))
+                            || path.extension().is_some_and(|ext| ext == "java")
+                            || class_path.container_index(path).is_some())
                 })
                 .collect();
             if !paths.is_empty() {
@@ -1093,6 +1156,9 @@ impl GlobalState {
         }
         if self.config.spring_aop_markers_changed && self.aop_markers_changed_at.is_none() {
             self.aop_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
+        }
+        if self.config.spring_event_markers_changed && self.event_markers_changed_at.is_none() {
+            self.event_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
     }
 

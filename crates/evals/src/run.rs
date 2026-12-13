@@ -1003,6 +1003,47 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
+            Expectation::EventMarkers {
+                at,
+                to_listener,
+                expected,
+            } => {
+                let position = self.position(at)?;
+                let direction = if *to_listener {
+                    ide::EventMarkerDirection::ToListener
+                } else {
+                    ide::EventMarkerDirection::ToPublisher
+                };
+                let markers = self
+                    .analysis
+                    .spring_event_markers(position.file_id)
+                    .map_err(|_| CANCELLED)?;
+                let marker = markers.iter().find(|m| {
+                    m.direction == direction
+                        && contains_position(m.range, u32::from(position.offset))
+                });
+                let mut actual: Vec<String> = marker
+                    .iter()
+                    .flat_map(|marker| &marker.targets)
+                    .map(|target| {
+                        self.scenario
+                            .markers
+                            .iter()
+                            .find(|(_, m)| {
+                                target.file_id == FileId(m.file as u32)
+                                    && contains_position(target.range, m.offset)
+                            })
+                            .map_or_else(|| format!("?{}", target.label), |(name, _)| name.clone())
+                    })
+                    .collect();
+                let mut wanted = expected.clone();
+                actual.sort();
+                wanted.sort();
+                if actual != wanted {
+                    return Err(format!("应当是 {wanted:?}，实际: {actual:?}"));
+                }
+                Ok(())
+            }
             Expectation::Hover {
                 at,
                 contains,

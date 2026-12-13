@@ -591,6 +591,71 @@ does not identify an advice method name in the open file, the response is empty.
 The request has the same import, cancellation and content modification behavior as
 `springAopMarkers`.
 
+### `java-analyzer/springEventMarkers`
+
+Return Spring event markers for an open Java file. A `publishEvent` call points to the
+listeners of its event with `toListener`, and a listener points to the places that publish
+its event with `toPublisher`. Both directions use the same matching rules.
+
+```jsonc
+// Parameters
+{ "textDocument": { "uri": "file:///.../OrderService.java" } }
+// Result
+{
+  "markers": [
+    {
+      "range": { "start": { "line": 12, "character": 18 }, "end": { "line": 12, "character": 30 } },
+      "name": "publishEvent",
+      "direction": "toListener",        // or "toPublisher"
+      "targets": [
+        {
+          "location": {
+            "uri": "file:///.../OrderMail.java",
+            "range": { "start": { "line": 8, "character": 9 }, "end": { "line": 8, "character": 17 } }
+          },
+          "label": "OrderMail.onPlaced"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `range` covers `publishEvent`, or the listener's method or class name. Target ranges cover
+  the corresponding names. Positions use the negotiated encoding. Markers sort by range and
+  direction, targets by URI and range. A marker always has targets. When there are no
+  matches, the server omits the marker.
+- A publisher is a call to `ApplicationEventPublisher.publishEvent` on that type or a subtype
+  such as `ApplicationContext`, or a method reference to it. The event type is the static
+  type of the argument. A listener method's return value is published too, as Spring does:
+  arrays and collections by element, `CompletionStage` and reactive publishers by result.
+  Such a method has a marker in both directions. `@Async` listeners publish only the result of
+  a future. Calls on a Mockito call such as `verify(publisher)` are not publishers.
+- A listener is a method annotated with `@EventListener` or `@TransactionalEventListener`,
+  directly or through a composed annotation (`@AliasFor` included), a class that implements
+  `ApplicationListener<E>`, or a `@Bean` method that returns `ApplicationListener<E>`. The
+  annotation's `classes` or `value` takes precedence over the method parameter. A class that
+  inherits `onApplicationEvent` from a generic superclass is marked on its name.
+- A listener matches when the event type is assignable to the type it listens for. The type
+  arguments of the event count only if Spring can see them at run time: its class implements
+  `ResolvableTypeProvider`, or its static type is an interface or an abstract class. An object that is not an `ApplicationEvent` also matches as
+  `PayloadApplicationEvent<T>`.
+- Types that cannot be resolved match nothing. Raw `ApplicationListener`,
+  `SmartApplicationListener` and `GenericApplicationListener` decide at run time and have no
+  markers. Listeners passed to `addApplicationListener` or `addListeners` as lambdas are
+  outside this analysis, as are library classes and Kotlin.
+- Both files must belong to modules that some module depends on together, and publishers in
+  main sources don't point to listeners in test sources. `condition`, profiles and whether
+  the listener's class is registered as a bean are not considered.
+- Requests wait for project import and support `$/cancelRequest`. A workspace change
+  that interrupts a request produces `ContentModified`.
+
+For refreshes, declare `"java-analyzer/springEventMarkersChanged": true` in the client's
+`initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springEventMarkersChanged` with an empty object after Java or build-file
+changes or project import. Updates within about 300 milliseconds are batched into one
+notification.
+
 ### `java-analyzer/extractInterfaceInfo` and `java-analyzer/extractInterface`
 
 Clients with refactoring dialogs can use these requests to inspect candidates and compute
