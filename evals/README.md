@@ -56,6 +56,7 @@ class Account {
 | `usages [all] [declare] m [complete:true\|false] = a[:access[:kind]]...` | Find usages and expect exactly these positions. `all` also searches open dependency sources; `declare` includes the declaration. Each expected marker may pin `access` (`read`, `write`, `readWrite`, `unknown`) and `kind` (`field`, `getter`, `setter`, `builder`, `method`, `type`, `unknown`); `-` skips one. |
 | `beans m toBean = a b?`, `beans m toInjectionPoint = a` | Check exact Spring injection marker targets in the given direction. A `?` suffix denotes a candidate. An empty list expects no marker. |
 | `aop m toAdvice = a b`, `aop m toAdvised = a` | Check exact Spring AOP marker targets in the given direction. An empty list expects no marker. |
+| `events m toListener = a b`, `events m toPublisher = a` | Check exact Spring event marker targets in the given direction. An empty list expects no marker. |
 | `hover m ~ "text"`, `hover m !~ "text"` | Hover contains or omits the given text. This can also check a `var`'s inferred type. |
 | `complete m has a b`, `complete m lacks a b`, `complete m first a` | Completion includes or excludes the labels, or ranks the given label first. |
 | `complete m order a b c` | These labels appear in order. Other items may appear between them. |
@@ -82,6 +83,7 @@ File separators take optional attributes.
 | `//- /app/Service.java` | File in the main source root. `root:main` is also accepted. |
 | `//- /app/ServiceTest.java root:test` | File in the test source root. |
 | `//- /org/testing/Checks.java lib:test-support scope:test` | Compile this source into a dependency jar. Scopes are `compile` (the default), `provided`, `runtime` and `test`. |
+| `//- /kotlin/Tool.java libdir:kotlin` | Compile this source into a class-file directory instead of a jar, for example to model compiled Kotlin output. |
 | `//- /app/Service.java formatted` | Expect this entire text after formatting the preceding file at the same path. For code already formatted, repeat its contents. |
 | `//- /app/Service.java before` | Supply the same file's original text for a simulated editor edit, for example to establish the old declaration for `change_signature`. |
 | `//- /org/core/Repo.java lib:core open` | Compile a library source file and open it in the analyzer as library source, as after navigation. Markers can be used in the opened file. |

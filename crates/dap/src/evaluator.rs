@@ -2116,6 +2116,34 @@ impl Session {
         update(&mut cx.frame);
     }
 
+    /// 调用对象的无参实例方法 `name`（签名 `signature`），按运行时类型分派。
+    pub(crate) fn call_no_arg(
+        &mut self,
+        cx: &mut Cx,
+        object: u64,
+        name: &str,
+        signature: &str,
+    ) -> anyhow::Result<Value> {
+        let vm = cx.vm.clone();
+        let class = vm.object_type(object)?;
+        let (declaring, method) = self
+            .methods_named(&vm, class, name)?
+            .into_iter()
+            .find(|(_, m)| m.signature == signature && !m.is_static())
+            .with_context(|| tr!("找不到方法 `{name}`", "Cannot find method `{name}`"))?;
+        self.invoke(
+            cx,
+            Invoke::Instance {
+                object,
+                class: declaring,
+                thread: cx.frame.thread,
+                method: method.id,
+                args: Vec::new(),
+                nonvirtual: false,
+            },
+        )
+    }
+
     /// 摘要显示（悬停求值里的字符串连接用）。
     fn describe_value(&self, vm: &Vm, value: &Value, declared: Option<&str>) -> String {
         self.describe(vm, value, declared).value
@@ -2158,7 +2186,12 @@ fn binary_name_variants(name: &str) -> Vec<String> {
 }
 
 /// 类型是否是 `target` 的子类型（`class` 和 `signature` 是同一个类型）。
-fn is_subtype(vm: &Vm, class: u64, signature: &str, target: &str) -> anyhow::Result<bool> {
+pub(crate) fn is_subtype(
+    vm: &Vm,
+    class: u64,
+    signature: &str,
+    target: &str,
+) -> anyhow::Result<bool> {
     if signature == target || target == OBJECT {
         return Ok(true);
     }

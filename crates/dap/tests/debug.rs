@@ -2,10 +2,15 @@
 //! 找不到带 javac 的 JDK 时跳过。
 
 use std::{
-    io::{BufRead, BufReader},
+    collections::VecDeque,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -486,6 +491,506 @@ fn launch_breakpoints_stepping_variables_and_exceptions() {
         "{}",
         client.output
     );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const COLLECTIONS_JAVA: &str = r#"package demo;
+
+import java.util.*;
+
+public class Coll {
+    static class Same {
+        final String name;
+        Same(String name) { this.name = name; }
+        @Override public int hashCode() { return 0; }
+    }
+
+    static class Broken extends AbstractCollection<String> {
+        @Override public Iterator<String> iterator() { throw new IllegalStateException("not loaded"); }
+        @Override public int size() { return 1; }
+        @Override public Object[] toArray() { throw new IllegalStateException("not loaded"); }
+    }
+
+    static class Shadow extends ArrayList<String> { int size = 0; }
+
+    public static void main(String[] args) {
+        List<String> list = new ArrayList<>(Arrays.asList("a", "b", "c"));
+        Set<Same> set = new LinkedHashSet<>();
+        for (int i = 0; i < 12; i++) set.add(new Same("s" + i));
+        Map<String, Integer> map = new HashMap<>();
+        map.put("k", 42);
+        Map<String, Integer> sorted = new TreeMap<>(map);
+        List<String> readOnly = Collections.unmodifiableList(list);
+        List<String> empty = new ArrayList<>();
+        Collection<String> broken = new Broken();
+        NavigableMap<Integer, String> numbers = new TreeMap<>();
+        for (int i = 1; i <= 3; i++) numbers.put(i, "n" + i);
+        Map<Integer, String> range = numbers.subMap(2, true, 3, false);
+        Set<Integer> rangeSet = new TreeSet<>(numbers.keySet()).subSet(2, 3);
+        Shadow shadow = new Shadow(); shadow.add("x");
+        List<Integer> big = new ArrayList<>(); for (int i = 0; i < 2500; i++) big.add(i);
+        System.out.println("stop " + set.size());
+    }
+}
+"#;
+
+/// 匹配 `类型@ID 其余`，返回其余部分。
+fn after_id<'a>(value: &'a str, simple: &str) -> &'a str {
+    let rest = value
+        .strip_prefix(simple)
+        .and_then(|rest| rest.strip_prefix('@'))
+        .unwrap_or_else(|| panic!("{value} 不是 {simple}@ID"));
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    assert!(digits > 0, "{value}");
+    rest[digits..].trim_start()
+}
+
+/// 集合和 Map 按元素展开（`toArray()`、`entrySet()`），摘要带大小；悬停不调用方法，按字段展开。
+#[test]
+fn collections_expand_to_their_elements() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("collections");
+    let source = dir.join("src/demo/Coll.java");
+    write(&source, COLLECTIONS_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Coll",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 36}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, line, _) = client.top_frame(thread);
+    assert_eq!(line, 36);
+    let locals = client.locals(frame);
+
+    let list = value_of(&locals, "list").clone();
+    assert_eq!(after_id(&list.1, "ArrayList"), "size=3");
+    let elements = client.variables(list.2);
+    let shown: Vec<(&str, &str)> = elements
+        .iter()
+        .map(|(n, v, _)| (n.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [("[0]", "\"a\""), ("[1]", "\"b\""), ("[2]", "\"c\"")]
+    );
+
+    // HashSet 没有 size 字段：大小从包装的 map 读；所有元素同一个哈希也一个不少
+    let set = value_of(&locals, "set").clone();
+    assert_eq!(after_id(&set.1, "LinkedHashSet"), "size=12");
+    let elements = client.variables(set.2);
+    assert_eq!(elements.len(), 12, "{elements:?}");
+    assert_eq!(elements[0].0, "[0]");
+    after_id(&elements[0].1, "Coll$Same");
+    let first = client.variables(elements[0].2);
+    assert_eq!(value_of(&first, "name").1, "\"s0\"");
+
+    let map = value_of(&locals, "map").clone();
+    assert_eq!(after_id(&map.1, "HashMap"), "size=1");
+    let entries = client.variables(map.2);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(after_id(&entries[0].1, "HashMap$Node"), "\"k\":42");
+    let entry = client.variables(entries[0].2);
+    assert_eq!(value_of(&entry, "key").1, "\"k\"");
+    assert_eq!(value_of(&entry, "value").1, "42");
+
+    let sorted = value_of(&locals, "sorted").clone();
+    assert_eq!(after_id(&sorted.1, "TreeMap"), "size=1");
+    let entries = client.variables(sorted.2);
+    assert_eq!(after_id(&entries[0].1, "TreeMap$Entry"), "\"k\":42");
+
+    // 包装别的集合：大小从被包装的集合读
+    let read_only = value_of(&locals, "readOnly").clone();
+    assert_eq!(
+        after_id(&read_only.1, "Collections$UnmodifiableRandomAccessList"),
+        "size=3"
+    );
+    assert_eq!(client.variables(read_only.2).len(), 3);
+
+    let empty = value_of(&locals, "empty").clone();
+    assert_eq!(after_id(&empty.1, "ArrayList"), "size=0");
+    assert_eq!(empty.2, 0, "空集合不能展开");
+
+    // toArray() 抛出异常：显示原因，再显示字段
+    let broken = value_of(&locals, "broken").clone();
+    let rows = client.variables(broken.2);
+    assert_eq!(rows[0].0, "<elements>", "{rows:?}");
+    assert!(
+        rows[0].1.contains("IllegalStateException") && rows[0].1.contains("not loaded"),
+        "{rows:?}"
+    );
+
+    // 范围视图的大小不是被包装的整个集合的大小：不显示，展开照常
+    let range = value_of(&locals, "range").clone();
+    assert_eq!(after_id(&range.1, "TreeMap$AscendingSubMap"), "");
+    assert_eq!(client.variables(range.2).len(), 1);
+    let range_set = value_of(&locals, "rangeSet").clone();
+    assert_eq!(after_id(&range_set.1, "TreeSet"), "");
+    assert_eq!(client.variables(range_set.2).len(), 1);
+
+    // 应用的类自己声明的 size 字段不可靠：不显示大小，也不当成空集合
+    let shadow = value_of(&locals, "shadow").clone();
+    assert_eq!(after_id(&shadow.1, "Coll$Shadow"), "");
+    assert_eq!(client.variables(shadow.2).len(), 1);
+
+    // 元素太多：一次显示 1000 个，剩下的放进最后一行
+    let big = value_of(&locals, "big").clone();
+    assert_eq!(after_id(&big.1, "ArrayList"), "size=2500");
+    let rows = client.variables(big.2);
+    assert_eq!(rows.len(), 1001);
+    assert_eq!(rows[999].1, "999");
+    assert_eq!(
+        (rows[1000].0.as_str(), rows[1000].1.as_str()),
+        ("[1000…2499]", "1500 more elements")
+    );
+    let rows = client.variables(rows[1000].2);
+    assert_eq!(rows.len(), 1001);
+    assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), ("[1000]", "1000"));
+    assert_eq!(rows[1000].0, "[2000…2499]");
+    let rows = client.variables(rows[1000].2);
+    assert_eq!(rows.len(), 500);
+    assert_eq!(rows[499].0, "[2499]");
+    // 客户端自己分页时照它要的给
+    let page = client.request(
+        "variables",
+        json!({"variablesReference": big.2, "start": 2490, "count": 20}),
+    );
+    let page = page["variables"].as_array().unwrap();
+    assert_eq!(page.len(), 10);
+    assert_eq!(page[0]["name"], json!("[2490]"));
+
+    // 再展开一次用缓存的数组，结果不变
+    assert_eq!(client.variables(list.2).len(), 3);
+
+    // 求值结果也按元素展开；悬停不调用方法，按字段展开
+    let watch = client.request(
+        "evaluate",
+        json!({"expression": "list", "frameId": frame, "context": "watch"}),
+    );
+    let names: Vec<String> = client
+        .variables(watch["variablesReference"].as_i64().unwrap())
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+    assert_eq!(names, ["[0]", "[1]", "[2]"]);
+    let hover = client.request(
+        "evaluate",
+        json!({"expression": "list", "frameId": frame, "context": "hover"}),
+    );
+    assert_eq!(
+        after_id(hover["result"].as_str().unwrap(), "ArrayList"),
+        "size=3"
+    );
+    let fields = client.variables(hover["variablesReference"].as_i64().unwrap());
+    value_of(&fields, "elementData");
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("stop 12"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 模仿 Hibernate 的类：包名、类名和字段名和真的一样，加载时给 `demo.Lazy.loads` 加一。
+const HIBERNATE_SOURCES: &[(&str, &str)] = &[
+    (
+        "org/hibernate/LazyInitializationException.java",
+        r#"package org.hibernate;
+
+public class LazyInitializationException extends RuntimeException {
+    public LazyInitializationException(String message) { super(message); }
+}
+"#,
+    ),
+    (
+        "org/hibernate/collection/spi/AbstractPersistentCollection.java",
+        r#"package org.hibernate.collection.spi;
+
+import java.util.AbstractCollection;
+
+public abstract class AbstractPersistentCollection<E> extends AbstractCollection<E> {
+    private boolean initialized;
+    public Object session = "open";
+    public boolean allowLoadOutsideTransaction;
+    protected abstract void load();
+    public final void forceInitialization() {
+        if (!initialized) { load(); initialized = true; demo.Lazy.loads++; }
+    }
+    protected final void read() { forceInitialization(); }
+}
+"#,
+    ),
+    (
+        "org/hibernate/collection/spi/PersistentSet.java",
+        r#"package org.hibernate.collection.spi;
+
+import java.util.*;
+
+public class PersistentSet<E> extends AbstractPersistentCollection<E> implements Set<E> {
+    protected Set<E> set;
+    private final Collection<E> source;
+    public PersistentSet(Collection<E> source) { this.source = source; }
+    @Override protected void load() {
+        if (source == null) {
+            throw new org.hibernate.LazyInitializationException("failed to lazily initialize a collection: no Session");
+        }
+        set = new LinkedHashSet<>(source);
+    }
+    @Override public Iterator<E> iterator() { read(); return set.iterator(); }
+    @Override public int size() { read(); return set.size(); }
+}
+"#,
+    ),
+    (
+        "org/hibernate/proxy/HibernateProxy.java",
+        r#"package org.hibernate.proxy;
+
+public interface HibernateProxy {}
+"#,
+    ),
+    (
+        "org/hibernate/proxy/AbstractLazyInitializer.java",
+        r#"package org.hibernate.proxy;
+
+public class AbstractLazyInitializer {
+    private Object id;
+    private Object target;
+    private boolean initialized;
+    public Object session = "open";
+    public boolean allowLoadOutsideTransaction;
+    private final Object source;
+    public AbstractLazyInitializer(Object id, Object source) { this.id = id; this.source = source; }
+    public final void initialize() {
+        if (!initialized) {
+            if (source == null) {
+                throw new org.hibernate.LazyInitializationException("could not initialize proxy - no Session");
+            }
+            target = source; initialized = true; demo.Lazy.loads++;
+        }
+    }
+}
+"#,
+    ),
+];
+
+const HIBERNATE_JAVA: &str = r#"package demo;
+
+import java.util.Arrays;
+import org.hibernate.collection.spi.PersistentSet;
+import org.hibernate.proxy.AbstractLazyInitializer;
+import org.hibernate.proxy.HibernateProxy;
+
+public class Lazy {
+    public static int loads = 0;
+
+    static class Thing {
+        String name;
+        Thing(String name) { this.name = name; }
+    }
+
+    static class ThingProxy extends Thing implements HibernateProxy {
+        final AbstractLazyInitializer $$_hibernate_interceptor;
+        ThingProxy(AbstractLazyInitializer initializer) { super(null); $$_hibernate_interceptor = initializer; }
+    }
+
+    public static void main(String[] args) {
+        PersistentSet<String> loaded = new PersistentSet<>(Arrays.asList("a", "b"));
+        loaded.forceInitialization();
+        PersistentSet<String> pending = new PersistentSet<>(Arrays.asList("x", "y", "z"));
+        PersistentSet<String> closed = new PersistentSet<>(null);
+        ThingProxy ready = new ThingProxy(new AbstractLazyInitializer(7L, new Thing("t7")));
+        ready.$$_hibernate_interceptor.initialize();
+        Thing waiting = new ThingProxy(new AbstractLazyInitializer(8L, new Thing("t8")));
+        Thing broken = new ThingProxy(new AbstractLazyInitializer(9L, null));
+        PersistentSet<String> detached = new PersistentSet<>(Arrays.asList("d")); detached.session = null;
+        PersistentSet<String> noTrans = new PersistentSet<>(Arrays.asList("n")); noTrans.session = null; noTrans.allowLoadOutsideTransaction = true;
+        ThingProxy gone = new ThingProxy(new AbstractLazyInitializer(10L, new Thing("t10"))); gone.$$_hibernate_interceptor.session = null;
+        System.out.println("stop " + loads);
+    }
+}
+"#;
+
+/// 局部变量的原始 DAP 变量（带 `presentationHint`）。
+fn raw_locals(client: &mut Client, frame: i64) -> Vec<Value> {
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reference = scopes["scopes"][0]["variablesReference"].clone();
+    let body = client.request("variables", json!({"variablesReference": reference}));
+    body["variables"].as_array().unwrap().clone()
+}
+
+fn raw_var<'a>(vars: &'a [Value], name: &str) -> &'a Value {
+    vars.iter()
+        .find(|v| v["name"] == json!(name))
+        .unwrap_or_else(|| panic!("没有变量 {name}: {vars:?}"))
+}
+
+fn is_lazy(var: &Value) -> bool {
+    var["presentationHint"]["lazy"] == json!(true)
+}
+
+/// Hibernate 的集合和代理：显示和展开不加载，没加载的是 lazy 变量，要值时才加载。
+#[test]
+fn hibernate_collections_and_proxies_load_only_when_asked() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("hibernate");
+    let mut sources = Vec::new();
+    for (path, text) in HIBERNATE_SOURCES {
+        let path = dir.join("src").join(path);
+        write(&path, text);
+        sources.push(path);
+    }
+    let source = dir.join("src/demo/Lazy.java");
+    write(&source, HIBERNATE_JAVA);
+    sources.push(source.clone());
+    let out = dir.join("out");
+    let refs: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    javac(&jdk, &out, &refs);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Lazy",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 33}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, line, _) = client.top_frame(thread);
+    assert_eq!(line, 33);
+    assert_eq!(client.evaluate(frame, "loads"), "2");
+    let locals = raw_locals(&mut client, frame);
+    let reference = |var: &Value| var["variablesReference"].as_i64().unwrap();
+
+    // 加载过的集合照常按元素展开，不再查询
+    let loaded = raw_var(&locals, "loaded");
+    assert_eq!(
+        after_id(loaded["value"].as_str().unwrap(), "PersistentSet"),
+        "size=2"
+    );
+    assert!(!is_lazy(loaded), "{loaded}");
+    let elements: Vec<String> = client
+        .variables(reference(loaded))
+        .into_iter()
+        .map(|(_, v, _)| v)
+        .collect();
+    assert_eq!(elements, ["\"a\"", "\"b\""]);
+
+    // 加载过的代理显示成它代理的实体
+    let ready = raw_var(&locals, "ready");
+    assert_eq!(after_id(ready["value"].as_str().unwrap(), "Lazy$Thing"), "");
+    assert_eq!(
+        value_of(&client.variables(reference(ready)), "name").1,
+        "\"t7\""
+    );
+
+    // 没加载的是 lazy 变量
+    let pending = raw_var(&locals, "pending").clone();
+    assert_eq!(
+        after_id(pending["value"].as_str().unwrap(), "PersistentSet"),
+        "not initialized"
+    );
+    assert!(is_lazy(&pending), "{pending}");
+    let waiting = raw_var(&locals, "waiting").clone();
+    assert_eq!(
+        after_id(waiting["value"].as_str().unwrap(), "Lazy$ThingProxy"),
+        "not initialized, id=8"
+    );
+    assert!(is_lazy(&waiting), "{waiting}");
+    let closed = raw_var(&locals, "closed").clone();
+    let broken = raw_var(&locals, "broken").clone();
+    assert!(is_lazy(&closed) && is_lazy(&broken));
+
+    // 会话已经关闭（Hibernate 清掉了 session）：加载只会失败，所以不提供，展开显示字段
+    let detached = raw_var(&locals, "detached").clone();
+    assert_eq!(
+        after_id(detached["value"].as_str().unwrap(), "PersistentSet"),
+        "not initialized, no session"
+    );
+    assert!(!is_lazy(&detached), "{detached}");
+    let fields = client.variables(reference(&detached));
+    assert_eq!(value_of(&fields, "initialized").1, "false");
+    let gone = raw_var(&locals, "gone").clone();
+    assert_eq!(
+        after_id(gone["value"].as_str().unwrap(), "Lazy$ThingProxy"),
+        "not initialized, id=10, no session"
+    );
+    assert!(!is_lazy(&gone), "{gone}");
+    // 开了 hibernate.enable_lazy_load_no_trans：没有会话也能加载
+    let no_trans = raw_var(&locals, "noTrans").clone();
+    assert_eq!(
+        after_id(no_trans["value"].as_str().unwrap(), "PersistentSet"),
+        "not initialized"
+    );
+    assert!(is_lazy(&no_trans), "{no_trans}");
+
+    // 到这里显示和展开都没有加载
+    assert_eq!(client.evaluate(frame, "loads"), "2");
+
+    // 悬停不加载，也不是 lazy 变量：显示字段
+    let hover = client.request(
+        "evaluate",
+        json!({"expression": "pending", "frameId": frame, "context": "hover"}),
+    );
+    assert!(!is_lazy(&hover), "{hover}");
+    let fields = client.variables(hover["variablesReference"].as_i64().unwrap());
+    assert_eq!(value_of(&fields, "initialized").1, "false");
+
+    // 要值时加载：集合变成普通集合，代理变成实体
+    let value = client.variables(reference(&pending));
+    assert_eq!(value.len(), 1, "{value:?}");
+    assert_eq!(after_id(&value[0].1, "PersistentSet"), "size=3");
+    assert_eq!(client.variables(value[0].2).len(), 3);
+    assert_eq!(client.evaluate(frame, "loads"), "3");
+
+    let value = client.variables(reference(&waiting));
+    assert_eq!(value.len(), 1, "{value:?}");
+    after_id(&value[0].1, "Lazy$Thing");
+    assert_eq!(value_of(&client.variables(value[0].2), "name").1, "\"t8\"");
+    assert_eq!(client.evaluate(frame, "loads"), "4");
+
+    // 加载失败（比如会话已经关闭）：报出 Hibernate 的异常
+    for var in [&closed, &broken] {
+        let response = client.response("variables", json!({"variablesReference": reference(var)}));
+        assert_eq!(response["success"], json!(false), "{response}");
+        let message = response["message"].as_str().unwrap();
+        assert!(
+            message.contains("LazyInitializationException") && message.contains("no Session"),
+            "{message}"
+        );
+    }
+    assert_eq!(client.evaluate(frame, "loads"), "4");
+
+    let value = client.variables(reference(&no_trans));
+    assert_eq!(after_id(&value[0].1, "PersistentSet"), "size=1");
+    assert_eq!(client.evaluate(frame, "loads"), "5");
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("stop 5"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2088,6 +2593,105 @@ fn step_filters_stop_when_the_starting_method_is_entered_again() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const VIRTUAL_STEP_MAIN_JAVA: &str = r#"package demo;
+
+import demo.filtered.Helper;
+
+public class VirtualStepMain {
+    public static void main(String[] args) throws Exception {
+        Thread thread = Thread.ofVirtual().start(VirtualStepMain::run);
+        thread.join();
+    }
+
+    static void run() {
+        int a = Helper.forward(5);
+        System.out.println("result=" + a);
+    }
+}
+"#;
+
+/// JDK 的特性版本号（8、11、17、21 …）。
+fn jdk_version(home: &Path) -> u32 {
+    project_model::discover_jdk(Some(home)).map_or(0, |jdk| jdk.version)
+}
+
+/// 虚拟线程上的单步：正常的步入照常停在目标、调用栈读得出来；过滤的类里条件断点调用方法
+/// 用掉了单步计数时，单步丢失，也不能再报一个读不到调用栈的停止（#250）。
+#[test]
+fn stepping_on_virtual_threads_stays_readable() {
+    let jdk = require_jdk!();
+    if jdk_version(&jdk) < 21 {
+        eprintln!("JDK 不支持虚拟线程，跳过");
+        return;
+    }
+    let dir = temp_dir("virtual-step");
+    let target = dir.join("src/demo/Target.java");
+    let helper = dir.join("src/demo/filtered/Helper.java");
+    let main = dir.join("src/demo/VirtualStepMain.java");
+    write(&target, STEP_FILTER_TARGET_JAVA);
+    write(&helper, STEP_FILTER_HELPER_JAVA);
+    write(&main, VIRTUAL_STEP_MAIN_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&target, &helper, &main]);
+
+    // `condition`：过滤的类里那个断点的条件，None 时那里不断
+    let run = |condition: Option<&str>| {
+        let mut client = Client::start();
+        client.request(
+            "launch",
+            json!({
+                "mainClass": "demo.VirtualStepMain",
+                "projectRoot": dir,
+                "classPaths": [out],
+                "javaExec": java(&jdk),
+                "stepFilters": ["demo.filtered.*"],
+            }),
+        );
+        client.wait_event("initialized");
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": main}, "breakpoints": [{"line": 12}]}),
+        );
+        let helper_breakpoints = match condition {
+            Some(condition) => json!([{"line": 7, "condition": condition}]),
+            None => json!([]),
+        };
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": helper}, "breakpoints": helper_breakpoints}),
+        );
+        client.request("configurationDone", json!({}));
+        let thread = client.wait_stopped("breakpoint");
+        client.request("stepIn", json!({"threadId": thread}));
+
+        let mut stops = Vec::new();
+        loop {
+            let message = client.next();
+            match message["event"].as_str() {
+                Some("terminated") => break,
+                Some("stopped") => {
+                    let thread = message["body"]["threadId"].as_i64().unwrap();
+                    // 读不到调用栈时这里会失败，正是 #250 的现象
+                    let (_, name, line, _) = client.top_frame(thread);
+                    stops.push((name, line));
+                    client.request("continue", json!({"threadId": thread}));
+                }
+                _ => {}
+            }
+        }
+        assert!(client.output.contains("result=13"), "{}", client.output);
+        client.finish();
+        stops
+    };
+
+    // 没有条件断点：步入停在没被过滤的 Target.work
+    assert_eq!(run(None), vec![("Target.work".to_owned(), 5)]);
+    // 条件断点在过滤的类里、表达式调用了方法：虚拟线程上的单步会丢，可能不再停下，也可能停在
+    // 一个能读栈的位置；关键是不能再报读不到调用栈的 stopped（top_frame 读失败会让测试失败）
+    run(Some("demo.Target.work(0) < 0"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const BRIDGE_MAIN_JAVA: &str = r#"package demo;
 
 public class BridgeMain {
@@ -2284,6 +2888,150 @@ fn step_filters_reject_invalid_patterns() {
         );
     }
     client.finish();
+}
+
+/// JDWP 包头长度：`length:u32 id:u32 flags:u8 commandSet:u8 command:u8`
+const JDWP_HEADER_LEN: usize = 11;
+
+/// 转发 JDWP 的本地代理：适配器连它，它连目标 JVM。可以扣住目标发来的复合事件包，
+/// 由测试决定什么时候按顺序放行，用来复现“事件在 continue 之后才送到适配器”的时序。
+struct JdwpProxy {
+    port: u16,
+    hold: Arc<AtomicBool>,
+    /// 每扣住一个包发一条：是不是异常事件
+    arrivals: Receiver<bool>,
+    /// 放行全部扣住的包
+    releases: Sender<()>,
+}
+
+impl JdwpProxy {
+    fn start(jvm_port: u16) -> JdwpProxy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = Arc::new(AtomicBool::new(false));
+        let (arrivals_tx, arrivals) = crossbeam_channel::unbounded();
+        let (releases, releases_rx) = crossbeam_channel::unbounded();
+        let hold_flag = Arc::clone(&hold);
+        std::thread::spawn(move || {
+            let Ok((adapter, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(jvm) = TcpStream::connect(("127.0.0.1", jvm_port)) else {
+                return;
+            };
+            let (Ok(adapter_read), Ok(jvm_write)) = (adapter.try_clone(), jvm.try_clone()) else {
+                return;
+            };
+            // 适配器 → JVM 原样转发
+            std::thread::spawn(move || {
+                let mut from = adapter_read;
+                let mut to = jvm_write;
+                let _ = std::io::copy(&mut from, &mut to);
+            });
+            forward_events(jvm, adapter, hold_flag, arrivals_tx, releases_rx);
+        });
+        JdwpProxy {
+            port,
+            hold,
+            arrivals,
+            releases,
+        }
+    }
+
+    fn hold(&self) {
+        self.hold.store(true, Ordering::SeqCst);
+    }
+
+    /// 等下一个被扣住的异常事件包。
+    fn wait_exception(&self) {
+        while let Ok(exception) = self.arrivals.recv_timeout(TIMEOUT) {
+            if exception {
+                return;
+            }
+        }
+        panic!("没有等到被扣住的异常事件");
+    }
+
+    fn release_all(&self) {
+        self.hold.store(false, Ordering::SeqCst);
+        self.releases.send(()).unwrap();
+    }
+}
+
+fn read_jdwp_packet(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut header = [0u8; JDWP_HEADER_LEN];
+    reader.read_exact(&mut header)?;
+    let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if !(JDWP_HEADER_LEN..=64 * 1024 * 1024).contains(&len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "JDWP 包长度不对",
+        ));
+    }
+    let mut packet = vec![0; len];
+    packet[..JDWP_HEADER_LEN].copy_from_slice(&header);
+    reader.read_exact(&mut packet[JDWP_HEADER_LEN..])?;
+    Ok(packet)
+}
+
+/// 目标发来的复合事件（`Event.Composite`，命令集 64、命令 100）。
+fn is_event_composite(packet: &[u8]) -> bool {
+    packet[8] & 0x80 == 0 && packet[9] == 64 && packet[10] == 100
+}
+
+/// 复合事件里的第一个事件是异常。测试用的事件集每个只有一种事件。
+fn is_exception_composite(packet: &[u8]) -> bool {
+    // suspendPolicy u8、事件数 i32，然后是第一个事件的 kind
+    packet.get(JDWP_HEADER_LEN + 5) == Some(&4)
+}
+
+fn forward_events(
+    jvm: TcpStream,
+    mut adapter: TcpStream,
+    hold: Arc<AtomicBool>,
+    arrivals: Sender<bool>,
+    releases: Receiver<()>,
+) {
+    let mut reader = BufReader::new(jvm);
+    // 握手不是 JDWP 包：原样转给适配器
+    let mut handshake = [0u8; 14];
+    if reader.read_exact(&mut handshake).is_err() || adapter.write_all(&handshake).is_err() {
+        return;
+    }
+    let (packets_tx, packets) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        while let Ok(packet) = read_jdwp_packet(&mut reader) {
+            if packets_tx.send(packet).is_err() {
+                break;
+            }
+        }
+    });
+    let mut held: VecDeque<Vec<u8>> = VecDeque::new();
+    'forward: loop {
+        crossbeam_channel::select! {
+            recv(packets) -> packet => {
+                let Ok(packet) = packet else { break 'forward };
+                if is_event_composite(&packet) && (hold.load(Ordering::SeqCst) || !held.is_empty()) {
+                    arrivals.send(is_exception_composite(&packet)).ok();
+                    held.push_back(packet);
+                } else if adapter.write_all(&packet).is_err() {
+                    break 'forward;
+                }
+            }
+            recv(releases) -> release => {
+                if release.is_err() {
+                    break 'forward;
+                }
+                while let Some(packet) = held.pop_front() {
+                    if adapter.write_all(&packet).is_err() {
+                        break 'forward;
+                    }
+                }
+            }
+        }
+    }
+    // JVM 那边的连接断了：让适配器也读到 EOF，否则它不知道目标已经退出
+    let _ = adapter.shutdown(std::net::Shutdown::Both);
 }
 
 const EXCEPTION_FILTER_JAVA: &str = r#"package demo;
@@ -2537,6 +3285,95 @@ fn changing_exception_filters_follows_the_new_filters() {
     assert_eq!(info["breakMode"], json!("unhandled"), "{info}");
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const EXCEPTION_RACE_JAVA: &str = r#"package demo;
+
+public class ExceptionRace {
+    static class First extends RuntimeException {
+        First(String msg) { super(msg); }
+    }
+
+    static class Second extends RuntimeException {
+        Second(String msg) { super(msg); }
+    }
+
+    public static void main(String[] args) {
+        try {
+            throw new First("first");
+        } catch (First ignored) {}
+        try {
+            throw new Second("second");
+        } catch (Second ignored) {}
+        System.out.println("done");
+    }
+}
+"#;
+
+/// 换掉的异常请求已经发出的事件，在 `continue` 取消了它的挂起之后才送到适配器：线程这时可能
+/// 被之后的异常 B 挂起，不能再把 A 按 B 的位置报出来（#180）。
+#[test]
+fn replaced_exception_event_does_not_stop_at_a_later_exception() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("exception-race");
+    let source = dir.join("src/demo/ExceptionRace.java");
+    write(&source, EXCEPTION_RACE_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let (mut child, port) = spawn_suspended(&jdk, &out, "demo.ExceptionRace");
+    let proxy = JdwpProxy::start(port);
+    let mut client = Client::start();
+    client.request(
+        "attach",
+        json!({
+            "hostName": "127.0.0.1",
+            "port": proxy.port,
+            "projectRoot": dir,
+        }),
+    );
+    client.wait_event("initialized");
+    client.request("setExceptionBreakpoints", json!({ "filters": ["caught"] }));
+    proxy.hold();
+    client.request("configurationDone", json!({}));
+
+    // 第一个异常 A 的事件扣在代理里，还没有报给客户端
+    proxy.wait_exception();
+    // 换过滤器：A 的请求被换掉
+    client.request(
+        "setExceptionBreakpoints",
+        json!({ "filters": ["caught", "uncaught"] }),
+    );
+    let threads = client.request("threads", json!({}));
+    let thread = threads["threads"][0]["id"].as_i64().unwrap();
+    // 继续运行：A 的挂起被这次恢复抵掉，之后抛出第二个异常 B，B 又挂起线程
+    client.request("continue", json!({ "threadId": thread }));
+    proxy.wait_exception();
+    // 先放 A、再放 B
+    proxy.release_all();
+
+    // 只报 B：A 的挂起已经不在了
+    let body = client.wait_event("stopped");
+    assert_eq!(body["reason"], json!("exception"), "{body}");
+    // 第一个 stopped 必须是 B 自己的：不能是 A 的事件带着 B 的位置
+    assert!(
+        body["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Second"),
+        "{body}"
+    );
+    let thread = body["threadId"].as_i64().unwrap();
+    let info = client.request("exceptionInfo", json!({ "threadId": thread }));
+    assert_eq!(info["description"], json!("second"), "{info}");
+    let (_, name, line, _) = client.top_frame(thread);
+    assert_eq!((name.as_str(), line), ("ExceptionRace.main", 17));
+    client.request("continue", json!({ "threadId": thread }));
+    client.wait_event("terminated");
+    child.kill().ok();
+    child.wait().ok();
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }

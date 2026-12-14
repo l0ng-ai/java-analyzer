@@ -20,21 +20,26 @@ pub fn lower_type_ref(db: &dyn Db, scope: &TypeScope, ty: &TypeRef) -> Ty {
             let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
             match resolve_type_path(db, scope, &names) {
                 Some(TypeNs::Class(class)) => {
-                    let args = segments.last().map(|s| s.args.as_slice()).unwrap_or(&[]);
-                    Ty::Class(
-                        class,
-                        args.iter().map(|a| lower_type_ref(db, scope, a)).collect(),
-                    )
+                    let mut args = path_type_args(db, scope, class, segments);
+                    if let Some(outer) = inherited_outer_args(db, scope, class, segments, &args) {
+                        args.extend(outer);
+                    }
+                    Ty::Class(class, args.into())
                 }
                 Some(TypeNs::TypeParam(param)) => Ty::TypeParam(param),
                 None => Ty::Unknown,
             }
         }
+        // 二进制签名里的内部类只写了本类自己的实参（`Outer$Inner`），外层实参同样要补上，
+        // 否则从 `Outer<String>` 上拿到的 `Inner` 里的方法返回类型仍是声明处的 `T`。
         TypeRef::Class { name, args } => match lookup_class_in_scope(db, scope, name) {
-            Some(class) => Ty::Class(
-                class,
-                args.iter().map(|a| lower_type_ref(db, scope, a)).collect(),
-            ),
+            Some(class) => {
+                let mut args: Vec<Ty> = args.iter().map(|a| lower_type_ref(db, scope, a)).collect();
+                if let Some(outer) = inherited_outer_args_from_scope(db, scope, class, &args) {
+                    args.extend(outer);
+                }
+                Ty::Class(class, args.into())
+            }
             None => Ty::Unknown,
         },
         TypeRef::TypeVar(name) => {
@@ -50,6 +55,226 @@ pub fn lower_type_ref(db: &dyn Db, scope: &TypeScope, ty: &TypeRef) -> Ty {
             Ty::Intersection(parts.iter().map(|p| lower_type_ref(db, scope, p)).collect())
         }
     }
+}
+
+/// 类型路径里写出的实参。最后一段属于路径指向的那个类，前面的段依次属于它的外层类：
+/// `Outer<String>.Inner` 是 `[String]`。外层段没有写实参时保持原样（在 `Outer<T>.Inner`
+/// 自己里面，`T` 就是作用域里的类型变量）。
+fn path_type_args(
+    db: &dyn Db,
+    scope: &TypeScope,
+    class: ClassId,
+    segments: &[hir_def::PathSegment],
+) -> Vec<Ty> {
+    // 从内到外每一层写出的实参；None 表示路径里没有这一层
+    let mut written: Vec<Option<Vec<Ty>>> = Vec::new();
+    let mut current = Some(class);
+    let mut at = segments.len();
+    while let Some(c) = current {
+        let Some(idx) = at.checked_sub(1) else {
+            break;
+        };
+        let segment = &segments[idx];
+        let name_matches = idx + 1 == segments.len()
+            || class_header(db, c).is_some_and(|data| data.name == segment.name);
+        if !name_matches {
+            break;
+        }
+        written.push(Some(
+            segment
+                .args
+                .iter()
+                .map(|a| lower_type_ref(db, scope, a))
+                .collect(),
+        ));
+        at = idx;
+        current = hir_def::outer_class(db, c);
+    }
+
+    // 外层没有写出实参：保持原样（本类自己的实参就是路径最后一段的）
+    let has_outer = written
+        .iter()
+        .skip(1)
+        .any(|args| args.as_ref().is_some_and(|args| !args.is_empty()));
+    if !has_outer {
+        return written.into_iter().next().flatten().unwrap_or_default();
+    }
+
+    let mut args: Vec<Ty> = Vec::new();
+    for (level, outer) in written.into_iter().enumerate() {
+        let Some(class) = class_at(db, class, level) else {
+            break;
+        };
+        let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+        // 路径里没有这一层：外层实参到这里为止
+        let Some(outer) = outer else {
+            break;
+        };
+        // 写了外层实参、本层却没写全（原始类型或个数不符）：缺的按擦除补齐，让位置对得上
+        let take = outer.len().min(n);
+        args.extend(outer.into_iter().take(take));
+        for idx in take..n {
+            let id = TypeParamId {
+                owner: GenericOwner::Class(class),
+                idx: idx as u32,
+            };
+            args.push(Ty::TypeParam(id).erasure(db));
+        }
+    }
+    args
+}
+
+/// 路径没有写出外层实参、而它指向的内部类是经由子类拿到的（`class Sub extends Base<String>`
+/// 里的 `Inner`、`Sub.Inner`）：外层实参来自把使用处的类或限定的类型看成声明它的外层类
+/// （javac 的 `Types.asEnclosingSuper`）。在外层类自己里面（或者找不到这样的子类）时返回
+/// `None`，保持原样。
+fn inherited_outer_args(
+    db: &dyn Db,
+    scope: &TypeScope,
+    class: ClassId,
+    segments: &[hir_def::PathSegment],
+    args: &[Ty],
+) -> Option<Vec<Ty>> {
+    match segments.split_last() {
+        // `Sub.Inner`：限定的类型看成外层类
+        Some((_, qualifier)) if !qualifier.is_empty() => {
+            let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+            if args.len() != n || !is_inner_member(db, class) || !outer_chain_is_generic(db, class)
+            {
+                return None;
+            }
+            let names: Vec<&str> = qualifier.iter().map(|s| s.name.as_str()).collect();
+            let Some(TypeNs::Class(site)) = resolve_type_path(db, scope, &names) else {
+                return None;
+            };
+            let site_ty = Ty::Class(site, path_type_args(db, scope, site, qualifier).into());
+            outer_args_via(db, class, &site_ty)
+        }
+        // 简单名：从使用处往外找第一个是外层类（或它的子类）的类
+        _ => inherited_outer_args_from_scope(db, scope, class, args),
+    }
+}
+
+/// 只写了自己实参的内部类，从声明它的作用域链上补外层实参。二进制签名（[`TypeRef::Class`]）
+/// 只有类的名字，也走这里。
+fn inherited_outer_args_from_scope(
+    db: &dyn Db,
+    scope: &TypeScope,
+    class: ClassId,
+    args: &[Ty],
+) -> Option<Vec<Ty>> {
+    let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+    // 本类自己是原始类型，或者已经写了外层实参
+    if args.len() != n || !is_inner_member(db, class) || !outer_chain_is_generic(db, class) {
+        return None;
+    }
+    let outer = hir_def::outer_class(db, class)?;
+    let mut current = if scope.in_class_header {
+        scope.class.and_then(|c| hir_def::outer_class(db, c))
+    } else {
+        scope.class
+    };
+    while let Some(site) = current {
+        if crate::subtype::same_class(db, site, outer) {
+            // 外层类自己里面（方法的返回类型、字段类型等）：外层实参就是声明处
+            // 这一层的类型参数（`Outer<T>` 里的 `Inner` 是 `Outer<T>.Inner`），
+            // 这样经由 `Outer<String>` 访问时才能把 `T` 代换成 `String`。
+            return Some(enclosing_this_args(db, outer));
+        }
+        if let Some(found) = outer_args_via(db, class, &this_ty(db, site)) {
+            return Some(found);
+        }
+        current = hir_def::outer_class(db, site);
+    }
+    None
+}
+
+/// 从 `class` 开始往上，逐层取声明处的类型实参（自己的在前、外层类的在后）。静态嵌套类
+/// 里看不到更外层类的类型参数，到它为止。
+fn enclosing_this_args(db: &dyn Db, class: ClassId) -> Vec<Ty> {
+    let mut args = Vec::new();
+    let mut current = Some(class);
+    while let Some(site) = current {
+        args.extend(this_ty(db, site).type_args().iter().cloned());
+        if !is_inner_member(db, site) {
+            break;
+        }
+        current = hir_def::outer_class(db, site);
+    }
+    args
+}
+
+/// 非静态的成员类：外层类的类型参数在它里面可见，类型里带外层实参（见 [`Ty::Class`]）。
+fn is_inner_member(db: &dyn Db, class: ClassId) -> bool {
+    let Some(data) = class_header(db, class) else {
+        return false;
+    };
+    data.outer.is_some()
+        && !data.flags.is_static()
+        && !data.is_interface()
+        && !matches!(
+            data.kind,
+            hir_def::ClassKind::Enum | hir_def::ClassKind::Record
+        )
+        && hir_def::outer_class(db, class)
+            .and_then(|outer| class_header(db, outer))
+            .is_some_and(|outer| !outer.is_interface())
+}
+
+/// 某一层外层类有类型参数。
+fn outer_chain_is_generic(db: &dyn Db, class: ClassId) -> bool {
+    let mut current = hir_def::outer_class(db, class);
+    while let Some(c) = current {
+        if class_header(db, c).is_some_and(|data| !data.type_params.is_empty()) {
+            return true;
+        }
+        current = hir_def::outer_class(db, c);
+    }
+    false
+}
+
+/// 内部类 `inner` 经由 `site`（外层实例的类型或限定的类型）拿到时外层类的类型实参：把
+/// `site` 看成声明 `inner` 的外层类（javac 的 `Types.asOuterSuper`）。`Sub extends Base<String>`
+/// 上的 `Inner` 是 `[String]`；继承链经过原始类型时外层类型参数擦除。`site` 就是外层类本身、
+/// 不是它的子类或者 `inner` 不是内部类时返回 `None`。
+pub fn outer_args_via(db: &dyn Db, inner: ClassId, site: &Ty) -> Option<Vec<Ty>> {
+    let Ty::Class(site_class, _) = site else {
+        return None;
+    };
+    let outer = hir_def::outer_class(db, inner)?;
+    if crate::subtype::same_class(db, *site_class, outer)
+        || !is_inner_member(db, inner)
+        || !outer_chain_is_generic(db, inner)
+    {
+        return None;
+    }
+    let found = crate::subtype::find_super_keeping_raw(db, site, outer)?;
+    let args = found.type_args();
+    let n = class_header(db, outer).map_or(0, |data| data.type_params.len());
+    if args.len() >= n {
+        return (!args.is_empty()).then(|| args.to_vec());
+    }
+    // 原始类型：外层类的类型参数擦除
+    Some(
+        (0..n)
+            .map(|idx| {
+                Ty::TypeParam(TypeParamId {
+                    owner: GenericOwner::Class(outer),
+                    idx: idx as u32,
+                })
+                .erasure(db)
+            })
+            .collect(),
+    )
+}
+
+/// `class` 往上第 `level` 层的外层类（0 是它自己）。
+fn class_at(db: &dyn Db, class: ClassId, level: usize) -> Option<ClassId> {
+    let mut current = class;
+    for _ in 0..level {
+        current = hir_def::outer_class(db, current)?;
+    }
+    Some(current)
 }
 
 /// 类在自己内部看到的类型：实参就是它自己的类型参数（`List<E>`）。
@@ -177,6 +402,27 @@ fn method_sig_tracked(db: &dyn Db, _ws: base_db::Workspace, method: MethodId) ->
         n_type_params: m.type_params.len() as u32,
         data: Some(m),
     })
+}
+
+/// 交叉类型（或类型参数上界列表）里所有确定不是接口的非首位组件的下标。
+///
+/// JLS 4.4 / 15.16：交叉类型至多有一个类，且必须是第一个组件，其余组件都必须是接口。
+/// 只看解析成具名类的组件：未知类型、类型变量等拿不准的组件跳过；类自己的声明缺失时
+/// 也不下结论（是不是接口只看它自己的声明，不看父类型）。
+pub fn non_interface_components(db: &dyn Db, parts: &[Ty]) -> Vec<usize> {
+    parts
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(idx, part)| {
+            let Ty::Class(class, _) = part else {
+                return None;
+            };
+            class_header(db, *class)
+                .is_some_and(|data| !data.is_interface())
+                .then_some(idx)
+        })
+        .collect()
 }
 
 /// 类型参数的上界；没写约束时为空（即 `Object`）。

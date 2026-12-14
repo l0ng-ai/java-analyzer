@@ -61,6 +61,18 @@ impl SourceMap {
             .filter(move |(_, p)| range.contains_range(p.text_range()))
     }
 
+    /// 位置 `offset` 处的声明下标界限（不含）：第一个起点在它之后的声明，没有时是声明总数。
+    /// 声明下标按语法树的先序递增，所以"声明在名字之前"就是下标小于这个界限。
+    pub fn decl_limit(&self, offset: TextSize) -> DeclIdx {
+        let first = self
+            .by_start
+            .partition_point(|&i| self.decls[i as usize].text_range().start() <= offset);
+        self.by_start
+            .get(first)
+            .copied()
+            .unwrap_or(self.decls.len() as DeclIdx)
+    }
+
     fn starting_at_or_after(
         &self,
         offset: TextSize,
@@ -695,6 +707,7 @@ fn add_synthetic_members(
                         throws: Vec::new(),
                         flags: synthetic_public,
                         has_body: true,
+                        has_default: false,
                         decl: Some(*idx),
                     });
                 }
@@ -728,6 +741,7 @@ fn add_synthetic_members(
                     throws: Vec::new(),
                     flags,
                     has_body: true,
+                    has_default: false,
                     decl: data.decl,
                 });
             }
@@ -744,6 +758,7 @@ fn add_synthetic_members(
                 throws: Vec::new(),
                 flags: static_public,
                 has_body: true,
+                has_default: false,
                 decl: None,
             });
             data.methods.push(MethodData {
@@ -759,6 +774,7 @@ fn add_synthetic_members(
                 throws: Vec::new(),
                 flags: static_public,
                 has_body: true,
+                has_default: false,
                 decl: None,
             });
         }
@@ -783,6 +799,7 @@ fn add_synthetic_members(
             throws: Vec::new(),
             flags: Modifiers(visibility | Modifiers::SYNTHETIC),
             has_body: true,
+            has_default: false,
             decl: data.decl,
         });
     }
@@ -1070,6 +1087,7 @@ fn lower_method(method: &ast::MethodDecl, class_kind: ClassKind, decl: DeclIdx) 
             .unwrap_or_default(),
         flags,
         has_body,
+        has_default: method.default_value().is_some(),
         decl: Some(decl),
     }
 }
@@ -1116,6 +1134,7 @@ fn lower_constructor(
             .unwrap_or_default(),
         flags,
         has_body: true,
+        has_default: false,
         decl: Some(decl),
     }
 }

@@ -167,7 +167,7 @@ impl Category {
             "argument-mismatch" => Category::ArgumentMismatch,
             "ambiguous-call" => Category::Ambiguous,
             "bad-operand" => Category::BadOperand,
-            "duplicate-variable" => Category::Duplicate,
+            "duplicate-variable" | "conflicting-import" => Category::Duplicate,
             "assign-to-final" => Category::AssignToFinal,
             "inaccessible-member" => Category::Access,
             "static-context" => Category::StaticContext,

@@ -83,7 +83,7 @@ fn target_name(target: &SyntaxNode) -> Option<(ast::NameRef, bool)> {
 ///
 /// 看字段自己的语法树（[`hir::body_tree`]）而不是文件的：单独检查一个体时，结果不该因为
 /// 文件别处的编辑而失效。
-fn has_initializer(db: &dyn Db, field: FieldId) -> Option<bool> {
+pub(crate) fn has_initializer(db: &dyn Db, field: FieldId) -> Option<bool> {
     let tree = hir::body_tree(db, BodyId::Field(field))?;
     let node = tree.body_node(&tree.root())?;
     Some(ast::VariableDeclarator::cast(node)?.initializer().is_some())
@@ -106,11 +106,9 @@ enum Context {
 }
 
 fn context_of(sema: &Semantics<'_>, file: SourceFile, target: &SyntaxNode) -> Context {
-    let mut in_lambda = false;
     let mut inner = target.clone();
     for ancestor in target.ancestors().skip(1) {
         match ancestor.kind() {
-            SyntaxKind::LAMBDA_EXPR => in_lambda = true,
             SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT => {
                 let is_static = match inner.kind() {
                     SyntaxKind::METHOD_DECL => return Context::Method,
@@ -121,9 +119,6 @@ fn context_of(sema: &Semantics<'_>, file: SourceFile, target: &SyntaxNode) -> Co
                     SyntaxKind::FIELD_DECL => has_modifier(&inner, SyntaxKind::STATIC_KW),
                     _ => return Context::Unknown,
                 };
-                if in_lambda {
-                    return Context::Unknown;
-                }
                 let class = (ancestor.kind() == SyntaxKind::CLASS_BODY)
                     .then(|| class_of_body(sema, file, &ancestor))
                     .flatten();
@@ -164,8 +159,9 @@ pub(crate) fn may_assign_final_field(
             if has_initializer(db, field)? {
                 return Some(false);
             }
-            // `Foo.X = ..`、`other.x = ..` 这些限定形式不判断
-            target_name(target)?.1.then_some(true)
+            // 只有简单名和 `this.x` 可以给本类的 blank final 字段赋值；`other.x`、`Foo.X`
+            // 等限定形式一律非法（匿名类 / 局部类的构造器已经在上面的类比较里排除了）
+            Some(target_name(target)?.1)
         }
     }
 }
@@ -195,7 +191,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
     // 先找出要检查的字段：具名类里没有初值的 final 字段
     let mut fields: FxHashMap<FieldId, FieldUses> = FxHashMap::default();
     let mut classes = Vec::new();
-    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+    for decl in view.nodes().filter_map(ast::TypeDecl::cast) {
         let Some(class) = sema.class_of_decl(file, &decl) else {
             continue;
         };
@@ -391,7 +387,9 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 assigned: false,
                 reportable: Some(&uses.reads),
                 bad_reads: Vec::new(),
+                returns: Vec::new(),
                 labeled_breaks: Vec::new(),
+                jumps: Vec::new(),
             };
             // 初始化块和字段初值按顺序执行
             for (_, node) in initializers.iter().filter(|(s, _)| *s == is_static) {
@@ -446,6 +444,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 }
                 analysis.assigned = after_initializers;
                 analysis.labeled_breaks.clear();
+                analysis.jumps.clear();
                 analysis.expr(block.syntax());
                 if analysis.assigned {
                     continue;
@@ -481,6 +480,9 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
             };
             let is_static = field.flags.is_static();
             let mut analysis = MaybeAssigned::new(&uses.assignments);
+            // `this(...)` 委托之后 blank final 由被委托的构造器负责
+            analysis.delegation_assigns();
+            analysis.repeat_in_lambda();
             let mut assigned = false;
             for (init_static, node) in &initializers {
                 if *init_static != is_static {
@@ -493,11 +495,15 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                     let Some(block) = ctor.body() else {
                         continue;
                     };
-                    // `this(...)` 委托给别的构造器；构造器序言里的赋值顺序不同：都不判断
-                    if block_delegates(&block) || block_has_prologue(&block) {
-                        continue;
-                    }
-                    analysis.run(block.syntax(), assigned);
+                    // 委托的构造器里实例初始化块不执行，序言里的赋值按书写顺序参与分析：
+                    // `fg = x; super(x); fg = x + 1;` 的第二次赋值是重复；`this(...)` 由
+                    // MaybeAssigned 当作“可能已赋值”。
+                    let start = if block_delegates(&block) {
+                        false
+                    } else {
+                        assigned
+                    };
+                    analysis.run(block.syntax(), start);
                 }
             }
             for &range in analysis.reports() {
@@ -517,13 +523,13 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
     }
 }
 
-/// 构造器以 `this(...)` 开头：初始化交给被委托的构造器。
+/// 构造器里有 `this(...)` 委托（`super(...)` 不算）：初始化交给被委托的构造器。
 fn block_delegates(block: &ast::Block) -> bool {
-    block.statements().any(|stmt| {
-        matches!(&stmt, ast::Stmt::ExprStmt(it)
-            if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(call))
-                if call.syntax().first_child().is_some_and(|c| c.kind() == SyntaxKind::THIS_EXPR)))
-    })
+    block
+        .syntax()
+        .descendants()
+        .filter_map(ast::ExplicitConstructorCall::cast)
+        .any(|call| !call.is_super())
 }
 
 /// `super(...)` / `this(...)` 之前还有语句（JDK 22 起的构造器序言）。

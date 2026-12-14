@@ -418,15 +418,36 @@ impl<'db> Semantics<'db> {
                 SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::CLASS_BODY
             ) || ast::TypeDecl::can_cast(a.kind())
         });
-        let Some(anchor) = anchor else {
-            return self.compute_type_scope(file, node);
+        let scope = match anchor {
+            Some(anchor) => {
+                let key = (file, SyntaxNodePtr::new(&anchor));
+                let cached = self.cache.borrow().scopes.get(&key).copied();
+                if let Some(scope) = cached {
+                    scope
+                } else {
+                    let scope = self.compute_type_scope(file, &anchor);
+                    self.cache.borrow_mut().scopes.insert(key, scope);
+                    scope
+                }
+            }
+            None => self.compute_type_scope(file, node),
         };
-        let key = (file, SyntaxNodePtr::new(&anchor));
-        if let Some(scope) = self.cache.borrow().scopes.get(&key) {
-            return *scope;
+        // 缓存按最内层的声明分桶，位置本身不是键的一部分：局部类的可见性要按这次查询的位置算。
+        // 单独一个体的语法树里位置是相对的，但声明下标和文件里的相同，直接按树里的顺序算；
+        // 成员之外（外层声明头）保持作用域自己算好的界限。
+        let limit = match &self.detached {
+            Some(detached) => {
+                let offset = node.text_range().start();
+                let member = detached.tree.member_range();
+                (offset >= member.start() && offset <= member.end())
+                    .then(|| detached.tree.decl_limit(offset))
+            }
+            None => Some(source_map(self.db, file).decl_limit(node.text_range().start())),
+        };
+        let mut scope = scope;
+        if let Some(limit) = limit {
+            scope.decl_limit = Some(limit);
         }
-        let scope = self.compute_type_scope(file, &anchor);
-        self.cache.borrow_mut().scopes.insert(key, scope);
         scope
     }
 
@@ -483,6 +504,11 @@ impl<'db> Semantics<'db> {
             }
             _ => None,
         };
+        if scope.in_class_header {
+            if let Some(class) = scope.class {
+                scope.decl_limit = TypeScope::class_header(self.db, class).decl_limit;
+            }
+        }
         scope
     }
 
@@ -581,15 +607,17 @@ impl<'db> Semantics<'db> {
                 }
             }
             SyntaxKind::ANNOTATION_ARG => {
-                // `@Foo(name = ...)`：注解类型的同名元素方法
+                // `@Foo(name = ...)`：注解类型的同名元素方法（含 Lombok `onConstructor_` 等去 `_` 映射）
                 let annotation = parent.ancestors().find_map(ast::Annotation::cast)?;
                 let segments = annotation.name()?.segments();
                 let scope = self.type_scope(file, node);
                 let TypeNs::Class(class) = resolve_type_path(db, &scope, &segments)? else {
                     return None;
                 };
-                let name = name_ref.text();
-                let idx = *methods_named(db, class, &name).first()?;
+                let raw = name_ref.text();
+                let name = hir_def::lombok_onx_element(&class.binary_name(db), &raw)
+                    .unwrap_or(raw.as_str());
+                let idx = *methods_named(db, class, name).first()?;
                 Some(Definition::Method(MethodId { class, idx }))
             }
             _ => self

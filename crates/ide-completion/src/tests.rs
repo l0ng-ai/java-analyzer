@@ -19,11 +19,72 @@ fn labels(items: &[CompletionItem]) -> Vec<&str> {
     items.iter().map(|item| item.label.as_str()).collect()
 }
 
+fn has_keyword(items: &[CompletionItem], keyword: &str) -> bool {
+    items
+        .iter()
+        .any(|item| item.label == keyword && item.kind == CompletionItemKind::Keyword)
+}
+
 fn find<'a>(items: &'a [CompletionItem], label: &str) -> &'a CompletionItem {
     items
         .iter()
         .find(|item| item.label == label)
         .unwrap_or_else(|| panic!("没有候选 `{label}`，实际: {:?}", labels(items)))
+}
+
+/// 条件里完整写出了一个引用类型的表达式之后（`task instanceo`、`task ins`），
+/// `instanceof` 是关键字候选；右操作数的类型写没写都一样。
+#[test]
+fn instanceof_keyword_after_reference_expression() {
+    for condition in [
+        // 完整前缀
+        "task instanceo$0 CheckTask",
+        // 短前缀
+        "task ins$0 CheckTask",
+        // 还没有右操作数的类型
+        "task instanceo$0",
+        // 嵌套条件
+        "task != null && task instanceo$0 CheckTask",
+    ] {
+        let items = complete(&format!(
+            "class CheckTask {{}}\nclass Main {{\n    void f(Object task) {{\n        if ({condition}) {{}}\n    }}\n}}\n"
+        ));
+        assert!(
+            has_keyword(&items, "instanceof"),
+            "{condition}: {:?}",
+            labels(&items)
+        );
+    }
+}
+
+/// `task.ins|`：成员访问之后不给 `instanceof`。
+#[test]
+fn instanceof_keyword_not_after_member_access() {
+    let items = complete(
+        r#"
+class Main {
+    void f(Object task) {
+        task.ins$0
+    }
+}
+"#,
+    );
+    assert!(!has_keyword(&items, "instanceof"), "{:?}", labels(&items));
+}
+
+/// 基本类型后面不能写 `instanceof`（模式匹配之外的写法 javac 不接受）。
+#[test]
+fn instanceof_keyword_not_after_primitive() {
+    let items = complete(
+        r#"
+class Main {
+    void f(int count) {
+        if (count instanceo$0) {}
+    }
+}
+"#,
+    );
+    assert!(!has_keyword(&items, "instanceof"), "{:?}", labels(&items));
 }
 
 #[test]
@@ -733,4 +794,77 @@ fn class_header_keywords_follow_the_clauses_written() {
             "{source}: {found:?}"
         );
     }
+}
+
+/// 包声明放错文件时，它声明的包不能出现在 import 补全里：补全只给目录支持的包。
+#[test]
+fn import_completion_ignores_a_misdeclared_package() {
+    use base_db::{
+        salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
+        SourceRoot, SourceRootKind,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.bbb.demo;
+
+class Wrong {}
+//- /app/src/main/java/com/example/Main.java
+import com.$0;
+
+class Main {}
+"#,
+    );
+    let roots = [SourceRoot {
+        path: PathBuf::from("/app/src/main/java"),
+        kind: SourceRootKind::Main,
+    }];
+    let entries: Vec<_> = fx
+        .files
+        .iter()
+        .map(|file| {
+            (
+                file.file_id,
+                FileEntry {
+                    source: file.source,
+                    kind: FileKind::Workspace {
+                        module: Some(ModuleId(0)),
+                        root: SourceRootKind::Main,
+                    },
+                },
+            )
+        })
+        .collect();
+    let project = ProjectGraph {
+        modules: vec![ModuleData {
+            name: "app".to_owned(),
+            root: PathBuf::from("/app"),
+            source_roots: roots.to_vec(),
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            transitive_dependencies: false,
+        }],
+        ..ProjectGraph::default()
+    };
+    let db = &mut fx.db;
+    let ws = workspace(db);
+    let mut all = (**ws.files(db)).clone();
+    for (file_id, entry) in entries {
+        all.insert(file_id, entry);
+    }
+    ws.set_files(db).to(Arc::new(all));
+    ws.set_project(db).to(Arc::new(project));
+
+    let (file, _, offset) = fx.position();
+    let items = completions(&fx.db, file, offset, &CompletionConfig::default()).items;
+    let labels = labels(&items);
+    assert!(labels.contains(&"example"), "{labels:?}");
+    assert!(!labels.contains(&"bbb"), "{labels:?}");
 }

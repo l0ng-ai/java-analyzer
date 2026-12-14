@@ -8,6 +8,8 @@ ast_node!(ModuleBody, MODULE_BODY);
 ast_node!(RequiresDirective, REQUIRES_DIRECTIVE);
 ast_node!(ExportsDirective, EXPORTS_DIRECTIVE);
 ast_node!(OpensDirective, OPENS_DIRECTIVE);
+ast_node!(UsesDirective, USES_DIRECTIVE);
+ast_node!(ProvidesDirective, PROVIDES_DIRECTIVE);
 ast_node!(Name, NAME);
 ast_node!(NameRef, NAME_REF);
 ast_node!(QualifiedName, QUALIFIED_NAME);

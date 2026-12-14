@@ -109,6 +109,8 @@ fn is_unbounded(db: &dyn Db, ty: &Ty) -> bool {
 fn reifiable(db: &dyn Db, ty: &Ty) -> bool {
     match ty {
         Ty::TypeParam(_) | Ty::Intersection(_) => false,
+        // 捕获变量是类型变量，不可具体化
+        Ty::Wildcard(Wildcard::Capture { .. }) => false,
         Ty::Class(..) => is_unbounded(db, ty),
         Ty::Array(element) => reifiable(db, element),
         _ => true,

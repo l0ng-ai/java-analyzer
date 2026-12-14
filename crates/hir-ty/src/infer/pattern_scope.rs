@@ -38,6 +38,19 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
             }
         }
     }
+    // switch 标签里的模式变量只在它所在的分支里有效（JLS §6.3.1）：旧式 `case X:` 的各组
+    // 语句共用一个块作用域，但不同组的模式变量互不可见。
+    for label in body.descendants().filter_map(ast::SwitchLabel::cast) {
+        let Some(case) = label.syntax().ancestors().find_map(ast::SwitchCase::cast) else {
+            continue;
+        };
+        let region = case.syntax().text_range();
+        for pattern in label.patterns() {
+            for name in pattern_names(&pattern) {
+                scopes.entry(name).or_default().push(region);
+            }
+        }
+    }
     if scopes.is_empty() {
         return scopes;
     }
@@ -230,8 +243,8 @@ fn rest_after(stmt: &SyntaxNode) -> TextRange {
 }
 
 /// 语句能否正常结束（JLS §14.22）：`Some(false)` 表示一定不能（`return`、`throw` …），
-/// `None` 表示这里判断不了。
-fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
+/// `None` 表示这里判断不了。lambda 体的值兼容性也用它。
+pub(super) fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
     match stmt {
         ast::Stmt::ReturnStmt(_)
         | ast::Stmt::ThrowStmt(_)
@@ -268,12 +281,18 @@ fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
             .find_map(ast::Block::cast)
             .and_then(|b| can_complete_normally(&ast::Stmt::Block(b))),
         ast::Stmt::WhileStmt(it) => {
-            let infinite = it.condition().is_some_and(|c| is_true_literal(&c));
-            (infinite && !has_break_to(it.syntax())).then_some(false)
+            // 只有条件确实是常量表达式 `true` 时才停不下来；`while (x == 0 || true)`
+            // 不是常量表达式，循环可能正常结束（javac 的 `canCompleteNormally`）。
+            let infinite = it
+                .condition()
+                .is_none_or(|c| constant_bool(&c) == Some(true));
+            Some(!(infinite && !has_break_to(it.syntax())))
         }
         ast::Stmt::ForStmt(it) => {
-            let infinite = it.condition().is_none_or(|c| is_true_literal(&c));
-            (infinite && !has_break_to(it.syntax())).then_some(false)
+            let infinite = it
+                .condition()
+                .is_none_or(|c| constant_bool(&c) == Some(true));
+            Some(!(infinite && !has_break_to(it.syntax())))
         }
         ast::Stmt::LocalVarDecl(_)
         | ast::Stmt::ExprStmt(_)
@@ -288,11 +307,32 @@ fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
     }
 }
 
-fn is_true_literal(expr: &ast::Expr) -> bool {
+/// 常量表达式里的布尔值（JLS 15.29）：字面量、括号、`!` 和布尔 `&&` / `||` / `==` / `!=`。
+/// 含变量、字段或调用的表达式不是常量表达式，返回 `None`。
+fn constant_bool(expr: &ast::Expr) -> Option<bool> {
     match expr {
-        ast::Expr::Literal(lit) => lit.syntax().text() == "true",
-        ast::Expr::ParenExpr(it) => it.expr().is_some_and(|e| is_true_literal(&e)),
-        _ => false,
+        ast::Expr::Literal(lit) => match lit.kind()? {
+            SyntaxKind::TRUE_KW => Some(true),
+            SyntaxKind::FALSE_KW => Some(false),
+            _ => None,
+        },
+        ast::Expr::ParenExpr(it) => constant_bool(&it.expr()?),
+        ast::Expr::UnaryExpr(it) if it.op_token()?.kind() == SyntaxKind::BANG => {
+            constant_bool(&it.operand()?).map(|b| !b)
+        }
+        ast::Expr::BinaryExpr(it) => {
+            let op = it.op_kind()?;
+            let lhs = constant_bool(&it.lhs()?)?;
+            let rhs = constant_bool(&it.rhs()?)?;
+            match op {
+                SyntaxKind::AMP_AMP => Some(lhs && rhs),
+                SyntaxKind::PIPE_PIPE => Some(lhs || rhs),
+                SyntaxKind::EQ_EQ => Some(lhs == rhs),
+                SyntaxKind::NEQ => Some(lhs != rhs),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

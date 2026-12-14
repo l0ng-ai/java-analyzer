@@ -112,10 +112,15 @@ fn module_directive(p: &mut Parser<'_>) {
     let m = p.start();
     let kind = if p.at_contextual(REQUIRES_KW) {
         p.bump(REQUIRES_KW);
+        // JLS 7.7.1：`transitive` 和 `static` 的顺序随意。模块名本身也可以是
+        // `transitive`（`requires transitive;`），所以只在后面还有名字或 `static`
+        // 时才把它当修饰符。
         loop {
             if p.at(T![static]) {
                 p.bump(T![static]);
-            } else if p.at_contextual(TRANSITIVE_KW) && p.nth(1) == IDENT {
+            } else if p.at_contextual(TRANSITIVE_KW)
+                && (p.nth(1) == IDENT || p.nth(1) == T![static])
+            {
                 p.bump(TRANSITIVE_KW);
             } else {
                 break;

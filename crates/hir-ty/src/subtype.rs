@@ -64,7 +64,7 @@ pub fn all_super_tys(db: &dyn Db, ty: &Ty) -> Vec<Ty> {
 ///
 /// javac 在一次编译里只按名字认类：别的模块的签名里出现的同名类和本模块看到的是同一个，
 /// 所以副本之间互相赋值不报错（宁可漏报）。
-fn same_class(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
+pub(crate) fn same_class(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
     a == b || ((a.is_copy() || b.is_copy()) && a.binary_name(db) == b.binary_name(db))
 }
 
@@ -81,9 +81,10 @@ pub fn find_super(db: &dyn Db, ty: &Ty, target: ClassId) -> Option<Ty> {
     })
 }
 
-/// 泛型类的原始类型（类型实参为空）。
+/// 泛型类的原始类型（本类自己的类型实参没写全）。
 fn is_raw(db: &dyn Db, class: ClassId, args: &[Ty]) -> bool {
-    args.is_empty() && hir_def::class_header(db, class).is_some_and(|d| !d.type_params.is_empty())
+    let n = hir_def::class_header(db, class).map_or(0, |d| d.type_params.len());
+    args.len() < n
 }
 
 /// 类型本身是原始类型，或者它的父类型链上经过了原始类型（`class TreeList extends AbstractList`）：
@@ -201,12 +202,18 @@ pub fn is_subtype(db: &dyn Db, sub: &Ty, sup: &Ty) -> bool {
         (Ty::Primitive(a), Ty::Primitive(b)) => primitive_widens(*a, *b),
         (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
         (Ty::Null, _) => true,
+        // 捕获变量是它上界的子类型（`CAP extends Number` 可以当作 Number 用）
+        (Ty::Wildcard(Wildcard::Capture { upper, .. }), _) => is_subtype(db, upper, sup),
         // 还没推断出来的类型参数：从宽
         (_, Ty::TypeParam(_)) => true,
         (_, Ty::Intersection(parts)) => parts.iter().all(|p| is_subtype(db, sub, p)),
         (_, Ty::Wildcard(Wildcard::Unbounded)) => true,
         (_, Ty::Wildcard(Wildcard::Extends(bound))) => is_subtype(db, sub, bound),
         (_, Ty::Wildcard(Wildcard::Super(bound))) => is_subtype(db, bound, sub),
+        // 赋给捕获变量：只有当值在下界之内（`? super L` 捕获出来的变量收 L 及其子类型）
+        (_, Ty::Wildcard(Wildcard::Capture { lower, .. })) => lower
+            .as_ref()
+            .is_some_and(|lower| is_subtype(db, sub, lower)),
         (_, Ty::Class(class, _)) if is_object(db, *class) => true,
         (Ty::Array(a), Ty::Array(b)) => {
             if a.is_primitive() || b.is_primitive() {
@@ -238,6 +245,13 @@ fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_type(db, x, y))
     };
     match (a, b) {
+        (Ty::Class(x, xs), Ty::Class(y, ys)) if xs.len() != ys.len() => {
+            // 内部类的一边带着外层实参、另一边省略了（在外层类自己里面写的 `Inner`）：只比本类
+            // 自己的和两边都有的。本类的实参没写全（原始类型）时仍然算不同
+            let n = hir_def::class_header(db, *x).map_or(0, |d| d.type_params.len());
+            let common = xs.len().min(ys.len());
+            same_class(db, *x, *y) && common >= n && all_same(&xs[..common], &ys[..common])
+        }
         (Ty::Class(x, xs), Ty::Class(y, ys)) => same_class(db, *x, *y) && all_same(xs, ys),
         (Ty::Array(x), Ty::Array(y)) => same_type(db, x, y),
         (Ty::Wildcard(Wildcard::Extends(x)), Ty::Wildcard(Wildcard::Extends(y)))
@@ -348,7 +362,7 @@ impl<'a> Incompatibility<'a> {
                 (self.reliable)(*class)
                     && !is_raw(self.db, *class, args)
                     && hir_def::class_header(self.db, *class)
-                        .is_some_and(|d| d.type_params.len() == args.len())
+                        .is_some_and(|d| args.len() >= d.type_params.len())
                     && args.iter().all(|a| self.plain(a, true))
             }
             Ty::Array(element) => match &**element {
@@ -359,7 +373,14 @@ impl<'a> Incompatibility<'a> {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
                 in_args && self.plain(bound, true)
             }
+            // 捕获变量是真正的类型：上下界都确定就可以拿来下结论
+            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+                self.plain(upper, true)
+                    && lower.as_ref().is_none_or(|lower| self.plain(lower, true))
+            }
             Ty::TypeParam(param) => in_args || (self.in_scope)(*param),
+            // 基本类型是完全确定的：能不能转换成别的类型只看它自己
+            Ty::Primitive(_) => true,
             Ty::Unknown => in_args,
             _ => false,
         }
@@ -397,16 +418,29 @@ impl<'a> Incompatibility<'a> {
         if depth > 8 || self.is_unknown(sub) || self.is_unknown(sup) {
             return false;
         }
+        if sub == sup {
+            return false;
+        }
         let db = self.db;
         match (sub, sup) {
             (Ty::TypeParam(a), Ty::TypeParam(b)) if a == b => false,
+            // 捕获变量是它上界的子类型
+            (Ty::Wildcard(Wildcard::Capture { upper, .. }), _) => {
+                self.not_subtype(upper, sup, depth + 1)
+            }
+            // 值不是捕获变量的子类型，除非它在捕获变量的下界之内
+            (_, Ty::Wildcard(Wildcard::Capture { lower, .. })) => match lower {
+                Some(lower) => self.not_subtype(sub, lower, depth + 1),
+                None => true,
+            },
             // 类型变量是它的某个上界的子类型时才可能是 `sup` 的子类型
             (Ty::TypeParam(a), _) => self
                 .bounds_of(*a)
                 .iter()
                 .all(|bound| self.is_plain(bound) && self.not_subtype(bound, sup, depth + 1)),
-            // 具体的类型不是任何类型变量的子类型
-            (Ty::Class(..) | Ty::Array(_), Ty::TypeParam(_)) => true,
+            // 具体的类型不是任何类型变量的子类型（基本类型连装箱后也不行：目标变量可能是
+            // 别的包装类型）
+            (Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_), Ty::TypeParam(_)) => true,
             (Ty::Array(a), Ty::Array(b)) => match (&**a, &**b) {
                 (a, b) if self.is_unknown(a) || self.is_unknown(b) => false,
                 (Ty::Primitive(x), Ty::Primitive(y)) => x != y,
@@ -441,12 +475,19 @@ impl<'a> Incompatibility<'a> {
                     .iter()
                     .zip(sup_args.iter())
                     .any(|(arg, sup_arg)| {
-                        // 直接是被捕获的通配符：当作一个新的类型变量（捕获变量）
+                        // 直接是被捕获的通配符：当作一个新的类型变量（捕获变量）。已经捕获过的
+                        // （`Wildcard::Capture`，带着上下界）是确定的类型，按下面的一般情形判断
                         if let Ty::TypeParam(param) = arg {
                             if param.owner == owner {
-                                if let Some(w @ Ty::Wildcard(_)) = sub_args.get(param.idx as usize)
-                                {
-                                    return self.capture_not_contained(*param, w, sup_arg, depth);
+                                match sub_args.get(param.idx as usize) {
+                                    Some(captured @ Ty::Wildcard(Wildcard::Capture { .. })) => {
+                                        return self.not_contained(sup_arg, captured, depth);
+                                    }
+                                    Some(w @ Ty::Wildcard(_)) => {
+                                        return self
+                                            .capture_not_contained(*param, w, sup_arg, depth);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -540,9 +581,27 @@ impl<'a> Incompatibility<'a> {
     /// 捕获变量的上界：通配符的界和类型参数声明的上界（的交）。上界提到了类型参数
     /// （`T extends Comparable<T>`）时代换出来的是捕获变量，不深究，给 `None`。
     fn capture_uppers(&self, param: hir_def::TypeParamId, wildcard: &Ty) -> Option<Vec<Ty>> {
+        fn flatten(ty: &Ty, out: &mut Vec<Ty>) {
+            match ty {
+                Ty::Intersection(parts) => parts.iter().for_each(|part| flatten(part, out)),
+                other => out.push(other.clone()),
+            }
+        }
         let mut uppers: Vec<Ty> = Vec::new();
-        if let Ty::Wildcard(Wildcard::Extends(w)) = wildcard {
-            uppers.push((**w).clone());
+        match wildcard {
+            Ty::Wildcard(Wildcard::Extends(w)) => uppers.push((**w).clone()),
+            // 捕获变量的上界已经把声明上界并进去了
+            Ty::Wildcard(Wildcard::Capture { upper, .. }) => {
+                flatten(upper, &mut uppers);
+                if uppers.iter().any(|upper| !self.is_plain(upper)) {
+                    return None;
+                }
+                if uppers.is_empty() {
+                    uppers.push(Ty::object(self.db));
+                }
+                return Some(uppers);
+            }
+            _ => {}
         }
         for declared in type_param_bounds(self.db, param).iter() {
             if crate::method_resolution::mentions_type_param(declared) || !self.is_plain(declared) {
@@ -596,10 +655,40 @@ pub fn lub(db: &dyn Db, tys: &[Ty]) -> Ty {
     {
         return top.clone();
     }
+    let Some(minimal) = minimal_common_supertypes(db, tys) else {
+        return Ty::Unknown;
+    };
+    match minimal.as_slice() {
+        [only]
+            if hir_def::class_header(db, *only).is_some_and(|data| data.type_params.is_empty()) =>
+        {
+            Ty::class(*only)
+        }
+        _ => Ty::Unknown,
+    }
+}
+
+/// 最小上界是交集类型（擦除后）时，用它作为近似的推断结果：每个类型实参都是交集里每个
+/// 成员的子类型，适合继续做目标类型检查（`<T> T first(T a, T b)` 收 `String` 和 `Integer`）。
+pub fn lub_intersection(db: &dyn Db, tys: &[Ty]) -> Ty {
+    if tys.is_empty() || tys.iter().any(Ty::contains_unknown) {
+        return Ty::Unknown;
+    }
+    match minimal_common_supertypes(db, tys) {
+        Some(minimal) if !minimal.is_empty() => {
+            Ty::Intersection(minimal.into_iter().map(Ty::class).collect())
+        }
+        _ => Ty::Unknown,
+    }
+}
+
+/// 擦除后几个类的公共父类型里最具体的那些（可能不止一个：`String` 和 `Integer` 的
+/// `Serializable`、`Comparable` 等）。继承链解析不全时返回 `None`。
+fn minimal_common_supertypes(db: &dyn Db, tys: &[Ty]) -> Option<Vec<ClassId>> {
     let mut classes = Vec::with_capacity(tys.len());
     for ty in tys {
         let Ty::Class(class, _) = ty else {
-            return Ty::Unknown;
+            return None;
         };
         classes.push(*class);
     }
@@ -619,7 +708,7 @@ pub fn lub(db: &dyn Db, tys: &[Ty]) -> Ty {
         .iter()
         .all(|&class| with_supers(class).into_iter().all(resolved))
     {
-        return Ty::Unknown;
+        return None;
     }
     let common: Vec<ClassId> = with_supers(classes[0])
         .into_iter()
@@ -629,17 +718,15 @@ pub fn lub(db: &dyn Db, tys: &[Ty]) -> Ty {
                 .all(|&class| hir_def::is_subclass_of(db, class, sup))
         })
         .collect();
-    let mut minimal = common.iter().copied().filter(|&sup| {
-        !common
+    Some(
+        common
             .iter()
-            .any(|&other| other != sup && hir_def::is_subclass_of(db, other, sup))
-    });
-    match (minimal.next(), minimal.next()) {
-        (Some(only), None)
-            if hir_def::class_header(db, only).is_some_and(|data| data.type_params.is_empty()) =>
-        {
-            Ty::class(only)
-        }
-        _ => Ty::Unknown,
-    }
+            .copied()
+            .filter(|&sup| {
+                !common
+                    .iter()
+                    .any(|&other| other != sup && hir_def::is_subclass_of(db, other, sup))
+            })
+            .collect(),
+    )
 }

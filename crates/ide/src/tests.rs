@@ -12,6 +12,49 @@ fn position(fx: &Fixture) -> FilePosition {
     FilePosition { file_id, offset }
 }
 
+/// 第一个包含 `needle` 的文件里的位置。
+fn position_at(fx: &Fixture, needle: &str) -> FilePosition {
+    for file in &fx.files {
+        let text: &str = file.source.text(&fx.db);
+        if let Some(idx) = text.find(needle) {
+            return FilePosition {
+                file_id: file.file_id,
+                offset: syntax::TextSize::from(idx as u32),
+            };
+        }
+    }
+    panic!("fixture 里没有 `{needle}`");
+}
+
+/// 引用所在行的文本（去掉缩进）。
+fn reference_lines(fx: &Fixture, needle: &str, include_declaration: bool) -> Vec<String> {
+    let refs =
+        references::find_all_refs(&fx.db, position_at(fx, needle), include_declaration).unwrap();
+    let file = fx.file();
+    let text: &str = file.source.text(&fx.db);
+    refs.iter()
+        .map(|r| {
+            let start = usize::from(r.range.start());
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            text[line_start..line_end].trim().to_owned()
+        })
+        .collect()
+}
+
+/// 跳转到实现的目标（名字）。
+fn implementation_names(fx: &Fixture, needle: &str) -> Vec<String> {
+    navigation::goto_implementation(&fx.db, position_at(fx, needle))
+        .map(|result| {
+            result
+                .info
+                .iter()
+                .map(|nav| slice(fx, &nav.file, nav.focus_range).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn slice<'a>(fx: &'a Fixture, file: &NavFile, range: TextRange) -> &'a str {
     let NavFile::Source(file_id) = file else {
         panic!("目标不在源码里")
@@ -170,6 +213,91 @@ fn goto_implementation_of_methods_that_cannot_be_overridden() {
     }
 }
 
+/// 只有数组元素类型不同的重载不是同一条覆写链（#154）。
+const ARRAY_OVERLOADS: &str = r#"
+class Arr {
+    void take(int[] a) {}
+    void take(String[] a) {}
+    void opts(Integer... a) {}
+    void opts(String... a) {}
+    void use(Sub s) {
+        take(new int[0]);
+        take(new String[0]);
+        opts(1, 2);
+        opts("a", "b");
+        s.take(new long[0]);
+    }
+}
+class Sub extends Arr {
+    void take(long[] a) {}
+}
+"#;
+
+#[test]
+fn references_separate_array_element_overloads() {
+    let fx = fixture(ARRAY_OVERLOADS);
+    assert_eq!(
+        reference_lines(&fx, "take(int[] a)", false),
+        vec!["take(new int[0]);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "take(String[] a)", false),
+        vec!["take(new String[0]);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "opts(Integer... a)", false),
+        vec!["opts(1, 2);".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "opts(String... a)", false),
+        vec!["opts(\"a\", \"b\");".to_owned()]
+    );
+    assert_eq!(
+        reference_lines(&fx, "take(long[] a)", false),
+        vec!["s.take(new long[0]);".to_owned()]
+    );
+}
+
+#[test]
+fn goto_implementation_separates_array_element_overloads() {
+    let fx = fixture(ARRAY_OVERLOADS);
+    assert!(implementation_names(&fx, "take(int[] a)").is_empty());
+    assert!(implementation_names(&fx, "take(String[] a)").is_empty());
+    assert!(implementation_names(&fx, "opts(Integer... a)").is_empty());
+    assert!(implementation_names(&fx, "opts(String... a)").is_empty());
+    assert!(implementation_names(&fx, "take(long[] a)").is_empty());
+}
+
+#[test]
+fn override_family_follows_supertype_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    void put(T value) {}
+}
+class Sub extends Base<String> {
+    void put(String value) {}
+    void use(Sub s) {
+        s.put("x");
+    }
+}
+class User {
+    void use(Base<String> b) {
+        b.put("y");
+    }
+}
+"#,
+    );
+    assert_eq!(
+        reference_lines(&fx, "put(T value)", false),
+        vec!["s.put(\"x\");".to_owned(), "b.put(\"y\");".to_owned()]
+    );
+    assert_eq!(
+        implementation_names(&fx, "put(T value)"),
+        vec!["put".to_owned()]
+    );
+}
+
 #[test]
 fn references_include_other_files_and_writes() {
     let fx = fixture(
@@ -193,6 +321,34 @@ class User {
     assert_eq!(refs.iter().filter(|r| r.is_write).count(), 1);
     let user = fx.file_by_path("/a/User.java").file_id;
     assert!(refs.iter().any(|r| r.file_id == user));
+}
+
+#[test]
+fn references_keep_repeated_doc_links_separate_from_code() {
+    let fx = fixture(
+        r#"
+class Counter {
+    private int val$0ue;
+    private int value$extra;
+    /** {@link #value} and {@link #value}, not {@link #value$extra}. */
+    int get() { return value + value$extra; }
+}
+"#,
+    );
+    let pos = position(&fx);
+    let refs = references::find_all_refs(&fx.db, pos, false).unwrap();
+    assert_eq!(refs.len(), 3, "{refs:?}");
+    let file = fx.file().source;
+    let text = file.text(&fx.db);
+    let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
+    let code = ide_db::search::find_references(&fx.db, &def);
+    assert_eq!(code.len(), 1);
+    assert_eq!(
+        code[0].range.start(),
+        syntax::TextSize::from(text.find("value +").unwrap() as u32)
+    );
+    assert!(refs.iter().all(|r| &text[r.range] == "value"));
+    assert_eq!(references::highlight_related(&fx.db, pos).unwrap().len(), 4);
 }
 
 #[test]
@@ -672,6 +828,121 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
 }
 
 #[test]
+fn hover_substitutes_inferred_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Bo$0x<>("d");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Box(String t)");
+}
+
+#[test]
+fn hover_keeps_constructor_signature_with_explicit_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Bo$0x<String>("d");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Box(String t)");
+}
+
+#[test]
+fn hover_keeps_method_signature_for_generic_method_calls() {
+    let fx = fixture(
+        r#"
+class Main {
+    static <T> T id(T t) { return t; }
+    void f() {
+        String s = id$0("x");
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "static String id(String t)");
+}
+
+#[test]
+fn signature_help_substitutes_inferred_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Box<T> {
+    Box(T t) {}
+}
+class Main {
+    void f() {
+        Box<String> b = new Box<>($0"d");
+    }
+}
+"#,
+    );
+    let help = signature_help::signature_help(&fx.db, position(&fx)).unwrap();
+    assert_eq!(help.signatures.len(), 1);
+    assert_eq!(help.signatures[0].label, "Box(String t)");
+}
+
+/// #581 审查：继承来的内部类用菱形创建时，构造器签名也要代入自己的类型实参
+/// （`Sub extends Base<String>` 里 `new Inner<>(1)` 的 `U` 是 `Integer`），
+/// 不能因为类型实参列表里还跟着外层实参就放弃。
+#[test]
+fn hover_substitutes_inherited_inner_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+    }
+}
+class Sub extends Base<String> {
+    void f() {
+        new In$0ner<>(1);
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Inner(Integer u)");
+}
+
+#[test]
+fn signature_help_substitutes_inherited_inner_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+    }
+}
+class Sub extends Base<String> {
+    void f() {
+        new Inner<>(1$0);
+    }
+}
+"#,
+    );
+    let help = signature_help::signature_help(&fx.db, position(&fx)).unwrap();
+    assert_eq!(help.signatures.len(), 1);
+    assert_eq!(help.signatures[0].label, "Inner(Integer u)");
+}
+
+#[test]
 fn signature_help_tracks_active_parameter() {
     let fx = fixture(
         r#"
@@ -989,6 +1260,29 @@ fn folding_and_matching_brace() {
 }
 
 #[test]
+fn range_highlight_matches_full_highlight_at_token_boundaries() {
+    let fx =
+        fixture("class Foo { void before() {} void run(int α) { var next = α; } void after() {} }");
+    let file = fx.file().source;
+    let full = highlight::highlight(&fx.db, file, None);
+    assert!(full.len() >= 7);
+    for token in &full {
+        for range in [
+            token.range,
+            TextRange::empty(token.range.start()),
+            TextRange::empty(token.range.end()),
+        ] {
+            let expected: Vec<_> = full
+                .iter()
+                .copied()
+                .filter(|hl| range.intersect(hl.range).is_some())
+                .collect();
+            assert_eq!(highlight::highlight(&fx.db, file, Some(range)), expected);
+        }
+    }
+}
+
+#[test]
 fn semantic_highlight_distinguishes_symbols() {
     let fx = fixture(
         r#"
@@ -1056,6 +1350,198 @@ fn assist(fx: &Fixture, id: &str) -> Option<String> {
         .into_iter()
         .find(|a| a.id == id)?;
     Some(apply_change(fx, &found.change).remove(0).1)
+}
+
+/// 给 fixture 里的文件装上模块和源码根：包声明与目录的检查、移动文件都要用到。
+fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind)]) {
+    use base_db::{
+        salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
+        SourceRoot,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let source_roots: Vec<SourceRoot> = roots
+        .iter()
+        .map(|(path, kind)| SourceRoot {
+            path: PathBuf::from(path),
+            kind: *kind,
+        })
+        .collect();
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for file in &fx.files {
+        let dir = base_db::file_dir(&file.path);
+        let root = source_roots
+            .iter()
+            .filter(|root| {
+                let path = root.path.to_string_lossy().replace('\\', "/");
+                base_db::dir_is_within(&dir, path.trim_end_matches('/'))
+            })
+            .max_by_key(|root| root.path.components().count())
+            .map(|root| root.kind)
+            .unwrap_or(base_db::SourceRootKind::Main);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(0)),
+                    root,
+                },
+            },
+        );
+    }
+    let project = ProjectGraph {
+        modules: vec![ModuleData {
+            name: "app".to_owned(),
+            root: PathBuf::from("/app"),
+            source_roots,
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            transitive_dependencies: false,
+        }],
+        ..ProjectGraph::default()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+}
+
+#[test]
+fn assist_package_mismatch_changes_package_to_directory() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.b$0bb.demo;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "change_package").expect("应当提供改包声明的修复");
+    assert_eq!(text, "package com.example;\n\nclass Wrong {}\n");
+}
+
+/// 文件就在源码根下：目录对应的包是默认包，删掉多余的包声明。
+#[test]
+fn assist_package_mismatch_removes_package_in_source_root() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/Wrong.java
+package com.b$0bb.demo;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "change_package").expect("应当提供删除包声明的修复");
+    assert_eq!(text, "class Wrong {}\n");
+}
+
+#[test]
+fn assist_package_mismatch_moves_file_to_declared_package() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/x/y/Wrong.java
+package a.$0b;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let (_, file_id, offset) = fx.position();
+    let assists = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        },
+    );
+    let found = assists
+        .iter()
+        .find(|a| a.id == "move_to_package")
+        .expect("应当提供移动文件的修复");
+    assert!(found.change.edits.is_empty(), "{:?}", found.change);
+    assert_eq!(
+        found.change.file_renames,
+        [(file_id, "../../a/b/Wrong.java".to_owned())]
+    );
+
+    // 只在包声明的诊断范围上提供
+    let class_offset = fx.file().source.text(&fx.db).find("class").unwrap() as u32;
+    let elsewhere = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(class_offset.into()),
+        },
+    );
+    assert!(
+        !elsewhere.iter().any(|a| a.id == "move_to_package"),
+        "{elsewhere:?}"
+    );
+}
+
+/// 目标目录里已经有同名文件时不提供移动，免得覆盖。
+#[test]
+fn assist_package_mismatch_move_is_absent_when_target_exists() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/x/y/Wrong.java
+package a.$0b;
+
+class Wrong {}
+//- /app/src/main/java/a/b/Wrong.java
+package a.b;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let (_, file_id, offset) = fx.position();
+    let assists = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        },
+    );
+    assert!(
+        !assists.iter().any(|a| a.id == "move_to_package"),
+        "{assists:?}"
+    );
+}
+
+#[test]
+fn assist_add_package_declaration_from_directory() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/com/example/Wrong.java
+$0class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "add_package").expect("应当提供添加包声明的修复");
+    assert_eq!(text, "package com.example;\n\nclass Wrong {}\n");
 }
 
 #[test]
@@ -1687,6 +2173,69 @@ fn import_candidates(fx: &Fixture) -> Vec<String> {
         .collect()
 }
 
+/// 注解位置（`@Value`）只提供注解类型：Jackson 那些同名的嵌套 `Value` 不是注解，
+/// 不能占满候选名额，把 Spring 的 `@Value` 挤掉。
+#[test]
+fn assist_add_import_on_annotation_offers_only_annotation_types() {
+    let mut text = String::new();
+    for i in 0..10 {
+        text.push_str(&format!(
+            "//- /jackson/C{i}.java\npackage com.fasterxml.jackson.annotation;\npublic class C{i} {{ public static class Value {{}} }}\n"
+        ));
+    }
+    text.push_str(
+        "//- /spring/Value.java\npackage org.springframework.beans.factory.annotation;\npublic @interface Value { String value() default \"\"; }\n",
+    );
+    text.push_str(
+        "//- /app/Main.java\npackage app;\n\nclass Main {\n    @Val$0ue(\"${spring.data.redis.host}\")\n    String host;\n}\n",
+    );
+    let fx = fixture(&text);
+    assert_eq!(
+        import_candidates(&fx),
+        ["org.springframework.beans.factory.annotation.Value"]
+    );
+    let text = assist(&fx, "add_import").expect("应当提供导入");
+    assert!(
+        text.contains("import org.springframework.beans.factory.annotation.Value;"),
+        "{text}"
+    );
+}
+
+/// 不是注解名的位置照旧提供所有同名类，不过滤。
+#[test]
+fn assist_add_import_outside_annotation_keeps_all_kinds() {
+    let fx = fixture(
+        "//- /a/Value.java\npackage a;\npublic class Value {}\n//- /b/Value.java\npackage b;\npublic @interface Value {}\n//- /app/Main.java\npackage app;\n\nclass Main {\n    Val$0ue v;\n}\n",
+    );
+    assert_eq!(import_candidates(&fx), ["a.Value", "b.Value"]);
+}
+
+/// 注解位置没有注解类型可导入时，仍然提供“新建注解”的兜底操作。
+#[test]
+fn assist_add_import_on_annotation_without_annotation_type_keeps_create_annotation() {
+    let fx = fixture(
+        "//- /jackson/JacksonInject.java\npackage com.fasterxml.jackson.annotation;\npublic class JacksonInject { public static class Value {} }\n//- /app/Main.java\npackage app;\n\nclass Main {\n    @Val$0ue(\"x\")\n    String host;\n}\n",
+    );
+    assert!(import_candidates(&fx).is_empty());
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    let create = crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .find(|a| a.id == "create_annotation")
+        .expect("没有注解类型时应当提供新建注解");
+    assert_eq!(create.change.file_creates.len(), 1);
+    assert!(
+        create.change.file_creates[0]
+            .2
+            .contains("public @interface Value"),
+        "{:?}",
+        create.change.file_creates
+    );
+}
+
 /// 未解析的简单名限定了成员访问时，声明了这个静态成员的同名类排在最前；
 /// 别的同名类仍然提供，纯类型用法和找不到成员时保持原来的顺序。
 #[test]
@@ -2053,6 +2602,24 @@ fn assist_extract_variable() {
 }
 
 #[test]
+fn assist_extract_variable_fills_unbound_diamond_arguments() {
+    // A diamond without a target type leaves the constructed class's own type parameters; they
+    // are not in scope at the declaration, so they become `Object`. Type variables that are in
+    // scope stay.
+    let source = "import java.util.HashMap;\nimport java.util.List;\nclass Main {\n    <T> void f(List<T> items) {\n        new HashMap<>();\n        items.get(0);\n    }\n}\n";
+    let text = assist_on_selection(source, "new HashMap<>()", "extract_variable").unwrap();
+    assert!(
+        text.contains("HashMap<Object, Object> hashMap = new HashMap<>();"),
+        "{text}"
+    );
+    let text = assist_on_selection(source, "items.get(0)", "extract_variable").unwrap();
+    assert!(
+        text.contains("T t = items.get(0);") || text.contains("T get = items.get(0);"),
+        "{text}"
+    );
+}
+
+#[test]
 fn assist_extract_variable_from_a_whole_statement() {
     // `holder.getNames();` on its own (also what the `.var` postfix template selects): the
     // statement becomes the declaration.
@@ -2194,6 +2761,11 @@ class Main {
 
 /// 选中 `needle` 后取指定的代码操作并应用。
 fn assist_on_selection(source: &str, needle: &str, id: &str) -> Option<String> {
+    assist_on_selection_nth(source, needle, id, 0)
+}
+
+/// 同上，取同一个 id 的第 `nth`（从 0 数）个：提取的"替换全部"变体排在单个之后。
+fn assist_on_selection_nth(source: &str, needle: &str, id: &str, nth: usize) -> Option<String> {
     let fx = fixture(source);
     let start = source.find(needle).expect("fixture 里没有要选中的文本") as u32;
     let range = crate::FileRange {
@@ -2202,8 +2774,24 @@ fn assist_on_selection(source: &str, needle: &str, id: &str) -> Option<String> {
     };
     let found = crate::assists::assists(&fx.db, range)
         .into_iter()
-        .find(|a| a.id == id)?;
+        .filter(|a| a.id == id)
+        .nth(nth)?;
     Some(apply_change(&fx, &found.change).remove(0).1)
+}
+
+/// 选中 `needle` 后同一个 id 的代码操作有几个、带什么标题。
+fn assist_labels_on_selection(source: &str, needle: &str, id: &str) -> Vec<String> {
+    let fx = fixture(source);
+    let start = source.find(needle).expect("fixture 里没有要选中的文本") as u32;
+    let range = crate::FileRange {
+        file_id: fx.file().file_id,
+        range: TextRange::new(start.into(), (start + needle.len() as u32).into()),
+    };
+    crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .filter(|a| a.id == id)
+        .map(|a| a.label)
+        .collect()
 }
 
 #[test]
@@ -2299,6 +2887,88 @@ fn assist_extract_constant() {
         "{text}"
     );
     assert!(assist_on_selection(source, "a * 1024", "extract_constant").is_none());
+}
+
+#[test]
+fn assist_extract_constant_replace_all_occurrences() {
+    let source =
+        "class Main {\n    int f(int a) {\n        return a + 1024 + 1024 * 1024;\n    }\n}\n";
+    let labels = assist_labels_on_selection(source, "1024", "extract_constant");
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert!(
+        labels[1].contains('3') && (labels[1].contains("全部") || labels[1].contains("all")),
+        "替换全部的标题带出现次数: {labels:?}"
+    );
+    let text = assist_on_selection_nth(source, "1024", "extract_constant", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f(int a) {\n        return a + EXTRACTED + EXTRACTED * EXTRACTED;\n    }\n\n    private static final int EXTRACTED = 1024;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_constant_replace_all_skips_shadowed_name() {
+    // 同名的局部变量会遮住常量，替换进去就变成另一个符号了。
+    let source = "class Main {\n    int f() {\n        int EXTRACTED = 1;\n        return EXTRACTED + 1024 + 1024;\n    }\n}\n";
+    assert_eq!(
+        assist_labels_on_selection(source, "1024", "extract_constant").len(),
+        1
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_method_calls() {
+    let source = "class Main {\n    int calc(int x) { return x * 2; }\n    int f(int n) {\n        return calc(n) + calc(n);\n    }\n}\n";
+    let text = assist_on_selection_nth(source, "calc(n)", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int calc(int x) { return x * 2; }\n    int f(int n) {\n        int calc = calc(n);\n        return calc + calc;\n    }\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_respects_resolution() {
+    // 嵌套块里的 `value` 是局部变量，块外的两个 `value` 是字段：只替换解析到同一字段的那些。
+    let source = "class Main {\n    int f() {\n        int result = value;\n        {\n            int value = 1;\n            result += value;\n        }\n        result += value;\n        return result;\n    }\n    int value;\n}\n";
+    let text = assist_on_selection_nth(source, "value", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f() {\n        int extracted = value;\n        int result = extracted;\n        {\n            int value = 1;\n            result += value;\n        }\n        result += extracted;\n        return result;\n    }\n    int value;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_stops_at_writes() {
+    // 字段在两次出现之间被重新赋值：后面那次不能换成第一次提取的值。
+    let source = "class Main {\n    int f() {\n        int result = value + value;\n        value = 2;\n        return result + value;\n    }\n    int value;\n}\n";
+    let text = assist_on_selection_nth(source, "value", "extract_variable", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    int f() {\n        int extracted = value;\n        int result = extracted + extracted;\n        value = 2;\n        return result + value;\n    }\n    int value;\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_single_occurrence_has_no_replace_all_variant() {
+    let source = "class Main {\n    int f(int a) {\n        return a * 1024;\n    }\n}\n";
+    assert_eq!(
+        assist_labels_on_selection(source, "1024", "extract_constant").len(),
+        1
+    );
+    assert_eq!(
+        assist_labels_on_selection(source, "a * 1024", "extract_variable").len(),
+        1
+    );
+}
+
+#[test]
+fn assist_extract_field_replace_all_occurrences() {
+    let source = "class Main {\n    int f() {\n        return size() + size();\n    }\n    int size() { return 1; }\n}\n";
+    let text = assist_on_selection_nth(source, "size()", "extract_field", 1).unwrap();
+    assert_eq!(
+        text,
+        "class Main {\n    private final int size = size();\n\n    int f() {\n        return size + size;\n    }\n    int size() { return 1; }\n}\n"
+    );
 }
 
 #[test]
@@ -3150,6 +3820,97 @@ fn goto_definition_in_annotation_values() {
     }
 }
 
+#[test]
+fn goto_definition_in_lombok_onx_annotation_arg() {
+    let cases = [
+        (
+            "@RequiredArgsConstructor(onConstru$0ctor_ = @Lazy) class Main {}",
+            "onConstructor",
+        ),
+        (
+            "class Main { @Getter(onMeth$0od_ = @Lazy) int x; }",
+            "onMethod",
+        ),
+        (
+            "class Main { @Setter(onPar$0am_ = @Lazy) int x; }",
+            "onParam",
+        ),
+    ];
+    for (usage, expected) in cases {
+        let fx = fixture(&format!(
+            r#"
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {{
+    AnyAnnotation[] onConstructor() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {{
+    AnyAnnotation[] onMethod() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /lombok/Setter.java
+package lombok;
+public @interface Setter {{
+    AnyAnnotation[] onMethod() default {{}};
+    AnyAnnotation[] onParam() default {{}};
+    @interface AnyAnnotation {{}}
+}}
+//- /app/Lazy.java
+package app;
+public @interface Lazy {{}}
+//- /app/Main.java
+package app;
+import lombok.*;
+{usage}
+"#
+        ));
+        let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+        let nav = &result.info[0];
+        assert_eq!(slice(&fx, &nav.file, nav.focus_range), expected, "{usage}");
+        assert_eq!(nav.kind, SymbolKind::Method, "{usage}");
+    }
+}
+
+/// `@FieldNameConstants.Include` 的静态字段也生成 `Fields` 常量，常量解析回字段声明。
+#[test]
+fn goto_definition_of_lombok_field_name_constants() {
+    let fx = fixture(
+        r#"
+//- /lombok/experimental/FieldNameConstants.java
+package lombok.experimental;
+public @interface FieldNameConstants {
+    boolean onlyExplicitlyIncluded() default false;
+    @interface Include {}
+    @interface Exclude {}
+}
+//- /app/Config.java
+package app;
+import lombok.experimental.FieldNameConstants;
+@FieldNameConstants
+public class Config {
+    @FieldNameConstants.Include
+    static String staticKey;
+    @FieldNameConstants.Include
+    String instance;
+}
+//- /app/Main.java
+package app;
+class Main {
+    String run() {
+        return Config.Fields.staticK$0ey + Config.Fields.instance;
+    }
+}
+"#,
+    );
+    let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+    let nav = &result.info[0];
+    assert_eq!(nav.kind, SymbolKind::Field);
+    assert_eq!(slice(&fx, &nav.file, nav.focus_range), "staticKey");
+}
+
 /// 光标处调用跳到的方法 / 构造器声明的开头。
 fn constructor_target(text: &str) -> String {
     let fx = fixture(text);
@@ -3918,4 +4679,502 @@ mod class_path_reads_in_queries {
     fn resources() {
         check(true);
     }
+}
+
+/// 方法引用按固定个数找不到适用的重载时，按可变参数展开再找（JLS 15.13.1、15.12.2.4），
+/// 不能退回第一个声明的重载。
+#[test]
+fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
+    for (source, want) in [
+        (
+            "interface One { void accept(String s); }\nclass Use {\n    void f(Integer... a) {}\n    void f(String... a) {}\n    One one = this::f$0;\n}\n",
+            "void f(String... a)",
+        ),
+        (
+            "interface Exec { void run(); }\nclass Use {\n    @SafeVarargs static <T> T m(java.util.Comparator<T> c, T... xs) { return null; }\n    @SafeVarargs static <T> T m(T... xs) { return null; }\n    Exec exec = Use::m$0;\n}\n",
+            "@SafeVarargs static <T> T m(T... xs)",
+        ),
+        // commons-lang ObjectUtilsTest: `assertIllegalArgumentException(ObjectUtils::<String>median)`
+        (
+            "interface Executable { void execute() throws Throwable; }\nclass ObjectUtils {\n    @SafeVarargs static <T> T median(java.util.Comparator<T> c, T... items) { return null; }\n    @SafeVarargs static <T extends Comparable<? super T>> T median(T... items) { return null; }\n}\nclass ObjectUtilsTest {\n    static void assertIllegalArgumentException(Executable e) {}\n    void test() { assertIllegalArgumentException(ObjectUtils::<String>med$0ian); }\n}\n",
+            "@SafeVarargs static <T extends Comparable<? super T>> T median(T... items)",
+        ),
+        // 元素类型也比：`f(String...)` 比 `f(String, Object...)` 具体
+        (
+            "interface Sam { void run(String s); }\nclass D {\n    static void f(String x, Object... xs) {}\n    static void f(String... xs) {}\n    Sam s = D::f$0;\n}\n",
+            "static void f(String... xs)",
+        ),
+        // 以下防退化：固定个数适用的重载优先
+        (
+            "interface Two { void accept(String a, String b); }\nclass P {\n    static void g(String... a) {}\n    static void g(String a, Object b) {}\n    Two t = P::g$0;\n}\n",
+            "static void g(String a, Object b)",
+        ),
+        // 要推断候选自己的类型参数才能判断时，保留原来的选择（javac 选 `f(Object...)`）
+        (
+            "interface Sam { void run(String s); }\nclass GenericBound {\n    static <T extends Number> void f(T x, T... xs) {}\n    static void f(Object... xs) {}\n    Sam task = GenericBound::f$0;\n}\n",
+            "static void f(Object... xs)",
+        ),
+        // 写了类型实参时还要看类型参数的上界和个数，保留原来的选择（javac 选 `f(Object...)`）
+        (
+            "interface Sam { void run(String x); }\nclass P {\n    static <T extends String> void f(Object... x) {}\n    static <T extends Number> void f(String... x) {}\n    Sam s = P::<String>f$0;\n}\n",
+            "static <T extends String> void f(Object... x)",
+        ),
+        // 目标类型带通配符时函数类型的形参是近似的，保留原来的选择（javac 选 `f(String...)`）
+        (
+            "class W {\n    static <T extends CharSequence> String f(String... xs) { return \"\"; }\n    static <T extends Number> Integer f(Object... xs) { return 0; }\n    interface Sam<T extends String, R> { R run(T x0); }\n    static <R> R use(Sam<?, R> f) { return null; }\n    String test() { var x = use(W::<String>f$0); return x.substring(0); }\n}\n",
+            "static <T extends CharSequence> String f(String... xs)",
+        ),
+        // 原始接收者的成员签名要擦除，保留原来的选择（javac 选 `f(List<T>...)`）
+        (
+            "import java.util.List;\nclass RawReceiver<T> {\n    <U extends T> void f(List<T>... xs) {}\n    void f(Object... xs) {}\n    interface Sam { void run(List<String> x); }\n    static Sam bind(RawReceiver r) { return r::<String>f$0; }\n}\n",
+            "<U extends T> void f(List<T>... xs)",
+        ),
+        // 隐藏了父类的可变参数方法，被隐藏的不在候选里，保留原来的选择（javac 选 `f(String[])`）
+        (
+            "class HideParent {\n    static void f(String... xs) {}\n    static void f(Number... ns) {}\n}\nclass Hide extends HideParent {\n    static void f(String[] xs) {}\n    static void f(Object x, Object... rest) {}\n    interface Sam { void run(String x); }\n    Sam s = Hide::f$0;\n}\n",
+            "static void f(String[] xs)",
+        ),
+        // 目标是原始类型时函数类型的形参是近似的，保留原来的选择（javac 选 `f(List<String>)`）
+        (
+            "import java.util.List;\nclass RawTarget {\n    static <T> void f(List<String> x) {}\n    static void f(Object... xs) {}\n    interface Sam<T> { void run(List<T> x); }\n    Sam s = RawTarget::<String>f$0;\n}\n",
+            "static <T> void f(List<String> x)",
+        ),
+        // 函数类型的形参是类型变量时前两个阶段的结论不可靠，保留原来的选择（javac 选 `f(int)`）
+        (
+            "class FixedGenericUnbox {\n    static void f(int x) {}\n    static void f(Number... xs) {}\n    interface Sam<T extends Integer> { void run(T x); }\n    static <T extends Integer> Sam<T> bind() { return FixedGenericUnbox::f$0; }\n}\n",
+            "static void f(int x)",
+        ),
+    ] {
+        let fx = fixture(source);
+        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.len(), 1, "{source}");
+        let nav = &result.info[0];
+        let target = slice(&fx, &nav.file, nav.full_range);
+        assert!(target.starts_with(want), "{source}: {target}");
+    }
+}
+
+/// #565：经由子类拿到的内部类（`Sub extends Base<String>` 里的 `Inner`）的成员按外层实参
+/// 代换：悬停显示 `String`，`a.length()` 能跳转。
+#[test]
+fn inner_class_through_subclass_substitutes_outer_args() {
+    let base = "
+//- /p/Base.java
+package p;
+class Base<T> {
+    class Inner {
+        T get() { return null; }
+    }
+}
+class Sub extends Base<String> {}
+";
+    for body in [
+        "var a = new Inner().get();",
+        "var a = this.new Inner().get();",
+        "var a = new Sub().new Inner().get();",
+        "Inner i = null; var a = i.get();",
+        "Sub.Inner j = null; var a = j.get();",
+        "Base<String>.Inner k = null; var a = k.get();",
+    ] {
+        let source = format!(
+            "{base}//- /p/Use.java\npackage p;\nclass Use extends Sub {{\n    void f() {{\n        {body}\n        a.length();\n    }}\n}}\n"
+        );
+        let fx = fixture(&source);
+        let hover = hover::hover(&fx.db, position_at(&fx, "a = ")).unwrap();
+        assert_eq!(hover.info.signature, "String a", "{body}");
+        let result = navigation::goto_definition(&fx.db, position_at(&fx, "length()"))
+            .unwrap_or_else(|| panic!("{body}: 没有跳转目标"));
+        assert_eq!(result.info.len(), 1, "{body}");
+        let nav = &result.info[0];
+        assert_eq!(nav.kind, SymbolKind::Method, "{body}");
+        assert_eq!(nav.container.as_deref(), Some("java.lang.String"), "{body}");
+    }
+}
+
+#[test]
+fn references_to_varargs_overload_include_method_reference() {
+    let fx = fixture(
+        "interface One { void accept(String s); }\nclass Use {\n    void f(Integer... a) {}\n    void f(String... a) {}\n    One one = this::f;\n}\n",
+    );
+    assert_eq!(
+        reference_lines(&fx, "f(String", false),
+        vec!["One one = this::f;"]
+    );
+    assert!(reference_lines(&fx, "f(Integer", false).is_empty());
+}
+
+/// #595：class 文件字段只有带 `ConstantValue` 属性时才是常量；`static final int X = 初始化方法()`
+/// 不能当 switch 标签或注解值。字段来自 jar，注解类型和用法来自源码。
+#[test]
+fn binary_fields_without_constant_value_are_not_constant_expressions() {
+    use std::{path::Path, sync::Arc};
+
+    use classfile::{access, ClassContainer, ClassPath};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    struct Memory {
+        classes: Vec<(String, Vec<u8>)>,
+    }
+
+    impl ClassContainer for Memory {
+        fn display_name(&self) -> String {
+            "memory".into()
+        }
+        fn path(&self) -> &Path {
+            Path::new("/nonexistent/memory.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            self.classes.iter().map(|(name, _)| name.clone()).collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            self.classes
+                .iter()
+                .find(|(name, _)| name == binary_name)
+                .map(|(_, bytes)| bytes.clone())
+        }
+    }
+
+    fn utf8(out: &mut Vec<u8>, text: &str) {
+        out.push(1);
+        out.extend((text.len() as u16).to_be_bytes());
+        out.extend(text.as_bytes());
+    }
+
+    // `api/Consts`：三个没有 `ConstantValue` 的 final 字段，和一个带 `ConstantValue` 的 int。
+    let mut class = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    class.extend(14u16.to_be_bytes());
+    utf8(&mut class, "api/Consts"); // 1
+    class.extend([7, 0, 1]); // 2
+    utf8(&mut class, "java/lang/Object"); // 3
+    class.extend([7, 0, 3]); // 4
+    utf8(&mut class, "NOT_INT"); // 5
+    utf8(&mut class, "I"); // 6
+    utf8(&mut class, "NOT_STR"); // 7
+    utf8(&mut class, "Ljava/lang/String;"); // 8
+    utf8(&mut class, "BOXED"); // 9
+    utf8(&mut class, "Ljava/lang/Integer;"); // 10
+    utf8(&mut class, "GOOD"); // 11
+    utf8(&mut class, "ConstantValue"); // 12
+    class.push(3); // 13: Integer 3
+    class.extend(3i32.to_be_bytes());
+    class.extend(access::PUBLIC.to_be_bytes());
+    class.extend(2u16.to_be_bytes());
+    class.extend(4u16.to_be_bytes());
+    class.extend(0u16.to_be_bytes()); // interfaces
+    class.extend(4u16.to_be_bytes()); // fields
+    let fields = [
+        (5u16, 6u16, false),
+        (7, 8, false),
+        (9, 10, false),
+        (11, 6, true),
+    ];
+    for (name, descriptor, has_constant) in fields {
+        class.extend((access::PUBLIC | access::STATIC | access::FINAL).to_be_bytes());
+        class.extend(name.to_be_bytes());
+        class.extend(descriptor.to_be_bytes());
+        if has_constant {
+            class.extend(1u16.to_be_bytes()); // attributes_count
+            class.extend(12u16.to_be_bytes()); // ConstantValue
+            class.extend(2u32.to_be_bytes());
+            class.extend(13u16.to_be_bytes());
+        } else {
+            class.extend(0u16.to_be_bytes());
+        }
+    }
+    class.extend(0u16.to_be_bytes()); // methods
+    class.extend(0u16.to_be_bytes()); // class attributes
+
+    let source = r#"
+//- /app/IntAnno.java
+package app;
+@interface IntAnno { int value(); }
+//- /app/CaseInt.java
+package app;
+import api.Consts;
+class CaseInt {
+    static String f(int x) {
+        return switch (x) { case Consts.NOT_INT -> "x"; default -> "o"; };
+    }
+}
+//- /app/CaseStr.java
+package app;
+import api.Consts;
+class CaseStr {
+    static String f(String x) {
+        return switch (x) { case Consts.NOT_STR -> "x"; default -> "o"; };
+    }
+}
+//- /app/CaseBoxed.java
+package app;
+import api.Consts;
+class CaseBoxed {
+    static String f(int x) {
+        return switch (x) { case Consts.BOXED -> "x"; default -> "o"; };
+    }
+}
+//- /app/AnnoValue.java
+package app;
+import api.Consts;
+@IntAnno(Consts.NOT_INT) class AnnoValue { }
+//- /app/OkUse.java
+package app;
+import api.Consts;
+@IntAnno(Consts.GOOD)
+class OkUse {
+    static String f(int x) {
+        return switch (x) { case Consts.GOOD -> "x"; default -> "o"; };
+    }
+}
+"#;
+    let fixture_text = format!("{source}{}", test_fixture::MINICORE);
+    let kind = FileKind::Workspace {
+        module: None,
+        root: base_db::SourceRootKind::Main,
+    };
+    let mut files = Vec::new();
+    let mut ids = std::collections::HashMap::new();
+    for (idx, (path, content)) in test_fixture::split_fixture(&fixture_text)
+        .into_iter()
+        .enumerate()
+    {
+        ids.insert(path.clone(), FileId(idx as u32));
+        files.push((
+            FileId(idx as u32),
+            Some(FileChange::at_path(
+                &path,
+                Arc::from(content.as_str()),
+                kind,
+            )),
+        ));
+    }
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        class_path: Some(Arc::new(ClassPath::build(vec![Arc::new(Memory {
+            classes: vec![("api/Consts".to_owned(), class)],
+        })]))),
+        ..Change::default()
+    });
+    let analysis = host.analysis();
+    let diags = |path: &str| {
+        let file = ids[path];
+        let text = analysis.file_text(file).unwrap().unwrap();
+        analysis
+            .diagnostics(file, &DiagnosticsConfig::default())
+            .unwrap()
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    ide_diagnostics::DiagnosticCode::NonConstantCaseLabel
+                        | ide_diagnostics::DiagnosticCode::InvalidAnnotation
+                )
+            })
+            .map(|d| text[usize::from(d.range.start())..usize::from(d.range.end())].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(diags("/app/CaseInt.java"), ["Consts.NOT_INT"]);
+    assert_eq!(diags("/app/CaseStr.java"), ["Consts.NOT_STR"]);
+    assert_eq!(diags("/app/CaseBoxed.java"), ["Consts.BOXED"]);
+    assert_eq!(diags("/app/AnnoValue.java"), ["Consts.NOT_INT"]);
+    assert!(diags("/app/OkUse.java").is_empty());
+}
+
+/// #593：class 文件的构造器访问级别也要参与重载决议和诊断；包私有类型作为接收者时，
+/// 选它声明的成员或继承来的 `Object` 方法都不能通过。同包使用和 public 重载仍然合法。
+#[test]
+fn binary_constructors_and_hidden_receiver_types_are_checked() {
+    use std::{path::Path, sync::Arc};
+
+    use classfile::{access, ClassContainer, ClassPath};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    struct Memory {
+        classes: Vec<(String, Vec<u8>)>,
+    }
+
+    impl ClassContainer for Memory {
+        fn display_name(&self) -> String {
+            "memory".into()
+        }
+        fn path(&self) -> &Path {
+            Path::new("/nonexistent/access.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            self.classes.iter().map(|(name, _)| name.clone()).collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            self.classes
+                .iter()
+                .find(|(name, _)| name == binary_name)
+                .map(|(_, bytes)| bytes.clone())
+        }
+    }
+
+    fn utf8(out: &mut Vec<u8>, text: &str) {
+        out.push(1);
+        out.extend((text.len() as u16).to_be_bytes());
+        out.extend(text.as_bytes());
+    }
+
+    /// 只有类头和若干方法的 class 文件；方法没有 `Code` 属性，分析用不到字节码。
+    fn class(
+        name: &str,
+        super_name: &str,
+        class_access: u16,
+        methods: &[(u16, &str, &str)],
+    ) -> Vec<u8> {
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        out.extend((5 + 2 * methods.len() as u16).to_be_bytes());
+        utf8(&mut out, name); // 1
+        out.extend([7, 0, 1]); // 2
+        utf8(&mut out, super_name); // 3
+        out.extend([7, 0, 3]); // 4
+        for (_, method_name, descriptor) in methods {
+            utf8(&mut out, method_name);
+            utf8(&mut out, descriptor);
+        }
+        out.extend(class_access.to_be_bytes());
+        out.extend(2u16.to_be_bytes());
+        out.extend(4u16.to_be_bytes());
+        out.extend(0u16.to_be_bytes()); // interfaces
+        out.extend(0u16.to_be_bytes()); // fields
+        out.extend((methods.len() as u16).to_be_bytes());
+        for (idx, (method_access, _, _)) in methods.iter().enumerate() {
+            out.extend(method_access.to_be_bytes());
+            out.extend((5 + 2 * idx as u16).to_be_bytes());
+            out.extend((6 + 2 * idx as u16).to_be_bytes());
+            out.extend(0u16.to_be_bytes()); // method attributes
+        }
+        out.extend(0u16.to_be_bytes()); // class attributes
+        out
+    }
+
+    let classes = vec![
+        (
+            "api/P".to_owned(),
+            class(
+                "api/P",
+                "java/lang/Object",
+                access::PUBLIC,
+                &[
+                    (0, "<init>", "(I)V"),
+                    (access::PUBLIC, "<init>", "(Ljava/lang/String;)V"),
+                ],
+            ),
+        ),
+        (
+            "api/Base".to_owned(),
+            class(
+                "api/Base",
+                "java/lang/Object",
+                access::PUBLIC | access::ABSTRACT,
+                &[(0, "<init>", "(I)V")],
+            ),
+        ),
+        (
+            "api/Hidden".to_owned(),
+            class(
+                "api/Hidden",
+                "java/lang/Object",
+                0,
+                &[(access::PUBLIC, "h", "()Ljava/lang/String;")],
+            ),
+        ),
+        (
+            "api/Factory".to_owned(),
+            class(
+                "api/Factory",
+                "java/lang/Object",
+                access::PUBLIC,
+                &[(access::PUBLIC | access::STATIC, "make", "()Lapi/Hidden;")],
+            ),
+        ),
+    ];
+
+    let source = r#"
+//- /app/UseNew.java
+package app;
+import api.P;
+class UseNew {
+    void bad() { P p = new P(1); }
+    void ok() { P p = new P("s"); }
+}
+//- /app/Sub.java
+package app;
+import api.Base;
+class Sub extends Base {
+    Sub() { super(1); }
+}
+//- /app/UseDeclared.java
+package app;
+import api.Factory;
+class UseDeclared {
+    String bad() { return Factory.make().h(); }
+}
+//- /app/UseObject.java
+package app;
+import api.Factory;
+class UseObject {
+    String bad() { return Factory.make().toString(); }
+}
+//- /api/SamePackage.java
+package api;
+class SamePackage {
+    void ok() {
+        P p = new P(1);
+        Factory.make().h();
+    }
+}
+"#;
+    let fixture_text = format!("{source}{}", test_fixture::MINICORE);
+    let kind = FileKind::Workspace {
+        module: None,
+        root: base_db::SourceRootKind::Main,
+    };
+    let mut files = Vec::new();
+    let mut ids = std::collections::HashMap::new();
+    for (idx, (path, content)) in test_fixture::split_fixture(&fixture_text)
+        .into_iter()
+        .enumerate()
+    {
+        ids.insert(path.clone(), FileId(idx as u32));
+        files.push((
+            FileId(idx as u32),
+            Some(FileChange::at_path(
+                &path,
+                Arc::from(content.as_str()),
+                kind,
+            )),
+        ));
+    }
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        class_path: Some(Arc::new(ClassPath::build(vec![Arc::new(Memory {
+            classes,
+        })]))),
+        ..Change::default()
+    });
+    let analysis = host.analysis();
+    let inaccessible = |path: &str| -> Vec<String> {
+        let file = ids[path];
+        let text = analysis.file_text(file).unwrap().unwrap();
+        analysis
+            .diagnostics(file, &DiagnosticsConfig::default())
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.code == ide_diagnostics::DiagnosticCode::InaccessibleMember)
+            .map(|d| text[usize::from(d.range.start())..usize::from(d.range.end())].to_owned())
+            .collect()
+    };
+    assert_eq!(inaccessible("/app/UseNew.java"), ["P"]);
+    assert_eq!(inaccessible("/app/Sub.java"), ["super"]);
+    assert_eq!(inaccessible("/app/UseDeclared.java"), ["h"]);
+    assert_eq!(inaccessible("/app/UseObject.java"), ["toString"]);
+    assert!(inaccessible("/api/SamePackage.java").is_empty());
 }

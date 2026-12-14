@@ -28,6 +28,37 @@ use crate::data::{
     PrimitiveType, TypeParamData, TypeRef, Visibility, WildcardBound,
 };
 
+/// Lombok 的 `onX` / `onX_` 参数名映射到字节码里实际的注解元素名（去掉 Java 8+ 的尾随 `_`）。
+///
+/// 构造器注解对应 `onConstructor`，Getter/Setter/With/Wither/WithBy 对应 `onMethod`，
+/// Setter/With/Wither/EqualsAndHashCode 对应 `onParam`。
+pub fn lombok_onx_element(class_binary_name: &str, name: &str) -> Option<&'static str> {
+    match (class_binary_name, name.strip_suffix('_').unwrap_or(name)) {
+        (
+            "lombok/RequiredArgsConstructor"
+            | "lombok/AllArgsConstructor"
+            | "lombok/NoArgsConstructor",
+            "onConstructor",
+        ) => Some("onConstructor"),
+        (
+            "lombok/Getter"
+            | "lombok/Setter"
+            | "lombok/With"
+            | "lombok/experimental/WithBy"
+            | "lombok/experimental/Wither",
+            "onMethod",
+        ) => Some("onMethod"),
+        (
+            "lombok/Setter"
+            | "lombok/With"
+            | "lombok/experimental/Wither"
+            | "lombok/EqualsAndHashCode",
+            "onParam",
+        ) => Some("onParam"),
+        _ => None,
+    }
+}
+
 fn simple(annotation: &str) -> &str {
     annotation
         .rsplit(['.', '/', '$'])
@@ -549,6 +580,7 @@ fn method(
         throws: Vec::new(),
         flags,
         has_body: true,
+        has_default: false,
         decl,
     }
 }
@@ -579,6 +611,7 @@ fn constructor(data: &ClassData, params: Vec<ParamData>, flags: u32) -> MethodDa
         throws: Vec::new(),
         flags: Modifiers(flags | Modifiers::SYNTHETIC),
         has_body: true,
+        has_default: false,
         decl: data.decl,
     }
 }
@@ -605,11 +638,15 @@ fn add_constructor(
     let Some(bits) = level.bits() else {
         return;
     };
-    let exists = data
-        .methods
-        .iter()
-        .any(|m| m.is_constructor && m.params.len() == params.len());
-    let ctor_bits = if static_name.is_some() {
+    let exists = data.methods.iter().any(|m| {
+        m.is_constructor
+            && m.params.len() == params.len()
+            && m.params
+                .iter()
+                .zip(&params)
+                .all(|(a, b)| same_param_type(&a.ty, &b.ty))
+    });
+    let ctor_bits = if data.kind == ClassKind::Enum || static_name.is_some() {
         Modifiers::PRIVATE
     } else {
         bits
@@ -618,7 +655,7 @@ fn add_constructor(
         let ctor = constructor(data, params.clone(), ctor_bits);
         data.methods.push(ctor);
     }
-    if let Some(name) = static_name {
+    if let Some(name) = static_name.filter(|_| data.kind != ClassKind::Enum) {
         if !declared(data, name, params.len()) {
             let mut factory = method(
                 Name::new(name),
@@ -630,6 +667,14 @@ fn add_constructor(
             factory.type_params = data.type_params.clone();
             data.methods.push(factory);
         }
+    }
+}
+
+fn same_param_type(a: &TypeRef, b: &TypeRef) -> bool {
+    match (a, b) {
+        (TypeRef::Array(a), TypeRef::Array(b)) => same_param_type(a, b),
+        _ if a == b => true,
+        _ => type_parts(a).is_some_and(|(na, _)| type_parts(b).is_some_and(|(nb, _)| na == nb)),
     }
 }
 
@@ -1133,7 +1178,7 @@ fn add_super_builder(
     out.push(builder);
 }
 
-/// `@FieldNameConstants`：内部类 `Fields`，每个实例字段一个同名的字符串常量（`asEnum` 时是枚举）。
+/// `@FieldNameConstants`：内部类 `Fields`，每个符合条件的字段一个同名的字符串常量（`asEnum` 时是枚举）。
 fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassData> {
     let ann = &data.annotations;
     let bits = level(ann, "FieldNameConstants", "level")
@@ -1150,11 +1195,17 @@ fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassDa
         .enumerate()
         .filter(|(idx, f)| {
             let list = input.annotations(*idx);
-            !f.flags.is_static()
+            if has_qualified(list, "FieldNameConstants.Exclude") {
+                return false;
+            }
+            // `@Include` 优先于其余规则：静态字段、`$` 开头的字段和枚举常量也能显式加入
+            if has_qualified(list, "FieldNameConstants.Include") {
+                return true;
+            }
+            !only_included
+                && !f.flags.is_static()
                 && !f.is_enum_constant()
                 && !f.name.starts_with('$')
-                && !has_qualified(list, "FieldNameConstants.Exclude")
-                && (!only_included || has_qualified(list, "FieldNameConstants.Include"))
         })
         .map(|(_, f)| f)
         .collect();
@@ -1540,7 +1591,7 @@ pub(crate) fn apply(
     let class_builder = has(&class_ann, "Builder");
     let super_builder = has(&class_ann, "SuperBuilder");
 
-    if data.kind == ClassKind::Class {
+    if matches!(data.kind, ClassKind::Class | ClassKind::Enum) {
         let ctor_annotation = [
             "NoArgsConstructor",
             "AllArgsConstructor",
@@ -1550,7 +1601,7 @@ pub(crate) fn apply(
         .any(|name| has(&class_ann, name));
         // `@Data` / `@Value` / `@Builder` 隐含的构造器：类里已经有构造器、或者写了
         // `@XArgsConstructor` 时不生成；`@Data` / `@Value` 遇到 `@Builder` / `@SuperBuilder` 也让给它
-        let implied = !explicit_ctor && !ctor_annotation;
+        let implied = data.kind == ClassKind::Class && !explicit_ctor && !ctor_annotation;
         if has(&class_ann, "NoArgsConstructor") {
             annotated_constructor(data, &class_ann, "NoArgsConstructor", Vec::new());
         }
@@ -1577,7 +1628,7 @@ pub(crate) fn apply(
         }
 
         // `@StandardException`：异常的四个标准构造器
-        if has(&class_ann, "StandardException") {
+        if data.kind == ClassKind::Class && has(&class_ann, "StandardException") {
             let level = level(&class_ann, "StandardException", "access").unwrap_or(Level::Public);
             if let Some(bits) = level.bits() {
                 let string = || TypeRef::class("java/lang/String");
@@ -2273,6 +2324,25 @@ mod tests {
     }
 
     #[test]
+    fn field_name_constants_includes_explicit_static_fields() {
+        // 静态字段默认跳过，`@Include` 显式加入；`@Exclude` 优先于 `@Include`
+        let text = "@lombok.experimental.FieldNameConstants class A { String name; static int plain; @FieldNameConstants.Include static int key; @FieldNameConstants.Include @FieldNameConstants.Exclude int both; }";
+        let fields = class_of(text, "Fields");
+        let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["name", "key"]);
+        assert_eq!(
+            fields.fields[1].constant,
+            Some(FieldConstant::Str("key".into()))
+        );
+
+        // `onlyExplicitlyIncluded`：只有 `@Include` 的字段，静态和实例都一样
+        let text = "@lombok.experimental.FieldNameConstants(onlyExplicitlyIncluded = true) class B { String plain; @FieldNameConstants.Include static String key; @FieldNameConstants.Include int instance; }";
+        let fields = class_of(text, "Fields");
+        let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["key", "instance"]);
+    }
+
+    #[test]
     fn to_string_equals_and_with() {
         assert_eq!(
             methods_of("@lombok.ToString @lombok.EqualsAndHashCode class I {}", "I"),
@@ -2323,5 +2393,24 @@ mod tests {
         for (plural, single) in cases {
             assert_eq!(singularize(plural).as_deref(), single, "{plural}");
         }
+    }
+
+    #[test]
+    fn enum_constructors_and_same_arity_overloads() {
+        let text = "@lombok.RequiredArgsConstructor enum E { A; private final Integer code; private final String name; private final java.util.Set<Integer> useList; E(Integer code, String name) {} E(Integer code, String name, Integer... useType) {} }";
+        let data = class_of(text, "E");
+        assert_eq!(
+            methods_of(text, "E"),
+            ["<init>/2", "<init>/3", "<init>/3", "valueOf/1", "values/0"]
+        );
+        let generated = data
+            .methods
+            .iter()
+            .find(|m| m.is_constructor && m.flags.contains(crate::data::Modifiers::SYNTHETIC))
+            .unwrap();
+        assert_eq!(generated.flags.visibility(), Visibility::Private);
+
+        let text = "@lombok.RequiredArgsConstructor @lombok.AllArgsConstructor class Dup { private final int a; }";
+        assert_eq!(methods_of(text, "Dup"), ["<init>/1"]);
     }
 }

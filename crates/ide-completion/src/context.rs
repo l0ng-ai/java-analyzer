@@ -192,6 +192,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) file: SourceFile,
     pub(crate) offset: TextSize,
     pub(crate) original_root: SyntaxNode,
+    /// 可见性检查共用的包名，不随候选类型改变。
+    pub(crate) package: std::cell::OnceCell<String>,
     /// 光标前已经输入的标识符部分
     pub(crate) prefix: String,
     /// `prefix` 在原文里的范围
@@ -376,6 +378,7 @@ impl<'a> CompletionContext<'a> {
             file,
             offset,
             original_root,
+            package: std::cell::OnceCell::new(),
             prefix,
             source_range,
             kind: ContextKind::Expr {
@@ -772,8 +775,10 @@ impl<'a> CompletionContext<'a> {
             .name_ref()
             .map_or(SmolStr::new_static("value"), |name| name.text());
         let (class, _) = self.annotation_of_arg(arg)?;
+        let lookup =
+            hir::lombok_onx_element(&class.binary_name(self.db), &name).unwrap_or(name.as_str());
         let (idx, _) = class_data(self.db, class)?
-            .methods_named(&name)
+            .methods_named(lookup)
             .find(|(_, m)| m.params.is_empty())?;
         match method_sig(self.db, hir::MethodId { class, idx })
             .ret
@@ -791,13 +796,18 @@ impl<'a> CompletionContext<'a> {
         let TypeNs::Class(class) = hir::resolve_type_path(self.db, &self.scope, &segments)? else {
             return None;
         };
+        let binary_name = class.binary_name(self.db);
         let used = annotation
             .arg_list()
             .map(|list| {
                 list.args()
                     .filter(|other| other != arg)
                     .map(|other| match other.name_ref() {
-                        Some(name) => name.text(),
+                        Some(name) => {
+                            let text = name.text();
+                            hir::lombok_onx_element(&binary_name, &text)
+                                .map_or(text, SmolStr::new_static)
+                        }
                         None => SmolStr::new_static("value"),
                     })
                     .collect()
@@ -946,6 +956,27 @@ impl<'a> CompletionContext<'a> {
             _ => return None,
         };
         (!ty.is_unknown() && ty != Ty::Void).then_some(ty)
+    }
+
+    /// 光标前紧挨着的完整表达式的类型。
+    ///
+    /// 光标处的代码通常是残缺的：`if (task instanceo| CheckTask)` 会解析成 `task` 表达式
+    /// 加 `instanceo CheckTask` 局部变量声明，只看假树会以为这里是类型位置。原树里
+    /// `task` 仍然是表达式：从光标前的 token 往回找以它结尾的表达式并取类型，就能判断
+    /// 这里能不能写 `instanceof`。
+    pub(crate) fn preceding_expr_ty(&self) -> Option<Ty> {
+        let token =
+            syntax::algo::non_trivia_token_before(&self.original_root, self.source_range.start())?;
+        // `.` / `::` 之后是成员访问或方法引用，不是完整的表达式
+        if matches!(token.kind(), SyntaxKind::DOT | SyntaxKind::COLON_COLON) {
+            return None;
+        }
+        let end = token.text_range().end();
+        let expr = token.parent_ancestors().find_map(|node| {
+            let expr = ast::Expr::cast(node)?;
+            (expr.syntax().text_range().end() == end).then_some(expr)
+        })?;
+        self.sema.type_of_expr(self.file, &expr)
     }
 
     /// 由内到外的各层类（光标在局部类 / 匿名类里时从它们开始）。

@@ -257,6 +257,7 @@ package java.util;
 public class ArrayList<E> implements List<E> {
     public ArrayList() {}
     public ArrayList(int initialCapacity) {}
+    public ArrayList(java.util.Collection<? extends E> c) {}
     public int size() { return 0; }
     public boolean isEmpty() { return true; }
     public boolean contains(Object o) { return false; }

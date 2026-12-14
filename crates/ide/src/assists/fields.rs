@@ -375,12 +375,39 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     } else {
         edits.push(TextEdit::replace(expr.syntax().text_range(), name.clone()));
     }
+    let anchor = uses_locals.then_some(&stmt);
+    let other_occurrences = super::occurrences::equivalent_occurrences(ctx, &expr, anchor);
+    let make_edits = |replace_all: bool| {
+        let mut edits = edits.clone();
+        if replace_all {
+            edits.extend(
+                other_occurrences
+                    .iter()
+                    .map(|range| TextEdit::replace(*range, name.clone())),
+            );
+        }
+        edits.sort_by_key(|e| e.range.start());
+        edits
+    };
     out.push(ctx.assist(
         "extract_field",
         base_db::trs!("提取为字段", "Extract field"),
         AssistKind::RefactorExtract,
-        edits,
+        make_edits(false),
     ));
+    let count = other_occurrences.len() + 1;
+    if count > 1 {
+        out.push(ctx.assist(
+            "extract_field",
+            base_db::tr!(
+                "提取为字段（替换全部 {} 处）",
+                "Extract field (replace all {} occurrences)",
+                count
+            ),
+            AssistKind::RefactorExtract,
+            make_edits(true),
+        ));
+    }
 }
 
 /// 在字段名上：为字段类型的公开实例方法生成转发方法（类里已有同名同参数个数的方法时跳过）。

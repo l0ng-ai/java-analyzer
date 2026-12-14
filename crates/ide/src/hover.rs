@@ -237,7 +237,8 @@ pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult
 }
 
 /// 光标在方法调用的名字上时，代入接收者的类型实参（`Map<String, Integer>` 上的 `get` 返回
-/// `Integer`）和从调用结果反推出来的方法类型参数之后的签名。构造器调用代入 `new` 写出的类型实参。
+/// `Integer`）和从调用结果反推出来的方法类型参数之后的签名。构造器调用代入 `new` 写出的
+/// 类型实参，diamond 代入推断出来的类型实参。
 fn instantiated_signature(
     db: &dyn Db,
     file: base_db::SourceFile,
@@ -257,13 +258,13 @@ fn instantiated_signature(
             }
             (call.syntax().clone(), call.arg_list()?, None)
         }
-        // `new ArrayList<String>(src)`：光标在构造器调用的类名上。只认写出了类型实参、没有
-        // `outer.` 限定的：raw 和 `outer.new` 推断出的类型实参是 `Object`，diamond 没有代入
+        // `new ArrayList<String>(src)` / `new ArrayList<>(src)`：光标在构造器调用的类名上。
+        // 只认没有 `outer.` 限定的：raw 类型没有类型实参列表，`outer.new` 的推断不可靠
         None => {
             let ty = ast::ClassType::cast(name_ref.syntax().parent()?)?;
             let new = ast::NewExpr::cast(ty.syntax().parent()?)?;
             let n = ty.type_arg_list()?.args().count();
-            if new.qualifier().is_some() || n == 0 {
+            if new.qualifier().is_some() {
                 return None;
             }
             (new.syntax().clone(), new.arg_list()?, Some(n))
@@ -283,8 +284,10 @@ fn instantiated_signature(
         // 的类型参数没有代入；解析不了的实参显示成 `?`
         let n_class = class_data(db, method.class).map_or(0, |d| d.type_params.len());
         let unbound = |id: hir::TypeParamId| !subst.contains(id);
+        // diamond（`n == 0`）的类型实参来自推断结果，个数由推断保证；写出了类型实参时
+        // 个数必须和类声明对得上
         if sig.n_type_params > 0
-            || n != n_class
+            || (n > 0 && n != n_class)
             || sig
                 .params
                 .iter()

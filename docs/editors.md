@@ -315,7 +315,8 @@ The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be fou
   [Configuration](configuration.md).
 - Workspace classes resolve to their source files. An `archive` that names a module's
   output directory, such as `target/classes` or `build/classes/java/main`, selects that
-  module's copy of any duplicate class.
+  module's copy of any duplicate class. A jar `archive` likewise selects that jar's copy
+  when several jars on the class path contain the same class.
 - A class file outside the workspace and the class path, given as a directory `archive`
   with an `entry` or as the `archive` itself, gets a stub like a library class without
   sources. Only that file is read, so `binaryName` alone does not find it, and nested
@@ -373,6 +374,81 @@ Existing stubs are replaced in place on attachment. Future navigation and `class
 open the sources, and hover documentation and parameter names update. An explicit
 attachment replaces the previous one and survives project reimport within the same
 server session.
+
+### `java-analyzer/replaceLibraries`
+
+Replace the external libraries the server owns for each project. It is meant for
+compiled classes that are not part of the build-system class path: the compiled
+Kotlin output of OpenIDEA's Kotlin bridge, annotation-processor output, or any
+class-file directory or jar an editor keeps in sync. The analysis is language-neutral;
+no source files are parsed.
+
+```jsonc
+// Parameters
+{
+  "projects": [
+    {
+      "uri": "file:///work/app",              // module root, or any path in the module
+      "libraries": [
+        { "path": "/work/.openidea/kotlin/main", "test": false },
+        { "path": "/work/.openidea/kotlin/test", "test": true },
+        { "path": "/work/libs/extra.jar" }
+      ]
+    }
+  ]
+}
+// Result
+{
+  "changed": 1,
+  "projects": 1,
+  "libraries": 3,
+  "missing": [],
+  "unresolved": []
+}
+```
+
+- The request is a **full snapshot**, not an incremental update. Projects omitted
+  from `projects`, or libraries omitted from a project's `libraries`, are removed
+  from the server's owned set. `{ "projects": [] }` withdraws everything. Libraries
+  contributed by Maven, Gradle, `java-analyzer.toml` or workspace sources are not
+  affected.
+- A path may be a jar or a directory of class files; directories are read
+  recursively, including nested packages. Paths must be absolute; a `file:` URI is
+  also accepted. A missing path is kept in the snapshot but contributes no classes
+  and is listed in `missing`; send the snapshot again after the build produces it.
+- Class directories are not cached on disk: every request re-reads them, so a
+  client that rebuilds into the same directory only has to resend the snapshot.
+  When the classes and their summaries did not change, the response is
+  `changed: 0` and the server does not rebuild the class path or refresh
+  diagnostics. Publishing a fresh directory per build also works.
+- A class that exists both in workspace sources and in a managed directory
+  resolves to the workspace source. Passing `target/classes` next to `src` is
+  therefore safe: the source declaration wins.
+- `test: true` puts a library on the module's test class path: `projectClasspath`
+  with `scope: "test"` includes it, `runtime` does not. For now, name resolution
+  sees all class-path entries regardless of `test`; the flag controls the runtime
+  class path and future scope filtering.
+- The analysis class path is shared by the whole workspace: a library added for one
+  module can be resolved from any module. The per-project mapping controls the
+  runtime class path (`projectClasspath`) and leaves room for scope-aware
+  resolution later.
+- The project `uri` resolves like `projectClasspath`: a module root, a source file
+  or any path inside a module. A URI outside every module is listed in `unresolved`
+  and does not fail the whole request.
+- The snapshot is kept in memory and reapplied after project reimport within the
+  same server session; it is not written to disk. Send it again after the server
+  restarts. Only entries added by this request are replaced; attached sources and
+  workspace sources stay.
+- `changed` is the number of modules whose owned library set changed; when the
+  snapshot is identical but a directory's classes changed, it is `1`. The server
+  refreshes diagnostics and semantic tokens after a change, so open files see the
+  new APIs; an unchanged snapshot does not trigger a refresh.
+- Requests wait for project import and support `$/cancelRequest`. Relative library
+  paths return `InvalidParams`; a project URI that does not belong to a module is
+  reported in `unresolved`, not as an error.
+- `java-analyzer dap` imports the project on its own and does not see this in-memory
+  snapshot. When launching with extra libraries, pass the paths from
+  `projectClasspath` as `classPaths`.
 
 ### `java-analyzer/projectClasspath`
 
@@ -589,6 +665,137 @@ are always `null`. The target count matches the corresponding marker. If the pos
 does not identify an advice method name in the open file, the response is empty.
 The request has the same import, cancellation and content modification behavior as
 `springAopMarkers`.
+
+### `java-analyzer/springEventMarkers`
+
+Return Spring event markers for an open Java file. A `publishEvent` call points to the
+listeners of its event with `toListener`, and a listener points to the places that publish
+its event with `toPublisher`. Both directions use the same matching rules.
+
+```jsonc
+// Parameters
+{ "textDocument": { "uri": "file:///.../OrderService.java" } }
+// Result
+{
+  "markers": [
+    {
+      "range": { "start": { "line": 12, "character": 18 }, "end": { "line": 12, "character": 30 } },
+      "name": "publishEvent",
+      "direction": "toListener",        // or "toPublisher"
+      "targets": [
+        {
+          "location": {
+            "uri": "file:///.../OrderMail.java",
+            "range": { "start": { "line": 8, "character": 9 }, "end": { "line": 8, "character": 17 } }
+          },
+          "label": "OrderMail.onPlaced"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `range` covers `publishEvent`, or the listener's method or class name. Target ranges cover
+  the corresponding names. Positions use the negotiated encoding. Markers sort by range and
+  direction, targets by URI and range. A marker always has targets. When there are no
+  matches, the server omits the marker.
+- A publisher is a call to `ApplicationEventPublisher.publishEvent` on that type or a subtype
+  such as `ApplicationContext`, or a method reference to it. The event type is the static
+  type of the argument. A listener method's return value is published too, as Spring does:
+  arrays and collections by element, `CompletionStage` and reactive publishers by result.
+  Such a method has a marker in both directions. `@Async` listeners publish only the result of
+  a future. Calls on a Mockito call such as `verify(publisher)` are not publishers.
+- A listener is a method annotated with `@EventListener` or `@TransactionalEventListener`,
+  directly or through a composed annotation (`@AliasFor` included), a class that implements
+  `ApplicationListener<E>`, or a `@Bean` method that returns `ApplicationListener<E>`. The
+  annotation's `classes` or `value` takes precedence over the method parameter. A class that
+  inherits `onApplicationEvent` from a generic superclass is marked on its name.
+- A listener matches when the event type is assignable to the type it listens for. The type
+  arguments of the event count only if Spring can see them at run time: its class implements
+  `ResolvableTypeProvider`, or its static type is an interface or an abstract class. An object that is not an `ApplicationEvent` also matches as
+  `PayloadApplicationEvent<T>`.
+- Types that cannot be resolved match nothing. Raw `ApplicationListener`,
+  `SmartApplicationListener` and `GenericApplicationListener` decide at run time and have no
+  markers. Listeners passed to `addApplicationListener` or `addListeners` as lambdas are
+  outside this analysis, as are library classes and Kotlin.
+- Both files must belong to modules that some module depends on together, and publishers in
+  main sources don't point to listeners in test sources. `condition`, profiles and whether
+  the listener's class is registered as a bean are not considered.
+- Requests wait for project import and support `$/cancelRequest`. A workspace change
+  that interrupts a request produces `ContentModified`.
+
+For refreshes, declare `"java-analyzer/springEventMarkersChanged": true` in the client's
+`initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springEventMarkersChanged` with an empty object after Java or build-file
+changes or project import. Updates within about 300 milliseconds are batched into one
+notification.
+
+### `java-analyzer/springConfigAssociations`
+
+Return the Spring configuration associations of one open file in both directions. A
+configuration file (`application*.properties` / `.yml`) returns `keys`: each key with
+the `@ConfigurationProperties` member or metadata that declares it and the Java code
+that reads it. A Java file returns `uses`: each `@Value`, `Environment` lookup or
+`@ConditionalOnProperty` name with the configuration files that define it.
+
+```jsonc
+// Parameters
+{ "textDocument": { "uri": "file:///.../application.properties" } }
+// Result for a configuration file
+{
+  "keys": [
+    {
+      "key": "server.port",
+      "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 11 } },
+      "value": "8080",
+      "profile": null,
+      "metadata": { "type": "java.lang.Integer", "default": "8080", "description": "Server HTTP port.", "deprecated": false },
+      "declarations": [
+        {
+          "location": { "uri": "file:///.../ServerProperties.java", "range": { /* name range */ } },
+          "kind": "configurationProperties",   // or "metadata"
+          "label": "ServerProperties.port"
+        }
+      ],
+      "uses": [
+        {
+          "location": { "uri": "file:///.../SmsService.java", "range": { /* key range */ } },
+          "kind": "value",                     // "value" | "environment" | "conditionalOnProperty"
+          "label": "SmsService.apiKey"
+        }
+      ]
+    }
+  ],
+  "uses": [],
+  "complete": true
+}
+```
+
+- Keys use Spring's relaxed binding: `app.max-size`, `app.maxSize` and
+  `APP_MAX_SIZE` are the same key. A placeholder default (`${app.port:8080}`) is not
+  part of the key. `profile` is the `dev` of `application-dev.yml`; the default file
+  has `null`.
+- `metadata` is `null` for keys no metadata or `@ConfigurationProperties` class
+  describes. `declarations` entries without a `location` come from
+  `spring-configuration-metadata.json` only.
+- For a Java file the shape is `uses`: `key`, `range`, `kind`, `metadata`, the
+  binding `declarations`, and `definitions` (configuration files that set the key,
+  with `value` and `profile`). The arrays that do not apply are empty.
+- `complete` is `false` when the answer depends on dependency metadata or library
+  sources that are not attached. Workspace sources are always complete.
+- Results are in document order. Targets are deduplicated by location and sorted by
+  URI and range. Requests wait for project import, support `$/cancelRequest` and
+  produce `ContentModified` when a workspace change interrupts them.
+- There is no warmup request: after project import the server loads the Spring
+  metadata in the background when the workspace has Spring configuration, so the
+  first request finds warm caches.
+
+To refresh visible files after a Java, build or configuration file edit or after
+project import, declare `"java-analyzer/springConfigAssociationsChanged": true` in the
+client's `initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springConfigAssociationsChanged` with an empty object. Updates within
+about 300 milliseconds are batched into one notification.
 
 ### `java-analyzer/extractInterfaceInfo` and `java-analyzer/extractInterface`
 
@@ -912,6 +1119,7 @@ like `a.b().`.
 | `env` | Environment variables as an object. A `null` value removes the variable. |
 | `javaExec` | Java executable. Defaults to Java from the selected project JDK or available system Java. |
 | `console` | `internalConsole` by default, with output forwarded as DAP events and no standard input. `integratedTerminal` and `externalTerminal` use `runInTerminal` if the client advertises `supportsRunInTerminalRequest`. Input and output then go through that terminal. Otherwise the adapter uses the internal console. |
+| `shortenCommandLine` | How the class path reaches `java`, as in java-debug: `none` keeps it on the command line, `jarmanifest` writes a temporary jar with the manifest's `Class-Path`, `argfile` a temporary `@argfile` (JDK 9 and later). A chosen method applies whatever the length. Omitted or `auto`: see below. |
 | `sourcePaths` | Array of additional source directories for stack frames. |
 | `stepFilters` | Array of additional JDWP class exclusion patterns for stepping, beyond `java.*`, `javax.*`, `jdk.*`, `sun.*` and `com.sun.*`. Each pattern is nonempty and permits at most one `*` at the start or end. Invalid patterns fail the launch. |
 | `skipSynthetics` | Defaults to `false`. When enabled, stepping skips synthetic methods such as bridge methods unless the step started in one. |
@@ -919,10 +1127,11 @@ like `a.b().`.
 | `mavenSettings` | Maven settings file override, equivalent to server option `maven.settings`. |
 | `mavenLocalRepository` | Local Maven repository override, equivalent to server option `maven.localRepository`. |
 
-Class paths longer than 16 KiB are moved off the command line to stay within platform
-limits. JDK 9 and later use a temporary `@argfile`. Earlier JDKs use a temporary jar
-with the manifest's `Class-Path`, so the debuggee's `java.class.path` contains only
-that jar.
+By default the class path moves off the command line only when the command line would exceed
+the platform's limit (32,000 characters on Windows, 120,000 elsewhere). JDK 9 and later use a
+temporary `@argfile`. Earlier JDKs use a temporary jar with the manifest's `Class-Path`, so the
+debuggee's `java.class.path` contains only that jar, and on JDK 8 `classpath*:` scans of a package
+root (`ClassLoader.getResources("")`) don't see the jars it lists.
 
 The adapter runs in its own process. It reads `java-analyzer.toml` and accepts editor
 settings through the launch or attach arguments. Project `[jdk]` and `[maven]` settings

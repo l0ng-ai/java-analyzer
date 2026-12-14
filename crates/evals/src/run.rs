@@ -136,11 +136,13 @@ impl Env {
         })
     }
 
-    /// 把依赖库的源文件编译并打成 jar（不带源码，和没有 sources jar 的第三方库一样）。
+    /// 把依赖库的源文件编译成 jar（不带源码，和没有 sources jar 的第三方库一样）；
+    /// `directory` 为真时保留编译输出目录，模拟 Kotlin 等语言的 class 文件目录。
     fn build_library(
         &self,
         dir: &Path,
         files: &[&crate::scenario::LibFile],
+        directory: bool,
     ) -> Result<PathBuf, String> {
         let io = |err: std::io::Error| format!("无法写入 {}: {err}", dir.display());
         let classes = dir.join("classes");
@@ -173,6 +175,9 @@ impl Env {
         }
         if has_java {
             run_tool(&self.jdk_home.join("bin/javac"), &args)?;
+        }
+        if directory {
+            return Ok(classes);
         }
         let jar = dir.join("lib.jar");
         run_tool(
@@ -231,9 +236,14 @@ impl Env {
             names.dedup();
             for name in names {
                 let files: Vec<_> = scenario.libs.iter().filter(|f| f.lib == name).collect();
-                let built = self.build_library(&dir.join(name), &files);
-                let jar = match built {
-                    Ok(jar) => jar,
+                let directory = files[0].dir;
+                if files.iter().any(|file| file.dir != directory) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!("依赖库 `{name}` 不能同时用 `lib:` 和 `libdir:`"));
+                }
+                let built = self.build_library(&dir.join(name), &files, directory);
+                let path = match built {
+                    Ok(path) => path,
                     Err(err) => {
                         let _ = std::fs::remove_dir_all(&dir);
                         return Err(format!("依赖库 `{name}` 构建失败: {err}"));
@@ -254,7 +264,7 @@ impl Env {
                 }
                 graph.libraries.push(LibraryData {
                     name: name.to_owned(),
-                    jar,
+                    jar: path,
                     sources: None,
                 });
             }
@@ -995,6 +1005,47 @@ impl Checker<'_> {
                         .map_or_else(|| format!("?{:?}", target.range), |(name, _)| name.clone());
                     actual.push(name);
                 }
+                let mut wanted = expected.clone();
+                actual.sort();
+                wanted.sort();
+                if actual != wanted {
+                    return Err(format!("应当是 {wanted:?}，实际: {actual:?}"));
+                }
+                Ok(())
+            }
+            Expectation::EventMarkers {
+                at,
+                to_listener,
+                expected,
+            } => {
+                let position = self.position(at)?;
+                let direction = if *to_listener {
+                    ide::EventMarkerDirection::ToListener
+                } else {
+                    ide::EventMarkerDirection::ToPublisher
+                };
+                let markers = self
+                    .analysis
+                    .spring_event_markers(position.file_id)
+                    .map_err(|_| CANCELLED)?;
+                let marker = markers.iter().find(|m| {
+                    m.direction == direction
+                        && contains_position(m.range, u32::from(position.offset))
+                });
+                let mut actual: Vec<String> = marker
+                    .iter()
+                    .flat_map(|marker| &marker.targets)
+                    .map(|target| {
+                        self.scenario
+                            .markers
+                            .iter()
+                            .find(|(_, m)| {
+                                target.file_id == FileId(m.file as u32)
+                                    && contains_position(target.range, m.offset)
+                            })
+                            .map_or_else(|| format!("?{}", target.label), |(name, _)| name.clone())
+                    })
+                    .collect();
                 let mut wanted = expected.clone();
                 actual.sort();
                 wanted.sort();

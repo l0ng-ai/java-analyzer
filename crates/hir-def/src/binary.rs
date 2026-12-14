@@ -204,6 +204,7 @@ pub fn lower_class_file(class: &ClassFile) -> ClassData {
                 throws,
                 flags,
                 has_body: !is_abstract,
+                has_default: m.has_annotation_default,
                 decl: None,
             })
         })
@@ -287,6 +288,15 @@ fn lower_type_params(params: &[TypeParamSig]) -> Vec<TypeParamData> {
         .collect()
 }
 
+fn lower_jtype_arg(arg: &TypeArg) -> TypeRef {
+    match arg {
+        TypeArg::Unbounded => TypeRef::Wildcard(WildcardBound::Unbounded),
+        TypeArg::Extends(t) => TypeRef::Wildcard(WildcardBound::Extends(Box::new(lower_jtype(t)))),
+        TypeArg::Super(t) => TypeRef::Wildcard(WildcardBound::Super(Box::new(lower_jtype(t)))),
+        TypeArg::Exact(t) => lower_jtype(t),
+    }
+}
+
 fn lower_jtype(ty: &JType) -> TypeRef {
     match ty {
         JType::Base(base) => TypeRef::Primitive(match base {
@@ -299,22 +309,21 @@ fn lower_jtype(ty: &JType) -> TypeRef {
             BaseType::Float => PrimitiveType::Float,
             BaseType::Double => PrimitiveType::Double,
         }),
-        JType::Class { name, args } => TypeRef::Class {
-            name: SmolStr::new(name),
-            args: args
-                .iter()
-                .map(|arg| match arg {
-                    TypeArg::Unbounded => TypeRef::Wildcard(WildcardBound::Unbounded),
-                    TypeArg::Extends(t) => {
-                        TypeRef::Wildcard(WildcardBound::Extends(Box::new(lower_jtype(t))))
-                    }
-                    TypeArg::Super(t) => {
-                        TypeRef::Wildcard(WildcardBound::Super(Box::new(lower_jtype(t))))
-                    }
-                    TypeArg::Exact(t) => lower_jtype(t),
-                })
-                .collect(),
-        },
+        JType::Class {
+            name,
+            args,
+            outer_args,
+        } => {
+            // `TypeRef::Class` 的实参是自己的在前、外层类的在后（和内层到外层一致）
+            let mut lowered: Vec<TypeRef> = args.iter().map(lower_jtype_arg).collect();
+            for outer in outer_args {
+                lowered.extend(outer.iter().map(lower_jtype_arg));
+            }
+            TypeRef::Class {
+                name: SmolStr::new(name),
+                args: lowered,
+            }
+        }
         JType::TypeVar(name) => TypeRef::TypeVar(Name::new(name)),
         JType::Array(element) => TypeRef::Array(Box::new(lower_jtype(element))),
     }
@@ -372,5 +381,89 @@ mod tests {
         assert_eq!(data.methods.len(), 1, "桥接方法应被过滤");
         assert_eq!(data.methods[0].ret, TypeRef::TypeVar(Name::new("K")));
         assert_eq!(data.fields[0].ty, TypeRef::Primitive(PrimitiveType::Int));
+    }
+
+    /// 二进制泛型签名里内部类的外层实参（`Lp/Box<TT;>.Item;`）要保留，返回类型才能代换。
+    #[test]
+    fn retains_enclosing_type_arguments_of_inner_classes() {
+        let class = ClassFile {
+            access: access::PUBLIC,
+            name: "p/Use".into(),
+            super_name: Some("java/lang/Object".into()),
+            signature: Some("Ljava/lang/Object;".into()),
+            methods: vec![MethodInfo {
+                access: access::PUBLIC | access::STATIC,
+                name: "make".into(),
+                descriptor: "(Lp/Box;)Lp/Box$Item;".into(),
+                signature: Some("<T:Ljava/lang/Object;>(Lp/Box<TT;>;)Lp/Box<TT;>.Item;".into()),
+                ..MethodInfo::default()
+            }],
+            ..ClassFile::default()
+        };
+        let data = lower_class_file(&class);
+        let method = &data.methods[0];
+        assert_eq!(
+            method.params[0].ty,
+            TypeRef::Class {
+                name: "p/Box".into(),
+                args: vec![TypeRef::TypeVar(Name::new("T"))],
+            }
+        );
+        assert_eq!(
+            method.ret,
+            TypeRef::Class {
+                name: "p/Box$Item".into(),
+                args: vec![TypeRef::TypeVar(Name::new("T"))],
+            }
+        );
+    }
+
+    /// 非静态成员类的构造器在描述符里带着外层实例形参，源码里看不到：降级时去掉，
+    /// 有泛型签名时签名本身就不含它。
+    #[test]
+    fn inner_class_constructor_drops_the_outer_instance_parameter() {
+        let inner = |signature: Option<&str>, descriptor: &str| ClassFile {
+            access: access::PUBLIC,
+            name: "p/Outer$Inner".into(),
+            super_name: Some("java/lang/Object".into()),
+            signature: Some("<T:Ljava/lang/Object;>Ljava/lang/Object;".into()),
+            inner_classes: vec![InnerClassInfo {
+                inner: "p/Outer$Inner".into(),
+                outer: Some("p/Outer".into()),
+                inner_name: Some("Inner".into()),
+                access: access::PUBLIC,
+            }],
+            methods: vec![MethodInfo {
+                access: access::PUBLIC,
+                name: "<init>".into(),
+                descriptor: descriptor.into(),
+                signature: signature.map(str::to_owned),
+                ..MethodInfo::default()
+            }],
+            ..ClassFile::default()
+        };
+
+        // 描述符 `(Lp/Outer;I)V`：第一个形参是外层实例，去掉
+        let data = lower_class_file(&inner(None, "(Lp/Outer;I)V"));
+        assert_eq!(data.outer.as_deref(), Some("p/Outer"));
+        assert!(!data.flags.is_static());
+        let (_, ctor) = data.constructors().next().expect("构造器");
+        assert_eq!(ctor.params.len(), 1);
+        assert_eq!(ctor.params[0].ty, TypeRef::Primitive(PrimitiveType::Int));
+
+        // 泛型签名 `(Ljava/util/List<TT;>;)V` 不含外层实例，保留它写出的形参
+        let data = lower_class_file(&inner(
+            Some("(Ljava/util/List<TT;>;)V"),
+            "(Lp/Outer;Ljava/util/List;)V",
+        ));
+        let (_, ctor) = data.constructors().next().expect("构造器");
+        assert_eq!(ctor.params.len(), 1);
+        assert_eq!(
+            ctor.params[0].ty,
+            TypeRef::Class {
+                name: "java/util/List".into(),
+                args: vec![TypeRef::TypeVar(Name::new("T"))],
+            }
+        );
     }
 }

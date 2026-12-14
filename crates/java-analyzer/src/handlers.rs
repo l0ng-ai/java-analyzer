@@ -8,6 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::Context;
 use ide::{FileId, FilePosition, NavigationTarget, RangeInfo};
 use lsp_types::{self as lsp, Url};
+use syntax::TextRange;
 
 use crate::{
     global_state::Snapshot,
@@ -1272,7 +1273,7 @@ pub fn code_action(
         }
     }
     for assist in assists {
-        let kind = proto::code_action_kind(assist.kind);
+        let kind = proto::assist_code_action_kind(&assist);
         let accepted = wanted.is_none_or(|only| {
             only.iter().any(|prefix| {
                 let (kind, prefix) = (kind.as_str(), prefix.as_str());
@@ -1282,8 +1283,11 @@ pub fn code_action(
                         .is_some_and(|rest| rest.starts_with('.'))
             })
         });
-        // 新建文件的操作需要客户端支持
-        if !accepted || (!assist.change.file_creates.is_empty() && !snap.config.create_file_ops) {
+        // 新建 / 改名文件的操作需要客户端支持
+        if !accepted
+            || (!assist.change.file_creates.is_empty() && !snap.config.create_file_ops)
+            || (!assist.change.file_renames.is_empty() && !snap.config.rename_file_ops)
+        {
             continue;
         }
         let is_fix = assist.kind == ide::AssistKind::QuickFix;
@@ -1517,35 +1521,157 @@ pub fn spring_bean_markers(
     Ok(lsp_ext::SpringBeanMarkersResult { markers })
 }
 
-/// AOP 目标常在别的文件：每个文件只取一次文本和行索引。
-type AopTargetDocs = std::collections::HashMap<FileId, Option<(Url, Doc)>>;
+/// 标记的目标常在别的文件：每个文件只取一次文本和行索引。
+type TargetDocs = std::collections::HashMap<FileId, Option<(Url, Doc)>>;
+
+/// 目标文件里的范围转成 LSP 位置；文件没有 URL 时为空。
+fn target_location(
+    snap: &Snapshot,
+    docs: &mut TargetDocs,
+    file_id: FileId,
+    range: TextRange,
+) -> anyhow::Result<Option<lsp::Location>> {
+    let entry = match docs.entry(file_id) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let doc = snap
+                .url(file_id)
+                .map(|url| snap.doc(file_id).map(|doc| (url, doc)));
+            e.insert(doc.transpose()?)
+        }
+    };
+    Ok(entry.as_ref().map(|(url, doc)| lsp::Location {
+        uri: url.clone(),
+        range: doc.range(range),
+    }))
+}
+
+fn spring_config_metadata(
+    metadata: Option<ide::ConfigMetadataInfo>,
+) -> Option<lsp_ext::SpringConfigMetadata> {
+    metadata.map(|metadata| lsp_ext::SpringConfigMetadata {
+        ty: metadata.ty,
+        default: metadata.default,
+        description: metadata.description,
+        deprecated: metadata.deprecated,
+    })
+}
+
+fn spring_config_declarations(
+    snap: &Snapshot,
+    docs: &mut TargetDocs,
+    declarations: Vec<ide::ConfigDeclaration>,
+) -> anyhow::Result<Vec<lsp_ext::SpringConfigDeclaration>> {
+    let mut out = Vec::with_capacity(declarations.len());
+    for declaration in declarations {
+        let location = match declaration.location {
+            Some((file_id, range)) => target_location(snap, docs, file_id, range)?,
+            None => None,
+        };
+        out.push(lsp_ext::SpringConfigDeclaration {
+            location,
+            kind: match declaration.kind {
+                ide::ConfigDeclarationKind::ConfigurationProperties => {
+                    lsp_ext::SpringConfigDeclarationKind::ConfigurationProperties
+                }
+                ide::ConfigDeclarationKind::Metadata => {
+                    lsp_ext::SpringConfigDeclarationKind::Metadata
+                }
+            },
+            label: declaration.label,
+        });
+    }
+    Ok(out)
+}
+
+fn spring_config_use_kind(kind: ide::ConfigUseKind) -> lsp_ext::SpringConfigUseKind {
+    match kind {
+        ide::ConfigUseKind::Value => lsp_ext::SpringConfigUseKind::Value,
+        ide::ConfigUseKind::Environment => lsp_ext::SpringConfigUseKind::Environment,
+        ide::ConfigUseKind::ConditionalOnProperty => {
+            lsp_ext::SpringConfigUseKind::ConditionalOnProperty
+        }
+    }
+}
+
+pub fn spring_config_associations(
+    snap: Snapshot,
+    params: lsp_ext::SpringConfigAssociationsParams,
+) -> anyhow::Result<lsp_ext::SpringConfigAssociationsResult> {
+    let file_id = snap.file_id(&params.text_document.uri)?;
+    let doc = snap.doc(file_id)?;
+    let found = snap.analysis.spring_config_associations(file_id)?;
+    let mut docs: TargetDocs = Default::default();
+    let mut keys = Vec::with_capacity(found.keys.len());
+    for key in found.keys {
+        let mut uses = Vec::with_capacity(key.uses.len());
+        for site in key.uses {
+            let Some(location) = target_location(&snap, &mut docs, site.file_id, site.range)?
+            else {
+                continue;
+            };
+            uses.push(lsp_ext::SpringConfigUseSite {
+                location,
+                kind: spring_config_use_kind(site.kind),
+                label: site.label,
+            });
+        }
+        keys.push(lsp_ext::SpringConfigKey {
+            key: key.key,
+            range: doc.range(key.range),
+            value: key.value,
+            profile: key.profile,
+            metadata: spring_config_metadata(key.metadata),
+            declarations: spring_config_declarations(&snap, &mut docs, key.declarations)?,
+            uses,
+        });
+    }
+    let mut uses = Vec::with_capacity(found.uses.len());
+    for usage in found.uses {
+        let mut definitions = Vec::with_capacity(usage.definitions.len());
+        for definition in usage.definitions {
+            let Some(location) =
+                target_location(&snap, &mut docs, definition.file_id, definition.range)?
+            else {
+                continue;
+            };
+            definitions.push(lsp_ext::SpringConfigDefinition {
+                location,
+                value: definition.value,
+                profile: definition.profile,
+            });
+        }
+        uses.push(lsp_ext::SpringConfigUse {
+            key: usage.key,
+            range: doc.range(usage.range),
+            kind: spring_config_use_kind(usage.kind),
+            metadata: spring_config_metadata(usage.metadata),
+            declarations: spring_config_declarations(&snap, &mut docs, usage.declarations)?,
+            definitions,
+        });
+    }
+    Ok(lsp_ext::SpringConfigAssociationsResult {
+        keys,
+        uses,
+        complete: found.complete,
+    })
+}
 
 /// 把分析层的 AOP 目标转成 LSP 位置，按 order / URI / 范围排序后去重。
 /// `springAopMarkers`（`toAdvice`）和 `springAopAdvised` 共用。
 fn aop_targets(
     snap: &Snapshot,
-    docs: &mut AopTargetDocs,
+    docs: &mut TargetDocs,
     targets: Vec<ide::AopMarkerTarget>,
 ) -> anyhow::Result<Vec<lsp_ext::SpringAopTarget>> {
     use lsp_ext::SpringAopAdviceKind;
     let mut converted = Vec::with_capacity(targets.len());
     for target in targets {
-        let entry = match docs.entry(target.file_id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let url = snap.url(target.file_id);
-                let target_doc = url.map(|url| snap.doc(target.file_id).map(|d| (url, d)));
-                e.insert(target_doc.transpose()?)
-            }
-        };
-        let Some((url, target_doc)) = entry else {
+        let Some(location) = target_location(snap, docs, target.file_id, target.range)? else {
             continue;
         };
         converted.push(lsp_ext::SpringAopTarget {
-            location: lsp::Location {
-                uri: url.clone(),
-                range: target_doc.range(target.range),
-            },
+            location,
             label: target.label,
             advice_kind: target.advice_kind.map(|kind| match kind {
                 ide::AopAdviceKind::Before => SpringAopAdviceKind::Before,
@@ -1591,7 +1717,7 @@ pub fn spring_aop_markers(
     let file_id = snap.file_id(&params.text_document.uri)?;
     let doc = snap.doc(file_id)?;
     let found = snap.analysis.spring_aop_markers(file_id)?;
-    let mut docs = AopTargetDocs::default();
+    let mut docs = TargetDocs::default();
     let mut markers = Vec::with_capacity(found.len());
     for marker in found {
         // 分析层已经不列出数量为 0 的标记；这里再挡一次，协议上 targetCount 总是大于 0
@@ -1620,6 +1746,50 @@ pub fn spring_aop_markers(
     Ok(lsp_ext::SpringAopMarkersResult { markers })
 }
 
+pub fn spring_event_markers(
+    snap: Snapshot,
+    params: lsp_ext::SpringEventMarkersParams,
+) -> anyhow::Result<lsp_ext::SpringEventMarkersResult> {
+    use lsp_ext::SpringEventDirection;
+    let file_id = snap.file_id(&params.text_document.uri)?;
+    let doc = snap.doc(file_id)?;
+    let found = snap.analysis.spring_event_markers(file_id)?;
+    let mut docs = TargetDocs::default();
+    let mut markers = Vec::with_capacity(found.len());
+    for marker in found {
+        let mut targets = Vec::with_capacity(marker.targets.len());
+        for target in marker.targets {
+            if let Some(location) = target_location(&snap, &mut docs, target.file_id, target.range)?
+            {
+                targets.push(lsp_ext::SpringEventTarget {
+                    location,
+                    label: target.label,
+                });
+            }
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        targets.sort_by(|a, b| {
+            let start = |t: &lsp_ext::SpringEventTarget| {
+                let start = t.location.range.start;
+                (start.line, start.character)
+            };
+            (a.location.uri.as_str(), start(a)).cmp(&(b.location.uri.as_str(), start(b)))
+        });
+        markers.push(lsp_ext::SpringEventMarker {
+            range: doc.range(marker.range),
+            name: marker.name.to_string(),
+            direction: match marker.direction {
+                ide::EventMarkerDirection::ToListener => SpringEventDirection::ToListener,
+                ide::EventMarkerDirection::ToPublisher => SpringEventDirection::ToPublisher,
+            },
+            targets,
+        });
+    }
+    Ok(lsp_ext::SpringEventMarkersResult { markers })
+}
+
 /// `java-analyzer/springAopAdvised`：光标所在 advice 方法通知到的全部方法。
 pub fn spring_aop_advised(
     snap: Snapshot,
@@ -1635,7 +1805,7 @@ pub fn spring_aop_advised(
     let found = snap
         .analysis
         .spring_aop_advised(position.file_id, position.offset)?;
-    let targets = aop_targets(&snap, &mut AopTargetDocs::default(), found)?;
+    let targets = aop_targets(&snap, &mut TargetDocs::default(), found)?;
     Ok(lsp_ext::SpringAopAdvisedResult { targets })
 }
 
@@ -1969,7 +2139,7 @@ pub fn source_origin(
         return Ok(None);
     };
     // 类路径里的 `../lib/x.jar` 之类按字面规整，客户端才能和自己的库列表比对；不解开符号链接
-    let url = |path: &std::path::Path| proto::path_to_url(&lexically_normal(path));
+    let url = |path: &std::path::Path| proto::path_to_url(&classfile::lexically_normal(path));
     Ok(Some(lsp_ext::SourceOriginResult {
         archive: url(&origin.archive)?,
         entry: origin.entry,
@@ -1978,29 +2148,16 @@ pub fn source_origin(
     }))
 }
 
-/// 去掉路径里的 `.` 和 `..`（只按字面）。
-fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 pub fn class_file(
     snap: Snapshot,
     params: lsp_ext::ClassFileParams,
 ) -> anyhow::Result<Option<lsp_ext::ClassFileResult>> {
     let archive = params.archive.as_deref().map(archive_path).transpose()?;
+    // `archive` 明确指定的 jar：同名类以它为准，而不是类路径上第一个同名的 jar（#172）
+    let container = match archive.as_deref() {
+        Some(archive) => snap.analysis.container_index(archive)?,
+        None => None,
+    };
     // `archive` 本身就是一个 class 文件：类名从文件里读
     let class_file_archive = archive
         .as_deref()
@@ -2044,14 +2201,14 @@ pub fn class_file(
     let materialized = snap.libraries.materialize(
         &snap.analysis,
         &binary_name,
-        None,
+        container,
         snap.config.user.decompiler.unwrap_or(true),
     )?;
     if let Some(path) = materialized {
         // 没有源码包的库类：和跳转定义一样，后台去下载 sources jar，下载好后就地换掉桩文件
         if snap.config.user.download_sources.unwrap_or(true) {
             snap.libraries
-                .want_sources(&snap.analysis, &binary_name, None)?;
+                .want_sources(&snap.analysis, &binary_name, container)?;
         }
         return Ok(Some(lsp_ext::ClassFileResult {
             uri: proto::path_to_url(&path)?,

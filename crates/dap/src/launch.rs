@@ -50,6 +50,9 @@ pub struct LaunchArgs {
     /// `internalConsole`（默认）：输出转成 `output` 事件，标准输入为空；`integratedTerminal` /
     /// `externalTerminal`：客户端支持时用 `runInTerminal` 让客户端启动 JVM，程序能读到用户的输入。
     pub console: Option<String>,
+    /// 类路径怎么传给 `java`（java-debug 的同名参数）：`none` 直接放在命令行上，`jarmanifest`
+    /// 写进只有清单的 jar，`argfile` 写进参数文件（JDK 9 起）。不给或者 `auto` 时命令行太长才改。
+    pub shorten_command_line: Option<String>,
     #[serde(flatten)]
     pub settings: ProjectSettings,
     #[serde(flatten)]
@@ -533,6 +536,7 @@ pub fn accept_debuggee(
 /// 调试目标的标准输出 / 标准错误按 UTF-8 读（见 `forward`），让 JVM 也按 UTF-8 写。
 /// 不指定时 JDK 19 起按 `stdout.encoding`（默认是本地编码，中文 Windows 上是 GBK），
 /// 之前的 JDK 按 `sun.stdout.encoding`，没有它时按 `file.encoding`；两组都给上，各版本都认。
+/// 在客户端的终端里运行时输出直接写到终端，不经过调试器，这时不指定，按终端的编码写。
 const OUTPUT_ENCODING_PROPERTIES: [&str; 4] = [
     "stdout.encoding",
     "stderr.encoding",
@@ -540,9 +544,15 @@ const OUTPUT_ENCODING_PROPERTIES: [&str; 4] = [
     "sun.stderr.encoding",
 ];
 
-/// 类路径超过这个长度（字节）时改用参数文件传给 `java`：Windows 的整条命令行最长
-/// 32767 个字符，依赖多的 Spring Cloud 模块的类路径就能超过；Linux 的单个参数也只能有 128 KiB。
-const ARG_FILE_THRESHOLD: usize = 16 * 1024;
+/// 命令行超过这个长度时类路径改用文件传给 `java`：Windows 的整条命令行最长 32767 个字符
+/// （留一点给引号），依赖多的 Spring Cloud 模块的类路径就能超过；Linux 的单个参数最长 128 KiB，
+/// macOS 整条命令行连同环境变量 1 MiB。
+const COMMAND_LINE_LIMIT: usize = if cfg!(windows) { 32_000 } else { 120_000 };
+
+/// 命令行在操作系统看来的长度：每个参数加上引号和分隔的空格。
+fn command_line_length<'a>(parts: impl IntoIterator<Item = &'a std::ffi::OsStr>) -> usize {
+    parts.into_iter().map(|a| a.len() + 3).sum()
+}
 
 /// 写在临时文件里的类路径：JDK 9 起是以 `@文件` 传给 `java` 的参数文件，更早的 JDK 是
 /// 只在清单的 `Class-Path` 里列出类路径的 jar。对象释放时删掉文件。
@@ -712,7 +722,8 @@ fn write_class_path_jar(class_path: &[String], cwd: &Path) -> anyhow::Result<Arg
 /// 拼出启动 JVM 的命令。`address` 是调试器监听的 `127.0.0.1:端口`。
 /// `encoding` 是工程的源文件编码：`vmArgs` 里没有 `-Dfile.encoding=` 时加上它，
 /// 否则 JVM 用平台默认编码（例如中文 Windows 上 JDK 17 及以前的 GBK）。
-/// 标准输出和标准错误的编码总是 UTF-8，除非 `vmArgs` 里自己指定了。
+/// 标准输出和标准错误由调试器转发时编码是 UTF-8，除非 `vmArgs` 里自己指定了；
+/// 在客户端的终端里运行（`console` 是终端）时不指定，JVM 按终端的编码写。
 /// 类路径很长时，JDK 9 及以后的版本把类路径写进参数文件；更早的版本（或者认不出版本的
 /// `java`）不支持参数文件，类路径写进一个只有清单的 jar。
 pub fn build_command(
@@ -743,7 +754,8 @@ pub fn build_command(
             command.arg(format!("-Dfile.encoding={encoding}"));
         }
     }
-    for property in OUTPUT_ENCODING_PROPERTIES {
+    let in_terminal = args.terminal_kind().is_some();
+    for property in OUTPUT_ENCODING_PROPERTIES.iter().filter(|_| !in_terminal) {
         let prefix = format!("-D{property}=");
         if !vm_args.iter().any(|a| a.starts_with(&prefix)) {
             command.arg(format!("{prefix}UTF-8"));
@@ -766,10 +778,33 @@ pub fn build_command(
             "classPaths 里有不能出现在路径列表里的字符",
             "classPaths contains a character that is not allowed in a path list"
         ))?;
-        let long = joined.len() > ARG_FILE_THRESHOLD;
+        let program_args = args
+            .args
+            .as_ref()
+            .map(StringOrList::to_vec)
+            .unwrap_or_default();
+        let length = command_line_length(
+            std::iter::once(command.get_program())
+                .chain(command.get_args())
+                .chain([
+                    std::ffi::OsStr::new("-cp"),
+                    &joined,
+                    std::ffi::OsStr::new(main_class),
+                ])
+                .chain(program_args.iter().map(std::ffi::OsStr::new)),
+        );
         let version = java_feature_version(java);
+        let (long, arg_file_ok) = match args.shorten_command_line.as_deref() {
+            Some("none") => (false, false),
+            Some("jarmanifest") => (true, false),
+            Some("argfile") => (true, true),
+            _ => (
+                length > COMMAND_LINE_LIMIT || joined.len() > COMMAND_LINE_LIMIT,
+                version.is_some_and(|v| v >= 9),
+            ),
+        };
         match joined.to_str() {
-            Some(joined) if long && version.is_some_and(|v| v >= 9) => {
+            Some(joined) if long && arg_file_ok => {
                 let file = write_class_path_arg_file(joined)?;
                 let mut arg = std::ffi::OsString::from("@");
                 arg.push(&file.path);
@@ -987,6 +1022,14 @@ mod tests {
                 "-Dstdout.encoding=GBK",
             ]
         );
+        // 在客户端的终端里运行：输出直接写到终端，按终端的编码写（中文 Windows 上是 GBK）
+        let terminal = LaunchArgs {
+            console: Some("integratedTerminal".to_owned()),
+            ..LaunchArgs::default()
+        };
+        let line = command_line(&terminal, Some("UTF-8"));
+        assert!(output_encodings(&line).is_empty());
+        assert_eq!(encodings(&line), ["-Dfile.encoding=UTF-8"]);
         assert_eq!(
             encodings(&command_line(&args(None), Some("UTF-8"))),
             ["-Dfile.encoding=UTF-8"]
@@ -1156,6 +1199,60 @@ mod tests {
     }
 
     #[test]
+    fn shorten_command_line_picks_how_the_class_path_is_passed() {
+        let dir = std::env::temp_dir().join(format!("dap-shorten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("1.8.0_402");
+        fake_jdk(&home, "1.8.0_402");
+        let java = home
+            .join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" });
+        // 两万多字符：比 Windows 的上限短，以前超过 16 KiB 就写进 jar
+        let medium: Vec<String> = (0..1200)
+            .map(|i| format!("\\repo\\lib-{i:04}.jar"))
+            .collect();
+        let build = |shorten: Option<&str>, class_path: &[String]| {
+            let args = LaunchArgs {
+                shorten_command_line: shorten.map(str::to_owned),
+                ..LaunchArgs::default()
+            };
+            build_command(
+                &java,
+                &args,
+                "demo.Main",
+                class_path,
+                "127.0.0.1:1",
+                Path::new("."),
+                None,
+            )
+            .unwrap()
+        };
+        let file_ext = |command: &JavaCommand| {
+            command.arg_file.as_ref().map(|f| {
+                f.path
+                    .extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+        };
+        assert_eq!(file_ext(&build(None, &medium)), None);
+        assert_eq!(file_ext(&build(Some("auto"), &medium)), None);
+        // 选定的方式不看长度
+        assert_eq!(
+            file_ext(&build(Some("jarmanifest"), &medium[..2])).as_deref(),
+            Some("jar")
+        );
+        assert_eq!(
+            file_ext(&build(Some("argfile"), &medium[..2])).as_deref(),
+            Some("args")
+        );
+        let long: Vec<String> = (0..8000).map(|i| format!("\\repo\\lib-{i}.jar")).collect();
+        assert_eq!(file_ext(&build(Some("none"), &long)), None);
+        assert_eq!(file_ext(&build(None, &long)).as_deref(), Some("jar"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn long_class_path_goes_into_an_arg_file() {
         let dir = std::env::temp_dir().join(format!("dap-argfile-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1165,7 +1262,8 @@ mod tests {
             home.join("bin")
                 .join(if cfg!(windows) { "java.exe" } else { "java" })
         };
-        let long: Vec<String> = (0..2000)
+        // 比任何平台的命令行上限都长
+        let long: Vec<String> = (0..8000)
             // 不带盘符：Unix 上 `:` 是类路径分隔符
             .map(|i| format!("\\repo\\lib-{i}.jar"))
             .collect();
@@ -1224,7 +1322,7 @@ mod tests {
             assert!(manifest.lines().all(|l| l.len() <= 72), "{manifest}");
             // 把续行接回去后能找到每个条目的 URL
             let joined = manifest.replace("\r\n ", "");
-            assert!(joined.contains("lib-0.jar") && joined.contains("lib-1999.jar"));
+            assert!(joined.contains("lib-0.jar") && joined.contains("lib-7999.jar"));
             let path = jar.path.clone();
             drop(command);
             assert!(!path.exists());

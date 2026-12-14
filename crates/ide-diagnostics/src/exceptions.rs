@@ -10,20 +10,23 @@
 //! 能抛出、这个 catch 接得住、前面的 catch 又没接住的那些受检异常；方法形参和显式声明类型的
 //! 局部变量按声明的类型。
 //!
+//! 字段初值和实例初始化块里的异常由构造器决定：每个会执行它们的构造器（不走 `this(...)`
+//! 转调的那个，转调点的异常另算）都声明了 `throws` 才算处理；没有显式构造器时默认构造器
+//! 什么也不声明。匿名类的成员初值算在创建表达式上，由创建表达式所在的位置决定；枚举常量
+//! 类体的初值在静态初始化里执行。静态字段初值和静态初始化块不能声明 `throws`。
+//!
 //! 只报能确定的情形，下面这些一律跳过：
 //! - 目标函数式接口确定不了的 lambda（类型未知、重载里有多个个数相同的候选、
 //!   接口方法的 `throws` 是类型变量）；
-//! - 字段初值、实例初始化块里的代码（实例初始化块的异常由构造器的 `throws` 决定），
-//!   以及匿名类 / 局部类的字段初值和初始化块；静态初始化块不能声明 `throws`，照常检查；
 //! - 抛出的类型是类型变量，或者任何一步解析不出来；
-//! - 标了 Lombok `@SneakyThrows` 的方法。
+//! - 标了 Lombok `@SneakyThrows` 的方法，以及可能有 Lombok 生成构造器的类。
 
 use std::{cell::RefCell, sync::Arc};
 
 use base_db::{Db, SourceFile};
 use hir::{
-    is_subclass_of, is_subtype, lookup_class, lookup_methods, method_sig, BodyId, InferenceResult,
-    LocalId, LocalKind, MethodId, Resolution, Ty,
+    is_subclass_of, is_subtype, lookup_class, lookup_methods, method_sig, BodyId, ClassId,
+    ClassKind, InferenceResult, LocalId, LocalKind, MethodId, Resolution, Ty,
 };
 use rustc_hash::FxHashMap;
 use syntax::{
@@ -46,6 +49,14 @@ struct Thrown {
     types: Vec<Ty>,
     /// 每个抛出点都解析清楚了；为 false 时 `types` 只是其中一部分
     complete: bool,
+}
+
+/// 字段初值 / 初始化块的异常往外走时的处理方式。
+enum MemberCheck {
+    /// 匿名类的成员初值：异常算在创建表达式上，继续往外看
+    Creation,
+    /// 已经能判断：`Some(true)` 处理了，`Some(false)` 没处理，`None` 拿不准
+    Handled(Option<bool>),
 }
 
 struct Checker<'a> {
@@ -85,18 +96,98 @@ impl<'a> Checker<'a> {
 
     /// 方法声明抛出的异常类型。大多数方法没有 `throws`，先看声明，免得算出整个签名。
     fn method_throws(&self, method: MethodId) -> Vec<Ty> {
-        let declares_throws = |method: MethodId| {
-            hir::method_data(self.db, method).is_some_and(|m| !m.throws.is_empty())
+        if let Some(cached) = self.throws.borrow().get(&method).cloned() {
+            return cached.as_deref().map(<[Ty]>::to_vec).unwrap_or_default();
+        }
+        let mut types = Vec::new();
+        if hir::method_data(self.db, method).is_some_and(|m| !m.throws.is_empty()) {
+            types.extend(method_sig(self.db, method).throws.iter().cloned());
+        }
+        types.extend(self.inherited_constructor_throws(method));
+        let cached = (!types.is_empty()).then(|| Arc::from(types.into_boxed_slice()));
+        let result = cached.as_deref().map(<[Ty]>::to_vec).unwrap_or_default();
+        self.throws.borrow_mut().insert(method, cached);
+        result
+    }
+
+    /// 隐式默认构造器（合成的无参构造器）调用父类的无参构造器，父类构造器声明的受检异常
+    /// 也是它抛出的异常：`new D()` 处必须处理（javac 报 `unreported exception ... in
+    /// default constructor`）。
+    fn inherited_constructor_throws(&self, method: MethodId) -> Vec<Ty> {
+        let Some(data) = hir::method_data(self.db, method) else {
+            return Vec::new();
         };
-        self.throws
-            .borrow_mut()
-            .entry(method)
-            .or_insert_with(|| {
-                declares_throws(method).then(|| method_sig(self.db, method).throws.clone().into())
-            })
-            .as_deref()
-            .map(<[Ty]>::to_vec)
-            .unwrap_or_default()
+        if !data.is_constructor
+            || !data.params.is_empty()
+            || !data.flags.contains(hir::Modifiers::SYNTHETIC)
+        {
+            return Vec::new();
+        }
+        let mut visiting = Vec::new();
+        self.super_constructor_throws(method.class, &mut visiting)
+    }
+
+    /// 从 `class` 往上，隐式 `super()` 链抛出的异常。继承关系或构造器拿不准时停下来。
+    fn super_constructor_throws(&self, class: ClassId, visiting: &mut Vec<ClassId>) -> Vec<Ty> {
+        if visiting.contains(&class) {
+            return Vec::new();
+        }
+        visiting.push(class);
+        let mut out = Vec::new();
+        if hierarchy_is_resolved(self.db, class) && !crate::typeck::lombok_involved(self.db, class)
+        {
+            if let Some(Ty::Class(sup, _)) = hir::class_supertypes(self.db, class).first().cloned()
+            {
+                if let Some(ctor) = self.no_arg_constructor(class, sup) {
+                    out.extend(method_sig(self.db, ctor).throws.iter().cloned());
+                    if hir::method_data(self.db, ctor)
+                        .is_some_and(|m| m.flags.contains(hir::Modifiers::SYNTHETIC))
+                    {
+                        out.extend(self.super_constructor_throws(sup, visiting));
+                    }
+                }
+            }
+        }
+        visiting.pop();
+        out
+    }
+
+    /// 隐式 `super()` 选中的构造器：唯一的无参构造器，没有时是唯一的可变参数构造器；
+    /// 有歧义、不可见或者继承链不可信时不给结论。
+    fn no_arg_constructor(&self, from: ClassId, sup: ClassId) -> Option<MethodId> {
+        if crate::typeck::lombok_involved(self.db, sup) {
+            return None;
+        }
+        let data = hir::class_data(self.db, sup)?;
+        if data.kind != ClassKind::Class {
+            return None;
+        }
+        let mut exact = Vec::new();
+        let mut varargs = Vec::new();
+        for (idx, ctor) in data.constructors() {
+            if ctor.params.is_empty() {
+                exact.push(MethodId { class: sup, idx });
+            } else if ctor.is_varargs() && ctor.params.len() == 1 {
+                varargs.push(MethodId { class: sup, idx });
+            }
+        }
+        let chosen = match exact.as_slice() {
+            [one] => *one,
+            [] => match varargs.as_slice() {
+                [one] => *one,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let flags = data.methods.get(chosen.idx as usize)?.flags;
+        let accessible = match flags.visibility() {
+            hir::Visibility::Private => false,
+            hir::Visibility::Package => {
+                hir::class_data(self.db, from).is_some_and(|from| from.package() == data.package())
+            }
+            _ => true,
+        };
+        accessible.then_some(chosen)
     }
 
     fn resolve_type(&self, ty: &ast::Type) -> Ty {
@@ -206,15 +297,28 @@ impl<'a> Checker<'a> {
     }
 
     /// 方法 / 构造器的 `throws` 能否接住 `thrown`。静态初始化块不能声明 `throws`，一定接不住；
-    /// 实例初始化块（异常由构造器的 `throws` 决定）、字段初值或者拿不准时为 `None`。
+    /// 实例初始化块和字段初值看执行它们的构造器；拿不准时为 `None`。
     fn declared_covers(&self, callable: &SyntaxNode, thrown: &Ty) -> Option<bool> {
         let throws = if let Some(method) = ast::MethodDecl::cast(callable.clone()) {
             method.throws_clause()
         } else if let Some(constructor) = ast::ConstructorDecl::cast(callable.clone()) {
             constructor.throws_clause()
-        } else if ast::InitializerBlock::cast(callable.clone()).is_some_and(|b| b.is_static()) {
-            // 静态初始化块没有 `throws`，逃出来的受检异常一定是错误
-            return Some(false);
+        } else if ast::InitializerBlock::cast(callable.clone()).is_some() {
+            let body = callable.parent().and_then(ast::ClassBody::cast)?;
+            return match self.member_initializer(&body, callable, thrown) {
+                MemberCheck::Handled(handled) => handled,
+                // 初始化块本身就是一个体，不会走创建表达式那条路
+                MemberCheck::Creation => None,
+            };
+        } else if ast::VariableDeclarator::cast(callable.clone()).is_some() {
+            let field = callable
+                .parent()
+                .filter(|parent| parent.kind() == SyntaxKind::FIELD_DECL)?;
+            let body = field.parent().and_then(ast::ClassBody::cast)?;
+            return match self.member_initializer(&body, &field, thrown) {
+                MemberCheck::Handled(handled) => handled,
+                MemberCheck::Creation => None,
+            };
         } else {
             return None;
         };
@@ -240,18 +344,26 @@ impl<'a> Checker<'a> {
         let mut inner = site.clone();
         for ancestor in site.ancestors().skip(1) {
             match ancestor.kind() {
-                // 匿名类 / 局部类里的方法和构造器看它自己的 `throws`；
-                // 它们的静态初始化块不能声明 `throws`，实例初始化块由构造器的 `throws` 决定
+                // 匿名类 / 局部类里的方法和构造器看它自己的 `throws`
                 SyntaxKind::CLASS_BODY => {
-                    return match inner.kind() {
-                        SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
-                            if !has_sneaky_throws(&inner) =>
-                        {
-                            self.declared_covers(&inner, thrown)
+                    let class_body = ast::ClassBody::cast(ancestor.clone())?;
+                    match inner.kind() {
+                        SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {
+                            return if has_sneaky_throws(&inner) {
+                                None
+                            } else {
+                                self.declared_covers(&inner, thrown)
+                            };
                         }
-                        SyntaxKind::INITIALIZER_BLOCK => self.declared_covers(&inner, thrown),
-                        _ => None,
-                    };
+                        SyntaxKind::INITIALIZER_BLOCK | SyntaxKind::FIELD_DECL => {
+                            match self.member_initializer(&class_body, &inner, thrown) {
+                                MemberCheck::Handled(handled) => return handled,
+                                // 匿名类的成员初值算在创建表达式上，继续往外看
+                                MemberCheck::Creation => {}
+                            }
+                        }
+                        _ => return None,
+                    }
                 }
                 // lambda 体里的异常由函数式接口方法的 `throws` 决定
                 SyntaxKind::LAMBDA_EXPR => {
@@ -276,6 +388,158 @@ impl<'a> Checker<'a> {
             inner = ancestor;
         }
         self.declared_covers(callable, thrown)
+    }
+
+    /// 类体里的字段初值 / 初始化块抛出的 `thrown` 有没有被处理。匿名类的算在创建表达式上，
+    /// 继续往外看；枚举常量类体的在静态初始化里；具名类（含局部类）的看执行它们的构造器。
+    fn member_initializer(
+        &self,
+        body: &ast::ClassBody,
+        member: &SyntaxNode,
+        thrown: &Ty,
+    ) -> MemberCheck {
+        let Some(owner) = body.syntax().parent() else {
+            return MemberCheck::Handled(None);
+        };
+        match owner.kind() {
+            // 匿名类的成员初值在创建表达式里执行：异常由创建表达式所在的位置决定
+            SyntaxKind::NEW_EXPR => return MemberCheck::Creation,
+            // 枚举常量的类体在枚举的静态初始化里执行，不能声明 `throws`
+            SyntaxKind::ENUM_CONSTANT => return MemberCheck::Handled(Some(false)),
+            _ => {}
+        }
+        let Some(decl) = ast::TypeDecl::cast(owner) else {
+            return MemberCheck::Handled(None);
+        };
+        let in_interface = matches!(
+            decl,
+            ast::TypeDecl::InterfaceDecl(_) | ast::TypeDecl::AnnotationTypeDecl(_)
+        );
+        if in_interface && member.kind() == SyntaxKind::INITIALIZER_BLOCK {
+            // 接口里的初始化块本身就不合法，另有诊断
+            return MemberCheck::Handled(None);
+        }
+        if member_is_static(member, in_interface) {
+            // 静态初始化不能声明 `throws`
+            return MemberCheck::Handled(Some(false));
+        }
+        if matches!(decl, ast::TypeDecl::RecordDecl(_)) {
+            // 记录不允许实例字段初值和实例初始化块
+            return MemberCheck::Handled(None);
+        }
+        // Lombok 可能生成这里看不到的构造器
+        if self.lombok_involved(&decl) {
+            return MemberCheck::Handled(None);
+        }
+        let Some(class) = self.class_of_type_decl(&decl) else {
+            return MemberCheck::Handled(None);
+        };
+        MemberCheck::Handled(self.constructors_cover(class, thrown))
+    }
+
+    /// 类里的构造器是否都声明了 `thrown`（或它的父类型）。`this(...)` 转调的构造器不
+    /// 执行字段初值和实例初始化块（异常在那个调用点检查），没有显式构造器时默认构造器
+    /// 什么也不声明。
+    fn constructors_cover(&self, class: ClassId, thrown: &Ty) -> Option<bool> {
+        let data = hir::class_data(self.db, class)?;
+        let constructors: Vec<MethodId> = data
+            .methods
+            .iter()
+            .enumerate()
+            .filter(|(_, method)| method.is_constructor)
+            .map(|(idx, _)| MethodId {
+                class,
+                idx: idx as u32,
+            })
+            .collect();
+        if constructors.is_empty() {
+            return Some(false);
+        }
+        let mut unsure = false;
+        let mut terminal = false;
+        for ctor in constructors {
+            // 单独检查一个体时类的其他成员不在体的树里，从文件里取构造器的语法
+            let node = hir::body_syntax(self.db, BodyId::Method(ctor)).map(|(_, node)| node);
+            if node.as_ref().is_some_and(has_sneaky_throws) {
+                return None;
+            }
+            let delegates = node
+                .as_ref()
+                .and_then(|node| ast::ConstructorDecl::cast(node.clone()))
+                .and_then(|ctor| ctor.body())
+                .and_then(|block| crate::typeck::first_explicit_call(&block))
+                .is_some_and(|call| !call.is_super());
+            if delegates {
+                continue;
+            }
+            terminal = true;
+            match self.throws_cover(&method_sig(self.db, ctor).throws, thrown) {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => unsure = true,
+            }
+        }
+        // 只有 `this(...)` 环：代码本身不合法
+        if !terminal {
+            return None;
+        }
+        if unsure {
+            None
+        } else {
+            Some(true)
+        }
+    }
+
+    /// 已解析的 `throws` 类型能否接住 `thrown`。类型变量不按子类型算（具体异常一般不是
+    /// 它的子类型，javac 也报），解析不出来的类型算拿不准。
+    fn throws_cover(&self, throws: &[Ty], thrown: &Ty) -> Option<bool> {
+        let mut unsure = false;
+        for declared in throws {
+            if declared.contains_unknown() {
+                unsure = true;
+            } else if !matches!(declared, Ty::TypeParam(_)) && is_subtype(self.db, thrown, declared)
+            {
+                return Some(true);
+            }
+        }
+        if unsure {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// 类或它所在的文件用了 Lombok：可能有这里看不到的构造器。
+    fn lombok_involved(&self, decl: &ast::TypeDecl) -> bool {
+        if hir::file_scope(self.db, self.view.file).imports_lombok() {
+            return true;
+        }
+        self.class_of_type_decl(decl)
+            .is_some_and(|class| crate::typeck::lombok_involved(self.db, class))
+    }
+
+    /// 类型声明对应的类：成员类和局部类分别用各自的查询。
+    fn class_of_type_decl(&self, decl: &ast::TypeDecl) -> Option<ClassId> {
+        self.view
+            .sema
+            .class_of_decl(self.view.file, decl)
+            .or_else(|| self.view.sema.local_class_of_decl(self.view.file, decl))
+    }
+}
+
+/// 字段 / 初始化块的静态性：接口里的成员都隐含静态。
+fn member_is_static(member: &SyntaxNode, in_interface: bool) -> bool {
+    match member.kind() {
+        SyntaxKind::INITIALIZER_BLOCK => {
+            ast::InitializerBlock::cast(member.clone()).is_some_and(|block| block.is_static())
+        }
+        SyntaxKind::FIELD_DECL => {
+            in_interface
+                || ast::FieldDecl::cast(member.clone())
+                    .and_then(|field| field.modifier_list())
+                    .is_some_and(|mods| mods.has(SyntaxKind::STATIC_KW))
+        }
+        _ => false,
     }
 }
 
@@ -341,8 +605,82 @@ impl Checker<'_> {
         Some(sig.throws.clone())
     }
 
+    /// 构造器没有显式 `this(...)` / `super(...)` 时，隐式 `super()` 调用的那个父类无参
+    /// 构造器抛出的受检异常。
+    ///
+    /// 只认能确定的情形：父类解析不出来、无参构造器有歧义或不可访问、抛出类型含类型
+    /// 变量时跳过（`complete` 为 false）。
+    fn implicit_super_throws(&self, constructor: &ast::ConstructorDecl, class: ClassId) -> Thrown {
+        let mut thrown = Thrown {
+            types: Vec::new(),
+            complete: true,
+        };
+        let Some(block) = constructor.body() else {
+            thrown.complete = false;
+            return thrown;
+        };
+        // 有显式构造器调用（this / super）时不存在隐式 super()
+        let explicit = block.statements().any(|stmt| {
+            matches!(&stmt, ast::Stmt::ExprStmt(it)
+                if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
+        });
+        if explicit || crate::typeck::lombok_involved(self.db, class) {
+            return thrown;
+        }
+        if !hierarchy_is_resolved(self.db, class) {
+            thrown.complete = false;
+            return thrown;
+        }
+        let Some(Ty::Class(sup, _)) = hir::class_supertypes(self.db, class).first().cloned() else {
+            thrown.complete = false;
+            return thrown;
+        };
+        let Some(data) = hir::class_data(self.db, sup) else {
+            thrown.complete = false;
+            return thrown;
+        };
+        if data.kind != hir::ClassKind::Class || crate::typeck::lombok_involved(self.db, sup) {
+            thrown.complete = false;
+            return thrown;
+        }
+        // 隐式 super() 选无参构造器（变参的也适用）；有多个可选时 javac 报的是歧义
+        let applicable = |ctor: &hir::MethodData| {
+            ctor.params.is_empty() || (ctor.is_varargs() && ctor.params.len() == 1)
+        };
+        let mut candidates = data.constructors().filter(|(_, ctor)| applicable(ctor));
+        let Some((idx, _)) = candidates.next() else {
+            return thrown;
+        };
+        if candidates.next().is_some() {
+            return thrown;
+        }
+        let method = MethodId { class: sup, idx };
+        let Some(flags) = hir::method_flags(self.db, method) else {
+            return thrown;
+        };
+        // 不可访问时 javac 报的是访问错误，不是未处理的异常
+        if !hir::is_constructor_accessible(self.db, flags, sup, class, true) {
+            return thrown;
+        }
+        for ty in self.method_throws(method) {
+            // 泛型父类的 `throws T` 要先代换类型实参，跳过
+            if ty.mentions_params_where(&|_| true) {
+                thrown.complete = false;
+                continue;
+            }
+            match self.checkedness(&ty) {
+                Some(true) => thrown.types.push(ty),
+                Some(false) => {}
+                None => thrown.complete = false,
+            }
+        }
+        thrown
+    }
+
     /// try-with-resources 的资源在退出时隐含调用的 `close()` 声明的异常。
-    /// 资源的类型或 `close()` 确定不了时为 `None`。
+    /// 资源的类型或 `close()` 确定不了时为 `None`。类型变量取它上界里的 `close()`：
+    /// `<T extends AutoCloseable>` 要抛 `Exception`，`<T extends R>` 要抛 `R.close()`
+    /// 声明的异常。
     fn close_throws(&self, resource: &ast::Resource, result: &InferenceResult) -> Option<Vec<Ty>> {
         let ty = match resource.declarator().and_then(|d| d.name()) {
             Some(name) => result
@@ -352,31 +690,58 @@ impl Checker<'_> {
                 .expr()
                 .and_then(|e| result.type_of(e.syntax().text_range()).cloned()),
         };
-        let ty @ Ty::Class(..) = ty? else {
-            return None;
-        };
-        if ty.contains_unknown() {
+        self.close_throws_of(&ty?, 0)
+    }
+
+    fn close_throws_of(&self, ty: &Ty, depth: u32) -> Option<Vec<Ty>> {
+        // 循环上界（`<T extends U, U extends T>`）不建模
+        if depth > 16 {
             return None;
         }
-        let candidates: Vec<_> = lookup_methods(self.db, &ty, "close")
-            .into_iter()
-            .filter(|candidate| method_sig(self.db, candidate.id).params.is_empty())
-            .collect();
-        // 取最派生的那个声明（子类覆写时可以收窄 `throws`）
-        let most_derived = candidates.iter().find(|candidate| {
-            candidates.iter().all(|other| {
-                other.id.class == candidate.id.class
-                    || !is_subclass_of(self.db, other.id.class, candidate.id.class)
-            })
-        })?;
-        Some(method_sig(self.db, most_derived.id).throws.clone())
+        match ty {
+            Ty::TypeParam(id) => hir::type_param_bounds(self.db, *id)
+                .iter()
+                .find_map(|bound| self.close_throws_of(bound, depth + 1)),
+            Ty::Intersection(bounds) => bounds
+                .iter()
+                .find_map(|bound| self.close_throws_of(bound, depth + 1)),
+            Ty::Class(..) => {
+                if ty.contains_unknown() {
+                    return None;
+                }
+                let candidates: Vec<_> = lookup_methods(self.db, ty, "close")
+                    .into_iter()
+                    .filter(|candidate| method_sig(self.db, candidate.id).params.is_empty())
+                    .collect();
+                // 取最派生的那个声明（子类覆写时可以收窄 `throws`）
+                let most_derived = candidates.iter().find(|candidate| {
+                    candidates.iter().all(|other| {
+                        other.id.class == candidate.id.class
+                            || !is_subclass_of(self.db, other.id.class, candidate.id.class)
+                    })
+                })?;
+                Some(method_sig(self.db, most_derived.id).throws.clone())
+            }
+            _ => None,
+        }
     }
 
     /// 在匿名类 / 局部类里不带限定符（或用 `this.`）调用的方法，解析结果不可信：类体自己
     /// 声明了同名方法（解析到的可能是父类型里的版本），或者类的继承链没有完全解析（真正
     /// 调用的可能是没解析出来的父类型里的方法，而不是外层类的同名方法）。
     fn unreliable_local_call(&self, call: &ast::MethodCall) -> bool {
-        let unqualified = match call.receiver() {
+        let name = call.name_ref().map(|n| n.text());
+        self.unreliable_local_member(call.syntax(), call.receiver(), name.as_deref())
+    }
+
+    /// 同 `unreliable_local_call`，也用于方法引用（`this::m`）。
+    fn unreliable_local_member(
+        &self,
+        node: &SyntaxNode,
+        receiver: Option<ast::Expr>,
+        name: Option<&str>,
+    ) -> bool {
+        let unqualified = match receiver {
             None => true,
             Some(ast::Expr::ThisExpr(this)) => this.qualifier().is_none(),
             Some(_) => false,
@@ -384,10 +749,10 @@ impl Checker<'_> {
         if !unqualified {
             return false;
         }
-        let Some(name) = call.name_ref().map(|n| n.text()) else {
+        let Some(name) = name else {
             return true;
         };
-        for body in call.syntax().ancestors().filter_map(ast::ClassBody::cast) {
+        for body in node.ancestors().filter_map(ast::ClassBody::cast) {
             let Some(owner) = body.syntax().parent() else {
                 return true;
             };
@@ -451,10 +816,10 @@ impl Checker<'_> {
                     // `new int[n]` 这类数组创建没有实参列表，不抛异常
                     return (out, node.kind() == SyntaxKind::NEW_EXPR);
                 };
-                let Some(method) = result
-                    .call_info(arg_list.syntax().text_range())
-                    .and_then(|info| info.chosen)
-                else {
+                let Some(info) = result.call_info(arg_list.syntax().text_range()) else {
+                    return (out, false);
+                };
+                let Some(method) = info.chosen else {
                     return (out, false);
                 };
                 if !hierarchy_is_resolved(self.db, method.class) {
@@ -503,7 +868,18 @@ impl Checker<'_> {
                         complete = false;
                     }
                 }
-                for ty in self.method_throws(method) {
+                // 选中的方法在这次调用里抛出的异常（类型实参已经代换进去）。代换之后
+                // 还是类型变量、或者调用本身不确定时保守地不报
+                match &info.throws {
+                    Some(throws) => {
+                        for ty in throws {
+                            add(&mut out, &mut complete, range, ty.clone());
+                        }
+                    }
+                    None => complete = false,
+                }
+                // 隐式默认构造器继承来的父类构造器异常
+                for ty in self.inherited_constructor_throws(method) {
                     add(&mut out, &mut complete, range, ty);
                 }
             }
@@ -912,6 +1288,23 @@ impl Checker<'_> {
     }
 }
 
+/// 既没有 catch、finally，也没有资源声明的 `try`（javac 在语法上就拒绝），标在 `try` 上。
+fn bare_tries(body: &FileBody, out: &mut Vec<TextRange>) {
+    for try_stmt in body.node.descendants().filter_map(ast::TryStmt::cast) {
+        let bare = try_stmt.resource_list().is_none()
+            && try_stmt.catch_clauses().next().is_none()
+            && try_stmt.finally_clause().is_none()
+            && try_stmt.body().is_some_and(|b| b.r_curly_token().is_some());
+        let keyword = try_stmt
+            .syntax()
+            .first_token()
+            .filter(|t| t.kind() == SyntaxKind::TRY_KW);
+        if let Some(keyword) = keyword.filter(|_| bare) {
+            out.push(keyword.text_range());
+        }
+    }
+}
+
 fn has_sneaky_throws(callable: &SyntaxNode) -> bool {
     callable
         .children()
@@ -936,6 +1329,25 @@ pub struct UnhandledException {
 
 pub(crate) fn exception_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
+    // 分词器可能和 javac 不一样的文件里，注释可能被当成代码
+    if !crate::view::has_unusual_escape(db, view.file) {
+        for body in &view.bodies {
+            let mut tries = Vec::new();
+            bare_tries(body, &mut tries);
+            for range in tries {
+                out.push(Diagnostic {
+                    range,
+                    message: base_db::tr!(
+                        "try 语句需要 catch、finally 或资源声明",
+                        "`try` without `catch`, `finally` or resource declarations"
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::TryWithoutCatchOrFinally,
+                    unused: false,
+                });
+            }
+        }
+    }
     let Some(checker) = Checker::new(view) else {
         return;
     };
@@ -947,9 +1359,26 @@ pub(crate) fn exception_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
             out.push(Diagnostic {
                 range: unhandled.range,
                 message: base_db::tr!(
-                    "未处理的异常 `{}`：需要捕获，或在方法上声明 throws",
-                    "Unhandled exception `{}`: catch it or declare it in the method's throws clause",
+                    "未处理的异常 `{}`：需要捕获，或声明在 throws 里",
+                    "Unhandled exception `{}`: catch it or declare it in a throws clause",
                     unhandled.ty.display(db)
+                ),
+                severity: Severity::Error,
+                code: DiagnosticCode::UnhandledException,
+                unused: false,
+            });
+        }
+
+        let mut from_refs = Vec::new();
+        checker.method_ref_thrown(body, &result, &mut from_refs);
+        for (range, name, ty) in from_refs {
+            out.push(Diagnostic {
+                range,
+                message: base_db::tr!(
+                    "方法引用 `{}` 会抛出异常 `{}`，但函数式接口的方法没有声明它",
+                    "Method reference `{}` throws `{}`, which the functional interface method does not declare",
+                    name,
+                    ty.display(db)
                 ),
                 severity: Severity::Error,
                 code: DiagnosticCode::UnhandledException,
@@ -1004,6 +1433,161 @@ pub fn unhandled_exceptions(db: &dyn Db, file: SourceFile) -> Vec<UnhandledExcep
 }
 
 impl Checker<'_> {
+    /// 方法引用的受检异常要由目标函数式接口方法的 `throws` 声明，外面的 try
+    /// 和所在方法的 `throws` 管不到。只看能确定的情形：接收者是写出来的类型、按类名解析的名字或
+    /// 不带限定的 `this`，接收者类上只有这一个同名方法，目标函数式接口确定（同 lambda）。
+    fn method_ref_thrown(
+        &self,
+        body: &FileBody,
+        result: &InferenceResult,
+        out: &mut Vec<(TextRange, String, Ty)>,
+    ) {
+        if has_sneaky_throws(&body.node) {
+            return;
+        }
+        for node in body.node.descendants() {
+            let Some(method_ref) = ast::MethodRef::cast(node.clone()) else {
+                continue;
+            };
+            // 匿名类、局部类型的类体里简单名的查找顺序推断时不一定和 javac 一样（局部类型
+            // 也不按块作用域找）
+            let in_local_body = node.ancestors().any(|a| match a.kind() {
+                SyntaxKind::NEW_EXPR => ast::NewExpr::cast(a).is_some_and(|n| n.body().is_some()),
+                SyntaxKind::ENUM_CONSTANT => true,
+                _ => {
+                    ast::TypeDecl::cast(a.clone()).is_some()
+                        && a.parent().is_some_and(|p| {
+                            !matches!(
+                                p.kind(),
+                                SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT
+                            )
+                        })
+                }
+            });
+            if in_local_body {
+                continue;
+            }
+            let Some(name_ref) = method_ref.name_ref() else {
+                continue;
+            };
+            let Some(&Resolution::Method(method)) =
+                result.resolution(name_ref.syntax().text_range())
+            else {
+                continue;
+            };
+            // 继承来的同签名抽象方法，有效的 `throws` 是各个声明的交集，这里只拿到其中一个
+            if hir::method_data(self.db, method).is_none_or(|m| m.flags.is_abstract())
+                || hir::class_header(self.db, method.class).is_none_or(|d| d.is_interface())
+            {
+                continue;
+            }
+            if self.unreliable_local_member(
+                &node,
+                method_ref.receiver_expr(),
+                Some(&name_ref.text()),
+            ) {
+                continue;
+            }
+            let Some(receiver) = self.method_ref_receiver(&method_ref, result) else {
+                continue;
+            };
+            // 局部类型：同名的可能在别的块里或者在后面才声明
+            let local = hir::class_header(self.db, receiver).is_none_or(|d| {
+                d.binary_name
+                    .split('$')
+                    .skip(1)
+                    .any(|segment| segment.starts_with(|ch: char| ch.is_ascii_digit()))
+            });
+            if local {
+                continue;
+            }
+            let name = name_ref.text();
+            let candidates = lookup_methods(self.db, &Ty::class(receiver), &name);
+            // 查找结果按代换后的形参去重，原始类型、通配符下父类的另一个重载可能被并掉，
+            // 所以要整条继承链上只声明过这一个同名方法
+            let same_name = std::iter::once(receiver)
+                .chain(hir::all_supers(self.db, receiver).iter().copied())
+                .filter_map(|class| hir::class_header(self.db, class))
+                .map(|d| d.methods.iter().filter(|m| m.name == name).count())
+                .sum::<usize>();
+            if candidates.len() != 1
+                || candidates[0].id != method
+                || same_name != 1
+                || !hierarchy_is_resolved(self.db, receiver)
+            {
+                continue;
+            }
+            let Some(declared) = self.lambda_throws(&node, result) else {
+                continue;
+            };
+            for thrown in self.method_throws(method) {
+                if self.checkedness(&thrown) == Some(true)
+                    && !declared
+                        .iter()
+                        .any(|declared| is_subtype(self.db, &thrown, declared))
+                {
+                    out.push((node.text_range(), name.to_string(), thrown));
+                }
+            }
+        }
+    }
+
+    /// 方法引用的接收者类，只在它确定就是 javac 用的那个时给出。
+    fn method_ref_receiver(
+        &self,
+        method_ref: &ast::MethodRef,
+        result: &InferenceResult,
+    ) -> Option<hir::ClassId> {
+        let class_named = |name_ref: Option<ast::NameRef>| {
+            let name_ref = name_ref?;
+            match result.resolution(name_ref.syntax().text_range())? {
+                Resolution::Class(class)
+                    if hir::class_header(self.db, *class)
+                        .is_some_and(|d| d.name == name_ref.text()) =>
+                {
+                    Some(*class)
+                }
+                _ => None,
+            }
+        };
+        if let Some(ty) = method_ref.receiver_type() {
+            let ast::Type::ClassType(class_ty) = ty else {
+                return None;
+            };
+            if class_ty.qualifier().is_some() {
+                return None;
+            }
+            return class_named(class_ty.name_ref());
+        }
+        match method_ref.receiver_expr()? {
+            ast::Expr::ThisExpr(this) if this.qualifier().is_none() => {
+                match result.type_of(this.syntax().text_range())? {
+                    Ty::Class(class, _) => Some(*class),
+                    _ => None,
+                }
+            }
+            ast::Expr::NameExpr(name) => class_named(name.name_ref()),
+            ast::Expr::FieldAccess(access) => {
+                // 限定部分也得是包名或类名：`T.N` 里的类型变量会按擦除去找成员类型
+                let mut qualifier = access.receiver();
+                while let Some(expr) = qualifier {
+                    let (name_ref, next) = match expr {
+                        ast::Expr::NameExpr(name) => (name.name_ref(), None),
+                        ast::Expr::FieldAccess(inner) => (inner.name_ref(), inner.receiver()),
+                        _ => return None,
+                    };
+                    match result.resolution(name_ref?.syntax().text_range())? {
+                        Resolution::Class(_) | Resolution::Package(_) => {}
+                        _ => return None,
+                    }
+                    qualifier = next;
+                }
+                class_named(access.name_ref())
+            }
+            _ => None,
+        }
+    }
+
     fn unhandled_in_body(
         &self,
         body: &FileBody,
@@ -1024,6 +1608,31 @@ impl Checker<'_> {
                         ty: thrown,
                     });
                 }
+            }
+        }
+        self.implicit_super_in_constructor(body, out);
+    }
+
+    /// 隐式 `super()` 在构造器体之前执行：体里的 try / catch 接不住它抛出的异常，
+    /// 只有构造器的 `throws` 有用。
+    fn implicit_super_in_constructor(&self, body: &FileBody, out: &mut Vec<UnhandledException>) {
+        let BodyId::Method(method) = body.id else {
+            return;
+        };
+        let Some(constructor) = ast::ConstructorDecl::cast(body.node.clone()) else {
+            return;
+        };
+        let range = constructor
+            .name()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| constructor.syntax().text_range());
+        for ty in self.implicit_super_throws(&constructor, method.class).types {
+            if self.declared_covers(&body.node, &ty) == Some(false) {
+                out.push(UnhandledException {
+                    range,
+                    site: range,
+                    ty,
+                });
             }
         }
     }
@@ -1131,7 +1740,19 @@ fn redundant_throws_in(view: &View<'_>) -> Vec<RedundantThrows> {
         };
         let declared: Vec<ast::Type> = throws.types().collect();
         let result = file_body.result(view);
-        let escaping = checker.thrown_in(&[block], &result, 0);
+        let mut escaping = checker.thrown_in(&[block], &result, 0);
+        // 隐式 super() 抛出的异常也由这个构造器的 throws 声明
+        if let (BodyId::Method(method), Some(constructor)) =
+            (body, ast::ConstructorDecl::cast(callable.clone()))
+        {
+            let implicit = checker.implicit_super_throws(&constructor, method.class);
+            escaping.complete &= implicit.complete;
+            for ty in implicit.types {
+                if !escaping.types.contains(&ty) {
+                    escaping.types.push(ty);
+                }
+            }
+        }
         if !escaping.complete {
             continue;
         }
