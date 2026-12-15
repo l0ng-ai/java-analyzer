@@ -4,9 +4,10 @@
 //! （类名模式 `pkg.Outer` 和 `pkg.Outer$*`，挂起事件线程），类准备好时再装，装好后发 `breakpoint`
 //! 事件告诉客户端断点已生效。行上没有代码时挪到同一方法里的下一行代码。
 
-use std::{path::Path, rc::Rc};
+use std::{collections::HashMap, path::Path, rc::Rc};
 
 use base_db::{tr, trs};
+use classfile::debug_map::{self, DebugMap};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -31,6 +32,7 @@ pub(crate) struct Breakpoint {
     pub hits: u64,
     /// 已设置的 JDWP 断点请求
     pub requests: Vec<i32>,
+    mapped_locations: Vec<Location>,
     /// 实际生效的行（可能因为请求的行没有代码而往后挪）
     pub actual_line: Option<i32>,
     /// 当前位置是挪过来的；之后加载的类里有这一行的代码时改用那里
@@ -47,6 +49,7 @@ impl Breakpoint {
             log_message: None,
             hits: 0,
             requests: Vec::new(),
+            mapped_locations: Vec::new(),
             actual_line: None,
             moved: false,
         }
@@ -56,6 +59,7 @@ impl Breakpoint {
 #[derive(Debug)]
 pub(crate) struct SourceBreakpoints {
     pub classes: SourceClasses,
+    debug_map: Option<DebugMap>,
     pub prepare_requests: Vec<i32>,
     pub breakpoints: Vec<Breakpoint>,
     /// 已经处理过的类
@@ -69,6 +73,7 @@ impl SourceBreakpoints {
         self.examined.clear();
         for bp in &mut self.breakpoints {
             bp.requests.clear();
+            bp.mapped_locations.clear();
             bp.actual_line = None;
             bp.moved = false;
         }
@@ -392,6 +397,9 @@ fn install_class(vm: &Vm, source: &mut SourceBreakpoints, class: u64) -> Vec<usi
         return Vec::new();
     }
     source.examined.push(class);
+    if let Some(map) = &source.debug_map {
+        return install_mapped_class(vm, &mut source.breakpoints, map, class);
+    }
     // 同名的类可能来自另一个源文件（比如测试目录里的同名类）
     if let Ok(Some(file)) = vm.source_file(class) {
         if file != source.classes.file_name {
@@ -458,7 +466,78 @@ fn install_class(vm: &Vm, source: &mut SourceBreakpoints, class: u64) -> Vec<usi
     changed
 }
 
+fn install_mapped_class(
+    vm: &Vm,
+    breakpoints: &mut [Breakpoint],
+    map: &DebugMap,
+    class: u64,
+) -> Vec<usize> {
+    let (Ok(class_name), Ok(methods)) = (vm.class_name(class), vm.methods(class)) else {
+        return Vec::new();
+    };
+    let mut hashes = HashMap::new();
+    let mut changed = Vec::new();
+    for (i, bp) in breakpoints.iter_mut().enumerate() {
+        let mut candidates = map
+            .locations
+            .iter()
+            .filter(|location| location.line as i32 == bp.line && location.class == class_name);
+        let Some(target) = candidates.next() else {
+            continue;
+        };
+        if candidates.next().is_some() {
+            continue;
+        }
+        let Some(method) = methods
+            .iter()
+            .find(|method| method.name == target.method && method.signature == target.descriptor)
+        else {
+            continue;
+        };
+        let Some((hash, code_len)) = hashes.entry(method.id).or_insert_with(|| {
+            vm.bytecodes(class, method.id)
+                .ok()
+                .map(|bytes| (debug_map::fingerprint(&bytes), bytes.len()))
+        }) else {
+            continue;
+        };
+        if *hash != target.code_hash || usize::from(target.code_index) >= *code_len {
+            continue;
+        }
+        let location = Location {
+            type_tag: 1,
+            class,
+            method: method.id,
+            index: u64::from(target.code_index),
+        };
+        if let Ok(request) = vm.set_event(
+            event_kind::BREAKPOINT,
+            suspend_policy::ALL,
+            &[Modifier::LocationOnly(location)],
+        ) {
+            bp.requests.push(request);
+            bp.mapped_locations.push(location);
+            bp.actual_line = Some(bp.line);
+            changed.push(i);
+        }
+    }
+    changed
+}
+
 impl Session {
+    pub(crate) fn mapped_breakpoint_source(&self, location: Location) -> Option<(Value, i32)> {
+        self.breakpoints.iter().find_map(|(path, source)| {
+            let bp = source.breakpoints.iter().find(|bp| {
+                bp.mapped_locations.iter().any(|bound| {
+                    bound.class == location.class
+                        && bound.method == location.method
+                        && bound.index == location.index
+                })
+            })?;
+            Some((self.breakpoint_json(bp, path)["source"].clone(), bp.line))
+        })
+    }
+
     pub(crate) fn set_breakpoints(&mut self, args: &Value) -> anyhow::Result<Value> {
         let source = args.get("source").cloned().unwrap_or(Value::Null);
         let mut requested: Vec<Breakpoint> = match args.get("breakpoints").and_then(Value::as_array)
@@ -522,10 +601,42 @@ impl Session {
         if breakpoints.is_empty() {
             return Ok(json!({ "breakpoints": [] }));
         }
+        let map_path = debug_map::sidecar(&path);
+        let map_text = std::fs::read_to_string(&map_path).ok();
+        let text = map_text.as_ref().and_then(|_| std::fs::read(&path).ok());
+        let debug_map = map_text
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<DebugMap>(json).ok())
+            .filter(|map| {
+                map.version == debug_map::VERSION
+                    && text
+                        .as_ref()
+                        .is_some_and(|bytes| debug_map::fingerprint(bytes) == map.text_hash)
+            });
+        let generated = path
+            .ancestors()
+            .any(|dir| dir.file_name().is_some_and(|n| n == "stubs"))
+            && crate::sources::read_lossy(&path).is_some_and(|text| {
+                text.starts_with("// Generated by java-analyzer from ")
+                    || text.starts_with("// 由 java-analyzer 根据 class 文件")
+            });
+        if debug_map.is_none() && (map_text.is_some() || generated) {
+            return Ok(json!({
+                "breakpoints": breakpoints.iter().map(|bp| json!({
+                    "verified": false,
+                    "line": self.line_to_client(bp.line),
+                    "message": trs!(
+                        "此反编译文件没有有效的字节码位置映射",
+                        "No valid bytecode location map for this decompiled file"
+                    ),
+                })).collect::<Vec<_>>(),
+            }));
+        }
         self.breakpoints.insert(
             path.clone(),
             SourceBreakpoints {
                 classes: SourceClasses::read(&path),
+                debug_map,
                 prepare_requests: Vec::new(),
                 breakpoints,
                 examined: Vec::new(),
@@ -550,7 +661,25 @@ impl Session {
             "source": { "path": path, "name": path.file_name().map(|n| n.to_string_lossy().into_owned()) },
         });
         if !verified {
-            value["message"] = json!(if self.vm.is_some() {
+            let map = self
+                .breakpoints
+                .get(path)
+                .and_then(|source| source.debug_map.as_ref());
+            value["message"] = json!(if map.is_some_and(|map| !map
+                .locations
+                .iter()
+                .any(|location| location.line as i32 == bp.line))
+            {
+                trs!(
+                    "此行没有可用的字节码位置",
+                    "This line has no mapped bytecode location"
+                )
+            } else if map.is_some() && self.vm.is_some() {
+                trs!(
+                    "等待类加载并核对方法的字节码",
+                    "Waiting for the class to load with matching method bytecode"
+                )
+            } else if self.vm.is_some() {
                 trs!(
                     "类还没有加载，或者这一行没有可执行的代码",
                     "The class is not loaded yet, or this line has no executable code"
@@ -636,6 +765,7 @@ impl Session {
                 for request in bp.requests.drain(..) {
                     let _ = vm.clear_event(event_kind::BREAKPOINT, request);
                 }
+                bp.mapped_locations.clear();
                 bp.actual_line = None;
                 bp.moved = false;
             }

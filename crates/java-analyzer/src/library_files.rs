@@ -78,7 +78,7 @@ pub struct LibraryFiles {
 }
 
 /// 桩代码的格式版本：生成规则（`ide::class_stub`）有变化时加一，让旧的缓存文件失效。
-const STUB_FORMAT: u32 = 4;
+const STUB_FORMAT: u32 = 5;
 
 fn fingerprint(path: &Path) -> String {
     fingerprint_salted(path, "")
@@ -281,7 +281,10 @@ impl LibraryFiles {
                 ..DirOrigin::default()
             })
         })?;
-        if let Some(sources) = &origin.sources {
+        // Mapped views keep their document identity when actual sources are attached.
+        // Stored breakpoint line numbers belong to those views.
+        let mapped = kind == "stubs" && classfile::debug_map::sidecar(path).is_file();
+        if let Some(sources) = origin.sources.as_ref().filter(|_| !mapped) {
             if let Some(name) = source_entry_name(sources, &entry) {
                 return Some(SourceOrigin {
                     archive: sources.clone(),
@@ -367,6 +370,29 @@ impl LibraryFiles {
             let target = join_entry(dir.clone());
             if target.is_file() {
                 result = Some(target);
+            } else if decompile
+                && info.container.as_ref().is_some_and(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                })
+            {
+                if let Some((text, locations)) =
+                    analysis.mapped_class_stub(binary_name, container)?
+                {
+                    if !locations.is_empty() {
+                        let map = classfile::debug_map::DebugMap {
+                            version: classfile::debug_map::VERSION,
+                            text_hash: classfile::debug_map::fingerprint(text.as_bytes()),
+                            locations,
+                        };
+                        if let Ok(json) = serde_json::to_string(&map) {
+                            write_file(&classfile::debug_map::sidecar(&target), &json);
+                        }
+                    }
+                    if write_file(&target, &text) {
+                        result = Some(target);
+                    }
+                }
             } else if let Some(text) = analysis.class_stub(binary_name, container, decompile)? {
                 if write_file(&target, &text) {
                     result = Some(target);
@@ -474,6 +500,11 @@ fn replace_stubs_in(dir: &Path, sources: &Path, replaced: &mut Vec<PathBuf>) {
                 continue;
             };
             let entry_name = relative.replace(std::path::MAIN_SEPARATOR, "/");
+            if path.extension().is_none_or(|ext| ext != "java")
+                || classfile::debug_map::sidecar(&path).is_file()
+            {
+                continue;
+            }
             if let Some(text) = read_source_entry(sources, &entry_name) {
                 if write_file(&path, &text) {
                     replaced.push(path);

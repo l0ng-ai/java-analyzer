@@ -9,6 +9,7 @@
 mod cache;
 pub mod code;
 mod container;
+pub mod debug_map;
 mod jimage;
 mod reader;
 pub mod signature;

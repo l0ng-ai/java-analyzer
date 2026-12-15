@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 use classfile::{access, code::CodeClass, signature::JType};
 use rustc_hash::FxHashSet;
 
-use crate::{bytecode::InvokeKind, ir::*, names::NameTable, types::owner_ty, ClassEnv};
+use crate::{
+    bytecode::InvokeKind, ir::*, names::NameTable, types::owner_ty, ClassEnv, StatementLocation,
+};
 
 /// 渲染时的上下文：当前类、变量表、匿名类捕获的外层值。
 pub struct Scope<'a> {
@@ -34,6 +36,8 @@ pub struct Printer<'p, 'a> {
     pub out: String,
     pub scopes: Vec<Scope<'a>>,
     indent: usize,
+    candidates: &'a [(Stmt, u16)],
+    locations: Vec<StatementLocation>,
 }
 
 const PREC_ASSIGN: u8 = 0;
@@ -167,6 +171,48 @@ impl<'p, 'a> Printer<'p, 'a> {
             out: String::new(),
             scopes: vec![scope],
             indent: 0,
+            candidates: &[],
+            locations: Vec::new(),
+        }
+    }
+
+    pub(crate) fn track_method_locations(&mut self, candidates: &'a [(Stmt, u16)]) {
+        self.candidates = candidates;
+    }
+
+    pub(crate) fn take_method_locations(&mut self) -> Vec<StatementLocation> {
+        let mut locations = std::mem::take(&mut self.locations);
+        locations.sort_unstable_by_key(|location| location.code_index);
+        let mut unique = Vec::new();
+        for group in locations.chunk_by(|a, b| a.code_index == b.code_index) {
+            if let [location] = group {
+                unique.push(StatementLocation {
+                    text_offset: location.text_offset,
+                    code_index: location.code_index,
+                });
+            }
+        }
+        unique.sort_unstable_by_key(|location| location.text_offset);
+        unique
+    }
+
+    fn record_location(&mut self, statement: &Stmt) {
+        if self.scopes.len() != 1 || self.candidates.is_empty() {
+            return;
+        }
+        let mut matches = self.candidates.iter().filter(|(candidate, _)| {
+            candidate == statement
+                || matches!((candidate, statement),
+                    (Stmt::Expr(Expr::Assign(lhs, rhs)), Stmt::Local { var, init: Some(init) })
+                    if matches!(lhs.as_ref(), Expr::Var(id) if id == var) && rhs.as_ref() == init)
+        });
+        if let Some((_, code_index)) = matches.next() {
+            if matches.next().is_none() {
+                self.locations.push(StatementLocation {
+                    text_offset: self.out.len(),
+                    code_index: *code_index,
+                });
+            }
         }
     }
 
@@ -616,6 +662,7 @@ impl<'p, 'a> Printer<'p, 'a> {
     }
 
     pub fn stmt(&mut self, s: &'a Stmt, indent: usize) {
+        self.record_location(s);
         self.indent = indent;
         self.pad(indent);
         match s {
