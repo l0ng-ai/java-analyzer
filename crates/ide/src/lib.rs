@@ -38,6 +38,7 @@ mod references;
 mod rename;
 mod signature_help;
 mod signature_tracker;
+mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
@@ -46,7 +47,7 @@ use std::{panic::AssertUnwindSafe, path::PathBuf, sync::Arc};
 
 use base_db::{
     salsa::{self, Setter},
-    workspace, FileEntry, FileSet, ProjectGraph, SourceFile,
+    workspace, FileEntry, ProjectGraph, SourceFile,
 };
 use classfile::ClassPath;
 use ide_db::RootDatabase;
@@ -94,10 +95,17 @@ pub use crate::{
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
     move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
     navigation::{NavFile, NavigationTarget},
-    references::{AccessKind, FindUsages, HighlightedRange, ReferenceItem, UsageKind, UsagesScope},
+    references::{
+        AccessKind, FindUsages, HighlightedRange, LibraryTarget, ReferenceItem, UsageKind,
+        UsagesScope,
+    },
     rename::SourceChange,
     signature_help::{SignatureHelp, SignatureInfo},
     signature_tracker::{SignatureTracker, TrackedSignature},
+    spring_config::{
+        ConfigDeclaration, ConfigDeclarationKind, ConfigDefinition, ConfigKey, ConfigMetadataInfo,
+        ConfigUse, ConfigUseKind, ConfigUseSite, SpringConfigAssociations,
+    },
     structure::{Fold, FoldKind, StructureNode},
 };
 
@@ -221,23 +229,26 @@ impl AnalysisHost {
     /// 时和之后的按键一样快。
     pub fn apply_change(&mut self, change: Change) {
         let ws = workspace(&self.db);
-        let mut files: FileSet = (**ws.files(&self.db)).clone();
-        let mut files_changed = false;
-        let workspace_files = files
+        // 只改文本时不复制也不遍历工作区的文件表。只有新增源码才需要确定初始耐久度。
+        let mut files = ws.files(&self.db).clone();
+        let added = change
+            .files
             .iter()
-            .filter(|(_, entry)| matches!(entry.kind, FileKind::Workspace { .. }))
-            .count()
-            + change
-                .files
-                .iter()
-                .filter(|(file_id, change)| {
-                    files.get(*file_id).is_none()
-                        && change
-                            .as_ref()
-                            .is_some_and(|c| matches!(c.kind, FileKind::Workspace { .. }))
-                })
-                .count();
-        let source_durability = if workspace_files > MEDIUM_DURABILITY_FILES {
+            .filter(|(file_id, change)| {
+                files.get(*file_id).is_none()
+                    && change
+                        .as_ref()
+                        .is_some_and(|c| matches!(c.kind, FileKind::Workspace { .. }))
+            })
+            .count();
+        let source_durability = if added > 0
+            && added
+                + files
+                    .iter()
+                    .filter(|(_, entry)| matches!(entry.kind, FileKind::Workspace { .. }))
+                    .count()
+                > MEDIUM_DURABILITY_FILES
+        {
             salsa::Durability::MEDIUM
         } else {
             salsa::Durability::LOW
@@ -246,7 +257,9 @@ impl AnalysisHost {
         for (file_id, file_change) in change.files {
             match file_change {
                 None => {
-                    files_changed |= files.remove(file_id).is_some();
+                    if files.get(file_id).is_some() {
+                        Arc::make_mut(&mut files).remove(file_id);
+                    }
                     self.low_durability_files.remove(&file_id);
                 }
                 Some(FileChange {
@@ -280,14 +293,13 @@ impl AnalysisHost {
                                 .to(dir);
                         }
                         if entry.kind != kind {
-                            files.insert(
+                            Arc::make_mut(&mut files).insert(
                                 file_id,
                                 FileEntry {
                                     source: entry.source,
                                     kind,
                                 },
                             );
-                            files_changed = true;
                         }
                     }
                     None => {
@@ -298,11 +310,10 @@ impl AnalysisHost {
                         let source = SourceFile::builder(file_id, text, name, dir)
                             .durability(durability)
                             .new(&self.db);
-                        files.insert(file_id, FileEntry { source, kind });
+                        Arc::make_mut(&mut files).insert(file_id, FileEntry { source, kind });
                         if durability == salsa::Durability::LOW {
                             self.low_durability_files.insert(file_id);
                         }
-                        files_changed = true;
                     }
                 },
             }
@@ -331,22 +342,21 @@ impl AnalysisHost {
         for (file_id, kind) in change.kinds {
             if let Some(entry) = files.get(file_id) {
                 if entry.kind != kind {
-                    files.insert(
+                    Arc::make_mut(&mut files).insert(
                         file_id,
                         FileEntry {
                             source: entry.source,
                             kind,
                         },
                     );
-                    files_changed = true;
                 }
             }
         }
 
-        if files_changed {
+        if !Arc::ptr_eq(&files, ws.files(&self.db)) {
             ws.set_files(&mut self.db)
                 .with_durability(salsa::Durability::MEDIUM)
-                .to(Arc::new(files));
+                .to(files);
         }
         if let Some(project) = change.project {
             ws.set_project(&mut self.db)
@@ -464,6 +474,11 @@ impl Analysis {
             let symbols = ide_db::symbol_index::source_symbol_index(db).len();
             ide_db::symbol_index::source_type_index(db);
             ide_db::symbol_index::binary_class_index(db);
+            // Spring 的元数据要扫全部 Java 源码找 `@ConfigurationProperties`：有 Spring 配置的
+            // 工作区在这里先加载，第一个 `springConfigAssociations` 请求就不用再等
+            if ide_db::spring::workspace_has_spring_config(db) {
+                let _ = ide_db::spring_metadata::MetadataSet::load(db);
+            }
             (files.len(), symbols)
         })
     }
@@ -618,6 +633,16 @@ impl Analysis {
         })
     }
 
+    /// 光标下的符号是依赖库里的符号时，它的类和成员名（见 [`LibraryTarget`]）。
+    pub fn library_target(&self, position: FilePosition) -> Cancellable<Option<LibraryTarget>> {
+        self.with_db(|db| references::library_target(db, position))
+    }
+
+    /// 当前的类路径。
+    pub fn class_path(&self) -> Cancellable<Arc<ClassPath>> {
+        self.with_db(|db| workspace(db).class_path(db).clone())
+    }
+
     /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
     pub fn find_usages(
         &self,
@@ -647,7 +672,17 @@ impl Analysis {
         query: &str,
         limit: usize,
     ) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| navigation::workspace_symbols(db, query, limit))
+        self.workspace_symbols_with_library_limit(query, limit, limit)
+    }
+
+    /// 在解析导航目标前应用宿主的库位置上限。工作区和已打开的库源码不受此限制。
+    pub fn workspace_symbols_with_library_limit(
+        &self,
+        query: &str,
+        limit: usize,
+        library_limit: usize,
+    ) -> Cancellable<Vec<NavigationTarget>> {
+        self.with_db(|db| navigation::workspace_symbols(db, query, limit, library_limit))
     }
 
     pub fn file_structure(&self, file_id: FileId) -> Cancellable<Vec<StructureNode>> {
@@ -1040,6 +1075,15 @@ impl Analysis {
                 .map(|file| event_markers::event_markers(db, file).as_ref().clone())
                 .unwrap_or_default()
         })
+    }
+
+    /// 文件里的 Spring 配置关联：配置文件里的键到绑定成员和读取位置，Java 文件里的引用到
+    /// 定义它的配置文件（`java-analyzer/springConfigAssociations` 用）。
+    pub fn spring_config_associations(
+        &self,
+        file_id: FileId,
+    ) -> Cancellable<SpringConfigAssociations> {
+        self.with_db(|db| spring_config::associations(db, file_id))
     }
 
     /// 文件里所有可以挂 code lens 的声明（不含数量）。

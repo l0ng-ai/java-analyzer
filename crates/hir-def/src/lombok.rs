@@ -829,6 +829,8 @@ struct BuilderParam {
     decl: Option<u32>,
     /// 带 `@Singular`：单数名（推不出来时为 `None`）
     singular: Option<Option<String>>,
+    /// 带 `@Builder.Default` 的字段
+    default: bool,
 }
 
 fn singular_of(annotations: &[SmolStr], plural: &str) -> Option<Option<String>> {
@@ -900,8 +902,55 @@ fn member_class(
     }
 }
 
+/// 构建器里存放各设置项的私有字段。手写的构建器类（Lombok 往里补成员）的方法里可以直接用它们，
+/// 不加限定的名字要解析到这些字段，而不是外层类的同名字段（#706）。
+/// `@Builder.Default` 的是 `x$value` 和 `x$set`；`@Singular` 的是 `ArrayList`，映射拆成键和值两个。
+fn add_builder_fields(builder: &mut ClassData, params: &[BuilderParam]) {
+    let mut push = |name: String, ty: TypeRef, decl: Option<u32>| {
+        builder.fields.push(FieldData {
+            name: Name::new(name),
+            ty,
+            flags: Modifiers(Modifiers::PRIVATE | Modifiers::SYNTHETIC),
+            decl,
+            constant: None,
+        });
+    };
+    let array_list = |item: TypeRef| TypeRef::Class {
+        name: SmolStr::new("java/util/ArrayList"),
+        args: vec![item],
+    };
+    for p in params {
+        let parts = type_parts(&p.ty).filter(|_| p.singular.is_some());
+        match parts {
+            Some((type_name, args)) if MAP_TYPES.contains(&type_name) => {
+                push(
+                    format!("{}$key", p.name),
+                    array_list(element(args, 0)),
+                    p.decl,
+                );
+                push(
+                    format!("{}$value", p.name),
+                    array_list(element(args, 1)),
+                    p.decl,
+                );
+            }
+            Some((_, args)) => push(p.name.to_string(), array_list(element(args, 0)), p.decl),
+            None if p.default => {
+                push(format!("{}$value", p.name), p.ty.clone(), p.decl);
+                push(
+                    format!("{}$set", p.name),
+                    TypeRef::Primitive(PrimitiveType::Boolean),
+                    p.decl,
+                );
+            }
+            None => push(p.name.to_string(), p.ty.clone(), p.decl),
+        }
+    }
+}
+
 /// 构建器上每个设置项的方法（`@Singular` 的是逐个添加、整批添加和清空三个），都返回 `ret`。
 fn add_setters(builder: &mut ClassData, params: Vec<BuilderParam>, prefix: &str, ret: &TypeRef) {
+    add_builder_fields(builder, &params);
     let setter = |name: &str| -> Name {
         if prefix.is_empty() {
             Name::new(name)
@@ -1178,7 +1227,7 @@ fn add_super_builder(
     out.push(builder);
 }
 
-/// `@FieldNameConstants`：内部类 `Fields`，每个实例字段一个同名的字符串常量（`asEnum` 时是枚举）。
+/// `@FieldNameConstants`：内部类 `Fields`，每个符合条件的字段一个同名的字符串常量（`asEnum` 时是枚举）。
 fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassData> {
     let ann = &data.annotations;
     let bits = level(ann, "FieldNameConstants", "level")
@@ -1195,11 +1244,17 @@ fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassDa
         .enumerate()
         .filter(|(idx, f)| {
             let list = input.annotations(*idx);
-            !f.flags.is_static()
+            if has_qualified(list, "FieldNameConstants.Exclude") {
+                return false;
+            }
+            // `@Include` 优先于其余规则：静态字段、`$` 开头的字段和枚举常量也能显式加入
+            if has_qualified(list, "FieldNameConstants.Include") {
+                return true;
+            }
+            !only_included
+                && !f.flags.is_static()
                 && !f.is_enum_constant()
                 && !f.name.starts_with('$')
-                && !has_qualified(list, "FieldNameConstants.Exclude")
-                && (!only_included || has_qualified(list, "FieldNameConstants.Include"))
         })
         .map(|(_, f)| f)
         .collect();
@@ -1661,6 +1716,7 @@ pub(crate) fn apply(
                 nullness: f.flags.null_annotation(),
                 decl: f.decl,
                 singular: singular_of(input.annotations(*idx), &f.name),
+                default: builder_default(*idx),
             })
             .collect()
     };
@@ -1719,6 +1775,7 @@ pub(crate) fn apply(
                     ty: p.ty.clone(),
                     nullness: p.nullness,
                     decl: m.decl,
+                    default: false,
                 })
             })
             .collect();
@@ -2315,6 +2372,25 @@ mod tests {
             methods_of(text, "MyEx"),
             ["<init>/0", "<init>/1", "<init>/1", "<init>/2"]
         );
+    }
+
+    #[test]
+    fn field_name_constants_includes_explicit_static_fields() {
+        // 静态字段默认跳过，`@Include` 显式加入；`@Exclude` 优先于 `@Include`
+        let text = "@lombok.experimental.FieldNameConstants class A { String name; static int plain; @FieldNameConstants.Include static int key; @FieldNameConstants.Include @FieldNameConstants.Exclude int both; }";
+        let fields = class_of(text, "Fields");
+        let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["name", "key"]);
+        assert_eq!(
+            fields.fields[1].constant,
+            Some(FieldConstant::Str("key".into()))
+        );
+
+        // `onlyExplicitlyIncluded`：只有 `@Include` 的字段，静态和实例都一样
+        let text = "@lombok.experimental.FieldNameConstants(onlyExplicitlyIncluded = true) class B { String plain; @FieldNameConstants.Include static String key; @FieldNameConstants.Include int instance; }";
+        let fields = class_of(text, "Fields");
+        let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["key", "instance"]);
     }
 
     #[test]

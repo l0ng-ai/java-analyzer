@@ -377,6 +377,81 @@ open the sources, and hover documentation and parameter names update. An explici
 attachment replaces the previous one and survives project reimport within the same
 server session.
 
+### `java-analyzer/replaceLibraries`
+
+Replace the external libraries the server owns for each project. It is meant for
+compiled classes that are not part of the build-system class path: the compiled
+Kotlin output of OpenIDEA's Kotlin bridge, annotation-processor output, or any
+class-file directory or jar an editor keeps in sync. The analysis is language-neutral;
+no source files are parsed.
+
+```jsonc
+// Parameters
+{
+  "projects": [
+    {
+      "uri": "file:///work/app",              // module root, or any path in the module
+      "libraries": [
+        { "path": "/work/.openidea/kotlin/main", "test": false },
+        { "path": "/work/.openidea/kotlin/test", "test": true },
+        { "path": "/work/libs/extra.jar" }
+      ]
+    }
+  ]
+}
+// Result
+{
+  "changed": 1,
+  "projects": 1,
+  "libraries": 3,
+  "missing": [],
+  "unresolved": []
+}
+```
+
+- The request is a **full snapshot**, not an incremental update. Projects omitted
+  from `projects`, or libraries omitted from a project's `libraries`, are removed
+  from the server's owned set. `{ "projects": [] }` withdraws everything. Libraries
+  contributed by Maven, Gradle, `java-analyzer.toml` or workspace sources are not
+  affected.
+- A path may be a jar or a directory of class files; directories are read
+  recursively, including nested packages. Paths must be absolute; a `file:` URI is
+  also accepted. A missing path is kept in the snapshot but contributes no classes
+  and is listed in `missing`; send the snapshot again after the build produces it.
+- Class directories are not cached on disk: every request re-reads them, so a
+  client that rebuilds into the same directory only has to resend the snapshot.
+  When the classes and their summaries did not change, the response is
+  `changed: 0` and the server does not rebuild the class path or refresh
+  diagnostics. Publishing a fresh directory per build also works.
+- A class that exists both in workspace sources and in a managed directory
+  resolves to the workspace source. Passing `target/classes` next to `src` is
+  therefore safe: the source declaration wins.
+- `test: true` puts a library on the module's test class path: `projectClasspath`
+  with `scope: "test"` includes it, `runtime` does not. For now, name resolution
+  sees all class-path entries regardless of `test`; the flag controls the runtime
+  class path and future scope filtering.
+- The analysis class path is shared by the whole workspace: a library added for one
+  module can be resolved from any module. The per-project mapping controls the
+  runtime class path (`projectClasspath`) and leaves room for scope-aware
+  resolution later.
+- The project `uri` resolves like `projectClasspath`: a module root, a source file
+  or any path inside a module. A URI outside every module is listed in `unresolved`
+  and does not fail the whole request.
+- The snapshot is kept in memory and reapplied after project reimport within the
+  same server session; it is not written to disk. Send it again after the server
+  restarts. Only entries added by this request are replaced; attached sources and
+  workspace sources stay.
+- `changed` is the number of modules whose owned library set changed; when the
+  snapshot is identical but a directory's classes changed, it is `1`. The server
+  refreshes diagnostics and semantic tokens after a change, so open files see the
+  new APIs; an unchanged snapshot does not trigger a refresh.
+- Requests wait for project import and support `$/cancelRequest`. Relative library
+  paths return `InvalidParams`; a project URI that does not belong to a module is
+  reported in `unresolved`, not as an error.
+- `java-analyzer dap` imports the project on its own and does not see this in-memory
+  snapshot. When launching with extra libraries, pass the paths from
+  `projectClasspath` as `classPaths`.
+
 ### `java-analyzer/projectClasspath`
 
 Get a module's runtime or test class path and JDK to launch an application or tests.
@@ -658,6 +733,72 @@ For refreshes, declare `"java-analyzer/springEventMarkersChanged": true` in the 
 changes or project import. Updates within about 300 milliseconds are batched into one
 notification.
 
+### `java-analyzer/springConfigAssociations`
+
+Return the Spring configuration associations of one open file in both directions. A
+configuration file (`application*.properties` / `.yml`) returns `keys`: each key with
+the `@ConfigurationProperties` member or metadata that declares it and the Java code
+that reads it. A Java file returns `uses`: each `@Value`, `Environment` lookup or
+`@ConditionalOnProperty` name with the configuration files that define it.
+
+```jsonc
+// Parameters
+{ "textDocument": { "uri": "file:///.../application.properties" } }
+// Result for a configuration file
+{
+  "keys": [
+    {
+      "key": "server.port",
+      "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 11 } },
+      "value": "8080",
+      "profile": null,
+      "metadata": { "type": "java.lang.Integer", "default": "8080", "description": "Server HTTP port.", "deprecated": false },
+      "declarations": [
+        {
+          "location": { "uri": "file:///.../ServerProperties.java", "range": { /* name range */ } },
+          "kind": "configurationProperties",   // or "metadata"
+          "label": "ServerProperties.port"
+        }
+      ],
+      "uses": [
+        {
+          "location": { "uri": "file:///.../SmsService.java", "range": { /* key range */ } },
+          "kind": "value",                     // "value" | "environment" | "conditionalOnProperty"
+          "label": "SmsService.apiKey"
+        }
+      ]
+    }
+  ],
+  "uses": [],
+  "complete": true
+}
+```
+
+- Keys use Spring's relaxed binding: `app.max-size`, `app.maxSize` and
+  `APP_MAX_SIZE` are the same key. A placeholder default (`${app.port:8080}`) is not
+  part of the key. `profile` is the `dev` of `application-dev.yml`; the default file
+  has `null`.
+- `metadata` is `null` for keys no metadata or `@ConfigurationProperties` class
+  describes. `declarations` entries without a `location` come from
+  `spring-configuration-metadata.json` only.
+- For a Java file the shape is `uses`: `key`, `range`, `kind`, `metadata`, the
+  binding `declarations`, and `definitions` (configuration files that set the key,
+  with `value` and `profile`). The arrays that do not apply are empty.
+- `complete` is `false` when the answer depends on dependency metadata or library
+  sources that are not attached. Workspace sources are always complete.
+- Results are in document order. Targets are deduplicated by location and sorted by
+  URI and range. Requests wait for project import, support `$/cancelRequest` and
+  produce `ContentModified` when a workspace change interrupts them.
+- There is no warmup request: after project import the server loads the Spring
+  metadata in the background when the workspace has Spring configuration, so the
+  first request finds warm caches.
+
+To refresh visible files after a Java, build or configuration file edit or after
+project import, declare `"java-analyzer/springConfigAssociationsChanged": true` in the
+client's `initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springConfigAssociationsChanged` with an empty object. Updates within
+about 300 milliseconds are batched into one notification.
+
 ### `java-analyzer/extractInterfaceInfo` and `java-analyzer/extractInterface`
 
 Clients with refactoring dialogs can use these requests to inspect candidates and compute
@@ -916,10 +1057,21 @@ A simple field assignment is `write`; a compound assignment and `++` / `--` are
 `unknown`. Getter calls are `read`; setter, builder and wither calls are `write`. A
 field query groups the field with its Lombok accessors and builder methods, and a
 record component with its accessor, so `kind` tells them apart. `scope: "sources"`
-searches workspace sources only; `"all"` also searches dependency source files that are
-open. The result is incomplete when the symbol lives in a dependency and `scope` is
-`"all"`, because other dependency sources may not be attached. A position without a
-resolvable symbol returns `null`.
+searches workspace sources only; `"all"` also searches the dependencies. A position
+without a resolvable symbol returns `null`.
+
+A server that declares `java-analyzer/findUsagesInLibraries` in
+`capabilities.experimental` searches every dependency on the class path for a symbol that
+lives in a dependency, not only the library sources the client has open. It looks for
+the library classes whose bytecode mentions the symbol (and, for a member, the type that
+declares it or one of its subtypes), reads their source from the attached sources jar
+or decompiles them, searches them, and unloads them again. The client sends no
+`didOpen` / `didClose` for them, and no diagnostics are published for them. JDK classes
+and directories of compiled workspace output are not searched. Constants the compiler
+inlines (`static final` primitives and strings) leave no reference in bytecode, so uses
+of those are not found. `complete` is `false` when more than 2000 library classes match
+and the rest were skipped. Without that capability `"all"` only covers the library
+sources that are open, and `complete` is `false` for dependency symbols.
 
 ## Debugging
 
@@ -934,9 +1086,10 @@ The adapter supports line, conditional, hit-count and exception breakpoints and 
 Breakpoints can wait for class loading or move to the next executable line. Hit conditions
 include `5`, `>= 5` and `% 5`. A logpoint interpolates expressions inside braces. The
 adapter supports continue, step over, step in, step out and pause, with source for
-workspace files and `sourceReference` for source archives. It shows threads, stack frames,
-locals, `this`, static and instance fields, arrays, and string and boxed values. You can
-set variables from an expression.
+workspace files, files where breakpoints were set, and `-sources.jar` archives beside class
+path jars (`sourceReference` for archive entries). Stack frame names include the fully
+qualified class name. It shows threads, stack frames, locals, `this`, static and instance
+fields, arrays, and string and boxed values. You can set variables from an expression.
 
 Watches, the debug console, conditional breakpoints and logpoints share an expression
 evaluator. It supports the following Java constructs.

@@ -94,6 +94,60 @@ pub struct AttachSourcesResult {
     pub sources: Option<Url>,
 }
 
+/// `java-analyzer/replaceLibraries`：替换服务器拥有的外部库快照（编译好的 Kotlin 类、
+/// 注解处理器输出等）。完整替换：这次没列出的项目不再拥有外部库，空数组表示全部撤回。
+/// 快照在工程重新导入后仍然保留，客户端在服务器重启后重新发一次。
+pub enum ReplaceLibraries {}
+
+impl lsp_types::request::Request for ReplaceLibraries {
+    type Params = ReplaceLibrariesParams;
+    type Result = ReplaceLibrariesResult;
+    const METHOD: &'static str = "java-analyzer/replaceLibraries";
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibrariesParams {
+    #[serde(default)]
+    pub projects: Vec<ReplaceLibrariesProject>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibrariesProject {
+    /// 模块根，或者模块里的任意文件 / 目录
+    pub uri: Url,
+    #[serde(default)]
+    pub libraries: Vec<ReplaceLibrariesLibrary>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibrariesLibrary {
+    /// 绝对路径或 `file:` URI；jar，或者递归包含 class 文件的目录
+    pub path: String,
+    /// 只用于测试代码；省略时为 `false`
+    #[serde(default)]
+    pub test: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibrariesResult {
+    /// 外部库集合发生变化的模块数
+    pub changed: u32,
+    /// 对应到模块的项目数
+    pub projects: u32,
+    /// 加入类路径的不同库路径数
+    pub libraries: u32,
+    /// 请求里还不存在的路径（构建产物可能还没生成）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// 不属于任何模块的项目 URI
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<Url>,
+}
+
 /// `java-analyzer/springBeanMarkers`：一个已打开文件里的全部 Spring 注入关系，两个方向一次给出，
 /// 供编辑器画行侧图标（不用每个注入点各发一次 `textDocument/implementation`）。
 pub enum SpringBeanMarkers {}
@@ -643,6 +697,10 @@ pub struct MoveResult {
     pub problems: Vec<RefactorProblem>,
 }
 
+/// 服务器在 `capabilities.experimental` 里声明了它，说明 [`FindUsages`] 的 `scope: "all"`
+/// 会搜索类路径上全部依赖库的类，而不只是用户打开的库源码。
+pub const FIND_USAGES_IN_LIBRARIES: &str = "java-analyzer/findUsagesInLibraries";
+
 /// `java-analyzer/findUsages`：语义查找用法，带上访问方式和用法种类。
 pub enum FindUsages {}
 
@@ -650,6 +708,18 @@ impl lsp_types::request::Request for FindUsages {
     type Params = FindUsagesParams;
     type Result = Option<FindUsagesResult>;
     const METHOD: &'static str = "java-analyzer/findUsages";
+}
+
+/// `java-analyzer/springConfigAssociations`：一个已打开文件的 Spring 配置关联，两个方向一次给出。
+/// 配置文件返回 `keys`（每个键绑定到哪个 `@ConfigurationProperties` 成员、被哪些 Java 代码读取），
+/// Java 文件返回 `uses`（每个 `@Value` / `getProperty` / `@ConditionalOnProperty` 引用定义在哪些
+/// 配置文件里、绑定到哪个成员）。
+pub enum SpringConfigAssociations {}
+
+impl lsp_types::request::Request for SpringConfigAssociations {
+    type Params = SpringConfigAssociationsParams;
+    type Result = SpringConfigAssociationsResult;
+    const METHOD: &'static str = "java-analyzer/springConfigAssociations";
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -670,8 +740,15 @@ pub enum UsagesScope {
     /// 工作区源码。
     #[default]
     Sources,
-    /// 再加上打开的依赖库源码。
+    /// 再加上类路径上依赖库的源码：没有源码的类按字节码反编译。
+    /// 依赖库里的符号只搜可能引用它的库类（见 [`FIND_USAGES_IN_LIBRARIES`]）。
     All,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigAssociationsParams {
+    pub text_document: TextDocumentIdentifier,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -679,6 +756,19 @@ pub enum UsagesScope {
 pub struct FindUsagesResult {
     pub usages: Vec<Usage>,
     /// `false`：还有没打开、因而没搜到的库源码，结果可能不完整。
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigAssociationsResult {
+    /// 配置文件里的键
+    #[serde(default)]
+    pub keys: Vec<SpringConfigKey>,
+    /// Java 文件里的引用
+    #[serde(default)]
+    pub uses: Vec<SpringConfigUse>,
+    /// 结果是否完整：依赖库里没打开的源码或元数据可能还有更多
     pub complete: bool,
 }
 
@@ -692,6 +782,43 @@ pub struct Usage {
     pub declaration: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigKey {
+    pub key: String,
+    /// 键在配置文件里的范围
+    pub range: lsp_types::Range,
+    /// 标量值；YAML 里的映射和列表没有
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// `application-dev.yml` 的 `dev`；默认文件为空
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<SpringConfigMetadata>,
+    #[serde(default)]
+    pub declarations: Vec<SpringConfigDeclaration>,
+    /// 读取这个键的 Java 代码
+    #[serde(default)]
+    pub uses: Vec<SpringConfigUseSite>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigUse {
+    pub key: String,
+    /// 键在 Java 文件里的范围
+    pub range: lsp_types::Range,
+    pub kind: SpringConfigUseKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<SpringConfigMetadata>,
+    #[serde(default)]
+    pub declarations: Vec<SpringConfigDeclaration>,
+    /// 定义这个键的配置文件（宽松绑定）
+    #[serde(default)]
+    pub definitions: Vec<SpringConfigDefinition>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UsageAccess {
@@ -699,6 +826,39 @@ pub enum UsageAccess {
     Write,
     ReadWrite,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpringConfigUseKind {
+    /// `@Value("${key}")`
+    Value,
+    /// `environment.getProperty("key")`
+    Environment,
+    /// `@ConditionalOnProperty(name = "key")`
+    ConditionalOnProperty,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub deprecated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigDeclaration {
+    /// 源码里的声明位置；只有元数据时为空
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<Location>,
+    pub kind: SpringConfigDeclarationKind,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -711,4 +871,42 @@ pub enum UsageKind {
     Method,
     Type,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpringConfigDeclarationKind {
+    /// `@ConfigurationProperties` 类里的字段或 setter
+    ConfigurationProperties,
+    /// 只来自 `spring-configuration-metadata.json`
+    Metadata,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigUseSite {
+    pub location: Location,
+    pub kind: SpringConfigUseKind,
+    /// `SmsService.apiKey` 这样的类名 + 成员名
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigDefinition {
+    pub location: Location,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// `java-analyzer/springConfigAssociationsChanged`：服务器应用了 Java、构建或配置文件的修改、
+/// 或导入完成后发出，客户端重新请求可见文件的关联，免得行侧标记过期。只发给在
+/// `capabilities.experimental` 里声明了它的客户端。
+pub enum SpringConfigAssociationsChanged {}
+
+impl lsp_types::notification::Notification for SpringConfigAssociationsChanged {
+    type Params = serde_json::Value;
+    const METHOD: &'static str = "java-analyzer/springConfigAssociationsChanged";
 }

@@ -17,7 +17,7 @@ use crate::{
 /// 一次请求里允许物化的依赖库文件个数上限（每个都可能要解压）。
 const LIBRARY_BUDGET: usize = 20;
 
-fn position(
+pub(crate) fn position(
     snap: &Snapshot,
     params: &lsp::TextDocumentPositionParams,
 ) -> anyhow::Result<(FilePosition, Doc)> {
@@ -164,17 +164,32 @@ pub fn signature_help(
                 .params
                 .iter()
                 .map(|(start, end)| lsp::ParameterInformation {
-                    label: lsp::ParameterLabel::LabelOffsets([
-                        proto::utf16_offset(&sig.label, *start),
-                        proto::utf16_offset(&sig.label, *end),
-                    ]),
+                    // 不支持偏移的客户端按子串在 label 里找参数
+                    label: if snap.config.signature_label_offsets {
+                        lsp::ParameterLabel::LabelOffsets([
+                            proto::utf16_offset(&sig.label, *start),
+                            proto::utf16_offset(&sig.label, *end),
+                        ])
+                    } else {
+                        lsp::ParameterLabel::Simple(
+                            sig.label
+                                .get(*start as usize..*end as usize)
+                                .unwrap_or_default()
+                                .to_owned(),
+                        )
+                    },
                     documentation: None,
                 })
                 .collect();
+            let doc_kind = if snap.config.markdown_signature_docs {
+                lsp::MarkupKind::Markdown
+            } else {
+                lsp::MarkupKind::PlainText
+            };
             lsp::SignatureInformation {
                 documentation: sig.docs.map(|docs| {
                     lsp::Documentation::MarkupContent(lsp::MarkupContent {
-                        kind: lsp::MarkupKind::Markdown,
+                        kind: doc_kind.clone(),
                         value: docs,
                     })
                 }),
@@ -459,9 +474,11 @@ pub fn workspace_symbol(
     snap: Snapshot,
     params: lsp::WorkspaceSymbolParams,
 ) -> anyhow::Result<Option<lsp::WorkspaceSymbolResponse>> {
-    let navs = snap.analysis.workspace_symbols(&params.query, 128)?;
     // 依赖库里的类要物化成文件才有位置（有缓存），每次最多物化排在前面的这么多个
     const LIBRARY_SYMBOLS: usize = 20;
+    let navs =
+        snap.analysis
+            .workspace_symbols_with_library_limit(&params.query, 128, LIBRARY_SYMBOLS)?;
     let symbols = proto::nav_locations(&snap, &navs, LIBRARY_SYMBOLS)?
         .into_iter()
         .map(|(idx, location)| proto::symbol_information(&navs[idx], location))
@@ -782,8 +799,11 @@ pub fn outgoing_calls(
     params: lsp::CallHierarchyOutgoingCallsParams,
 ) -> anyhow::Result<Option<Vec<lsp::CallHierarchyOutgoingCall>>> {
     let key = key_from_data(params.item.data.as_ref())?;
-    // 调用点位于被查询方法自己的文件里
-    let file_id = snap.file_id(&params.item.uri)?;
+    // 调用点位于被查询方法自己的文件里。依赖库里的方法（物化出来的源码或桩代码不在 VFS 里）
+    // 没有方法体可分析，没有向外的调用
+    let Ok(file_id) = snap.file_id(&params.item.uri) else {
+        return Ok(Some(Vec::new()));
+    };
     let doc = snap.doc(file_id)?;
     let calls = snap.analysis.outgoing_calls(&key)?;
     let mut res = Vec::with_capacity(calls.len());
@@ -886,6 +906,17 @@ pub fn rename(
 ) -> anyhow::Result<Option<lsp::WorkspaceEdit>> {
     let (position, _) = position(&snap, &params.text_document_position)?;
     match snap.analysis.rename(position, &params.new_name)? {
+        // 重命名公共顶层类要同时改文件名：客户端做不到时不给只改了文本的半截编辑
+        Ok(change) if !change.file_renames.is_empty() && !snap.config.rename_file_ops => {
+            Err(UserError(
+                base_db::trs!(
+                    "客户端不支持在编辑里重命名文件（workspaceEdit.resourceOperations 里没有 rename）",
+                    "The client cannot rename files in a workspace edit (no `rename` in workspaceEdit.resourceOperations)"
+                )
+                .to_owned(),
+            )
+            .into())
+        }
         Ok(change) => Ok(Some(proto::workspace_edit(&snap, &change)?)),
         Err(message) => Err(UserError(message).into()),
     }
@@ -979,8 +1010,11 @@ pub fn code_action(
                         .is_some_and(|rest| rest.starts_with('.'))
             })
         });
-        // 新建文件的操作需要客户端支持
-        if !accepted || (!assist.change.file_creates.is_empty() && !snap.config.create_file_ops) {
+        // 新建 / 改名文件的操作需要客户端支持
+        if !accepted
+            || (!assist.change.file_creates.is_empty() && !snap.config.create_file_ops)
+            || (!assist.change.file_renames.is_empty() && !snap.config.rename_file_ops)
+        {
             continue;
         }
         let is_fix = assist.kind == ide::AssistKind::QuickFix;
@@ -1237,6 +1271,117 @@ fn target_location(
         uri: url.clone(),
         range: doc.range(range),
     }))
+}
+
+fn spring_config_metadata(
+    metadata: Option<ide::ConfigMetadataInfo>,
+) -> Option<lsp_ext::SpringConfigMetadata> {
+    metadata.map(|metadata| lsp_ext::SpringConfigMetadata {
+        ty: metadata.ty,
+        default: metadata.default,
+        description: metadata.description,
+        deprecated: metadata.deprecated,
+    })
+}
+
+fn spring_config_declarations(
+    snap: &Snapshot,
+    docs: &mut TargetDocs,
+    declarations: Vec<ide::ConfigDeclaration>,
+) -> anyhow::Result<Vec<lsp_ext::SpringConfigDeclaration>> {
+    let mut out = Vec::with_capacity(declarations.len());
+    for declaration in declarations {
+        let location = match declaration.location {
+            Some((file_id, range)) => target_location(snap, docs, file_id, range)?,
+            None => None,
+        };
+        out.push(lsp_ext::SpringConfigDeclaration {
+            location,
+            kind: match declaration.kind {
+                ide::ConfigDeclarationKind::ConfigurationProperties => {
+                    lsp_ext::SpringConfigDeclarationKind::ConfigurationProperties
+                }
+                ide::ConfigDeclarationKind::Metadata => {
+                    lsp_ext::SpringConfigDeclarationKind::Metadata
+                }
+            },
+            label: declaration.label,
+        });
+    }
+    Ok(out)
+}
+
+fn spring_config_use_kind(kind: ide::ConfigUseKind) -> lsp_ext::SpringConfigUseKind {
+    match kind {
+        ide::ConfigUseKind::Value => lsp_ext::SpringConfigUseKind::Value,
+        ide::ConfigUseKind::Environment => lsp_ext::SpringConfigUseKind::Environment,
+        ide::ConfigUseKind::ConditionalOnProperty => {
+            lsp_ext::SpringConfigUseKind::ConditionalOnProperty
+        }
+    }
+}
+
+pub fn spring_config_associations(
+    snap: Snapshot,
+    params: lsp_ext::SpringConfigAssociationsParams,
+) -> anyhow::Result<lsp_ext::SpringConfigAssociationsResult> {
+    let file_id = snap.file_id(&params.text_document.uri)?;
+    let doc = snap.doc(file_id)?;
+    let found = snap.analysis.spring_config_associations(file_id)?;
+    let mut docs: TargetDocs = Default::default();
+    let mut keys = Vec::with_capacity(found.keys.len());
+    for key in found.keys {
+        let mut uses = Vec::with_capacity(key.uses.len());
+        for site in key.uses {
+            let Some(location) = target_location(&snap, &mut docs, site.file_id, site.range)?
+            else {
+                continue;
+            };
+            uses.push(lsp_ext::SpringConfigUseSite {
+                location,
+                kind: spring_config_use_kind(site.kind),
+                label: site.label,
+            });
+        }
+        keys.push(lsp_ext::SpringConfigKey {
+            key: key.key,
+            range: doc.range(key.range),
+            value: key.value,
+            profile: key.profile,
+            metadata: spring_config_metadata(key.metadata),
+            declarations: spring_config_declarations(&snap, &mut docs, key.declarations)?,
+            uses,
+        });
+    }
+    let mut uses = Vec::with_capacity(found.uses.len());
+    for usage in found.uses {
+        let mut definitions = Vec::with_capacity(usage.definitions.len());
+        for definition in usage.definitions {
+            let Some(location) =
+                target_location(&snap, &mut docs, definition.file_id, definition.range)?
+            else {
+                continue;
+            };
+            definitions.push(lsp_ext::SpringConfigDefinition {
+                location,
+                value: definition.value,
+                profile: definition.profile,
+            });
+        }
+        uses.push(lsp_ext::SpringConfigUse {
+            key: usage.key,
+            range: doc.range(usage.range),
+            kind: spring_config_use_kind(usage.kind),
+            metadata: spring_config_metadata(usage.metadata),
+            declarations: spring_config_declarations(&snap, &mut docs, usage.declarations)?,
+            definitions,
+        });
+    }
+    Ok(lsp_ext::SpringConfigAssociationsResult {
+        keys,
+        uses,
+        complete: found.complete,
+    })
 }
 
 /// 把分析层的 AOP 目标转成 LSP 位置，按 order / URI / 范围排序后去重。

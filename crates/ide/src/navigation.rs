@@ -469,18 +469,27 @@ pub(crate) fn all_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
         }
     }
 
-    // 依赖库：沿"直接子类型"表做广度优先遍历
+    // 依赖库和源码一起遍历：类路径给出库里的直接子类型，源码索引给出源码里的直接子类型。
+    // 每到一个类都要接上它的源码子类：`class WorkerServlet extends GenericServlet` 的直接
+    // 父类型是库里的类，只从接口出发的源码遍历到不了它（#578）。
+    let source_subs = hir::source_direct_subtypes(db);
     let class_path = workspace(db).class_path(db);
-    let mut queue = vec![class.binary_name(db)];
-    while let Some(name) = queue.pop() {
-        for summary in class_path.direct_subtypes(&name) {
+    let mut queue = vec![class];
+    while let Some(current) = queue.pop() {
+        for summary in class_path.direct_subtypes(&current.binary_name(db)) {
             if summary.is_anonymous_or_local() {
                 continue;
             }
             let candidate = ClassId::from_binary_name(db, &summary.name);
             if seen.insert(candidate) {
                 res.push(candidate);
-                queue.push(summary.name.clone());
+                queue.push(candidate);
+            }
+        }
+        for candidate in source_subs.get(&current).into_iter().flatten() {
+            if seen.insert(*candidate) {
+                res.push(*candidate);
+                queue.push(*candidate);
             }
         }
     }
@@ -684,7 +693,12 @@ pub(crate) fn goto_implementation(
     })
 }
 
-pub(crate) fn workspace_symbols(db: &dyn Db, query: &str, limit: usize) -> Vec<NavigationTarget> {
+pub(crate) fn workspace_symbols(
+    db: &dyn Db,
+    query: &str,
+    limit: usize,
+    mut library_limit: usize,
+) -> Vec<NavigationTarget> {
     // 带 `/` 的查询是在找 Web 端点（`/api/users`、`GET /orders`）
     if query.contains('/') {
         return crate::endpoints::search(db, query, limit);
@@ -693,6 +707,18 @@ pub(crate) fn workspace_symbols(db: &dyn Db, query: &str, limit: usize) -> Vec<N
     // 它们的位置要由宿主物化源码或桩代码才知道，宿主只物化排在前面的一部分
     search_symbols(db, query, limit, !query.is_empty())
         .into_iter()
-        .filter_map(|symbol| to_nav(db, &symbol.entry.def))
+        .filter_map(|symbol| {
+            // to_nav 会读取 class 文件并解析签名。用完库位置预算后，只处理有源码的类。
+            if library_limit == 0 {
+                if let Definition::Class(class) = &symbol.entry.def {
+                    hir::class_decl_file(db, *class)?;
+                }
+            }
+            let nav = to_nav(db, &symbol.entry.def)?;
+            if matches!(nav.file, NavFile::Library { .. }) {
+                library_limit = library_limit.checked_sub(1)?;
+            }
+            Some(nav)
+        })
         .collect()
 }

@@ -3,12 +3,13 @@
 //! 这里不做任何文件读写；解压源码、写缓存文件由宿主完成。
 
 use base_db::{workspace, Db};
+use classfile::code::Annotation;
 use hir::{
     class_data, class_supertypes, field_ty, lookup_class, member_type, method_sig,
-    source_class_index, type_param_bounds, ClassId, ClassKind, FieldId, GenericOwner, MethodId,
-    Subst, Ty, TypeParamId, Wildcard,
+    source_class_index, type_param_bounds, ClassId, ClassKind, FieldConstant, FieldId,
+    GenericOwner, MethodId, PrimitiveType, Subst, Ty, TypeParamId, Wildcard,
 };
-use ide_db::render::{class_header, field_signature, method_signature};
+use ide_db::render::{class_header, field_signature, method_params, method_signature_with_params};
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
@@ -286,6 +287,62 @@ impl BodyDecompiler<'_> {
             methods,
         })
     }
+
+    /// class 文件里的声明注解，每个一行写在声明前面。
+    fn push_annotations<'x>(
+        &mut self,
+        annotations: impl IntoIterator<Item = &'x Annotation>,
+        pad: &str,
+        out: &mut String,
+    ) {
+        for a in annotations {
+            if let Some(text) = decompiler::annotation_text(&mut self.names, &self.env, a) {
+                out.push_str(pad);
+                out.push_str(&text);
+                out.push('\n');
+            }
+        }
+    }
+
+    /// 在形参前面加上它们的声明注解。注解可能不含编译器合成的形参，所以从末尾对齐。
+    fn annotate_params(&mut self, annotations: &[Vec<Annotation>], params: &mut [String]) {
+        for (param, list) in params.iter_mut().rev().zip(annotations.iter().rev()) {
+            let mut prefix = String::new();
+            for a in list {
+                if let Some(text) = decompiler::annotation_text(&mut self.names, &self.env, a) {
+                    prefix.push_str(&text);
+                    prefix.push(' ');
+                }
+            }
+            param.insert_str(0, &prefix);
+        }
+    }
+}
+
+/// class 文件里字段常量值（`ConstantValue`）的初值写法。
+fn constant_initializer(db: &dyn Db, id: FieldId, field: &hir::FieldData) -> Option<String> {
+    let value = match field.constant.as_ref()? {
+        FieldConstant::Int(v) => classfile::ConstValue::Int(*v),
+        FieldConstant::Long(v) => classfile::ConstValue::Long(*v),
+        FieldConstant::Float(v) => classfile::ConstValue::Float(*v),
+        FieldConstant::Double(v) => classfile::ConstValue::Double(*v),
+        FieldConstant::Str(s) => classfile::ConstValue::Str(s.to_string()),
+    };
+    let descriptor = match field_ty(db, id) {
+        Ty::Primitive(p) => match p {
+            PrimitiveType::Boolean => "Z",
+            PrimitiveType::Byte => "B",
+            PrimitiveType::Short => "S",
+            PrimitiveType::Char => "C",
+            PrimitiveType::Int => "I",
+            PrimitiveType::Long => "J",
+            PrimitiveType::Float => "F",
+            PrimitiveType::Double => "D",
+        },
+        Ty::Class(class, _) if class.binary_name(db) == "java/lang/String" => "Ljava/lang/String;",
+        _ => return None,
+    };
+    decompiler::constant_value_text(&value, descriptor)
 }
 
 fn render_class(
@@ -300,8 +357,10 @@ fn render_class(
     };
     let pad = "    ".repeat(indent);
     let inner = "    ".repeat(indent + 1);
+    let class_bodies = bodies.as_deref().and_then(|b| b.class(&data));
     // 注解类型的适用位置（写全限定名，不用为它加 import）
-    if let Some(targets) = data.targets.filter(|_| data.kind == ClassKind::Annotation) {
+    let targets = data.targets.filter(|_| data.kind == ClassKind::Annotation);
+    if let Some(targets) = &targets {
         let names: Vec<String> = targets
             .names()
             .map(|name| format!("java.lang.annotation.ElementType.{name}"))
@@ -312,10 +371,19 @@ fn render_class(
             names.join(", ")
         ));
     }
+    if let (Some(b), Some(cb)) = (bodies.as_deref_mut(), &class_bodies) {
+        // 上面已经写了 `@Target`
+        let annotations = cb
+            .decompiler
+            .class
+            .annotations
+            .iter()
+            .filter(|a| !(targets.is_some() && a.desc == "Ljava/lang/annotation/Target;"));
+        b.push_annotations(annotations, &pad, out);
+    }
     out.push_str(&pad);
     out.push_str(&class_header(db, class));
     out.push_str(" {\n");
-    let class_bodies = bodies.as_deref().and_then(|b| b.class(&data));
 
     let subst = Subst::empty();
     // 枚举常量必须排在类体最前面
@@ -332,19 +400,35 @@ fn render_class(
             out.push_str(";\n\n");
         }
     }
+    let mut has_fields = false;
     for (idx, field) in data.fields.iter().enumerate() {
         if field.is_enum_constant() || field.flags.contains(hir::Modifiers::SYNTHETIC) {
             continue;
         }
+        // 记录类的实例字段就是组件，已经写在类头里，类体里不能再声明
+        if data.kind == ClassKind::Record && !field.flags.is_static() {
+            continue;
+        }
+        has_fields = true;
+        if let (Some(b), Some(cb)) = (bodies.as_deref_mut(), &class_bodies) {
+            if let Some(f) = cb.decompiler.class.find_field(&field.name) {
+                b.push_annotations(&f.annotations, &inner, out);
+            }
+        }
+        let id = FieldId {
+            class,
+            idx: idx as u32,
+        };
         out.push_str(&inner);
-        out.push_str(&field_signature(
-            db,
-            FieldId {
-                class,
-                idx: idx as u32,
-            },
-            &subst,
-        ));
+        out.push_str(&field_signature(db, id, &subst));
+        // 静态常量的值只在 `ConstantValue` 里（静态初始化块不再赋值，接口也没有初始化块）；
+        // 实例字段的常量值构造器里还会再赋一次，不写初值
+        if field.flags.is_static() {
+            if let Some(text) = constant_initializer(db, id, field) {
+                out.push_str(" = ");
+                out.push_str(&text);
+            }
+        }
         out.push_str(";\n");
     }
     // 静态初始化块（枚举的初始化块只是在创建常量，接口不能有）
@@ -362,22 +446,25 @@ fn render_class(
             }
         }
     }
-    if !data.fields.is_empty() && !data.methods.is_empty() {
+    if has_fields && !data.methods.is_empty() {
         out.push('\n');
     }
     for (idx, method) in data.methods.iter().enumerate() {
         if method.flags.contains(hir::Modifiers::SYNTHETIC) {
             continue;
         }
+        let id = MethodId {
+            class,
+            idx: idx as u32,
+        };
+        let mut params = method_params(db, id, &subst);
+        if let (Some(b), Some(cb)) = (bodies.as_deref_mut(), &class_bodies) {
+            let m = cb.decompiler.method(cb.methods[idx]);
+            b.push_annotations(&m.annotations, &inner, out);
+            b.annotate_params(&m.parameter_annotations, &mut params);
+        }
         out.push_str(&inner);
-        out.push_str(&method_signature(
-            db,
-            MethodId {
-                class,
-                idx: idx as u32,
-            },
-            &subst,
-        ));
+        out.push_str(&method_signature_with_params(db, id, &subst, &params));
         let has_body = !method.flags.is_abstract()
             && !method.flags.contains(hir::Modifiers::NATIVE)
             && data.kind != ClassKind::Annotation;
@@ -391,10 +478,6 @@ fn render_class(
                 || (method.name == "valueOf" && method.params.len() == 1));
         let body = match (bodies.as_deref_mut(), &class_bodies) {
             (Some(b), Some(cb)) if !enum_helper => {
-                let id = MethodId {
-                    class,
-                    idx: idx as u32,
-                };
                 // 和声明头（`method_signature`）用一样的名字
                 let names = hir::method_param_names(db, id);
                 let declared: Vec<String> = (0..method_sig(db, id).params.len())

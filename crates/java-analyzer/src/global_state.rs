@@ -18,14 +18,14 @@ use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{notification::Notification as _, request::Request as _, Url};
 use project_model::LoadedProject;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vfs::{ChangeKind, LoadedFile, Vfs};
 
 use crate::{
     config::Config,
     handlers,
     library_files::LibraryFiles,
-    lsp_ext, project_classpath,
+    library_snapshot, library_usages, lsp_ext, project_classpath,
     proto::{self, Doc},
     task_pool::{TaskPool, Tier},
 };
@@ -48,10 +48,28 @@ pub enum Task {
     PrimeCancelled,
     /// 自带的文件监听发现磁盘上的文件变了
     FilesChanged(Vec<PathBuf>),
+    /// `findUsages` 的库类扫描结束：载入这些库文件再回答请求（`None`：没有要载入的）
+    LibraryUsagesPlanned {
+        request: Request,
+        plan: Option<library_usages::Plan>,
+    },
     /// 依赖库的源码包下载结束（`None` 表示没下载到）
     SourcesDownloaded {
         jar: PathBuf,
         sources: Option<PathBuf>,
+    },
+    /// `replaceLibraries` 的新类路径在后台建好了
+    LibrariesBuilt {
+        id: RequestId,
+        /// 发起构建时的 `library_build_generation`：对不上说明被更新的快照或重新导入取代了
+        generation: u64,
+        snapshot: library_snapshot::Snapshot,
+        graph: Arc<ProjectGraph>,
+        class_path: Arc<ClassPath>,
+        fingerprint: u64,
+        path_changed: u32,
+        missing: Vec<String>,
+        unresolved: Vec<Url>,
     },
 }
 
@@ -126,8 +144,18 @@ type FileChanges = (
     bool,
 );
 
-/// 合并 `java-analyzer/springBeanMarkersChanged`、`java-analyzer/springAopMarkersChanged` 和
-/// `workspace/diagnostic/refresh` 的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
+/// [`GlobalState::after_class_path_replaced`] 的结果：文件角色、文件变更、打开的文件、
+/// 资源文件的新全集。
+type ClassPathChanges = (
+    Vec<(FileId, FileKind)>,
+    Vec<(FileId, Option<FileChange>)>,
+    Vec<FileId>,
+    Option<Resources>,
+);
+
+/// 合并 `java-analyzer/springBeanMarkersChanged`、`java-analyzer/springAopMarkersChanged`、
+/// `java-analyzer/springEventMarkersChanged`、`java-analyzer/springConfigAssociationsChanged`、
+/// `workspace/diagnostic/refresh` 和类路径重建的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
 pub(crate) const BEAN_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
@@ -154,6 +182,19 @@ fn is_build_file(path: &Path) -> bool {
     )
 }
 
+/// 重新导入之后 VFS 里不再属于新工程的文件：新加载的源文件、配置文件和依赖库物化出来的文件
+/// 除外。打开着的文件也会列出来：调用方只清掉它的磁盘内容，覆盖层保留，编辑器关闭时按删除处理。
+fn stale_paths(
+    vfs: &Vfs,
+    loaded: &FxHashSet<PathBuf>,
+    is_library_path: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    vfs.iter()
+        .filter(|(_, path)| !loaded.contains(*path) && !is_library_path(path))
+        .map(|(_, path)| path.to_path_buf())
+        .collect()
+}
+
 pub struct GlobalState {
     sender: Sender<Message>,
     task_tx: Sender<Task>,
@@ -170,6 +211,14 @@ pub struct GlobalState {
     /// 工作区根目录；可以有多个（多根工作区）
     roots: Vec<PathBuf>,
     project: Arc<ProjectGraph>,
+    /// 导入得到的工程模型，不含 `library_snapshot` 里的外部库
+    base_project: Arc<ProjectGraph>,
+    /// 客户端通过 `java-analyzer/replaceLibraries` 提供的外部库
+    library_snapshot: library_snapshot::Snapshot,
+    /// 外部库容器内容的指纹：路径没变但目录重新编译过时用来判断是否需要重建类路径
+    managed_fingerprint: Option<u64>,
+    /// `replaceLibraries` 类路径构建的代号：新请求或重新导入后，旧的后台构建结果作废
+    library_build_generation: u64,
     class_path: Arc<ClassPath>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
     source_encodings: vfs::SourceEncodings,
@@ -188,8 +237,12 @@ pub struct GlobalState {
     aop_markers_changed_at: Option<Instant>,
     /// 什么时候发 `java-analyzer/springEventMarkersChanged`：这之前的修改合并成一次通知
     event_markers_changed_at: Option<Instant>,
+    /// 什么时候发 `java-analyzer/springConfigAssociationsChanged`：这之前的修改合并成一次通知
+    config_associations_changed_at: Option<Instant>,
     /// 什么时候发 `workspace/diagnostic/refresh`：自带的监听器每个文件一个事件，合并成一次请求
     diagnostic_refresh_at: Option<Instant>,
+    /// 什么时候重建类路径：构建工具一次会覆盖很多依赖包，合并成一次重建
+    class_path_refresh_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
     /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件
@@ -203,6 +256,17 @@ pub struct GlobalState {
     attached_sources: FxHashMap<PathBuf, PathBuf>,
     /// 工程导入期间收到、要等导入完成再处理的请求（结果依赖完整的类路径）
     deferred_requests: Vec<Request>,
+    /// 为 `findUsages` 临时载入数据库的库文件：请求回答之后卸掉
+    library_scans: FxHashMap<RequestId, LibraryScan>,
+    /// 临时载入的库文件被几个搜索用着
+    library_loads: FxHashMap<PathBuf, usize>,
+}
+
+/// 一次 `findUsages` 搜索临时载入的库文件。
+struct LibraryScan {
+    loaded: Vec<PathBuf>,
+    /// 库类都载入了（没有超过上限）
+    complete: bool,
 }
 
 impl GlobalState {
@@ -222,6 +286,10 @@ impl GlobalState {
             signatures: Arc::default(),
             roots,
             project: Arc::new(ProjectGraph::default()),
+            base_project: Arc::new(ProjectGraph::default()),
+            library_snapshot: library_snapshot::Snapshot::default(),
+            managed_fingerprint: None,
+            library_build_generation: 0,
             class_path: Arc::new(ClassPath::default()),
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
@@ -234,7 +302,9 @@ impl GlobalState {
             bean_markers_changed_at: None,
             aop_markers_changed_at: None,
             event_markers_changed_at: None,
+            config_associations_changed_at: None,
             diagnostic_refresh_at: None,
+            class_path_refresh_at: None,
             watcher: None,
             pending_skeletons: Vec::new(),
             skeleton_done: Default::default(),
@@ -242,6 +312,8 @@ impl GlobalState {
             downloading_sources: false,
             attached_sources: FxHashMap::default(),
             deferred_requests: Vec::new(),
+            library_scans: FxHashMap::default(),
+            library_loads: FxHashMap::default(),
         }
     }
 
@@ -273,7 +345,15 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let config_associations_timer = match self.config_associations_changed_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             let diagnostic_refresh_timer = match self.diagnostic_refresh_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
+            let class_path_refresh_timer = match self.class_path_refresh_at {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
@@ -308,9 +388,17 @@ impl GlobalState {
                     self.event_markers_changed_at = None;
                     self.notify::<lsp_ext::SpringEventMarkersChanged>(serde_json::json!({}));
                 }
+                recv(config_associations_timer) -> _ => {
+                    self.config_associations_changed_at = None;
+                    self.notify::<lsp_ext::SpringConfigAssociationsChanged>(serde_json::json!({}));
+                }
                 recv(diagnostic_refresh_timer) -> _ => {
                     self.diagnostic_refresh_at = None;
                     self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
+                }
+                recv(class_path_refresh_timer) -> _ => {
+                    self.class_path_refresh_at = None;
+                    self.reload_class_path();
                 }
             }
             self.process_changes();
@@ -492,6 +580,7 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
                 || request.method == lsp_ext::SpringEventMarkers::METHOD
+                || request.method == lsp_ext::SpringConfigAssociations::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
                 || request.method == lsp_ext::ChangeSignatureInfo::METHOD
@@ -502,6 +591,7 @@ impl GlobalState {
                 || request.method == lsp_ext::PushDown::METHOD
                 || request.method == lsp_ext::MoveInfo::METHOD
                 || request.method == lsp_ext::Move::METHOD
+                || request.method == lsp_ext::ReplaceLibraries::METHOD
                 || request.method == project_classpath::METHOD)
         {
             self.deferred_requests.push(request);
@@ -512,6 +602,116 @@ impl GlobalState {
 
     /// 把请求交给对应的处理函数（在线程池上执行）。
     fn dispatch(&mut self, request: Request) {
+        // 搜依赖库的用法：先在后台找出要载入的库类，载入之后再回答
+        if request.method == lsp_ext::FindUsages::METHOD {
+            if let Some(params) =
+                serde_json::from_value::<lsp_ext::FindUsagesParams>(request.params.clone())
+                    .ok()
+                    .filter(|params| params.scope == lsp_ext::UsagesScope::All)
+            {
+                let snap = self.snapshot();
+                let tx = self.task_tx.clone();
+                self.pool.spawn(Tier::Background, move || {
+                    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        library_usages::plan(&snap, &params)
+                    }));
+                    let plan = match plan {
+                        Ok(Ok(plan)) => plan,
+                        // 被编辑取消时照常回答，让客户端去重发
+                        Ok(Err(err)) => {
+                            if !err.is::<ide::Cancelled>() {
+                                tracing::warn!("无法为 findUsages 载入库类: {err:#}");
+                            }
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    let _ = tx.send(Task::LibraryUsagesPlanned { request, plan });
+                });
+                return;
+            }
+        }
+        self.dispatch_now(request);
+    }
+
+    /// 把临时要搜索的库文件载入数据库。已经在数据库里的（用户打开的）不动。
+    fn load_library_files(&mut self, id: &RequestId, plan: library_usages::Plan) {
+        let mut loaded = Vec::new();
+        for path in plan.files {
+            let known = self
+                .vfs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .file_id(&path)
+                .is_some_and(|file_id| {
+                    self.open_files.contains_key(&file_id) || self.library_loads.contains_key(&path)
+                });
+            if known {
+                continue;
+            }
+            let Some(text) = vfs::read_file(&path, None) else {
+                continue;
+            };
+            self.vfs_mut().set_disk_contents(&path, Some(text));
+            *self.library_loads.entry(path.clone()).or_default() += 1;
+            loaded.push(path);
+        }
+        self.apply_file_changes();
+        self.library_scans.insert(
+            id.clone(),
+            LibraryScan {
+                loaded,
+                complete: plan.complete,
+            },
+        );
+    }
+
+    /// 回答了 `findUsages`：结果的 `complete` 以库类扫描是否完整为准，再卸掉临时载入的文件。
+    fn finish_library_scan(&mut self, response: &mut Response) {
+        let Some(scan) = self.library_scans.remove(&response.id) else {
+            return;
+        };
+        if let Some(result) = response.result.as_mut().and_then(|r| r.as_object_mut()) {
+            result.insert("complete".to_owned(), scan.complete.into());
+        }
+        for path in scan.loaded {
+            let Some(count) = self.library_loads.get_mut(&path) else {
+                continue;
+            };
+            *count -= 1;
+            if *count > 0 {
+                continue;
+            }
+            self.library_loads.remove(&path);
+            let open = self
+                .vfs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .file_id(&path)
+                .is_some_and(|file_id| self.open_files.contains_key(&file_id));
+            if !open {
+                self.vfs_mut().set_disk_contents(&path, None);
+            }
+        }
+        self.apply_file_changes();
+    }
+
+    /// 把 VFS 里累积的变更写进数据库，不推送诊断也不发通知：
+    /// 临时载入的库文件不是用户的编辑。
+    fn apply_file_changes(&mut self) {
+        let (files, opened, resources, _) = self.take_file_changes();
+        if files.is_empty() && opened.is_empty() && resources.is_none() {
+            return;
+        }
+        self.host.apply_change(Change {
+            files,
+            opened,
+            resources,
+            ..Change::default()
+        });
+    }
+
+    fn dispatch_now(&mut self, request: Request) {
         // 只读工程模型，直接在主线程上回答
         if request.method == project_classpath::METHOD {
             self.answer_project_classpath(request);
@@ -520,6 +720,10 @@ impl GlobalState {
         // 改工程模型和缓存文件，在主线程上做
         if request.method == lsp_ext::AttachSources::METHOD {
             self.answer_attach_sources(request);
+            return;
+        }
+        if request.method == lsp_ext::ReplaceLibraries::METHOD {
+            self.answer_replace_libraries(request);
             return;
         }
         use lsp_types::request as req;
@@ -573,6 +777,10 @@ impl GlobalState {
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
             .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
             .on::<lsp_ext::SpringEventMarkers>(Tier::Background, handlers::spring_event_markers)
+            .on::<lsp_ext::SpringConfigAssociations>(
+                Tier::Background,
+                handlers::spring_config_associations,
+            )
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
@@ -651,6 +859,56 @@ impl GlobalState {
             }
         };
         self.respond(response);
+    }
+
+    fn answer_replace_libraries(&mut self, request: Request) {
+        // 每个请求都让之前的后台构建作废：只有最新请求的结果可能被应用
+        self.library_build_generation += 1;
+        let generation = self.library_build_generation;
+        let id = request.id.clone();
+        let result = (|| -> anyhow::Result<()> {
+            let params: lsp_ext::ReplaceLibrariesParams = serde_json::from_value(request.params)?;
+            let (snapshot, missing) = library_snapshot::parse(params)?;
+            let path_changed =
+                library_snapshot::changed(&self.library_snapshot, &snapshot, &self.base_project);
+            let (mut graph, unresolved) = library_snapshot::apply(&self.base_project, &snapshot);
+            self.attach_sources_to_libraries(&mut graph);
+            if snapshot.is_empty() && path_changed == 0 {
+                let result = library_snapshot::result(&snapshot, &graph, missing, unresolved);
+                self.library_snapshot = snapshot;
+                self.managed_fingerprint = None;
+                self.respond(Response::new_ok(id, result));
+                return Ok(());
+            }
+            // 目录没有磁盘缓存：每次请求都重新索引（客户端的构建会写回同一个目录），
+            // 再用指纹判断类的内容是否真的变了；没变就不重建类路径、不刷新诊断。
+            // 目录容器要读并解析每个 class 文件，放到后台做，主循环才能继续处理编辑和取消。
+            let tx = self.task_tx.clone();
+            self.pool.spawn(Tier::Background, move || {
+                let class_path = Arc::new(project_model::build_class_path(&graph));
+                let managed = library_snapshot::managed_library_ids(&graph, &snapshot);
+                let fingerprint = class_path.fingerprint_of(&managed);
+                let _ = tx.send(Task::LibrariesBuilt {
+                    id,
+                    generation,
+                    snapshot,
+                    graph: Arc::new(graph),
+                    class_path,
+                    fingerprint,
+                    path_changed,
+                    missing,
+                    unresolved,
+                });
+            });
+            Ok(())
+        })();
+        if let Err(err) = result {
+            self.respond(Response::new_err(
+                request.id,
+                ErrorCode::InvalidParams as i32,
+                err.to_string(),
+            ));
+        }
     }
 
     fn on_client_response(&mut self, response: Response) {
@@ -803,10 +1061,22 @@ impl GlobalState {
                 let Some(p) = params::<notif::DidSaveTextDocument>(notification) else {
                     return;
                 };
-                if let Ok(path) = proto::url_to_path(&p.text_document.uri) {
-                    if is_build_file(&path) {
-                        self.start_project_load();
-                    }
+                let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
+                    return;
+                };
+                // 保存之后磁盘上就是编辑器里的文本：记进 VFS 的磁盘侧。否则关闭文件时会回落到
+                // 打开前的旧内容；新建的文件磁盘侧还是 None，关闭会被当成删除。
+                let current = {
+                    let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                    vfs.file_id(&path)
+                        .and_then(|id| vfs.file_contents(id).cloned())
+                };
+                let text = p.text.or_else(|| current.map(|text| text.to_string()));
+                if let Some(text) = text {
+                    self.vfs_mut().set_disk_contents(&path, Some(text));
+                }
+                if is_build_file(&path) {
+                    self.start_project_load();
                 }
             }
             notif::DidChangeWatchedFiles::METHOD => {
@@ -859,9 +1129,12 @@ impl GlobalState {
     /// 不依赖事件类型：监听器的事件可能合并、乱序。
     fn on_paths_changed(&mut self, paths: Vec<PathBuf>) {
         let mut reload = false;
+        let mut class_path_changed = false;
         for path in paths {
             if is_build_file(&path) || self.build_files.contains(&path) {
                 reload = true;
+            } else if self.is_class_path_entry(&path) {
+                class_path_changed = true;
             } else if path.extension().is_some_and(|ext| ext == "java")
                 || vfs::is_resource_file(&path)
             {
@@ -877,9 +1150,43 @@ impl GlobalState {
                 self.vfs_mut().set_disk_contents(&path, contents);
             }
         }
+        if class_path_changed && self.class_path_refresh_at.is_none() {
+            self.class_path_refresh_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
+        }
         if reload {
             self.start_project_load();
         }
+    }
+
+    /// 路径是不是类路径上的某个容器（依赖 jar 等）。
+    fn is_class_path_entry(&self, path: &Path) -> bool {
+        if self.class_path.container_index(path).is_some() {
+            return true;
+        }
+        // 客户端给的路径可能没有解析符号链接
+        project_model::canonicalize(path)
+            .ok()
+            .is_some_and(|path| self.class_path.container_index(&path).is_some())
+    }
+
+    /// 类路径上的容器在磁盘上换了内容（构建工具覆盖了同一个 jar）：重建类路径并写进数据库。
+    ///
+    /// 类文件的读取本身会按包的时间戳重新打开，但 `ClassData` 等按类缓存的查询和文件的诊断
+    /// 不会知道依赖包变了。把新的类路径写进输入，依赖它的查询才会重新执行。
+    fn reload_class_path(&mut self) {
+        // 工程正在导入：它结束时会把新的类路径写进来
+        if self.loading {
+            return;
+        }
+        let class_path = Arc::new(project_model::build_class_path(&self.project));
+        self.class_path = class_path.clone();
+        // 物化过的库源码桩来自旧的类，重新打开时再生成
+        self.libraries.clear();
+        self.host.apply_change(Change {
+            class_path: Some(class_path),
+            ..Change::default()
+        });
+        self.refresh_client();
     }
 
     /// 客户端不能替我们监听文件时，自己监听工作区和各源码根。
@@ -890,6 +1197,7 @@ impl GlobalState {
             return;
         }
         let tx = self.task_tx.clone();
+        let class_path = self.class_path.clone();
         let handler = move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
             if matches!(event.kind, notify::EventKind::Access(_)) {
@@ -903,7 +1211,8 @@ impl GlobalState {
                     !in_git
                         && (is_build_file(path)
                             || vfs::is_resource_file(path)
-                            || path.extension().is_some_and(|ext| ext == "java"))
+                            || path.extension().is_some_and(|ext| ext == "java")
+                            || class_path.container_index(path).is_some())
                 })
                 .collect();
             if !paths.is_empty() {
@@ -934,6 +1243,64 @@ impl GlobalState {
 
     fn vfs_mut(&self) -> std::sync::RwLockWriteGuard<'_, Vfs> {
         self.vfs.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 把客户端通过 `attachSources` 挂上的源码包应用到工程模型：重新导入、替换快照之后也要保留。
+    fn attach_sources_to_libraries(&self, graph: &mut ProjectGraph) {
+        for library in &mut graph.libraries {
+            if let Some(sources) = self.attached_sources.get(&library.jar) {
+                library.sources = Some(sources.clone());
+            }
+        }
+    }
+
+    /// 类路径换掉之后要放进 [`Change`] 的两部分：
+    ///
+    /// - 快照里撤掉的库：把打开着的库文件从 VFS 删掉，分析层随之丢弃它们的声明
+    ///   （否则 `library_source_index` 还会索引它们，`lookup_class_from` 也会接受）；
+    /// - 重算 VFS 里文件的角色：库文件的容器下标可能因为快照顺序变化而变了。
+    ///
+    /// 返回 `(kinds, files, opened, resources)`。调用前要先换好 `project` / `class_path`。
+    fn after_class_path_replaced(&mut self) -> ClassPathChanges {
+        let withdrawn: Vec<FileId> = {
+            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+            vfs.iter()
+                .filter(|(_, path)| self.libraries.is_library_path(path))
+                .filter(|(_, path)| {
+                    // 容器还在类路径里（工程自己的依赖、快照里的其它库）就保留
+                    self.libraries
+                        .container_of(path)
+                        .is_some_and(|jar| self.class_path.container_index(&jar).is_none())
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+        if !withdrawn.is_empty() {
+            let mut vfs = self.vfs_mut();
+            for id in &withdrawn {
+                let path = vfs.file_path(*id).to_path_buf();
+                // 先删磁盘内容再删覆盖层：只记一次删除，而不是先修改再删除
+                vfs.set_disk_contents(&path, None);
+                vfs.set_overlay(&path, None);
+            }
+            drop(vfs);
+            for id in &withdrawn {
+                self.open_files.remove(id);
+            }
+            self.signatures
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|id, _| !withdrawn.contains(id));
+        }
+        let kinds: Vec<(FileId, FileKind)> = {
+            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+            vfs.iter()
+                .filter(|(_, path)| !vfs::is_resource_file(path))
+                .map(|(id, path)| (id, self.file_kind(path)))
+                .collect()
+        };
+        let (files, opened, resources, _) = self.take_file_changes();
+        (kinds, files, opened, resources)
     }
 
     // ------------------------------------------------------------------
@@ -1110,6 +1477,11 @@ impl GlobalState {
         if self.config.spring_event_markers_changed && self.event_markers_changed_at.is_none() {
             self.event_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
+        if self.config.spring_config_associations_changed
+            && self.config_associations_changed_at.is_none()
+        {
+            self.config_associations_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
+        }
     }
 
     /// 语义结果整体变了（工程重新导入、索引完成）：让客户端重新取。
@@ -1271,18 +1643,40 @@ impl GlobalState {
     /// 源码包下载好了（或者客户端挂上了源码包）：记进工程模型（悬停的文档、参数名随之更新），
     /// 已经生成的桩文件就地换成源码。`replace`：已经有源码包时也换成这一个。
     fn use_downloaded_sources(&mut self, jar: &Path, sources: PathBuf, replace: bool) {
-        let mut graph = (*self.project).clone();
-        let mut changed = false;
-        for library in &mut graph.libraries {
+        let mut base = (*self.base_project).clone();
+        let mut base_changed = false;
+        for library in &mut base.libraries {
             if library.jar == jar
                 && (library.sources.is_none() || replace)
                 && library.sources.as_ref() != Some(&sources)
             {
                 library.sources = Some(sources.clone());
-                changed = true;
+                base_changed = true;
             }
         }
-        if changed {
+        if base_changed {
+            self.base_project = Arc::new(base);
+        }
+        // 只在快照里的库不在 base_project 里：合并之后也要挂上源码包
+        let (mut graph, _) = library_snapshot::apply(&self.base_project, &self.library_snapshot);
+        let mut graph_changed = false;
+        for library in &mut graph.libraries {
+            let candidate = self
+                .attached_sources
+                .get(&library.jar)
+                .cloned()
+                .or_else(|| {
+                    (library.jar == jar && (library.sources.is_none() || replace))
+                        .then(|| sources.clone())
+                });
+            if let Some(candidate) = candidate {
+                if library.sources.as_ref() != Some(&candidate) {
+                    library.sources = Some(candidate);
+                    graph_changed = true;
+                }
+            }
+        }
+        if base_changed || graph_changed {
             self.project = Arc::new(graph);
             self.host.apply_change(Change {
                 project: Some(self.project.clone()),
@@ -1304,6 +1698,8 @@ impl GlobalState {
 
     fn on_project_loaded(&mut self, load: ProjectLoad) {
         self.loading = false;
+        // 重新导入会重建类路径：还在后台跑的 replaceLibraries 构建结果作废
+        self.library_build_generation += 1;
         let ProjectLoad {
             project,
             class_path,
@@ -1324,20 +1720,40 @@ impl GlobalState {
         self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
             .with_fallback(self.config.fallback_encoding());
         let mut graph = project.graph;
-        for library in &mut graph.libraries {
-            if let Some(sources) = self.attached_sources.get(&library.jar) {
-                library.sources = Some(sources.clone());
-            }
-        }
+        self.attach_sources_to_libraries(&mut graph);
+        self.base_project = Arc::new(graph);
+        let (mut graph, _) = library_snapshot::apply(&self.base_project, &self.library_snapshot);
+        // 快照里的库不在 base_project 里：挂上的源码包在合并之后也要应用
+        self.attach_sources_to_libraries(&mut graph);
         self.project = Arc::new(graph);
-        self.class_path = Arc::new(class_path);
+        // 没有外部库时沿用导入线程已经建好的类路径，避免重新索引一遍依赖
+        if self.library_snapshot.is_empty() {
+            self.class_path = Arc::new(class_path);
+            self.managed_fingerprint = None;
+        } else {
+            self.class_path = Arc::new(project_model::build_class_path(&self.project));
+            let managed =
+                library_snapshot::managed_library_ids(&self.project, &self.library_snapshot);
+            self.managed_fingerprint = Some(self.class_path.fingerprint_of(&managed));
+        }
         self.build_files = project.build_files;
         self.libraries.clear();
 
         let kinds: Vec<(FileId, FileKind)> = {
+            let loaded: FxHashSet<PathBuf> = files
+                .iter()
+                .chain(&configs)
+                .map(|file| file.path.clone())
+                .collect();
             let mut vfs = self.vfs_mut();
             for file in files.into_iter().chain(configs) {
                 vfs.set_disk_contents(&file.path, Some(file.text));
+            }
+            // 新工程里没有的旧文件：清掉磁盘内容，让删除进入数据库。已关闭的文件立即删除；
+            // 打开着的文件只剩覆盖层（请求还要用），编辑器关闭时再按删除处理。
+            // 依赖库物化出来的文件来自类路径、不在导入的源文件列表里，不能删。
+            for path in stale_paths(&vfs, &loaded, |path| self.libraries.is_library_path(path)) {
+                vfs.set_disk_contents(&path, None);
             }
             vfs.iter()
                 .filter(|(_, path)| !vfs::is_resource_file(path))
@@ -1400,7 +1816,20 @@ impl GlobalState {
 
     fn on_task(&mut self, task: Task) {
         match task {
-            Task::Response(response) => self.respond(response),
+            Task::Response(mut response) => {
+                self.finish_library_scan(&mut response);
+                self.respond(response);
+            }
+            Task::LibraryUsagesPlanned { request, plan } => {
+                // 扫描期间客户端取消了请求：已经回复过，不必再搜
+                if self.req_queue.incoming.is_completed(&request.id) {
+                    return;
+                }
+                if let Some(plan) = plan {
+                    self.load_library_files(&request.id, plan);
+                }
+                self.dispatch_now(request);
+            }
             Task::Diagnostics {
                 url,
                 version,
@@ -1446,6 +1875,56 @@ impl GlobalState {
                 );
             }
             Task::FilesChanged(paths) => self.on_paths_changed(paths),
+            Task::LibrariesBuilt {
+                id,
+                generation,
+                snapshot,
+                graph,
+                class_path,
+                fingerprint,
+                path_changed,
+                missing,
+                unresolved,
+            } => {
+                // 请求已被取消（`$/cancelRequest` 已经回复过）：结果不再回复
+                if self.req_queue.incoming.is_completed(&id) {
+                    return;
+                }
+                let mut result = library_snapshot::result(&snapshot, &graph, missing, unresolved);
+                if generation != self.library_build_generation {
+                    // 更新的快照或重新导入取代了这次构建：不应用，changed 保持 0
+                    self.respond(Response::new_ok(id, result));
+                    return;
+                }
+                let contents_changed = self
+                    .managed_fingerprint
+                    .is_some_and(|previous| previous != fingerprint);
+                result.changed = if path_changed > 0 {
+                    path_changed
+                } else if contents_changed {
+                    1
+                } else {
+                    0
+                };
+                self.library_snapshot = snapshot;
+                if path_changed > 0 || contents_changed {
+                    self.managed_fingerprint = Some(fingerprint);
+                    self.project = graph;
+                    self.class_path = class_path;
+                    self.libraries.clear();
+                    let (kinds, files, opened, resources) = self.after_class_path_replaced();
+                    self.host.apply_change(Change {
+                        files,
+                        opened,
+                        kinds,
+                        resources,
+                        project: Some(self.project.clone()),
+                        class_path: Some(self.class_path.clone()),
+                    });
+                    self.refresh_client();
+                }
+                self.respond(Response::new_ok(id, result));
+            }
             Task::PrimeCancelled => {
                 // 已解析的部分留在缓存里，重来的代价只是剩余的文件
                 self.priming = false;
@@ -1540,5 +2019,58 @@ impl Dispatcher<'_> {
                 ),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rustc_hash::FxHashSet;
+    use vfs::{ChangeKind, Vfs};
+
+    use super::stale_paths;
+
+    /// 重新导入后：新工程之外、已关闭的文件要删掉；打开着的文件留到编辑器关闭时；
+    /// 依赖库物化出来的文件不参与。
+    #[test]
+    fn reimport_removes_files_that_left_the_project() {
+        let mut vfs = Vfs::default();
+        let kept = PathBuf::from("/w/src/app/Kept.java");
+        let removed = PathBuf::from("/w/extra/src/app/Removed.java");
+        let open_removed = PathBuf::from("/w/extra/src/app/OpenRemoved.java");
+        let library = PathBuf::from("/cache/java-analyzer/sources/src/abc/java/util/List.java");
+        for path in [&kept, &removed, &open_removed, &library] {
+            vfs.set_disk_contents(path, Some("class C {}".into()));
+        }
+        vfs.set_overlay(&open_removed, Some("class OpenRemoved { int x; }".into()));
+        vfs.take_changes();
+
+        let loaded = FxHashSet::from_iter([kept]);
+        let stale = stale_paths(&vfs, &loaded, |path| path.starts_with("/cache"));
+        assert_eq!(stale, vec![removed.clone(), open_removed.clone()]);
+
+        for path in &stale {
+            vfs.set_disk_contents(path, None);
+        }
+        let changes = vfs.take_changes();
+        let removed_id = vfs.file_id(&removed).unwrap();
+        assert!(changes.iter().any(
+            |change| change.file_id == removed_id && matches!(change.kind, ChangeKind::Delete)
+        ));
+
+        // 打开着的文件还在：覆盖层不受影响，编辑器关闭时才按删除处理
+        let open_id = vfs.file_id(&open_removed).unwrap();
+        assert!(vfs.exists(open_id));
+        assert_eq!(
+            &**vfs.file_contents(open_id).unwrap(),
+            "class OpenRemoved { int x; }"
+        );
+        assert!(!changes.iter().any(|change| change.file_id == open_id));
+        vfs.set_overlay(&open_removed, None);
+        assert!(vfs
+            .take_changes()
+            .iter()
+            .any(|change| change.file_id == open_id && matches!(change.kind, ChangeKind::Delete)));
     }
 }

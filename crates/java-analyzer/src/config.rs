@@ -161,6 +161,10 @@ pub struct Config {
     pub location_links: bool,
     pub label_details: bool,
     pub markdown_hover: bool,
+    /// 签名帮助的参数 label 可以用 `[start, end]` 偏移（`labelOffsetSupport`），否则发字符串
+    pub signature_label_offsets: bool,
+    /// 签名帮助的文档可以用 Markdown（`documentationFormat` 没写或含 markdown）
+    pub markdown_signature_docs: bool,
     /// 客户端支持在 `WorkspaceEdit` 里重命名文件
     pub rename_file_ops: bool,
     /// 客户端支持在 `WorkspaceEdit` 里新建文件
@@ -175,6 +179,8 @@ pub struct Config {
     pub spring_aop_markers_changed: bool,
     /// 客户端在 `experimental` 里声明了 `java-analyzer/springEventMarkersChanged`
     pub spring_event_markers_changed: bool,
+    /// 客户端在 `experimental` 里声明了 `java-analyzer/springConfigAssociationsChanged`
+    pub spring_config_associations_changed: bool,
     /// `initialize` 里客户端报的名字
     pub client_name: Option<String>,
     /// 客户端支持 `workspace/applyEdit`
@@ -207,13 +213,30 @@ impl Config {
             PositionEncoding::Utf16
         };
 
+        // 资源操作只在 `documentChanges` 里生效：两个能力都支持才能发送文件操作
+        let workspace_edit = caps
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.workspace_edit.as_ref());
+        let document_changes = workspace_edit
+            .and_then(|edit| edit.document_changes)
+            .unwrap_or(false);
+        let resource_ops = workspace_edit.and_then(|edit| edit.resource_operations.as_ref());
+
+        let signature_information = text_document
+            .and_then(|td| td.signature_help.as_ref())
+            .and_then(|s| s.signature_information.as_ref());
+
         let mut config = Config {
             user: UserConfig::default(),
             encoding,
             snippets: completion_item
                 .and_then(|c| c.snippet_support)
                 .unwrap_or(false),
-            pull_diagnostics: text_document.is_some_and(|td| td.diagnostic.is_some()),
+            // 拉取模式要靠 `workspace/diagnostic/refresh` 通知客户端重新拉（导入完成、别的文件改了
+            // 影响到这个文件）。客户端不支持时用推送：否则编辑之后它可能一直显示旧的诊断
+            pull_diagnostics: text_document.is_some_and(|td| td.diagnostic.is_some())
+                && diagnostic_refresh_support(raw_caps),
             work_done_progress: caps
                 .window
                 .as_ref()
@@ -240,18 +263,19 @@ impl Config {
                 .and_then(|td| td.hover.as_ref())
                 .and_then(|h| h.content_format.as_ref())
                 .is_none_or(|formats| formats.contains(&lsp_types::MarkupKind::Markdown)),
-            rename_file_ops: caps
-                .workspace
-                .as_ref()
-                .and_then(|w| w.workspace_edit.as_ref())
-                .and_then(|edit| edit.resource_operations.as_ref())
-                .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Rename)),
-            create_file_ops: caps
-                .workspace
-                .as_ref()
-                .and_then(|w| w.workspace_edit.as_ref())
-                .and_then(|edit| edit.resource_operations.as_ref())
-                .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Create)),
+            signature_label_offsets: signature_information
+                .and_then(|info| info.parameter_information.as_ref())
+                .and_then(|param| param.label_offset_support)
+                .unwrap_or(false),
+            markdown_signature_docs: signature_information
+                .and_then(|info| info.documentation_format.as_ref())
+                .is_none_or(|formats| formats.contains(&lsp_types::MarkupKind::Markdown)),
+            rename_file_ops: document_changes
+                && resource_ops
+                    .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Rename)),
+            create_file_ops: document_changes
+                && resource_ops
+                    .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Create)),
             diagnostic_refresh: diagnostic_refresh_support(raw_caps),
             semantic_tokens_refresh: caps
                 .workspace
@@ -269,6 +293,10 @@ impl Config {
                 == Some(true),
             spring_event_markers_changed: raw_caps["experimental"]
                 ["java-analyzer/springEventMarkersChanged"]
+                .as_bool()
+                == Some(true),
+            spring_config_associations_changed: raw_caps["experimental"]
+                ["java-analyzer/springConfigAssociationsChanged"]
                 .as_bool()
                 == Some(true),
             client_name: None,
@@ -433,5 +461,38 @@ mod tests {
         let caps = json!({ "workspace": { "diagnostics": { "refreshSupport": false } } });
         assert!(!config(caps).diagnostic_refresh);
         assert!(!config(json!({})).diagnostic_refresh);
+    }
+
+    /// 客户端声明了拉取诊断、却不支持 `workspace/diagnostic/refresh` 时，服务器推送诊断：
+    /// 它没法得知其它文件的修改让这个文件的诊断变了（#704）。
+    #[test]
+    fn pull_diagnostics_need_refresh_support() {
+        let caps = json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "diagnostics": { "refreshSupport": true } },
+        });
+        assert!(config(caps).pull_diagnostics);
+        let caps = json!({ "textDocument": { "diagnostic": {} } });
+        assert!(!config(caps).pull_diagnostics);
+        let caps = json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "diagnostics": { "refreshSupport": false } },
+        });
+        assert!(!config(caps).pull_diagnostics);
+    }
+
+    #[test]
+    fn signature_help_formats_follow_client_capabilities() {
+        let c = config(json!({}));
+        assert!(!c.signature_label_offsets);
+        assert!(c.markdown_signature_docs);
+        let info = json!({
+            "documentationFormat": ["plaintext"],
+            "parameterInformation": { "labelOffsetSupport": true },
+        });
+        let help = json!({ "signatureInformation": info });
+        let c = config(json!({ "textDocument": { "signatureHelp": help } }));
+        assert!(c.signature_label_offsets);
+        assert!(!c.markdown_signature_docs);
     }
 }

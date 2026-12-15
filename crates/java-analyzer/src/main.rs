@@ -11,6 +11,8 @@ mod config;
 mod global_state;
 mod handlers;
 mod library_files;
+mod library_snapshot;
+mod library_usages;
 mod lsp_ext;
 mod project_classpath;
 mod proto;
@@ -365,14 +367,15 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 },
             ),
         ),
-        diagnostic_provider: Some(lsp::DiagnosticServerCapabilities::Options(
-            lsp::DiagnosticOptions {
+        // 推送模式下不声明，免得客户端既拉取又收到推送，同一处诊断显示两遍
+        diagnostic_provider: config.pull_diagnostics.then(|| {
+            lsp::DiagnosticServerCapabilities::Options(lsp::DiagnosticOptions {
                 identifier: Some("java-analyzer".to_owned()),
                 inter_file_dependencies: true,
                 workspace_diagnostics: true,
                 work_done_progress_options: Default::default(),
-            },
-        )),
+            })
+        }),
         // 扩展请求：客户端据此探测服务器支持哪些（见 docs/editors.md）
         experimental: Some(serde_json::Value::Object(
             [
@@ -381,8 +384,10 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::SpringAopMarkers as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringAopAdvised as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringEventMarkers as lsp::request::Request>::METHOD,
+                <lsp_ext::SpringConfigAssociations as lsp::request::Request>::METHOD,
                 <lsp_ext::SourceOrigin as lsp::request::Request>::METHOD,
                 <lsp_ext::AttachSources as lsp::request::Request>::METHOD,
+                <lsp_ext::ReplaceLibraries as lsp::request::Request>::METHOD,
                 <lsp_ext::ExtractInterfaceInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::ExtractInterface as lsp::request::Request>::METHOD,
                 <lsp_ext::ChangeSignatureInfo as lsp::request::Request>::METHOD,
@@ -394,6 +399,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::MoveInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::Move as lsp::request::Request>::METHOD,
                 <lsp_ext::FindUsages as lsp::request::Request>::METHOD,
+                // `findUsages` 的 `scope: "all"` 搜索全部依赖库，不只是打开的库源码
+                lsp_ext::FIND_USAGES_IN_LIBRARIES,
                 project_classpath::METHOD,
             ]
             .into_iter()
@@ -414,6 +421,14 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
 }
 
 fn run_server() -> anyhow::Result<()> {
+    // 索引后工作线程可能直接空闲，等不到下一次分配触发延迟回收。
+    // 缩短 mimalloc 的回收延迟，保留 MIMALLOC_PURGE_DELAY 的显式设置。
+    extern "C" {
+        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    const PURGE_DELAY: std::ffi::c_int = 15; // mi_option_purge_delay，单位毫秒
+    unsafe { mi_option_set_default(PURGE_DELAY, 1) };
+
     let (connection, io_threads) = Connection::stdio();
     serve(connection)?;
     io_threads.join()?;

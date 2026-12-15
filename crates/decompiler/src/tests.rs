@@ -618,6 +618,108 @@ fn records() {
     );
 }
 
+const ANNOTATIONS: &str = r#"
+package demo;
+
+import java.lang.annotation.*;
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface TableField {
+    String value();
+    Class<?> typeHandler();
+}
+
+@Retention(RetentionPolicy.CLASS)
+@interface Stored {
+    String value();
+}
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface Mapping {
+    ElementType[] targets();
+    int size() default 0;
+    long id();
+    char c();
+    boolean b();
+    double d();
+    float f();
+    Stored nested();
+    String[] tags();
+}
+
+@TableField(value = "class", typeHandler = String.class)
+@Stored("class")
+public abstract class BillEntity {
+    @TableField(value = "dept_id_", typeHandler = String.class)
+    @Stored("field")
+    private String dept;
+
+    @Mapping(targets = {ElementType.FIELD, ElementType.METHOD}, size = -1, id = 5L, c = '\'', b = true, d = 1.5, f = 2.5f, nested = @Stored("in"), tags = "only")
+    @TableField(value = "method", typeHandler = String.class)
+    @Stored("method")
+    public String get(@TableField(value = "param", typeHandler = String.class) @Stored("param") String id) {
+        return dept;
+    }
+}
+"#;
+
+#[test]
+fn annotations() {
+    let Some(text) = decompile(ANNOTATIONS, "demo/BillEntity", true) else {
+        return;
+    };
+    check(
+        &text,
+        &[
+            "@TableField(value = \"class\", typeHandler = String.class)\n@Stored(\"class\")\npublic abstract class BillEntity",
+            "    @TableField(value = \"dept_id_\", typeHandler = String.class)\n    @Stored(\"field\")\n    private String dept;",
+            "@Mapping(targets = {ElementType.FIELD, ElementType.METHOD}, size = -1, id = 5L, c = '\\'', b = true, d = 1.5, f = 2.5F, nested = @Stored(\"in\"), tags = {\"only\"})",
+            "    @TableField(value = \"method\", typeHandler = String.class)\n    @Stored(\"method\")\n    public String get(@TableField(value = \"param\", typeHandler = String.class) @Stored(\"param\") String ",
+            "import java.lang.annotation.ElementType;",
+        ],
+    );
+}
+
+const CONSTANTS: &str = r#"
+public interface Api {
+    int VERSION = 1;
+    String NAME = "a\"b\n";
+    char QUOTE = '\'';
+    boolean ON = true;
+    long BIG = -5L;
+    float HALF = 1.5f;
+    double INF = Double.NEGATIVE_INFINITY;
+
+    class Holder {
+        static final short SMALL = -3;
+        final int instance = 7;
+    }
+}
+"#;
+
+/// 静态常量的初值来自 `ConstantValue`（接口没有静态初始化块，类的静态初始化块也不再赋值）。
+#[test]
+fn constants() {
+    let Some(text) = decompile(CONSTANTS, "Api", true) else {
+        return;
+    };
+    check(
+        &text,
+        &[
+            "public static final int VERSION = 1;",
+            "public static final String NAME = \"a\\\"b\\n\";",
+            "public static final char QUOTE = '\\'';",
+            "public static final boolean ON = true;",
+            "public static final long BIG = -5L;",
+            "public static final float HALF = 1.5F;",
+            "public static final double INF = -1.0 / 0.0;",
+            "static final short SMALL = -3;",
+            // 实例字段由构造器赋值
+            "final int instance;",
+        ],
+    );
+}
+
 /// 很多 JDK 自带类：无 panic、无语法错误。设置 `JA_DECOMPILE_JARS`（逗号分隔的 jar 或
 /// JDK 的 `lib/modules`）时用它们，否则用当前 JDK 的 `lib/modules` 里 `java/util/` 下的类。
 #[test]

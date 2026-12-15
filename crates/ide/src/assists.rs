@@ -30,6 +30,7 @@ mod fixes;
 mod intentions;
 mod introduce;
 mod occurrences;
+mod package_mismatch;
 mod quick_fixes;
 mod records;
 mod refactor;
@@ -279,7 +280,7 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let mut candidates: Vec<(String, Option<ClassId>)> = source
         .exact(&name)
         .into_iter()
-        .chain(binary.exact(&name).cloned())
+        .chain(binary.exact(ctx.db, &name))
         .filter_map(|entry| {
             let Definition::Class(class) = &entry.def else {
                 return None;
@@ -399,7 +400,7 @@ fn organize_imports(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let (Some(first), Some(last)) = (imports.first(), imports.last()) else {
         return;
     };
-    let used = ide_diagnostics::used_identifiers(&cu);
+    let used = ide_diagnostics::used_identifiers_in_file(ctx.db, ctx.file);
 
     let mut modules: Vec<String> = Vec::new();
     let mut entries: Vec<(String, bool, String)> = Vec::new();
@@ -480,18 +481,37 @@ fn generate_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .into_iter()
         .filter(|f| !f.is_static && !(f.is_final && f.has_initializer))
         .collect();
+    let Some((super_params, imports)) = super_constructor_params(ctx, class, &decl) else {
+        return;
+    };
+    // 父类构造器的形参和字段同名时，赋值和 `super(...)` 分不清，不提供
+    let super_names: Vec<&str> = super_params
+        .iter()
+        .map(|p| p.rsplit(' ').next().unwrap_or(""))
+        .collect();
+    if fields
+        .iter()
+        .any(|f| super_names.contains(&f.name.as_str()))
+    {
+        return;
+    }
     // 已经有参数个数相同的显式构造器就不再提供
+    let arity = super_params.len() + fields.len();
     let exists = data
         .constructors()
-        .any(|(_, ctor)| ctor.params.len() == fields.len() && ctor.decl != data.decl);
+        .any(|(_, ctor)| ctor.params.len() == arity && ctor.decl != data.decl);
     if exists {
         return;
     }
-    let params: Vec<String> = fields
+    let params: Vec<String> = super_params
         .iter()
-        .map(|f| format!("{} {}", f.ty, f.name))
+        .cloned()
+        .chain(fields.iter().map(|f| format!("{} {}", f.ty, f.name)))
         .collect();
     let mut lines = vec![format!("public {}({}) {{", data.name, params.join(", "))];
+    if !super_params.is_empty() {
+        lines.push(format!("    super({});", super_names.join(", ")));
+    }
     lines.extend(
         fields
             .iter()
@@ -501,12 +521,64 @@ fn generate_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(edit) = ctx.insert_members(&decl, &[lines]) else {
         return;
     };
+    let mut edits = vec![edit];
+    edits.extend(imports);
+    edits.sort_by_key(|e| e.range.start());
     out.push(ctx.assist(
         "generate_constructor",
         base_db::trs!("生成构造器", "Generate constructor"),
         AssistKind::Generate,
-        vec![edit],
+        edits,
     ));
+}
+
+/// 生成的构造器怎么调用父类构造器：父类有可用的无参构造器时靠隐式的 `super()`，返回空的形参；
+/// 否则父类只有一个可用的构造器时返回它的形参（`类型 名字`，类型按父类的类型实参替换）和需要的
+/// import。有多个可选、没有可用的，或者要调用的构造器声明了 `throws` 时返回 `None`。
+fn super_constructor_params(
+    ctx: &AssistCtx<'_>,
+    class: ClassId,
+    decl: &ast::TypeDecl,
+) -> Option<(Vec<String>, Vec<TextEdit>)> {
+    let db = ctx.db;
+    let supertypes = hir::class_supertypes(db, class);
+    let Some(Ty::Class(sup, args)) = supertypes.first() else {
+        return Some((Vec::new(), Vec::new()));
+    };
+    let sup_data = class_data(db, *sup)?;
+    if sup_data.is_interface() || sup_data.constructors().next().is_none() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let usable: Vec<u32> = sup_data
+        .constructors()
+        .filter(|(_, ctor)| is_accessible(db, ctor.flags, *sup, Some(class)))
+        .map(|(idx, _)| idx)
+        .collect();
+    let no_arg = usable.iter().copied().find(|idx| {
+        let ctor = &sup_data.methods[*idx as usize];
+        ctor.params.is_empty() || (ctor.params.len() == 1 && ctor.is_varargs())
+    });
+    let (idx, explicit) = match (no_arg, usable.as_slice()) {
+        (Some(idx), _) => (idx, false),
+        (None, [only]) => (*only, true),
+        _ => return None,
+    };
+    let method = hir::MethodId { class: *sup, idx };
+    let sig = hir::method_sig(db, method);
+    if !sig.throws.is_empty() {
+        return None;
+    }
+    if !explicit {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let subst = hir::Subst::for_class(db, *sup, args);
+    let tys: Vec<Ty> = sig.params.iter().map(|ty| ty.subst(&subst)).collect();
+    if tys.iter().any(|ty| ty.contains_unknown()) {
+        return None;
+    }
+    let ty_refs: Vec<&Ty> = tys.iter().collect();
+    let imports = fixes::imports_for_types(ctx, &ty_refs, decl.syntax())?;
+    Some((render::method_params(db, method, &subst), imports))
 }
 
 fn generate_accessors(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -633,28 +705,30 @@ fn generate_object_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             equals.push("    return true;".to_owned());
         } else {
             equals.push(format!("    {name} that = ({name}) o;"));
+            // 和形参 `o`、局部变量 `that` 同名的字段被它们遮蔽了，要写成 `this.字段`
             let comparisons: Vec<String> = fields
                 .iter()
                 .map(|f| {
+                    let own = qualified_field(&f.name, &["o", "that"]);
+                    let other = &f.name;
                     let primitive = matches!(
                         f.ty.as_str(),
                         "boolean" | "byte" | "char" | "short" | "int" | "long"
                     );
                     if primitive {
-                        format!("{0} == that.{0}", f.name)
+                        format!("{own} == that.{other}")
                     } else if f.ty == "float" {
-                        format!("Float.compare({0}, that.{0}) == 0", f.name)
+                        format!("Float.compare({own}, that.{other}) == 0")
                     } else if f.ty == "double" {
-                        format!("Double.compare({0}, that.{0}) == 0", f.name)
+                        format!("Double.compare({own}, that.{other}) == 0")
                     } else if f.ty.ends_with("[]") {
-                        format!("java.util.Arrays.equals({0}, that.{0})", f.name)
+                        format!("java.util.Arrays.equals({own}, that.{other})")
                     } else if old_level {
                         format!(
-                            "({0} == null ? that.{0} == null : {0}.equals(that.{0}))",
-                            f.name
+                            "({own} == null ? that.{other} == null : {own}.equals(that.{other}))"
                         )
                     } else {
-                        format!("java.util.Objects.equals({0}, that.{0})", f.name)
+                        format!("java.util.Objects.equals({own}, that.{other})")
                     }
                 })
                 .collect();
@@ -683,7 +757,7 @@ fn generate_object_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         } else {
             // 经典写法：`result = 31 * result + 字段的哈希`
             for (idx, f) in fields.iter().enumerate() {
-                let field_hash = legacy_field_hash(&f.ty, &f.name);
+                let field_hash = legacy_field_hash(&f.ty, &qualified_field(&f.name, &["result"]));
                 if idx == 0 {
                     hash.push(format!("    int result = {field_hash};"));
                 } else {
@@ -704,6 +778,15 @@ fn generate_object_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 vec![edit],
             ));
         }
+    }
+}
+
+/// 生成的代码里引用字段的写法：和生成的形参、局部变量（`taken`）同名时加上 `this.`。
+fn qualified_field(name: &str, taken: &[&str]) -> String {
+    if taken.contains(&name) {
+        format!("this.{name}")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -936,6 +1019,10 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if !hoistable(expr.syntax(), &stmt) {
         return;
     }
+    // 提到语句之前就跑到了同一条语句里排在它前面的部分之前：两边会互相影响时不提供
+    if !whole_statement && reorders_evaluation(ctx, &expr, &stmt) {
+        return;
+    }
     // 用到的局部符号必须在语句之前就已声明（排除 `for` 的循环变量、同一条声明里靠前的变量、
     // 模式变量、lambda 形参）
     let stmt_range = stmt.text_range();
@@ -957,17 +1044,22 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
 
     let ty = ctx.sema.type_of_expr(ctx.file, &expr);
-    let ty_text = match &ty {
+    // 声明里写的类型按简单名写出：需要时补上 import，简单名被占用时不提供
+    let (ty_text, imports) = match &ty {
         Some(Ty::Void) => return,
         Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
             let scope = enclosing_classes(ctx, expr.syntax());
-            fill_unbound_class_params(ctx.db, ty, &scope).display(ctx.db)
+            let filled = fill_unbound_class_params(ctx.db, ty, &scope);
+            let Some(imports) = fixes::imports_for_types(ctx, &[&filled], &stmt) else {
+                return;
+            };
+            (filled.display(ctx.db), imports)
         }
         // `var` 要 Java 10，更低的级别退回 `Object`
         _ if ide_diagnostics::language_level(ctx.db, ctx.file).is_some_and(|l| l < 10) => {
-            "Object".to_owned()
+            ("Object".to_owned(), Vec::new())
         }
-        _ => "var".to_owned(),
+        _ => ("var".to_owned(), Vec::new()),
     };
     let name = fresh_local_name(&expr, &stmt);
     let stmt_start = stmt_range.start();
@@ -996,6 +1088,7 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                     .map(|range| TextEdit::replace(*range, name.as_str())),
             );
         }
+        edits.extend(imports.iter().cloned());
         edits.sort_by_key(|e| e.range.start());
         edits
     };
@@ -1035,6 +1128,77 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             make_edits(true),
         ));
     }
+}
+
+/// 把 `expr` 提到 `stmt` 之前，会不会和语句里原本先于它求值的部分（按源码顺序排在它前面的
+/// 子表达式）互换顺序而改变结果：
+/// - 前面有调用、`new`、对字段 / 数组元素的写：`expr` 不能再读字段、数组元素，不能调用方法；
+/// - 前面写了局部变量：`expr` 不能用到它；
+/// - `expr` 自己直接写了字段、数组元素或局部变量：前面不能读可变状态或用到被写的局部变量。
+///
+/// lambda 体、类体不在这里求值，不算。
+fn reorders_evaluation(ctx: &AssistCtx<'_>, expr: &ast::Expr, stmt: &SyntaxNode) -> bool {
+    let start = expr.syntax().text_range().start();
+    let evaluated_here = |node: &SyntaxNode, top: &SyntaxNode| {
+        !node
+            .ancestors()
+            .take_while(|a| a != top)
+            .any(|a| matches!(a.kind(), SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY))
+    };
+    let earlier: Vec<SyntaxNode> = stmt
+        .descendants()
+        .filter(|n| n.text_range().end() <= start && evaluated_here(n, stmt))
+        .collect();
+    if earlier.is_empty() {
+        return false;
+    }
+    let inner: Vec<SyntaxNode> = expr
+        .syntax()
+        .descendants()
+        .filter(|n| evaluated_here(n, expr.syntax()))
+        .collect();
+    let classify = |node: &SyntaxNode| {
+        ast::NameRef::cast(node.clone()).and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+    };
+    // 被直接写的局部变量
+    let written_locals = |nodes: &[SyntaxNode]| -> Vec<Definition> {
+        nodes
+            .iter()
+            .filter_map(|n| match refactor::write_target(n) {
+                Some(Some(ast::Expr::NameExpr(name))) => name
+                    .name_ref()
+                    .and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+                    .filter(|d| matches!(d, Definition::Local(_))),
+                _ => None,
+            })
+            .collect()
+    };
+    let mentions = |nodes: &[SyntaxNode], defs: &[Definition]| {
+        !defs.is_empty()
+            && nodes
+                .iter()
+                .any(|n| classify(n).is_some_and(|d| defs.contains(&d)))
+    };
+
+    let earlier_changes = earlier.iter().any(|n| refactor::may_change_state(ctx, n));
+    // 调用、`new` 里读什么都有可能（不改变状态的 `String` / `Math` 方法除外）
+    let expr_reads = inner.iter().any(|n| {
+        refactor::reads_mutable_state(ctx, n)
+            || (matches!(n.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+                && refactor::may_change_state(ctx, n))
+    });
+    if earlier_changes && expr_reads {
+        return true;
+    }
+    if mentions(&inner, &written_locals(&earlier)) {
+        return true;
+    }
+    let expr_writes = inner.iter().any(|n| refactor::write_target(n).is_some());
+    expr_writes
+        && (earlier
+            .iter()
+            .any(|n| refactor::reads_mutable_state(ctx, n))
+            || mentions(&earlier, &written_locals(&inner)))
 }
 
 /// 把 `expr` 提到 `stmt` 之前，它是否仍然恰好在原来的时机求值一次。
@@ -1300,10 +1464,12 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
             quick_fixes::remove_unnecessary_boxing,
             quick_fixes::replace_with_diamond,
             quick_fixes::fix_redundancy,
+            package_mismatch::fix_package_mismatch,
         );
     }
     run!(
         add_import,
+        package_mismatch::add_package_declaration,
         fixes::create_method,
         create_members::create_method_in_class,
         create_members::create_constructor,

@@ -119,11 +119,14 @@ impl Client {
             "java-analyzer/springAopMarkers",
             "java-analyzer/springAopAdvised",
             "java-analyzer/springEventMarkers",
+            "java-analyzer/springConfigAssociations",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
+            "java-analyzer/replaceLibraries",
             "java-analyzer/extractInterfaceInfo",
             "java-analyzer/extractInterface",
             "java-analyzer/findUsages",
+            "java-analyzer/findUsagesInLibraries",
         ] {
             assert_eq!(result["capabilities"]["experimental"][method], true);
         }
@@ -1206,6 +1209,116 @@ fn code_actions_at(client: &mut Client, url: &Url, text: &str, needle: &str) -> 
     actions.as_array().cloned().unwrap_or_default()
 }
 
+/// 等到 `needle` 处出现标题包含 `title` 的代码操作（工程导入是异步的）。
+fn wait_for_code_action(
+    client: &mut Client,
+    url: &Url,
+    text: &str,
+    needle: &str,
+    title: &str,
+) -> Vec<Value> {
+    for () in polling() {
+        let actions = code_actions_at(client, url, text, needle);
+        if actions
+            .iter()
+            .any(|action| action["title"].as_str().is_some_and(|t| t.contains(title)))
+        {
+            return actions;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("代码操作 `{title}` 一直没有出现");
+}
+
+const PACKAGE_MISMATCH_CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
+const PACKAGE_MISMATCH: &str = "package a.b;\n\nclass Wrong {}\n";
+
+#[test]
+fn package_mismatch_code_actions() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", PACKAGE_MISMATCH_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/x/y/Wrong.java", PACKAGE_MISMATCH),
+    ]);
+    let caps = json!({
+        "workspace": {
+            "workspaceEdit": {
+                "documentChanges": true,
+                "resourceOperations": ["rename"],
+            },
+        },
+    });
+    let mut client = Client::start(&project.root, caps);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let url = project.url("src/x/y/Wrong.java");
+    client.open(&url, PACKAGE_MISMATCH);
+
+    // 改包声明：目录是 x/y
+    let actions = wait_for_code_action(
+        &mut client,
+        &url,
+        PACKAGE_MISMATCH,
+        "package",
+        "Change package",
+    );
+    let change = actions
+        .iter()
+        .find(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Change package"))
+        })
+        .unwrap_or_else(|| panic!("{actions:?}"));
+    let edits = change["edit"]["changes"][url.as_str()].as_array().unwrap();
+    assert_eq!(edits[0]["newText"], "x.y", "{change}");
+
+    // 移动文件：包 a.b 对应 src/a/b
+    let actions = wait_for_code_action(&mut client, &url, PACKAGE_MISMATCH, "package", "Move file");
+    let action = actions
+        .iter()
+        .find(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Move file"))
+        })
+        .unwrap_or_else(|| panic!("{actions:?}"));
+    let changes = action["edit"]["documentChanges"].as_array().unwrap();
+    let rename = changes
+        .iter()
+        .find(|change| change["kind"] == "rename")
+        .unwrap_or_else(|| panic!("{action}"));
+    assert_eq!(rename["oldUri"], json!(url));
+    assert_eq!(rename["newUri"], json!(project.url("src/a/b/Wrong.java")));
+    client.shutdown();
+
+    // 客户端声明了资源操作但不支持 documentChanges 时也不提供移动文件，改包声明仍然可用
+    let mut client = Client::start(
+        &project.root,
+        json!({ "workspace": { "workspaceEdit": { "resourceOperations": ["rename"] } } }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    client.open(&url, PACKAGE_MISMATCH);
+    let actions = wait_for_code_action(
+        &mut client,
+        &url,
+        PACKAGE_MISMATCH,
+        "package",
+        "Change package",
+    );
+    assert!(
+        !actions.iter().any(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Move file"))
+        }),
+        "{actions:?}"
+    );
+    client.shutdown();
+}
+
 #[test]
 fn code_action_edits_are_resolved_lazily() {
     let project = manual_project();
@@ -1612,6 +1725,79 @@ pub(crate) fn module_info_class_bytes() -> Vec<u8> {
     bytes
 }
 
+/// 最小 class 文件：`name` 以 `access` 为访问标志、继承 `super_name`、实现 `interfaces`；
+/// `method` 给出时带一个方法（名字，描述符，访问标志）。
+fn class_bytes_full(
+    name: &str,
+    access: u16,
+    super_name: &str,
+    interfaces: &[&str],
+    method: Option<(&str, &str, u16)>,
+) -> Vec<u8> {
+    enum Entry {
+        Utf8(String),
+        Class(u16),
+    }
+    fn utf8_entry(pool: &mut Vec<Entry>, text: &str) -> u16 {
+        pool.push(Entry::Utf8(text.to_owned()));
+        pool.len() as u16
+    }
+    fn write_utf8(bytes: &mut Vec<u8>, text: &str) {
+        bytes.push(1);
+        bytes.extend((text.len() as u16).to_be_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    let mut pool = Vec::new();
+    let this_name = utf8_entry(&mut pool, name);
+    pool.push(Entry::Class(this_name));
+    let this_class = pool.len() as u16;
+    let super_name = utf8_entry(&mut pool, super_name);
+    pool.push(Entry::Class(super_name));
+    let super_class = pool.len() as u16;
+    let mut interface_classes = Vec::new();
+    for interface in interfaces {
+        let name = utf8_entry(&mut pool, interface);
+        pool.push(Entry::Class(name));
+        interface_classes.push(pool.len() as u16);
+    }
+    let method = method.map(|(name, descriptor, access)| {
+        let name = utf8_entry(&mut pool, name);
+        let descriptor = utf8_entry(&mut pool, descriptor);
+        (name, descriptor, access)
+    });
+    let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    bytes.extend((pool.len() as u16 + 1).to_be_bytes());
+    for entry in &pool {
+        match entry {
+            Entry::Utf8(text) => write_utf8(&mut bytes, text),
+            Entry::Class(idx) => {
+                bytes.push(7);
+                bytes.extend(idx.to_be_bytes());
+            }
+        }
+    }
+    bytes.extend(access.to_be_bytes());
+    bytes.extend(this_class.to_be_bytes());
+    bytes.extend(super_class.to_be_bytes());
+    bytes.extend((interface_classes.len() as u16).to_be_bytes());
+    for idx in interface_classes {
+        bytes.extend(idx.to_be_bytes());
+    }
+    bytes.extend(0u16.to_be_bytes()); // 字段
+    match method {
+        Some((name, descriptor, access)) => {
+            bytes.extend(1u16.to_be_bytes());
+            bytes.extend(access.to_be_bytes());
+            bytes.extend(name.to_be_bytes());
+            bytes.extend(descriptor.to_be_bytes());
+            bytes.extend(0u16.to_be_bytes()); // 方法属性
+        }
+        None => bytes.extend(0u16.to_be_bytes()),
+    }
+    bytes.extend(0u16.to_be_bytes()); // 类属性
+    bytes
+}
+
 pub(crate) fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
     use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1623,6 +1809,457 @@ pub(crate) fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
         jar.write_all(bytes).unwrap();
     }
     jar.finish().unwrap();
+}
+
+#[test]
+fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
+    use base_db::Db;
+    use std::sync::Arc;
+
+    let source = "class NeedleSource {}";
+    let project = TempProject::new(&[("src/NeedleSource.java", source)]);
+    let library = |package: &str| {
+        let jar = project.path(&format!("{package}.jar"));
+        let name = format!("{package}/Needle");
+        write_jar(
+            &jar,
+            &[
+                (&format!("{name}.class"), class_bytes(&name)),
+                ("lib/Unrelated.class", class_bytes("lib/Unrelated")),
+            ],
+        );
+        Arc::new(classfile::ClassPath::build(vec![Arc::new(
+            classfile::JarContainer::new(jar),
+        )]))
+    };
+    let file = ide::FileChange::at_path(
+        "/src/NeedleSource.java",
+        Arc::from(source),
+        ide::FileKind::Workspace {
+            module: None,
+            root: base_db::SourceRootKind::Main,
+        },
+    );
+    let mut host = ide::AnalysisHost::new();
+    host.apply_change(ide::Change {
+        class_path: Some(library("original")),
+        files: vec![(ide::FileId(0), Some(file))],
+        ..Default::default()
+    });
+    host.analysis().prime_caches().unwrap();
+    assert_eq!(host.raw_database().interner().get("original/Needle"), None);
+    let hits = host
+        .analysis()
+        .workspace_symbols_with_library_limit("Needle", 10, 0)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "NeedleSource");
+    assert_eq!(host.raw_database().interner().get("lib/Unrelated"), None);
+    // 相同的简单名和摘要下标，类路径替换后必须使用新包名。
+    for package in ["original", "replacement"] {
+        if package == "replacement" {
+            host.apply_change(ide::Change {
+                class_path: Some(library(package)),
+                ..Default::default()
+            });
+        }
+        let hits = host.analysis().workspace_symbols("Needle", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        let expected = format!("{package}/Needle");
+        assert!(hits.iter().any(|hit| {
+            matches!(&hit.file, ide::NavFile::Library { class, .. } if class.as_str() == expected)
+        }));
+    }
+}
+
+/// 反编译出来的依赖库类保留类、字段、方法和形参上的声明注解（#694）。
+#[test]
+fn decompiled_library_class_keeps_declaration_annotations() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/demo.jar\"]\n";
+    let use_text = "package app;\n\nclass Use {\n    demo.BillEntity entity;\n}\n";
+    let source = "package demo;\n\nimport java.lang.annotation.*;\n\n@Retention(RetentionPolicy.RUNTIME)\n@Target({ElementType.TYPE, ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER})\n@interface TableField {\n    String value();\n}\n\n@TableField(\"class\")\npublic class BillEntity {\n    @TableField(\"field\")\n    private String dept;\n\n    @TableField(\"method\")\n    public String get(@TableField(\"param\") String id) {\n        return dept;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Use.java", use_text),
+        ("build/demo/BillEntity.java", source),
+    ]);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new(javac)
+        .current_dir(project.path("build"))
+        .args(["-g", "-parameters", "-d", "classes", "demo/BillEntity.java"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let class = |name: &str| {
+        std::fs::read(project.path(&format!("build/classes/demo/{name}.class"))).unwrap()
+    };
+    write_jar(
+        &project.path("lib/demo.jar"),
+        &[
+            ("demo/BillEntity.class", class("BillEntity")),
+            ("demo/TableField.class", class("TableField")),
+        ],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url("app/src/app/Use.java"), use_text);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let result = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "demo.BillEntity" }),
+    );
+    let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+    let stub = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    for expected in [
+        "@TableField(\"class\")\npublic class BillEntity",
+        "    @TableField(\"field\")\n    private String dept;",
+        "    @TableField(\"method\")\n    public String get(@TableField(\"param\") String id)",
+    ] {
+        assert!(stub.contains(expected), "缺少 `{expected}`:\n{stub}");
+    }
+    // 注解类型的 `@Target` 只写一次
+    let result = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "demo.TableField" }),
+    );
+    let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+    let stub = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    assert_eq!(stub.matches("Target(").count(), 1, "{stub}");
+    assert!(
+        stub.contains("@Retention(RetentionPolicy.RUNTIME)\n"),
+        "{stub}"
+    );
+    client.shutdown();
+}
+
+/// 没有源码的记录类写出组件列表、不声明组件字段；接口和类里的静态常量带上 `ConstantValue`
+/// 的初值。反编译出的桩代码能被 javac 编译。
+#[test]
+fn library_stubs_of_records_and_constants() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/demo.jar\"]\n";
+    let use_text = "package app;\n\nclass Use {\n    demo.Point point;\n}\n";
+    let sources = [
+        ("Point", "package demo;\n\npublic record Point(int x, String... tags) {\n    public static final int ORIGIN = 0;\n}\n"),
+        ("Api", "package demo;\n\npublic interface Api {\n    int VERSION = 1;\n    String NAME = \"a\\\"b\\n\";\n}\n"),
+        ("Consts", "package demo;\n\npublic class Consts {\n    public static final long BIG = -5L;\n    public static final char QUOTE = '\\'';\n    public static final boolean ON = true;\n    public static final double NAN = Double.NaN;\n    public static final float HALF = 1.5f;\n    public static final byte SMALL = -3;\n    public final int instance = 7;\n}\n"),
+    ];
+    let mut files = vec![
+        ("java-analyzer.toml".to_owned(), config.to_owned()),
+        ("app/src/app/Use.java".to_owned(), use_text.to_owned()),
+    ];
+    for (name, text) in sources {
+        files.push((format!("build/demo/{name}.java"), text.to_owned()));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let project = TempProject::new(&files);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new(&javac)
+        .current_dir(project.path("build"))
+        .args(["-g", "-parameters", "-d", "classes"])
+        .args(sources.map(|(name, _)| format!("demo/{name}.java")))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let entries: Vec<(String, Vec<u8>)> = sources
+        .iter()
+        .map(|(name, _)| {
+            let path = format!("demo/{name}.class");
+            let bytes = std::fs::read(project.path(&format!("build/classes/{path}"))).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let entries: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.clone()))
+        .collect();
+    write_jar(&project.path("lib/demo.jar"), &entries);
+
+    for decompile in [true, false] {
+        let mut client = Client::start_with_options(
+            &project.root,
+            json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+            json!({ "downloadSources": false, "decompiler": decompile }),
+        );
+        client.open(&project.url("app/src/app/Use.java"), use_text);
+        client.wait_server_request("workspace/semanticTokens/refresh");
+        let check_dir = project.path(&format!("check-{decompile}/demo"));
+        std::fs::create_dir_all(&check_dir).unwrap();
+        for (name, _) in sources {
+            let result = client.request_raw(
+                "java-analyzer/classFile",
+                json!({ "binaryName": format!("demo.{name}") }),
+            );
+            let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+            let stub = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+            let expected: &[&str] = match name {
+                "Point" => &[
+                    "public record Point(int x, String... tags) {",
+                    "    public static final int ORIGIN = 0;",
+                ],
+                "Api" => &[
+                    "static final int VERSION = 1;",
+                    "static final String NAME = \"a\\\"b\\n\";",
+                ],
+                _ => &[
+                    "    public static final long BIG = -5L;",
+                    "    public static final char QUOTE = '\\'';",
+                    "    public static final boolean ON = true;",
+                    "    public static final double NAN = 0.0 / 0.0;",
+                    "    public static final float HALF = 1.5F;",
+                    "    public static final byte SMALL = -3;",
+                    "    public final int instance;",
+                ],
+            };
+            for expected in expected {
+                assert!(stub.contains(expected), "缺少 `{expected}`:\n{stub}");
+            }
+            if name == "Point" {
+                assert!(!stub.contains("private final"), "{stub}");
+            }
+            std::fs::write(check_dir.join(format!("{name}.java")), stub).unwrap();
+        }
+        client.shutdown();
+        // 签名桩的方法体是占位注释，编译不过；只检查反编译出的桩代码
+        if decompile {
+            let output = std::process::Command::new(&javac)
+                .current_dir(project.path(&format!("check-{decompile}")))
+                .args(["-d", "out"])
+                .args(sources.map(|(name, _)| format!("demo/{name}.java")))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+const TOOL_USE: &str = "package app;\n\npublic class Use {\n    /** Joins **two** parts. */\n    static long join(int left, long right) {\n        return left + right;\n    }\n\n    void run() {\n        join(1, 2L);\n        lib.Tool.run();\n    }\n}\n";
+
+/// 请求重复发送，直到结果不是 `null` / 空数组（工程导入是异步的）。
+fn request_until_found(client: &mut Client, method: &str, params: &Value) -> Value {
+    for () in polling() {
+        let result = client.request_raw(method, params.clone());
+        if !result.is_null() && result.as_array().is_none_or(|items| !items.is_empty()) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{method} 一直没有结果");
+}
+
+/// 签名帮助的参数 label 和文档格式、类重命名是否带文件重命名都按客户端能力来；
+/// 依赖库方法的向外调用是空列表。
+#[test]
+fn responses_follow_client_capabilities() {
+    let config =
+        "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/tool.jar\"]\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("src/app/Use.java", TOOL_USE),
+    ]);
+    write_jar(
+        &project.path("lib/tool.jar"),
+        &[(
+            "lib/Tool.class",
+            class_bytes_full(
+                "lib/Tool",
+                0x0021,
+                "java/lang/Object",
+                &[],
+                Some(("run", "()V", 0x0009)),
+            ),
+        )],
+    );
+    let url = project.url("src/app/Use.java");
+    let help_params = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(TOOL_USE, "1, 2L", 0, 0),
+    });
+    let rename_params = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(TOOL_USE, "Use {", 0, 0),
+        "newName": "Usage",
+    });
+
+    // 什么能力都没声明的客户端
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&url, TOOL_USE);
+    let items = request_until_found(
+        &mut client,
+        "textDocument/prepareCallHierarchy",
+        &json!({
+            "textDocument": { "uri": url },
+            "position": position_of(TOOL_USE, "run();", 0, 1),
+        }),
+    );
+    let item = items[0].clone();
+    assert_ne!(item["uri"], json!(url), "{item}");
+    let calls = client.request_raw("callHierarchy/outgoingCalls", json!({ "item": item }));
+    assert_eq!(calls, json!([]));
+
+    let help = request_until_found(&mut client, "textDocument/signatureHelp", &help_params);
+    let signature = &help["signatures"][0];
+    assert_eq!(signature["parameters"][0]["label"], "int left", "{help}");
+    assert_eq!(signature["parameters"][1]["label"], "long right", "{help}");
+    assert_eq!(signature["documentation"]["kind"], "markdown", "{help}");
+
+    let id = client.send_request("textDocument/rename", rename_params.clone());
+    let response = client.wait_response(&id);
+    assert_eq!(
+        response.error.map(|e| e.code),
+        Some(lsp_server::ErrorCode::RequestFailed as i32)
+    );
+    client.shutdown();
+
+    // 支持参数偏移、只要纯文本文档、支持重命名文件的客户端
+    let caps = json!({
+        "textDocument": { "signatureHelp": { "signatureInformation": {
+            "documentationFormat": ["plaintext"],
+            "parameterInformation": { "labelOffsetSupport": true },
+        } } },
+        "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["rename"] } },
+    });
+    let mut client = Client::start(&project.root, caps);
+    client.open(&url, TOOL_USE);
+    let help = request_until_found(&mut client, "textDocument/signatureHelp", &help_params);
+    let signature = &help["signatures"][0];
+    let label = signature["label"].as_str().unwrap();
+    let offsets = signature["parameters"][0]["label"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{help}"));
+    let (start, end) = (
+        offsets[0].as_u64().unwrap() as usize,
+        offsets[1].as_u64().unwrap() as usize,
+    );
+    assert_eq!(&label[start..end], "int left");
+    assert_eq!(signature["documentation"]["kind"], "plaintext", "{help}");
+
+    let edit = client.request_raw("textDocument/rename", rename_params);
+    let operations = edit["documentChanges"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{edit}"));
+    assert!(operations.iter().any(|op| op["kind"] == "rename"), "{edit}");
+    client.shutdown();
+}
+
+/// 接口和中间的实现类都在依赖库里：工作区里继承那个中间类的覆写也算接口方法的实现（#578）。
+#[test]
+fn goto_implementation_descends_through_library_classes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/servlet.jar\"]\n";
+    let direct = "package app;\n\nimport jakarta.servlet.Servlet;\n\npublic class DirectServlet implements Servlet {\n    @Override\n    public void service() {}\n}\n";
+    let worker = "package app;\n\nimport jakarta.servlet.GenericServlet;\n\npublic class WorkerServlet extends GenericServlet {\n    @Override\n    public void service() {}\n}\n";
+    let main = "package app;\n\nimport jakarta.servlet.Servlet;\n\nclass Main {\n    void run(Servlet servlet) {\n        servlet.service();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/DirectServlet.java", direct),
+        ("app/src/app/WorkerServlet.java", worker),
+        ("app/src/app/Main.java", main),
+    ]);
+    write_jar(
+        &project.path("lib/servlet.jar"),
+        &[
+            (
+                "jakarta/servlet/Servlet.class",
+                class_bytes_full(
+                    "jakarta/servlet/Servlet",
+                    0x0601, // public interface abstract
+                    "java/lang/Object",
+                    &[],
+                    Some(("service", "()V", 0x0401)), // public abstract
+                ),
+            ),
+            (
+                "jakarta/servlet/GenericServlet.class",
+                class_bytes_full(
+                    "jakarta/servlet/GenericServlet",
+                    0x0421, // public abstract
+                    "java/lang/Object",
+                    &["jakarta/servlet/Servlet"],
+                    None,
+                ),
+            ),
+        ],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    // 等导入完成（`classFile` 请求会等依赖库索引好）
+    client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "jakarta.servlet.Servlet" }),
+    );
+    let main_url = project.url("app/src/app/Main.java");
+    client.open(&main_url, main);
+
+    let implementations =
+        |client: &mut Client, url: &Url, text: &str, needle: &str| -> Vec<(Url, Value)> {
+            let response = client.request_raw(
+                "textDocument/implementation",
+                json!({
+                    "textDocument": { "uri": url },
+                    "position": position_of(text, needle, 0, 0),
+                }),
+            );
+            let mut found: Vec<(Url, Value)> = response
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    (
+                        serde_json::from_value(item["uri"].clone()).unwrap(),
+                        item["range"]["start"].clone(),
+                    )
+                })
+                .collect();
+            found.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+            found
+        };
+    let target =
+        |source: &str, path: &str| (project.url(path), position_of(source, "service", 0, 0));
+    let mut expected = vec![
+        target(direct, "app/src/app/DirectServlet.java"),
+        target(worker, "app/src/app/WorkerServlet.java"),
+    ];
+    expected.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+
+    // 直接实现接口的和经过库中间类继承的都要列出
+    assert_eq!(
+        implementations(&mut client, &main_url, main, "service()"),
+        expected
+    );
+
+    client.shutdown();
+}
+
+/// 写一个 class 文件目录（编译输出），条目名用 `/` 分隔。
+fn write_class_dir(root: &Path, entries: &[(&str, Vec<u8>)]) {
+    for (name, bytes) in entries {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
 }
 
 /// 语义 token 解码成 `(文本, 修饰符位)`。
@@ -2067,6 +2704,162 @@ fn opening_an_unmodified_file_publishes_its_diagnostics() {
             .is_some_and(|d| !d.is_empty()),
         "{pushed}"
     );
+    client.shutdown();
+}
+
+const METHOD_DECL: &str = "package app;\n\npublic class Decl {\n    public void m() {}\n}\n";
+const METHOD_USE: &str =
+    "package app;\n\npublic class Use {\n    void run(Decl d) {\n        d.m();\n    }\n}\n";
+
+#[test]
+fn dependent_diagnostics_refresh_when_method_declaration_changes() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Decl.java", METHOD_DECL),
+        ("src/app/Use.java", METHOD_USE),
+    ]);
+    // 客户端支持语义 token 刷新：导入完成时服务器会发请求，用它确定类路径（JDK）也准备好了
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let decl_url = project.url("src/app/Decl.java");
+    let use_url = project.url("src/app/Use.java");
+    client.open(&decl_url, METHOD_DECL);
+    client.open(&use_url, METHOD_USE);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    // 没有 JDK 时不报语义诊断（同 `wait_pulled_unresolved`）
+    if std::env::var_os("JAVA_HOME").is_none() {
+        client.shutdown();
+        return;
+    }
+
+    let unresolved_methods = |client: &mut Client| -> usize {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": use_url } }),
+        );
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "unresolved-method")
+            .count()
+    };
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 先只在 Use 里改成不存在的方法：自己的编辑必须让诊断更新
+    let changed_use = METHOD_USE.replace("d.m()", "d.nope()");
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": use_url, "version": 2 },
+            "contentChanges": [{ "text": changed_use }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 1);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": use_url, "version": 3 },
+            "contentChanges": [{ "text": METHOD_USE }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 删掉方法：调用它的文件要报未解析的方法
+    let without = "package app;\n\npublic class Decl {\n}\n";
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": decl_url, "version": 2 },
+            "contentChanges": [{ "text": without }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 1);
+
+    // 再加回来：错误要消失
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": decl_url, "version": 3 },
+            "contentChanges": [{ "text": METHOD_DECL }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 0);
+    client.shutdown();
+}
+
+#[test]
+fn dependent_diagnostics_refresh_when_a_class_path_jar_changes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/deps.jar\"]\n";
+    let caller = "package app;\n\nimport api.Meta;\n\nclass Caller {\n    void run() {\n        Meta.m();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Caller.java", caller),
+    ]);
+    write_jar(
+        &project.path("lib/deps.jar"),
+        &[(
+            "api/Meta.class",
+            class_bytes_with_static_method("api/Meta", "m", "()V"),
+        )],
+    );
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start_with_options(
+        &project.root,
+        capabilities,
+        json!({ "downloadSources": false }),
+    );
+    let caller_url = project.url("app/src/app/Caller.java");
+    client.open(&caller_url, caller);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    // 没有 JDK 时不报语义诊断（同 `wait_pulled_unresolved`）
+    if std::env::var_os("JAVA_HOME").is_none() {
+        client.shutdown();
+        return;
+    }
+
+    let unresolved_methods = |client: &mut Client| -> usize {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": caller_url } }),
+        );
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "unresolved-method")
+            .count()
+    };
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 依赖包在磁盘上换了新版本（构建工具覆盖了同一个 jar），编辑器没有打开它
+    let jar = project.path("lib/deps.jar");
+    write_jar(&jar, &[("api/Meta.class", class_bytes("api/Meta"))]);
+    std::fs::File::options()
+        .write(true)
+        .open(&jar)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+        .unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("lib/deps.jar"), "type": 2 }] }),
+    );
+    // 重建类路径是合并之后做的（见 `class_path_refresh_at`）：刷新请求到了再拉诊断
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    assert_eq!(unresolved_methods(&mut client), 1);
     client.shutdown();
 }
 
@@ -5190,6 +5983,100 @@ fn references_locations_are_unchanged_for_lombok_accessors() {
     client.shutdown();
 }
 
+/// `scope: "all"` 搜索类路径上全部依赖库：别的库里没打开过的类对库符号的引用也找得到，
+/// 搜完就卸掉，之后的 `sources` 搜索和从前一样。
+#[test]
+fn find_usages_in_libraries_searches_unopened_library_classes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/consumer.jar\"]\n";
+    let main = "package app;\n\nimport api.Same;\n\nclass Main {\n    int run() {\n        return Same.id();\n    }\n}\n";
+    let api_src =
+        "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n";
+    let consumer_src = "package lib;\n\nimport api.Same;\n\npublic class Consumer {\n    public static int twice() {\n        return Same.id() * 2;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+    ]);
+    write_jar(
+        &project.path("lib/api.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/api-sources.jar"),
+        &[("api/Same.java", api_src.as_bytes().to_vec())],
+    );
+    // 引用了 `api.Same` 和 `id` 的库类：常量池里有这两个名字
+    write_jar(
+        &project.path("lib/consumer.jar"),
+        &[(
+            "lib/Consumer.class",
+            class_bytes_full(
+                "lib/Consumer",
+                0x0021,
+                "api/Same",
+                &[],
+                Some(("id", "()I", 0x0009)),
+            ),
+        )],
+    );
+    write_jar(
+        &project.path("lib/consumer-sources.jar"),
+        &[("lib/Consumer.java", consumer_src.as_bytes().to_vec())],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    let url = project.url("app/src/app/Main.java");
+    client.open(&url, main);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let request = |client: &mut Client, scope: &str| {
+        client.request_raw(
+            "java-analyzer/findUsages",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(main, "id()", 0, 0),
+                "scope": scope,
+                "includeDeclaration": false,
+            }),
+        )
+    };
+    let files = |result: &Value| -> Vec<String> {
+        let mut files: Vec<String> = result["usages"]
+            .as_array()
+            .expect("usages 应当返回数组")
+            .iter()
+            .map(|usage| {
+                let uri = usage["location"]["uri"].as_str().unwrap_or_default();
+                uri.rsplit('/').next().unwrap_or_default().to_owned()
+            })
+            .collect();
+        files.sort();
+        files
+    };
+
+    let sources = request(&mut client, "sources");
+    assert_eq!(files(&sources), vec!["Main.java"]);
+
+    let all = request(&mut client, "all");
+    assert_eq!(files(&all), vec!["Consumer.java", "Main.java"]);
+    assert_eq!(all["complete"], true);
+
+    // 临时载入的库文件已经卸掉：搜索范围回到工作区
+    let again = request(&mut client, "sources");
+    assert_eq!(files(&again), vec!["Main.java"]);
+    // 库文件不经过编辑器打开，不会为它们推送诊断
+    assert!(client
+        .notifications
+        .iter()
+        .all(|n| n.method != "textDocument/publishDiagnostics"
+            || !n.params.to_string().contains("Consumer.java")));
+}
+
 /// `java-analyzer/findUsages`：字段的读、写、复合赋值和 `++` 带上访问方式，
 /// 通过接收者写入也算写入。
 #[test]
@@ -5616,6 +6503,119 @@ fn files_changed_on_disk_refresh_pulled_diagnostics() {
 }
 
 #[test]
+fn spring_config_associations_cover_both_directions() {
+    let properties = "app.timeout=60\napp.enabled=true\n";
+    let service = "package app;\n\nimport org.springframework.beans.factory.annotation.Value;\n\nclass SmsService {\n    @Value(\"${app.timeout:30}\")\n    private int timeout;\n\n    @Value(\"${app.enabled}\")\n    private boolean enabled;\n\n    @Value(\"${app.missing}\")\n    private String missing;\n}\n";
+    let value_annotation = "package org.springframework.beans.factory.annotation;\npublic @interface Value { String value(); }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/AppProperties.java", APP_PROPERTIES),
+        (
+            "src/org/springframework/boot/context/properties/ConfigurationProperties.java",
+            CONFIGURATION_PROPERTIES,
+        ),
+        (
+            "src/org/springframework/beans/factory/annotation/Value.java",
+            value_annotation,
+        ),
+        ("src/app/SmsService.java", service),
+        ("src/main/resources/application.properties", properties),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let properties_url = project.url("src/main/resources/application.properties");
+    client.notify_raw(
+        lsp_types::notification::DidOpenTextDocument::METHOD,
+        json!({ "textDocument": { "uri": properties_url, "languageId": "jproperties", "version": 1, "text": properties } }),
+    );
+    let service_url = project.url("src/app/SmsService.java");
+    client.open(&service_url, service);
+
+    let associations = |client: &mut Client, url: &Url| {
+        client.request_raw(
+            "java-analyzer/springConfigAssociations",
+            json!({ "textDocument": { "uri": url } }),
+        )
+    };
+    // 工程导入是异步的：等到键和绑定成员都解析出来
+    let mut result = Value::Null;
+    for () in polling() {
+        result = associations(&mut client, &properties_url);
+        let bound = result["keys"].as_array().is_some_and(|keys| {
+            keys.iter().any(|key| {
+                key["key"] == "app.timeout" && !key["declarations"].as_array().unwrap().is_empty()
+            })
+        });
+        if bound {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let keys = result["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2, "{result}");
+    let timeout = keys.iter().find(|key| key["key"] == "app.timeout").unwrap();
+    assert_eq!(timeout["value"], "60", "{timeout}");
+    assert_eq!(timeout["metadata"]["ty"], "int", "{timeout}");
+    assert_eq!(
+        timeout["declarations"][0]["kind"], "configurationProperties",
+        "{timeout}"
+    );
+    assert!(
+        timeout["declarations"][0]["location"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("AppProperties.java"),
+        "{timeout}"
+    );
+    let uses = timeout["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 1, "{timeout}");
+    assert_eq!(uses[0]["kind"], "value", "{timeout}");
+    assert_eq!(uses[0]["label"], "SmsService.timeout", "{timeout}");
+    assert!(
+        uses[0]["location"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("SmsService.java"),
+        "{timeout}"
+    );
+    assert_eq!(result["complete"], true, "{result}");
+
+    let result = associations(&mut client, &service_url);
+    let uses = result["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 3, "{result}");
+    let timeout = uses
+        .iter()
+        .find(|use_| use_["key"] == "app.timeout")
+        .unwrap();
+    assert_eq!(timeout["kind"], "value", "{timeout}");
+    assert_eq!(timeout["metadata"]["ty"], "int", "{timeout}");
+    let definitions = timeout["definitions"].as_array().unwrap();
+    assert_eq!(definitions.len(), 1, "{timeout}");
+    assert_eq!(definitions[0]["value"], "60", "{timeout}");
+    assert_eq!(
+        definitions[0]["location"]["uri"],
+        json!(properties_url),
+        "{timeout}"
+    );
+    assert_eq!(
+        timeout["declarations"][0]["kind"], "configurationProperties",
+        "{timeout}"
+    );
+
+    let missing = uses
+        .iter()
+        .find(|use_| use_["key"] == "app.missing")
+        .unwrap();
+    assert!(missing["metadata"].is_null(), "{missing}");
+    assert!(
+        missing["definitions"].as_array().unwrap().is_empty(),
+        "{missing}"
+    );
+
+    client.shutdown();
+}
+
+#[test]
 fn discarded_unsaved_edits_refresh_pulled_diagnostics() {
     let project = TempProject::new(&[
         ("java-analyzer.toml", MANUAL_CONFIG),
@@ -5641,5 +6641,854 @@ fn discarded_unsaved_edits_refresh_pulled_diagnostics() {
     );
     client.wait_server_request("workspace/diagnostic/refresh");
     wait_pulled_unresolved(&mut client, &caller, 1);
+    client.shutdown();
+}
+
+#[test]
+fn saved_edits_are_kept_when_the_editor_closes() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Meta.java", META),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    let (mut client, caller) = start_with_caller(&project);
+    let meta = project.url("src/app/Meta.java");
+    client.open(&meta, META);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": meta, "version": 2 },
+            "contentChanges": [{ "text": META_WITH_SETTER }],
+        }),
+    );
+    wait_pulled_unresolved(&mut client, &caller, 0);
+
+    // 保存后关闭：VFS 的磁盘侧跟着更新，关闭时不能回落到保存前的旧内容
+    std::fs::write(project.path("src/app/Meta.java"), META_WITH_SETTER).unwrap();
+    client.notify_raw(
+        "textDocument/didSave",
+        json!({ "textDocument": { "uri": meta } }),
+    );
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": meta } }),
+    );
+    // 关闭本身不产生文本变化（磁盘侧已经更新），不会有 refresh 请求；等主循环处理完关闭再检查，
+    // 免得读到关闭前的诊断。旧实现会在这里回落到保存前的内容，报出 unresolved-method。
+    std::thread::sleep(Duration::from_millis(500));
+    wait_pulled_unresolved(&mut client, &caller, 0);
+
+    // 带 text 的 didSave 也要更新磁盘侧（客户端不保证文件监听事件先到）
+    client.open(&meta, META_WITH_SETTER);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": meta, "version": 2 },
+            "contentChanges": [{ "text": META }],
+        }),
+    );
+    wait_pulled_unresolved(&mut client, &caller, 1);
+    std::fs::write(project.path("src/app/Meta.java"), META).unwrap();
+    client.notify_raw(
+        "textDocument/didSave",
+        json!({ "textDocument": { "uri": meta }, "text": META }),
+    );
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": meta } }),
+    );
+    wait_pulled_unresolved(&mut client, &caller, 1);
+    client.shutdown();
+}
+
+/// 反复用 `workspace/symbol` 搜索，直到结果的有无符合预期；返回最后一次的个数。
+fn wait_workspace_symbol(client: &mut Client, query: &str, present: bool) -> usize {
+    let mut count = usize::MAX;
+    for () in polling() {
+        let symbols = client.request_raw("workspace/symbol", json!({ "query": query }));
+        count = symbols.as_array().map_or(0, Vec::len);
+        if (count > 0) == present {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    count
+}
+
+/// 重新导入时，已经不在工程里的文件要从 VFS / 数据库删掉；磁盘上的文件本身不动。
+/// 编辑器里打开着的文件保留为 loose file，关闭之后再删。
+#[test]
+fn reimport_drops_files_that_left_the_project() {
+    let config = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n\n[[module]]\nname = \"extra\"\nroot = \"extra\"\nsources = [\"src\"]\n";
+    let open_text = "package extra;\n\npublic class RemovedOpen {}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("src/app/Main.java", "package app;\n\nclass Main {}\n"),
+        (
+            "extra/src/extra/RemovedClosed.java",
+            "package extra;\n\npublic class RemovedClosed {}\n",
+        ),
+        ("extra/src/extra/RemovedOpen.java", open_text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let closed = project.path("extra/src/extra/RemovedClosed.java");
+    let open = project.path("extra/src/extra/RemovedOpen.java");
+    let open_url = project.url("extra/src/extra/RemovedOpen.java");
+
+    // 等第一次导入完成：两个模块里的类都能搜到
+    assert!(
+        wait_workspace_symbol(&mut client, "RemovedClosed", true) > 0,
+        "导入后应能搜到第二个模块里的类"
+    );
+    assert!(wait_workspace_symbol(&mut client, "RemovedOpen", true) > 0);
+    assert!(closed.is_file());
+
+    // 打开其中一个：它不在下次导入的源文件列表里，但编辑器里开着，必须继续可用
+    client.open(&open_url, open_text);
+
+    // 去掉第二个模块后重新导入：文件还在磁盘上，但已经不属于工程
+    std::fs::write(project.path("java-analyzer.toml"), MANUAL_CONFIG).unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("java-analyzer.toml"), "type": 2 }] }),
+    );
+    assert_eq!(
+        wait_workspace_symbol(&mut client, "RemovedClosed", false),
+        0,
+        "移除模块后仍能搜到已经关闭的文件"
+    );
+    assert!(
+        wait_workspace_symbol(&mut client, "RemovedOpen", true) > 0,
+        "打开着的文件应作为 loose file 保留"
+    );
+
+    // 关闭之后按删除处理，不再留在索引里
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": open_url } }),
+    );
+    assert_eq!(
+        wait_workspace_symbol(&mut client, "RemovedOpen", false),
+        0,
+        "关闭后仍能搜到已经离开工程的文件"
+    );
+    assert!(closed.is_file(), "重新导入不应删除磁盘上的文件");
+    assert!(open.is_file());
+    client.shutdown();
+}
+
+#[test]
+fn spring_config_associations_include_conditions_and_environment_lookups() {
+    let properties = "feature.enabled=true\napp.timeout=60\n";
+    let conditional = "package app;\n\nimport org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;\n\n@ConditionalOnProperty(name = \"feature.enabled\")\nclass FeatureConfig {}\n";
+    let environment = "package org.springframework.core.env;\n\npublic class Environment {\n    public String getProperty(String key) { return null; }\n    public <T> T getProperty(String key, Class<T> targetType, T defaultValue) { return defaultValue; }\n}\n";
+    let settings = "package app;\n\nimport org.springframework.core.env.Environment;\n\nclass Settings {\n    private final Environment environment;\n\n    Settings(Environment environment) {\n        this.environment = environment;\n    }\n\n    int timeout() {\n        return environment.getProperty(\"app.timeout\", Integer.class, 30);\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/org/springframework/boot/autoconfigure/condition/ConditionalOnProperty.java",
+            "package org.springframework.boot.autoconfigure.condition;\npublic @interface ConditionalOnProperty { String[] name() default {}; String[] value() default {}; String prefix() default \"\"; }\n",
+        ),
+        ("src/org/springframework/core/env/Environment.java", environment),
+        ("src/app/FeatureConfig.java", conditional),
+        ("src/app/Settings.java", settings),
+        ("src/main/resources/application.properties", properties),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let properties_url = project.url("src/main/resources/application.properties");
+    client.notify_raw(
+        lsp_types::notification::DidOpenTextDocument::METHOD,
+        json!({ "textDocument": { "uri": properties_url, "languageId": "jproperties", "version": 1, "text": properties } }),
+    );
+    let settings_url = project.url("src/app/Settings.java");
+    client.open(&settings_url, settings);
+    let conditional_url = project.url("src/app/FeatureConfig.java");
+    client.open(&conditional_url, conditional);
+
+    let associations = |client: &mut Client, url: &Url| {
+        client.request_raw(
+            "java-analyzer/springConfigAssociations",
+            json!({ "textDocument": { "uri": url } }),
+        )
+    };
+    let mut result = Value::Null;
+    for () in polling() {
+        result = associations(&mut client, &settings_url);
+        if result["uses"]
+            .as_array()
+            .is_some_and(|uses| !uses.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let uses = result["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 1, "{result}");
+    let timeout = uses
+        .iter()
+        .find(|use_| use_["key"] == "app.timeout")
+        .unwrap();
+    assert_eq!(timeout["kind"], "environment", "{timeout}");
+    assert_eq!(timeout["definitions"][0]["value"], "60", "{timeout}");
+
+    let result = associations(&mut client, &conditional_url);
+    let uses = result["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 1, "{result}");
+    assert_eq!(uses[0]["key"], "feature.enabled", "{result}");
+    assert_eq!(uses[0]["kind"], "conditionalOnProperty", "{result}");
+    assert_eq!(
+        uses[0]["definitions"][0]["location"]["uri"],
+        json!(properties_url),
+        "{result}"
+    );
+
+    // 配置文件一侧也列出这两处读取
+    let result = associations(&mut client, &properties_url);
+    let keys = result["keys"].as_array().unwrap();
+    let enabled = keys
+        .iter()
+        .find(|key| key["key"] == "feature.enabled")
+        .unwrap();
+    assert_eq!(
+        enabled["uses"][0]["kind"], "conditionalOnProperty",
+        "{enabled}"
+    );
+    assert_eq!(enabled["uses"][0]["label"], "FeatureConfig", "{enabled}");
+    let timeout = keys.iter().find(|key| key["key"] == "app.timeout").unwrap();
+    assert_eq!(timeout["uses"][0]["kind"], "environment", "{timeout}");
+    assert_eq!(timeout["uses"][0]["label"], "Settings.timeout", "{timeout}");
+    client.shutdown();
+}
+
+#[test]
+fn spring_config_associations_changed_needs_the_client_capability() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    // 通知合并后会晚一个窗口才发：等过窗口再看有没有收到
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "java-analyzer/springConfigAssociationsChanged"),
+        "{:?}",
+        client.notifications
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_config_associations_changed_is_coalesced() {
+    let project = manual_project();
+    let capabilities = json!({
+        "experimental": { "java-analyzer/springConfigAssociationsChanged": true },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let main = project.url("src/app/Main.java");
+    client.open(&main, MAIN);
+    wait_until_loaded(&mut client, &project);
+    // 等导入完成的那次通知发出去再开始计数
+    let settle = crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
+    std::thread::sleep(settle);
+    client.notifications.clear();
+
+    // 连续输入：接连几次修改只通知一次
+    for version in 2..7 {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": main, "version": version },
+                "contentChanges": [{ "text": format!("{MAIN}// {version}\n") }],
+            }),
+        );
+    }
+    client.wait_notification("java-analyzer/springConfigAssociationsChanged", |_| true);
+    std::thread::sleep(settle);
+    let count = |client: &Client| {
+        client
+            .notifications
+            .iter()
+            .filter(|n| n.method == "java-analyzer/springConfigAssociationsChanged")
+            .count()
+    };
+    assert_eq!(count(&client), 0, "{:?}", client.notifications);
+
+    // 之后单独的一次修改仍然通知一次
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main, "version": 7 },
+            "contentChanges": [{ "text": MAIN }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springConfigAssociationsChanged", |_| true);
+    client.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 外部库快照（编译好的 Kotlin 等）
+// ---------------------------------------------------------------------------
+
+const KOTLIN_USER: &str = "package app;\n\npublic class KotlinUser {\n    int read() {\n        return KotlinHelper.id();\n    }\n}\n";
+
+fn replace_libraries_params(
+    project: &TempProject,
+    libraries: &[(&Path, bool)],
+    unresolved: Option<Url>,
+) -> Value {
+    let mut projects = vec![json!({
+        "uri": Url::from_file_path(&project.root).unwrap(),
+        "libraries": libraries
+            .iter()
+            .map(|(path, test)| json!({ "path": path.display().to_string(), "test": test }))
+            .collect::<Vec<_>>(),
+    })];
+    if let Some(uri) = unresolved {
+        projects.push(json!({ "uri": uri, "libraries": [] }));
+    }
+    json!({ "projects": projects })
+}
+
+#[test]
+fn replace_libraries_adds_class_directories_and_withdraws_them() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+    ]);
+    let main_dir = project.path("build/kotlin-classes");
+    let test_dir = project.path("build/kotlin-test-classes");
+    let missing_dir = project.path("build/not-built");
+    write_class_dir(
+        &main_dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    write_class_dir(
+        &test_dir,
+        &[(
+            "app/KotlinTestHelper.class",
+            class_bytes_with_static_method("app/KotlinTestHelper", "testId", "()I"),
+        )],
+    );
+    let unresolved: Url =
+        Url::from_file_path(std::env::temp_dir().join("java-analyzer-unresolved-module")).unwrap();
+
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let user_url = project.url("src/app/KotlinUser.java");
+    client.open(&user_url, KOTLIN_USER);
+
+    let definition = |client: &mut Client| {
+        client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": user_url },
+                "position": position_of(KOTLIN_USER, "KotlinHelper", 0, 1),
+            }),
+        )
+    };
+    let before = definition(&mut client);
+    assert!(
+        before.is_null()
+            || before
+                .as_array()
+                .is_some_and(|locations| locations.is_empty()),
+        "{before}"
+    );
+
+    let result = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(
+            &project,
+            &[(&main_dir, false), (&test_dir, true), (&missing_dir, false)],
+            Some(unresolved.clone()),
+        ),
+    );
+    assert_eq!(result["changed"], 1, "{result}");
+    assert_eq!(result["projects"], 1, "{result}");
+    assert_eq!(result["libraries"], 3, "{result}");
+    assert_eq!(
+        result["missing"],
+        json!([missing_dir.display().to_string()]),
+        "{result}"
+    );
+    assert_eq!(
+        result["unresolved"].as_array().unwrap().len(),
+        1,
+        "{result}"
+    );
+    // 同一份快照重复发送是幂等的
+    let again = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(
+            &project,
+            &[(&main_dir, false), (&test_dir, true), (&missing_dir, false)],
+            Some(unresolved.clone()),
+        ),
+    );
+    assert_eq!(again["changed"], 0, "{again}");
+
+    let mut found = Value::Null;
+    for () in polling() {
+        found = definition(&mut client);
+        if found
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let location = &found.as_array().unwrap()[0];
+    let raw = location["targetUri"]
+        .as_str()
+        .or_else(|| location["uri"].as_str())
+        .unwrap_or_else(|| panic!("没有定义位置: {found}"));
+    let stub = Url::parse(raw).unwrap().to_file_path().unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("int id()"), "{text}");
+
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": raw }));
+    assert_eq!(
+        origin["archive"],
+        json!(Url::from_file_path(&main_dir).unwrap()),
+        "{origin}"
+    );
+    assert_eq!(origin["entry"], "app/KotlinHelper.class", "{origin}");
+
+    // 编辑器打开着生成的桩文件：撤回之后它的声明也要从分析里消失
+    client.open(&Url::from_file_path(&stub).unwrap(), &text);
+
+    let class_paths = |client: &mut Client, scope: &str| -> Vec<PathBuf> {
+        let result = client.request_raw(
+            "java-analyzer/projectClasspath",
+            json!({ "uri": user_url, "scope": scope }),
+        );
+        result["classPaths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| PathBuf::from(path.as_str().unwrap()))
+            .collect()
+    };
+    let runtime = class_paths(&mut client, "runtime");
+    assert!(runtime.contains(&main_dir), "{runtime:?}");
+    assert!(!runtime.contains(&test_dir), "{runtime:?}");
+    assert!(!runtime.contains(&missing_dir), "{runtime:?}");
+    let test = class_paths(&mut client, "test");
+    assert!(test.contains(&main_dir), "{test:?}");
+    assert!(test.contains(&test_dir), "{test:?}");
+    assert!(!test.contains(&missing_dir), "{test:?}");
+
+    // 空快照撤回全部外部库；磁盘上的 class 文件还在，但不再参与分析
+    let withdrawn = client.request_raw("java-analyzer/replaceLibraries", json!({ "projects": [] }));
+    assert_eq!(withdrawn["changed"], 1, "{withdrawn}");
+    assert_eq!(withdrawn["projects"], 0, "{withdrawn}");
+    assert_eq!(withdrawn["libraries"], 0, "{withdrawn}");
+    let after = definition(&mut client);
+    assert!(
+        after.is_null()
+            || after
+                .as_array()
+                .is_some_and(|locations| locations.is_empty()),
+        "{after}"
+    );
+    assert!(!class_paths(&mut client, "runtime").contains(&main_dir));
+    client.shutdown();
+}
+
+#[test]
+fn replace_libraries_survives_project_reimport() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+    ]);
+    let main_dir = project.path("build/kotlin-classes");
+    write_class_dir(
+        &main_dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+
+    let result = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(&project, &[(&main_dir, false)], None),
+    );
+    assert_eq!(result["changed"], 1, "{result}");
+
+    // 改模块名触发重新导入；快照按模块根重新挂上
+    std::fs::write(
+        project.path("java-analyzer.toml"),
+        "[[module]]\nname = \"renamed\"\nsources = [\"src\"]\n",
+    )
+    .unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [ { "uri": project.url("java-analyzer.toml"), "type": 2 } ] }),
+    );
+
+    let mut module = String::new();
+    let mut paths = Vec::new();
+    for () in polling() {
+        let result = client.request_raw(
+            "java-analyzer/projectClasspath",
+            json!({ "uri": project.url("src/app/KotlinUser.java"), "scope": "runtime" }),
+        );
+        if result["module"] == "renamed" {
+            module = result["module"].as_str().unwrap().to_owned();
+            paths = result["classPaths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| PathBuf::from(path.as_str().unwrap()))
+                .collect();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(module, "renamed");
+    assert!(paths.contains(&main_dir), "{paths:?}");
+
+    // 撤回也只需要在当前工程模型上生效
+    let withdrawn = client.request_raw("java-analyzer/replaceLibraries", json!({ "projects": [] }));
+    assert_eq!(withdrawn["changed"], 1, "{withdrawn}");
+    client.shutdown();
+}
+
+/// 定义结果为空（`null` 或空数组）。
+fn definition_is_empty(result: &Value) -> bool {
+    result.is_null()
+        || result
+            .as_array()
+            .is_some_and(|locations| locations.is_empty())
+}
+
+/// 定义结果的第一个位置。
+fn definition_uri(result: &Value) -> Url {
+    definition_uri_opt(result).unwrap_or_else(|| panic!("没有定义位置: {result}"))
+}
+
+fn definition_uri_opt(result: &Value) -> Option<Url> {
+    let item = result.as_array()?.first()?;
+    let raw = item["targetUri"]
+        .as_str()
+        .or_else(|| item["uri"].as_str())?;
+    Url::parse(raw).ok()
+}
+
+/// 反复请求定义，直到 `accept` 接受结果。
+fn wait_definition(
+    client: &mut Client,
+    url: &Url,
+    text: &str,
+    needle: &str,
+    accept: impl Fn(&Value) -> bool,
+) -> Value {
+    for () in polling() {
+        let result = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(text, needle, 0, 0),
+            }),
+        );
+        if accept(&result) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("等待 `{needle}` 的定义超时");
+}
+
+const REBUILT_USER: &str = "package app;\n\npublic class RebuiltUser {\n    int read() {\n        return Rebuilt.id();\n    }\n}\n";
+
+#[test]
+fn replace_libraries_reindexes_a_rebuilt_directory() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+        ("src/app/RebuiltUser.java", REBUILT_USER),
+    ]);
+    let dir = project.path("build/kotlin-classes");
+    write_class_dir(
+        &dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let rebuilt_url = project.url("src/app/RebuiltUser.java");
+    client.open(&rebuilt_url, REBUILT_USER);
+
+    let snapshot = |client: &mut Client| {
+        client.request_raw(
+            "java-analyzer/replaceLibraries",
+            replace_libraries_params(&project, &[(&dir, false)], None),
+        )
+    };
+    let first = snapshot(&mut client);
+    assert_eq!(first["changed"], 1, "{first}");
+    // 目录没有磁盘缓存：同一份快照会重新读一遍目录，内容没变时不重建类路径
+    let same = snapshot(&mut client);
+    assert_eq!(same["changed"], 0, "{same}");
+    let before = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": rebuilt_url },
+            "position": position_of(REBUILT_USER, "Rebuilt.id", 0, 0),
+        }),
+    );
+    // 目录里还没有 Rebuilt：不会解析到库文件
+    assert!(
+        definition_uri_opt(&before).is_none_or(|uri| uri == rebuilt_url),
+        "{before}"
+    );
+
+    // 客户端在同一个目录里重新构建：类集合变了，必须重新索引并刷新
+    std::fs::remove_file(dir.join("app/KotlinHelper.class")).unwrap();
+    write_class_dir(
+        &dir,
+        &[(
+            "app/Rebuilt.class",
+            class_bytes_with_static_method("app/Rebuilt", "id", "()I"),
+        )],
+    );
+    let rebuilt = snapshot(&mut client);
+    assert_eq!(rebuilt["changed"], 1, "{rebuilt}");
+    let found = wait_definition(
+        &mut client,
+        &rebuilt_url,
+        REBUILT_USER,
+        "Rebuilt.id",
+        |result| definition_uri_opt(result).is_some_and(|uri| uri != rebuilt_url),
+    );
+    let stub = definition_uri(&found).to_file_path().unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("int id()"), "{text}");
+    client.shutdown();
+}
+
+const DUP_SOURCE: &str = "package app;\n\npublic class Dup {\n    public static int fromSource() {\n        return 1;\n    }\n}\n";
+
+const DUP_USER: &str = "package app;\n\npublic class DupUser {\n    int readSource() {\n        return Dup.fromSource();\n    }\n\n    int readDir() {\n        return OnlyInDir.fromDir();\n    }\n}\n";
+
+#[test]
+fn replace_libraries_prefers_workspace_source_over_a_managed_directory() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Dup.java", DUP_SOURCE),
+        ("src/app/DupUser.java", DUP_USER),
+    ]);
+    let dir = project.path("target/classes");
+    write_class_dir(
+        &dir,
+        &[
+            (
+                "app/Dup.class",
+                class_bytes_with_static_method("app/Dup", "fromDir", "()I"),
+            ),
+            (
+                "app/OnlyInDir.class",
+                class_bytes_with_static_method("app/OnlyInDir", "fromDir", "()I"),
+            ),
+        ],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    let user_url = project.url("src/app/DupUser.java");
+    client.open(&user_url, DUP_USER);
+    // 等工程导入：源码里的 Dup 能解析
+    wait_definition(
+        &mut client,
+        &user_url,
+        DUP_USER,
+        "Dup.fromSource",
+        |result| !definition_is_empty(result),
+    );
+
+    let result = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(&project, &[(&dir, false)], None),
+    );
+    assert_eq!(result["changed"], 1, "{result}");
+
+    // 同名类在源码和受管目录里都有（客户端传 target/classes）：解析到源码
+    let found = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": user_url },
+            "position": position_of(DUP_USER, "Dup.fromSource", 0, 0),
+        }),
+    );
+    assert_eq!(
+        definition_uri(&found),
+        project.url("src/app/Dup.java"),
+        "{found}"
+    );
+
+    // 只在目录里的类仍然从目录解析
+    let found = wait_definition(&mut client, &user_url, DUP_USER, "OnlyInDir", |result| {
+        !definition_is_empty(result)
+    });
+    let stub = definition_uri(&found).to_file_path().unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("int fromDir()"), "{text}");
+    client.shutdown();
+}
+
+const CONTAINER_USER: &str = "package app;\n\nimport api.OnlyB;\n\npublic class ContainerUser {\n    Object read() {\n        return OnlyB.get();\n    }\n}\n";
+
+/// 快照顺序变了之后，打开着的库文件的容器下标也要跟着变：否则文件里的同名类会解析到
+/// 另一个容器的副本。
+#[test]
+fn replace_libraries_recomputes_container_of_open_library_files() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/ContainerUser.java", CONTAINER_USER),
+    ]);
+    let a = project.path("lib/a.jar");
+    let b = project.path("lib/b.jar");
+    write_jar(
+        &a,
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &b,
+        &[
+            (
+                "api/Same.class",
+                class_bytes_with_static_method("api/Same", "id", "()J"),
+            ),
+            (
+                "api/OnlyB.class",
+                class_bytes_with_static_method("api/OnlyB", "get", "()Lapi/Same;"),
+            ),
+        ],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let url = project.url("src/app/ContainerUser.java");
+    client.open(&url, CONTAINER_USER);
+    wait_until_loaded(&mut client, &project);
+    let replace = |client: &mut Client, libraries: &[&Path]| {
+        let libraries: Vec<(&Path, bool)> = libraries.iter().map(|path| (*path, false)).collect();
+        client.request_raw(
+            "java-analyzer/replaceLibraries",
+            replace_libraries_params(&project, &libraries, None),
+        )
+    };
+    let first = replace(&mut client, &[&a, &b]);
+    assert_eq!(first["changed"], 1, "{first}");
+
+    // OnlyB 只在 b.jar 里：跳转打开的桩文件来自容器 1（b）
+    let found = wait_definition(&mut client, &url, CONTAINER_USER, "OnlyB.get", |result| {
+        !definition_is_empty(result)
+    });
+    let stub_url = definition_uri(&found);
+    let stub_text = std::fs::read_to_string(stub_url.to_file_path().unwrap()).unwrap();
+    assert!(stub_text.contains("Same"), "{stub_text}");
+    client.open(&stub_url, &stub_text);
+
+    // 顺序反过来：b 从容器 1 变成 0
+    let second = replace(&mut client, &[&b, &a]);
+    assert_eq!(second["changed"], 1, "{second}");
+
+    // 打开的桩文件里的 Same 仍然解析到 b 的副本（long），而不是 a 的（int）
+    let same = wait_definition(&mut client, &stub_url, &stub_text, "Same", |result| {
+        !definition_is_empty(result)
+    });
+    let same_url = definition_uri(&same);
+    let text = std::fs::read_to_string(same_url.to_file_path().unwrap()).unwrap();
+    assert!(text.contains("long id()"), "{text}");
+    client.shutdown();
+}
+
+/// 只在快照里的 jar 挂上源码包之后，打开类应该读源码包而不是生成桩代码。
+#[test]
+fn attach_sources_applies_to_snapshot_only_libraries() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+    ]);
+    let main_dir = project.path("build/kotlin-classes");
+    write_class_dir(
+        &main_dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    let source = "package app;\n/** real source */\npublic class KotlinHelper { public static int id() { return 1; } }\n";
+    write_jar(
+        &project.path("build/kotlin-sources.jar"),
+        &[("app/KotlinHelper.java", source.as_bytes().to_vec())],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let user_url = project.url("src/app/KotlinUser.java");
+    client.open(&user_url, KOTLIN_USER);
+
+    let replaced = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(&project, &[(&main_dir, false)], None),
+    );
+    assert_eq!(replaced["changed"], 1, "{replaced}");
+    let attached = client.request_raw(
+        "java-analyzer/attachSources",
+        json!({
+            "archive": main_dir.to_string_lossy(),
+            "sources": project.url("build/kotlin-sources.jar"),
+        }),
+    );
+    assert_eq!(attached["attached"], true, "{attached}");
+
+    let found = wait_definition(
+        &mut client,
+        &user_url,
+        KOTLIN_USER,
+        "KotlinHelper",
+        |result| !definition_is_empty(result),
+    );
+    let target = definition_uri(&found);
+    let text = std::fs::read_to_string(target.to_file_path().unwrap()).unwrap();
+    assert!(text.contains("real source"), "{text}");
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": target }));
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("build/kotlin-sources.jar")),
+        "{origin}"
+    );
     client.shutdown();
 }

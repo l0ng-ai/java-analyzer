@@ -21,6 +21,8 @@ pub struct NameIndex<T> {
     /// （全部名字的总长远小于 `u32::MAX` 字节）
     lowercased: Vec<u8>,
     offsets: Vec<u32>,
+    /// 每个小写名字里出现过的字节（取低 5 位）。冲突只会让候选多做一次子序列检查。
+    masks: Vec<u32>,
     /// 按小写名字排序；小写形式相同的挨在一起
     entries: Vec<(SmolStr, T)>,
 }
@@ -35,8 +37,10 @@ impl<T> NameIndex<T> {
 
         let mut lowercased = Vec::new();
         let mut offsets = Vec::with_capacity(keyed.len() + 1);
+        let mut masks = Vec::with_capacity(keyed.len());
         offsets.push(0);
         for (key, _, _) in &keyed {
+            masks.push(byte_mask(key.as_bytes()));
             lowercased.extend_from_slice(key.as_bytes());
             offsets.push(lowercased.len() as u32);
         }
@@ -47,6 +51,7 @@ impl<T> NameIndex<T> {
         NameIndex {
             lowercased,
             offsets,
+            masks,
             entries,
         }
     }
@@ -87,27 +92,61 @@ impl<T> NameIndex<T> {
 
     /// 模糊检索，按分数从高到低返回至多 `limit` 条。
     ///
-    /// 候选是小写名字按顺序包含查询的各个字节（子序列）的条目。这里顺序扫描：子序列查询
-    /// 没法剪枝（每个字节都可能出现在任何位置），在 FST 上走自动机等于把整个 FST 走一遍，
-    /// 比直接扫一遍排好序的名字慢得多。
+    /// 先顺序扫描掩码，缺任何一个字节就跳过，不必读取名字。剩下的按子序列规则逐个核对。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, &T)> {
-        if query.is_empty() {
+        Self::search_many([self], query, limit)
+    }
+
+    /// 各组共用同一份查询和候选缓冲区。只排最后留下的结果，不必逐组排序再合并。
+    fn search_many<'a>(
+        indexes: impl IntoIterator<Item = &'a Self>,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(i32, &'a SmolStr, &'a T)> {
+        if query.is_empty() || limit == 0 {
             return Vec::new();
         }
         let lower = query.to_lowercase().into_bytes();
+        let required = byte_mask(&lower);
+        // 同分同名时按原下标（先组号再组内位置）维持稳定顺序。
+        let rank = |a: &(i32, &SmolStr, usize, &T), b: &(i32, &SmolStr, usize, &T)| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        };
+        let mut base = 0;
         let mut res = Vec::new();
-        for (i, (name, item)) in self.entries.iter().enumerate() {
-            if !contains_in_order(self.key(i), &lower) {
-                continue;
+        let batch = limit.saturating_mul(4);
+        for index in indexes {
+            for (i, &mask) in index.masks.iter().enumerate() {
+                if mask & required != required || !contains_in_order(index.key(i), &lower) {
+                    continue;
+                }
+                let (name, item) = &index.entries[i];
+                if let Some(score) = fuzzy_score(query, name) {
+                    res.push((score, name, base + i, item));
+                    // 短前缀能命中几万个名字；定期丢掉不可能进入前 limit 的候选。
+                    if res.len() == batch {
+                        res.select_nth_unstable_by(limit, rank);
+                        res.truncate(limit);
+                    }
+                }
             }
-            if let Some(score) = fuzzy_score(query, name) {
-                res.push((score, name, item));
-            }
+            base += index.len();
         }
-        res.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        res.truncate(limit);
-        res
+        if res.len() > limit {
+            res.select_nth_unstable_by(limit, rank);
+            res.truncate(limit);
+        }
+        res.sort_unstable_by(rank);
+        res.into_iter()
+            .map(|(score, name, _, item)| (score, name, item))
+            .collect()
     }
+}
+
+fn byte_mask(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0, |mask, b| mask | (1 << (b & 31)))
 }
 
 /// `needle` 的各个字节按顺序出现在 `haystack` 里（中间可以隔着别的字节）。
@@ -130,13 +169,15 @@ pub struct SymbolEntry {
     pub deprecated: bool,
 }
 
+/// 只保留简单名和类路径摘要下标。命中后再驻留二进制名、分配 ClassId 和构造包名。
 pub struct SymbolIndex {
-    index: NameIndex<SymbolEntry>,
+    class_path: Arc<classfile::ClassPath>,
+    index: NameIndex<u32>,
 }
 
 impl PartialEq for SymbolIndex {
     fn eq(&self, other: &Self) -> bool {
-        self.index.entries == other.index.entries
+        Arc::ptr_eq(&self.class_path, &other.class_path)
     }
 }
 
@@ -151,13 +192,47 @@ impl std::fmt::Debug for SymbolIndex {
 }
 
 impl SymbolIndex {
-    pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, &SymbolEntry)> {
-        self.index.search(query, limit)
+    fn entry(&self, db: &dyn Db, idx: u32) -> SymbolEntry {
+        let summary = &self.class_path.summaries()[idx as usize];
+        let kind = if summary.access & access::ANNOTATION != 0 {
+            SymbolKind::Annotation
+        } else if summary.access & access::INTERFACE != 0 {
+            SymbolKind::Interface
+        } else if summary.access & access::ENUM != 0 {
+            SymbolKind::Enum
+        } else {
+            SymbolKind::Class
+        };
+        SymbolEntry {
+            def: Definition::Class(ClassId::from_binary_name(db, &summary.name)),
+            kind,
+            container: container_of(&summary.name),
+            deprecated: false,
+        }
+    }
+
+    pub fn search(
+        &self,
+        db: &dyn Db,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
+        self.index
+            .search(query, limit)
+            .into_iter()
+            .map(|(score, name, &idx)| (score, name, self.entry(db, idx)))
+            .collect()
     }
 
     /// 名字恰好是 `name` 的全部条目（不截断）。
-    pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a SymbolEntry> + 'a {
-        self.index.exact(name).map(|(_, entry)| entry)
+    pub fn exact<'a>(
+        &'a self,
+        db: &'a dyn Db,
+        name: &'a str,
+    ) -> impl Iterator<Item = SymbolEntry> + 'a {
+        self.index
+            .exact(name)
+            .map(move |(_, &idx)| self.entry(db, idx))
     }
 
     pub fn len(&self) -> usize {
@@ -294,15 +369,8 @@ pub struct SourceIndex {
 impl SourceIndex {
     /// 模糊检索，按分数从高到低返回至多 `limit` 条；结果和把所有条目放进一个索引时相同。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, SymbolEntry)> {
-        let mut res: Vec<(i32, &SmolStr, &(SymbolEntry, SourceFile))> = self
-            .chunks
-            .iter()
-            .flat_map(|chunk| chunk.index.search(query, limit))
-            .collect();
-        // 稳定排序：同分同名的条目保持文件号顺序
-        res.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        res.truncate(limit);
-        res.into_iter()
+        NameIndex::search_many(self.chunks.iter().map(|chunk| &chunk.index), query, limit)
+            .into_iter()
             .map(|(score, name, (entry, file))| (score, name, self.fix(entry, *file)))
             .collect()
     }
@@ -445,37 +513,21 @@ fn binary_preference(binary_name: &str) -> (bool, u8) {
 #[salsa::tracked]
 pub fn binary_class_index(db: &dyn Db) -> Arc<SymbolIndex> {
     let class_path = workspace(db).class_path(db);
-    let mut summaries: Vec<_> = class_path
-        .summaries()
+    let summaries = class_path.summaries();
+    let mut indices: Vec<u32> = summaries
         .iter()
-        .filter(|s| s.is_public() && !s.is_anonymous_or_local())
+        .enumerate()
+        .filter(|(_, s)| s.is_public() && !s.is_anonymous_or_local())
+        .map(|(idx, _)| idx as u32)
         .collect();
     // 稳定排序：同一档里保持类路径顺序；`NameIndex::build` 按名字排序也是稳定的
-    summaries.sort_by_cached_key(|s| binary_preference(&s.name));
-    let items = summaries
+    indices.sort_by_cached_key(|&idx| binary_preference(&summaries[idx as usize].name));
+    let items = indices
         .into_iter()
-        .map(|summary| {
-            let kind = if summary.access & access::ANNOTATION != 0 {
-                SymbolKind::Annotation
-            } else if summary.access & access::INTERFACE != 0 {
-                SymbolKind::Interface
-            } else if summary.access & access::ENUM != 0 {
-                SymbolKind::Enum
-            } else {
-                SymbolKind::Class
-            };
-            (
-                SmolStr::new(summary.simple_name()),
-                SymbolEntry {
-                    def: Definition::Class(ClassId::from_binary_name(db, &summary.name)),
-                    kind,
-                    container: container_of(&summary.name),
-                    deprecated: false,
-                },
-            )
-        })
+        .map(|idx| (SmolStr::new(summaries[idx as usize].simple_name()), idx))
         .collect();
     Arc::new(SymbolIndex {
+        class_path: class_path.clone(),
         index: NameIndex::build(items),
     })
 }
@@ -494,22 +546,22 @@ pub fn search_symbols(
     limit: usize,
     include_libraries: bool,
 ) -> Vec<Symbol> {
-    let to_symbol = |(score, name, entry): (i32, &SmolStr, &SymbolEntry), bonus: i32| Symbol {
+    let to_symbol = |(score, name, entry): (i32, &SmolStr, SymbolEntry), bonus: i32| Symbol {
         name: name.clone(),
-        entry: entry.clone(),
+        entry,
         score: score + bonus,
     };
     let source = source_symbol_index(db);
     let mut res: Vec<Symbol> = source
         .search(query, limit)
         .into_iter()
-        .map(|(score, name, entry)| to_symbol((score, name, &entry), 5))
+        .map(|hit| to_symbol(hit, 5))
         .collect();
     if include_libraries {
         let binary = binary_class_index(db);
         res.extend(
             binary
-                .search(query, limit)
+                .search(db, query, limit)
                 .into_iter()
                 .map(|hit| to_symbol(hit, 0)),
         );
@@ -550,6 +602,31 @@ mod tests {
     }
 
     #[test]
+    fn chunked_search_keeps_ties_across_batches() {
+        let items: Vec<_> = ["LargeList", "List", "list", "Listener", "L", "LinkedList"]
+            .into_iter()
+            .cycle()
+            .take(350)
+            .enumerate()
+            .map(|(i, name)| (SmolStr::new(name), i))
+            .collect();
+        let chunks: Vec<_> = items
+            .chunks(13)
+            .map(|c| NameIndex::build(c.to_vec()))
+            .collect();
+        let all = NameIndex::build(items);
+        for query in ["l", "L", "ls", "List", "LL"] {
+            let hits = all.search(query, usize::MAX);
+            for limit in [0, 1, 7, 33, 120, 350] {
+                assert_eq!(
+                    NameIndex::search_many(&chunks, query, limit),
+                    hits[..limit.min(hits.len())]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn name_index_exact_returns_every_same_named_entry() {
         let mut items: Vec<(SmolStr, i32)> = (0..100).map(|i| (SmolStr::new("List"), i)).collect();
         items.push((SmolStr::new("list"), 100));
@@ -558,6 +635,12 @@ mod tests {
         let index = NameIndex::build(items);
         let hits: Vec<i32> = index.exact("List").map(|(_, v)| *v).collect();
         assert_eq!(hits, (0..100).collect::<Vec<_>>());
+        let first: Vec<_> = index
+            .search("List", 5)
+            .into_iter()
+            .map(|(_, _, v)| *v)
+            .collect();
+        assert_eq!(first, [0, 1, 2, 3, 4]);
         assert_eq!(
             index.exact("list").map(|(_, v)| *v).collect::<Vec<_>>(),
             [100]
@@ -687,7 +770,7 @@ mod tests {
             "NTRY", "é", "É", "ü", "ss", "ı", "I", "json", "$", "x", "X", "abc", "cba", "ac", "bc",
             "0", "__",
         ];
-        for limit in [3, 1000] {
+        for limit in [0, 1, 3, 1000] {
             let expected = fst_reference(items.clone(), &queries, limit);
             for (query, expected) in queries.iter().zip(expected) {
                 let actual: Vec<(i32, String, usize)> = index
