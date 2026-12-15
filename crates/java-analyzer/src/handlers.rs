@@ -1735,6 +1735,25 @@ pub fn class_file(
     params: lsp_ext::ClassFileParams,
 ) -> anyhow::Result<Option<lsp_ext::ClassFileResult>> {
     let archive = params.archive.as_deref().map(archive_path).transpose()?;
+    // module-info.class 是模块描述符，不进类路径的 class 索引，也没有可查的二进制名：
+    // 直接读归档条目反编译成 module-info.java，绕开下面按普通类解析的路径。
+    if let (Some(archive), Some(entry)) = (archive.as_deref(), params.entry.as_deref()) {
+        let entry = entry.replace('\\', "/");
+        if entry.rsplit('/').next() == Some("module-info.class") {
+            let path = snap.libraries.materialize_module_info(
+                archive,
+                &entry,
+                snap.config.user.decompiler.unwrap_or(true),
+            )?;
+            return path
+                .map(|path| {
+                    Ok::<_, anyhow::Error>(lsp_ext::ClassFileResult {
+                        uri: proto::path_to_url(&path)?,
+                    })
+                })
+                .transpose();
+        }
+    }
     // `archive` 明确指定的 jar：同名类以它为准，而不是类路径上第一个同名的 jar（#172）
     let container = match archive.as_deref() {
         Some(archive) => snap.analysis.container_index(archive)?,

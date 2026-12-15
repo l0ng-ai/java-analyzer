@@ -17,6 +17,7 @@ mod class_text;
 mod header;
 mod ir;
 mod lambda;
+mod module_info;
 mod names;
 mod render;
 mod structure;
@@ -36,6 +37,7 @@ use classfile::{
 
 pub use crate::{
     class_text::{decompile_class_text, DecompileStats},
+    module_info::decompile_module_text,
     names::NameTable,
 };
 use crate::{

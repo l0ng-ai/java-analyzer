@@ -1570,6 +1570,48 @@ fn class_bytes(name: &str) -> Vec<u8> {
     bytes
 }
 
+/// 一份最小的 `module-info.class`，反编译后是 `module demo.mod { requires transitive java.base; ... }`。
+fn module_info_class_bytes() -> Vec<u8> {
+    fn utf8(bytes: &mut Vec<u8>, text: &str) {
+        bytes.push(1);
+        bytes.extend((text.len() as u16).to_be_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 53];
+    bytes.extend(16u16.to_be_bytes()); // 常量池 1..15
+    utf8(&mut bytes, "module-info"); // 1
+    bytes.extend([7, 0, 1]); // 2
+    utf8(&mut bytes, "Module"); // 3
+    utf8(&mut bytes, "demo.mod"); // 4
+    bytes.extend([19, 0, 4]); // 5
+    utf8(&mut bytes, "java.base"); // 6
+    bytes.extend([19, 0, 6]); // 7
+    utf8(&mut bytes, "demo/api"); // 8
+    bytes.extend([20, 0, 8]); // 9
+    utf8(&mut bytes, "other.mod"); // 10
+    bytes.extend([19, 0, 10]); // 11
+    utf8(&mut bytes, "demo/Svc"); // 12
+    bytes.extend([7, 0, 12]); // 13
+    utf8(&mut bytes, "demo/Impl"); // 14
+    bytes.extend([7, 0, 14]); // 15
+    bytes.extend([0x80, 0x00, 0, 2, 0, 0, 0, 0]);
+    bytes.extend([0, 0, 0, 0]);
+    bytes.extend([0, 1, 0, 3]);
+    let body: Vec<u8> = vec![
+        0, 5, 0, 0, 0, 0, // 名字、flags、版本
+        0, 2, // requires
+        0, 7, 0, 0x20, 0, 0, // requires transitive java.base
+        0, 11, 0, 0x08, 0, 0, // requires static other.mod
+        0, 1, 0, 9, 0, 0, 0, 1, 0, 11, // exports demo.api to other.mod
+        0, 1, 0, 9, 0, 0, 0, 0, // opens demo.api
+        0, 1, 0, 13, // uses demo.Svc
+        0, 1, 0, 13, 0, 1, 0, 15, // provides demo.Svc with demo.Impl
+    ];
+    bytes.extend((body.len() as u32).to_be_bytes());
+    bytes.extend(body);
+    bytes
+}
+
 fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
     use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1787,6 +1829,7 @@ fn class_files_map_to_source_files() {
                 "META-INF/versions/11/demo/Widget.class",
                 class_bytes("demo/Widget"),
             ),
+            ("module-info.class", module_info_class_bytes()),
         ],
     );
     write_jar(
@@ -1832,6 +1875,25 @@ fn class_files_map_to_source_files() {
         }),
     );
     assert_eq!(path_of(&versioned), widget);
+
+    // 模块描述符 module-info.class：反编译成 module-info.java 并能定位回 jar 条目
+    let module_info = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "archive": demo_jar, "entry": "module-info.class" }),
+    );
+    let module_path = path_of(&module_info);
+    assert!(module_path.ends_with("module-info.java"), "{module_info}");
+    let module_text = std::fs::read_to_string(&module_path).unwrap();
+    assert!(module_text.contains("module demo.mod"), "{module_text}");
+    assert!(
+        module_text.contains("requires transitive java.base"),
+        "{module_text}"
+    );
+    let origin = client.request_raw(
+        "java-analyzer/sourceOrigin",
+        json!({ "uri": Url::from_file_path(&module_path).unwrap() }),
+    );
+    assert_eq!(origin["entry"], "module-info.class", "{origin}");
 
     // 没有源码包的类：生成桩代码
     let thing = client.request_raw(

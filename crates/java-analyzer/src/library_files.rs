@@ -430,6 +430,73 @@ impl LibraryFiles {
         };
         Ok(write_file(&target, &text).then_some(target))
     }
+
+    /// 物化模块描述符 `module-info.class` 为 `module-info.java`。
+    ///
+    /// 模块描述符不是普通类，不进类路径的 class 索引，也没有二进制名可查（见
+    /// [`handlers::entry_binary_name`] 里的过滤），所以单独按归档条目反编译。
+    /// `entry` 可以是 `module-info.class`，也可以是多版本 jar 的
+    /// `META-INF/versions/N/module-info.class`、jmod 的 `classes/module-info.class`。
+    /// 写出的文件走和其它桩一样的目录 / origin / path_containers，因此 `sourceOrigin`
+    /// 能定位回这里的 jar 条目，挂上真正的源码包后 `replace_stubs` 也能就地替换。
+    pub fn materialize_module_info(
+        &self,
+        archive: &Path,
+        entry: &str,
+        decompile: bool,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let entry = entry.replace('\\', "/");
+        let entry = entry.trim_start_matches('/');
+        // 只接受普通路径段，别让 `..` 跑出目录 archive。
+        let relative = PathBuf::from(entry);
+        if !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        let bytes = if archive.is_dir() {
+            let root = archive.canonicalize()?;
+            match archive.join(&relative).canonicalize().ok() {
+                Some(file) if file.starts_with(&root) => std::fs::read(file).ok(),
+                _ => return Ok(None),
+            }
+        } else {
+            let file = fs::File::open(archive)?;
+            let mut zip = zip::ZipArchive::new(file)?;
+            let mut class_file = match zip.by_name(entry) {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
+            let mut bytes = Vec::new();
+            class_file.read_to_end(&mut bytes)?;
+            Some(bytes)
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let Ok(text) = decompiler::decompile_module_text(&bytes) else {
+            return Ok(None);
+        };
+        let java_entry = format!("{}.java", entry.strip_suffix(".class").unwrap_or(entry));
+        let dir = self
+            .cache_dir
+            .join("stubs")
+            .join(stub_fingerprint(archive, decompile));
+        let mut target = dir.clone();
+        for part in java_entry.split('/') {
+            target.push(part);
+        }
+        if !target.is_file() && !write_file(&target, &text) {
+            return Ok(None);
+        }
+        write_origin(&dir, &DirOrigin::new(Some(archive), None));
+        self.path_containers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target.clone(), archive.to_path_buf());
+        Ok(Some(target))
+    }
 }
 
 /// 只有一个类的容器：类路径之外的一个 class 文件。
