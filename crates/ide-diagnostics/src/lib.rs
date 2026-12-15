@@ -981,12 +981,11 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
         package_exists(db, &i.segments.join("/"))
             || resolve_qualified_class(db, &i.segments).is_some()
     });
-    let graph = hir::module_graph(db);
-    let module_imports_ok = tree
-        .module_imports
-        .iter()
-        .all(|module| graph.get(module).is_some());
-    on_demand_ok && module_imports_ok
+    on_demand_ok
+        && tree
+            .module_imports
+            .iter()
+            .all(|module| hir::module_graph(db).get(module).is_some())
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
@@ -1426,6 +1425,14 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     used
 }
 
+/// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
+/// 在同一次编辑上共用一次遍历。
+#[salsa::tracked(lru = 64)]
+pub fn used_identifiers_in_file(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
+    let cu = base_db::parse(db, file).tree();
+    Arc::new(used_identifiers(&cu))
+}
+
 fn import_diagnostics(
     db: &dyn Db,
     file: SourceFile,
@@ -1433,7 +1440,7 @@ fn import_diagnostics(
     out: &mut Vec<Diagnostic>,
 ) {
     let cu = base_db::parse(db, file).tree();
-    let used = used_identifiers(&cu);
+    let used = used_identifiers_in_file(db, file);
     let mut seen: FxHashSet<(bool, bool, String)> = FxHashSet::default();
     // JLS 7.5.1：单类型 import 的简单名不能和本编译单元的顶层类型重名。
     let top_level: FxHashSet<String> = cu
@@ -1450,13 +1457,13 @@ fn import_diagnostics(
     // 只有简单名相同而全名不同才报错。
     let mut single_type: FxHashMap<String, String> = FxHashMap::default();
 
-    let graph = hir::module_graph(db);
     let access = module_access::module_access(db, file);
     for import in cu.imports() {
         let Some(name) = import.name() else { continue };
         // 模块导入：模块不存在、或者当前模块没有读取它时报错（类路径上一个模块也没有时说明没找到
         // JDK，不报）；不提示"未使用"
         if import.is_module() {
+            let graph = hir::module_graph(db);
             let module = name.text();
             if graph.get(&module).is_none() && !graph.is_empty() {
                 out.push(Diagnostic {
@@ -1562,6 +1569,7 @@ fn import_diagnostics(
 
         // 命名模块里只能导入读得到、并且导出了的包里的类
         if let Some(access) = &access {
+            let graph = hir::module_graph(db);
             let class_segments = if is_static && !on_demand {
                 &segments[..segments.len() - 1]
             } else {
@@ -3084,6 +3092,42 @@ class F implements K { public void g() { K.super.g(); } }
             .map(|(code, text)| (*code, text.as_str()))
             .collect();
         assert_eq!(codes, Vec::<(DiagnosticCode, &str)>::new(), "{diags:?}");
+    }
+
+    /// #681：`C.super.m()` 在 `C` 自身内部是合法的（JLS 15.11.2），调用的是 `C` 的父类方法；
+    /// javac 接受，`CPlatformWindow.super.dispose()` 这类写法在 JDK 源码里真实存在。
+    /// 类限定符是当前类时不能被判成 not-enclosing-class。
+    #[test]
+    fn qualified_super_current_class() {
+        let diags = check(
+            r#"
+class A { void dispose() {} }
+class C extends A {
+    void dispose() { C.super.dispose(); }
+    String s() { return C.super.toString(); }
+}
+"#,
+        );
+        let enclosing: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(enclosing, Vec::<&str>::new(), "{diags:?}");
+
+        // 边界：限定符是父类而非当前类、也不是词法外层类时，仍要报错（防止过度放宽）
+        let diags = check(
+            r#"
+class P { void f() {} }
+class Q extends P { void g() { P.super.f(); } }
+"#,
+        );
+        let enclosing: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(enclosing, ["P"], "{diags:?}");
     }
 
     /// #648：`Outer.super.x` 指的是外层类的父类，不能绕过字段隐藏；通过 `T.super.m(...)`
@@ -13382,6 +13426,50 @@ class Main {
         );
     }
 
+    /// #696：泛型调用的实参本身是泛型调用（`List.of(List.of("a"))`）：内层调用是多态表达式，它的
+    /// 类型参数和外层的一起推断，也受外层目标类型约束（JLS 18.5.2）。javac 把内层的 `T` 定成
+    /// `Object`，四处都编译通过。
+    #[test]
+    fn nested_generic_call_argument_is_inferred_against_the_outer_target() {
+        let fx = fixture(
+            r#"
+import java.util.List;
+class Main {
+    static void take(List<List<Object>> l) {}
+    void m() {
+        List<List<Object>> a = List.of(List.of("a"));
+        List<List<Object>> b = List.of(List.of("a", 1));
+        take(List.of(List.of("a", 1)));
+        take(List.of(List.of("b")));
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["List.of(List.of(\"a\"))", "List.of(\"a\")"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["List<List<Object>>", "List<Object>"]);
+    }
+
+    /// #696：内层调用按外层目标类型也推不出来时照样报错：`List.of("a")` 的 `T` 不能是 `Integer`。
+    /// javac 两处都报 incompatible types。
+    #[test]
+    fn nested_generic_call_argument_that_cannot_meet_the_target_is_reported() {
+        let diags = type_diags(check(
+            r#"
+import java.util.List;
+class Main {
+    static void take(List<List<Integer>> l) {}
+    void m() {
+        List<List<Integer>> a = List.of(List.of("a"));
+        take(List.of(List.of("b")));
+    }
+}
+"#,
+        ));
+        assert_eq!(diags.len(), 2, "{diags:?}");
+    }
+
     /// #168：绑定的类型里带着类型变量时也要检查方法类型参数的上界。`Iterable<X>` 不可能是
     /// `Throwable`，`f(T extends Throwable)` 不适用；javac 三次都选 `f(Iterable<? extends E>)`。
     #[test]
@@ -14670,6 +14758,63 @@ class PS1 {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(unresolved, ["s"], "{diags:?}");
+    }
+
+    /// `a: b: while (..)` 里的 `break a` 同样跳出循环：循环之后，条件为假时引入的模式变量不再有效，
+    /// 同名的字段重新可见。javac 扫描循环体时不为内层循环登记 `break`，
+    /// 所以内层 `while (true) break;` 之后的 `break a` 不算。
+    #[test]
+    fn break_to_any_label_of_a_loop_leaves_it() {
+        let diags = check(
+            r#"
+class NL1 {
+    static void w(Object o, boolean x) {
+        a: b: while (!(o instanceof String s)) { if (x) break a; }
+        s.length();
+    }
+    static void d(Object o, boolean x) {
+        a: b: do { if (x) break a; } while (!(o instanceof String s));
+        s.length();
+    }
+    static void triple(Object o, boolean x) {
+        a: b: c: while (!(o instanceof String s)) { if (x) break a; }
+        s.length();
+    }
+}
+class NL2 {
+    static void cont(Object o) {
+        a: b: while (!(o instanceof String s)) { continue b; }
+        s.length();
+    }
+    static void outerBlock(Object o, boolean x) {
+        c: { a: b: while (!(o instanceof String s)) { if (x) break c; } s.length(); }
+    }
+    static void afterInnerLoop(Object o, boolean x) {
+        a: b: while (!(o instanceof String s)) { while (true) break; if (x) break a; o = ""; }
+        s.length();
+    }
+}
+class NL3 {
+    String s = "f";
+    int field(Object o, boolean x) {
+        a: b: while (!(o instanceof Integer s)) { if (x) break a; o = 1; }
+        return s.length();
+    }
+}
+"#,
+        );
+        let unresolved: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedName)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unresolved, ["s", "s", "s"], "{diags:?}");
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::UnresolvedMethod),
+            "{diags:?}"
+        );
     }
 
     /// issue #649：重复的 case 标签在常量折叠之后比较，命名的常量、算术表达式和字符串

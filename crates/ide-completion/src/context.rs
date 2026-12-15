@@ -20,6 +20,20 @@ use crate::CompletionConfig;
 
 const MARKER: &str = "__ja_completion_marker__";
 
+/// 跳过开头的空白和注释（`//` 到行尾、`/* */`，没写完的块注释吞掉剩下的全部），返回其后的文本。
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix("//") {
+            text = rest.find('\n').map_or("", |i| &rest[i..]);
+        } else if let Some(rest) = text.strip_prefix("/*") {
+            text = rest.find("*/").map_or("", |i| &rest[i + 2..]);
+        } else {
+            return text;
+        }
+    }
+}
+
 /// 类型名出现的位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypeLocation {
@@ -194,6 +208,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) original_root: SyntaxNode,
     /// 可见性检查共用的包名，不随候选类型改变。
     pub(crate) package: std::cell::OnceCell<String>,
+    /// 由内到外的各层类，按请求缓存：类型位置的每个候选都会用到。
+    enclosing_classes: std::cell::OnceCell<Vec<ClassId>>,
     /// 光标前已经输入的标识符部分
     pub(crate) prefix: String,
     /// `prefix` 在原文里的范围
@@ -379,6 +395,7 @@ impl<'a> CompletionContext<'a> {
             offset,
             original_root,
             package: std::cell::OnceCell::new(),
+            enclosing_classes: std::cell::OnceCell::new(),
             prefix,
             source_range,
             kind: ContextKind::Expr {
@@ -425,12 +442,13 @@ impl<'a> CompletionContext<'a> {
         fake_text.push_str(&text[..pos]);
         fake_text.push_str(MARKER);
         // `foo.` 写到一半、下一行是另一条以标识符开头的语句：不补一个分号的话，
-        // `foo.<占位符>` 会和下一行连成 `类型 变量名` 的声明
-        let rest_of_line = text[pos..].split('\n').next().unwrap_or("");
-        let next_starts_name = text[pos..].trim_start().starts_with(is_ident_char);
+        // `foo.<占位符>` 会和下一行连成 `类型 变量名` 的声明。中间的注释不算（#686）
+        let rest = &text[pos..];
+        let next_code = skip_trivia(rest);
+        let skipped = &rest[..rest.len() - next_code.len()];
         if ctx.prev_token == Some(SyntaxKind::DOT)
-            && rest_of_line.trim().is_empty()
-            && next_starts_name
+            && skipped.contains('\n')
+            && next_code.starts_with(is_ident_char)
         {
             fake_text.push(';');
             ctx.fake_terminator = true;
@@ -980,21 +998,23 @@ impl<'a> CompletionContext<'a> {
     }
 
     /// 由内到外的各层类（光标在局部类 / 匿名类里时从它们开始）。
-    pub(crate) fn enclosing_classes(&self) -> Vec<ClassId> {
-        let mut res = Vec::new();
-        // 局部类 / 匿名类的外层链最终也到具名类
-        // 在局部类的声明头里（`class L implements Consumer<|>`）时从这个局部类开始
-        let mut current = self
-            .local_classes
-            .first()
-            .copied()
-            .or(self.scope.class.filter(|_| self.scope.in_class_header))
-            .or(self.enclosing_class);
-        while let Some(class) = current {
-            res.push(class);
-            current = hir::outer_class(self.db, class);
-        }
-        res
+    pub(crate) fn enclosing_classes(&self) -> &[ClassId] {
+        self.enclosing_classes.get_or_init(|| {
+            let mut res = Vec::new();
+            // 局部类 / 匿名类的外层链最终也到具名类
+            // 在局部类的声明头里（`class L implements Consumer<|>`）时从这个局部类开始
+            let mut current = self
+                .local_classes
+                .first()
+                .copied()
+                .or(self.scope.class.filter(|_| self.scope.in_class_header))
+                .or(self.enclosing_class);
+            while let Some(class) = current {
+                res.push(class);
+                current = hir::outer_class(self.db, class);
+            }
+            res
+        })
     }
 }
 

@@ -990,6 +990,31 @@ class Dot extends Circle {}
 }
 
 #[test]
+fn type_hierarchy_subtypes_reuses_the_direct_subtype_index() {
+    let fx = fixture(
+        r#"
+interface Sha$0pe {}
+class Circle implements Shape {}
+class Square implements Shape {}
+class Unrelated {}
+"#,
+    );
+    let items = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
+    let key = items[0].key.clone().unwrap();
+    // 先建好索引；之后的子类型请求不应再逐个类查父类型。
+    let _ = hir::source_direct_subtypes(&fx.db);
+    let (subs, executions) =
+        ide_db::record_executions(&fx.db, || hierarchy::subtypes(&fx.db, &key));
+    let names: Vec<_> = subs.into_iter().map(|n| n.name.to_string()).collect();
+    assert_eq!(names, ["Circle", "Square"]);
+    assert_eq!(
+        executions.count("direct_supers_query_tracked"),
+        0,
+        "{executions:?}"
+    );
+}
+
+#[test]
 fn type_hierarchy_lists_local_and_anonymous_subtypes() {
     let fx = fixture(
         r#"
@@ -1632,6 +1657,47 @@ fn rename_record_component_rejects_conflict_in_canonical_constructor() {
             "{src}"
         );
     }
+}
+
+/// A new name that collides with an existing zero-parameter method whose return
+/// type differs from the component makes the implicit accessor invalid: refuse.
+/// An explicit accessor with the same return type as the component stays legal: rename.
+#[test]
+fn rename_record_component_rejects_incompatible_accessor() {
+    let fx = fixture("record Point(int $0x) {\n    String y() { return \"\"; }\n}\n");
+    let err = crate::rename::rename(&fx.db, position(&fx), "y")
+        .expect_err("conflict with an existing accessor");
+    assert!(err.contains("y"), "{err}");
+
+    let fx = fixture("record Point(int $0x) {\n    int y() { return 1; }\n}\n");
+    let change = crate::rename::rename(&fx.db, position(&fx), "y").unwrap();
+    let text = &apply_change(&fx, &change)[0].1;
+    assert!(text.contains("record Point(int y)"), "{text}");
+}
+
+/// Renaming a type parameter to a name already present in the same parameter list
+/// is refused; renaming to a free name still works.
+#[test]
+fn rename_type_param_rejects_duplicate_in_the_same_list() {
+    let fx = fixture("class C<T, $0U> { U field; }\n");
+    let err =
+        crate::rename::rename(&fx.db, position(&fx), "T").expect_err("duplicate type parameter");
+    assert!(err.contains("T"), "{err}");
+
+    let fx = fixture("class C<T, $0U> { U field; }\n");
+    let change = crate::rename::rename(&fx.db, position(&fx), "V").unwrap();
+    let text = &apply_change(&fx, &change)[0].1;
+    assert!(text.contains("class C<T, V>"), "{text}");
+    assert!(text.contains("V field;"), "{text}");
+}
+
+/// A duplicate inside a method's own type-parameter list is refused as well.
+#[test]
+fn rename_method_type_param_rejects_duplicate_in_the_same_list() {
+    let fx = fixture("class C {\n    <T, $0U> void f(U u) { System.out.println(u); }\n}\n");
+    let err =
+        crate::rename::rename(&fx.db, position(&fx), "T").expect_err("duplicate type parameter");
+    assert!(err.contains("T"), "{err}");
 }
 
 /// 构造器里局部类、匿名类的方法形参和新名字同名，但类体里没用到被改名的组件：是合法的遮蔽，
@@ -4611,24 +4677,21 @@ mod class_path_reads_in_queries {
         }
     }
 
-    fn check(resources: bool) {
+    fn check(resources: bool, source: &str, expect_reads: bool) {
         let kind = FileKind::Workspace {
             module: None,
             root: SourceRootKind::Main,
         };
         // 有 JDK（minicore）时才做语义诊断
-        let files: Vec<_> = [(
-            "/p/A.java".to_string(),
-            "package p;\nclass A {}\n".to_string(),
-        )]
-        .into_iter()
-        .chain(test_fixture::split_fixture(test_fixture::MINICORE))
-        .enumerate()
-        .map(|(i, (path, text))| {
-            let change = FileChange::at_path(&path, Arc::from(text.as_str()), kind);
-            (FileId(i as u32), Some(change))
-        })
-        .collect();
+        let files: Vec<_> = [("/p/A.java".to_string(), source.to_string())]
+            .into_iter()
+            .chain(test_fixture::split_fixture(test_fixture::MINICORE))
+            .enumerate()
+            .map(|(i, (path, text))| {
+                let change = FileChange::at_path(&path, Arc::from(text.as_str()), kind);
+                (FileId(i as u32), Some(change))
+            })
+            .collect();
         let config_id = FileId(files.len() as u32);
         let pending = Arc::new(Mutex::new(Vec::new()));
         let probe = || {
@@ -4650,7 +4713,7 @@ mod class_path_reads_in_queries {
             }])),
             ..Change::default()
         });
-        // 设置文件的诊断要读 jar 里的元数据，Java 文件的诊断要读模块声明
+        // 设置文件的诊断要读 jar 里的元数据，模块导入要读模块声明
         let file = if resources { config_id } else { FileId(0) };
         let analysis = host.analysis();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -4663,6 +4726,10 @@ mod class_path_reads_in_queries {
                 .unwrap()
         });
         let pending = pending.lock().unwrap();
+        if !expect_reads {
+            assert!(pending.is_empty(), "{pending:?}");
+            return;
+        }
         assert!(pending.len() >= 2, "{pending:?}");
         assert!(
             pending.iter().all(|p| *p == Some(rayon::Yield::Idle)),
@@ -4671,13 +4738,26 @@ mod class_path_reads_in_queries {
     }
 
     #[test]
+    fn plain_java_skips_binary_modules() {
+        check(
+            false,
+            "package p; import java.lang.String; class A { String s; }",
+            false,
+        );
+    }
+
+    #[test]
     fn modules() {
-        check(false);
+        check(
+            false,
+            "package p; import module java.base; class A {}",
+            true,
+        );
     }
 
     #[test]
     fn resources() {
-        check(true);
+        check(true, "package p; class A {}", true);
     }
 }
 
