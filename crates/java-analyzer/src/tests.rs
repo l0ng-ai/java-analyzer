@@ -1571,7 +1571,7 @@ fn class_bytes(name: &str) -> Vec<u8> {
 }
 
 /// 一份最小的 `module-info.class`，反编译后是 `module demo.mod { requires transitive java.base; ... }`。
-fn module_info_class_bytes() -> Vec<u8> {
+pub(crate) fn module_info_class_bytes() -> Vec<u8> {
     fn utf8(bytes: &mut Vec<u8>, text: &str) {
         bytes.push(1);
         bytes.extend((text.len() as u16).to_be_bytes());
@@ -1612,7 +1612,7 @@ fn module_info_class_bytes() -> Vec<u8> {
     bytes
 }
 
-fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
+pub(crate) fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
     use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut jar = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
@@ -1955,6 +1955,84 @@ fn class_files_map_to_source_files() {
             assert_eq!(path_of(&from_jmod), array_list);
         }
     }
+    client.shutdown();
+}
+
+#[test]
+fn module_info_prefers_sources_and_keeps_decompiled_false_after_reopen() {
+    let config =
+        "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/mod-1.jar\"]\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("src/app/Main.java", "package app;\nclass Main {}\n"),
+    ]);
+    let jar = project.path("lib/mod-1.jar");
+    write_jar(&jar, &[("module-info.class", module_info_class_bytes())]);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+
+    let path_of = |value: &Value| -> PathBuf {
+        let uri: Url = serde_json::from_value(value["uri"].clone()).expect("应该返回 uri");
+        uri.to_file_path().unwrap()
+    };
+    let class_file = |client: &mut Client| -> Value {
+        client.request_raw(
+            "java-analyzer/classFile",
+            json!({ "archive": jar, "entry": "module-info.class" }),
+        )
+    };
+    let origin_of = |client: &mut Client, path: &Path| -> Value {
+        client.request_raw(
+            "java-analyzer/sourceOrigin",
+            json!({ "uri": Url::from_file_path(path).unwrap() }),
+        )
+    };
+
+    // 没有源码包：反编译桩，decompiled=true
+    let stub = class_file(&mut client);
+    let stub_path = path_of(&stub);
+    assert!(stub_path.ends_with("module-info.java"), "{stub}");
+    assert_eq!(origin_of(&mut client, &stub_path)["decompiled"], true);
+
+    // 挂上源码包，里面有真正的 module-info.java
+    let real = "open module demo.mod {\n    requires transitive java.base;\n}\n";
+    let sources = project.path("lib/mod-1-sources.jar");
+    write_jar(&sources, &[("module-info.java", real.as_bytes().to_vec())]);
+    let attached = client.request_raw(
+        "java-analyzer/attachSources",
+        json!({ "archive": project.url("lib/mod-1.jar") }),
+    );
+    assert_eq!(attached["attached"], true, "{attached}");
+
+    // 重新打开：走 src 目录里的真源码，sourceOrigin 报 decompiled=false
+    let opened = class_file(&mut client);
+    let path = path_of(&opened);
+    assert!(path.to_string_lossy().contains("sources"), "{path:?}");
+    assert!(
+        !path.to_string_lossy().contains("stubs"),
+        "挂源码后不该再落到桩目录: {path:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), real);
+    let origin = origin_of(&mut client, &path);
+    assert_eq!(origin["decompiled"], false, "{origin}");
+    assert_eq!(origin["entry"], "module-info.java", "{origin}");
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("lib/mod-1-sources.jar")),
+        "{origin}"
+    );
+
+    // 再打开一次（模拟重启后重复物化）：origin 仍带 sources、仍 decompiled=false，
+    // 不会被 sources=None 覆盖回"没有可用源代码"
+    let reopened = class_file(&mut client);
+    assert_eq!(path_of(&reopened), path);
+    let origin_again = origin_of(&mut client, &path);
+    assert_eq!(origin_again["decompiled"], false, "{origin_again}");
+    assert_eq!(origin_again["archive"], origin["archive"], "{origin_again}");
+
     client.shutdown();
 }
 

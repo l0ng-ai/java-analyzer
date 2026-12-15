@@ -1740,10 +1740,14 @@ pub fn class_file(
     if let (Some(archive), Some(entry)) = (archive.as_deref(), params.entry.as_deref()) {
         let entry = entry.replace('\\', "/");
         if entry.rsplit('/').next() == Some("module-info.class") {
+            // 有源码包（Maven sources jar / JDK src.zip）时直接用里面的 module-info.java，
+            // 否则退回反编译桩；和普通类走同一套来源判定，重启后不会误报"没有源代码"。
+            let sources = snap.analysis.sources_of_container(archive)?;
             let path = snap.libraries.materialize_module_info(
                 archive,
                 &entry,
                 snap.config.user.decompiler.unwrap_or(true),
+                sources.as_deref(),
             )?;
             return path
                 .map(|path| {
