@@ -17,6 +17,7 @@ dirs.workspace = true
 ide.workspace = true
 lsp-server.workspace = true
 lsp-types.workspace = true
+jsp.workspace = true
 mimalloc.workspace = true
 notify.workspace = true
 project-model.workspace = true

@@ -9,11 +9,19 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+jsp = { path = "../crates/jsp" }
 syntax = { path = "../crates/syntax" }
 
 [[bin]]
 name = "parse"
 path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsp"
+path = "fuzz_targets/jsp.rs"
 test = false
 doc = false
 bench = false
