@@ -34,7 +34,7 @@ fn outermost(db: &dyn hir::Db, class: ClassId) -> SmolStr {
 /// 类在补全位置能不能访问（JLS 6.6.1）：它自己和它的每一层外层类都要能访问。
 /// 包私有的类只在同一个包里能用，私有的嵌套类只在同一个顶层类里能用，
 /// 受保护的嵌套类还可以在外层类的子类里用。
-fn class_accessible(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
+pub(crate) fn class_accessible(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
     let db = ctx.db;
     let package = ctx.package.get_or_init(|| file_package(ctx));
     let mut current = Some(class);
@@ -140,6 +140,9 @@ pub(crate) mod score {
     pub(crate) const TYPE_UNIMPORTED: i32 = 20;
 
     pub(crate) const EXPECTED_TYPE: i32 = 30;
+    /// 类型和期望类型完全一致（不靠拓宽、装箱或子类型），排在只是可赋值的候选前面（`long y = |` 里 `long` 先于 `int`）。
+    /// 比各类来源之间的差距都小，不会改变来源的顺序；比使用频率的加成（最多 6）大
+    pub(crate) const EXACT_TYPE: i32 = 8;
     /// 以已输入的前缀开头的候选要排在只是模糊匹配上的候选前面（`ret` → `return` 先于 `Deprecated`）
     pub(crate) const EXACT_PREFIX: i32 = 25;
     pub(crate) const DEPRECATED: i32 = -25;
@@ -288,7 +291,9 @@ impl Completions {
         if ty.is_unknown() || *expected == Ty::object(ctx.db) {
             return 0;
         }
-        if is_assignable(ctx.db, ty, expected) {
+        if ty == expected {
+            score::EXPECTED_TYPE + score::EXACT_TYPE
+        } else if is_assignable(ctx.db, ty, expected) {
             score::EXPECTED_TYPE
         } else {
             0

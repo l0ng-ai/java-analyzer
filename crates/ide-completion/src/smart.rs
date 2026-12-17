@@ -1,8 +1,14 @@
 //! 按期望类型给出的候选：`new` 之后期望类型的实现类、函数式接口位置的 lambda、
-//! 期望某个类时它自己的常量（枚举常量、`BigDecimal.ZERO`），以及声明的变量名。
+//! 期望某个类时它自己的常量（枚举常量、`BigDecimal.ZERO`）和静态工厂方法（`Duration.ofSeconds(…)`），
+//! 以及声明的变量名。
 
-use hir::{all_fields, class_data, is_assignable, lookup_class, ClassId, ClassKind, Ty};
-use ide_db::{imports::importable_name, imports::insert_import, SymbolKind};
+use hir::{
+    all_fields, class_data, is_assignable, lookup_class, method_sig, ClassId, ClassKind, MethodId,
+    Subst, Ty,
+};
+use ide_db::{
+    imports::importable_name, imports::insert_import, render::method_params, SymbolKind, TextEdit,
+};
 use smol_str::SmolStr;
 use syntax::SyntaxKind;
 
@@ -189,17 +195,37 @@ fn lambda_param_name(db: &dyn base_db::Db, ty: &Ty, taken: &[String]) -> String 
 }
 
 /// 期望类型是函数式接口：给出 lambda 片段 `(a, b) -> `。
+///
+/// 重载调用的实参位置没有唯一的期望类型：每个候选在这个位置的函数式接口形参各给一项。
 pub(crate) fn lambda_for_expected(acc: &mut Completions, ctx: &CompletionContext<'_>) {
-    let db = ctx.db;
     // lambda 要 Java 8
     if !ctx.prefix.is_empty() || !ctx.config.snippets || ctx.level_below(8) {
         return;
     }
-    let Some(expected) = &ctx.expected_ty else {
+    if ctx.overload_expected_tys.is_empty() {
+        if let Some(expected) = &ctx.expected_ty {
+            add_lambda(acc, ctx, expected, 0);
+        }
         return;
-    };
+    }
+    let mut rank = 0;
+    for expected in &ctx.overload_expected_tys {
+        if add_lambda(acc, ctx, expected, rank) {
+            rank += 1;
+        }
+    }
+}
+
+/// 给 `expected` 加一个 lambda 片段，不是函数式接口时返回 `false`。`rank` 越大排得越后。
+fn add_lambda(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    expected: &Ty,
+    rank: i32,
+) -> bool {
+    let db = ctx.db;
     let Some(method) = hir::functional_method(db, expected) else {
-        return;
+        return false;
     };
     let params = method.param_tys(db);
     // 已经在作用域里的名字不拿来当形参名
@@ -232,11 +258,13 @@ pub(crate) fn lambda_for_expected(acc: &mut Completions, ctx: &CompletionContext
         &label,
         &detail,
         &body,
-        score::LOCAL + score::EXPECTED_TYPE + 5,
+        score::LOCAL + score::EXPECTED_TYPE + 5 - rank,
     );
+    true
 }
 
-/// 期望类型是某个类时，它自己的静态常量：`TimeUnit.SECONDS`、`BigDecimal.ZERO`。
+/// 期望类型是某个类时，它自己的静态常量（`TimeUnit.SECONDS`、`BigDecimal.ZERO`）
+/// 和返回该类型的静态工厂方法（`Duration.ofSeconds(…)`、`List.of(…)`）。
 pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionContext<'_>) {
     let db = ctx.db;
     let Some(expected_ty) = &ctx.expected_ty else {
@@ -313,6 +341,8 @@ pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionConte
             deprecated: f.flags.is_deprecated(),
             score: score::MEMBER
                 + score::EXPECTED_TYPE
+                // 和普通候选一致：类型完全等于期望类型的常量，不输给同样精确的字段或局部变量
+                + if field.ty == *expected_ty { score::EXACT_TYPE } else { 0 }
                 + if is_enum { 5 } else { 0 }
                 + if f.flags.is_deprecated() {
                     score::DEPRECATED
@@ -329,6 +359,95 @@ pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionConte
         }
         acc.add(item);
         added += 1;
+    }
+    static_factories(acc, ctx, expected_ty, class, &qualifier, &import);
+}
+
+/// 期望类型自己声明的、返回值可赋给期望类型的公开静态方法。同名重载只给形参最少的一个，
+/// 泛型方法按擦除比较（`List<E> of(..)` 对 `List<String>`）。
+fn static_factories(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    expected_ty: &Ty,
+    class: ClassId,
+    qualifier: &str,
+    import: &Option<TextEdit>,
+) {
+    let db = ctx.db;
+    let Some(data) = class_data(db, class) else {
+        return;
+    };
+    let expected_erased = expected_ty.erasure(db);
+    let mut picked: Vec<usize> = Vec::new();
+    for (idx, m) in data.methods.iter().enumerate() {
+        if m.is_constructor
+            || !m.flags.is_static()
+            || !hir::is_accessible(db, m.flags, class, ctx.enclosing_class)
+            || !Completions::matches(ctx, &m.name)
+        {
+            continue;
+        }
+        let id = MethodId {
+            class,
+            idx: idx as u32,
+        };
+        let ret = method_sig(db, id).ret.clone();
+        if ret == Ty::Void || !is_assignable(db, &ret.erasure(db), &expected_erased) {
+            continue;
+        }
+        match picked
+            .iter_mut()
+            .find(|other| data.methods[**other].name == m.name)
+        {
+            Some(other) => {
+                if m.params.len() < data.methods[*other].params.len() {
+                    *other = idx;
+                }
+            }
+            None => picked.push(idx),
+        }
+    }
+    for idx in picked.into_iter().take(20) {
+        let m = &data.methods[idx];
+        let id = MethodId {
+            class,
+            idx: idx as u32,
+        };
+        let params = method_params(db, id, &Subst::empty());
+        let call = if ctx.followed_by_paren {
+            String::new()
+        } else if params.is_empty() || !ctx.config.snippets {
+            "()".to_owned()
+        } else {
+            "($0)".to_owned()
+        };
+        let mut item = crate::item::CompletionItem {
+            label: format!("{qualifier}.{}(…)", m.name),
+            kind: CompletionItemKind::Symbol(SymbolKind::Method),
+            label_detail: Some(format!("({})", params.join(", "))),
+            detail: Some(method_sig(db, id).ret.display(db)),
+            lookup: m.name.to_string(),
+            insert_text: format!("{qualifier}.{}{call}", m.name),
+            is_snippet: call == "($0)",
+            source_range: ctx.source_range,
+            additional_edits: import.clone().into_iter().collect(),
+            deprecated: m.flags.is_deprecated(),
+            // 排在同类型的常量后面
+            score: score::MEMBER + score::EXPECTED_TYPE - 5
+                + if m.flags.is_deprecated() {
+                    score::DEPRECATED
+                } else {
+                    0
+                },
+            resolve: Some(crate::item::CompletionResolve::Method {
+                class: class.key(db),
+                idx: idx as u32,
+            }),
+        };
+        if !ctx.prefix.is_empty() && m.name.starts_with(&ctx.prefix) {
+            item.score += score::EXACT_PREFIX;
+        }
+        acc.add(item);
     }
 }
 
