@@ -7,10 +7,11 @@ use hir::{
     LocalKind, MethodCandidate, Modifiers, Ty, TypeNs,
 };
 use ide_db::{
-    imports::{importable_name, insert_import},
-    symbol_index::{binary_class_index, source_type_index},
+    imports::{import_action, importable_name, insert_import, insert_static_import, ImportAction},
+    symbol_index::{binary_class_index, search_static_members, source_type_index},
     SymbolKind, TextEdit,
 };
+use rustc_hash::FxHashSet;
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
@@ -497,6 +498,101 @@ fn static_imports(acc: &mut Completions, ctx: &CompletionContext<'_>) {
     }
 }
 
+/// 未导入的类的静态成员至少要输入这么多个字符才会搜索：短前缀能命中成千上万个名字
+const UNIMPORTED_STATIC_MIN_PREFIX: usize = 3;
+/// 一次最多取多少个（类，成员名）
+const UNIMPORTED_STATIC_LIMIT: usize = 20;
+
+/// 这个文件是不是已经静态导入了 `class.name`（按名字或整个类）。
+fn statically_imported(ctx: &CompletionContext<'_>, class: ClassId, name: &str) -> bool {
+    item_tree(ctx.db, ctx.file)
+        .imports
+        .iter()
+        .filter(|import| import.is_static)
+        .any(|import| {
+            let (owner, member) = if import.is_on_demand {
+                (&import.segments[..], None)
+            } else {
+                match import.segments.split_last() {
+                    Some((member, owner)) => (owner, Some(member)),
+                    None => return false,
+                }
+            };
+            member.is_none_or(|member| member == name)
+                && resolve_qualified(ctx, owner) == Some(class)
+        })
+}
+
+/// 不带限定的 `toLi|`：工作区和常用类里没有 import 的静态成员。采纳时加 `import static`；
+/// 名字已经被作用域里的东西占了，或者 `autoImport` 关闭时，改成插入 `Collectors.toList()`。
+fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>) {
+    if !ctx.config.unimported_static_members
+        || ctx.prefix.chars().count() < UNIMPORTED_STATIC_MIN_PREFIX
+    {
+        return;
+    }
+    let db = ctx.db;
+    // 作用域里已经有的名字：再静态导入同名成员只会被它们遮住或冲突
+    let taken: FxHashSet<String> = acc.items.iter().map(|item| item.lookup.clone()).collect();
+    for hit in search_static_members(db, &ctx.prefix, UNIMPORTED_STATIC_LIMIT) {
+        // 库里的类在索引里只记主副本：换成这个文件看得到的那一份
+        let Some(class) = hir::lookup_class_from(db, Some(ctx.file), &hit.class.binary_name(db))
+        else {
+            continue;
+        };
+        if !hir::is_preferred_from(db, ctx.file, class)
+            || !class_accessible(ctx, class)
+            || statically_imported(ctx, class, &hit.name)
+        {
+            continue;
+        }
+        let (Some(owner), Some(data)) = (importable_name(db, class), class_data(db, class)) else {
+            continue;
+        };
+        // 插入形式：静态导入，或者带限定符的写法（限定符本身没 import 时一并补上）
+        let (qualifier, edit) = if ctx.config.auto_import && !taken.contains(hit.name.as_str()) {
+            let member = format!("{owner}.{}", hit.name);
+            (None, Some(insert_static_import(db, ctx.file, &member)))
+        } else {
+            match import_action(db, ctx.file, &ctx.scope, class) {
+                ImportAction::None => (Some(data.name.to_string()), None),
+                ImportAction::Add(edit) if ctx.config.auto_import => {
+                    (Some(data.name.to_string()), Some(edit))
+                }
+                _ => (Some(owner.clone()), None),
+            }
+        };
+        let start = acc.items.len();
+        let ty = Ty::class(class);
+        if let Some(field) = lookup_field(db, &ty, &hit.name) {
+            let flags = field_flags(ctx, &field);
+            if field.id.class == class && flags.is_static() && visible(ctx, flags, class) {
+                acc.add_field(ctx, &field, score::TYPE_UNIMPORTED);
+            }
+        }
+        for method in lookup_methods(db, &ty, &hit.name) {
+            let flags = method_flags(ctx, &method);
+            if method.id.class == class && flags.is_static() && visible(ctx, flags, class) {
+                acc.add_method(ctx, &method, score::TYPE_UNIMPORTED, false);
+            }
+        }
+        // 索引里的打分反映名字的匹配质量，折算进相关度
+        let bonus = (hit.score / 8).clamp(0, 10);
+        for item in &mut acc.items[start..] {
+            item.score += bonus;
+            let owner_detail = format!("({owner})");
+            item.label_detail = Some(match item.label_detail.take() {
+                Some(detail) => format!("{detail} {owner_detail}"),
+                None => format!(" {owner_detail}"),
+            });
+            if let Some(qualifier) = &qualifier {
+                item.insert_text = format!("{qualifier}.{}", item.insert_text);
+            }
+            item.additional_edits.extend(edit.clone());
+        }
+    }
+}
+
 /// `java.lang` 里最常用的类型：文件里还没用过时也排在关键字前面。
 const COMMON_LANG_TYPES: &[&str] = &[
     "String",
@@ -952,6 +1048,7 @@ pub(crate) fn complete_expr(
     }
 
     static_imports(acc, ctx);
+    unimported_static_members(acc, ctx);
     types_in_scope(acc, ctx, TypeLocation::Other);
 }
 
