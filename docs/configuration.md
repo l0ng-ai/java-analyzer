@@ -18,6 +18,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | `completion.autoImport` | `true` | Add an import when completing an unimported type. With this disabled, completion inserts the fully qualified type name. |
 | `completion.unimportedTypes` | `true` | Include unimported types in completion. |
 | `completion.postfix` | `true` | Offer postfix templates such as `.var`, `.if`, `.for` and `.nn`. |
+| `completion.chainLimit` | `10` | Maximum number of chained suggestions such as `customer().name()` when the expected type is known. Two members deep, ranked below the direct members. With an empty prefix at most 5 are shown. `0` disables them. |
 | `completion.limit` | `400` | Maximum number of items per completion response, with a minimum of one. |
 | `codeLens.references` | `true` | Show reference counts above declarations. |
 | `codeLens.implementations` | `true` | Show implementation counts above types and methods. |

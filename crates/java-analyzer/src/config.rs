@@ -101,6 +101,7 @@ pub struct CompletionUserConfig {
     pub auto_import: bool,
     pub unimported_types: bool,
     pub postfix: bool,
+    pub chain_limit: usize,
     pub limit: usize,
 }
 
@@ -111,6 +112,7 @@ impl Default for CompletionUserConfig {
             auto_import: defaults.auto_import,
             unimported_types: defaults.unimported_types,
             postfix: defaults.postfix,
+            chain_limit: defaults.chain_limit,
             limit: defaults.limit,
         }
     }
@@ -396,6 +398,7 @@ impl Config {
             auto_import: self.user.completion.auto_import,
             unimported_types: self.user.completion.unimported_types,
             postfix: self.user.completion.postfix,
+            chain_limit: self.user.completion.chain_limit,
             limit: self.user.completion.limit.max(1),
             ..defaults
         }

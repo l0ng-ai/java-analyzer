@@ -3,6 +3,7 @@
 //! 入口是 [`completions`]：先由 [`context::CompletionContext`] 判断光标所处的语法位置，
 //! 再按位置调用对应的候选来源，最后按相关度排序并截断。
 
+mod chain;
 mod completions;
 mod config_file;
 mod context;
@@ -37,6 +38,8 @@ pub struct CompletionConfig {
     pub unimported_types: bool,
     pub unimported_limit: usize,
     pub postfix: bool,
+    /// 期望类型已知时，`a().b()` 这样的链式候选最多给多少条（0 关闭）
+    pub chain_limit: usize,
     /// 一次最多返回多少条
     pub limit: usize,
 }
@@ -49,6 +52,7 @@ impl Default for CompletionConfig {
             unimported_types: true,
             unimported_limit: 60,
             postfix: true,
+            chain_limit: 10,
             limit: 400,
         }
     }

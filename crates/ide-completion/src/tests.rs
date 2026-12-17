@@ -1809,3 +1809,180 @@ class Main {
     );
     assert_eq!(lambda_details(&items), vec![("() -> {}", "Runnable")]);
 }
+
+const CHAIN_MODEL: &str = r#"
+class Address {
+    String street() { return ""; }
+    String zip;
+}
+class Customer {
+    Address address() { return null; }
+    String name() { return ""; }
+    String nick;
+    Customer parent() { return null; }
+    private String secret() { return ""; }
+}
+record Person(String name, Address home) {}
+class Order {
+    Customer customer() { return null; }
+    Customer owner;
+    Person person() { return null; }
+    int count() { return 0; }
+}
+"#;
+
+fn complete_chain(body: &str) -> Vec<CompletionItem> {
+    complete(&format!(
+        "{CHAIN_MODEL}class Main {{\n    void f(Order order) {{\n        {body}\n    }}\n}}\n"
+    ))
+}
+
+fn complete_chain_with(body: &str, chain_limit: usize) -> Vec<CompletionItem> {
+    let fx = fixture(&format!(
+        "{CHAIN_MODEL}class Main {{\n    void f(Order order) {{\n        {body}\n    }}\n}}\n"
+    ));
+    let (file, _, offset) = fx.position();
+    let config = CompletionConfig {
+        chain_limit,
+        ..CompletionConfig::default()
+    };
+    completions(&fx.db, file, offset, &config).items
+}
+
+/// 期望 `String` 时，两跳内到达 `String` 的方法链和字段链都给，整条链作为插入文本。
+#[test]
+fn chain_through_methods_and_fields() {
+    let items = complete_chain("String s = order.$0;");
+    let name = find(&items, "customer().name()");
+    assert_eq!(name.insert_text, "customer().name()");
+    assert_eq!(name.detail.as_deref(), Some("String"));
+    assert!(!name.is_snippet);
+    find(&items, "customer().nick");
+    find(&items, "owner.name()");
+    find(&items, "owner.nick");
+}
+
+#[test]
+fn chain_through_record_accessors() {
+    let items = complete_chain("String s = order.$0;");
+    find(&items, "person().name()");
+}
+
+/// 方法不限于 `getX()`，`Object` 的方法不算。
+#[test]
+fn chain_skips_object_noise() {
+    let items = complete_chain("String s = order.$0;");
+    let chains: Vec<&str> = labels(&items)
+        .into_iter()
+        .filter(|l| l.contains(").") || l.contains("owner."))
+        .collect();
+    for noise in ["toString", "getClass", "hashCode", "clone"] {
+        assert!(
+            chains.iter().all(|l| !l.contains(noise)),
+            "{noise}: {chains:?}"
+        );
+    }
+}
+
+/// 三跳不给：`customer().address().street()`。
+#[test]
+fn chain_stops_at_two_hops() {
+    let items = complete_chain("String s = order.$0;");
+    let names = labels(&items);
+    assert!(
+        !names.contains(&"customer().address().street()"),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().all(|l| l.matches('.').count() <= 1),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn chain_needs_an_expected_type() {
+    let items = complete_chain("var s = order.$0;");
+    assert!(
+        labels(&items)
+            .iter()
+            .all(|l| !l.contains(").") && !l.contains("owner.")),
+        "{:?}",
+        labels(&items)
+    );
+    let items = complete_chain("Object o = order.$0;");
+    assert!(labels(&items).iter().all(|l| !l.contains(").")));
+}
+
+/// 前缀为空时最多 5 条。
+#[test]
+fn chain_with_an_empty_prefix_is_capped() {
+    let items = complete_chain("String s = order.$0;");
+    let chains = items.iter().filter(|i| i.label.contains('.')).count();
+    assert_eq!(chains, 5, "{:?}", labels(&items));
+    let items = complete_chain_with("String s = order.$0;", 3);
+    assert_eq!(items.iter().filter(|i| i.label.contains('.')).count(), 3);
+}
+
+/// 有前缀时用 `chainLimit`，前缀作用在第一段上。
+#[test]
+fn chain_prefix_applies_to_the_first_segment() {
+    let items = complete_chain("String s = order.cus$0;");
+    let chains: Vec<&str> = labels(&items)
+        .into_iter()
+        .filter(|l| l.contains('.'))
+        .collect();
+    assert_eq!(
+        chains,
+        vec!["customer().nick", "customer().name()"],
+        "{chains:?}"
+    );
+    let items = complete_chain_with("String s = order.ow$0;", 1);
+    assert_eq!(items.iter().filter(|i| i.label.contains('.')).count(), 1);
+}
+
+/// 链式候选排在所有直接成员后面。
+#[test]
+fn chain_ranks_below_direct_members() {
+    let items = complete_chain("String s = order.$0;");
+    let last_direct = items
+        .iter()
+        .filter(|i| matches!(i.kind, CompletionItemKind::Symbol(_)) && !i.label.contains('.'))
+        .map(|i| i.score)
+        .min()
+        .unwrap();
+    for chain in items.iter().filter(|i| i.label.contains('.')) {
+        assert!(
+            chain.score < last_direct,
+            "{}: {}",
+            chain.label,
+            chain.score
+        );
+    }
+}
+
+#[test]
+fn chain_limit_zero_turns_it_off() {
+    let items = complete_chain_with("String s = order.$0;", 0);
+    assert!(labels(&items).iter().all(|l| !l.contains('.')));
+}
+
+#[test]
+fn chain_skips_inaccessible_members() {
+    let items = complete_chain("String s = order.$0;");
+    let names = labels(&items);
+    assert!(names.iter().all(|l| !l.contains("secret")), "{names:?}");
+}
+
+/// 往回走到接收者自己的类型不给（`parent().parent()` 那样的环）。
+#[test]
+fn chain_does_not_walk_back_to_the_receiver_type() {
+    let items = complete(&format!(
+        "{CHAIN_MODEL}class Main {{\n    void f(Customer c) {{\n        String s = c.$0;\n    }}\n}}\n"
+    ));
+    let names = labels(&items);
+    assert!(
+        names.iter().all(|l| !l.starts_with("parent().")),
+        "{names:?}"
+    );
+    find(&items, "address().street()");
+}
