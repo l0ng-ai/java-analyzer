@@ -1071,11 +1071,15 @@ pub(crate) fn complete_expr(
         .map(|n| n.syntax().text_range())
         .filter(|name| name.end() <= ctx.offset);
     let locals = visible_locals(ctx);
+    let chains = crate::chain::applies_in_expr(ctx);
     for local in &locals {
         if Some(local.decl_range) == declaring {
             continue;
         }
         acc.add_local(ctx, local);
+        if chains {
+            crate::chain::add_local_root(acc, ctx, local);
+        }
     }
     // 推断里没有的 lambda 形参（lambda 写到一半，原树里解析不出来）
     for name in &ctx.lambda_params {

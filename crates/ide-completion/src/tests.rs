@@ -1,5 +1,7 @@
 use test_fixture::{fixture, fixture_with_level};
 
+use ide_db::SymbolKind;
+
 use crate::{completions, CompletionConfig, CompletionItem, CompletionItemKind};
 
 fn complete(text: &str) -> Vec<CompletionItem> {
@@ -2831,4 +2833,289 @@ fn chain_walk_is_bounded_and_shared_types_are_kept() {
         chains.contains(&"a().label()") && chains.contains(&"b().label()"),
         "{chains:?}"
     );
+}
+
+/// 表达式位置上的链：起点是作用域里的变量，`pending` / `shared` 是 `Main` 的实例字段和静态字段。
+fn complete_expr_chain_with(
+    members: &str,
+    params: &str,
+    body: &str,
+    config: &CompletionConfig,
+) -> crate::CompletionList {
+    completion_list(
+        &format!(
+            "{CHAIN_MODEL}class Main {{\n    Order pending;\n    static Order shared;\n    {members}\n    void f({params}) {{\n        Customer cust = null;\n        {body}\n    }}\n}}\n"
+        ),
+        config,
+    )
+}
+
+fn complete_expr_chain(body: &str) -> Vec<CompletionItem> {
+    complete_expr_chain_with(
+        "void take(String s) {}",
+        "Order order",
+        body,
+        &CompletionConfig::default(),
+    )
+    .items
+}
+
+/// 期望 `String` 时，形参、局部变量、字段都是链的起点，第一段是变量名，整条链作为插入文本。
+#[test]
+fn expr_chain_from_parameter_local_and_field() {
+    let items = complete_expr_chain("String s = ord$0;");
+    let chain = find(&items, "order.customer().name()");
+    assert_eq!(chain.insert_text, "order.customer().name()");
+    assert_eq!(chain.detail.as_deref(), Some("String"));
+    assert!(!chain.is_snippet);
+    find(&items, "order.owner.nick");
+
+    let items = complete_expr_chain("String s = cu$0;");
+    find(&items, "cust.address().street()");
+    find(&items, "cust.address().zip");
+
+    let items = complete_expr_chain("String s = pen$0;");
+    find(&items, "pending.customer().name()");
+    find(&items, "pending.owner.nick");
+}
+
+/// 变量到期望类型只差一跳时，这一跳本身就是一条链。
+#[test]
+fn expr_chain_offers_a_single_hop() {
+    let items = complete_expr_chain("String s = cu$0;");
+    assert_eq!(
+        find(&items, "cust.name()").detail.as_deref(),
+        Some("String")
+    );
+    find(&items, "cust.nick");
+    let items = complete_expr_chain("Customer c = ord$0;");
+    find(&items, "order.customer()");
+    find(&items, "order.owner");
+}
+
+#[test]
+fn expr_chain_through_record_accessors() {
+    let items = complete_expr_chain_with(
+        "",
+        "Order order, Person person",
+        "String s = p$0;",
+        &CompletionConfig::default(),
+    )
+    .items;
+    find(&items, "person.name()");
+    find(&items, "person.home().street()");
+    find(&items, "pending.person().name()");
+}
+
+#[test]
+fn expr_chain_from_a_static_field_in_a_static_method() {
+    let items = complete_expr_chain_with(
+        "static void g() { String s = $0; }",
+        "Order order",
+        "",
+        &CompletionConfig::default(),
+    )
+    .items;
+    let names = labels(&items);
+    assert!(names.contains(&"shared.customer().name()"), "{names:?}");
+    assert!(
+        names.iter().all(|l| !l.starts_with("pending.")),
+        "{names:?}"
+    );
+}
+
+/// 局部变量遮蔽同名字段：链只从局部变量出发，字段那一份不重复。
+#[test]
+fn expr_chain_respects_shadowing() {
+    let items = complete_expr_chain_with(
+        "",
+        "Customer pending",
+        "String s = pen$0;",
+        &CompletionConfig::default(),
+    )
+    .items;
+    let names = labels(&items);
+    assert!(names.contains(&"pending.name()"), "{names:?}");
+    assert!(
+        names.iter().all(|l| !l.starts_with("pending.customer()")),
+        "{names:?}"
+    );
+}
+
+/// 前缀作用在第一段（变量名）上，后面的成员名不参与匹配。
+#[test]
+fn expr_chain_prefix_applies_to_the_variable_name() {
+    let items = complete_expr_chain("String s = nam$0;");
+    assert!(chain_labels(&items).is_empty(), "{:?}", labels(&items));
+    let items = complete_expr_chain("String s = ord$0;");
+    assert!(chain_labels(&items).iter().all(|l| l.starts_with("order.")));
+}
+
+/// 链排在所有直接候选（局部变量、成员、常量、工厂方法）后面。
+#[test]
+fn expr_chain_ranks_below_direct_candidates() {
+    for body in ["String s = $0;", "String s = o$0;", "String s = c$0;"] {
+        let items = complete_expr_chain(body);
+        let chains: Vec<&CompletionItem> = items.iter().filter(|i| i.label.contains('.')).collect();
+        assert!(!chains.is_empty(), "{body}: {:?}", labels(&items));
+        let last_direct = items
+            .iter()
+            .filter(|i| {
+                !i.label.contains('.')
+                    && matches!(
+                        i.kind,
+                        CompletionItemKind::Symbol(
+                            SymbolKind::Local
+                                | SymbolKind::Param
+                                | SymbolKind::Field
+                                | SymbolKind::EnumConstant
+                                | SymbolKind::Method
+                        )
+                    )
+            })
+            .map(|i| i.score)
+            .min()
+            .unwrap();
+        for chain in chains {
+            assert!(
+                chain.score < last_direct,
+                "{body}: {} {}",
+                chain.label,
+                chain.score
+            );
+        }
+    }
+}
+
+/// 一跳的链排在两跳的前面。
+#[test]
+fn expr_chain_prefers_fewer_hops() {
+    let items = complete_expr_chain("String s = cu$0;");
+    let pos = |label: &str| items.iter().position(|i| i.label == label).unwrap();
+    assert!(pos("cust.name()") < pos("cust.address().street()"));
+}
+
+/// 前缀为空时最多 5 条，列表标记为不完整，前缀变长后客户端会重新请求。
+#[test]
+fn expr_chain_with_an_empty_prefix_is_capped() {
+    let list = complete_expr_chain_with(
+        "",
+        "Order order",
+        "String s = $0;",
+        &CompletionConfig::default(),
+    );
+    let chains = list.items.iter().filter(|i| i.label.contains('.')).count();
+    assert_eq!(chains, 5, "{:?}", labels(&list.items));
+    assert!(list.is_incomplete);
+    let narrow = CompletionConfig {
+        chain_limit: 3,
+        ..CompletionConfig::default()
+    };
+    let list = complete_expr_chain_with("", "Order order", "String s = $0;", &narrow);
+    assert_eq!(
+        list.items.iter().filter(|i| i.label.contains('.')).count(),
+        3
+    );
+    // 有前缀时用 `chainLimit`
+    let list = complete_expr_chain_with("", "Order order", "String s = ord$0;", &narrow);
+    assert_eq!(
+        list.items.iter().filter(|i| i.label.contains('.')).count(),
+        3
+    );
+}
+
+#[test]
+fn expr_chain_limit_zero_turns_it_off() {
+    let off = CompletionConfig {
+        chain_limit: 0,
+        ..CompletionConfig::default()
+    };
+    for body in ["String s = ord$0;", "String s = $0;"] {
+        let list = complete_expr_chain_with("", "Order order", body, &off);
+        assert!(chain_labels(&list.items).is_empty(), "{body}");
+    }
+}
+
+/// 期望类型不知道、是 `Object` 或类型变量时不给链。
+#[test]
+fn expr_chain_needs_a_meaningful_expected_type() {
+    for body in ["var s = ord$0;", "Object o = ord$0;", "ord$0;"] {
+        let items = complete_expr_chain(body);
+        assert!(
+            chain_labels(&items).is_empty(),
+            "{body}: {:?}",
+            labels(&items)
+        );
+    }
+    let items = complete_expr_chain_with(
+        "<T> void g(Order order) { T t = ord$0; }",
+        "Order order",
+        "",
+        &CompletionConfig::default(),
+    )
+    .items;
+    assert!(chain_labels(&items).is_empty(), "{:?}", labels(&items));
+}
+
+#[test]
+fn expr_chain_skips_noise_and_inaccessible_members() {
+    let items = complete_expr_chain("String s = $0;");
+    for label in chain_labels(&items) {
+        for noise in ["toString", "getClass", "hashCode", "clone", "secret"] {
+            assert!(!label.contains(noise), "{label}");
+        }
+    }
+    let items = complete_expr_chain("String s = cu$0;");
+    let names = labels(&items);
+    assert!(names.iter().all(|l| !l.contains("secret")), "{names:?}");
+    assert!(names.iter().all(|l| !l.contains("toString")), "{names:?}");
+}
+
+/// 两跳为止：`order.customer().address().street()` 不给；变量自己已经是目标类型时也不从它出发。
+#[test]
+fn expr_chain_stops_at_two_hops_and_skips_matching_variables() {
+    let items = complete_expr_chain("String s = $0;");
+    assert!(
+        chain_labels(&items)
+            .iter()
+            .all(|l| l.matches('.').count() <= 2),
+        "{:?}",
+        labels(&items)
+    );
+    let items = complete_expr_chain_with(
+        "",
+        "Order order, String name",
+        "String s = na$0;",
+        &CompletionConfig::default(),
+    )
+    .items;
+    assert!(chain_labels(&items).is_empty(), "{:?}", labels(&items));
+}
+
+/// 实参位置和 return 语句。
+#[test]
+fn expr_chain_in_argument_and_return_positions() {
+    let items = complete_expr_chain("take(ord$0);");
+    find(&items, "order.customer().name()");
+    let items = complete_expr_chain_with(
+        "String g(Order order) { return ord$0; }",
+        "Order order",
+        "",
+        &CompletionConfig::default(),
+    )
+    .items;
+    find(&items, "order.customer().name()");
+}
+
+/// 光标后面已经有内容时是在改写现有表达式，不给链。
+#[test]
+fn expr_chain_is_not_offered_before_existing_text() {
+    for rest in [".x", "()", "[0]"] {
+        let items = complete_expr_chain(&format!("String s = ord$0{rest};"));
+        assert!(
+            chain_labels(&items).is_empty(),
+            "{rest}: {:?}",
+            labels(&items)
+        );
+    }
 }

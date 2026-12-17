@@ -255,6 +255,8 @@ pub(crate) struct Completions {
     seen_classes: FxHashSet<ClassId>,
     /// 链式候选被截断：前缀变长后会有别的链冒出来，客户端要重新请求
     pub(crate) chains_capped: bool,
+    /// 表达式位置上收集的局部变量，`chain_expr` 以它们为链的起点
+    pub(crate) chain_roots: Vec<crate::chain::Root>,
 }
 
 impl Completions {
