@@ -502,6 +502,8 @@ fn static_imports(acc: &mut Completions, ctx: &CompletionContext<'_>) {
 const UNIMPORTED_STATIC_MIN_PREFIX: usize = 3;
 /// 一次最多取多少个（类，成员名）
 const UNIMPORTED_STATIC_LIMIT: usize = 20;
+/// 重载多的名字（`assertThat` 有几十个）会让候选数和渲染开销成倍增加：加到这么多条就不再处理后面的名字
+const UNIMPORTED_STATIC_ITEM_LIMIT: usize = 40;
 
 /// 这个文件是不是已经静态导入了 `class.name`（按名字或整个类）。
 fn statically_imported(ctx: &CompletionContext<'_>, class: ClassId, name: &str) -> bool {
@@ -534,7 +536,11 @@ fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>)
     let db = ctx.db;
     // 作用域里已经有的名字：再静态导入同名成员只会被它们遮住或冲突
     let taken: FxHashSet<String> = acc.items.iter().map(|item| item.lookup.clone()).collect();
+    let first_item = acc.items.len();
     for hit in search_static_members(db, &ctx.prefix, UNIMPORTED_STATIC_LIMIT) {
+        if acc.items.len() - first_item >= UNIMPORTED_STATIC_ITEM_LIMIT {
+            break;
+        }
         // 库里的类在索引里只记主副本：换成这个文件看得到的那一份
         let Some(class) = hir::lookup_class_from(db, Some(ctx.file), &hit.class.binary_name(db))
         else {

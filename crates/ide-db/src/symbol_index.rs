@@ -651,18 +651,15 @@ impl std::fmt::Debug for LibraryStaticMembers {
     }
 }
 
+/// 要收录静态成员的库类：工作区文件 import 过的类（含 `import static` 的所属类）加上常用类，
+/// 不含工作区自己的类。只依赖各文件的 import，结果是排好序的类集合：改的不是 import 时它不变，
+/// 下游的索引也就不会重建。
 #[salsa::tracked]
-fn library_static_members(db: &dyn Db) -> Arc<LibraryStaticMembers> {
-    let mut classes: Vec<ClassId> = Vec::new();
-    let mut seen = rustc_hash::FxHashSet::default();
-    let mut add = |class: Option<ClassId>| {
-        if let Some(class) = class.filter(|&class| seen.insert(class)) {
-            classes.push(class);
-        }
-    };
+fn static_member_library_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
     let workspace_files = workspace_source_files(db);
     let workspace_set: rustc_hash::FxHashSet<SourceFile> =
         workspace_files.iter().copied().collect();
+    let mut classes: rustc_hash::FxHashSet<ClassId> = rustc_hash::FxHashSet::default();
     for file in workspace_files.iter() {
         for import in &item_tree(db, *file).imports {
             let segments = match (import.is_static, import.is_on_demand) {
@@ -673,30 +670,51 @@ fn library_static_members(db: &dyn Db) -> Arc<LibraryStaticMembers> {
                 },
                 _ => &import.segments[..],
             };
-            add(hir::resolve_qualified_class(db, segments));
+            classes.extend(hir::resolve_qualified_class(db, segments));
         }
     }
-    for name in WELL_KNOWN_STATIC_HOLDERS {
-        add(hir::lookup_class(db, name));
-    }
-
-    let mut items: Vec<(SmolStr, ClassId)> = Vec::new();
-    for class in classes {
+    classes.extend(
+        WELL_KNOWN_STATIC_HOLDERS
+            .iter()
+            .filter_map(|name| hir::lookup_class(db, name)),
+    );
+    let mut classes: Vec<ClassId> = classes
+        .into_iter()
         // 工作区自己的类由源码索引负责
-        if hir::class_source_file(db, class).is_some_and(|file| workspace_set.contains(&file)) {
-            continue;
-        }
-        let Some(data) = hir::class_data(db, class) else {
-            continue;
-        };
-        if data.flags.visibility() != hir::Visibility::Public {
-            continue;
-        }
-        items.extend(
+        .filter(|&class| {
+            !hir::class_source_file(db, class).is_some_and(|file| workspace_set.contains(&file))
+        })
+        .collect();
+    classes.sort_unstable();
+    Arc::new(classes)
+}
+
+/// 一个库类的可静态导入成员名。按类缓存：多一条 import 只多读一个类。
+#[salsa::tracked]
+fn library_class_static_names(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    class: ClassId,
+) -> Arc<Vec<SmolStr>> {
+    let names = hir::class_data(db, class)
+        .filter(|data| data.flags.visibility() == hir::Visibility::Public)
+        .map(|data| {
             static_member_names(&data)
                 .into_iter()
-                .map(|(name, _)| (name, class)),
-        );
+                .map(|(name, _)| name)
+                .collect()
+        })
+        .unwrap_or_default();
+    Arc::new(names)
+}
+
+#[salsa::tracked]
+fn library_static_members(db: &dyn Db) -> Arc<LibraryStaticMembers> {
+    let ws = workspace(db);
+    let mut items: Vec<(SmolStr, ClassId)> = Vec::new();
+    for &class in static_member_library_classes(db).iter() {
+        let names = library_class_static_names(db, ws, class);
+        items.extend(names.iter().map(|name| (name.clone(), class)));
     }
     Arc::new(LibraryStaticMembers {
         index: NameIndex::build(items),

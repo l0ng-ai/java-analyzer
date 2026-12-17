@@ -2231,3 +2231,33 @@ class Main {
     // 包私有的类在别的包里用不了
     assert!(!labels(&items).contains(&"sharedNameHidden"));
 }
+
+/// Names with many overloads (`assertThat`) cannot flood the list: past the item limit the
+/// remaining names are skipped.
+#[test]
+fn unimported_static_members_stop_at_the_item_limit() {
+    let mut text = String::from("//- /lib/Bulk.java\npackage lib;\n\npublic class Bulk {\n");
+    for name in ["bulkOne", "bulkTwo", "bulkThree"] {
+        for params in 0..30 {
+            let list: Vec<String> = (0..params).map(|i| format!("int a{i}")).collect();
+            text.push_str(&format!(
+                "    public static int {name}({}) {{ return 1; }}\n",
+                list.join(", ")
+            ));
+        }
+    }
+    text.push_str("}\n//- /app/Main.java\npackage app;\n\nclass Main {\n    int f() {\n        return bulk$0\n    }\n}\n");
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    let offered = items
+        .iter()
+        .filter(|i| {
+            i.additional_edits
+                .iter()
+                .any(|e| e.new_text.contains("import static"))
+        })
+        .count();
+    assert_eq!(
+        offered, 60,
+        "two names of 30 overloads, the third is skipped"
+    );
+}
