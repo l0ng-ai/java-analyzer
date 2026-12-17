@@ -106,6 +106,7 @@ pub fn completions(
                 receiver_path.as_deref(),
                 *method_ref,
             );
+            prefix_dependent |= acc.chains_capped;
             if !method_ref {
                 extras::postfix_templates(
                     &mut acc,

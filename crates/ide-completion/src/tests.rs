@@ -1986,3 +1986,219 @@ fn chain_does_not_walk_back_to_the_receiver_type() {
     );
     find(&items, "address().street()");
 }
+
+const CHAIN_MODEL_2: &str = r#"
+interface Named { String LABEL = ""; }
+class Box<T> {
+    T value;
+    T get() { return null; }
+}
+class Base {
+    Customer customer() { return null; }
+}
+class Customer implements Named {
+    static String KIND = "";
+    String name() { return ""; }
+    @Deprecated String old() { return ""; }
+    int age() { return 0; }
+    Customer parent() { return null; }
+}
+class Order extends Base {
+    Box<String> label() { return null; }
+    Box<Customer> boxed() { return null; }
+}
+"#;
+
+fn complete_chain_2(receiver: &str, body: &str) -> Vec<CompletionItem> {
+    complete(&format!(
+        "{CHAIN_MODEL_2}class Main {{\n    void f({receiver}) {{\n        {body}\n    }}\n}}\n"
+    ))
+}
+
+fn chain_labels(items: &[CompletionItem]) -> Vec<&str> {
+    labels(items)
+        .into_iter()
+        .filter(|l| l.contains('.'))
+        .collect()
+}
+
+fn completion_list(text: &str, config: &CompletionConfig) -> crate::CompletionList {
+    let fx = fixture(text);
+    let (file, _, offset) = fx.position();
+    completions(&fx.db, file, offset, config)
+}
+
+/// 链被截断（前缀为空时最多 5 条）时客户端要在前缀变长后重新请求，否则后面才匹配的链出不来。
+#[test]
+fn chain_truncation_makes_the_list_incomplete() {
+    let text = format!(
+        "{CHAIN_MODEL}class Main {{\n    void f(Order order) {{\n        String s = order.$0;\n    }}\n}}\n"
+    );
+    let narrow = CompletionConfig {
+        chain_limit: 3,
+        ..CompletionConfig::default()
+    };
+    assert!(completion_list(&text, &narrow).is_incomplete);
+    // 模型里正好 5 条，前缀为空的上限也是 5：没有被截掉的
+    assert!(!completion_list(&text, &CompletionConfig::default()).is_incomplete);
+    // 关掉链式候选后，成员访问的列表不依赖前缀
+    let off = CompletionConfig {
+        chain_limit: 0,
+        ..CompletionConfig::default()
+    };
+    assert!(!completion_list(&text, &off).is_incomplete);
+    // 没有被截断时也不用重新请求
+    let text = text.replace("order.$0", "order.cus$0");
+    let wide = CompletionConfig {
+        chain_limit: 100,
+        ..CompletionConfig::default()
+    };
+    assert!(!completion_list(&text, &wide).is_incomplete);
+}
+
+/// 光标后面已经有内容时是在改写现有表达式，不给链。
+#[test]
+fn chain_is_not_offered_before_existing_text() {
+    for rest in [".x", "()", "[0]", " = null"] {
+        let items = complete_chain(&format!("String s = order.$0{rest};"));
+        assert!(
+            chain_labels(&items).is_empty(),
+            "{rest}: {:?}",
+            labels(&items)
+        );
+    }
+}
+
+/// 类型实参代入：`Box<String>.get()` 是 `String`，`Box<Customer>.get()` 不是。
+#[test]
+fn chain_substitutes_type_arguments() {
+    let items = complete_chain_2("Order order", "String s = order.$0;");
+    let chains = chain_labels(&items);
+    assert!(chains.contains(&"label().get()"), "{chains:?}");
+    assert!(chains.contains(&"label().value"), "{chains:?}");
+    assert!(!chains.contains(&"boxed().get()"), "{chains:?}");
+    // `Box<Customer>` 经 `get()` 才是 `Customer`：期望 `Customer` 时它是直接的一跳
+    let items = complete_chain_2("Order order", "Customer c = order.$0;");
+    assert!(chain_labels(&items).contains(&"boxed().get()"));
+}
+
+/// 期望基本类型：`String` 作为中间类型，装箱和拓宽都算可赋值。
+#[test]
+fn chain_for_primitive_expected_types() {
+    let items = complete_chain_2("Customer c", "int n = c.$0;");
+    assert!(chain_labels(&items).contains(&"name().length()"));
+    let items = complete_chain_2("Customer c", "boolean b = c.$0;");
+    assert!(chain_labels(&items).contains(&"name().isEmpty()"));
+    // `int` 拓宽成 `long`，装箱成 `Integer`；`int` 不能给 `short`
+    let items = complete_chain_2("Order o", "long n = o.$0;");
+    assert!(chain_labels(&items).contains(&"customer().age()"));
+    let items = complete_chain_2("Order o", "Integer n = o.$0;");
+    assert!(chain_labels(&items).contains(&"customer().age()"));
+    let items = complete_chain_2("Order o", "short n = o.$0;");
+    assert!(!chain_labels(&items).contains(&"customer().age()"));
+}
+
+/// 从父类继承来的成员也能当第一跳。
+#[test]
+fn chain_through_an_inherited_member() {
+    let items = complete_chain_2("Order order", "String s = order.$0;");
+    assert!(chain_labels(&items).contains(&"customer().name()"));
+}
+
+/// 静态成员（包括接口常量）不能当链上的一跳：它们不在实例上取。
+#[test]
+fn chain_skips_static_members() {
+    let items = complete_chain_2("Order order", "String s = order.$0;");
+    let chains = chain_labels(&items);
+    assert!(
+        chains
+            .iter()
+            .all(|l| !l.contains("KIND") && !l.contains("LABEL")),
+        "{chains:?}"
+    );
+}
+
+/// 别的包里的 protected 和包私有成员看不到。
+#[test]
+fn chain_respects_package_access() {
+    let items = complete(
+        r#"
+//- /lib/Order.java
+package lib;
+public class Order {
+    public Customer customer() { return null; }
+}
+//- /lib/Customer.java
+package lib;
+public class Customer {
+    public String name() { return ""; }
+    protected String tag() { return ""; }
+    String pkg() { return ""; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    void f(lib.Order order) {
+        String s = order.$0;
+    }
+}
+"#,
+    );
+    let chains = chain_labels(&items);
+    assert!(chains.contains(&"customer().name()"), "{chains:?}");
+    assert!(
+        chains
+            .iter()
+            .all(|l| !l.contains("tag") && !l.contains("pkg")),
+        "{chains:?}"
+    );
+}
+
+/// 过时的成员排在同档的链后面，并且标成过时。
+#[test]
+fn chain_ranks_deprecated_members_last() {
+    let items = complete_chain_2("Order order", "String s = order.cus$0;");
+    let current = find(&items, "customer().name()");
+    let old = find(&items, "customer().old()");
+    assert!(old.deprecated && !current.deprecated);
+    assert!(old.score < current.score);
+}
+
+/// 不同的中间类型最多走 32 个；返回同一个类型的几个成员各自成链。
+#[test]
+fn chain_walk_is_bounded_and_shared_types_are_kept() {
+    let mut model = String::from("class Shared { String label() { return \"\"; } }\n");
+    for i in 0..40 {
+        model.push_str(&format!(
+            "class T{i} {{ String label() {{ return \"\"; }} }}\n"
+        ));
+    }
+    model.push_str(
+        "class Hub {\n    Shared a() { return null; }\n    Shared b() { return null; }\n",
+    );
+    for i in 0..40 {
+        model.push_str(&format!("    T{i} t{i}() {{ return null; }}\n"));
+    }
+    model.push_str("}\n");
+    let text = format!(
+        "{model}class Main {{\n    void f(Hub hub) {{\n        String s = hub.$0;\n    }}\n}}\n"
+    );
+    let config = CompletionConfig {
+        chain_limit: 1000,
+        ..CompletionConfig::default()
+    };
+    // 前缀 `a`/`b`：只有 `Shared` 的两个成员，各一条
+    let items = completion_list(&text.replace("hub.$0", "hub.a$0"), &config).items;
+    assert_eq!(chain_labels(&items), vec!["a().label()"]);
+    // 前缀 `t`：40 个不同的类型，最多走 32 个
+    let items = completion_list(&text.replace("hub.$0", "hub.t$0"), &config).items;
+    assert_eq!(chain_labels(&items).len(), 32);
+    // 两个成员返回同一个类型：各自成链，共用一次遍历
+    let items = completion_list(&text, &config).items;
+    let chains = chain_labels(&items);
+    assert!(
+        chains.contains(&"a().label()") && chains.contains(&"b().label()"),
+        "{chains:?}"
+    );
+}

@@ -498,4 +498,14 @@ mod tests {
         assert!(c.signature_label_offsets);
         assert!(!c.markdown_signature_docs);
     }
+
+    #[test]
+    fn chain_limit_is_parsed() {
+        let mut c = config(json!({}));
+        assert_eq!(c.completion().chain_limit, 10);
+        c.update(json!({ "completion": { "chainLimit": 3 } }));
+        assert_eq!(c.completion().chain_limit, 3);
+        c.update(json!({ "java-analyzer": { "completion": { "chainLimit": 0 } } }));
+        assert_eq!(c.completion().chain_limit, 0);
+    }
 }
