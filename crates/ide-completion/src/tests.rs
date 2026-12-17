@@ -383,6 +383,57 @@ class Main {
 }
 
 #[test]
+fn exact_type_ranks_before_widening() {
+    let items = complete(
+        r#"
+class Main {
+    void f(int n, long timestamp) {
+        long y = $0;
+    }
+}
+"#,
+    );
+    let timestamp = items.iter().position(|i| i.label == "timestamp").unwrap();
+    let n = items.iter().position(|i| i.label == "n").unwrap();
+    assert!(timestamp < n, "{:?}", labels(&items));
+}
+
+#[test]
+fn exact_type_ranks_before_boxing() {
+    let items = complete(
+        r#"
+class Main {
+    void f(long p, Long boxed) {
+        Long y = $0;
+    }
+}
+"#,
+    );
+    let boxed = items.iter().position(|i| i.label == "boxed").unwrap();
+    let p = items.iter().position(|i| i.label == "p").unwrap();
+    assert!(boxed < p, "{:?}", labels(&items));
+}
+
+#[test]
+fn exact_type_ranks_before_subtype() {
+    let items = complete(
+        r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main {
+    void f(ArrayList<String> a, List<String> list) {
+        List<String> y = $0;
+    }
+}
+"#,
+    );
+    let list = items.iter().position(|i| i.label == "list").unwrap();
+    let a = items.iter().position(|i| i.label == "a").unwrap();
+    assert!(list < a, "{:?}", labels(&items));
+}
+
+#[test]
 fn import_path_segments() {
     let items = complete("import java.util.$0;\nclass Main {}\n");
     let labels = labels(&items);
@@ -515,6 +566,126 @@ class Main {
         "{}",
         item.insert_text
     );
+}
+
+/// 匿名类体里的候选来自 `new` 的类型，不是外层的具名类。
+#[test]
+fn override_method_in_anonymous_class_body() {
+    let items = complete(
+        r#"
+class Main {
+    void f() {
+        Runnable r = new Runnable() {
+            ru$0
+        };
+    }
+}
+"#,
+    );
+    let run = items
+        .iter()
+        .find(|i| i.label == "run()")
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(
+        run.insert_text.contains("public void run()"),
+        "{}",
+        run.insert_text
+    );
+}
+
+/// 泛型接口的形参按 `new` 的类型实参代换。
+#[test]
+fn override_generic_method_in_anonymous_class_body() {
+    let items = complete(
+        r#"
+interface Handler<T> {
+    void handle(T value, int count);
+}
+class Main {
+    void f() {
+        Handler<String> h = new Handler<String>() {
+            han$0
+        };
+    }
+}
+"#,
+    );
+    let item = find(&items, "handle(String value, int count)");
+    assert!(
+        item.insert_text
+            .contains("public void handle(String value, int count)"),
+        "{}",
+        item.insert_text
+    );
+}
+
+/// 抽象类做父类型时，抽象方法进候选。
+#[test]
+fn override_abstract_method_in_anonymous_class_body() {
+    let items = complete(
+        r#"
+abstract class Base {
+    abstract int size();
+}
+class Main {
+    void f() {
+        Base b = new Base() {
+            si$0
+        };
+    }
+}
+"#,
+    );
+    let item = find(&items, "size()");
+    assert!(
+        item.insert_text.contains("int size()"),
+        "{}",
+        item.insert_text
+    );
+}
+
+/// 匿名类体里已经覆写的方法不再出现。
+#[test]
+fn override_skips_methods_already_in_anonymous_class_body() {
+    let items = complete(
+        r#"
+interface Handler {
+    void handle();
+    void close();
+}
+class Main {
+    void f() {
+        Handler h = new Handler() {
+            public void handle() {}
+            $0
+        };
+    }
+}
+"#,
+    );
+    find(&items, "close()");
+    assert!(
+        items.iter().all(|i| i.label != "handle()"),
+        "{:?}",
+        labels(&items)
+    );
+}
+
+/// 具名类里的行为不变，局部类体同样取它自己的父类型。
+#[test]
+fn override_method_in_local_class_body() {
+    let items = complete(
+        r#"
+class Main {
+    void f() {
+        class Task implements Runnable {
+            ru$0
+        }
+    }
+}
+"#,
+    );
+    find(&items, "run()");
 }
 
 /// 覆写接口默认方法：`Interface.super` 里的接口必须是直接父接口，父类继承来的写 `super`。
@@ -822,6 +993,22 @@ fn javadoc_block_tags_follow_the_declaration() {
         !shown.contains(&"param") && !shown.contains(&"return") && !shown.contains(&"throws"),
         "{shown:?}"
     );
+    assert!(
+        !shown.contains(&"exception")
+            && !shown.contains(&"serialData")
+            && !shown.contains(&"serialField"),
+        "{shown:?}"
+    );
+
+    // `@exception` 同 `@throws`；`@serialData` 在方法上，`@serialField` 在字段上
+    let items = complete("class Main {\n    /**\n     * @ex$0\n     */\n    void f() {}\n}\n");
+    assert_eq!(labels(&items), ["exception"]);
+    let items = complete("class Main {\n    /**\n     * @serial$0\n     */\n    void f() {}\n}\n");
+    assert_eq!(labels(&items), ["serialData"]);
+    let items = complete("class Main {\n    /**\n     * @serial$0\n     */\n    int f;\n}\n");
+    assert_eq!(labels(&items), ["serial", "serialField"]);
+    let items = complete("class Main {\n    /**\n     * @sp$0\n     */\n    int f;\n}\n");
+    assert!(labels(&items).contains(&"spec"));
 }
 
 #[test]
@@ -1145,6 +1332,74 @@ class Main {}
     let labels = labels(&items);
     assert!(labels.contains(&"example"), "{labels:?}");
     assert!(!labels.contains(&"bbb"), "{labels:?}");
+}
+
+const SPAN: &str = "class Span {
+    static final Span ZERO = null;
+    static Span ofSeconds(long s) { return null; }
+    static Span ofSeconds(long s, long n) { return null; }
+    static Span ofMillis(long m) { return null; }
+    static String valueOf(int i) { return null; }
+    static void reset() {}
+    private static Span hidden() { return null; }
+    Span plus(Span o) { return null; }
+}
+class Box<T> {
+    static <T> Box<T> of(T v) { return null; }
+    static <T> Box<T> empty() { return null; }
+}
+";
+
+/// 期望类型自己的静态工厂方法：每个名字一项，返回类型要能赋给期望类型，排在常量后面。
+#[test]
+fn static_factories_of_the_expected_type() {
+    let items = complete(&format!(
+        "{SPAN}class Main {{\n    void f() {{\n        Span x = $0;\n    }}\n}}\n"
+    ));
+    let seconds = find(&items, "Span.ofSeconds(…)");
+    assert_eq!(seconds.insert_text, "Span.ofSeconds($0)");
+    assert!(seconds.is_snippet);
+    assert_eq!(seconds.label_detail.as_deref(), Some("(long s)"));
+    let names = labels(&items);
+    for absent in [
+        "Span.valueOf(…)",
+        "Span.reset(…)",
+        "Span.hidden(…)",
+        "Span.plus(…)",
+    ] {
+        assert!(!names.contains(&absent), "{absent}: {names:?}");
+    }
+    assert_eq!(
+        names.iter().filter(|l| **l == "Span.ofSeconds(…)").count(),
+        1
+    );
+    let zero = names.iter().position(|l| *l == "Span.ZERO").unwrap();
+    let of_seconds = names
+        .iter()
+        .position(|l| *l == "Span.ofSeconds(…)")
+        .unwrap();
+    assert!(zero < of_seconds, "{names:?}");
+}
+
+#[test]
+fn static_factories_of_a_generic_expected_type() {
+    let items = complete(&format!(
+        "{SPAN}class Main {{\n    void f() {{\n        Box<String> b = $0;\n    }}\n}}\n"
+    ));
+    let empty = find(&items, "Box.empty(…)");
+    assert_eq!(empty.insert_text, "Box.empty()");
+    assert!(!empty.is_snippet);
+    find(&items, "Box.of(…)");
+}
+
+#[test]
+fn static_factories_respect_the_prefix() {
+    let items = complete(&format!(
+        "{SPAN}class Main {{\n    void f() {{\n        Span x = ofS$0;\n    }}\n}}\n"
+    ));
+    let names = labels(&items);
+    assert!(names.contains(&"Span.ofSeconds(…)"), "{names:?}");
+    assert!(!names.contains(&"Span.ofMillis(…)"), "{names:?}");
 }
 
 fn lambda_details(items: &[CompletionItem]) -> Vec<(&str, &str)> {
