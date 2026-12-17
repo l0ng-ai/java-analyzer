@@ -170,9 +170,9 @@ pub fn completions(
                 smart::lambda_for_expected(&mut acc, &ctx);
                 smart::constants_of_expected(&mut acc, &ctx);
             }
-            completions::complete_expr(&mut acc, &ctx, switch_scrutinee.as_ref());
+            let scope = completions::complete_expr(&mut acc, &ctx, switch_scrutinee.as_ref());
             if switch_scrutinee.is_none() {
-                chain::chain_expr(&mut acc, &ctx);
+                chain::chain_expr(&mut acc, &ctx, &scope);
             }
             extras::expr_keywords(&mut acc, &ctx, *statement_start);
             if *statement_start {

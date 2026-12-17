@@ -2951,7 +2951,21 @@ fn expr_chain_prefix_applies_to_the_variable_name() {
     assert!(chain_labels(&items).iter().all(|l| l.starts_with("order.")));
 }
 
-/// 链排在所有直接候选（局部变量、成员、常量、工厂方法）后面。
+const OBJECT_MEMBERS: [&str; 11] = [
+    "hashCode",
+    "getClass",
+    "toString",
+    "equals",
+    "clone",
+    "finalize",
+    "notify",
+    "notifyAll",
+    "wait",
+    "registerNatives",
+    "Object",
+];
+
+/// 链排在所有直接候选（局部变量、成员、常量、工厂方法）后面。`Object` 的成员不算：它们本来就垫底。
 #[test]
 fn expr_chain_ranks_below_direct_candidates() {
     for body in ["String s = $0;", "String s = o$0;", "String s = c$0;"] {
@@ -2962,6 +2976,7 @@ fn expr_chain_ranks_below_direct_candidates() {
             .iter()
             .filter(|i| {
                 !i.label.contains('.')
+                    && !OBJECT_MEMBERS.contains(&i.label.as_str())
                     && matches!(
                         i.kind,
                         CompletionItemKind::Symbol(
@@ -3118,4 +3133,226 @@ fn expr_chain_is_not_offered_before_existing_text() {
             labels(&items)
         );
     }
+}
+
+fn complete_main(main: &str, config: &CompletionConfig) -> crate::CompletionList {
+    completion_list(&format!("{CHAIN_MODEL}class Main {{\n{main}\n}}\n"), config)
+}
+
+fn chains_of(items: &[CompletionItem]) -> Vec<&CompletionItem> {
+    items.iter().filter(|i| i.label.contains('.')).collect()
+}
+
+/// 遮蔽字段的局部变量不是类类型时也要挡住字段：`int pending` 之后 `pending.customer()` 编译不过。
+#[test]
+fn expr_chain_is_hidden_by_non_class_declarations() {
+    let config = CompletionConfig::default();
+    for decl in [
+        "int pending = 0;",
+        "int[] pending = null;",
+        "var pending = 1;",
+        "java.util.function.IntConsumer c = pending -> { String s = pen$0; };",
+    ] {
+        let body = if decl.contains("$0") {
+            decl.to_owned()
+        } else {
+            format!("{decl} String s = pen$0;")
+        };
+        let list = complete_main(
+            &format!("    Order pending;\n    void f() {{ {body} }}"),
+            &config,
+        );
+        let names = labels(&list.items);
+        assert!(
+            names.iter().all(|l| !l.starts_with("pending.")),
+            "{decl}: {names:?}"
+        );
+    }
+    // 内层类的字段遮蔽外层类的同名字段，字段是 `int` 也一样
+    let list = complete_main(
+        "    Order pending;\n    class Inner {\n        int pending;\n        void f() { String s = pen$0; }\n    }",
+        &config,
+    );
+    assert!(
+        chains_of(&list.items).is_empty(),
+        "{:?}",
+        labels(&list.items)
+    );
+    // 静态字段、够不着的字段也遮蔽
+    let list = complete_main(
+        "    Order pending;\n    static class Inner {\n        private static int pending;\n        void f() { String s = pen$0; }\n    }",
+        &config,
+    );
+    assert!(
+        chains_of(&list.items).is_empty(),
+        "{:?}",
+        labels(&list.items)
+    );
+}
+
+/// foreach 变量、模式变量、显式的 lambda 形参都是起点。
+#[test]
+fn expr_chain_from_foreach_pattern_and_lambda_roots() {
+    let config = CompletionConfig::default();
+    let list = complete_main(
+        "    void f(java.util.List<Order> orders) { for (Order o : orders) { String s = o$0; } }",
+        &config,
+    );
+    find(&list.items, "o.customer().name()");
+    let list = complete_main(
+        "    void f(Object x) { if (x instanceof Order o) { String s = o$0; } }",
+        &config,
+    );
+    find(&list.items, "o.customer().name()");
+    let list = complete_main(
+        "    void f() { java.util.function.Consumer<Order> c = (Order o) -> { String s = o$0; }; }",
+        &config,
+    );
+    find(&list.items, "o.customer().name()");
+}
+
+/// 泛型起点按类型实参代换，原始类型没有可走的第二跳。
+#[test]
+fn expr_chain_through_generic_and_raw_roots() {
+    let text = |params: &str| {
+        format!("{CHAIN_MODEL_2}class Main {{\n    void f({params}) {{ String s = b$0; }}\n}}\n")
+    };
+    let items = complete(&text("Box<Customer> b"));
+    find(&items, "b.get().name()");
+    find(&items, "b.value.name()");
+    let items = complete(&text("Box b"));
+    assert!(chain_labels(&items).is_empty(), "{:?}", labels(&items));
+}
+
+/// 重载调用的实参位置：给出的链都能赋给某个重载的形参类型。
+#[test]
+fn expr_chain_in_an_overloaded_call_argument() {
+    let list = complete_main(
+        "    void take(String s) {}\n    void take(int n) {}\n    void f(Order order) { take(ord$0); }",
+        &CompletionConfig::default(),
+    );
+    for chain in chains_of(&list.items) {
+        assert!(
+            matches!(chain.detail.as_deref(), Some("String" | "int")),
+            "{}: {:?}",
+            chain.label,
+            chain.detail
+        );
+    }
+}
+
+/// 注解参数和 switch 的被选择者里不给链。
+#[test]
+fn expr_chain_is_not_offered_in_annotations_and_switch_scrutinees() {
+    let config = CompletionConfig::default();
+    let list = complete_main(
+        "    @SuppressWarnings(ord$0)\n    void f(Order order) {}",
+        &config,
+    );
+    assert!(
+        chains_of(&list.items).is_empty(),
+        "{:?}",
+        labels(&list.items)
+    );
+    let list = complete_main(
+        "    void f(Order order) { switch (ord$0) { default: } }",
+        &config,
+    );
+    assert!(
+        chains_of(&list.items).is_empty(),
+        "{:?}",
+        labels(&list.items)
+    );
+}
+
+/// 前缀是模糊匹配（不是前缀开头）时也给，排在前缀开头的后面。
+#[test]
+fn expr_chain_accepts_a_fuzzy_prefix() {
+    let list = complete_main(
+        "    void f(Order order, Order ordinal) { String s = ordr$0; }",
+        &CompletionConfig::default(),
+    );
+    find(&list.items, "order.customer().name()");
+}
+
+/// 一个变量的第一跳很多、中间类型超过预算时，后面的变量还能走到。
+#[test]
+fn expr_chain_budget_is_shared_between_roots() {
+    let mut model = String::from("class Target { String name() { return \"\"; } }\nclass Wide {\n");
+    for i in 0..40 {
+        model.push_str(&format!("    Hop{i} hop{i}() {{ return null; }}\n"));
+    }
+    model.push_str("}\n");
+    for i in 0..40 {
+        model.push_str(&format!("class Hop{i} {{ int n() {{ return 0; }} }}\n"));
+    }
+    model.push_str("class Narrow { Target target() { return null; } }\n");
+    // `wide` 离光标最近，先走；`narrow` 排在后面
+    let text = format!(
+        "{model}class Main {{\n    void f() {{\n        Narrow narrow = null;\n        Wide wide = null;\n        String s = $0;\n    }}\n}}\n"
+    );
+    let items = complete(&text);
+    find(&items, "narrow.target().name()");
+    let text = text.replace("String s = $0;", "String s = nar$0;");
+    find(&complete(&text), "narrow.target().name()");
+}
+
+/// 前缀为空时攒够 5 条最好的就不再往后走：只出现最近的变量的链。
+#[test]
+fn expr_chain_stops_early_with_an_empty_prefix() {
+    let items = complete_main(
+        "    void f(Order far, Order near) { String s = $0; }",
+        &CompletionConfig::default(),
+    )
+    .items;
+    let chains = chains_of(&items);
+    assert_eq!(chains.len(), 5, "{:?}", labels(&items));
+    // 离光标最近的变量先走，攒够 5 条就停，远处的变量不会被走到
+    assert!(
+        chains.iter().all(|c| c.label.starts_with("near.")),
+        "{:?}",
+        labels(&items)
+    );
+}
+
+/// 链的名次不受无关候选影响：3 个字符的前缀旁边有工作区里的静态成员时分数不变。
+#[test]
+fn expr_chain_score_ignores_unimported_static_members() {
+    let body = "    void f(Order order) { String s = ord$0; }";
+    let config = CompletionConfig::default();
+    let alone = complete_main(body, &config);
+    let with_static = completion_list(
+        &format!(
+            "{CHAIN_MODEL}class Util {{ static String ordinal() {{ return \"\"; }} }}\nclass Main {{\n{body}\n}}\n"
+        ),
+        &config,
+    );
+    assert_eq!(
+        find(&alone.items, "order.customer().name()").score,
+        find(&with_static.items, "order.customer().name()").score
+    );
+}
+
+/// 链比类型候选靠前（它们不是直接候选），排在局部变量和成员后面。
+#[test]
+fn expr_chain_ranks_between_direct_candidates_and_keywords() {
+    let items = complete_expr_chain("String s = ord$0;");
+    let chain = find(&items, "order.customer().name()").score;
+    for keyword in ["Order", "Override"] {
+        assert!(chain > find(&items, keyword).score, "{keyword}");
+    }
+    assert!(chain < find(&items, "order").score);
+}
+
+/// 候选超过上限被截断时，丢掉的是后面分数低的，链排在类型和关键字前面，留得下来。
+#[test]
+fn expr_chain_survives_the_item_limit() {
+    let config = CompletionConfig {
+        limit: 30,
+        ..CompletionConfig::default()
+    };
+    let list = complete_expr_chain_with("", "Order order", "String s = $0;", &config);
+    assert_eq!(list.items.len(), 30);
+    assert!(list.is_incomplete);
+    find(&list.items, "cust.name()");
 }
