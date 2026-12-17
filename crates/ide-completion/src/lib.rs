@@ -37,6 +37,8 @@ pub struct CompletionConfig {
     /// 是否搜索未导入的类型
     pub unimported_types: bool,
     pub unimported_limit: usize,
+    /// 是否搜索未导入的类的静态成员（`toLi` → `Collectors.toList()`），并附带 `import static`
+    pub unimported_static_members: bool,
     pub postfix: bool,
     /// 期望类型已知时，`a().b()` 这样的链式候选最多给多少条（0 关闭）
     pub chain_limit: usize,
@@ -51,6 +53,7 @@ impl Default for CompletionConfig {
             auto_import: true,
             unimported_types: true,
             unimported_limit: 60,
+            unimported_static_members: true,
             postfix: true,
             chain_limit: 10,
             limit: 400,

@@ -100,6 +100,7 @@ impl Default for GradleConfig {
 pub struct CompletionUserConfig {
     pub auto_import: bool,
     pub unimported_types: bool,
+    pub unimported_static_members: bool,
     pub postfix: bool,
     pub chain_limit: usize,
     pub limit: usize,
@@ -111,6 +112,7 @@ impl Default for CompletionUserConfig {
         CompletionUserConfig {
             auto_import: defaults.auto_import,
             unimported_types: defaults.unimported_types,
+            unimported_static_members: defaults.unimported_static_members,
             postfix: defaults.postfix,
             chain_limit: defaults.chain_limit,
             limit: defaults.limit,
@@ -397,6 +399,7 @@ impl Config {
             snippets: self.snippets,
             auto_import: self.user.completion.auto_import,
             unimported_types: self.user.completion.unimported_types,
+            unimported_static_members: self.user.completion.unimported_static_members,
             postfix: self.user.completion.postfix,
             chain_limit: self.user.completion.chain_limit,
             limit: self.user.completion.limit.max(1),
