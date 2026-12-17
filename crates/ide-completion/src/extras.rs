@@ -16,6 +16,9 @@ const PRIMITIVES: &[&str] = &[
     "boolean", "byte", "char", "short", "int", "long", "float", "double",
 ];
 
+/// `Object` 里可以被接口重新声明成抽象方法的公开方法（名字、形参个数）。
+const OBJECT_METHODS: &[(&str, usize)] = &[("equals", 1), ("hashCode", 0), ("toString", 0)];
+
 const EXPR_KEYWORDS: &[&str] = &["new", "this", "super", "null", "true", "false", "switch"];
 
 const STMT_KEYWORDS: &[&str] = &[
@@ -789,30 +792,11 @@ pub(crate) fn anonymous_stubs_for(
     indent: &str,
 ) -> Option<AnonymousStubs> {
     let db = ctx.db;
-    // `Object` 的公开方法（接口里重新声明成抽象的 `equals` 之类）不用实现
-    let object_methods: Vec<(String, usize)> = all_methods(db, &Ty::object(db))
-        .into_iter()
-        .filter_map(|m| {
-            let data = class_data(db, m.id.class)?;
-            let method = data.methods.get(m.id.idx as usize)?;
-            (method.flags.visibility() == Visibility::Public)
-                .then(|| (method.name.to_string(), method.params.len()))
-        })
-        .collect();
     let candidates = all_methods(db, ty);
-    // 父类已经实现了的（接口里的抽象方法在父类里有同名同参数个数的实现）
-    let implemented: Vec<(String, usize)> = candidates
-        .iter()
-        .filter_map(|m| {
-            let data = class_data(db, m.id.class)?;
-            let method = data.methods.get(m.id.idx as usize)?;
-            (!method.flags.is_abstract() && !data.is_interface())
-                .then(|| (method.name.to_string(), method.params.len()))
-        })
-        .collect();
-    let mut classes: Vec<ClassId> = Vec::new();
-    let mut methods: Vec<String> = Vec::new();
-    for candidate in candidates {
+    // 需要实现的抽象方法。接口里重新声明成抽象的 `Object` 方法（`equals` 之类）不用实现，
+    // 抽象类里重新声明成抽象的要实现
+    let mut abstract_methods = Vec::new();
+    for candidate in &candidates {
         let Some(owner) = class_data(db, candidate.id.class) else {
             continue;
         };
@@ -822,10 +806,45 @@ pub(crate) fn anonymous_stubs_for(
         if method.is_constructor
             || !method.flags.is_abstract()
             || method.flags.is_static()
-            || object_methods.contains(&(method.name.to_string(), method.params.len()))
-            || implemented.contains(&(method.name.to_string(), method.params.len()))
+            || (owner.is_interface()
+                && OBJECT_METHODS.contains(&(method.name.as_str(), method.params.len())))
         {
             continue;
+        }
+        abstract_methods.push((candidate, owner, candidate.id.idx as usize));
+    }
+    // 父类已经实现了的：同名、擦除后形参类型相同的非抽象方法。只为抽象方法的名字比较
+    let mut implemented: Vec<(_, Vec<Ty>)> = Vec::new();
+    if !abstract_methods.is_empty() {
+        for candidate in &candidates {
+            let Some(owner) = class_data(db, candidate.id.class) else {
+                continue;
+            };
+            let Some(method) = owner.methods.get(candidate.id.idx as usize) else {
+                continue;
+            };
+            if !method.flags.is_abstract()
+                && !owner.is_interface()
+                && abstract_methods
+                    .iter()
+                    .any(|(_, other, idx)| other.methods[*idx].name == method.name)
+            {
+                implemented.push((method.name.clone(), erased_params(ctx, candidate)));
+            }
+        }
+    }
+    let mut classes: Vec<ClassId> = Vec::new();
+    let mut methods: Vec<String> = Vec::new();
+    for (candidate, owner, idx) in abstract_methods {
+        let method = &owner.methods[idx];
+        if !implemented.is_empty() {
+            let params = erased_params(ctx, candidate);
+            if implemented
+                .iter()
+                .any(|(name, other)| *name == method.name && *other == params)
+            {
+                continue;
+            }
         }
         // 泛型方法的骨架要写出类型参数声明，交给覆写补全去做
         if !method.type_params.is_empty() {
@@ -833,8 +852,8 @@ pub(crate) fn anonymous_stubs_for(
         }
         let params = render::method_params(db, candidate.id, &candidate.subst);
         let ret = candidate.ret_ty(db);
-        for ty in candidate.param_tys(db).iter().chain([&ret]) {
-            classes_in(ty, &mut classes);
+        for sig_ty in candidate.param_tys(db).iter().chain([&ret]) {
+            classes_in(sig_ty, &mut classes);
         }
         let visibility = if method.flags.visibility() == Visibility::Public || owner.is_interface()
         {
@@ -860,17 +879,16 @@ pub(crate) fn anonymous_stubs_for(
         };
         methods.push(format!(
             "{indent}    @Override\n{indent}    {visibility}{} {}({}) {{\n{indent}        {body}\n{indent}    }}",
-            ret.display(db),
-            method.name,
-            params.join(", "),
+            snippet_escape(&ret.display(db)),
+            snippet_escape(&method.name),
+            snippet_escape(&params.join(", ")),
         ));
     }
     if methods.is_empty() {
         return None;
     }
     let header = match ty {
-        Ty::Class(class, args) if !args.is_empty() => {
-            classes.push(*class);
+        Ty::Class(_, args) if !args.is_empty() => {
             args.iter().for_each(|arg| classes_in(arg, &mut classes));
             let args: Vec<String> = args.iter().map(|arg| arg.display(db)).collect();
             format!("{name}<{}>", args.join(", "))
@@ -882,6 +900,30 @@ pub(crate) fn anonymous_stubs_for(
         body: format!("{{\n{}\n{indent}}}", methods.join("\n\n")),
         classes,
     })
+}
+
+/// 擦除后的形参类型，用来判断两个方法是不是同一个签名。
+fn erased_params(ctx: &CompletionContext<'_>, candidate: &hir::MethodCandidate) -> Vec<Ty> {
+    candidate
+        .param_tys(ctx.db)
+        .iter()
+        .map(|param| param.erasure(ctx.db))
+        .collect()
+}
+
+/// 片段文本里的标识符可以含 `$` 和 `\`（合法的 Java 标识符字符），要转义。
+pub(crate) fn snippet_escape(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['$', '\\']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 2);
+    for c in text.chars() {
+        if matches!(c, '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// `ty` 里写出来的所有类（类型实参、数组元素、通配符的界里的）。

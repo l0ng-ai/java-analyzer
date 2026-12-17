@@ -296,7 +296,24 @@ fn anonymous_target(ctx: &CompletionContext<'_>, expected: &Ty) -> Option<Ty> {
     if args.len() != data.type_params.len() {
         return None;
     }
-    let args: Vec<Ty> = args.iter().map(|arg| arg.wildcard_bound(db)).collect();
+    let mut bounded: Vec<Ty> = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        // `?` 写成声明的上界：`Handler<T extends Number>` 的 `Handler<?>` 不能是 `Handler<Object>`
+        if matches!(arg, Ty::Wildcard(hir::Wildcard::Unbounded)) {
+            let param = hir::TypeParamId {
+                owner: hir::GenericOwner::Class(*class),
+                idx: idx as u32,
+            };
+            match hir::type_param_bounds(db, param).as_slice() {
+                [] => bounded.push(Ty::object(db)),
+                [bound] if !bound.mentions_params_where(&|_| true) => bounded.push(bound.clone()),
+                _ => return None,
+            }
+        } else {
+            bounded.push(arg.wildcard_bound(db));
+        }
+    }
+    let args = bounded;
     let ty = Ty::Class(*class, args.into());
     let enclosing = ctx.enclosing_classes();
     let in_scope = |param: hir::TypeParamId| match param.owner {
@@ -386,11 +403,15 @@ fn add_anonymous(
     let Some(stubs) = crate::extras::anonymous_stubs_for(ctx, &target, &name, "") else {
         return;
     };
-    // 骨架里写出来的类型只有简单名：不在作用域里的要 import，简单名被别的类占用的写不出来
+    // 骨架里写出来的类型：`Map.Entry` 这样的成员类要看最外层的类（`Map`）在不在作用域里
+    let mut written: Vec<ClassId> = Vec::new();
     for other in stubs.classes {
-        if other == class {
-            continue;
+        let outermost = hir::outermost_class(db, other);
+        if outermost != class && !written.contains(&outermost) {
+            written.push(outermost);
         }
+    }
+    for other in written {
         let Some(other_data) = class_data(db, other) else {
             continue;
         };
@@ -407,14 +428,14 @@ fn add_anonymous(
             },
         }
     }
-    imports.sort();
-    let edits: Vec<TextEdit> = imports
-        .iter()
-        .map(|qualified| insert_import(db, ctx.file, qualified))
-        .collect();
-    let rank = added.len() as i32;
+    let edits = ide_db::imports::insert_imports(db, ctx.file, &imports);
+    let rank = i32::try_from(added.len()).unwrap_or(i32::MAX);
     let label = format!("new {}() {{…}}", stubs.header);
-    let text = format!("new {}() {}", stubs.header, stubs.body);
+    let text = format!(
+        "new {}() {}",
+        crate::extras::snippet_escape(&stubs.header),
+        stubs.body
+    );
     let detail = base_db::tr!("匿名类", "Anonymous class");
     // 排在 lambda（`LOCAL + EXPECTED_TYPE + 5`）和同类型的局部变量后面
     let item = acc.add_snippet(
