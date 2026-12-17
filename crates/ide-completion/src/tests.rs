@@ -2856,12 +2856,21 @@ class Registry<T> {
     void boxed(Class<Integer> type) {}
     void overloaded(Class<Level> type) {}
     void overloaded(String name) {}
+    void many(Class<Level>... types) {}
+    void nothing(Class<Void> type) {}
+    <A> A find2(Class<A> type) { return null; }
+    <T> Dict<String, String> make(Class<T> type) { return null; }
+}
+@interface Marker {
+    Class<? extends Level> value();
+    Class<? extends Level>[] types() default {};
+    String name() default \"\";
 }
 ";
 
 fn complete_in_main(body: &str) -> Vec<CompletionItem> {
     complete(&format!(
-        "{CLASS_ARGS}class Main {{\n    void foo(Class<Level> c) {{}}\n    void takes(EnumSet<Level> s) {{}}\n    <T> void unbound(Class<T> c) {{}}\n    void f(Registry<String> r) {{\n        {body}\n    }}\n}}\n"
+        "{CLASS_ARGS}class Main {{\n    void foo(Class<Level> c) {{}}\n    void takes(EnumSet<Level> s) {{}}\n    void takes2(Level l) {{}}\n    <T> void unbound(Class<T> c) {{}}\n    void f(Registry<String> r) {{\n        {body}\n    }}\n}}\n"
     ))
 }
 
@@ -3026,4 +3035,153 @@ class Main {
     assert!(item.additional_edits[0]
         .new_text
         .contains("import lib.Level;"));
+}
+
+/// 返回值就是类型变量本身：目标类型直接定下它。
+#[test]
+fn class_literal_for_bare_type_variable_return() {
+    let items = complete_in_main("Level l = r.find2($0);");
+    assert_eq!(class_literals(&items), ["Level.class"]);
+    let items = complete_in_main("Level l;\n        l = r.find2($0);");
+    assert_eq!(class_literals(&items), ["Level.class"], "assignment");
+    let items = complete_in_main("takes2(r.find2($0));");
+    assert_eq!(class_literals(&items), ["Level.class"], "argument");
+}
+
+#[test]
+fn class_literal_for_bare_type_variable_return_boxes_primitives() {
+    let items = complete_in_main("int x = r.find2($0);");
+    assert_eq!(class_literals(&items), ["Integer.class", "int.class"]);
+}
+
+#[test]
+fn class_literal_for_bare_type_variable_return_without_a_useful_target() {
+    for body in [
+        "var v = r.find2($0);",
+        "Object o = r.find2($0);",
+        "r.find2($0);",
+        "Dict<String, String> d = r.make($0);",
+    ] {
+        let items = complete_in_main(body);
+        assert!(
+            class_literals(&items).is_empty(),
+            "{body}: {:?}",
+            labels(&items)
+        );
+    }
+}
+
+/// `EnumSet<? extends Level>` 的目标：javac 把 `E` 推断成通配符的界。
+#[test]
+fn class_literal_for_wildcard_target() {
+    for target in ["? extends Level", "? super Level"] {
+        let items = complete_in_main(&format!("EnumSet<{target}> s = EnumSet.noneOf($0);"));
+        assert_eq!(class_literals(&items), ["Level.class"], "{target}");
+    }
+    let items = complete_in_main("EnumSet<?> s = EnumSet.noneOf($0);");
+    assert!(class_literals(&items).is_empty());
+}
+
+#[test]
+fn class_literal_for_varargs_class_parameter() {
+    for call in ["r.many($0);", "r.many(Level.class, $0);"] {
+        let items = complete_in_main(call);
+        assert_eq!(class_literals(&items), ["Level.class"], "{call}");
+    }
+}
+
+#[test]
+fn class_literal_for_void() {
+    let items = complete_in_main("r.nothing($0);");
+    assert_eq!(class_literals(&items), ["Void.class"]);
+}
+
+fn complete_annotation(args: &str) -> Vec<CompletionItem> {
+    complete(&format!("{CLASS_ARGS}@Marker({args})\nclass Use {{}}\n"))
+}
+
+/// 注解参数里：`Class<? extends T>` 的元素给字面量，但元素名仍然排在最前面。
+#[test]
+fn class_literal_in_annotation_arguments() {
+    let items = complete_annotation("$0");
+    let names = labels(&items);
+    assert!(names.contains(&"Level.class"), "{names:?}");
+    let literal = names.iter().position(|l| *l == "Level.class").unwrap();
+    for element in ["types", "name"] {
+        let element = names.iter().position(|l| *l == element).unwrap();
+        assert!(element < literal, "{names:?}");
+    }
+    let items = complete_annotation("value = $0");
+    assert_eq!(class_literals(&items), ["Level.class"]);
+    let items = complete_annotation("types = {$0}");
+    assert_eq!(class_literals(&items), ["Level.class"]);
+    let items = complete_annotation("name = $0");
+    assert!(class_literals(&items).is_empty());
+}
+
+const OUTER: &str = "//- /lib/Outer.java
+package lib;
+
+public class Outer {
+    public static class Inner {}
+}
+//- /lib/Level.java
+package lib;
+
+public enum Level { LOW }
+//- /lib/Holder.java
+package lib;
+
+public class Holder {
+    public static void use(Class<Outer.Inner> type) {}
+    public static void level(Class<Level> type) {}
+}
+";
+
+#[test]
+fn class_literal_of_an_unimported_nested_class() {
+    let items = complete(&format!(
+        "{OUTER}//- /app/Main.java\npackage app;\n\nimport lib.Holder;\n\nclass Main {{\n    void f() {{\n        Holder.use($0);\n    }}\n}}\n"
+    ));
+    let item = find(&items, "Inner.class");
+    assert_eq!(item.additional_edits.len(), 1);
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import lib.Outer.Inner;"));
+}
+
+#[test]
+fn class_literal_of_a_nested_class_in_scope() {
+    let items = complete(
+        "class Main {\n    static class Local {}\n    void take(Class<Local> c) {}\n    void f() {\n        take($0);\n    }\n}\n",
+    );
+    let item = find(&items, "Local.class");
+    assert!(item.additional_edits.is_empty());
+}
+
+#[test]
+fn class_literal_is_qualified_without_auto_import() {
+    let text = format!(
+        "{OUTER}//- /app/Main.java\npackage app;\n\nimport lib.Holder;\n\nclass Main {{\n    void f() {{\n        Holder.level($0);\n    }}\n}}\n"
+    );
+    let fx = fixture(&text);
+    let (file, _, offset) = fx.position();
+    let config = CompletionConfig {
+        auto_import: false,
+        ..CompletionConfig::default()
+    };
+    let items = completions(&fx.db, file, offset, &config).items;
+    let item = find(&items, "lib.Level.class");
+    assert!(item.additional_edits.is_empty());
+}
+
+/// 简单名被别的类占用：写全名，不加 import。
+#[test]
+fn class_literal_is_qualified_when_the_simple_name_is_taken() {
+    let items = complete(&format!(
+        "{OUTER}//- /app/Main.java\npackage app;\n\nimport lib.Holder;\n\nclass Main {{\n    static class Level {{}}\n    void f() {{\n        Holder.level($0);\n    }}\n}}\n"
+    ));
+    let item = find(&items, "lib.Level.class");
+    assert!(item.additional_edits.is_empty());
+    assert!(!labels(&items).contains(&"Level.class"));
 }

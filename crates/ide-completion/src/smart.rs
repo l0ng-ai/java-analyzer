@@ -13,7 +13,7 @@ use smol_str::SmolStr;
 use syntax::SyntaxKind;
 
 use crate::{
-    context::{CompletionContext, TypeLocation},
+    context::{is_class_class, CompletionContext, ContextKind, TypeLocation},
     item::{score, CompletionItemKind, Completions},
 };
 
@@ -404,7 +404,7 @@ fn class_literal_target<'a>(db: &dyn base_db::Db, ty: &'a Ty) -> Option<&'a Ty> 
     let [arg] = &**args else {
         return None;
     };
-    if &*class.binary_name(db) != "java/lang/Class" {
+    if !is_class_class(db, *class) {
         return None;
     }
     let target = match arg {
@@ -429,61 +429,65 @@ fn add_class_literals(acc: &mut Completions, ctx: &CompletionContext<'_>, target
         suffix.push_str("[]");
         element = inner;
     }
-    let detail = format!("Class<{}>", target.display(db));
-    let score = score::LOCAL + score::EXPECTED_TYPE + score::EXACT_TYPE + 1 - rank;
-    let (name, qualifier, import, kind) = match element {
+    let (name, kind, class) = match element {
         Ty::Class(class, _) => {
             let Some(data) = class_data(db, *class) else {
                 return;
             };
-            let Some((qualifier, import)) = class_qualifier(ctx, *class, &data.name) else {
-                return;
-            };
             (
                 data.name.to_string(),
-                qualifier,
-                import,
                 SymbolKind::of_class(data.kind),
+                Some(*class),
             )
         }
-        Ty::Primitive(p) => (
-            p.name().to_owned(),
-            p.name().to_owned(),
-            None,
-            SymbolKind::Class,
-        ),
+        Ty::Primitive(p) => (p.name().to_owned(), SymbolKind::Class, None),
         _ => return,
     };
-    let mut literal = |name: &str, qualifier: &str, import: Option<TextEdit>, score: i32| {
-        if !Completions::matches(ctx, name) {
-            return;
-        }
+    // 前缀对不上的先丢掉，不为它们去解析导入
+    let primitive = element
+        .unboxed(db)
+        .filter(|p| suffix.is_empty() && class.is_some() && Completions::matches(ctx, p.name()));
+    let named = Completions::matches(ctx, &name);
+    if !named && primitive.is_none() {
+        return;
+    }
+    let mut score = score::LOCAL + score::EXPECTED_TYPE + score::EXACT_TYPE + 1 - rank;
+    // 注解参数位置上元素名排在最前面，字面量不抢它的位置。再留出使用频率给类型加的最多 10 分
+    // （`apply_usage_frequency` 的 `MAX_TYPE_BONUS`）
+    if matches!(ctx.kind, ContextKind::AnnotationArg { .. }) {
+        score = score.min(score::ANNOTATION_ELEMENT - 11);
+    }
+    let detail = format!("Class<{}>", target.display(db));
+    let mut add = |lookup: &str, qualifier: &str, import: Option<TextEdit>, score: i32| {
         let text = format!("{qualifier}{suffix}.class");
+        let exact_prefix = !ctx.prefix.is_empty() && lookup.starts_with(&ctx.prefix);
         acc.add(crate::item::CompletionItem {
             label: text.clone(),
             kind: CompletionItemKind::Symbol(kind),
             label_detail: None,
             detail: Some(detail.clone()),
-            lookup: name.to_owned(),
+            lookup: lookup.to_owned(),
             insert_text: text,
             is_snippet: false,
             source_range: ctx.source_range,
             additional_edits: import.into_iter().collect(),
             deprecated: false,
-            score: score
-                + if !ctx.prefix.is_empty() && name.starts_with(&ctx.prefix) {
-                    score::EXACT_PREFIX
-                } else {
-                    0
-                },
+            score: score + if exact_prefix { score::EXACT_PREFIX } else { 0 },
             resolve: None,
         });
     };
-    literal(&name, &qualifier, import, score);
-    if suffix.is_empty() {
-        if let Some(primitive) = element.unboxed(db) {
-            literal(primitive.name(), primitive.name(), None, score - 3);
+    if named {
+        match class {
+            Some(class) => {
+                if let Some((qualifier, import)) = class_qualifier(ctx, class, &name) {
+                    add(&name, &qualifier, import, score);
+                }
+            }
+            None => add(&name, &name, None, score),
         }
+    }
+    if let Some(primitive) = primitive {
+        add(primitive.name(), primitive.name(), None, score - 3);
     }
 }
 

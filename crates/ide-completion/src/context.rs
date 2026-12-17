@@ -7,7 +7,7 @@
 use base_db::{Db, SourceFile};
 use hir::{
     class_data, is_assignable, method_sig, resolve_type_path, BodyId, ClassId, GenericOwner,
-    Modifiers, Semantics, Ty, TypeNs, TypeParamId, TypeScope,
+    Modifiers, Semantics, Ty, TypeNs, TypeParamId, TypeScope, Wildcard,
 };
 use ide_db::annotations::{annotation_site, AnnotationSite};
 use ide_db::SymbolKind;
@@ -266,8 +266,12 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) fake_terminator: bool,
 }
 
+pub(crate) fn is_class_class(db: &dyn base_db::Db, class: ClassId) -> bool {
+    &*class.binary_name(db) == "java/lang/Class"
+}
+
 /// 在 `pattern` 里找类型变量 `var` 出现的位置，取 `actual` 在同一位置的具体类型；
-/// 通配符和推断不出来的类型不算。
+/// `? extends T` / `? super T` 取 `T`（javac 也把变量推断成这个界），`?` 和推断不出来的类型不算。
 fn bind_type_param(
     db: &dyn base_db::Db,
     pattern: &Ty,
@@ -276,6 +280,10 @@ fn bind_type_param(
 ) -> Option<Ty> {
     match (pattern, actual) {
         (Ty::TypeParam(p), ty) if *p == var => {
+            let ty = match ty {
+                Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => &**bound,
+                other => other,
+            };
             (!ty.is_wildcard() && !ty.contains_unknown()).then(|| ty.clone())
         }
         // 同名类可能有两份副本（别的模块里看到的同一个类），按名字比
@@ -1083,7 +1091,8 @@ impl<'a> CompletionContext<'a> {
                     .or_else(|| info.candidates.first());
                 let method = info.chosen.or_else(|| candidate.map(|c| c.id))?;
                 let sig = method_sig(self.db, method);
-                let params = match candidate.filter(|c| c.id == method) {
+                let chosen = candidate.filter(|c| c.id == method);
+                let params = match chosen {
                     Some(c) => c.param_tys(self.db),
                     None => sig.params.clone(),
                 };
@@ -1092,7 +1101,7 @@ impl<'a> CompletionContext<'a> {
                     Ty::Array(element) if sig.varargs && idx >= last => (**element).clone(),
                     other => other.clone(),
                 };
-                match candidate.filter(|c| c.id == method) {
+                match chosen {
                     Some(c) => self.bind_class_arg(&parent, c, param),
                     None => param,
                 }
@@ -1116,17 +1125,29 @@ impl<'a> CompletionContext<'a> {
         let [Ty::TypeParam(var)] = &**args else {
             return param;
         };
-        if var.owner != GenericOwner::Method(candidate.id)
-            || &*class.binary_name(self.db) != "java/lang/Class"
-        {
+        if var.owner != GenericOwner::Method(candidate.id) || !is_class_class(self.db, *class) {
             return param;
         }
+        let ret = candidate.ret_ty(self.db);
         let bound = arg_list
             .parent()
             .and_then(|call| self.expected_type_of(&call))
-            .and_then(|target| {
-                let sup = hir::find_super(self.db, &candidate.ret_ty(self.db), target.as_class()?)?;
-                bind_type_param(self.db, &sup, &target, *var)
+            .and_then(|target| match ret {
+                // 返回值就是 `E` 本身（`<A> A find(Class<A>)`）：目标类型直接就是 `E`
+                Ty::TypeParam(p) if p == *var => {
+                    // 目标是 `Object` 时什么类型都行，不给 `Object.class`
+                    let target = target.boxed(self.db);
+                    let usable = !target.is_wildcard()
+                        && !target.contains_unknown()
+                        && target
+                            .as_class()
+                            .is_some_and(|c| &*c.binary_name(self.db) != "java/lang/Object");
+                    usable.then_some(target)
+                }
+                _ => {
+                    let sup = hir::find_super(self.db, &ret, target.as_class()?)?;
+                    bind_type_param(self.db, &sup, &target, *var)
+                }
             });
         match bound {
             Some(ty) => Ty::class_with_args(*class, vec![ty]),
