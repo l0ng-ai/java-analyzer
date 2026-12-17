@@ -760,13 +760,35 @@ pub(crate) fn anonymous_class_stubs(
     class: hir::ClassId,
     name: &str,
 ) -> Option<(String, String)> {
-    let db = ctx.db;
-    let data = class_data(db, class)?;
+    let data = class_data(ctx.db, class)?;
     let ty = if data.type_params.is_empty() {
         Ty::class(class)
     } else {
         Ty::Class(class, type_args_from_expected(ctx, class)?.into())
     };
+    let stubs = anonymous_stubs_for(ctx, &ty, name, &ctx.indent)?;
+    Some((stubs.header, stubs.body))
+}
+
+/// [`anonymous_stubs_for`] 的结果。
+pub(crate) struct AnonymousStubs {
+    /// `Comparator<String>`
+    pub(crate) header: String,
+    /// `{ ... }`，方法骨架按 `indent` 缩进
+    pub(crate) body: String,
+    /// 骨架里的方法签名提到的类，用来补 import
+    pub(crate) classes: Vec<ClassId>,
+}
+
+/// 类型 `ty`（类型实参都已确定）的匿名类体：每个需要实现的抽象方法一个骨架。
+/// 有泛型的抽象方法、或没有需要实现的方法时返回 `None`。
+pub(crate) fn anonymous_stubs_for(
+    ctx: &CompletionContext<'_>,
+    ty: &Ty,
+    name: &str,
+    indent: &str,
+) -> Option<AnonymousStubs> {
+    let db = ctx.db;
     // `Object` 的公开方法（接口里重新声明成抽象的 `equals` 之类）不用实现
     let object_methods: Vec<(String, usize)> = all_methods(db, &Ty::object(db))
         .into_iter()
@@ -777,7 +799,7 @@ pub(crate) fn anonymous_class_stubs(
                 .then(|| (method.name.to_string(), method.params.len()))
         })
         .collect();
-    let candidates = all_methods(db, &ty);
+    let candidates = all_methods(db, ty);
     // 父类已经实现了的（接口里的抽象方法在父类里有同名同参数个数的实现）
     let implemented: Vec<(String, usize)> = candidates
         .iter()
@@ -788,7 +810,7 @@ pub(crate) fn anonymous_class_stubs(
                 .then(|| (method.name.to_string(), method.params.len()))
         })
         .collect();
-    let indent = &ctx.indent;
+    let mut classes: Vec<ClassId> = Vec::new();
     let mut methods: Vec<String> = Vec::new();
     for candidate in candidates {
         let Some(owner) = class_data(db, candidate.id.class) else {
@@ -811,6 +833,9 @@ pub(crate) fn anonymous_class_stubs(
         }
         let params = render::method_params(db, candidate.id, &candidate.subst);
         let ret = candidate.ret_ty(db);
+        for ty in candidate.param_tys(db).iter().chain([&ret]) {
+            classes_in(ty, &mut classes);
+        }
         let visibility = if method.flags.visibility() == Visibility::Public || owner.is_interface()
         {
             "public "
@@ -843,12 +868,34 @@ pub(crate) fn anonymous_class_stubs(
     if methods.is_empty() {
         return None;
     }
-    let header = match &ty {
-        Ty::Class(_, args) if !args.is_empty() => {
+    let header = match ty {
+        Ty::Class(class, args) if !args.is_empty() => {
+            classes.push(*class);
+            args.iter().for_each(|arg| classes_in(arg, &mut classes));
             let args: Vec<String> = args.iter().map(|arg| arg.display(db)).collect();
             format!("{name}<{}>", args.join(", "))
         }
         _ => name.to_owned(),
     };
-    Some((header, format!("{{\n{}\n{indent}}}", methods.join("\n\n"))))
+    Some(AnonymousStubs {
+        header,
+        body: format!("{{\n{}\n{indent}}}", methods.join("\n\n")),
+        classes,
+    })
+}
+
+/// `ty` 里写出来的所有类（类型实参、数组元素、通配符的界里的）。
+fn classes_in(ty: &Ty, out: &mut Vec<ClassId>) {
+    match ty {
+        Ty::Class(class, args) => {
+            out.push(*class);
+            args.iter().for_each(|arg| classes_in(arg, out));
+        }
+        Ty::Array(element) => classes_in(element, out),
+        Ty::Wildcard(hir::Wildcard::Extends(bound) | hir::Wildcard::Super(bound)) => {
+            classes_in(bound, out);
+        }
+        Ty::Intersection(parts) => parts.iter().for_each(|part| classes_in(part, out)),
+        _ => {}
+    }
 }
