@@ -5949,3 +5949,32 @@ class Main {
     assert!(found[0].0.contains("`a.Consts.LIMIT`"), "{}", found[0].0);
     assert!(found[1].0.contains("`b.Consts.LIMIT`"), "{}", found[1].0);
 }
+
+#[test]
+fn assist_import_static_member_skips_default_package_owners() {
+    let fx = fixture(
+        "//- /Util.java\npublic class Util {\n    public static final int LIMIT = 1;\n}\n//- /Main.java\nclass Main {\n    int f() {\n        return LIMIT$0;\n    }\n}\n",
+    );
+    assert!(assists_with_id(&fx, "import_static_member").is_empty());
+}
+
+/// Past eight owners, the same package comes first, then the workspace, then the name.
+#[test]
+fn assist_import_static_member_ranks_the_same_package_first() {
+    let mut text = String::new();
+    for i in 0..9 {
+        text.push_str(&format!(
+            "//- /a{i}/Consts.java\npackage a{i};\n\npublic class Consts {{\n    public static final int LIMIT = {i};\n}}\n"
+        ));
+    }
+    text.push_str("//- /zz/Local.java\npackage zz;\n\npublic class Local {\n    public static final int LIMIT = 1;\n}\n");
+    text.push_str("//- /zz/Main.java\npackage zz;\n\nclass Main {\n    int f() {\n        return LIMIT$0;\n    }\n}\n");
+    let fx = fixture(&text);
+    let found = assists_with_id(&fx, "import_static_member");
+    assert_eq!(found.len(), 8, "{found:?}");
+    assert!(
+        found[0].1.contains("import static zz.Local.LIMIT;"),
+        "{}",
+        found[0].1
+    );
+}

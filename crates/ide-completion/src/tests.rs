@@ -2232,8 +2232,7 @@ class Main {
     assert!(!labels(&items).contains(&"sharedNameHidden"));
 }
 
-/// Names with many overloads (`assertThat`) cannot flood the list: past the item limit the
-/// remaining names are skipped.
+/// Names with many overloads (`assertThat`) cannot flood the list: the item limit is exact.
 #[test]
 fn unimported_static_members_stop_at_the_item_limit() {
     let mut text = String::from("//- /lib/Bulk.java\npackage lib;\n\npublic class Bulk {\n");
@@ -2256,8 +2255,187 @@ fn unimported_static_members_stop_at_the_item_limit() {
                 .any(|e| e.new_text.contains("import static"))
         })
         .count();
-    assert_eq!(
-        offered, 60,
-        "two names of 30 overloads, the third is skipped"
+    assert_eq!(offered, 40, "the cap holds inside a name's overloads too");
+}
+
+#[test]
+fn default_package_owner_is_inserted_qualified_and_only_in_the_default_package() {
+    let util = "//- /Util.java\npublic class Util {\n    public static int helperValue() { return 1; }\n}\n";
+    // 默认包的文件：`import static Util.x` 不合法，写 `Util.helperValue()`
+    let text = format!("{util}//- /Main.java\nclass Main {{\n    int f() {{\n        return helperVal$0\n    }}\n}}\n");
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    let item = find(&items, "helperValue");
+    assert!(item.additional_edits.is_empty());
+    assert_eq!(item.insert_text, "Util.helperValue()");
+    // 别的包里引用不了默认包的类
+    let text = format!("{util}//- /app/Main.java\npackage app;\n\nclass Main {{\n    int f() {{\n        return helperVal$0\n    }}\n}}\n");
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    assert!(
+        !labels(&items).contains(&"helperValue"),
+        "{:?}",
+        labels(&items)
+    );
+    // 默认包类的成员类
+    let text = "//- /Outer.java\npublic class Outer {\n    public static class Inner {\n        public static final int NAME_VALUE = 1;\n    }\n}\n//- /Main.java\nclass Main {\n    int f() {\n        return NAME_$0\n    }\n}\n";
+    let items = complete_with(text, &[], &[], &CompletionConfig::default());
+    let item = find(&items, "NAME_VALUE");
+    assert!(item.additional_edits.is_empty());
+    assert_eq!(item.insert_text, "Outer.Inner.NAME_VALUE");
+}
+
+#[test]
+fn members_already_in_scope_through_the_class_hierarchy_are_not_offered_again() {
+    let base = "//- /lib/Base.java\npackage lib;\n\npublic class Base {\n    public static int helperValue() { return 1; }\n}\n//- /lib/Sub.java\npackage lib;\n\npublic class Sub extends Base {}\n";
+    // (文件, 不该出现的所属类)
+    let cases = [
+        // 自己声明的
+        ("package app;\n\nclass Main {\n    static int helperValue() { return 1; }\n    int f() { return helperVal$0 }\n}\n", "(app.Main)"),
+        // 外层类声明的
+        ("package app;\n\nclass Main {\n    static int helperValue() { return 1; }\n    class Inner {\n        int f() { return helperVal$0 }\n    }\n}\n", "(app.Main)"),
+        // 父类
+        ("package app;\n\nimport lib.Base;\n\nclass Main extends Base {\n    int f() { return helperVal$0 }\n}\n", "(lib.Base)"),
+        // 静态上下文里也一样
+        ("package app;\n\nimport lib.Base;\n\nclass Main extends Base {\n    static int f() { return helperVal$0 }\n}\n", "(lib.Base)"),
+        // 静态导入了继承这个成员的子类
+        ("package app;\n\nimport static lib.Sub.*;\n\nclass Main {\n    int f() { return helperVal$0 }\n}\n", "(lib.Base)"),
+    ];
+    for (case, forbidden) in cases {
+        let items = complete_with(
+            &format!("{base}//- /app/Main.java\n{case}"),
+            &[],
+            &[],
+            &CompletionConfig::default(),
+        );
+        let found: Vec<_> = items.iter().filter(|i| i.label == "helperValue").collect();
+        assert!(!found.is_empty(), "{case}");
+        assert!(
+            found.iter().all(|i| !i
+                .label_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains(forbidden)),
+            "{case}: {:?}",
+            found
+                .iter()
+                .map(|i| (&i.insert_text, &i.label_detail))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn an_instance_member_of_the_class_blocks_the_static_import_in_a_static_context() {
+    let text = format!(
+        "{HELPER}//- /app/Main.java\npackage app;\n\nclass Main {{\n    int helperValue() {{ return 1; }}\n    static int f() {{ return helperVal$0 }}\n}}\n"
+    );
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    for item in items.iter().filter(|i| i.label == "helperValue") {
+        assert!(
+            !item
+                .additional_edits
+                .iter()
+                .any(|e| e.new_text.contains("import static")),
+            "{item:?}"
+        );
+    }
+    assert!(items
+        .iter()
+        .any(|i| i.label == "helperValue" && i.insert_text.starts_with("Helper.")));
+}
+
+#[test]
+fn valid_candidates_are_not_starved_by_filtered_ones_ranked_before_them() {
+    let mut text = String::new();
+    for i in 0..25 {
+        text.push_str(&format!(
+            "//- /hidden/Hidden{i}.java\npackage hidden;\n\nclass Hidden{i} {{\n    public static int starveA{i:02}() {{ return 1; }}\n}}\n"
+        ));
+    }
+    text.push_str("//- /lib/Open.java\npackage lib;\n\npublic class Open {\n    public static int starveZ00() { return 1; }\n}\n");
+    text.push_str(
+        "//- /app/Main.java\npackage app;\n\nclass Main {\n    int f() { return starve$0 }\n}\n",
+    );
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    assert!(
+        labels(&items).contains(&"starveZ00"),
+        "{:?}",
+        labels(&items)
+    );
+    assert!(!labels(&items).iter().any(|l| l.starts_with("starveA")));
+}
+
+#[test]
+fn nested_owner_interface_constant_and_field_with_a_method_of_the_same_name() {
+    let text = r#"
+//- /lib/Outer.java
+package lib;
+
+public class Outer {
+    public static class Inner {
+        public static final int NESTED_LIMIT = 1;
+    }
+}
+//- /lib/Consts.java
+package lib;
+
+public interface Consts {
+    int IFACE_LIMIT = 3;
+}
+//- /lib/Both.java
+package lib;
+
+public class Both {
+    public static int both = 1;
+    public static int both() { return 2; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    int f() { return NESTED_$0 }
+}
+"#;
+    let items = complete_with(text, &[], &[], &CompletionConfig::default());
+    let item = find(&items, "NESTED_LIMIT");
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import static lib.Outer.Inner.NESTED_LIMIT;"));
+
+    let items = complete_with(
+        &text.replace("NESTED_$0", "IFACE_$0"),
+        &[],
+        &[],
+        &CompletionConfig::default(),
+    );
+    let item = find(&items, "IFACE_LIMIT");
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import static lib.Consts.IFACE_LIMIT;"));
+
+    let items = complete_with(
+        &text.replace("NESTED_$0", "bot$0").replace("bot", "bo"),
+        &[],
+        &[],
+        &CompletionConfig::default(),
+    );
+    assert!(
+        items.iter().all(|i| i.label != "both"),
+        "prefix under three characters"
+    );
+    let items = complete_with(
+        &text.replace("NESTED_$0", "both$0"),
+        &[],
+        &[],
+        &CompletionConfig::default(),
+    );
+    let kinds: Vec<_> = items
+        .iter()
+        .filter(|i| i.label == "both" && !i.additional_edits.is_empty())
+        .map(|i| i.insert_text.as_str())
+        .collect();
+    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    assert!(
+        kinds.contains(&"both") && kinds.contains(&"both()"),
+        "{kinds:?}"
     );
 }

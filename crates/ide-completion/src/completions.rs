@@ -500,12 +500,14 @@ fn static_imports(acc: &mut Completions, ctx: &CompletionContext<'_>) {
 
 /// 未导入的类的静态成员至少要输入这么多个字符才会搜索：短前缀能命中成千上万个名字
 const UNIMPORTED_STATIC_MIN_PREFIX: usize = 3;
-/// 一次最多取多少个（类，成员名）
+/// 一次最多给出多少个（类，成员名）
 const UNIMPORTED_STATIC_LIMIT: usize = 20;
-/// 重载多的名字（`assertThat` 有几十个）会让候选数和渲染开销成倍增加：加到这么多条就不再处理后面的名字
+/// 检索时多取几倍：不可访问、已经导入的候选在检索之后才筛掉，免得排在后面的有效候选被挤出去
+const UNIMPORTED_STATIC_OVERFETCH: usize = 3;
+/// 重载多的名字（`assertThat` 有几十个）会让候选数和渲染开销成倍增加：一次请求最多加这么多条
 const UNIMPORTED_STATIC_ITEM_LIMIT: usize = 40;
 
-/// 这个文件是不是已经静态导入了 `class.name`（按名字或整个类）。
+/// 这个文件是不是已经静态导入了 `class.name`（按名字或整个类，导入的是子类时继承来的成员也算）。
 fn statically_imported(ctx: &CompletionContext<'_>, class: ClassId, name: &str) -> bool {
     item_tree(ctx.db, ctx.file)
         .imports
@@ -521,12 +523,23 @@ fn statically_imported(ctx: &CompletionContext<'_>, class: ClassId, name: &str) 
                 }
             };
             member.is_none_or(|member| member == name)
-                && resolve_qualified(ctx, owner) == Some(class)
+                && resolve_qualified(ctx, owner)
+                    .is_some_and(|imported| hir::is_subclass_of(ctx.db, imported, class))
         })
 }
 
+/// 当前类、外层类（以及它们继承来的）有没有叫 `name` 的成员：有的话不加限定地写 `name` 指的是它，
+/// 不管它是不是静态的、这里是不是静态上下文。
+fn enclosing_declares(ctx: &CompletionContext<'_>, name: &str) -> bool {
+    ctx.enclosing_classes().iter().any(|&class| {
+        let ty = this_ty(ctx.db, class);
+        lookup_field(ctx.db, &ty, name).is_some() || !lookup_methods(ctx.db, &ty, name).is_empty()
+    })
+}
+
 /// 不带限定的 `toLi|`：工作区和常用类里没有 import 的静态成员。采纳时加 `import static`；
-/// 名字已经被作用域里的东西占了，或者 `autoImport` 关闭时，改成插入 `Collectors.toList()`。
+/// 名字已经被作用域里的东西占了、`autoImport` 关闭或者类在默认包（没法 import）时，
+/// 改成插入 `Collectors.toList()`。
 fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>) {
     if !ctx.config.unimported_static_members
         || ctx.prefix.chars().count() < UNIMPORTED_STATIC_MIN_PREFIX
@@ -534,11 +547,29 @@ fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>)
         return;
     }
     let db = ctx.db;
-    // 作用域里已经有的名字：再静态导入同名成员只会被它们遮住或冲突
-    let taken: FxHashSet<String> = acc.items.iter().map(|item| item.lookup.clone()).collect();
+    let hits = search_static_members(
+        db,
+        &ctx.prefix,
+        UNIMPORTED_STATIC_LIMIT * UNIMPORTED_STATIC_OVERFETCH,
+    );
+    if hits.is_empty() {
+        return;
+    }
+    // 作用域里已经有的名字（局部变量、成员、已有的静态 import）：再静态导入同名成员只会被遮住或冲突。
+    // 只看会用到的名字，不为整个候选列表建表
+    let hit_names: FxHashSet<&str> = hits.iter().map(|hit| hit.name.as_str()).collect();
+    let taken: FxHashSet<String> = acc
+        .items
+        .iter()
+        .filter(|item| hit_names.contains(item.lookup.as_str()))
+        .map(|item| item.lookup.clone())
+        .collect();
+    let file_package_is_empty = item_tree(db, ctx.file).package.is_empty();
     let first_item = acc.items.len();
-    for hit in search_static_members(db, &ctx.prefix, UNIMPORTED_STATIC_LIMIT) {
-        if acc.items.len() - first_item >= UNIMPORTED_STATIC_ITEM_LIMIT {
+    let has_room = |acc: &Completions| acc.items.len() - first_item < UNIMPORTED_STATIC_ITEM_LIMIT;
+    let mut offered = 0;
+    for hit in hits {
+        if offered == UNIMPORTED_STATIC_LIMIT || !has_room(acc) {
             break;
         }
         // 库里的类在索引里只记主副本：换成这个文件看得到的那一份
@@ -546,7 +577,13 @@ fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>)
         else {
             continue;
         };
-        if !hir::is_preferred_from(db, ctx.file, class)
+        // 当前类、外层类和它们的父类的成员本来就在作用域里，已经是候选了
+        let in_scope_class = ctx
+            .enclosing_classes()
+            .iter()
+            .any(|&enclosing| hir::is_subclass_of(db, enclosing, class));
+        if in_scope_class
+            || !hir::is_preferred_from(db, ctx.file, class)
             || !class_accessible(ctx, class)
             || statically_imported(ctx, class, &hit.name)
         {
@@ -555,8 +592,17 @@ fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>)
         let (Some(owner), Some(data)) = (importable_name(db, class), class_data(db, class)) else {
             continue;
         };
+        // 默认包的类只有默认包里的文件能引用，而且 `import static` 不能写它
+        let default_package = data.package().is_empty();
+        if default_package && !file_package_is_empty {
+            continue;
+        }
+        offered += 1;
+        let name_taken = taken.contains(hit.name.as_str()) || enclosing_declares(ctx, &hit.name);
         // 插入形式：静态导入，或者带限定符的写法（限定符本身没 import 时一并补上）
-        let (qualifier, edit) = if ctx.config.auto_import && !taken.contains(hit.name.as_str()) {
+        let (qualifier, edit) = if default_package {
+            (Some(owner.clone()), None)
+        } else if ctx.config.auto_import && !name_taken {
             let member = format!("{owner}.{}", hit.name);
             (None, Some(insert_static_import(db, ctx.file, &member)))
         } else {
@@ -577,6 +623,9 @@ fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>)
             }
         }
         for method in lookup_methods(db, &ty, &hit.name) {
+            if !has_room(acc) {
+                break;
+            }
             let flags = method_flags(ctx, &method);
             if method.id.class == class && flags.is_static() && visible(ctx, flags, class) {
                 acc.add_method(ctx, &method, score::TYPE_UNIMPORTED, false);

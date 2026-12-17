@@ -651,26 +651,43 @@ impl std::fmt::Debug for LibraryStaticMembers {
     }
 }
 
+/// 一个文件 import 的类的路径（`import a.B`、`import static a.B.x` 的 `a.B`、`import static a.B.*` 的
+/// `a.B`），去重排序。按文件缓存：别的签名变了而 import 没变时结果不变，下游不用重新解析路径。
+#[salsa::tracked]
+fn file_imported_class_paths(db: &dyn Db, file: SourceFile) -> Arc<Vec<Vec<SmolStr>>> {
+    let mut paths: Vec<Vec<SmolStr>> = item_tree(db, file)
+        .imports
+        .iter()
+        .filter_map(|import| match (import.is_static, import.is_on_demand) {
+            (false, true) => None,
+            (true, false) => import
+                .segments
+                .split_last()
+                .map(|(_, owner)| owner.to_vec()),
+            _ => Some(import.segments.clone()),
+        })
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    Arc::new(paths)
+}
+
 /// 要收录静态成员的库类：工作区文件 import 过的类（含 `import static` 的所属类）加上常用类，
-/// 不含工作区自己的类。只依赖各文件的 import，结果是排好序的类集合：改的不是 import 时它不变，
+/// 不含工作区自己的类。每条不同的路径只解析一次。结果是排好序的类集合：改的不是 import 时它不变，
 /// 下游的索引也就不会重建。
 #[salsa::tracked]
 fn static_member_library_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
     let workspace_files = workspace_source_files(db);
     let workspace_set: rustc_hash::FxHashSet<SourceFile> =
         workspace_files.iter().copied().collect();
+    let mut seen_paths: rustc_hash::FxHashSet<Vec<SmolStr>> = rustc_hash::FxHashSet::default();
     let mut classes: rustc_hash::FxHashSet<ClassId> = rustc_hash::FxHashSet::default();
     for file in workspace_files.iter() {
-        for import in &item_tree(db, *file).imports {
-            let segments = match (import.is_static, import.is_on_demand) {
-                (false, true) => continue,
-                (true, false) => match import.segments.split_last() {
-                    Some((_, owner)) => owner,
-                    None => continue,
-                },
-                _ => &import.segments[..],
-            };
-            classes.extend(hir::resolve_qualified_class(db, segments));
+        for path in file_imported_class_paths(db, *file).iter() {
+            if !seen_paths.contains(path) {
+                classes.extend(hir::resolve_qualified_class(db, path));
+                seen_paths.insert(path.clone());
+            }
         }
     }
     classes.extend(

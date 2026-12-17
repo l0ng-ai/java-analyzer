@@ -466,7 +466,8 @@ pub(super) fn create_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 }
 
 /// 光标在一个解析不了的简单名上（`TEST1`、`toList()`）：给每个声明了这个 public static 成员的类提供
-/// "静态导入"。和补全共用静态成员索引（工作区源码含生成目录、工作区里 import 过的库类、常用类）。
+/// "静态导入"。不受 `completion.unimportedStaticMembers` 影响（代码操作拿不到补全配置，用户主动触发）。
+/// 和补全共用静态成员索引（工作区源码含生成目录、工作区里 import 过的库类、常用类）。
 pub(super) fn import_static_member(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(name_ref) = unresolved_name_at_cursor(ctx) else {
         return;
@@ -486,7 +487,9 @@ pub(super) fn import_static_member(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let name = name_ref.text().to_string();
     let db = ctx.db;
     let from = ctx.sema.enclosing_class(ctx.file, name_ref.syntax());
-    let mut owners: Vec<(String, String)> = Vec::new();
+    let file_tree = hir::item_tree(ctx.db, ctx.file);
+    let package = file_tree.package.as_str();
+    let mut owners: Vec<((bool, bool), String, String)> = Vec::new();
     for class in static_member_owners(db, &name) {
         // 只提供这个文件看得到的那一份类
         let Some(class) = hir::lookup_class_from(db, Some(ctx.file), &class.binary_name(db))
@@ -517,13 +520,26 @@ pub(super) fn import_static_member(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if !accessible || !declares {
             continue;
         }
+        // 默认包的类写不进 `import static`
+        if data.package().is_empty() {
+            continue;
+        }
         if let Some(qualified) = importable_name(db, class) {
-            owners.push((qualified, data.name.to_string()));
+            let rank = (
+                data.package() != package,
+                hir::class_source_file(db, class).is_none(),
+            );
+            owners.push((rank, qualified, data.name.to_string()));
         }
     }
+    // 同一个包的排在前面，其次是工作区自己的类，再按名字
     owners.sort();
     owners.dedup();
     owners.truncate(8);
+    let owners: Vec<(String, String)> = owners
+        .into_iter()
+        .map(|(_, qualified, simple)| (qualified, simple))
+        .collect();
     for (qualified, simple) in &owners {
         // 简单名撞了才在标签里写全名
         let owner = if owners.iter().filter(|(_, s)| s == simple).count() > 1 {
