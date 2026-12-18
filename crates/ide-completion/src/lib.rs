@@ -168,7 +168,9 @@ pub fn completions(
             prefix_dependent = true;
             if switch_scrutinee.is_none() {
                 smart::lambda_for_expected(&mut acc, &ctx);
+                smart::anonymous_for_expected(&mut acc, &ctx);
                 smart::constants_of_expected(&mut acc, &ctx);
+                smart::class_literals_of_expected(&mut acc, &ctx);
             }
             let scope = completions::complete_expr(&mut acc, &ctx, switch_scrutinee.as_ref());
             if switch_scrutinee.is_none() {
@@ -190,6 +192,7 @@ pub fn completions(
                 // `@Foo(CONST)`：第一个参数也可以直接是 `value` 的值
                 prefix_dependent = true;
                 smart::constants_of_expected(&mut acc, &ctx);
+                smart::class_literals_of_expected(&mut acc, &ctx);
                 completions::complete_expr(&mut acc, &ctx, None);
                 extras::expr_keywords(&mut acc, &ctx, false);
             }

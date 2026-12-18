@@ -54,6 +54,12 @@ struct ImportPositions {
     package_end: Option<TextSize>,
 }
 
+/// 暂停（`true`）或恢复 [`import_positions`] 的 LRU 上限（和下面属性里的值一致），
+/// 见 `ide::AnalysisHost::release_replaced_results`。
+pub fn suspend_import_positions_lru(db: &mut dyn Db, suspend: bool) {
+    import_positions::set_lru_capacity(db, if suspend { usize::MAX } else { 64 });
+}
+
 #[salsa::tracked(returns(ref), lru = 64)]
 fn import_positions(db: &dyn Db, file: SourceFile) -> ImportPositions {
     let cu = base_db::parse(db, file).tree();
@@ -89,6 +95,36 @@ fn import_positions(db: &dyn Db, file: SourceFile) -> ImportPositions {
 /// 生成插入 `import <qualified_name>;` 的编辑：按 import 布局放进所属的组，组内按字母序。
 pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> TextEdit {
     insert_import_line(db, file, qualified_name, false)
+}
+
+/// 一次插入几条 import：同一组里的合并成一个编辑（按字母序连在一起，位置由组里第一条决定），
+/// 不会在每条之间多出空行。
+pub fn insert_imports(db: &dyn Db, file: SourceFile, qualified_names: &[String]) -> Vec<TextEdit> {
+    let layout = import_layout(db, file);
+    let mut names: Vec<&String> = qualified_names.iter().collect();
+    names.sort_by_key(|name| (layout.group_of(name, false), name.as_str()));
+    names.dedup();
+    let mut edits: Vec<TextEdit> = Vec::new();
+    let mut start = 0;
+    while start < names.len() {
+        let group = layout.group_of(names[start], false);
+        let end = names[start..]
+            .iter()
+            .position(|name| layout.group_of(name, false) != group)
+            .map_or(names.len(), |len| start + len);
+        let mut edit = insert_import(db, file, names[start]);
+        if end - start > 1 {
+            let first = format!("import {};", names[start]);
+            let lines: Vec<String> = names[start..end]
+                .iter()
+                .map(|name| format!("import {name};"))
+                .collect();
+            edit.new_text = edit.new_text.replacen(&first, &lines.join("\n"), 1);
+        }
+        edits.push(edit);
+        start = end;
+    }
+    edits
 }
 
 /// 生成插入 `import static <qualified_member>;` 的编辑，例如 `java.util.stream.Collectors.toList`。
