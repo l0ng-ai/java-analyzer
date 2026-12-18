@@ -979,6 +979,81 @@ class Other {
     );
 }
 
+/// `import static p.Tree.*` 让 `Tree` 的父类型解析回到 `Tree` 自己的成员类型。编辑后 salsa
+/// 验证旧的祖先表时直接重算父类型查询，回到自己的递归要照样截断，不能报依赖循环。
+#[test]
+fn edit_revalidates_supers_resolved_through_own_static_import() {
+    let mut fx = fixture(
+        r#"
+//- /p/Tree.java
+package p;
+
+import q.*;
+import static p.Tree.*;
+
+public interface Tree extends Base {}
+//- /q/Base.java
+package q;
+
+public interface Base {}
+"#,
+    );
+    let tree = hir::lookup_class(&fx.db, "p/Tree").unwrap();
+    let base = hir::lookup_class(&fx.db, "q/Base").unwrap();
+    assert!(hir::all_supers(&fx.db, tree).contains(&base));
+
+    let file = source(&fx, "/p/Tree.java");
+    replace(&mut fx.db, file, "Base {", "Base, Runnable {");
+    assert!(hir::all_supers(&fx.db, tree).contains(&base));
+}
+
+/// 两个类互相 `import static` 对方：先后编辑两边，祖先表都能重新验证。
+#[test]
+fn edit_revalidates_supers_resolved_through_each_others_static_import() {
+    let mut fx = fixture(
+        r#"
+//- /p/A.java
+package p;
+
+import q.*;
+import static p.B.*;
+
+public class A implements Left {}
+//- /p/B.java
+package p;
+
+import q.*;
+import static p.A.*;
+
+public class B implements Right {}
+//- /q/Left.java
+package q;
+
+public interface Left {}
+//- /q/Right.java
+package q;
+
+public interface Right {}
+"#,
+    );
+    let a = hir::lookup_class(&fx.db, "p/A").unwrap();
+    let b = hir::lookup_class(&fx.db, "p/B").unwrap();
+    let left = hir::lookup_class(&fx.db, "q/Left").unwrap();
+    let right = hir::lookup_class(&fx.db, "q/Right").unwrap();
+    assert!(hir::all_supers(&fx.db, b).contains(&right));
+    assert!(hir::all_supers(&fx.db, a).contains(&left));
+
+    let file = source(&fx, "/p/A.java");
+    replace(&mut fx.db, file, "Left {", "Left, Runnable {");
+    assert!(hir::all_supers(&fx.db, a).contains(&left));
+    assert!(hir::all_supers(&fx.db, b).contains(&right));
+
+    let file = source(&fx, "/p/B.java");
+    replace(&mut fx.db, file, "Right {", "Right, Runnable {");
+    assert!(hir::all_supers(&fx.db, a).contains(&left));
+    assert!(hir::all_supers(&fx.db, b).contains(&right));
+}
+
 /// 重新导入换掉类路径之后，旧的一整代结果（连同旧的类路径）不必等到下一次编辑才释放：
 /// 没有快照时 [`AnalysisHost::release_replaced_results`] 就放掉它们，而且不开新版本，
 /// 现有缓存照常复用；还有快照时什么也不做，不打断快照上的查询。
