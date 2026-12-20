@@ -6049,10 +6049,9 @@ class Main {
     assert!(assist(&fixture(
         "class A extends Exception {} class B extends A {} class Main { void f() { try {} catch (A$0 | B e) {} } }"
     ), "split_multi_catch").is_none());
-    assert!(
-        assist(
-            &fixture(
-                r#"
+    assert!(assist(
+        &fixture(
+            r#"
 interface Marker {}
 class A extends Exception implements Marker {}
 class B extends Exception implements Marker {}
@@ -6061,11 +6060,10 @@ class Main {
     void f() { try { g(); } catch (A$0 | B e) { e.printStackTrace(); } }
 }
 "#
-            ),
-            "split_multi_catch"
-        )
-        .is_none()
-    );
+        ),
+        "split_multi_catch"
+    )
+    .is_none());
 }
 
 #[test]
@@ -6156,7 +6154,8 @@ class Main { void fail() throws A, B, C {}
     let text = assist(
         &fixture("class Main { void f() { tr$0y {} finally {} } }"),
         "add_catch_clause",
-    ).unwrap();
+    )
+    .unwrap();
     assert!(text.contains("catch (RuntimeException e)"), "{text}");
     assert!(text.contains("throw e;"), "{text}");
 }

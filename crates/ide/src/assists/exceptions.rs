@@ -2,11 +2,11 @@
 //! checked-exception contract intact; decline rewrites when they cannot be
 //! established from the current source and semantic model.
 
-use hir::{Definition, Ty, Visibility, class_header, is_subtype};
-use ide_db::{TextEdit, search::find_references};
+use hir::{class_header, is_subtype, Definition, Ty, Visibility};
+use ide_db::{search::find_references, TextEdit};
 use syntax::{
-    SyntaxKind, SyntaxNode, TextSize,
     ast::{self, AstNode},
+    SyntaxKind, SyntaxNode, TextSize,
 };
 
 use super::{Assist, AssistCtx, AssistKind};
