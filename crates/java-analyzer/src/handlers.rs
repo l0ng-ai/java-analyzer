@@ -2410,8 +2410,8 @@ pub fn extract_superclass(
             problems: vec![lsp_ext::RefactorProblem {
                 severity: lsp_ext::RefactorSeverity::Error,
                 message: base_db::trs!(
-                    "客户端不支持在编辑里新建文件（workspaceEdit.resourceOperations 里没有 create）",
-                    "The client cannot create files in a workspace edit (no `create` in workspaceEdit.resourceOperations)"
+                    "客户端不支持在编辑里新建文件（需要 documentChanges 和 create 操作）",
+                    "The client cannot create files in a workspace edit (requires `documentChanges` and the `create` resource operation)"
                 )
                 .to_owned(),
                 location: None,

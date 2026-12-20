@@ -297,7 +297,7 @@ fn workspace_edit_impl(
             change_annotations: None,
         });
     }
-    let existing_file_edits = per_file.into_iter().map(|(uri, edits)| {
+    let mut existing_file_edits = per_file.into_iter().map(|(uri, edits)| {
         lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
             text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
                 uri,
@@ -307,6 +307,9 @@ fn workspace_edit_impl(
         })
     });
     let mut operations = Vec::new();
+    if !require_create {
+        operations.extend(existing_file_edits.by_ref());
+    }
     for (uri, text) in creates.into_iter().filter(|_| use_creates) {
         operations.push(lsp_types::DocumentChangeOperation::Op(
             lsp_types::ResourceOp::Create(lsp_types::CreateFile {
@@ -331,11 +334,7 @@ fn workspace_edit_impl(
             },
         ));
     }
-    if require_create {
-        operations.extend(existing_file_edits);
-    } else {
-        operations = existing_file_edits.chain(operations).collect();
-    }
+    operations.extend(existing_file_edits);
     operations.extend(
         renames
             .into_iter()
