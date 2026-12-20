@@ -80,6 +80,11 @@ struct AssistCtx<'a> {
 }
 
 impl AssistCtx<'_> {
+    /// 所在文件的平台
+    fn platform(&self) -> hir::Platform {
+        hir::Platform::of_file(self.db, self.file)
+    }
+
     fn assist(
         &self,
         id: &'static str,
@@ -574,7 +579,7 @@ fn super_constructor_params(
     if !explicit {
         return Some((Vec::new(), Vec::new()));
     }
-    let subst = hir::Subst::for_class(db, *sup, args);
+    let subst = hir::Subst::for_class(db, ctx.platform(), *sup, args);
     let tys: Vec<Ty> = sig.params.iter().map(|ty| ty.subst(&subst)).collect();
     if tys.iter().any(|ty| ty.contains_unknown()) {
         return None;
@@ -824,7 +829,7 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let mut members: Vec<Vec<String>> = Vec::new();
     // 生成的签名里写出来的类型：在这个文件里看不见的要加 import
     let mut used_tys: Vec<Ty> = Vec::new();
-    for candidate in all_methods(db, &this_ty(db, class)) {
+    for candidate in all_methods(db, ctx.platform(), &this_ty(db, class)) {
         if candidate.id.class == class {
             continue;
         }
@@ -842,9 +847,9 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             continue;
         }
         let params = render::method_params(db, candidate.id, &candidate.subst);
-        let ret = candidate.ret_ty(db);
+        let ret = candidate.ret_ty(db, ctx.platform());
         used_tys.push(ret.clone());
-        used_tys.extend(candidate.param_tys(db));
+        used_tys.extend(candidate.param_tys(db, ctx.platform()));
         let visibility =
             if method.flags.visibility() == Visibility::Protected && !owner.is_interface() {
                 "protected"
@@ -948,7 +953,12 @@ fn enclosing_classes(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> Vec<ClassId> {
 /// 菱形构造在没有目标类型时（`new HashMap<>().var`）推断不出被构造类的类型实参，类型里残留着
 /// 那个类自己的类型参数 `HashMap<K, V>`，照写会生成作用域里没有的类型：换成 `Object`。
 /// 提取位置在那个类里面时类型参数在作用域里，保留。
-fn fill_unbound_class_params(db: &dyn Db, ty: &Ty, scope: &[ClassId]) -> Ty {
+fn fill_unbound_class_params(
+    db: &dyn Db,
+    platform: hir::Platform,
+    ty: &Ty,
+    scope: &[ClassId],
+) -> Ty {
     match ty {
         Ty::Class(class, args) => {
             let unbound = |arg: &Ty| {
@@ -960,16 +970,16 @@ fn fill_unbound_class_params(db: &dyn Db, ty: &Ty, scope: &[ClassId]) -> Ty {
                 args.iter()
                     .map(|arg| {
                         if unbound(arg) {
-                            Ty::object(db)
+                            Ty::object(db, platform)
                         } else {
-                            fill_unbound_class_params(db, arg, scope)
+                            fill_unbound_class_params(db, platform, arg, scope)
                         }
                     })
                     .collect(),
             )
         }
         Ty::Array(element) => Ty::Array(std::sync::Arc::new(fill_unbound_class_params(
-            db, element, scope,
+            db, platform, element, scope,
         ))),
         other => other.clone(),
     }
@@ -1064,7 +1074,7 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         Some(Ty::Void) => return,
         Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
             let scope = enclosing_classes(ctx, expr.syntax());
-            let filled = fill_unbound_class_params(ctx.db, ty, &scope);
+            let filled = fill_unbound_class_params(ctx.db, ctx.platform(), ty, &scope);
             let Some(imports) = fixes::imports_for_types(ctx, &[&filled], &stmt) else {
                 return;
             };

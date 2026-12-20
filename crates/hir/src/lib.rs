@@ -25,7 +25,7 @@ pub use hir_def::{
     subpackages, workspace_item_trees, AccessorKind, AnnotationTargets, BinaryAnnotation,
     ClassData, ClassHeader, ClassId, ClassKind, ClassOrigin, FieldConstant, FieldData, FieldId,
     FieldRef, FileScope, GenericOwner, Import, ItemTree, MethodData, MethodId, MethodRef,
-    Modifiers, ModuleDeclData, ModuleGraph, ModuleInfo, Name, NullAnnotation, ParamData,
+    Modifiers, ModuleDeclData, ModuleGraph, ModuleInfo, Name, NullAnnotation, ParamData, Platform,
     PrimitiveType, TypeNs, TypeParamId, TypeRef, TypeScope, Visibility,
 };
 pub use hir_ty::{

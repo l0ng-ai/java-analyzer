@@ -26,7 +26,7 @@ use crate::{
 /// 在当前文件里解析完全限定名：同名的类有多份时取这个文件看得到的那一份，都看不到时取主副本。
 fn resolve_qualified(ctx: &CompletionContext<'_>, segments: &[SmolStr]) -> Option<ClassId> {
     hir::resolve_qualified_class_visible(ctx.db, ctx.file, segments)
-        .or_else(|| resolve_qualified_class(ctx.db, segments))
+        .or_else(|| resolve_qualified_class(ctx.db, ctx.platform, segments))
 }
 
 fn field_flags(ctx: &CompletionContext<'_>, field: &FieldCandidate) -> Modifiers {
@@ -86,14 +86,14 @@ fn members_of(
         MemberFilter::Unqualified { static_only } => is_static || !static_only,
     };
     if !methods_only {
-        for field in all_fields(db, ty) {
+        for field in all_fields(db, ctx.platform, ty) {
             let flags = field_flags(ctx, &field);
             if keep(flags.is_static()) && visible(flags, field.id.class) {
                 acc.add_field(ctx, &field, score_for(flags.is_static()));
             }
         }
     }
-    for method in all_methods(db, ty) {
+    for method in all_methods(db, ctx.platform, ty) {
         let flags = method_flags(ctx, &method);
         if keep(flags.is_static()) && visible(flags, method.id.class) {
             acc.add_method(ctx, &method, score_for(flags.is_static()), name_only);
@@ -239,7 +239,7 @@ fn instance_members(acc: &mut Completions, ctx: &CompletionContext<'_>, ty: &Ty,
                 if ctx
                     .expected_ty
                     .as_ref()
-                    .is_some_and(|expected| hir::is_assignable(ctx.db, ty, expected))
+                    .is_some_and(|expected| hir::is_assignable(ctx.db, ctx.platform, ty, expected))
                 {
                     item.score += score::EXPECTED_TYPE;
                 }
@@ -248,7 +248,7 @@ fn instance_members(acc: &mut Completions, ctx: &CompletionContext<'_>, ty: &Ty,
             members_of(
                 acc,
                 ctx,
-                &Ty::object(ctx.db),
+                &Ty::object(ctx.db, ctx.platform),
                 MemberFilter::Instance,
                 true,
                 method_ref,
@@ -314,7 +314,7 @@ pub(crate) fn complete_dot(
             return Some(local.ty);
         }
         for &class in ctx.enclosing_classes() {
-            if let Some(field) = lookup_field(db, &this_ty(db, class), name) {
+            if let Some(field) = lookup_field(db, ctx.platform, &this_ty(db, class), name) {
                 instance_members(acc, ctx, &field.ty, method_ref);
                 return Some(field.ty);
             }
@@ -482,13 +482,13 @@ fn static_imports(acc: &mut Completions, ctx: &CompletionContext<'_>) {
         if import.is_on_demand {
             if let Some(class) = resolve_qualified(ctx, &import.segments) {
                 let ty = Ty::class(class);
-                for field in all_fields(db, &ty) {
+                for field in all_fields(db, ctx.platform, &ty) {
                     let flags = field_flags(ctx, &field);
                     if flags.is_static() && visible(ctx, flags, field.id.class) {
                         acc.add_field(ctx, &field, score::STATIC_IMPORT);
                     }
                 }
-                for method in all_methods(db, &ty) {
+                for method in all_methods(db, ctx.platform, &ty) {
                     let flags = method_flags(ctx, &method);
                     if flags.is_static() && visible(ctx, flags, method.id.class) {
                         acc.add_method(ctx, &method, score::STATIC_IMPORT, false);
@@ -504,10 +504,10 @@ fn static_imports(acc: &mut Completions, ctx: &CompletionContext<'_>) {
             };
             let ty = Ty::class(class);
             // 按名字静态导入的成员是特意引进来用的，和本类的成员同档
-            if let Some(field) = lookup_field(db, &ty, member) {
+            if let Some(field) = lookup_field(db, ctx.platform, &ty, member) {
                 acc.add_field(ctx, &field, score::MEMBER);
             }
-            for method in lookup_methods(db, &ty, member) {
+            for method in lookup_methods(db, ctx.platform, &ty, member) {
                 acc.add_method(ctx, &method, score::MEMBER, false);
             }
         }
@@ -549,7 +549,8 @@ fn statically_imported(ctx: &CompletionContext<'_>, class: ClassId, name: &str) 
 fn enclosing_declares(ctx: &CompletionContext<'_>, name: &str) -> bool {
     ctx.enclosing_classes().iter().any(|&class| {
         let ty = this_ty(ctx.db, class);
-        lookup_field(ctx.db, &ty, name).is_some() || !lookup_methods(ctx.db, &ty, name).is_empty()
+        lookup_field(ctx.db, ctx.platform, &ty, name).is_some()
+            || !lookup_methods(ctx.db, ctx.platform, &ty, name).is_empty()
     })
 }
 
@@ -632,13 +633,13 @@ fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>)
         };
         let start = acc.items.len();
         let ty = Ty::class(class);
-        if let Some(field) = lookup_field(db, &ty, &hit.name) {
+        if let Some(field) = lookup_field(db, ctx.platform, &ty, &hit.name) {
             let flags = field_flags(ctx, &field);
             if field.id.class == class && flags.is_static() && visible(ctx, flags, class) {
                 acc.add_field(ctx, &field, score::TYPE_UNIMPORTED);
             }
         }
-        for method in lookup_methods(db, &ty, &hit.name) {
+        for method in lookup_methods(db, ctx.platform, &ty, &hit.name) {
             if !has_room(acc) {
                 break;
             }
@@ -1074,7 +1075,7 @@ pub(crate) fn enum_case_constants(
     if !class_data(db, class).is_some_and(|d| d.kind == hir::ClassKind::Enum) {
         return false;
     }
-    for field in all_fields(db, &Ty::class(class)) {
+    for field in all_fields(db, ctx.platform, &Ty::class(class)) {
         let is_constant = class_data(db, field.id.class)
             .and_then(|d| {
                 d.fields
