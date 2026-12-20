@@ -15,4 +15,4 @@ public class /*@child*/Child {
     }
 }
 
-//? extract_superclass child Parent "common()" "abstract:specific()" ; has "class Child extends Parent" ; has "//- Parent.java" ; has "abstract class Parent" ; has "int specific();" ; has "return common();" ; lacks "class Child extends Parent {\n    public int common()"
+//? extract_superclass child Parent "common() : int" "abstract:specific() : int" ; has "class Child extends Parent" ; has "//- Parent.java" ; has "abstract class Parent" ; has "int specific();" ; has "return common();" ; lacks "class Child extends Parent {\n    public int common()"
