@@ -110,8 +110,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   metadata is not consulted until the Maven fetch fallback runs. Duplicate classes on the class
   path use the first jar's copy for stubs and subtype tables, and Spring configuration files
   resolve types globally. Source files that are not open in the editor are decoded with their
-  module's source encoding, except that a file which is valid UTF-8 is always read as UTF-8 (many
-  projects declare GBK but contain only ASCII or UTF-8); modules without a recognized encoding,
+  module's source encoding. Explicit UTF-16 is honored even when its bytes are valid UTF-8; for
+  other encodings, valid UTF-8 is still preferred (many projects declare GBK but contain only
+  ASCII or UTF-8). Modules without a recognized encoding,
   Spring configuration files, `lombok.config` and `.editorconfig` are read as UTF-8 (invalid bytes
   become U+FFFD). The server never writes workspace files itself, so edits to closed files are
   saved by the editor in the encoding it uses for them.
@@ -127,3 +128,44 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   an exception event queued while a `continue` cancels its suspension is attributed by comparing
   the thread's top frame with the event location; when that location cannot be compared (native
   method, redefined class) the adapter may still stop at a later exception's location.
+
+### Catch/finally code actions (OpenIDEA #682)
+
+These are standard textDocument/codeAction assists, including the lazy
+codeAction/resolve path; there is no new Java-specific request. OpenIDEA uses
+ordinary language-server code actions in the editor through its
+[code-action dispatch](https://github.com/l0ng-ai/openidea/blob/05f6554613d8e80006f5d7ed3526c3675d620cb0/crates/ide-lsp/src/lib.rs). The JDT LS
+[correction messages](https://github.com/eclipse-jdtls/eclipse.jdt.ls/blob/7b9415cc784340d8e94a835667b3a193694527f2/org.eclipse.jdt.ls.core/src/org/eclipse/jdt/ls/core/internal/corrections/CorrectionMessages.properties)
+list adding catch/multi-catch clauses, adding exceptions to existing catches,
+replacing a catch or one exception with throws, removing catches/exceptions,
+adding finally, using separate catch blocks, combining catch blocks and moving
+selected exceptions to separate blocks. Some standalone JDT quick-assist
+dispatches are commented out in
+[QuickAssistProcessor](https://github.com/eclipse-jdtls/eclipse.jdt.ls/blob/7b9415cc784340d8e94a835667b3a193694527f2/org.eclipse.jdt.ls.core/src/org/eclipse/jdt/ls/core/internal/text/correction/QuickAssistProcessor.java);
+the labels are an inventory, not a claim that every one is active in a
+particular bundled JDT LS.
+
+* Adding a catch chooses escaping checked types and appends after narrower
+  existing catches, before finally. For already valid code it rethrows the
+  exception unchanged. If the checked exception is unhandled, the explicitly
+  labelled quick fix wraps it with its cause, keeping unchecked exceptions
+  propagating. Unresolved thrown types are never guessed. If no checked type
+  can be inferred, an uncaught runtime exception can be rethrown as a
+  scaffold. Adding an empty finally preserves behavior.
+* Splitting a multi-catch preserves a used parameter's single-class LUB using
+  a final alias, so overload resolution does not narrow. If that LUB is
+  unknown or an intersection, or the alias would lose precise-rethrow
+  typing, the assist is absent. Pure rethrows and unused parameters don't
+  need the alias. Adjacent identical catch bodies can combine only when
+  changing the caught parameter type cannot change evaluation.
+* Moving a catch to throws only removes pure rethrows, never a handler that
+  logs, cleans up or consumes an exception. Refuse a later covering catch,
+  comments that would be lost, lambdas, initializers and constructors. An
+  existing throws list may suffice; adding a new declaration is limited to
+  unreferenced private methods so no source caller or overriding method
+  contract needs to change. Moving a declared checked exception into a local
+  catch also requires an unreferenced private method; its explicit wrapping
+  label describes the deliberate behavioral change and retains the cause.
+* The JDT-style arbitrary handler removal, changing a catch's checked type
+  in place, and widening an existing catch are not offered without enough
+  proof to preserve handler behavior and overload selection.

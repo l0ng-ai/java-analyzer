@@ -20,13 +20,14 @@ pub use crate::{
         type_param_bounds, FieldSig, MethodSig,
     },
     members::{
-        all_fields, all_methods, constructors, functional_method, is_accessible, is_accessible_via,
-        is_constructor_accessible, lookup_field, lookup_methods, FieldCandidate, MethodCandidate,
+        all_fields, all_fields_matching, all_methods, all_methods_matching, constructors,
+        functional_method, is_accessible, is_accessible_via, is_constructor_accessible,
+        lookup_field, lookup_methods, FieldCandidate, MethodCandidate,
     },
     method_resolution::{resolve_call, Arg, Call, Inference},
     subtype::{
         all_super_tys, binary_numeric_promotion, find_super, find_super_keeping_raw, is_assignable,
-        is_subtype, primitive_widens,
+        is_subtype, lub, primitive_widens,
     },
     ty::{type_param_name, Subst, Ty, Wildcard},
 };

@@ -347,6 +347,17 @@ pub fn constructors(db: &dyn Db, class: ClassId, subst: &Subst) -> Vec<MethodCan
 
 /// 接收者类型上所有可见的字段（子类的同名字段遮蔽父类的）。
 pub fn all_fields(db: &dyn Db, platform: hir_def::Platform, receiver: &Ty) -> Vec<FieldCandidate> {
+    all_fields_matching(db, platform, receiver, |_| true)
+}
+
+/// Enumerate only names accepted by `matches`. Hiding is defined by the
+/// field name, so filtering whole names cannot change a surviving candidate.
+pub fn all_fields_matching(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    matches: impl Fn(&str) -> bool,
+) -> Vec<FieldCandidate> {
     let mut res: Vec<FieldCandidate> = Vec::new();
     let mut seen: Vec<Name> = Vec::new();
     for ty in all_super_tys(
@@ -362,7 +373,7 @@ pub fn all_fields(db: &dyn Db, platform: hir_def::Platform, receiver: &Ty) -> Ve
         };
         let subst = Subst::for_member_access(db, platform, *class, args);
         for (idx, field) in data.fields.iter().enumerate() {
-            if seen.contains(&field.name) {
+            if !matches(&field.name) || seen.contains(&field.name) {
                 continue;
             }
             seen.push(field.name.clone());
@@ -389,6 +400,19 @@ pub fn all_methods(
     platform: hir_def::Platform,
     receiver: &Ty,
 ) -> Vec<MethodCandidate> {
+    all_methods_matching(db, platform, receiver, |_| true)
+}
+
+/// Filter names before signature lowering/substitution and override
+/// deduplication. All methods with a given name are either included or
+/// excluded together, so overloads, inherited winners and ordering of the
+/// retained candidates are identical to filtering `all_methods` afterwards.
+pub fn all_methods_matching(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    matches: impl Fn(&str) -> bool,
+) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
     let mut seen: Vec<((Name, Vec<Ty>), usize)> = Vec::new();
     for ty in all_super_tys(
@@ -406,6 +430,7 @@ pub fn all_methods(
         let raw_receiver_class = raw_receiver(db, *class, args);
         for (idx, method) in data.methods.iter().enumerate() {
             if method.is_constructor
+                || !matches(&method.name)
                 || (data.is_interface()
                     && method.flags.is_static()
                     && receiver.as_class() != Some(*class))

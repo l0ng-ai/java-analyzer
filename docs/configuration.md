@@ -10,7 +10,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | Key | Default | Description |
 |---|---|---|
 | `jdkHome` | Auto-detected | JDK installation directory. See [JDK selection](#jdk-selection). |
-| `encoding` | Unset | Encoding for reading sources of modules whose build declares none (for example `"GBK"`; Java aliases such as `MS936` and `Cp1252` are accepted, spelled as in the build file). Modules with a declared encoding still use it, and valid UTF-8 files are still read as UTF-8. For legacy projects stored in an encoding such as GBK; the equivalent of IntelliJ's project encoding. |
+| `encoding` | Unset | Encoding for reading sources of modules whose build declares none (for example `"GBK"`; Java aliases such as `MS936` and `Cp1252` are accepted, spelled as in the build file). Modules with a declared encoding still use it. Explicit UTF-16 (including LE/BE) takes precedence over UTF-8 detection; for other encodings, valid UTF-8 files are still read as UTF-8. For legacy projects stored in an encoding such as GBK; the equivalent of IntelliJ's project encoding. |
 | `maven.useCli` | `true` | Allow Maven to fetch missing artifacts and POMs during import. The importer prefers the wrapper, tries exact coordinates first, and falls back to exporting the reactor's class paths if needed. Modules in the reactor do not require a separate `mvn install`. Failed fetches are remembered for the life of the server. |
 | `maven.localRepository` | Auto-detected | Local Maven repository directory. The lookup order is described below. |
 | `maven.settings` | Unset | Override the user settings file at `~/.m2/settings.xml`. The importer reads the local repository and mirrors from this file and passes it to Maven with `-s`. For a settings file under a Maven installation's `conf/`, `${maven.home}` resolves to that installation. |
@@ -90,10 +90,12 @@ regardless of its version.
    `<toolchains><jdk><version>` (the lower bound of a range such as `[1.8,9)`), if set.
    Otherwise use the highest language level among all modules, including test sources.
    A workspace shares one JDK.
-2. Use `JAVA_HOME` immediately if it has the exact requested version. Otherwise look in
-   `JAVA_HOME` and the locations below for the lowest version at or above the requested
-   one. Among installations of that version, prefer a full JDK over a JRE.
-3. If no version was requested or all detected versions are too old, use `JAVA_HOME`
+2. The default JDK is a valid `JAVA_HOME`, or the JDK of the first `java` on `PATH` when
+   there is no valid `JAVA_HOME`. Use it immediately if it has the exact requested
+   version. Otherwise look at the default JDK, the JDK on `PATH`, and the locations below
+   for the lowest version at or above the requested one. Among installations of that version, prefer a
+   full JDK over a JRE.
+3. If no version was requested or all detected versions are too old, use the default JDK
    if available, or the highest detected version otherwise.
 
 | Platform | Locations |
