@@ -2064,7 +2064,7 @@ impl InferCtx<'_> {
             }
             None => {}
         }
-        if package_exists(db, &name) {
+        if package_exists(db, self.platform, &name) {
             self.result
                 .resolutions
                 .insert(range, Resolution::Package(name.clone()));
@@ -2198,7 +2198,7 @@ impl InferCtx<'_> {
                         .resolutions
                         .insert(range, Resolution::Class(class));
                     Value::Type(class)
-                } else if package_exists(db, &qualified) {
+                } else if package_exists(db, self.platform, &qualified) {
                     self.result
                         .resolutions
                         .insert(range, Resolution::Package(qualified.as_str().into()));

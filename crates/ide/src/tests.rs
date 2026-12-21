@@ -5196,7 +5196,9 @@ mod class_path_reads_in_queries {
         let mut host = AnalysisHost::new();
         host.apply_change(Change {
             files,
-            class_path: Some(Arc::new(ClassPath::build(vec![probe(), probe()]))),
+            class_paths: Some(Arc::new(base_db::ClassPaths::single(ClassPath::build(
+                vec![probe(), probe()],
+            )))),
             resources: Some(Arc::new(vec![ResourceFile {
                 file_id: config_id,
                 name: "application.properties".into(),
@@ -5525,9 +5527,11 @@ class OkUse {
     let mut host = AnalysisHost::new();
     host.apply_change(Change {
         files,
-        class_path: Some(Arc::new(ClassPath::build(vec![Arc::new(Memory {
-            classes: vec![("api/Consts".to_owned(), class)],
-        })]))),
+        class_paths: Some(Arc::new(base_db::ClassPaths::single(ClassPath::build(
+            vec![Arc::new(Memory {
+                classes: vec![("api/Consts".to_owned(), class)],
+            })],
+        )))),
         ..Change::default()
     });
     let analysis = host.analysis();
@@ -5728,9 +5732,9 @@ class SamePackage {
     let mut host = AnalysisHost::new();
     host.apply_change(Change {
         files,
-        class_path: Some(Arc::new(ClassPath::build(vec![Arc::new(Memory {
-            classes,
-        })]))),
+        class_paths: Some(Arc::new(base_db::ClassPaths::single(ClassPath::build(
+            vec![Arc::new(Memory { classes })],
+        )))),
         ..Change::default()
     });
     let analysis = host.analysis();
@@ -5869,7 +5873,9 @@ fn unimported_types_complete_from_the_module_library_version() {
             )),
         )],
         project: Some(Arc::new(project)),
-        class_path: Some(Arc::new(ClassPath::build(containers))),
+        class_paths: Some(Arc::new(base_db::ClassPaths::single(ClassPath::build(
+            containers,
+        )))),
         ..Change::default()
     });
     let position = FilePosition {
