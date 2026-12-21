@@ -715,6 +715,91 @@ fn maven_project_layout_is_recognized() {
     client.shutdown();
 }
 
+/// #736: a full reactor must link dependencies using the evaluated Maven
+/// coordinates, including a BOM and a sibling module with property expressions.
+#[test]
+fn large_maven_reactor_resolves_interpolated_sibling_imports() {
+    let group = "ja.reactor.coordinates";
+    let mut modules = String::from("<module>bom</module><module>api</module>");
+    let mut files = Vec::<(String, String)>::new();
+    let api = "package api; public class Token { public static int value() { return 42; } }";
+    let main =
+        "package app; import api.Token; class Main { int value() { return Token.value(); } }";
+    for i in 0..444 {
+        let module = format!("app-{i:03}");
+        modules.push_str(&format!("<module>{module}</module>"));
+        files.push((format!("{module}/pom.xml"), format!(
+            "<project><groupId>{group}</groupId><artifactId>{module}</artifactId><version>1</version>
+             <dependencyManagement><dependencies><dependency><groupId>{group}</groupId>
+             <artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope>
+             </dependency></dependencies></dependencyManagement><dependencies><dependency>
+             <groupId>{group}</groupId><artifactId>api</artifactId></dependency></dependencies></project>"
+        )));
+        if i == 0 || i == 443 {
+            files.push((format!("{module}/src/main/java/app/Main.java"), main.into()));
+        }
+    }
+    files.extend([
+        ("pom.xml".into(), format!(
+            "<project><groupId>{group}</groupId><artifactId>root</artifactId><version>1</version>
+             <packaging>pom</packaging><modules>{modules}</modules></project>")),
+        ("bom/pom.xml".into(), format!(
+            "<project><groupId>${{module.group}}</groupId><artifactId>bom</artifactId><version>1</version>
+             <packaging>pom</packaging><properties><module.group>{group}</module.group></properties>
+             <dependencyManagement><dependencies><dependency><groupId>{group}</groupId>
+             <artifactId>api</artifactId><version>1</version></dependency></dependencies>
+             </dependencyManagement></project>")),
+        ("api/pom.xml".into(), format!(
+            "<project><groupId>${{module.group}}</groupId><artifactId>${{module.artifact}}</artifactId>
+             <version>1</version><properties><module.group>{group}</module.group>
+             <module.artifact>api</module.artifact></properties></project>")),
+        ("api/src/main/java/api/Token.java".into(), api.into()),
+    ]);
+    let files: Vec<_> = files
+        .iter()
+        .map(|(p, text)| (p.as_str(), text.as_str()))
+        .collect();
+    let project = TempProject::new(&files);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "textDocument": { "diagnostic": {} } }),
+        json!({ "maven": { "useCli": false } }),
+    );
+    let expected = project.url("api/src/main/java/api/Token.java");
+    for relative in [
+        "app-000/src/main/java/app/Main.java",
+        "app-443/src/main/java/app/Main.java",
+    ] {
+        let uri = project.url(relative);
+        client.open(&uri, main);
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position_of(main, "Token.value", 0, 1),
+        });
+        let mut definition = Value::Null;
+        for () in polling() {
+            definition = client.request_raw("textDocument/definition", params.clone());
+            if definition[0]["uri"] == json!(expected) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(definition[0]["uri"], json!(expected), "{definition}");
+        assert_eq!(
+            definition[0]["range"]["start"],
+            position_of(api, "Token", 0, 0),
+            "{definition}"
+        );
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+        let diagnostics = report["items"].as_array().unwrap();
+        assert!(!diagnostics.iter().any(|d| d["severity"] == 1), "{report}");
+    }
+    client.shutdown();
+}
+
 /// 工作区根目录的 POM 只聚合了一部分子目录：旁边没列进 reactor 的独立 Maven 工程也要导入，
 /// 否则那个工程里的类跳不过去（根 POM 旁边摆着几个独立工程的历史仓库里很常见）。
 #[test]
@@ -808,6 +893,79 @@ fn closed_files_are_decoded_with_the_module_encoding() {
         position_of(utf8_text, "help()", 0, 0)
     );
     client.shutdown();
+}
+
+/// A decoded editor overlay must resolve closed files from the same Maven
+/// source root, even when their UTF-16 bytes happen to be valid UTF-8.
+#[test]
+fn closed_utf16_maven_entity_resolves_in_mapper() {
+    let mapper = "package app.mapper;\nimport app.entity.RequestLog;\npublic interface LogMapper extends java.util.List<RequestLog> {}\n";
+    let entity = "package app.entity;\npublic class RequestLog { private int id; }\n";
+    let entity_path = "src/main/java/app/entity/RequestLog.java";
+    let mapper_path = "src/main/java/app/mapper/LogMapper.java";
+    for (encoding, little_endian) in [("UTF-16LE", true), ("UTF-16BE", false), ("UTF-16", false)] {
+        let pom = format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+             <artifactId>a</artifactId><version>1</version><properties>\
+             <maven.compiler.source>1.8</maven.compiler.source>\
+             <project.build.sourceEncoding>{encoding}</project.build.sourceEncoding>\
+             </properties></project>"
+        );
+        let project = TempProject::new(&[("pom.xml", &pom), (entity_path, ""), (mapper_path, "")]);
+        let encode = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .flat_map(|unit| {
+                    if little_endian {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    }
+                })
+                .collect()
+        };
+        std::fs::write(project.path(entity_path), encode(entity)).unwrap();
+        std::fs::write(project.path(mapper_path), encode(mapper)).unwrap();
+        let mut client = Client::start(
+            &project.root,
+            json!({"window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {}}}),
+        );
+        let url = project.url(mapper_path);
+        client.open(&url, mapper);
+        // Wait for project load and index rather than treating a transient
+        // unresolved result during import as the regression.
+        client.wait_notification("$/progress", |p| {
+            p["token"] == "java-analyzer/index" && p["value"]["kind"] == "end"
+        });
+        for occurrence in 0..2 {
+            let result = client.request_raw(
+                "textDocument/definition",
+                json!({"textDocument": {"uri": url}, "position": position_of(mapper, "RequestLog", occurrence, 1)}),
+            );
+            assert_eq!(
+                result[0]["uri"],
+                json!(project.url(entity_path)),
+                "{encoding}: {result}"
+            );
+            assert_eq!(
+                result[0]["range"]["start"],
+                position_of(entity, "RequestLog", 0, 0),
+                "{encoding}: {result}"
+            );
+        }
+        let diagnostics = client.request_raw(
+            "textDocument/diagnostic",
+            json!({"textDocument": {"uri": url}}),
+        );
+        assert!(
+            diagnostics["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "unresolved-import"),
+            "{encoding}: {diagnostics}"
+        );
+        client.shutdown();
+    }
 }
 
 /// `java-analyzer/projectClasspath`：Maven 多模块工程的运行 / 测试类路径，和调试器算的一致。
@@ -5792,6 +5950,75 @@ fn invert_boolean_info_and_edit() {
     // 不是布尔符号
     let none = client.request_raw("java-analyzer/invertBooleanInfo", at(1, 15));
     assert_eq!(none, Value::Null);
+    client.shutdown();
+}
+
+#[test]
+fn invert_boolean_lsp_preserves_nan_semantics() {
+    // The exact transformed source below is executable Java, including NaN,
+    // infinities, signed zero, and boxed/mixed comparisons.
+    let original = r#"public class Compare {
+    public static boolean compare(double x, Float y, int z, int op) {
+        if (op == 0) return x < y;
+        if (op == 1) return x > y;
+        if (op == 2) return x <= z;
+        if (op == 3) return z >= y;
+        if (op == 4) return z < 1;
+        if (op == 5) return x == y;
+        return x != y;
+    }
+    public static void main(String[] args) {
+        for (double x : new double[]{Double.NaN, Double.NEGATIVE_INFINITY, -1.0, -0.0, 0.0, 1.0, Double.POSITIVE_INFINITY}) {
+            for (float y : new float[]{Float.NaN, Float.NEGATIVE_INFINITY, -1.0f, -0.0f, 0.0f, 1.0f, Float.POSITIVE_INFINITY}) {
+                for (int z : new int[]{-1, 0, 1}) {
+                    for (int op = 0; op < 7; op++) {
+                        System.out.println(compare(x, y, z, op));
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let expected = r#"public class Compare {
+    public static boolean notCompare(double x, Float y, int z, int op) {
+        if (op == 0) return !(x < y);
+        if (op == 1) return !(x > y);
+        if (op == 2) return !(x <= z);
+        if (op == 3) return !(z >= y);
+        if (op == 4) return z >= 1;
+        if (op == 5) return x != y;
+        return x == y;
+    }
+    public static void main(String[] args) {
+        for (double x : new double[]{Double.NaN, Double.NEGATIVE_INFINITY, -1.0, -0.0, 0.0, 1.0, Double.POSITIVE_INFINITY}) {
+            for (float y : new float[]{Float.NaN, Float.NEGATIVE_INFINITY, -1.0f, -0.0f, 0.0f, 1.0f, Float.POSITIVE_INFINITY}) {
+                for (int z : new int[]{-1, 0, 1}) {
+                    for (int op = 0; op < 7; op++) {
+                        System.out.println(!notCompare(x, y, z, op));
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let project = TempProject::new(&[("src/Compare.java", original)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Compare.java");
+    client.open(&url, original);
+    let mut params = json!({
+        "textDocument": { "uri": url },
+        "position": { "line": 1, "character": 27 }
+    });
+    let info = client.request_raw("java-analyzer/invertBooleanInfo", params.clone());
+    assert_eq!(info["name"], "compare");
+    assert_eq!(info["problems"], json!([]));
+    params["newName"] = json!("notCompare");
+    let result = client.request_raw("java-analyzer/invertBoolean", params);
+    assert_eq!(result["problems"], json!([]));
+    let transformed = apply_lsp_edits(original, &result["edit"]["changes"][url.as_str()]);
+    assert_eq!(transformed, expected);
     client.shutdown();
 }
 

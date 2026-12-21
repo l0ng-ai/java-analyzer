@@ -7121,6 +7121,57 @@ class Main {
     }
 
     #[test]
+    fn locals_in_lambda_arguments_are_not_reported_unused_when_retargeted() {
+        let diags = check(
+            r#"
+import java.util.Collection;
+import java.util.List;
+import java.util.function.Function;
+
+class Converters {
+    static <T, E> List<E> toList(Collection<T> items, Function<T, E> mapper) {
+        return null;
+    }
+}
+
+class Box<T> {
+    Box(T v) {}
+}
+
+class Detail {
+    String name;
+    void setName(String name) { this.name = name; }
+}
+
+class Main {
+    void setDetails(List<Detail> details) {}
+    void takeBoxes(List<Box<Number>> boxes) {}
+
+    void f(List<String> items) {
+        setDetails(Converters.toList(items, item -> {
+            Detail detail = new Detail();
+            detail.setName(item);
+            return detail;
+        }));
+        // 第一遍返回 List<Box<Integer>> 不是 List<Box<Number>> 的子类型，会触发第二遍重推
+        takeBoxes(Converters.toList(items, item -> {
+            int used = item.length();
+            int dead = used;
+            return new Box<>(used);
+        }));
+    }
+}
+"#,
+        );
+        let unused: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnusedLocal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unused, ["dead"], "{diags:?}");
+    }
+
+    #[test]
     fn reports_unresolved_name() {
         let diags = check("class Main { int f() { return missing; } }");
         assert!(
@@ -15150,6 +15201,51 @@ class Main {
         );
     }
 
+    /// 方法和构造器的形参不能重名，没有方法体的抽象方法和接口方法也一样（javac: variable a is
+    /// already defined in method m）；接收者参数、记录头、不同方法之间的同名不算。
+    #[test]
+    fn duplicate_method_parameters() {
+        let duplicates = |text: &str| -> Vec<String> {
+            check(text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+                .map(|(_, text)| text)
+                .collect()
+        };
+        assert_eq!(
+            duplicates("class Main { void f(int a, String a) {} }"),
+            ["a"]
+        );
+        assert_eq!(
+            duplicates("class Main { Main(int a, int b, long a) {} }"),
+            ["a"]
+        );
+        assert_eq!(
+            duplicates("interface Main { void f(int a, int a); }"),
+            ["a"]
+        );
+        assert_eq!(
+            duplicates("abstract class Main { abstract void f(int a, int... a); }"),
+            ["a"]
+        );
+        assert_eq!(
+            duplicates("class Main { void f(int a, int a, int a) {} }"),
+            ["a", "a"]
+        );
+        assert!(duplicates(
+            "class Outer { class Inner { Inner(Outer Outer.this, int Outer) {} } }"
+        )
+        .is_empty());
+        assert!(duplicates(
+            "class Main { void f(int a) {} void g(int a, int b) { class L { void h(int a, int b) {} } } }"
+        )
+        .is_empty());
+        assert!(duplicates(
+            "record Main(int a, int b) { Main(int a, int b) { this.a = a; this.b = b; } }"
+        )
+        .is_empty());
+    }
+
     /// 模式变量就是局部变量（JLS §6.3、§14.30）：不能遮蔽已有的局部变量，它的作用域里
     /// 也不能再声明同名局部变量；字段、不同 case 分支、不同方法里的同名不算。
     #[test]
@@ -15617,6 +15713,336 @@ class C {
             .filter(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch)
             .count();
         assert_eq!(found, 1, "{missing:?}");
+    }
+
+    /// 泛型 sealed 层次（GADT 写法）：选择器是写明类型的形参或局部变量，它的类型实参和子类型对
+    /// 父类型的参数化都是具体类型而且不同时，那个子类型不用写（javac 接受）。下面这些照旧报：
+    /// 子类型的参数化里有类型变量、原始类型或外层类实参，选择器的实参有类型变量、通配符，
+    /// 选择器的类型是推断出来的，去掉子类型之后仍然证明不了穷尽，或者 sealed 中间类型的子类型
+    /// 全都对不上（javac 仍要求覆盖它）。
+    #[test]
+    fn exhaustive_switch_over_generic_sealed_hierarchy() {
+        let count = |text: &str| {
+            check(text)
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch)
+                .count()
+        };
+        for text in [
+            // ints
+            r#"
+sealed interface Expr<T> permits Lit, Add, Eq, IntExpr {}
+record Lit(int v) implements Expr<Integer> {}
+record Add(Expr<Integer> l, Expr<Integer> r) implements Expr<Integer> {}
+record Eq(int a) implements Expr<Boolean> {}
+sealed interface IntExpr extends Expr<Integer> permits Neg {}
+record Neg(int v) implements IntExpr {}
+class C {
+    int ints(Expr<Integer> e) {
+        return switch (e) {
+            case Lit l -> l.v();
+            case Add a -> 0;
+            case Neg n -> n.v();
+        };
+    }
+    boolean bools(Expr<Boolean> e) {
+        return switch (e) {
+            case Eq q -> true;
+        };
+    }
+    int local(Expr<Boolean> e) {
+        Expr<Boolean> declared = e;
+        return switch (declared) {
+            case Eq q -> q.a();
+        };
+    }
+}
+"#,
+            // generic
+            r#"
+import java.util.List;
+sealed interface F<T> permits A, B, G, H {}
+final class A implements F<String> {}
+final class B<T> implements F<T> {}
+final class G<X> implements F<List<String>> {}
+final class H implements F<Number> {}
+class C {
+    int generic(F<Integer> f) {
+        return switch (f) {
+            case B<Integer> b -> 1;
+        };
+    }
+}
+"#,
+            // levels
+            r#"
+sealed interface I<T> permits J {}
+sealed interface J<U> extends I<U> permits K, L, M {}
+final class K implements J<String> {}
+final class L implements J<Integer> {}
+sealed interface M extends J<Integer> permits N {}
+final class N implements M {}
+class C {
+    int twoLevels(I<String> i) {
+        return switch (i) {
+            case K k -> 1;
+        };
+    }
+}
+"#,
+            // constants
+            r#"
+sealed interface P<T> permits Q, Z {}
+enum Q implements P<String> { U, V }
+record Z() implements P<Integer> {}
+class C {
+    int constants(P<String> p) {
+        return switch (p) {
+            case Q.U -> 1;
+            case Q.V -> 2;
+        };
+    }
+}
+"#,
+        ] {
+            assert_eq!(count(text), 0, "{text}");
+        }
+        // javac 也报未穷尽
+        for text in [
+            // missingLeaf
+            r#"
+sealed interface Expr<T> permits Lit, Add, Eq {}
+record Lit(int v) implements Expr<Integer> {}
+record Add(int a) implements Expr<Integer> {}
+record Eq(int a) implements Expr<Boolean> {}
+class C {
+    int f(Expr<Integer> e) {
+        return switch (e) {
+            case Lit l -> 1;
+        };
+    }
+}
+"#,
+            // typeVariableLeaf
+            r#"
+sealed interface F<T> permits A, B {}
+final class A implements F<String> {}
+final class B<T> implements F<T> {}
+class C {
+    int f(F<String> f) {
+        return switch (f) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // typeVariableSelector
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B() implements F<Integer> {}
+class C {
+    <X> int f(F<X> e) {
+        return switch (e) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // wildcardSelector
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B() implements F<Integer> {}
+class C {
+    int f(F<?> e) {
+        return switch (e) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // rawSupertype
+            r#"
+sealed interface I<T> permits J {}
+sealed interface J<U> extends I<U> permits K, L {}
+@SuppressWarnings("rawtypes") final class K implements J {}
+final class L implements J<String> {}
+class C {
+    int f(I<String> i) {
+        return switch (i) {
+            case L l -> 1;
+        };
+    }
+}
+"#,
+            // conditional
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B() implements F<Integer> {}
+class C {
+    <T> int f(F<String> x, F<T> y) {
+        return switch (x == null ? y : x) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // rawReceiver
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B() implements F<Integer> {}
+class H<T> { F<T> field; }
+class S<X> extends H<X> {}
+class C {
+    @SuppressWarnings("rawtypes")
+    int f(S x) {
+        return switch (x.field) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // uncheckedCall
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B() implements F<Integer> {}
+class C {
+    static F<String> pick(java.util.List<Integer> a) { return new A(); }
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    int f(java.util.List x) {
+        return switch (pick(x)) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // rawOuter
+            r#"
+sealed interface F<T> permits A, Outer.J {}
+record A() implements F<String> {}
+class Outer<T> { abstract sealed class J implements F<T> permits B {} }
+@SuppressWarnings("rawtypes") class S extends Outer {}
+final class B extends S.J { B(S o) { o.super(); } }
+class C {
+    int f(F<String> x) {
+        return switch (x) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // arrayComponent
+            r#"
+sealed interface F<T> permits B, A {}
+record A(Object[] xs) implements F<String> {}
+record B() implements F<Integer> {}
+class C {
+    int f(F<String> x) {
+        return switch (x) {
+            case A(String[] s) -> 1;
+        };
+    }
+}
+"#,
+            // rawRecord
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B() implements F<Integer> {}
+record Box<T>(F<String> f) {}
+class C {
+    @SuppressWarnings("rawtypes")
+    int f(Box x) {
+        return switch (x) {
+            case Box(A a) -> 1;
+        };
+    }
+}
+"#,
+            // escapedVar
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B() implements F<Integer> {}
+class C {
+    <T> int f(F<String> e, F<T> other) {
+        v\u0061r x = e == null ? other : e;
+        return switch (x) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // sameNamedOuter
+            r#"
+package p;
+class O<T> { class I {} }
+class N { static class O<X> extends p.O<String> {} }
+sealed interface F<T> permits A, B {}
+record A<T>() implements F<T> {}
+record B() implements F<N.O<Integer>.I> {}
+class C {
+    int f(F<O<String>.I> x) {
+        return switch (x) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+            // intermediate
+            r#"
+sealed interface F<T> permits A, J {}
+record A() implements F<String> {}
+sealed interface J<U> extends F<U> permits B {}
+record B() implements J<Integer> {}
+class C {
+    int f(F<String> x) {
+        return switch (x) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
+        ] {
+            assert_eq!(count(text), 1, "{text}");
+        }
+        // javac 接受，这里保守地照旧报：实参里嵌着通配符，记录组件的类型
+        for text in [
+            // nestedWildcard
+            r#"
+import java.util.List;
+sealed interface W<T> permits WC, WD {}
+final class WC implements W<List<String>> {}
+final class WD implements W<List<?>> {}
+class C {
+    int f(W<List<?>> w) {
+        return switch (w) {
+            case WD d -> 1;
+        };
+    }
+}
+"#,
+            // recordComponent
+            r#"
+sealed interface Expr<T> permits Lit, Eq {}
+record Lit(int v) implements Expr<Integer> {}
+record Eq(int a) implements Expr<Boolean> {}
+record Box(Expr<Boolean> e) {}
+class C {
+    int f(Box b) {
+        return switch (b) {
+            case Box(Eq q) -> q.a();
+        };
+    }
+}
+"#,
+        ] {
+            assert_eq!(count(text), 1, "{text}");
+        }
     }
 
     /// 选择器是 sealed 类型、子类型里有枚举时，限定名写出的枚举常量全列出也算覆盖了那个枚举

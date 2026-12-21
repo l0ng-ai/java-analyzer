@@ -3027,6 +3027,30 @@ fn assist_extract_variable_from_a_whole_statement() {
 }
 
 #[test]
+fn assist_extract_variable_with_lambda_parameters() {
+    // A lambda parameter used inside the statement is scoped to its lambda, which moves together
+    // with the extracted expression.
+    let source = "import java.util.List;\nclass Main {\n    static void use(long a, int b) {}\n    void f(List<String> names) {\n        names.stream().filter(n -> n.isEmpty()).count();\n        use(names.stream().filter(m -> m.isEmpty()).count(), 1);\n    }\n}\n";
+    let text =
+        assist_on_selection(source, "names.stream().filter(n -> n.isEmpty()).count()", "extract_variable")
+            .unwrap();
+    assert!(
+        text.contains("        long count = names.stream().filter(n -> n.isEmpty()).count();\n"),
+        "{text}"
+    );
+    let text =
+        assist_on_selection(source, "names.stream().filter(m -> m.isEmpty()).count()", "extract_variable")
+            .unwrap();
+    assert!(
+        text.contains("        long count = names.stream().filter(m -> m.isEmpty()).count();\n        use(count, 1);\n"),
+        "{text}"
+    );
+    // Inside a lambda body the statement's own earlier declarations still can't be used.
+    let source = "class Main {\n    void f() {\n        Runnable r = () -> {\n            int a = 1, b = a + 1;\n        };\n    }\n}\n";
+    assert!(assist_on_selection(source, "a + 1", "extract_variable").is_none());
+}
+
+#[test]
 fn assist_assign_statement_at_caret_to_a_new_local() {
     // Without a selection, a call or `new` statement under the caret (or right after its `;`)
     // becomes a declaration.
@@ -3445,6 +3469,55 @@ fn assist_invert_if() {
         text.contains("if (a != 0) {\n            return 2;\n        } else {\n            return 1;\n        }"),
         "{text}"
     );
+}
+
+/// Relational comparisons cannot be complemented for floating-point values:
+/// either operand may be NaN, even if the other operand is integral.
+#[test]
+fn assist_invert_if_preserves_nan_comparisons() {
+    for (lhs, rhs, operator, expected) in [
+        ("double", "double", "<", "!(a < b)"),
+        ("float", "float", ">", "!(a > b)"),
+        ("double", "int", "<=", "!(a <= b)"),
+        ("long", "float", ">=", "!(a >= b)"),
+        ("Double", "Float", "<", "!(a < b)"),
+        ("Float", "int", ">", "!(a > b)"),
+        ("Integer", "Double", ">=", "!(a >= b)"),
+        ("MissingType", "int", "<", "!(a < b)"),
+        ("int", "long", "<", "a >= b"),
+        ("char", "short", ">", "a <= b"),
+        ("Integer", "Long", "<=", "a > b"),
+        ("Character", "int", "<=", "a > b"),
+        ("Long", "int", ">=", "a < b"),
+        ("double", "float", "==", "a != b"),
+        ("double", "double", "!=", "a == b"),
+    ] {
+        let fx = fixture(&format!(
+            "class Main {{ int f({lhs} a, {rhs} b) {{ i$0f (a {operator} b) {{ return 1; }} else {{ return 2; }} }} }}"
+        ));
+        let text = assist(&fx, "invert_if").unwrap();
+        assert!(
+            text.contains(&format!(
+                "if ({expected}) {{ return 2; }} else {{ return 1; }}"
+            )),
+            "{lhs} {operator} {rhs}: {text}"
+        );
+    }
+}
+
+#[test]
+fn shared_negation_preserves_nan_in_demorgan_and_simplification() {
+    let fx = fixture(
+        "class Main { boolean f(double x, int y, long a, int b) { return x < y &$0& a >= b; } }",
+    );
+    let text = assist(&fx, "demorgan").unwrap();
+    assert!(text.contains("return !(!(x < y) || a < b);"), "{text}");
+    let fx = fixture("class Main { boolean f(double x, int y) { return (x < y) == fal$0se; } }");
+    let text = assist(&fx, "simplify").unwrap();
+    assert!(text.contains("return !(x < y);"), "{text}");
+    let fx = fixture("class Main { boolean f(Float x, double y) { i$0f (x >= y) return false; else return true; } }");
+    let text = assist(&fx, "simplify").unwrap();
+    assert!(text.contains("return !(x >= y);"), "{text}");
 }
 
 #[test]
