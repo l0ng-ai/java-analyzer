@@ -1051,13 +1051,14 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 |name_ref| match ctx.sema.classify_name_ref(ctx.file, &name_ref) {
                     Some(Definition::Local(local)) => {
                         let decl = hir::infer(ctx.db, local.body).local(local.id).decl_range;
-                        // lambda 形参的作用域出不了 lambda（`hoistable` 已禁止把 lambda 体内的
-                        // 表达式提到语句之前），不算未声明
-                        let in_lambda = name_ref
+                        // 声明在提取的表达式内部的 lambda 里（形参、lambda 体的局部变量）：
+                        // 作用域出不了这个 lambda，跟着表达式一起移动，不算未声明
+                        let in_extracted_lambda = expr
                             .syntax()
-                            .ancestors()
-                            .any(|n| n.kind() == SyntaxKind::LAMBDA_EXPR);
-                        stmt_range.contains_range(decl) && !in_lambda
+                            .descendants()
+                            .filter(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
+                            .any(|lambda| lambda.text_range().contains_range(decl));
+                        stmt_range.contains_range(decl) && !in_extracted_lambda
                     }
                     _ => false,
                 },
