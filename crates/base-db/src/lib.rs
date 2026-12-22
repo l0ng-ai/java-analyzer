@@ -27,8 +27,8 @@ pub use crate::{
     line_idx::{LineCol, LineIndex},
     parse_cache::ParseCache,
     project::{
-        Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId, ModuleData, ModuleId,
-        ProjectGraph, Scope, SourceRoot, SourceRootKind,
+        Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
+        ModuleData, ModuleId, PathFilter, ProjectGraph, Scope, SourceRoot, SourceRootKind,
     },
 };
 

@@ -291,6 +291,7 @@ mod tests {
                 path: root.join("src"),
                 kind: SourceRootKind::Main,
             }],
+            compilations: Default::default(),
             root,
             language_level: None,
             test_language_level: None,

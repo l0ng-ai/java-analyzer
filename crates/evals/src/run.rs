@@ -315,6 +315,7 @@ impl Env {
                         kind: SourceRootKind::Test,
                     },
                 ],
+                compilations: Default::default(),
                 language_level: scenario.level.map(|(level, _)| level),
                 api_release: scenario.level.map(|(level, _)| level),
                 test_language_level: None,

@@ -358,6 +358,145 @@ pub fn lookup_class_from(
     class_in_origin(db, binary_name, best)
 }
 
+/// 二进制名为 `binary_name` 的顶层类和 `from` 一起编译，或者由它依赖的模块编译（见
+/// [`base_db::Compilation`]），却归一个 `from` 看不到的模块：返回归属模块的那一份。`from` 已经看得到
+/// 同名的类、同一处有不止一份、或者 `from` 不由 main / test 编译时返回 `None`。
+///
+/// 编译时名字存在，但那一份是按归属模块的依赖解析的，不能拿来推断类型，只能用来不报"不存在"。
+pub fn borrowed_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> Option<ClassId> {
+    if !borrows_sources(db, workspace(db)) {
+        return None;
+    }
+    let index = source_class_index(db, Platform::of_file(db, from));
+    let declared: Vec<SourceFile> = index.declarations(binary_name).map(|(f, _)| f).collect();
+    if declared.is_empty() {
+        return None;
+    }
+    let (module, test) = file_place(db, from)?;
+    let modules = &workspace(db).project(db).modules;
+    let data = modules.get(module.0 as usize)?;
+    let compiled = |compilation: &base_db::Compilation, file: SourceFile| {
+        let name = format!("{}.java", file.name(db));
+        let mut dirs = compilation.sources.iter();
+        dirs.any(|dir| dir.compiles(file.dir(db), &name))
+    };
+    if !compiled(&data.compilations[test as usize], from) {
+        return None;
+    }
+    // 和 javac 一样：先看一起编译的源码，再看类路径上第一个有它的地方
+    let own = data.compilations[..=test as usize].iter().rev();
+    let mut places = own.chain(
+        dependencies(data, test).filter_map(|target| dependency_compilation(modules, target)),
+    );
+    let file = places.find_map(|compilation| {
+        let mut here = declared.iter().filter(|file| compiled(compilation, **file));
+        let first = here.next()?;
+        Some(here.next().is_none().then_some(*first))
+    })??;
+    let class = crate::class_in_file(db, file, binary_name);
+    // `A$B` 是 `A.B` 的二进制名，源码里不能这样写
+    let top_level =
+        crate::signatures::class_header(db, class)?.name == *binary_name.rsplit('/').next()?;
+    // 最后才查：要读 jar 和文件系统
+    (top_level && !is_named_module(db, module) && !sees_class(db, from, binary_name))
+        .then_some(class)
+}
+
+/// 编译 `from` 时，除了 [`borrowed_class`] 以外有没有二进制名为 `binary_name` 的类。比
+/// [`lookup_class_from`] 多看索引里没有的地方：类路径上的目录、[`classfile::unlisted_classes`]。
+pub(crate) fn sees_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> bool {
+    if lookup_class_from(db, Some(from), binary_name).is_some() {
+        return true;
+    }
+    let Some((module, test)) = file_place(db, from) else {
+        return false;
+    };
+    let ws = workspace(db);
+    let modules = &ws.project(db).modules;
+    let Some(data) = modules.get(module.0 as usize) else {
+        return false;
+    };
+    let entry = format!("{binary_name}.class");
+    let in_dirs = |dirs: &[std::path::PathBuf]| dirs.iter().any(|dir| dir.join(&entry).is_file());
+    in_dirs(&data.compilations[test as usize].class_dirs)
+        || dependencies(data, test).any(|target| {
+            let DependencyTarget::Library(library) = target else {
+                return false;
+            };
+            let (classes, dirs) = &*unlisted_library_classes(db, ws, library.0);
+            classes.contains(binary_name) || in_dirs(dirs)
+        })
+}
+
+/// 有没有模块编译别的模块的目录。大多数工程没有，不必为解析不了的名字再找一遍。
+#[salsa::tracked]
+pub fn borrows_sources(db: &dyn Db, ws: Workspace) -> bool {
+    let modules = &ws.project(db).modules;
+    let mut roots: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    let mut compiled: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    for (idx, module) in modules.iter().enumerate() {
+        for root in &module.source_roots {
+            roots.entry(&root.path).or_default().push(idx);
+        }
+        for dir in module.compilations.iter().flat_map(|c| &c.sources) {
+            compiled.entry(&dir.path).or_default().push(idx);
+        }
+    }
+    let shared = |a: &FxHashMap<&Path, Vec<usize>>, b: &FxHashMap<&Path, Vec<usize>>| {
+        a.iter().any(|(path, users)| {
+            path.ancestors().filter_map(|dir| b.get(dir)).any(|others| {
+                others
+                    .iter()
+                    .any(|other| users.iter().any(|user| user != other))
+            })
+        })
+    };
+    shared(&compiled, &roots) || shared(&roots, &compiled)
+}
+
+type UnlistedClasses = (FxHashSet<String>, Vec<std::path::PathBuf>);
+
+#[salsa::tracked]
+fn unlisted_library_classes(db: &dyn Db, ws: Workspace, library: u32) -> Arc<UnlistedClasses> {
+    let libraries = &ws.project(db).libraries;
+    let library = libraries.get(library as usize);
+    Arc::new(library.map_or_else(Default::default, |library| {
+        classfile::unlisted_classes(&library.jar)
+    }))
+}
+
+/// 模块的主代码（`test`：测试代码）编译时类路径上的依赖，按顺序。
+fn dependencies(
+    module: &base_db::ModuleData,
+    test: bool,
+) -> impl Iterator<Item = DependencyTarget> + '_ {
+    let deps = module.dependencies.iter();
+    deps.filter(move |dep| test || !matches!(dep.scope, Scope::Test | Scope::Runtime))
+        .map(|dep| dep.target)
+}
+
+fn dependency_compilation(
+    modules: &[base_db::ModuleData],
+    target: DependencyTarget,
+) -> Option<&base_db::Compilation> {
+    let (module, set) = match target {
+        DependencyTarget::Module(module) => (module, 0),
+        DependencyTarget::ModuleTests(module) => (module, 1),
+        DependencyTarget::Library(_) => return None,
+    };
+    Some(&modules.get(module.0 as usize)?.compilations[set])
+}
+
+/// 模块里有 `module-info.java`：类还要可读、所在的包要导出才看得到。
+fn is_named_module(db: &dyn Db, module: ModuleId) -> bool {
+    let chunks = crate::index::workspace_class_names(db);
+    let mut files = chunks.iter().flat_map(|chunk| chunk.files.iter());
+    files.any(|(_, kind, names)| {
+        names.module.is_some()
+            && matches!(kind, FileKind::Workspace { module: Some(owner), .. } if *owner == module)
+    })
+}
+
 impl Sight {
     /// 类的这一份（按 `ClassId` 区分副本）是否看得到。
     fn sees(&self, db: &dyn Db, class: ClassId) -> bool {

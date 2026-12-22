@@ -116,6 +116,26 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Spring configuration files, `lombok.config` and `.editorconfig` are read as UTF-8 (invalid bytes
   become U+FFFD). The server never writes workspace files itself, so edits to closed files are
   saved by the editor in the encoding it uses for them.
+- **Gradle directories compiled by several modules**: a module can compile source directories that
+  belong to another module (`compileJava { source "../new/src/main/java" }`,
+  `srcDir "../new/src/main/java"`). In that module, and in modules that depend on it, uses of
+  those classes are not checked, and completion and navigation do not find them. A file that
+  imports static members of such a class, or a class that extends or implements one, can use a
+  name that does not exist without any error: unresolved static imports and supertypes switch
+  these checks off, and the error about the import or the supertype itself is gone. A member type
+  that does not exist (`Shared.Gone` after `import demo.Shared`) and ambiguity between a member
+  imported from such a class and another name are not reported either. The classes are still
+  reported as unresolved unless the `main` or `test` source set declares the directory as a plain
+  path: not when the path is lazy (a provider, a closure, `files(...)`) or a single file, or a
+  filter is written as code. The same goes for members the class inherits, for a module with a
+  `module-info.java`, and before Gradle 6.3. The import assumes that a module compiles the
+  directories it declares and ships the classes, and that the files that use them are compiled
+  only by their own module. Where that is false, a name that Gradle cannot find is not reported:
+  for example when `old` borrows the sources but leaves the class out of its jar
+  (`jar { exclude 'demo/**' }`), or when a third module also compiles the sources of `app`, which
+  depends on `old`, without depending on `old` itself. As for any class of `old`, it does not
+  notice that a compile task has its own class path, that a resource directory holds another class
+  with that name, or that a dependency belongs to another source set or is `compileOnly`.
 - **Libraries**: sources are analyzed against the project's class path (JDK-internal classes left
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the

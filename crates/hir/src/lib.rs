@@ -10,7 +10,8 @@ mod semantics;
 pub use base_db::{Db, FileId, SourceFile};
 pub use hir_def::{
     all_supers, binary_class, binary_module_annotations, binary_null_annotations,
-    binary_package_annotations, class_at_decl, class_by_key, class_copies, class_data,
+    binary_package_annotations, borrowed_member_type, borrowed_qualified_type,
+    borrowed_simple_type, borrows_sources, class_at_decl, class_by_key, class_copies, class_data,
     class_decl_file, class_header, class_in_file, class_in_origin, class_origin, class_source_file,
     classes_on, constructor_indices, decl_header, direct_supers, field_named, file_scope,
     has_copies, has_source_modules, has_versioned_copy, is_compact_source, is_on_earlier_platform,

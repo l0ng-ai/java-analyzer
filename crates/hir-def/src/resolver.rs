@@ -22,7 +22,7 @@ use crate::{
     },
     platform::Platform,
     signatures::{class_header, file_scope, method_type_param},
-    visibility::lookup_class_from,
+    visibility::{borrowed_class, borrows_sources, lookup_class_from, sees_class},
 };
 
 /// 解析类型名时所处的位置。
@@ -493,6 +493,109 @@ fn resolve_qualified_class_with(
         }
     }
     None
+}
+
+/// 完全限定名 `segments` 指向的 [`borrowed_class`] 或它的成员类型，每一段都要存在、可访问。
+pub fn borrowed_qualified_type(
+    db: &dyn Db,
+    file: SourceFile,
+    segments: &[Name],
+) -> Option<ClassId> {
+    let binary_name = |class_pos: usize| segments[..=class_pos].join("/");
+    let (class_pos, class) = (1..segments.len())
+        .find_map(|pos| Some((pos, borrowed_class(db, file, &binary_name(pos))?)))?;
+    // 前缀是类时，后面的是它的成员，不是包里的类
+    if (1..class_pos).any(|pos| sees_class(db, file, &binary_name(pos))) {
+        return None;
+    }
+    borrowed_member_type(db, file, class, &segments[class_pos + 1..])
+}
+
+/// 从 [`borrowed_class`] `class` 出发逐段找成员类型 `rest`；`class` 和每一段都要能从 `file` 访问。
+///
+/// 只找直接声明的：父类型在归属模块里和在借用它的模块里可以不是同一个，继承来的成员不能确定。`file` 已经
+/// 看得到同名的成员类型（另一份 `Outer$Inner`）时也不能确定。
+pub fn borrowed_member_type(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    rest: &[Name],
+) -> Option<ClassId> {
+    let accessible = |class: &ClassId| {
+        class_header(db, *class).is_some_and(|data| match data.flags.visibility() {
+            crate::Visibility::Public => true,
+            crate::Visibility::Private => false,
+            _ => {
+                data.package() == file_scope(db, file).package()
+                    && !data.flags.contains(crate::Modifiers::IMPLICIT_CLASS)
+            }
+        })
+    };
+    rest.iter()
+        .try_fold(Some(class).filter(accessible)?, |class, name| {
+            nested_class(db, class, name)
+                .filter(|member| class_header(db, *member).is_some_and(|data| data.name == *name))
+                .filter(|member| !sees_class(db, file, &member.binary_name(db)))
+                .filter(accessible)
+        })
+}
+
+/// 解析不了的简单类型名 `name` 经 import 或同一个包指向的 [`borrowed_class`] 或它的成员类型。
+/// 顺序同 [`resolve_simple_type`]；按需导入带进不止一个候选时名字有歧义，返回 `None`。
+pub fn borrowed_simple_type(db: &dyn Db, file: SourceFile, name: &str) -> Option<ClassId> {
+    if !borrows_sources(db, base_db::workspace(db)) {
+        return None;
+    }
+    let scope = file_scope(db, file);
+    let name = Name::new(name);
+    let member = std::slice::from_ref(&name);
+    let is_static =
+        |class: &ClassId| class_header(db, *class).is_some_and(|data| data.flags.is_static());
+
+    for import in scope.imports().iter().filter(|i| !i.is_on_demand) {
+        let Some((last, qualifier)) = import.segments.split_last() else {
+            continue;
+        };
+        if *last != name {
+            continue;
+        }
+        if !import.is_static {
+            return borrowed_qualified_type(db, file, &import.segments);
+        }
+        let found = borrowed_qualified_type(db, file, qualifier)
+            .and_then(|class| borrowed_member_type(db, file, class, member))
+            .filter(is_static);
+        if found.is_some() {
+            return found;
+        }
+    }
+
+    let in_package = if scope.package().is_empty() {
+        name.to_string()
+    } else {
+        format!("{}/{name}", scope.package())
+    };
+    if let Some(class) = borrowed_class(db, file, &in_package) {
+        return borrowed_member_type(db, file, class, &[]);
+    }
+
+    let mut candidates = on_demand_import_candidates(db, file, &name);
+    for import in scope.imports().iter().filter(|i| i.is_on_demand) {
+        let found = if import.is_static {
+            borrowed_qualified_type(db, file, &import.segments)
+                .and_then(|class| borrowed_member_type(db, file, class, member))
+                .filter(is_static)
+        } else {
+            let segments = import.segments.iter().chain(member);
+            borrowed_qualified_type(db, file, &segments.cloned().collect::<Vec<_>>())
+        };
+        candidates.extend(found.filter(|class| !candidates.contains(class)));
+    }
+    match candidates.as_slice() {
+        // 同一个包里的类挡住按需导入的
+        [single] if !sees_class(db, file, &in_package) => Some(*single),
+        _ => None,
+    }
 }
 
 /// 解析一条类型路径：第一段按简单名解析，失败则把前缀当包名；后续各段是成员类型。

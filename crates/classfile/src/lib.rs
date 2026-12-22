@@ -23,7 +23,10 @@ use smol_str::SmolStr;
 
 pub use crate::sources::read_source;
 pub use crate::{
-    container::{ClassContainer, CtSymContainer, DirContainer, JImageContainer, JarContainer},
+    container::{
+        unlisted_classes, ClassContainer, CtSymContainer, DirContainer, JImageContainer,
+        JarContainer,
+    },
     reader::{
         access, parse_class, parse_header, parse_module_info, AnnotationArgs, ClassFile,
         ClassFileError, ClassHeader, ConstValue, FieldInfo, InnerClassInfo, MethodInfo,
@@ -665,6 +668,39 @@ mod tests {
             bytes.extend(value.to_be_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn unlisted_classes_follow_the_manifest_and_versions() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ja-unlisted-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("classes")).unwrap();
+        let write_jar = |name: &str, manifest: &str, class: &str| {
+            let mut jar = zip::ZipWriter::new(std::fs::File::create(dir.join(name)).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            jar.start_file("meta-inf/Manifest.mf", options).unwrap();
+            jar.write_all(manifest.as_bytes()).unwrap();
+            jar.start_file(class, options).unwrap();
+            jar.finish().unwrap();
+        };
+        write_jar(
+            "a.jar",
+            "Class-Path: classes/ missing.jar b.\r\n jar\r\n",
+            "demo/A.class",
+        );
+        write_jar(
+            "b.jar",
+            "A: b\rClass-Path: classes/../b.jar FILE:c%20d.jar\r",
+            "demo/B.class",
+        );
+        write_jar("c d.jar", "", "META-INF/versions/9/demo/C.class");
+
+        let (classes, dirs) = unlisted_classes(&dir.join("a.jar"));
+        let mut classes: Vec<_> = classes.into_iter().collect();
+        classes.sort();
+        assert_eq!(classes, ["demo/B", "demo/C"]);
+        assert_eq!(dirs, [dir.join("classes")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

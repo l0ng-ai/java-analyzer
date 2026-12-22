@@ -3308,6 +3308,7 @@ fn import_once(
                 name: pom.display().to_string(),
                 root: pom.parent().unwrap_or(Path::new(".")).to_path_buf(),
                 source_roots: Vec::new(),
+                compilations: Default::default(),
                 language_level: None,
                 test_language_level: None,
                 api_release: None,
@@ -3483,6 +3484,7 @@ fn import_once(
             name: eff.artifact.clone(),
             root: eff.dir.clone(),
             source_roots: roots,
+            compilations: Default::default(),
             language_level: eff.level,
             test_language_level: eff.test_level,
             // JDK 的 API 整个工作区共用一份：测试代码用更高的 `--release` 编译时放宽到它

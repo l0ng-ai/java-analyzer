@@ -2,10 +2,11 @@
 
 use base_db::Db;
 use hir_def::{
-    all_supers, class_data, class_header, class_source_file, direct_supers, lookup_class,
-    lower_type, member_type, nested_class, package_exists, permitted_subclasses,
-    resolve_qualified_class_from, resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId,
-    Modifiers, Name, PrimitiveType, TypeNs, TypeParamId, Visibility,
+    all_supers, borrowed_member_type, borrowed_qualified_type, borrowed_simple_type, class_data,
+    class_header, class_source_file, direct_supers, lookup_class, lower_type, member_type,
+    nested_class, package_exists, permitted_subclasses, resolve_qualified_class_from,
+    resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name,
+    PrimitiveType, TypeNs, TypeParamId, Visibility,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -2288,7 +2289,16 @@ impl InferCtx<'_> {
         {
             return Value::Ty(Ty::Unknown);
         }
-        if self.can_report_unqualified(false) {
+        if self.can_report_unqualified(false)
+            && !(is_qualifier(name_ref)
+                && scope.file.is_some_and(|file| {
+                    borrowed_simple_type(db, file, &name)
+                        .and_then(|class| {
+                            borrowed_member_type(db, file, class, &type_members(name_ref))
+                        })
+                        .is_some()
+                }))
+        {
             self.diagnostic(range, InferDiagnosticKind::UnresolvedName { name });
         }
         Value::Ty(Ty::Unknown)
@@ -2400,7 +2410,14 @@ impl InferCtx<'_> {
                     Value::Package(qualified)
                 } else {
                     // 包存在、里面却没有这个类或子包：`java.util.Objects` 在 JDK 6 上就是这样
-                    if !self.suppress_unresolved {
+                    let borrowed = || {
+                        let mut segments: Vec<Name> = qualified.split('/').map(Name::new).collect();
+                        segments.extend(type_members(name_ref));
+                        self.scope.file.is_some_and(|file| {
+                            borrowed_qualified_type(db, file, &segments).is_some()
+                        })
+                    };
+                    if !self.suppress_unresolved && !(is_qualifier(name_ref) && borrowed()) {
                         let name = format!("{}.{name}", package.replace('/', ".")).into();
                         self.diagnostic(range, InferDiagnosticKind::UnresolvedName { name });
                     }
@@ -8820,6 +8837,44 @@ impl InferCtx<'_> {
             lub(db, self.platform, &[a.clone(), b.clone()])
         }
     }
+}
+
+/// 名字是 `X.y`、`X.m()`、`X::m`、`X.class` 里点号前面的那部分：只有在这里它才可以是类型名。
+fn is_qualifier(name_ref: &ast::NameRef) -> bool {
+    let Some(expr) = name_ref.syntax().parent() else {
+        return false;
+    };
+    let Some(parent) = expr.parent() else {
+        return false;
+    };
+    let receiver = match ast::Expr::cast(parent) {
+        Some(ast::Expr::FieldAccess(it)) => it.receiver(),
+        Some(ast::Expr::MethodCall(it)) => it.receiver(),
+        Some(ast::Expr::MethodRef(it)) => it.receiver_expr(),
+        Some(ast::Expr::ClassLiteral(it)) => it.expr(),
+        _ => None,
+    };
+    receiver.is_some_and(|receiver| *receiver.syntax() == expr)
+}
+
+/// `X.A.B.class`、`X.A.B::new`、`X.A.B.this`、`X.A.B.super` 里 `X` 后面的 `A`、`B`：它们只能是成员类型。其他写法返回空。
+fn type_members(name_ref: &ast::NameRef) -> Vec<Name> {
+    let mut members = Vec::new();
+    let mut node = name_ref.syntax().parent();
+    while let Some(parent) = node.and_then(|node| node.parent()) {
+        match ast::Expr::cast(parent.clone()) {
+            Some(ast::Expr::FieldAccess(it)) => {
+                members.extend(it.name_ref().map(|name| name.text()));
+            }
+            Some(ast::Expr::ClassLiteral(_) | ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_)) => {
+                return members
+            }
+            Some(ast::Expr::MethodRef(it)) if it.is_constructor() => return members,
+            _ => break,
+        }
+        node = Some(parent);
+    }
+    Vec::new()
 }
 
 /// `B.this` 的限定符的简单名（javac 的 "not an enclosing class: In" 用最后一段）。
