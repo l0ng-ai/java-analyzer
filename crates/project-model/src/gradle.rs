@@ -1545,6 +1545,7 @@ mod tests {
         JdkInfo {
             home: PathBuf::from(home),
             version,
+            java_version: version.to_string(),
             src_zip: None,
         }
     }
