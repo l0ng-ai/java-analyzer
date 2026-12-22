@@ -208,6 +208,10 @@ impl Modifiers {
     pub const NOT_NULL: u32 = 1 << 22;
     /// 匿名类（`new T() { ... }`、枚举常量的类体）；同时带 `LOCAL_CLASS`
     pub const ANONYMOUS: u32 = 1 << 23;
+    /// 类：Lombok 生成哪些构造器、各有几个形参是确定的（见 `lombok_constructors`）
+    pub const LOMBOK_KNOWN_CONSTRUCTORS: u32 = 1 << 24;
+    /// 类：自己或者它的方法、构造器带 `@Builder` / `@SuperBuilder`。生成的成员类型叫什么不一定建模对了
+    pub const LOMBOK_BUILDER: u32 = 1 << 25;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {

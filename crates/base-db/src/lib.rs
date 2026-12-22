@@ -199,6 +199,10 @@ pub struct Workspace {
     /// 非 Java 的资源文件（Spring 的 `application.properties` / `.yml` 等），不参与解析和索引
     #[returns(ref)]
     pub resources: Arc<Vec<ResourceFile>>,
+    /// 对源码生效的 `lombok.config` 的文本，包括没有作为资源文件读入的（工程外面的、符号链接）。
+    /// 只用来判断生成的构造器是否确定
+    #[returns(ref)]
+    pub lombok_configs: Arc<Vec<Arc<str>>>,
 }
 
 /// 一个资源文件：配置文件的文本和它所属的模块。
@@ -236,6 +240,7 @@ pub fn init_workspace(db: &dyn Db) -> Workspace {
             Arc::new(FileSet::default()),
             Arc::new(ProjectGraph::default()),
             Arc::new(ClassPaths::default()),
+            Arc::new(Vec::new()),
             Arc::new(Vec::new()),
         )
         .durability(salsa::Durability::MEDIUM)
