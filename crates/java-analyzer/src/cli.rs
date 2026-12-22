@@ -212,6 +212,19 @@ pub fn classpath(root: &Path, filter: Option<&str>) -> anyhow::Result<()> {
 
 /// `java-analyzer analysis-stats <工程路径>...`：多个路径按多根工作区合并导入。
 pub fn analysis_stats(roots: &[PathBuf]) -> anyhow::Result<()> {
+    // Deep inference recursion blows the default 2 MB thread stack in debug builds on
+    // large real sources (the `java.base` tree ends with a stack overflow; release builds
+    // are fine). Run the command on a dedicated pool whose workers get a larger stack;
+    // inside `install`, every `par_iter` of the command (including the source warmup in
+    // `ide`) runs on that pool.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .stack_size(64 * 1024 * 1024)
+        .build()
+        .map_err(|err| anyhow::anyhow!("failed to build the analysis thread pool: {err}"))?;
+    pool.install(|| analysis_stats_impl(roots))
+}
+
+fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
     let roots = roots
         .iter()
         .map(|root| project_model::canonicalize(root))
@@ -239,13 +252,13 @@ pub fn analysis_stats(roots: &[PathBuf]) -> anyhow::Result<()> {
     }
 
     let start = Instant::now();
-    let class_path = project_model::build_class_path(&project.graph);
+    let class_path = project_model::build_class_paths(&project.graph);
     println!(
         "{}",
         base_db::tr!(
             "类路径: {} 个类（{:.2?}）",
             "Class path: {} classes ({:.2?})",
-            class_path.len(),
+            class_path.class_count(),
             start.elapsed()
         )
     );
@@ -269,7 +282,7 @@ pub fn analysis_stats(roots: &[PathBuf]) -> anyhow::Result<()> {
     let mut vfs = Vfs::default();
     let mut change = Change {
         project: Some(graph.clone()),
-        class_path: Some(Arc::new(class_path)),
+        class_paths: Some(Arc::new(class_path)),
         ..Change::default()
     };
     // Spring 配置文件：归到模块根是其最长前缀的那个模块
