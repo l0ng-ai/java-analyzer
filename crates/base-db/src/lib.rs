@@ -315,19 +315,18 @@ pub enum Lang {
     En,
 }
 
-static LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    static LANG: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::Zh) };
+}
 
-/// 当前的界面语言。进程级的设置：语言服务器和调试适配器在 `initialize` 时按客户端的
-/// `locale` 定下来（见 [`lang_of_locale`]）。
+/// 当前线程的界面语言。共享 daemon 里不同窗口可能用不同 `locale`，请求和后台任务
+/// 各自在处理线程上设置自己的语言，不能共用一个进程级全局值。
 pub fn lang() -> Lang {
-    match LANG.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => Lang::Zh,
-        _ => Lang::En,
-    }
+    LANG.with(|lang| lang.get())
 }
 
 pub fn set_lang(lang: Lang) {
-    LANG.store(lang as u8, std::sync::atomic::Ordering::Relaxed);
+    LANG.with(|current| current.set(lang));
 }
 
 /// 客户端在 `initialize` 里声明的 `locale` 对应的界面语言：`zh` 开头的用中文，其余（包括没有声明的）

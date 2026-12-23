@@ -2177,14 +2177,23 @@ fn compact_source_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagn
 /// （推送、拉取、整个工程的诊断、代码操作里的压制和修复）只算一次。
 pub fn diagnostics(db: &dyn Db, file: SourceFile, config: &DiagnosticsConfig) -> Vec<Diagnostic> {
     if *config == DiagnosticsConfig::default() {
-        return default_diagnostics(db, file).as_ref().clone();
+        return default_diagnostics(db, file, diagnostics_lang_key(base_db::lang()))
+            .as_ref()
+            .clone();
     }
     compute_diagnostics(db, file, config, Split::Bodies)
 }
 
+fn diagnostics_lang_key(lang: base_db::Lang) -> u8 {
+    match lang {
+        base_db::Lang::Zh => 0,
+        base_db::Lang::En => 1,
+    }
+}
+
 /// 默认配置下的诊断（缓存）。
 pub fn cached_diagnostics(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<Diagnostic>> {
-    default_diagnostics(db, file)
+    default_diagnostics(db, file, diagnostics_lang_key(base_db::lang()))
 }
 
 /// 整个文件一起检查（不按体缓存）得到的诊断。和 [`diagnostics`] 的结果应当完全相同，
@@ -2198,8 +2207,14 @@ pub fn whole_file_diagnostics(
     compute_diagnostics(db, file, config, Split::WholeFile)
 }
 
+/// 默认配置下的诊断（缓存）。语言是缓存键的一部分：不同窗口的同一文件
+/// 不能互相复用已经按另一种界面语言缓存的文案。
 #[salsa::tracked]
-fn default_diagnostics(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<Diagnostic>> {
+fn default_diagnostics(
+    db: &dyn Db,
+    file: SourceFile,
+    _lang: u8,
+) -> std::sync::Arc<Vec<Diagnostic>> {
     std::sync::Arc::new(compute_diagnostics(
         db,
         file,

@@ -376,18 +376,7 @@ impl Config {
         }
         match serde_json::from_value::<UserConfig>(value) {
             Ok(user) => {
-                let reload = user.jdk_home != self.user.jdk_home
-                    || user.encoding != self.user.encoding
-                    || user.maven.use_cli != self.user.maven.use_cli
-                    || user.maven.local_repository != self.user.maven.local_repository
-                    || user.maven.settings != self.user.maven.settings
-                    || user.maven.profiles != self.user.maven.profiles
-                    || user.gradle.enabled != self.user.gradle.enabled;
-                project_model::set_maven_setup(project_model::MavenSetup {
-                    settings: user.maven.settings.clone(),
-                    local_repository: user.maven.local_repository.clone(),
-                    profiles: user.maven.profiles.clone(),
-                });
+                let reload = project_model_options_differ(&self.user, &user);
                 self.user = user;
                 reload
             }
@@ -421,6 +410,23 @@ impl Config {
         }
     }
 
+    /// 这份配置的工程导入选项（JDK、编码、Maven、Gradle）是否与 `other` 不同，
+    /// 不同就需要重新导入工程。共享 daemon 里引擎窗口换成另一个窗口时用来判断。
+    pub fn project_model_differs_from(&self, other: &Config) -> bool {
+        project_model_options_differ(&other.user, &self.user)
+    }
+
+    /// 让工程导入使用这份配置的 Maven 设置。共享 daemon 里每个客户端都有自己的
+    /// 配置，只有引擎窗口的配置能改全局 Maven 设置，避免其它窗口初始化或改配置时
+    /// 影响正在进行的导入。
+    pub fn apply_project_model_settings(&self) {
+        project_model::set_maven_setup(project_model::MavenSetup {
+            settings: self.user.maven.settings.clone(),
+            local_repository: self.user.maven.local_repository.clone(),
+            profiles: self.user.maven.profiles.clone(),
+        });
+    }
+
     pub fn load_options(&self) -> LoadOptions {
         LoadOptions {
             jdk_home: self.user.jdk_home.clone(),
@@ -428,6 +434,17 @@ impl Config {
             gradle_allow_run: self.user.gradle.enabled,
         }
     }
+}
+
+/// 工程导入相关选项是否不同（与 `Config::update` 的 reload 判断保持一致）。
+fn project_model_options_differ(a: &UserConfig, b: &UserConfig) -> bool {
+    a.jdk_home != b.jdk_home
+        || a.encoding != b.encoding
+        || a.maven.use_cli != b.maven.use_cli
+        || a.maven.local_repository != b.maven.local_repository
+        || a.maven.settings != b.maven.settings
+        || a.maven.profiles != b.maven.profiles
+        || a.gradle.enabled != b.gradle.enabled
 }
 
 #[cfg(test)]
