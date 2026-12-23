@@ -22,7 +22,7 @@ pub use salsa;
 pub use vfs::FileId;
 
 pub use crate::{
-    class_paths::ClassPaths,
+    class_paths::{ClassPaths, ModulePlatforms, PlatformPlan},
     interner::Interner,
     line_idx::{LineCol, LineIndex},
     parse_cache::ParseCache,
@@ -199,6 +199,9 @@ pub struct Workspace {
     /// 非 Java 的资源文件（Spring 的 `application.properties` / `.yml` 等），不参与解析和索引
     #[returns(ref)]
     pub resources: Arc<Vec<ResourceFile>>,
+    /// `class_paths` 里的 [`PlatformPlan::modules`]，和它一起设置，只在变了的时候
+    #[returns(ref)]
+    pub platforms: ModulePlatforms,
     /// 对源码生效的 `lombok.config` 的文本，包括没有作为资源文件读入的（工程外面的、符号链接）。
     /// 只用来判断生成的构造器是否确定
     #[returns(ref)]
@@ -241,6 +244,7 @@ pub fn init_workspace(db: &dyn Db) -> Workspace {
             Arc::new(ProjectGraph::default()),
             Arc::new(ClassPaths::default()),
             Arc::new(Vec::new()),
+            PlatformPlan::default().modules(),
             Arc::new(Vec::new()),
         )
         .durability(salsa::Durability::MEDIUM)

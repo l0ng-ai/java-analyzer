@@ -25,9 +25,9 @@ use hir::{
     all_super_tys, class_data, class_header, class_supertypes, find_super_keeping_raw,
     is_accessible, is_accessible_via, is_assignable, is_constructor_accessible, is_subclass_of,
     is_subtype, lower_modifiers, lower_type_ref, method_sig, non_interface_components, this_ty,
-    type_param_bounds, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult,
-    LocalKind, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, TypeNs,
-    TypeScope, Visibility, Wildcard,
+    type_param_bounds, AnnotationTargets, BodyId, ClassId, ClassKind, Definition, GenericOwner,
+    InferenceResult, LocalKind, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
+    Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -4297,7 +4297,7 @@ fn override_checks(
     let Some(data) = class_header(db, method.class) else {
         return;
     };
-    if decl.is_constructor || uses_lombok(db, method.class) {
+    if decl.is_constructor {
         return;
     }
     let sig = method_sig(db, method);
@@ -4335,9 +4335,11 @@ fn override_checks_of(
     override_range: Option<TextRange>,
     out: &mut Vec<Diagnostic>,
 ) {
-    if own.is_constructor || uses_lombok(db, own.class) {
+    if own.is_constructor {
         return;
     }
+    // Lombok 可能改掉方法的修饰符和类型，用了它的类只检查 @Override 有没有覆写到方法
+    let annotation_only = uses_lombok(db, own.class);
     if own.params.iter().any(Ty::contains_unknown) {
         return;
     }
@@ -4387,6 +4389,9 @@ fn override_checks_of(
                 || super_rank == 3)
         {
             unmatched_annotation = None;
+        }
+        if annotation_only {
+            continue;
         }
         let super_sig = method_sig(db, candidate_id);
         let owner_name = &owner_data.name;
@@ -4468,9 +4473,12 @@ fn override_checks_of(
     if let Some(range) = unmatched_annotation.filter(|_| {
         hierarchy_is_resolved(db, own.hierarchy)
             && hir::lookup_class(db, platform, "java/lang/Object").is_some()
-            && !std::iter::once(own.hierarchy)
-                .chain(hir::all_supers(db, own.hierarchy).iter().copied())
-                .any(|class| lombok_involved(db, class))
+            && !(!own.root_is_self && lombok_involved(db, own.hierarchy))
+            && !hir::all_supers(db, own.hierarchy)
+                .iter()
+                .any(|class| *class != own.hierarchy && lombok_involved(db, *class))
+            && (!(annotation_only || lombok_involved(db, own.hierarchy))
+                || certainly_overrides_nothing(db, own))
             // JLS 9.6.4.4 也允许显式声明的记录组件访问器标注 @Override。
             && !(own.kind == ClassKind::Record
                 && own.params.is_empty()
@@ -4687,7 +4695,11 @@ fn type_args_conflict(
         // 多版本 jar 时，permits 解析到的那一份未必是 javac 用的那一份
         if seen.len() > 32
             || class.is_copy()
-            || hir::has_copies(db, &class.binary_name(db))
+            || hir::has_copies(
+                db,
+                hir::Platform::of_class(db, class),
+                &class.binary_name(db),
+            )
             || hir::has_versioned_copy(db, class)
         {
             return false;
@@ -6821,6 +6833,21 @@ fn static_type_param(
             }
         }
     }
+}
+
+/// 用了 Lombok 的类里，`@Override` 的方法肯定没有覆写任何方法：父类型里没有同名的方法，也没有哪个父类型
+/// 所在的文件提到 Lombok（字段、方法上写全名的注解和补全手写的 builder 都会生成方法，类头上看不出来）。
+fn certainly_overrides_nothing(db: &dyn Db, own: &OwnMethod) -> bool {
+    std::iter::once(own.hierarchy)
+        .chain(hir::all_supers(db, own.hierarchy).iter().copied())
+        .filter(|class| !(own.root_is_self && *class == own.hierarchy))
+        .all(|class| {
+            let same_name = class_data(db, class)
+                .is_none_or(|data| data.methods.iter().any(|m| m.name == own.name));
+            let mentions_lombok = hir::class_source_file(db, class)
+                .is_some_and(|file| file.text(db).contains("lombok"));
+            !same_name && !mentions_lombok
+        })
 }
 
 /// 类或它所在的文件用了 Lombok（可能生成构造器）。
@@ -9634,6 +9661,31 @@ fn repeatable_declaration_checks(
                 message,
             ));
         }
+        // 容器注解能用的位置，可重复注解也都要能用（JLS 9.6.3）。只影响声明：
+        // 使用处另外看容器能不能写在那里。
+        if let (Some(repeated_data), Some(container_data)) =
+            (class_header(db, class), class_header(db, container))
+        {
+            if container_data.kind == ClassKind::Annotation
+                && container_exceeds_repeated(
+                    db,
+                    sema,
+                    (class, &repeated_data),
+                    (container, &container_data),
+                )
+            {
+                out.push(error(
+                    annotation.syntax().text_range(),
+                    DiagnosticCode::InvalidAnnotation,
+                    base_db::tr!(
+                        "包含注解接口（{}）比可重复注解接口（{}）适用的目标更多",
+                        "containing annotation interface ({}) is applicable to more targets than repeatable annotation interface ({})",
+                        container_data.name,
+                        repeated_data.name
+                    ),
+                ));
+            }
+        }
         // 容器注解的保留策略不能比可重复注解的短（JLS 9.6.3）。只影响声明：
         // javac 仍然认为重复使用是合法的，不在使用处再报。
         if let (Some(repeated), Some(container_retention)) = (
@@ -9660,6 +9712,92 @@ fn repeatable_declaration_checks(
             }
         }
     }
+}
+
+/// 注解写明的 `@Target`；没写时用 `default`。取值认不出来、或者 `@Target` 是别的同名注解时
+/// 返回 `None`，不下结论。
+fn known_targets(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    class: ClassId,
+    data: &hir::ClassHeader,
+    default: u16,
+) -> Option<u16> {
+    match data.targets {
+        None => Some(default),
+        Some(targets) => (targets != AnnotationTargets::ALL
+            && (!data.is_source || written_targets_are_jdk(db, sema, class)))
+        .then_some(targets.0),
+    }
+}
+
+/// 注解声明上每个写成 `Target` 的都是 `java.lang.annotation.Target`。取值是按名字记下的，混着自己声明的
+/// `Target` 时不知道记的是哪一个。
+fn written_targets_are_jdk(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> bool {
+    let Some((file, decl)) = annotation_type_decl_of(db, class) else {
+        return false;
+    };
+    let Some(list) = ast::TypeDecl::AnnotationTypeDecl(decl).modifier_list() else {
+        return false;
+    };
+    list.annotations()
+        .filter(|annotation| {
+            annotation
+                .name()
+                .is_some_and(|name| name.segments().last().is_some_and(|it| it == "Target"))
+        })
+        .all(|annotation| {
+            resolve_annotation_class(db, sema, file, &annotation)
+                .is_some_and(|it| &*it.binary_name(db) == "java/lang/annotation/Target")
+        })
+}
+
+/// 容器注解能用在可重复注解用不了的位置（JLS 9.6.3）。
+fn container_exceeds_repeated(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    (repeated, repeated_data): (ClassId, &hir::ClassHeader),
+    (container, container_data): (ClassId, &hir::ClassHeader),
+) -> bool {
+    use AnnotationTargets as T;
+    // javac 在这里的默认位置不含 `TYPE_PARAMETER`
+    let default = T::DEFAULT.0 & !T::TYPE_PARAMETER;
+    // `MODULE`、`RECORD_COMPONENT` 是 Java 9、16 才有的位置：容器没写 `@Target` 时不算，
+    // 否则按 Java 8 列全了位置的注解会误报
+    let container_default = default & !(T::MODULE | T::RECORD_COMPONENT);
+    let (Some(mut covered), Some(targets)) = (
+        known_targets(db, sema, repeated, repeated_data, default),
+        known_targets(db, sema, container, container_data, container_default),
+    ) else {
+        return false;
+    };
+    if covered & T::TYPE_USE != 0 {
+        covered |= T::TYPE | T::TYPE_PARAMETER;
+    }
+    if covered & T::TYPE != 0 {
+        covered |= T::ANNOTATION_TYPE;
+    }
+    targets & !covered != 0
+}
+
+/// 重复使用时隐含的容器注解也要能写在那个位置（JLS 9.7.5），不能时返回容器的名字。
+fn inapplicable_container(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    class: ClassId,
+    annotation: &ast::Annotation,
+) -> Option<String> {
+    let site = ide_db::annotations::annotation_site(annotation.syntax())?;
+    // javac 不检查记录组件上隐含的容器
+    if site.accepts & AnnotationTargets::RECORD_COMPONENT != 0 {
+        return None;
+    }
+    let (file, repeatable) = repeatable_annotation_of(db, sema, class)?;
+    let container = repeatable_container(db, sema, file, &repeatable)?;
+    let data = class_header(db, container)?;
+    let targets = known_targets(db, sema, container, &data, AnnotationTargets::DEFAULT.0)?;
+    // 类型注解能不能写在这里，`annotation_site` 判断得不完整，不据此报错
+    (targets & (site.accepts | AnnotationTargets::TYPE_USE) == 0).then(|| data.name.to_string())
 }
 
 /// 同一个声明上重复使用同一个注解（JLS 9.6.3）：不是 `@Repeatable` 的注解只能出现一次；
@@ -9714,7 +9852,21 @@ fn repeated_annotation_checks(
                     ),
                 ));
             }
-            Repeatability::Repeatable | Repeatability::Unknown => {}
+            Repeatability::Repeatable => {
+                if let Some(container) = inapplicable_container(db, sema, class, &uses[0]) {
+                    out.push(error(
+                        uses[0].syntax().text_range(),
+                        DiagnosticCode::InvalidAnnotation,
+                        base_db::tr!(
+                            "重复使用注解 {} 时，它的包含注解接口 {} 不能用在这里",
+                            "repeated annotation {} needs its container {}, which is not applicable here",
+                            name,
+                            container
+                        ),
+                    ));
+                }
+            }
+            Repeatability::Unknown => {}
         }
     }
 }
@@ -9869,19 +10021,6 @@ fn repeatable_container_problems(
             container_name,
             repeated_name
         )];
-    }
-    // 容器注解的 @Target 必须是可重复注解 @Target 的超集（JLS 9.6.3）。
-    if let Some(repeated_data) = class_header(db, repeated) {
-        let repeated_targets = repeated_data.annotation_targets();
-        let container_targets = container_data.annotation_targets();
-        if repeated_targets.0 & !container_targets.0 != 0 {
-            return vec![base_db::tr!(
-                "包含注解接口（{}）比可重复注解接口（{}）适用的目标更多",
-                "containing annotation interface ({}) is applicable to more targets than repeatable annotation interface ({})",
-                container_name,
-                repeated_name
-            )];
-        }
     }
     // 其余元素都要有默认值。javac 对同一位置只留最后一条，这里也只报最后一个。
     if let Some((_, decl)) = annotation_type_decl_of(db, container) {

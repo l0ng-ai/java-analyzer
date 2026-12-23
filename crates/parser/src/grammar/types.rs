@@ -1,6 +1,6 @@
 //! 类型的语法，以及不产生事件的类型前瞻（用于消解声明/表达式歧义）。
 
-use super::{annotation, name, name_ref};
+use super::{annotation, list_comma, name, name_ref};
 use crate::{
     parser::{CompletedMarker, Marker, Parser},
     SyntaxKind::*,
@@ -25,8 +25,10 @@ pub(super) fn type_(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         while p.at(T![@]) {
             annotation(p);
         }
-        p.bump(T!['[']);
-        p.bump(T![']']);
+        // 前瞻只配对括号；注解实参有语法错误时，注解会在 `)` 之前结束
+        if p.expect(T!['[']) {
+            p.expect(T![']']);
+        }
         cm = m.complete(p, ARRAY_TYPE);
     }
     Some(cm)
@@ -97,7 +99,7 @@ pub(super) fn type_arg_list(p: &mut Parser<'_>) {
     while !p.at(EOF) && !p.at(T![>]) {
         let before = p.pos();
         type_arg(p);
-        if p.pos() == before || !p.eat(T![,]) {
+        if p.pos() == before || !list_comma(p, T![>], "此处应为类型") {
             break;
         }
     }
@@ -112,7 +114,7 @@ fn type_arg(p: &mut Parser<'_>) {
         while p.at(T![@]) {
             annotation(p);
         }
-        p.bump(T![?]);
+        p.expect(T![?]);
         if p.at(T![extends]) || p.at(T![super]) {
             p.bump_any();
             type_(p);
@@ -129,7 +131,7 @@ pub(super) fn type_param_list(p: &mut Parser<'_>) {
     while !p.at(EOF) && !p.at(T![>]) {
         let before = p.pos();
         type_param(p);
-        if p.pos() == before || !p.eat(T![,]) {
+        if p.pos() == before || !list_comma(p, T![>], "此处应为名字") {
             break;
         }
     }
@@ -162,8 +164,9 @@ pub(super) fn dims(p: &mut Parser<'_>) {
         while p.at(T![@]) {
             annotation(p);
         }
-        p.bump(T!['[']);
-        p.bump(T![']']);
+        if p.expect(T!['[']) {
+            p.expect(T![']']);
+        }
     }
 }
 

@@ -845,9 +845,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
     // 补全项的文档不带这一行
     let (_, def) = crate::navigation::definition_at(&fx.db, main.source, offset.into()).unwrap();
     assert_eq!(
-        hover::hover_for_definition(&fx.db, hir::Platform::of_workspace(&fx.db), &def)
-            .docs
-            .as_deref(),
+        hover::hover_for_definition(&fx.db, &def).docs.as_deref(),
         Some("Order operations."),
     );
 }
@@ -2586,6 +2584,34 @@ fn assist_generate_constructor_and_accessors() {
     assert!(!text.contains("setX"), "final 字段没有 setter: {text}");
 }
 
+/// JavaBeans 命名：第二位已是大写的名字（`pCustomerIdList`）不做首字母大写，
+/// 生成的访问器是 `getpCustomerIdList` / `setpCustomerIdList`（IntelliJ 同此惯例）。
+#[test]
+fn assist_generate_accessors_keep_uppercase_second_char() {
+    let fx = fixture(
+        "class TestClass {\n    private java.util.List<Long> pCustomerIdList;\n    $0\n}\n",
+    );
+    let text = assist(&fx, "generate_getters_setters").unwrap();
+    assert!(
+        text.contains("    public java.util.List<Long> getpCustomerIdList() {\n        return pCustomerIdList;\n    }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("public void setpCustomerIdList(java.util.List<Long> pCustomerIdList) {"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("PCustomerIdList"),
+        "第二位大写的名字不做首字母大写: {text}"
+    );
+
+    // 两位都是小写、以及全大写缩写：照旧大写首字母
+    let fx = fixture("class C {\n    private int count;\n    private String url;\n    $0\n}\n");
+    let text = assist(&fx, "generate_getters_setters").unwrap();
+    assert!(text.contains("public int getCount() {"), "{text}");
+    assert!(text.contains("public void setUrl(String url) {"), "{text}");
+}
+
 #[test]
 fn assist_generate_constructor_calls_super_constructor() {
     // 父类没有无参构造器、只有一个可用的：形参加在前面、调用 `super(...)`
@@ -4275,7 +4301,10 @@ class App {}
     let beta = resolve("/beta/src/main/java/com/acme/App.java").unwrap();
     assert_ne!(alpha, beta);
     assert_eq!(alpha.binary_name(db), beta.binary_name(db));
-    assert_eq!(hir::class_copies(db, "com/acme/Config").len(), 2);
+    assert_eq!(
+        hir::class_copies(db, hir::Platform::of_workspace(db), "com/acme/Config").len(),
+        2
+    );
     let fields = |class| {
         hir::class_data(db, class)
             .unwrap()

@@ -12,9 +12,10 @@ pub use hir_def::{
     all_supers, binary_class, binary_module_annotations, binary_null_annotations,
     binary_package_annotations, class_at_decl, class_by_key, class_copies, class_data,
     class_decl_file, class_header, class_in_file, class_in_origin, class_origin, class_source_file,
-    constructor_indices, decl_header, direct_supers, field_named, file_scope, has_copies,
-    has_source_modules, has_versioned_copy, is_compact_source, is_preferred_from, is_subclass_of,
-    is_visible_from, item_tree, library_class_source, library_method_source,
+    classes_on, constructor_indices, decl_header, direct_supers, field_named, file_scope,
+    has_copies, has_source_modules, has_versioned_copy, is_compact_source, is_on_earlier_platform,
+    is_preferred_from, is_subclass_of, is_visible_from, item_tree, jdk_class_by_key,
+    library_class_source, library_file_owner, library_identity, library_method_source,
     local_class_declared_later, local_class_owner, lombok_onx_element, lookup_class,
     lookup_class_from, lower_modifiers, lower_param_type, lower_type, member_type,
     method_param_names, methods_named, module_graph, module_import_candidates, module_imports,
@@ -31,12 +32,12 @@ pub use hir_def::{
 pub use hir_ty::{
     all_fields, all_fields_matching, all_methods, all_methods_matching, all_super_tys, body_member,
     body_syntax, body_tree, class_supertypes, constructors, field_data, field_flags, field_ty,
-    find_super, find_super_keeping_raw, functional_method, infer, is_accessible, is_accessible_via,
-    is_assignable, is_constructor_accessible, is_subtype, lookup_field, lookup_methods,
-    lower_type_ref, lub, method_data, method_flags, method_sig, non_interface_components, this_ty,
-    type_param_bounds, type_param_name, BodyId, BodyTree, CallInfo, FieldCandidate,
-    InferDiagnostic, InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind,
-    MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,
+    find_super, find_super_keeping_raw, functional_method, infer, infer_annotation_value,
+    is_accessible, is_accessible_via, is_assignable, is_constructor_accessible, is_subtype,
+    lookup_field, lookup_methods, lower_type_ref, lub, method_data, method_flags, method_sig,
+    non_interface_components, this_ty, type_param_bounds, type_param_name, BodyId, BodyTree,
+    CallInfo, FieldCandidate, InferDiagnostic, InferDiagnosticKind, InferenceResult, LocalData,
+    LocalId, LocalKind, MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,
 };
 
 pub use crate::{

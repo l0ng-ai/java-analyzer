@@ -628,6 +628,23 @@ fn in_incomplete_statement(root: &SyntaxNode, errors: &[TextSize], range: TextRa
         .any(|&offset| start <= offset && offset <= end)
 }
 
+fn unresolved_name(name: &str) -> (String, DiagnosticCode) {
+    (
+        base_db::tr!("无法解析符号 `{name}`", "Cannot resolve symbol `{name}`"),
+        DiagnosticCode::UnresolvedName,
+    )
+}
+
+fn unresolved_field(name: &str, receiver: &str) -> (String, DiagnosticCode) {
+    (
+        base_db::tr!(
+            "类型 `{receiver}` 上没有字段 `{name}`",
+            "No field `{name}` on type `{receiver}`"
+        ),
+        DiagnosticCode::UnresolvedField,
+    )
+}
+
 /// 推断时发现的错误。写了一半的语句里的错误由调用方去掉（要看整个文件的语法错误）。
 fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for body in &view.bodies {
@@ -635,17 +652,10 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let result = body.result(view);
         for diag in result.diagnostics() {
             let (message, code) = match &diag.kind {
-                InferDiagnosticKind::UnresolvedName { name } => (
-                    base_db::tr!("无法解析符号 `{name}`", "Cannot resolve symbol `{name}`"),
-                    DiagnosticCode::UnresolvedName,
-                ),
-                InferDiagnosticKind::UnresolvedField { name, receiver } => (
-                    base_db::tr!(
-                        "类型 `{receiver}` 上没有字段 `{name}`",
-                        "No field `{name}` on type `{receiver}`"
-                    ),
-                    DiagnosticCode::UnresolvedField,
-                ),
+                InferDiagnosticKind::UnresolvedName { name } => unresolved_name(name),
+                InferDiagnosticKind::UnresolvedField { name, receiver } => {
+                    unresolved_field(name, receiver)
+                }
                 InferDiagnosticKind::UnresolvedMethod { name, receiver } => (
                     match receiver {
                         Some(receiver) => base_db::tr!(
@@ -6146,7 +6156,7 @@ class P1 {
         assert_eq!(found, ["@A"], "{diags:?}");
     }
 
-    /// #621：容器注解的 `@Target` 必须是可重复注解的超集，保留策略不能更短。
+    /// #621：容器注解能用的位置不能比可重复注解多，保留策略不能更短。
     #[test]
     fn repeatable_container_targets_and_retention() {
         let messages = invalid_annotation_messages(
@@ -14728,6 +14738,84 @@ public @interface Delegate {}
             diags,
             ["setId", "getId", "withId", "User"]
                 .map(|name| (DiagnosticCode::ArgumentMismatch, name.to_owned())),
+            "{diags:?}"
+        );
+    }
+
+    /// Lombok 不给类加父类型，也不碰写了 `static` 的字段：用了 Lombok 的类照样检查 `@Override` 有没有
+    /// 覆写到方法、`static final` 字段有没有初始化。父类型用了 Lombok 时，被覆写的可能是生成的方法，不报。
+    #[test]
+    fn lombok_class_override_annotation_and_static_final() {
+        let diags = check(
+            r#"
+//- /app/Service.java
+package app;
+import lombok.Data;
+@Data
+class Service implements Runnable {
+    static final int UNSET;
+    static final int SET;
+    static int first = (SET = 1);
+    final int id;
+    @Override public void run() {}
+    @Override public void run(int times) {}
+    @Override public String toString() { return ""; }
+    @Override public void renamed() {}
+    Object task = new Runnable() {
+        @Override public void run() {}
+        @Override public void gone() {}
+    };
+}
+@Data
+class Disabled {
+    static final int NEVER;
+    static { if (true) throw null; }
+}
+//- /app/Admin.java
+package app;
+import lombok.Data;
+@Data
+class Admin extends User {
+    @Override public String generated() { return ""; }
+    Object box = new Box<>("") {
+        @Override public String generated() { return ""; }
+    };
+}
+//- /app/User.java
+package app;
+import lombok.Data;
+@Data
+class User {}
+//- /app/Box.java
+package app;
+import lombok.Data;
+@Data
+class Box<T> {
+    Box(T value) {}
+}
+//- /app/Worker.java
+package app;
+@lombok.Data
+class Worker extends Parent {
+    @Override public void run() {}
+}
+//- /app/Parent.java
+package app;
+class Parent {
+    @lombok.Data Runnable task;
+}
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::UninitializedFinalField, "UNSET".to_owned()),
+                (DiagnosticCode::InvalidOverride, "Override".to_owned()),
+                (DiagnosticCode::InvalidOverride, "Override".to_owned()),
+            ],
             "{diags:?}"
         );
     }

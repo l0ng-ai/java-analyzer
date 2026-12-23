@@ -644,6 +644,13 @@ class A {
             "\"unterminated\nclass A {}",
             "class A { void f() { switch (x) { case -> ; default } } }",
             "a -> -> b",
+            // 注解实参有语法错误，后面跟着 `[]` 或 `?`
+            "class A { int x @B(#) []; }",
+            "class A { int x @B([) []; }",
+            "class A { int @B(1 2) [] x; }",
+            "class A { int @B([) [] x; }",
+            "class A { Object x = new int @B(#) [1]; }",
+            "class A { List<@B(#) ?> x; }",
         ] {
             check_lossless(text);
         }
@@ -834,6 +841,58 @@ class A {
                 parse.errors()
             );
         }
+    }
+
+    /// 只有数组初值和枚举常量列表允许末尾有逗号。别的列表在右括号处报一个错，前面的项照常解析。
+    #[test]
+    fn trailing_commas_are_reported_except_where_allowed() {
+        for (member, message) in [
+            ("int x = f(1, );", "此处应为表达式"),
+            ("Object o = new P(1, 2, );", "此处应为表达式"),
+            ("Object o = new Object(1, ) { };", "此处应为表达式"),
+            ("A() { this(1, ); }", "此处应为表达式"),
+            ("A() { super(1, ); }", "此处应为表达式"),
+            ("enum E { X(1, ); E(int a) { } }", "此处应为表达式"),
+            ("@An(value = 1, ) int x;", "此处应为表达式"),
+            ("F g = (a, b, ) -> 1;", "此处应为参数"),
+            ("F g = (int a, int b, ) -> 1;", "此处应为参数"),
+            (
+                "boolean b = o instanceof P(int a, int b, );",
+                "此处应为模式",
+            ),
+            (
+                "int s(Object o) { return switch (o) { case P(int a, ) -> 1; default -> 0; }; }",
+                "此处应为模式",
+            ),
+            ("java.util.List<String, > x;", "此处应为类型"),
+            (
+                "Object o = new java.util.ArrayList<String, >();",
+                "此处应为类型",
+            ),
+            ("Object o = A.<String, >g();", "此处应为类型"),
+            ("static class C<T, > { }", "此处应为名字"),
+            ("<T, > void m() { }", "此处应为名字"),
+        ] {
+            let text = format!("class A {{ {member} int after; }}");
+            let parse = CompilationUnit::parse(&text);
+            let errors: Vec<(usize, &str)> = parse
+                .errors()
+                .iter()
+                .map(|e| (usize::from(e.range.start()), e.message.as_str()))
+                .collect();
+            let close = text.find(", )").or_else(|| text.find(", >")).unwrap() + 2;
+            assert_eq!(errors, [(close, message)], "{text}");
+            assert_eq!(parse.syntax_node().text().to_string(), text);
+        }
+
+        let node = check_ok(
+            "class A { int[] a = {1, }; int[][] b = {{1, }, {2}, }; int[] c = new int[] {1, };
+             @An({1, }) int d; enum E { X, Y, } enum F { X, ; } }",
+        );
+        let constants = node
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::ENUM_CONSTANT);
+        assert_eq!(constants.count(), 3);
     }
 
     #[test]

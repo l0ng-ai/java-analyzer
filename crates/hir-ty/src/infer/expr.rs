@@ -55,6 +55,15 @@ fn is_diamond_anonymous(arg: &ast::Expr) -> bool {
     matches!(arg, ast::Expr::NewExpr(new) if new.body().is_some()) && is_diamond_new(arg)
 }
 
+/// `new Foo(...) { ... }`：方法引用的接收者按父类型推断，看不到类体里自己声明的成员。
+fn is_anonymous_new(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|e| is_anonymous_new(&e)),
+        ast::Expr::NewExpr(new) => new.body().is_some(),
+        _ => false,
+    }
+}
+
 /// 类字面量的类型里的类型变量（`T.class`、`T[].class`）：javac 报 cannot select from a
 /// type variable。数组一直往里看，别的类型实参位置不算（`List<T>.class` 是另一条规则）。
 fn class_literal_type_param(ty: &Ty) -> Option<hir_def::TypeParamId> {
@@ -983,6 +992,57 @@ fn class_may_have_lombok_members(db: &dyn base_db::Db, class: ClassId) -> bool {
             .methods
             .iter()
             .any(|method| !method.is_constructor && method.flags.contains(Modifiers::SYNTHETIC))
+}
+
+/// 这些 Lombok 类注解只加方法和构造器，不加字段和成员类型。不在这里的（`@Builder`、
+/// `@FieldNameConstants`、日志注解等）加的静态成员，名字可能由 `lombok.config` 决定，不一定算得准。
+const LOMBOK_WITHOUT_STATIC_MEMBERS: &[&str] = &[
+    "Getter",
+    "Setter",
+    "With",
+    "Data",
+    "Value",
+    "ToString",
+    "EqualsAndHashCode",
+    "NoArgsConstructor",
+    "AllArgsConstructor",
+    "RequiredArgsConstructor",
+    "Accessors",
+    "FieldDefaults",
+    "StandardException",
+    "UtilityClass",
+];
+
+/// Lombok 是否可能给类加了源码里看不见的静态字段或成员类型（方法不算）。
+/// 外层类也看：`@FieldNameConstants` 会往手写的 `Fields` 里补常量，成员上的 `@Builder` 会往手写的
+/// 构建器里补字段。
+fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) -> bool {
+    if class_header(db, class).is_none_or(|data| data.flags.contains(Modifiers::SYNTHETIC)) {
+        return true;
+    }
+    std::iter::successors(Some(class), |class| hir_def::outer_class(db, *class)).any(|class| {
+        let Some(data) = class_header(db, class) else {
+            return true;
+        };
+        if data.flags.contains(Modifiers::LOMBOK_MEMBER_GENERATES) {
+            return true;
+        }
+        let scope = class_source_file(db, class).map(|file| hir_def::file_scope(db, file));
+        // 在 Lombok 自己的包里，注解不用 import，认不出来
+        if scope
+            .as_ref()
+            .is_some_and(|scope| scope.package().split(['.', '/']).next() == Some("lombok"))
+        {
+            return true;
+        }
+        data.annotations.iter().any(|annotation| {
+            let name = annotation_path(annotation).rsplit(['.', '/', '$']).next();
+            scope
+                .as_ref()
+                .is_some_and(|scope| scope.is_lombok_annotation(annotation))
+                && !name.is_some_and(|name| LOMBOK_WITHOUT_STATIC_MEMBERS.contains(&name))
+        })
+    })
 }
 
 /// 类及其所有祖先的声明父类型是否都解析成功。
@@ -2285,7 +2345,7 @@ impl InferCtx<'_> {
                         .insert(range, Resolution::Class(nested));
                     return Value::Type(nested);
                 }
-                if self.can_report_missing_member(&ty) {
+                if self.can_report_missing_static(class, &name) {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -2366,6 +2426,23 @@ impl InferCtx<'_> {
             Ty::TypeParam(param) => self.type_param_bounds_are_certain(*param),
             _ => false,
         }
+    }
+
+    /// `Type.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`] 宽松：
+    /// 只生成方法的 Lombok 注解（枚举上的 `@Getter`）不影响静态字段和枚举常量的查找。
+    fn can_report_missing_static(&self, class: ClassId, name: &str) -> bool {
+        let db = self.db;
+        if self.can_report_missing_member(&Ty::class(class)) {
+            return true;
+        }
+        // `$` 开头的名字可能是 Lombok 生成的（`@Synchronized` / `@Locked` 的 `$LOCK`）
+        !self.suppress_unresolved
+            && !self.extension_methods
+            && !name.starts_with('$')
+            && self.hierarchy_is_resolved(class)
+            && std::iter::once(class)
+                .chain(all_supers(db, class).iter().copied())
+                .all(|class| !class_may_have_lombok_static_members(db, class))
     }
 
     /// 报"实参不匹配"时候选是否完整：继承关系都解析成功即可，Lombok 注解不阻止
@@ -3497,6 +3574,23 @@ impl InferCtx<'_> {
                         resolved.inference.approximate.retain(|p| *p != param);
                     }
                 }
+                let anonymous = args
+                    .syntax()
+                    .parent()
+                    .and_then(ast::NewExpr::cast)
+                    .is_some_and(|new| new.body().is_some());
+                // 具名类的菱形构造照旧：推断出的类型实参不影响诊断；匿名类的父类型决定要实现哪些方法
+                if let Some(expected) = expected.filter(|_| anonymous) {
+                    let sig = method_sig(db, resolved.method);
+                    let mentions_params = sig
+                        .params
+                        .iter()
+                        .chain(&sig.throws)
+                        .any(|ty| ty.mentions_params_where(&|_| true));
+                    if !mentions_params {
+                        self.bind_declared_bounds(&mut resolved.inference, class, expected);
+                    }
+                }
                 let ty = if standalone && expected.is_none() {
                     let constraining = constraining_args(Some(args.clone()));
                     resolved.finish_standalone(db, self.platform, &generic, &constraining)
@@ -3514,6 +3608,72 @@ impl InferCtx<'_> {
             Some(_) => class_ty.clone(),
             None if diamond => diamond_fallback(),
             None => class_ty.clone(),
+        }
+    }
+
+    /// 目标类型只给出 `?` 或更宽的 `? extends X` 的类型参数取声明的上界（JLS §18.4）：
+    /// `L<?> l = new L<>() { .. }`（`L<T extends Msg>`）的父类型是 `L<Msg>`，不是 `L<Object>`。
+    ///
+    /// 只处理除了声明的上界没有别的约束的参数：调用处保证构造器的签名不提类型参数，这里再要求
+    /// 上界是一个非泛型类、别的参数的上界不提它。其余的要一起求解，照旧由 `unify_with_expected` 决定。
+    fn bind_declared_bounds(&self, inference: &mut Inference, class: ClassId, expected: &Ty) {
+        let db = self.db;
+        let owner = GenericOwner::Class(class);
+        let generic = this_ty(db, class);
+        let Ty::Class(target, target_args) = expected else {
+            return;
+        };
+        if crate::lower::has_generic_outer(db, class) {
+            return;
+        }
+        let lifted = if class == *target {
+            Some(generic.clone())
+        } else {
+            crate::subtype::find_super_keeping_raw(db, self.platform, &generic, *target)
+        };
+        let Some(lifted) = lifted else {
+            return;
+        };
+        let non_generic = |ty: &Ty| match ty {
+            Ty::Class(class, args) if args.is_empty() => class_header(db, *class)
+                .is_some_and(|d| d.type_params.is_empty())
+                .then_some(*class)
+                .filter(|class| !crate::lower::has_generic_outer(db, *class)),
+            _ => None,
+        };
+        for (arg, wildcard) in lifted.type_args().iter().zip(target_args.iter()) {
+            let (Ty::TypeParam(id), Ty::Wildcard(wildcard)) = (arg, wildcard) else {
+                continue;
+            };
+            let mentions = |ty: &Ty| ty.mentions_params_where(&|p| p == *id);
+            let constrained = id.owner != owner
+                || inference.bindings.contains(*id)
+                || lifted
+                    .type_args()
+                    .iter()
+                    .filter(|arg| mentions(arg))
+                    .count()
+                    != 1
+                || generic.type_args().iter().any(|other| {
+                    matches!(other, Ty::TypeParam(other)
+                        if type_param_bounds(db, *other).iter().any(mentions))
+                });
+            let bounds = type_param_bounds(db, *id);
+            let ([declared], false) = (bounds.as_slice(), constrained) else {
+                continue;
+            };
+            let Some(declared_class) = non_generic(declared) else {
+                continue;
+            };
+            let fits = match wildcard {
+                Wildcard::Unbounded => true,
+                Wildcard::Extends(bound) => non_generic(bound)
+                    .is_some_and(|bound| hir_def::is_subclass_of(db, declared_class, bound)),
+                Wildcard::Super(_) | Wildcard::Capture { .. } => false,
+            };
+            if fits {
+                inference.bindings.insert(*id, declared.clone());
+            }
         }
     }
 
@@ -7303,7 +7463,8 @@ impl InferCtx<'_> {
 
     /// 方法引用的接收者类型确定就是 javac 用的那个：写出来的类型、指向类的（限定）名字，
     /// 或者不带限定的 `this`。别的接收者表达式（局部变量、参数、字段、匿名类、条件表达式、
-    /// 模式变量、`super`）推断出的类型可能比真实的宽或者不对。
+    /// 模式变量、`super`）推断出的类型可能比真实的宽或者不对。找不到成员的检查另外接受
+    /// `type_is_certain` 的值接收者。
     fn method_ref_receiver_is_certain(
         &self,
         method_ref: &ast::MethodRef,
@@ -7914,7 +8075,11 @@ impl InferCtx<'_> {
             let range = name_ref.syntax().text_range();
             // 按函数类型换成的参数化接收者可能是 classpath 上另一份同名类，只在还是同一个类时报
             if matches!((&written, &receiver), (Ty::Class(a, _), Ty::Class(b, _)) if a == b)
-                && self.method_ref_receiver_is_certain(method_ref, &written, is_type)
+                && (self.method_ref_receiver_is_certain(method_ref, &written, is_type)
+                    || !is_type
+                        && method_ref
+                            .receiver_expr()
+                            .is_some_and(|e| self.type_is_certain(&e) && !is_anonymous_new(&e)))
                 && !self.in_local_class_with_this(&receiver)
                 && self.can_report_missing_member(&receiver)
                 && !self.result.diagnostics.iter().any(|d| d.range == range)
