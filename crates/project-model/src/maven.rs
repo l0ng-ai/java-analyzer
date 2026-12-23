@@ -2664,18 +2664,29 @@ fn maven_scope_rank(scope: Scope) -> u8 {
 /// 工作区根目录自己是个 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
 /// 没列进来的子目录要当成独立的工程去导入（见 `discover_build_roots`）。
 pub(crate) fn reactor_module_dirs(root: &Path) -> Vec<PathBuf> {
-    set_user_properties(&root.join("pom.xml"), &resolved_setup().profiles);
-    let _memo = LocalParentsMemo::start();
-    let mut poms = Vec::new();
-    collect_reactor(&root.join("pom.xml"), &mut poms);
-    let mut dirs: Vec<PathBuf> = poms
-        .iter()
-        .filter_map(|pom| pom.parent())
-        .map(|dir| crate::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+    let mut dirs: Vec<PathBuf> = reactor_modules(root)
+        .into_iter()
+        .map(|dir| crate::canonicalize(&dir).unwrap_or(dir))
         .collect();
     dirs.sort();
     dirs.dedup();
     dirs
+}
+
+/// `root` 的 reactor 里各模块的目录。
+pub(crate) fn reactor_modules(root: &Path) -> Vec<PathBuf> {
+    set_user_properties(&root.join("pom.xml"), &resolved_setup().profiles);
+    let _memo = LocalParentsMemo::start();
+    let mut poms = Vec::new();
+    collect_reactor(&root.join("pom.xml"), &mut poms);
+    poms.iter()
+        .filter_map(|pom| Some(pom.parent()?.to_path_buf()))
+        .collect()
+}
+
+/// 之后读 POM 时按这个 JDK 版本激活 `<jdk>` profile。
+pub(crate) fn set_activation_jdk(jdk_version: Option<&str>) {
+    ACTIVATION_JDK.with(|v| *v.borrow_mut() = jdk_version.map(JavaVersion::new));
 }
 
 /// 收集 reactor 里所有模块的 pom.xml（根在前）。
@@ -2951,7 +2962,7 @@ fn import_with(
     jdk_version: Option<&str>,
     setup: &ResolvedSetup,
 ) -> Option<MavenImport> {
-    ACTIVATION_JDK.with(|v| *v.borrow_mut() = jdk_version.map(JavaVersion::new));
+    set_activation_jdk(jdk_version);
     let (profiles, skipped) = set_user_properties(root_pom, &setup.profiles);
     if let Some(reason) = skipped {
         tracing::info!(

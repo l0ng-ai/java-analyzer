@@ -1128,8 +1128,8 @@ fn link_modules_by_coordinates(
 }
 
 fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, Vec<RootImport>) {
-    let mut loaded = roots.iter().map(|root| load_root(root, options));
-    let Some(mut merged) = loaded.next() else {
+    let mut roots = roots.iter();
+    let Some(mut merged) = roots.next().map(|root| load_root(root, options)) else {
         let empty = LoadedProject {
             kind: ProjectKind::Plain,
             graph: ProjectGraph::default(),
@@ -1143,7 +1143,10 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
         return (empty, Vec::new());
     };
     let mut imports = vec![RootImport::new(&merged)];
-    for project in loaded {
+    for root in roots {
+        let mut options = options.clone();
+        options.maven_use_cli &= !is_imported(root, &options, &merged.graph);
+        let project = load_root(root, &options);
         let mut import = RootImport::new(&project);
         let module_offset = merged.graph.modules.len();
         let module_roots: Vec<PathBuf> = project
@@ -1185,6 +1188,20 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
     merged.build_files.sort();
     merged.build_files.dedup();
     (merged, imports)
+}
+
+/// 前面的根已经导入了 `root` 这个 Maven 工程的所有模块，不用再为它运行 Maven：合并时重复的模块只留
+/// 先导入的。找工程根时不激活 `<jdk>` profile（见 [`discover_build_roots`]），这种 profile 里的模块会
+/// 再当成一个根。
+fn is_imported(root: &Path, options: &LoadOptions, graph: &ProjectGraph) -> bool {
+    let imported = |dir: &Path| graph.modules.iter().any(|module| module.root == dir);
+    // 自己的 `java-analyzer.toml` 里可以配置别的 JDK
+    if !imported(root) || !root.join("pom.xml").is_file() || root.join(CONFIG_FILE_NAME).exists() {
+        return false;
+    }
+    let jdk = discover_jdk(options.jdk_home.as_deref());
+    maven::set_activation_jdk(jdk.as_ref().map(|jdk| jdk.java_version.as_str()));
+    maven::reactor_modules(root).iter().all(|dir| imported(dir))
 }
 
 fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
@@ -2546,5 +2563,66 @@ mod tests {
         discover_build_roots(&dir, 4, &mut roots);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(roots, [dir.join("server")]);
+    }
+
+    /// `<jdk>` profile 里的模块已经跟着根工程导入，不再为它们运行 Maven；还带着没导入的模块时照旧
+    #[test]
+    fn maven_runs_once_for_modules_of_jdk_profiles() {
+        let dir = std::env::temp_dir().join(format!("ja-jdk-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("jdk/lib/modules", "");
+        write("jdk/release", "JAVA_VERSION=\"25.0.1\"\n");
+        write(
+            "w/pom.xml",
+            "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>\
+             <packaging>pom</packaging><profiles><profile><id>new</id>\
+             <activation><jdk>[25,)</jdk></activation><modules><module>server</module></modules>\
+             </profile></profiles></project>",
+        );
+        let server = |missing: &str, more: &str| {
+            let text = format!(
+                "<project><groupId>g</groupId><artifactId>server</artifactId><version>1</version>\
+                 <packaging>pom</packaging><dependencies><dependency><groupId>ja.missing</groupId>\
+                 <artifactId>{missing}</artifactId><version>1</version></dependency></dependencies>\
+                 {more}</project>"
+            );
+            write("w/server/pom.xml", &text);
+        };
+        let options = LoadOptions {
+            jdk_home: Some(dir.join("jdk")),
+            maven_use_cli: true,
+            gradle_allow_run: false,
+        };
+        // 和语言服务器一样每次在新的线程里导入
+        let import = || {
+            let import = || {
+                let graph = load_projects(&[dir.join("w")], &options).graph;
+                let runs = maven_settings::MAVEN_RUNS.with(|runs| runs.get());
+                (graph.modules.len(), runs)
+            };
+            std::thread::scope(|scope| scope.spawn(import).join().unwrap())
+        };
+        server("first", "");
+        // 下载缺件一次，解析依赖一次
+        assert_eq!(import(), (2, 2));
+        // 根工程按自己 `.mvn` 里的 profile 选 `server` 的模块，`server` 自己的 `.mvn` 多选了一个
+        server(
+            "second",
+            "<profiles><profile><id>more</id><modules><module>more</module></modules></profile></profiles>",
+        );
+        write("w/.mvn/maven.config", "");
+        write("w/server/.mvn/maven.config", "-Pmore");
+        write(
+            "w/server/more/pom.xml",
+            "<project><groupId>g</groupId><artifactId>more</artifactId><version>1</version></project>",
+        );
+        let (modules, runs) = import();
+        assert!(modules == 3 && runs > 2, "{modules} {runs}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
