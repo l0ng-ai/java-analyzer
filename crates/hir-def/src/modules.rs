@@ -95,6 +95,18 @@ fn has_source_modules_tracked(db: &dyn Db, _ws: base_db::Workspace) -> bool {
     })
 }
 
+/// 工作区里有没有 `module-info.java`。只看文件名：空的、没写完的也算（[`has_source_modules`] 不算）。
+pub fn has_module_info_file(db: &dyn Db) -> bool {
+    has_module_info_file_tracked(db, workspace(db))
+}
+
+#[salsa::tracked]
+fn has_module_info_file_tracked(db: &dyn Db, ws: base_db::Workspace) -> bool {
+    crate::index::sorted_workspace_files(db, ws)
+        .iter()
+        .any(|(file, _)| file.name(db) == "module-info")
+}
+
 pub fn module_graph(db: &dyn Db, platform: Platform) -> Arc<ModuleGraph> {
     module_graph_tracked(db, workspace(db), platform.index())
 }

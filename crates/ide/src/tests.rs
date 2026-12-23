@@ -2306,6 +2306,203 @@ fn assist_add_import_outside_annotation_keeps_all_kinds() {
     assert_eq!(import_candidates(&fx), ["a.Value", "b.Value"]);
 }
 
+/// 把 fixture 的文件（`loose` 除外）放进同一个模块，再列出 8 个以后接着列的导入。
+fn more_import_candidates(
+    text: &str,
+    loose: &[&str],
+    class_paths: base_db::ClassPaths,
+) -> Vec<String> {
+    use base_db::{salsa::Setter, workspace, FileEntry, FileKind, ModuleId, SourceRootKind};
+
+    let mut fx = fixture(text);
+    fx.set_language_level(21);
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for file in fx
+        .files
+        .iter()
+        .filter(|f| !loose.contains(&f.path.as_str()))
+    {
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(0)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+    }
+    ws.set_files(&mut fx.db).to(std::sync::Arc::new(files));
+    ws.set_class_paths(&mut fx.db)
+        .to(std::sync::Arc::new(class_paths));
+    let (_, file_id, offset) = fx.position();
+    let range = TextRange::empty(offset);
+    let assists = crate::assists::assists(&fx.db, crate::FileRange { file_id, range });
+    let first = assists.iter().filter(|a| a.id == "add_import").count();
+    assert!(first <= 8, "{first}");
+    let more: Vec<String> = assists
+        .iter()
+        .filter(|a| a.id == crate::ADD_IMPORT_MORE)
+        .map(|a| a.label.rsplit(' ').next().unwrap().to_owned())
+        .collect();
+    assert!(more.is_empty() || first == 8);
+    more
+}
+
+/// 10 个同名的嵌套类排在最前面（包名大写），`main` 是光标所在的类。
+fn crowded_by_nested(name: &str, main: &str) -> String {
+    let mut text = String::new();
+    for i in 0..10 {
+        text.push_str(&format!(
+            "//- /Api/C{i}.java\npackage Api;\npublic class C{i} {{ public static @interface {name} {{}} }}\n"
+        ));
+    }
+    text.push_str("//- /app/Main.java\npackage app;\n\n");
+    text.push_str(main);
+    text
+}
+
+/// 同名的嵌套类占满前 8 个时，后面肯定能导入的顶层类接着列。
+#[test]
+fn assist_add_import_lists_top_level_classes_past_the_limit() {
+    let field = crowded_by_nested("Message", "class Main {\n    Mess$0age m;\n}\n");
+    let classes = r#"
+//- /org/ai/Message.java
+package org.ai;
+public interface Message {}
+//- /org/mail/Message.java
+package org.mail;
+public class Message {}
+//- /org/hidden/Message.java
+package org.hidden;
+class Message {}
+//- /z/Outer.java
+package z;
+public class Outer {}
+//- /z/Outer/Message.java
+package z.Outer;
+public class Message {}
+//- /testdata/Message.java
+package testdata;
+public class Message {}
+//- /misnamed/Other.java
+package misnamed;
+public class Message {}
+//- /accents/Message.java
+package a²;
+public class Message {}
+"#;
+    let more = |text: &str| {
+        let text = format!("{text}{classes}");
+        more_import_candidates(&text, &["/testdata/Message.java"], Default::default())
+    };
+    let expected = ["org.ai.Message", "org.mail.Message"];
+    assert_eq!(more(&field), expected);
+    // 没有包的类不能导入（只有写在表达式里时才是没解析的名字）
+    let call = field.replace("Mess$0age m;", "Object m = Mess$0age.of();");
+    let call = format!("//- /Message.java\npublic class Message {{}}\n{call}");
+    assert_eq!(more(&call), expected);
+    // 要的是值，不是类型
+    let value = field.replace("Mess$0age m;", "Object m = Mess$0age;");
+    assert!(more(&value).is_empty());
+    // 有 `module-info.java`（没写完的也算）时，模块不一定读得到
+    for declaration in ["", "module ", "module app {}"] {
+        let text = format!("//- /module-info.java\n{declaration}\n{field}");
+        assert!(more(&text).is_empty(), "{declaration}");
+    }
+    // 光标所在的文件不属于工程
+    let text = format!("{field}{classes}");
+    assert!(more_import_candidates(&text, &["/app/Main.java"], Default::default()).is_empty());
+
+    // 注解位置只列注解类型
+    let annotation = crowded_by_nested("Message", "@Mess$0age\nclass Main {}\n");
+    let text = format!(
+        "{annotation}//- /org/ai/Message.java\npackage org.ai;\npublic @interface Message {{}}\n//- /org/mail/Message.java\npackage org.mail;\npublic class Message {{}}\n"
+    );
+    assert_eq!(
+        more_import_candidates(&text, &[], Default::default()),
+        ["org.ai.Message"]
+    );
+
+    // 顶层类再多也有上限
+    let mut many = field;
+    for i in 10..70 {
+        many.push_str(&format!(
+            "//- /p{i}/Message.java\npackage p{i};\npublic class Message {{}}\n"
+        ));
+    }
+    assert_eq!(
+        more_import_candidates(&many, &[], Default::default()).len(),
+        42
+    );
+}
+
+/// 库里的类：名字写不进 import 的、jar 里路径和类名对不上的不列。JDK 的包里别处的类也不列。
+#[test]
+fn assist_add_import_lists_only_importable_library_classes() {
+    use classfile::{ClassContainer, ClassPath};
+
+    struct Jar(bool);
+    impl ClassContainer for Jar {
+        fn is_jdk(&self) -> bool {
+            self.0
+        }
+        fn display_name(&self) -> String {
+            "lib.jar".into()
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("/nonexistent/lib.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn class_summaries(&self) -> Vec<classfile::ClassSummary> {
+            if self.0 {
+                return vec![classfile::ClassSummary {
+                    name: "sys/Jdk".into(),
+                    access: 1,
+                    super_name: None,
+                    interfaces: Vec::new(),
+                    at_own_path: true,
+                }];
+            }
+            [
+                ("BOOT-INF/classes/boot/Message", "boot/Message"),
+                ("lang/enum/Message", "lang/enum/Message"),
+                ("lang/_/Message", "lang/_/Message"),
+                ("org/curator-test/Message", "org/curator-test/Message"),
+                ("org/a²/Message", "org/a²/Message"),
+                ("org/mail/Message", "org/mail/Message"),
+                ("org/record/Message", "org/record/Message"),
+                ("org/v/123ab/Message", "org/v/123ab/Message"),
+            ]
+            .map(|(entry, name)| classfile::ClassSummary {
+                name: name.into(),
+                access: 1,
+                super_name: None,
+                interfaces: Vec::new(),
+                at_own_path: entry == name,
+            })
+            .into()
+        }
+    }
+    let mut text = crowded_by_nested("Message", "class Main {\n    Mess$0age m;\n}\n");
+    text.push_str("//- /sys/Message.java\npackage sys;\npublic class Message {}\n");
+    let class_paths = base_db::ClassPaths::single(ClassPath::build(vec![
+        std::sync::Arc::new(Jar(false)),
+        std::sync::Arc::new(Jar(true)),
+    ]));
+    assert_eq!(
+        more_import_candidates(&text, &[], class_paths),
+        ["org.mail.Message", "org.record.Message"]
+    );
+}
+
 /// 注解位置没有注解类型可导入时，仍然提供“新建注解”的兜底操作。
 #[test]
 fn assist_add_import_on_annotation_without_annotation_type_keeps_create_annotation() {

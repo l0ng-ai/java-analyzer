@@ -273,7 +273,7 @@ const CHUNK_SIZE: usize = 128;
 
 /// 工作区源码文件（按文件号排序）和它们的角色。
 #[salsa::tracked]
-fn sorted_workspace_files(
+pub(crate) fn sorted_workspace_files(
     db: &dyn Db,
     _ws: base_db::Workspace,
 ) -> Arc<Vec<(SourceFile, FileKind)>> {

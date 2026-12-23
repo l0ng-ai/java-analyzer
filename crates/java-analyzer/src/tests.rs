@@ -1447,6 +1447,107 @@ fn wait_for_code_action(
     panic!("代码操作 `{title}` 一直没有出现");
 }
 
+/// 8 个以后接着列的导入只关联没解析的那个名字的诊断；没有这种诊断时不关联。
+#[test]
+fn extra_import_actions_carry_only_the_unresolved_name() {
+    let text = "package app;\r\n\r\nclass Main {\r\n    /* 测𝄞 */ Thing thing;\r\n}\r\n";
+    let packages: Vec<(String, String)> = (1..=9)
+        .map(|i| {
+            let class = format!("package p{i};\n\npublic class Thing {{}}\n");
+            (format!("src/p{i}/Thing.java"), class)
+        })
+        .collect();
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Main.java", text),
+    ];
+    files.extend(
+        packages
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str())),
+    );
+    for (encoding, column) in [("utf-8", 18), ("utf-16", 14)] {
+        let project = TempProject::new(&files);
+        let capabilities = json!({
+            "general": { "positionEncodings": [encoding] },
+            "textDocument": { "diagnostic": {} },
+        });
+        let mut client = Client::start(&project.root, capabilities);
+        let main = project.url("src/app/Main.java");
+        client.open(&main, text);
+        let range = |from: u32, to: u32| {
+            json!({
+                "start": { "line": 3, "character": column + from },
+                "end": { "line": 3, "character": column + to },
+            })
+        };
+        let mut imports = |cursor: u32, diagnostics: &[Value]| {
+            let actions = client.request_raw(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": main },
+                    "range": range(cursor, cursor),
+                    "context": { "diagnostics": diagnostics },
+                }),
+            );
+            let actions = actions.as_array().cloned().unwrap_or_default();
+            let carried = |title: &str| {
+                let titled = |a: &&Value| a["title"].as_str().is_some_and(|t| t.contains(title));
+                actions
+                    .iter()
+                    .find(titled)
+                    .map(|a| a["diagnostics"].clone())
+            };
+            carried("p8.Thing").zip(carried("p9.Thing"))
+        };
+        assert!(polling().any(|()| {
+            std::thread::sleep(Duration::from_millis(50));
+            imports(1, &[]).is_some()
+        }));
+        assert_eq!(imports(1, &[]), Some((Value::Null, Value::Null)));
+
+        let diagnostic =
+            |range: Value, code: &str| json!({ "range": range, "message": code, "code": code });
+        let mut other_tool = diagnostic(range(0, 5), "unresolved-type");
+        other_tool["source"] = json!("other");
+        let mut without_code = diagnostic(range(0, 5), "");
+        without_code.as_object_mut().unwrap().remove("code");
+        let unrelated = vec![
+            // 名字还没打完时的诊断
+            diagnostic(range(0, 3), "unresolved-type"),
+            diagnostic(range(1, 1), "unresolved-type"),
+            // 整个字段
+            diagnostic(range(0, 11), "unresolved-type"),
+            diagnostic(range(0, 5), "unhandled-exception"),
+            other_tool,
+            without_code,
+        ];
+        let sent = json!(unrelated);
+        assert_eq!(imports(1, &unrelated), Some((sent, Value::Null)));
+        for code in ["unresolved-type", "unresolved-name"] {
+            let own = diagnostic(range(0, 5), code);
+            let mut all = unrelated.clone();
+            all.push(own.clone());
+            for cursor in [0, 1, 5] {
+                let expected = Some((json!(all), json!([own])));
+                assert_eq!(imports(cursor, &all), expected, "{encoding} {cursor}");
+            }
+        }
+
+        // 服务器自己发的诊断
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": main } }),
+        );
+        let own = report["items"].as_array().unwrap().iter();
+        let own: Vec<&Value> = own.filter(|d| d["code"] == "unresolved-type").collect();
+        assert_eq!(own.len(), 1, "{report}");
+        assert_eq!(own[0]["range"], range(0, 5));
+        assert_eq!(own[0]["source"], "java-analyzer");
+        client.shutdown();
+    }
+}
+
 const PACKAGE_MISMATCH_CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
 const PACKAGE_MISMATCH: &str = "package a.b;\n\nclass Wrong {}\n";
 

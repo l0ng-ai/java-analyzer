@@ -255,6 +255,12 @@ impl ClassPaths {
         self.view(platform).container_path_at(local as usize)
     }
 
+    /// 见 [`ClassPath::is_importable`]。
+    pub fn is_importable(&self, container: u32, binary_name: &str) -> bool {
+        self.locate(container)
+            .is_some_and(|(platform, local)| self.view(platform).is_importable(local, binary_name))
+    }
+
     pub fn is_jdk_container(&self, container: u32) -> bool {
         self.locate(container)
             .is_some_and(|(platform, local)| self.view(platform).is_jdk_container(local))

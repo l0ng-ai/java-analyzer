@@ -3,10 +3,10 @@
 //! 每个操作是一个函数：看光标 / 选区处的语法和语义，适用时返回一个带完整修改的 [`Assist`]。
 //! 操作都很便宜（只看当前文件），所以直接算出修改，不做延迟解析。
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, FileKind, SourceFile};
 use hir::{
-    all_methods, class_data, is_accessible, this_ty, ClassId, ClassKind, Definition, GenericOwner,
-    Modifiers, Semantics, Ty, TypeParamId, Visibility,
+    all_methods, class_data, is_accessible, this_ty, ClassId, ClassKind, ClassOrigin, Definition,
+    GenericOwner, Modifiers, Semantics, Ty, TypeParamId, Visibility,
 };
 use ide_db::{
     imports::insert_import,
@@ -241,6 +241,14 @@ fn bean_property(name: &str) -> String {
 // 快速修复
 // ---------------------------------------------------------------------------
 
+/// 排在 [`MAX_IMPORTS`] 以后的导入的标识。这种可以有几十个，协议层只给它们关联没解析的名字的诊断。
+pub const ADD_IMPORT_MORE: &str = "add_import_more";
+
+/// 同名的类先列这么多，不管是不是嵌套类。
+const MAX_IMPORTS: usize = 8;
+/// 连同后面接着列的顶层类，最多这么多。
+const MAX_ALL_IMPORTS: usize = 50;
+
 /// 光标在一个无法解析的简单类型名上：为每个同名的类提供"导入"。
 fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
@@ -346,7 +354,17 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         }
         same
     });
-    candidates.truncate(8);
+    // 依赖里同名的嵌套类可以有几千个（`Builder`），会把要导入的那个挤出去：排在后面的顶层类也接着列。
+    // 单独的名字（`x = Name`）要的是值，不列；有 `module-info.java` 时要看模块读不读得到，也不列
+    let mut rest = candidates.split_off(candidates.len().min(MAX_IMPORTS));
+    let type_position = parent.kind() != SyntaxKind::NAME_EXPR || member.is_some();
+    if !rest.is_empty()
+        && (!type_position
+            || !in_source_root(ctx.db, ctx.file)
+            || hir::has_module_info_file(ctx.db))
+    {
+        rest.clear();
+    }
     // 名字限定了成员访问时，这几个里声明了这个静态成员的排在前面，其余保持原来的顺序；
     // 有一个说不准就整体照旧，免得把原来排第一的正确候选挤下去
     if let Some((member, is_call)) = member {
@@ -360,15 +378,83 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             candidates = keyed.into_iter().map(|(candidate, _)| candidate).collect();
         }
     }
-    for (qualified, _) in candidates {
+    let more = rest
+        .into_iter()
+        .filter(|(_, class)| class.is_some_and(|class| surely_importable(ctx, class)))
+        .take(MAX_ALL_IMPORTS - MAX_IMPORTS)
+        .map(|(qualified, _)| (ADD_IMPORT_MORE, qualified));
+    let first = candidates
+        .into_iter()
+        .map(|(qualified, _)| ("add_import", qualified));
+    for (id, qualified) in first.chain(more) {
         let edit = insert_import(ctx.db, ctx.file, &qualified);
         out.push(ctx.assist(
-            "add_import",
+            id,
             base_db::tr!("导入 {qualified}", "Import {qualified}"),
             AssistKind::QuickFix,
             vec![edit],
         ));
     }
+}
+
+/// 文件在工程的源码根下。单独打开的文件不在，也不会和别的文件一起编译。
+fn in_source_root(db: &dyn Db, file: SourceFile) -> bool {
+    base_db::workspace(db)
+        .files(db)
+        .get(file.file_id(db))
+        .is_some_and(|entry| {
+            matches!(
+                entry.kind,
+                FileKind::Workspace {
+                    module: Some(_),
+                    ..
+                }
+            )
+        })
+}
+
+/// 肯定能写进 import 的名字：有的 jar 里包名带 `-`、以数字开头或者是关键字。非 ASCII 的字符
+/// Java 和 Rust 算不算字母不完全一样，不算在内。
+fn is_plain_identifier(text: &str) -> bool {
+    !text.starts_with(|c: char| c.is_ascii_digit())
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(text, "" | "_")
+        && SyntaxKind::from_keyword(text).is_none()
+}
+
+/// 是不是肯定能导入的公开顶层类。拿不准的（名字里有 `$` 的顶层类、JDK 的类）不算。
+fn surely_importable(ctx: &AssistCtx<'_>, class: ClassId) -> bool {
+    let db = ctx.db;
+    let binary_name = class.binary_name(db);
+    // 绝大多数是嵌套类，先排除
+    if binary_name.contains('$') {
+        return false;
+    }
+    let Some((package, name)) = binary_name.rsplit_once('/') else {
+        return false;
+    };
+    let segments: Vec<hir::Name> = binary_name.split('/').map(Into::into).collect();
+    let class_paths = base_db::workspace(db).class_paths(db);
+    let platform = hir::Platform::of_file(db, ctx.file).index();
+    if !segments.iter().all(|segment| is_plain_identifier(segment))
+        || class_paths.view(platform).is_jdk_package(package)
+    {
+        return false;
+    }
+    let importable = match hir::class_origin(db, class) {
+        Some(ClassOrigin::Binary { container }) => {
+            class_paths.is_importable(container, &binary_name)
+        }
+        Some(ClassOrigin::Source { file, .. }) => {
+            // 公开的类和文件不同名时 javac 不收
+            in_source_root(db, file)
+                && file.name(db) == name
+                && class_data(db, class).is_some_and(|data| data.flags.contains(Modifiers::PUBLIC))
+        }
+        None => false,
+    };
+    // 同名的类会遮蔽包（`z.Outer` 是类时 `z.Outer.Name` 找的是它的成员）
+    importable && hir::resolve_qualified_class_visible(db, ctx.file, &segments) == Some(class)
 }
 
 /// `类名.member` 的线索。`Some(true)`：类和外层类都是 public，类自己声明了这个 public static
