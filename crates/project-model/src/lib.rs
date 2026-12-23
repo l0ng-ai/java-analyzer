@@ -20,7 +20,7 @@ use base_db::{
     PlatformPlan, ProjectGraph, Scope, SourceRoot, SourceRootKind,
 };
 use classfile::{ClassContainer, ClassPath, DirContainer, JarContainer};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 
 pub use crate::{
@@ -561,22 +561,63 @@ pub fn load_project(root: &Path, options: &LoadOptions) -> LoadedProject {
     load_projects(&[root.to_path_buf()], options)
 }
 
-fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
-    let mut messages = Vec::new();
-    let config = read_manual_config(root, &mut messages);
-    let mut build_files = vec![root.join(CONFIG_FILE_NAME)];
+/// 一个工作区根自己的配置和导入时用的 JDK。
+struct RootSetup {
+    config: ManualConfig,
+    messages: Vec<String>,
+    jdk: Option<JdkInfo>,
+    /// `jdk` 是显式配置的
+    configured: bool,
+}
 
-    let jdk_home = config
-        .jdk
-        .as_ref()
-        .map(|j| j.home.clone())
-        .or_else(|| options.jdk_home.clone());
-    // 导入时先用默认的 JDK（显式配置 → `JAVA_HOME` 或 `PATH` → 最高版本）：Maven 按运行它的 JDK
-    // 激活 `<activation><jdk>`，而运行 Maven 的通常就是 `JAVA_HOME`
-    let jdk = discover_jdk(jdk_home.as_deref());
-    let configured = jdk_home
-        .as_deref()
-        .is_some_and(|home| jdk.as_ref().is_some_and(|jdk| jdk.home == home));
+impl RootSetup {
+    fn read(root: &Path, options: &LoadOptions) -> RootSetup {
+        let mut messages = Vec::new();
+        let config = read_manual_config(root, &mut messages);
+        let jdk_home = config
+            .jdk
+            .as_ref()
+            .map(|j| j.home.clone())
+            .or_else(|| options.jdk_home.clone());
+        // 导入时先用默认的 JDK（显式配置 → `JAVA_HOME` 或 `PATH` → 最高版本）：Maven 按运行它的 JDK
+        // 激活 `<activation><jdk>`，而运行 Maven 的通常就是 `JAVA_HOME`
+        let jdk = discover_jdk(jdk_home.as_deref());
+        let configured = jdk_home
+            .as_deref()
+            .is_some_and(|home| jdk.as_ref().is_some_and(|jdk| jdk.home == home));
+        RootSetup {
+            config,
+            messages,
+            jdk,
+            configured,
+        }
+    }
+
+    /// 由 Maven 导入器导入时是它的 POM。
+    fn maven_root(&self, root: &Path, options: &LoadOptions) -> Option<maven::MavenRoot> {
+        let pom = root.join("pom.xml");
+        (self.config.modules.is_empty() && pom.is_file()).then(|| maven::MavenRoot {
+            pom,
+            jdk_version: self.jdk.as_ref().map(|jdk| jdk.java_version.clone()),
+            use_cli: options.maven_use_cli,
+        })
+    }
+}
+
+/// `maven` 是 Maven 工程的导入结果，读不了它的 POM 时是 `None`。
+fn load_root(
+    root: &Path,
+    options: &LoadOptions,
+    setup: RootSetup,
+    maven: Option<maven::MavenImport>,
+) -> LoadedProject {
+    let RootSetup {
+        config,
+        mut messages,
+        jdk,
+        configured,
+    } = setup;
+    let mut build_files = vec![root.join(CONFIG_FILE_NAME)];
 
     let pom = root.join("pom.xml");
     let mut unresolved = Vec::new();
@@ -588,11 +629,7 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
             manual_graph(root, &config, &mut messages),
         )
     } else if pom.is_file() {
-        match maven::import(
-            &pom,
-            options.maven_use_cli,
-            jdk.as_ref().map(|j| j.java_version.as_str()),
-        ) {
+        match maven {
             Some(import) => {
                 messages.extend(import.messages);
                 for module in &import.modules {
@@ -1128,8 +1165,24 @@ fn link_modules_by_coordinates(
 }
 
 fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, Vec<RootImport>) {
-    let mut roots = roots.iter();
-    let Some(mut merged) = roots.next().map(|root| load_root(root, options)) else {
+    let mut modules = FxHashSet::default();
+    let mut maven_roots = Vec::new();
+    let mut setups = Vec::new();
+    for root in roots {
+        let setup = RootSetup::read(root, options);
+        let mut maven_root = setup.maven_root(root, options);
+        if let Some(maven_root) = maven_root.as_mut().filter(|_| roots.len() > 1) {
+            maven_root.use_cli &= !is_imported(root, maven_root, &mut modules);
+        }
+        setups.push((root, setup, maven_root.is_some()));
+        maven_roots.extend(maven_root);
+    }
+    let mut imports = maven::import(&maven_roots).into_iter();
+    let mut loaded = setups.into_iter().map(|(root, setup, is_maven)| {
+        let maven = is_maven.then(|| imports.next().flatten()).flatten();
+        load_root(root, options, setup, maven)
+    });
+    let Some(mut merged) = loaded.next() else {
         let empty = LoadedProject {
             kind: ProjectKind::Plain,
             graph: ProjectGraph::default(),
@@ -1143,10 +1196,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
         return (empty, Vec::new());
     };
     let mut imports = vec![RootImport::new(&merged)];
-    for root in roots {
-        let mut options = options.clone();
-        options.maven_use_cli &= !is_imported(root, &options, &merged.graph);
-        let project = load_root(root, &options);
+    for project in loaded {
         let mut import = RootImport::new(&project);
         let module_offset = merged.graph.modules.len();
         let module_roots: Vec<PathBuf> = project
@@ -1193,15 +1243,18 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
 /// 前面的根已经导入了 `root` 这个 Maven 工程的所有模块，不用再为它运行 Maven：合并时重复的模块只留
 /// 先导入的。找工程根时不激活 `<jdk>` profile（见 [`discover_build_roots`]），这种 profile 里的模块会
 /// 再当成一个根。
-fn is_imported(root: &Path, options: &LoadOptions, graph: &ProjectGraph) -> bool {
-    let imported = |dir: &Path| graph.modules.iter().any(|module| module.root == dir);
-    // 自己的 `java-analyzer.toml` 里可以配置别的 JDK
-    if !imported(root) || !root.join("pom.xml").is_file() || root.join(CONFIG_FILE_NAME).exists() {
-        return false;
-    }
-    let jdk = discover_jdk(options.jdk_home.as_deref());
-    maven::set_activation_jdk(jdk.as_ref().map(|jdk| jdk.java_version.as_str()));
-    maven::reactor_modules(root).iter().all(|dir| imported(dir))
+///
+/// `modules` 是前面的根的模块，把 `root` 的加进去。
+fn is_imported(
+    root: &Path,
+    maven_root: &maven::MavenRoot,
+    modules: &mut FxHashSet<PathBuf>,
+) -> bool {
+    maven::set_activation_jdk(maven_root.jdk_version.as_deref());
+    let own = maven::reactor_modules(root);
+    let imported = !own.is_empty() && own.iter().all(|dir| modules.contains(dir));
+    modules.extend(own);
+    imported
 }
 
 fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {

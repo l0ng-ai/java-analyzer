@@ -107,7 +107,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   generated only for tests. Maven
   version ranges resolve against versions already in the local repository; nearest-wins arbitration
   does not re-check hard ranges (direct `lib:1.0` vs transitive `lib:[1.1,2.0)` keeps 1.0); remote
-  metadata is not consulted until the Maven fetch fallback runs. Duplicate classes on the class
+  metadata is not consulted until the Maven fetch fallback runs. Maven projects that only miss
+  each other's modules are checked in one Maven run, which reads their workspace POMs: a published
+  version of such a module that the fetch could not download is not found, and the module is linked
+  to its workspace sources instead. Duplicate classes on the class
   path use the first jar's copy for stubs and subtype tables, and Spring configuration files
   resolve types globally. Source files that are not open in the editor are decoded with their
   module's source encoding. Explicit UTF-16 is honored even when its bytes are valid UTF-8; for
