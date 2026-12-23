@@ -65,21 +65,56 @@ stdio 模式，不会直接报错退出。
 - 后台任务（工程加载、库用法计划、反编译桩、索引预热、源码下载等）处理用户可见
   文案时沿用发起该工作的客户端语言；按体缓存的诊断结果把 `Lang` 纳入缓存键，避免
   不同 locale 的客户端读到另一种语言的诊断文案。
-- macOS（Apple Silicon）上 4 个本地工程依次打开，统计所有 java-analyzer 进程
-  （daemon、各代理与单进程模式进程）的 RSS 之和，每项两轮，单位 MB：
+- 按维护者要求完成的 macOS 完整对比（2026-12-23，同一 release 构建 `47c7f6d`，
+  binary sha256 `d99fd56d62898a451923a13322ba96b0c00c0ce60322747bb9b363aac3d081f5`）：
+  macOS 13.6 x86_64（iMacPro1,1，AMD Ryzen 9 3950X 16 核 / 32GB；环境默认 OpenJDK
+  23.0.2，另有 8/11/17/18/21，未安装 JDK 25。Linux 评审数据用的是 JDK 25，平台与
+  JDK 不同）。测试对象是当时打开的 8 个工程：promotion-engine、vega、voucher-engine、
+  marketing-calculate-engine、marketing-dal、coupon-engine、excel-springboot-starter、
+  ic-unexadmin；这些工程此前已由 OpenIDEA 内置原版 java-analyzer（0.3.32）加载过，
+  磁盘与依赖缓存已预热。每种方式两轮，顺序固定为上述 8 个工程；`per_process` 和
+  `--shared` 在上一窗口静止后才启动下一窗口，`single_all` 在 `initialize` 时一次给出
+  全部 8 个根。每个项目打开 `src/main/java` 下最大的 5 个 `.java` 文件（共 40 个），
+  逐个用 `textDocument/diagnostic` 取诊断。静止 = `java-analyzer/load` 与
+  `java-analyzer/index` 均结束且 2 秒内无消息；可用 = `workspace/symbol` 首次返回该根
+  下的符号。所有模式均统计各自启动的全部 java-analyzer 进程之和（测试期间
+  OpenIDEA 自带的原版 analyzer 进程常驻，但不属于任何测试方式，未计入）。macOS 无
+  PSS，同时记录 `footprint -f bytes` 的 `phys_footprint`（更接近活动监视器的“内存”
+  列）与 `ps` RSS，二者都按进程相加（共享页会跨进程重复计入，不是去重口径）。单位
+  MiB：
 
-  | 方式 | 索引后空闲 | 打开文件并取诊断后 |
-  |---|---:|---:|
-  | 每个项目一个进程 | 825 / 812 | 849 / 838 |
-  | `--shared` | 655 / 641 | 662 / 647 |
-  | 一个进程给全部根 | 443 / 435 | 458 / 448 |
+  | 方式 | footprint 空闲 | footprint 诊断后 | RSS 空闲 | RSS 诊断后 |
+  |---|---:|---:|---:|---:|
+  | 每个项目一个进程 | 1464.19 / 1460.32 | 1912.62 / 1914.09 | 2581.61 / 2603.84 | 2710.09 / 2728.12 |
+  | `--shared` | 459.57 / 490.61 | 1039.20 / 1051.48 | 1073.74 / 1054.50 | 1134.98 / 1116.55 |
+  | 一个进程给全部根 | 431.82 / 445.94 | 758.76 / 761.49 | 670.93 / 675.37 | 791.69 / 796.09 |
 
-  `--shared` 的窗口从启动到可用（逐个加入）为 0.6 / 2.7 / 3.0 / 6.9 秒（第一轮，
-  累计），代理进程合计约 10 MB。优化前同机同项目的空闲值为：每项目一个进程
-  847 / 873、`--shared` 711 / 719、一个进程给全部根 441 / 456。`--shared` 相比
-  优化前下降约 8%–11%，相比一次给出全部根仍有约 50% 的差距：验证表明旧工程数据在重载完成后确实已经释放，
-  差距主要来自逐步加入根时反复整体重载带来的分配峰值与 allocator 未及时归还的空闲页
-  （与 audichuang 在 #691 的结论一致），没有通过“只导入新增根”进一步缩小。
+  两轮均值（空闲 / 诊断后）：footprint 依次为 1462.26 / 1913.36、475.09 / 1045.34、
+  438.88 / 760.12；RSS 依次为 2592.73 / 2719.11、1064.12 / 1125.76、673.15 / 793.89。
+  `--shared` 相对每项目一进程，按 footprint 少 67.5%（空闲）和 45.4%（诊断后），按
+  RSS 少 59.0% 和 58.6%；相对一次给全部根，空闲高 8.2%（footprint）/ 58.1%（RSS），
+  诊断后高 37.5% / 41.8%。`--shared` 进程组为 1 个 daemon + 8 个代理：空闲时 daemon
+  footprint 448.56 / 479.61 MB，8 个代理合计 11.00 / 10.99 MB，代理 RSS 合计约
+  20 MB。整轮总耗时：每项目一进程 56.30 / 51.03 秒，`--shared` 83.47 / 84.10 秒，
+  一次给全部根 24.18 / 22.18 秒。
+- 后加入窗口从启动到可服务（`workspace/symbol` 返回该根符号）的时间：`--shared`
+  1.67–6.51 秒（14 个窗口样本）；同样顺序下 `per_process` 为 0.86–2.56 秒；
+  `single_all` 从启动到可服务为 5.91 / 7.13 秒（同时给出全部根）。
+- 诊断一致性：40 个文件中 38 个的规范化诊断在三种方式下完全一致；`voucher-engine`
+  的 `VoucherOperationServiceImpl.java`（`per_process` 37 条，`--shared` 与
+  `single_all` 38 条）和 `VoucherOperationReposotory.java`（70 条 vs 85 条）在共享
+  根模式下多出未解析 import/方法。原因是“已知限制”里的 `link_modules_by_coordinates`
+  忽略版本并跨根链接：`voucher-engine` 依赖的 `com.baozun.marketing:voucher-dal-sdk`
+  被链到工作区 `marketing-dal` 源码，而该源码缺少对应 DTO/方法；`--shared` 与
+  `single_all` 完全一致，同一方式两轮也一致。本次未改动该链接逻辑。
+- 这组数据不能与早先 4 个本地工程的 RSS-only 观测直接混用：项目集、规模、构建和
+  指标均不同。Linux 评审数据（`d34bfa9`、JDK 25、4 个和 7 个小型开源工程）中
+  `--shared` 相对每项目一进程的 RSS 只省约 8%–12%，相对一次给全部根仍高约 44%–59%；
+  这里的结构相同：`--shared` 相对每项目一进程的 RSS 省 59%，相对一次给全部根在
+  诊断后高 37.5%（footprint）/ 41.8%（RSS），即 `--shared` 比每窗口独立进程明显省，
+  但离一次给全部根的下限仍有距离。逐步加入根时反复整体重载带来的分配峰值与
+  allocator 保留页仍是主要差距来源（与 audichuang 在 #691 的结论一致），没有通过
+  “只导入新增根”进一步缩小。
 
 ## 已知限制
 - 仅 Unix/macOS（依赖 Unix socket、`flock`、`setsid`/`fork`）；Windows 上仅回退
