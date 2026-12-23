@@ -376,7 +376,14 @@ impl Inference {
                         continue;
                     }
                     let known: Vec<TypeParamId> = self.bindings.iter().map(|(id, _)| id).collect();
-                    self.unify(db, platform, &declared, &binding);
+                    // `B extends FooBuilder<C, B>` 绑定成 `FooBuilder<?, ?>` 时先捕获，不然 `C` 会从 `Foo`
+                    // 变成 `Object`
+                    if declared.type_args().contains(&Ty::TypeParam(param)) {
+                        let captured = Subst::capture_receiver(db, platform, &binding);
+                        self.unify(db, platform, &declared, &captured);
+                    } else {
+                        self.unify(db, platform, &declared, &binding);
+                    }
                     // 由近似的绑定推出来的也是近似的
                     if self.approximate.contains(&param) {
                         for (id, _) in self.bindings.iter() {

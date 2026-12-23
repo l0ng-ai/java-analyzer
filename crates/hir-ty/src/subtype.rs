@@ -45,7 +45,7 @@ pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<T
                 }
             }
             Ty::Intersection(parts) => queue.extend(parts.iter().cloned()),
-            Ty::Wildcard(_) => queue.push_back(current.upper_bound(db, platform)),
+            Ty::Wildcard(_) => queue.push_back(Subst::capture_receiver(db, platform, &current)),
             Ty::Array(_) => {
                 queue.push_back(Ty::well_known(db, platform, "java/lang/Cloneable"));
                 queue.push_back(Ty::well_known(db, platform, "java/io/Serializable"));
@@ -157,7 +157,7 @@ pub fn find_super_keeping_raw(
                 }
             }
             Ty::Intersection(parts) => queue.extend(parts.iter().cloned()),
-            Ty::Wildcard(_) => queue.push_back(current.upper_bound(db, platform)),
+            Ty::Wildcard(_) => queue.push_back(Subst::capture_receiver(db, platform, &current)),
             _ => {}
         }
     }
@@ -222,7 +222,12 @@ pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) 
         (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
         (Ty::Null, _) => true,
         // 捕获变量是它上界的子类型（`CAP extends Number` 可以当作 Number 用）
-        (Ty::Wildcard(Wildcard::Capture { upper, .. }), _) => is_subtype(db, platform, upper, sup),
+        (Ty::Wildcard(Wildcard::Capture { .. }), _) => is_subtype(
+            db,
+            platform,
+            &Subst::capture_receiver(db, platform, sub),
+            sup,
+        ),
         // 还没推断出来的类型参数：从宽
         (_, Ty::TypeParam(_)) => true,
         (_, Ty::Intersection(parts)) => parts.iter().all(|p| is_subtype(db, platform, sub, p)),
@@ -308,7 +313,13 @@ fn type_arg_contains(db: &dyn Db, platform: hir_def::Platform, sup: &Ty, sub: &T
             is_subtype(db, platform, &sub.upper_bound(db, platform), bound)
         }
         Ty::Wildcard(Wildcard::Super(bound)) => match sub {
-            Ty::Wildcard(Wildcard::Super(sub_bound)) => is_subtype(db, platform, bound, sub_bound),
+            Ty::Wildcard(
+                Wildcard::Super(sub_bound)
+                | Wildcard::Capture {
+                    lower: Some(sub_bound),
+                    ..
+                },
+            ) => is_subtype(db, platform, bound, sub_bound),
             Ty::Wildcard(_) => false,
             _ => is_subtype(db, platform, bound, sub),
         },

@@ -585,16 +585,22 @@ impl Subst {
     /// （`B extends FooBuilder<C, B>`）上继承自 `ParentBuilder<C, B>` 的 `B name(..)` 返回的
     /// 仍是 `FooBuilder`。
     pub fn capture_receiver(db: &dyn Db, platform: hir_def::Platform, receiver: &Ty) -> Ty {
-        let Ty::Class(class, args) = receiver else {
-            return receiver.clone();
+        // 捕获变量的成员是它上界的成员：`FooBuilder<?, ?>` 上 `B name(..)` 的结果接着调用继承来的方法，
+        // 返回的仍是 `FooBuilder`。别的捕获变量给出上界本身
+        let upper = receiver.upper_bound(db, platform);
+        let Ty::Class(class, args) = &upper else {
+            return upper;
         };
         if !args.iter().any(Ty::is_wildcard) {
-            return receiver.clone();
+            return upper;
+        }
+        if receiver.is_wildcard() && !directly_self_typed(db, *class, args.len()) {
+            return upper;
         }
         let subst = Subst::for_member_access(db, platform, *class, args);
         // 原始类型时条目数是本类的类型参数个数，和写出的实参对不上：保持原样
         if subst.entries.is_empty() || subst.entries.len() > args.len() {
-            return receiver.clone();
+            return upper;
         }
         let mut new_args: Vec<Ty> = subst.entries.into_iter().map(|(_, ty)| ty).collect();
         new_args.extend(args[new_args.len()..].iter().cloned());
@@ -608,6 +614,33 @@ impl Subst {
             _ => Subst::empty(),
         }
     }
+}
+
+/// 类里有以本类自己为上界的类型参数（`B extends FooBuilder<C, B>`）。上界在更深处提到类型参数的不算：
+/// `B extends Leaf<? extends Leaf<? extends B>>` 每捕获一次就深一层，连着调用时耗时按指数增长。
+fn directly_self_typed(db: &dyn Db, class: ClassId, params: usize) -> bool {
+    let owner = GenericOwner::Class(class);
+    let direct = |arg: &Ty| match arg {
+        Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+            matches!(**bound, Ty::TypeParam(_))
+        }
+        _ => matches!(arg, Ty::TypeParam(_)),
+    };
+    let mut found = false;
+    for idx in 0..params as u32 {
+        let id = TypeParamId { owner, idx };
+        for bound in crate::lower::type_param_bounds(db, id).iter() {
+            let args = bound.type_args();
+            if args
+                .iter()
+                .any(|arg| !direct(arg) && arg.mentions_params_of(owner))
+            {
+                return false;
+            }
+            found |= bound.as_class() == Some(class) && args.contains(&Ty::TypeParam(id));
+        }
+    }
+    found
 }
 
 /// 一个通配符实参捕获出来的类型变量。上界取通配符上界和声明上界里最具体的那些（互不为

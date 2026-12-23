@@ -1324,7 +1324,13 @@ impl<'a> InferCtx<'a> {
                     return Ty::Unknown;
                 };
                 // 先做近似捕获：`ParameterList<?>`（`T extends Description`）的元素是 `Description`
-                let captured = crate::ty::Subst::capture_receiver(self.db, self.platform, iterable);
+                // 本身就是捕获变量的不再捕获：分不出它是 `Box<? extends Leaf<?>>` 里的值（javac 也不捕获）
+                // 还是方法返回的 `B`
+                let captured = if iterable.is_wildcard() {
+                    iterable.upper_bound(self.db, self.platform)
+                } else {
+                    crate::ty::Subst::capture_receiver(self.db, self.platform, iterable)
+                };
                 match find_super(self.db, self.platform, &captured, iterable_class) {
                     Some(found) => match found.type_args().first() {
                         Some(arg) => arg.upper_bound(self.db, self.platform),
