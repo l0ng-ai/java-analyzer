@@ -19,6 +19,8 @@ use crate::{
 pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
     let mut res = Vec::new();
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
+    // 上界可以互相引用（`<T extends U, U extends T>`，已报循环继承），每个类型参数只展开一次
+    let mut seen_params = FxHashSet::default();
     let mut queue: VecDeque<Ty> = VecDeque::new();
     queue.push_back(ty.clone());
 
@@ -35,6 +37,9 @@ pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<T
                 res.push(current);
             }
             Ty::TypeParam(param) => {
+                if !seen_params.insert(*param) {
+                    continue;
+                }
                 for bound in type_param_bounds(db, *param).iter() {
                     queue.push_back(bound.clone());
                 }
@@ -122,6 +127,7 @@ pub fn find_super_keeping_raw(
     target: ClassId,
 ) -> Option<Ty> {
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
+    let mut seen_params = FxHashSet::default();
     let mut queue: VecDeque<Ty> = VecDeque::new();
     queue.push_back(ty.clone());
     while let Some(current) = queue.pop_front() {
@@ -143,6 +149,9 @@ pub fn find_super_keeping_raw(
                 }
             }
             Ty::TypeParam(param) => {
+                if !seen_params.insert(*param) {
+                    continue;
+                }
                 for bound in type_param_bounds(db, *param).iter() {
                     queue.push_back(bound.clone());
                 }
