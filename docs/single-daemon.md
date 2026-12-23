@@ -6,6 +6,12 @@
 每个窗口独立的 capabilities / `initializationOptions` / locale、根目录引用计数卸载、
 共享引擎配置交接留给后续 PR。
 
+平台相关部分集中在 `crates/java-analyzer/src/platform/`：`Stream` / `Listener` trait
+（平台无关的双向连接和监听），以及 `endpoint`、`connect_once`、`connect_retry`、
+`bind_daemon`、`spawn_detached_daemon`、`prepare_daemon_process` 等函数；Unix 实现在
+`platform/unix.rs`，`transport` / `global_state` / `main` 不直接依赖 Unix 类型。Windows
+实现按同一组类型/函数补齐即可，接口不要求 Unix socket。
+
 不带 `--shared`（包括 `lsp`、`--daemon` 以外的现有子命令）时仍走原来的 stdio 路径，
 行为不变；本 PR 的所有现有测试（149 条）保持通过。
 
@@ -47,9 +53,25 @@
   退出不会拒绝或中断其他窗口正在处理的请求。根目录列表在共享会话中合并；窗口退出
   不会触发按根卸载。
 
+## 平台接口与 Windows 待补部分
+- 共享代码只依赖 `platform::Stream`（`Read + Write + Send`、`try_clone`、`shutdown`）
+  和 `platform::Listener`（`accept`）；`transport::run_proxy` 只搬字节，LSP 帧解析在
+  `transport::socket_reader`，`GlobalState` 不感知平台。
+- 平台实现需提供：
+  - `endpoint()`：当前用户私有的 IPC 端点且校验权限；`connect_once` / `connect_retry`。
+  - `bind_daemon(&Endpoint)`：返回 `None` 表示已有 daemon；否则返回
+    `(Box<dyn Listener>, InstanceLock)`，后者持有实例锁直到 daemon 退出。
+  - `spawn_detached_daemon()`：从窗口进程拉起不共享窗口 stdio 的 daemon。
+  - `prepare_daemon_process()`：`--daemon` 进程自身脱离编辑器进程树。
+- Windows 实现需用仅允许当前用户的命名管道，独占文件锁或命名互斥量做实例锁，并用
+  立即退出的中间进程拉起 daemon（使编辑器 `taskkill /T /F` 不会按父子进程树杀掉
+  daemon）；目前**没有** Windows 实现和 Windows CI 验证，`--shared` / `--daemon` 在
+  非 Unix 平台会打一条警告日志并退回普通 stdio 模式，不会直接报错退出。
+- 本地只验证了 macOS 上的 Unix 实现（`cargo test -p java-analyzer` 全部通过）。
+
 ## 已知限制
-- 仅支持 Unix（`cfg(unix)`）；Windows 上 `--shared` / `--daemon` 会打一条警告日志并
-  退回普通 stdio 模式，不会直接报错退出（本地只验证了 macOS 编译，未交叉编译 Windows）。
+- Unix 之外尚无共享 daemon 实现（见上节）；需要 Windows 的命名管道、实例锁、进程脱离
+  实现及对应测试（包括 `taskkill /T /F`、断开/重连场景）。
 - 本 PR 的 daemon 使用默认 `Config`，来自每个窗口 `initialize` 的 `capabilities`、
   `initializationOptions` 和 `locale` 尚未按窗口保存/应用；后续会话路由 PR 再补。
   分享模式下所有窗口共享一个工作区根目录集合，暂不做根目录引用计数卸载与引擎配置交接。
