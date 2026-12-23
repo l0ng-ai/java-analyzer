@@ -19,8 +19,12 @@ mod proto;
 mod task_pool;
 #[cfg(test)]
 mod tests;
+mod transport;
 
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use lsp_server::Connection;
 use lsp_types as lsp;
@@ -38,6 +42,8 @@ java-analyzer - Java 语言服务器
 
 用法:
   java-analyzer [lsp]                 在标准输入输出上运行语言服务器
+  java-analyzer --shared              多窗口共享模式：各窗口把标准输入输出转发给同一个独立后台
+                                      分析进程（首个窗口按需启动，daemon 脱离窗口进程组）
   java-analyzer dap                   在标准输入输出上运行调试适配器（Debug Adapter Protocol）
   java-analyzer parse <路径>          解析文件或目录，报告语法错误
   java-analyzer analysis-stats <路径>... 导入并分析整个工程（多个路径按多根工作区合并），输出统计
@@ -53,6 +59,8 @@ java-analyzer - Java 语言服务器
 环境变量:
   JA_LOG   日志过滤（tracing 语法，例如 `info` 或 `java_analyzer=debug`），日志写到标准错误
   LANG     命令行输出的语言：以 `zh` 开头时输出中文，否则输出英文（也看 LC_ALL / LC_MESSAGES）
+  JAVA_ANALYZER_SOCKET            共享 daemon 的 Unix socket 路径（默认 /tmp/java-analyzer-daemon.sock）
+  JAVA_ANALYZER_IDLE_TIMEOUT_MS   共享 daemon 在最后一个窗口断开后保留工程的毫秒数（默认 30000）
 ";
 
 const USAGE_EN: &str = "\
@@ -60,6 +68,8 @@ java-analyzer - a Java language server
 
 Usage:
   java-analyzer [lsp]                 run the language server over stdio
+  java-analyzer --shared              share one analysis daemon between windows: each window
+                                      forwards stdin/stdout to it (started detached on demand)
   java-analyzer dap                   run the debug adapter (Debug Adapter Protocol) over stdio
   java-analyzer parse <path>          parse a file or directory and report syntax errors
   java-analyzer analysis-stats <path>... import and analyze a whole project (several paths form a multi-root workspace), print statistics
@@ -77,6 +87,9 @@ Environment:
   JA_LOG   log filter (tracing syntax, e.g. `info` or `java_analyzer=debug`); logs go to stderr
   LANG     language of command-line output: Chinese when it starts with `zh`, English otherwise
            (LC_ALL / LC_MESSAGES are honored too)
+  JAVA_ANALYZER_SOCKET            Unix socket path of the shared daemon (default /tmp/java-analyzer-daemon.sock)
+  JAVA_ANALYZER_IDLE_TIMEOUT_MS   how long the shared daemon keeps a project after the last window
+                                  disconnects, in milliseconds (default 30000)
 ";
 
 fn usage() -> &'static str {
@@ -177,6 +190,9 @@ fn main() {
     base_db::set_lang(lang_from_env(fallback));
     let result = match args.first().map(String::as_str) {
         None | Some("lsp") => run_server(),
+        Some("--shared") => run_shared(),
+        // 内部参数：由 --shared 的第一个进程以 setsid 拉起，不直接面向用户
+        Some("--daemon") => run_daemon_process(),
         Some("dap") => dap::run_stdio(),
         Some("--version") | Some("-V") => {
             println!("java-analyzer {}", env!("CARGO_PKG_VERSION"));
@@ -228,7 +244,7 @@ fn main() {
 
 /// 工作区的根目录。多根工作区的每个文件夹各自作为一个根导入。
 #[allow(deprecated)] // `root_uri` 已被 `workspace_folders` 取代，但旧客户端只发前者
-fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
+pub(crate) fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = params
         .workspace_folders
         .iter()
@@ -250,7 +266,7 @@ fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
     roots
 }
 
-fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
+pub(crate) fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
     let legend = lsp::SemanticTokensLegend {
         token_types: proto::TOKEN_TYPES
             .iter()
@@ -467,8 +483,105 @@ fn run_server() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 在一条已建立的连接上完成握手并运行主循环，直到客户端发来 `exit`。
+/// 独立 daemon 在所有窗口断开后保留工程的默认时间。
+const DEFAULT_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn daemon_idle_timeout() -> Duration {
+    std::env::var("JAVA_ANALYZER_IDLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_DAEMON_IDLE_TIMEOUT)
+}
+
+#[cfg(unix)]
+/// `--shared`：多个窗口共用一个独立 daemon。
+///
+/// 每个窗口的 `--shared` 进程都只做 proxy：连上已有 daemon 就把 stdin/stdout 原样转发。
+/// 还没有 daemon 时，先以 `setsid` 拉起脱离本进程组/会话的 `--daemon`，再把本进程变成
+/// proxy，这样窗口关闭（编辑器会向进程组发信号）不会影响 daemon 和其他窗口。
+fn run_shared() -> anyhow::Result<()> {
+    let path = transport::socket_path();
+    // 先立即探一次：没有 daemon 时不要先等重试，直接拉起独立 daemon。
+    if let Ok(stream) = transport::connect_once(&path) {
+        return transport::run_proxy(stream);
+    }
+    transport::spawn_detached_daemon()?;
+    // daemon 绑定 socket 需要一点时间（进程启动 + 导入基础状态）
+    let stream = transport::connect_retry(&path)?;
+    transport::run_proxy(stream)
+}
+
+/// 非 Unix 平台没有 Unix socket/会话脱离能力：`--shared` 退回普通 stdio 模式。
+#[cfg(not(unix))]
+fn run_shared() -> anyhow::Result<()> {
+    tracing::warn!("--shared 目前只支持 Unix 平台，退回普通 stdio 模式");
+    run_server()
+}
+
+/// 非 Unix 平台上的 `--daemon`（正常不会由 `--shared` 拉起）：退回普通 stdio。
+#[cfg(not(unix))]
+fn run_daemon_process() -> anyhow::Result<()> {
+    tracing::warn!("--daemon 只支持 Unix 平台，退回普通 stdio 模式");
+    run_server()
+}
+
+/// `--daemon` 入口：取得 daemon 监听 socket 后运行，直到空闲超时；已有 daemon 时直接退出。
+#[cfg(unix)]
+fn run_daemon_process() -> anyhow::Result<()> {
+    // 再 fork 一次让 daemon 被 init/launchd 收养：关窗口的编辑器可能按父子进程树杀进程，
+    // 只 setsid 保证不了不随父进程一起被杀。父进程立即退出，由第一个窗口的 spawn 线程回收。
+    #[cfg(unix)]
+    unsafe {
+        // 直接运行 `--daemon` 时也自己建会话；由 proxy 拉起时 pre_exec 已经 setsid。
+        if libc::getsid(0) != libc::getpid() && libc::setsid() == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        match libc::fork() {
+            -1 => return Err(std::io::Error::last_os_error().into()),
+            0 => {}
+            _ => libc::_exit(0),
+        }
+    }
+    let path = transport::socket_path();
+    let Some((listener, lock)) = transport::bind_daemon(&path)? else {
+        tracing::info!("已有 java-analyzer daemon 在运行，本次 daemon 启动退出");
+        return Ok(());
+    };
+    // 退出时先删 socket 再释放实例锁（声明顺序决定逆序析构）：反过来会在锁释放后
+    // 才删路径，可能误删刚抢到锁的新 daemon 绑定的 socket。
+    let _lock = lock;
+    let _guard = transport::SocketGuard(path);
+    run_daemon(listener)
+}
+
+/// 独立 daemon：不占用任何窗口的 stdio，所有窗口都通过 socket 接入。
+#[cfg(unix)]
+fn run_daemon(listener: UnixListener) -> anyhow::Result<()> {
+    let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
+    let clients: transport::ClientMap = Default::default();
+    transport::spawn_accept(listener, inbound_tx, clients.clone());
+    let config = Config::new(
+        &lsp::ClientCapabilities::default(),
+        &serde_json::Value::Null,
+        None,
+    );
+    let state = GlobalState::new_daemon(config, clients, daemon_idle_timeout());
+    state.run(None, Some(inbound_rx))
+}
+
+/// 在 stdio 主连接上完成握手并运行主循环，直到客户端发来 `exit`。
 fn serve(connection: Connection) -> anyhow::Result<()> {
+    serve_with(connection, None, Default::default())
+}
+
+/// 按给定主连接与共享客户端运行握手和主循环（共享 daemon 下主连接为 `None`）。
+fn serve_with(
+    connection: Connection,
+    inbound_rx: Option<crossbeam_channel::Receiver<transport::Inbound>>,
+    clients: transport::ClientMap,
+) -> anyhow::Result<()> {
     let (id, params) = connection.initialize_start()?;
     let raw_caps = params
         .get("capabilities")
@@ -492,6 +605,6 @@ fn serve(connection: Connection) -> anyhow::Result<()> {
     });
     connection.initialize_finish(id, result)?;
 
-    let state = GlobalState::new(connection.sender.clone(), config, roots);
-    state.run(connection)
+    let state = GlobalState::new(connection.sender.clone(), config, roots, clients);
+    state.run(Some(connection), inbound_rx)
 }
