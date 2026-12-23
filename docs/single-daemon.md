@@ -19,8 +19,11 @@ stdin/stdout 与 Unix socket 之间的字节代理，不再由某个窗口兼任
 
 环境变量：
 
-- `JAVA_ANALYZER_SOCKET`：daemon 的 Unix socket 路径，默认
-  `/tmp/java-analyzer-daemon.sock`（测试或多实例隔离使用）。
+- `JAVA_ANALYZER_SOCKET`：覆盖 daemon 的 Unix socket 路径（测试或多实例隔离使用）。
+  默认位于当前用户私有的运行时目录：优先 `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock`，
+  否则用户缓存目录（macOS 为 `~/Library/Caches/java-analyzer/daemon.sock`）；目录权限
+  必须为当前用户独占的 `0700`，socket 与同目录的 `daemon.lock` 权限为 `0600`，否则
+  拒绝使用。
 - `JAVA_ANALYZER_IDLE_TIMEOUT_MS`：最后一个客户端断开后 daemon 保留已导入工程的
   空闲时长，默认 `30000` 毫秒；`0` 或非法值回退默认值。
 
@@ -35,6 +38,10 @@ stdio 模式，不会直接报错退出。
   socket；期间新窗口可复用同一个 daemon。
 - 单个客户端的 `shutdown`/`exit` 只影响它自己；一个窗口退出不会拒绝或中断其他窗口
   正在处理的请求。
+- 打开文件按 `open_by` 记录所有者：`didOpen` 登记客户端，`didClose` 或窗口断开/
+  `shutdown`/`exit`（包括没有 `didClose` 的退出）时由 `remove_client` 释放该客户端的
+  所有打开项；只有最后一个所有者离开才清掉编辑器 overlay、让文件回到磁盘内容，不会
+  把别的窗口仍打开的未保存文本一起丢掉。
 
 ## 按客户端的会话状态
 - daemon 为每个客户端单独保存 `capabilities`、`initializationOptions`（解析为
@@ -64,7 +71,10 @@ stdio 模式，不会直接报错退出。
   mimalloc 堆，其中任务线程池通过每个 worker 的私有队列广播，保证每个线程都被覆盖。
 - 后台任务（工程加载、库用法计划、反编译桩、索引预热、源码下载等）处理用户可见
   文案时沿用发起该工作的客户端语言；按体缓存的诊断结果把 `Lang` 纳入缓存键，避免
-  不同 locale 的客户端读到另一种语言的诊断文案。
+  不同 locale 的客户端读到另一种语言的诊断文案。类型推断缓存里的诊断参数和原因
+  （如参数不匹配、无法推断变量类型、无效方法引用）在计算时同时保存中英文两份文本，
+  生成最终诊断时再按当前客户端语言选取，因此 rayon/任务线程池上的后台推断也不受
+  线程当前语言影响。
 - 按维护者要求完成的 macOS 完整对比（2026-12-23，同一 release 构建 `47c7f6d`，
   binary sha256 `d99fd56d62898a451923a13322ba96b0c00c0ce60322747bb9b363aac3d081f5`）：
   macOS 13.6 x86_64（iMacPro1,1，AMD Ryzen 9 3950X 16 核 / 32GB；环境默认 OpenJDK
@@ -124,14 +134,21 @@ stdio 模式，不会直接报错退出。
   工程模型选项（如各窗口不同的 JDK）不能同时生效。新引擎选项不同时会触发工程重载。
 - 空闲保留期默认 30 秒内 daemon 仍占用已加载工程的内存（可用
   `JAVA_ANALYZER_IDLE_TIMEOUT_MS` 调整）。
-- daemon 按用户全局 socket 共享，同一用户下不同项目/工作区的 `--shared` 窗口会
-  连到同一个 daemon（测试可用 `JAVA_ANALYZER_SOCKET` 隔离）。
-- 已知的会话隔离边界：窗口断开后，它编辑过但未保存的文件文本仍留在共享 VFS 中；
-  不同窗口里相同坐标的模块在链接时未按客户端/版本隔离（`link_modules_by_coordinates`）。
-  这两项是现有共享分析引擎的架构限制，本 PR 未改动。
+- daemon 按用户共享（不是按项目隔离）：同一用户下不同项目/工作区的 `--shared` 窗口
+  会连到同一个 daemon 的私有 socket（测试可用 `JAVA_ANALYZER_SOCKET` 隔离）。
+- 共享 VFS 中，窗口在线期间的未保存编辑对其他窗口可见，并会参与其他窗口的分析与
+  rename/diagnostics 计算；没有按窗口隔离未保存文本。窗口断开后残留的 overlay 已由
+  `open_by` 所有权清理修掉，但“窗口还活着、共享未保存文本”这一语义仍是现有架构限制。
+- `link_modules_by_coordinates` 只按 `group:artifact` 链接工作区模块，忽略版本、客户端
+  与窗口归属。两个窗口各自打开相同坐标但不同版本的模块，或一个窗口依赖某版本的库而
+  另一个窗口打开了同坐标的另一个版本源码时，前者可能被错误地接到后者的源码上；这会
+  **对正常代码报“找不到方法/类型”等假错误**，也可能让补全/跳转指向错误版本。macOS
+  8 工程实测中 `voucher-engine` 2 个文件多出的诊断即由此产生（见上文“诊断一致性”）。
+  本 PR 未改动该链接逻辑；如果要避免假错误，需要按客户端/窗口隔离链接或至少校验版本
+  （涉及导入器、`ProjectGraph`/`ModuleData` 与链接层）。
 
 ## 验证
-- `cargo test -p java-analyzer --bin java-analyzer`：162 passed。
+- `cargo test -p java-analyzer --bin java-analyzer`：173 passed。
   覆盖：
   - 两个客户端共用一个 daemon、共享工作区，响应路由回对应客户端；
   - 一个客户端 `shutdown`/`exit` 不影响其他窗口、单客户端 shutdown 拒绝后续请求；
@@ -143,18 +160,26 @@ stdio 模式，不会直接报错退出。
   - `didChangeWorkspaceFolders` 按根卸载/共享根保留、最后一个窗口关闭卸载其文件；
   - 非引擎客户端断开移除根后的重载使用引擎配置、未初始化窗口不阻塞引擎交接；
   - thread-local 语言与按语言分键的诊断缓存回归；
+  - 类型推断诊断的中英文参数/原因随推理缓存保存，同一数据库在不同语言下分别产出
+    对应语言的诊断文案；
   - 后台（rayon/任务线程池）生成反编译桩沿用请求客户端语言、同一数据库切换语言时
     按体诊断分别产出中英文文案；
+  - 一个窗口关闭/断开/退出（包括未发送 `didClose` 或未保存编辑）后，另一个窗口的
+    rename 仍按磁盘文本计算，不会使用离开窗口的未保存文本；同一文件被多窗口打开时
+    前一个窗口的 `didClose` 不会清掉后一个窗口的未保存编辑；
   - 原有单客户端 stdio 模式回归。
 - `cargo test -p java-analyzer --test detached_daemon`：1 passed（Unix 真实进程）。
   覆盖：第一个 `--shared` 窗口拉起独立 `--daemon`、daemon 脱离窗口进程组、对窗口
   进程组发 `SIGKILL` 后 daemon 仍存活并服务新窗口、最后一个客户端断开后空闲超时
   退出并删除 socket。
 - `cargo test -p base-db`（7 passed）与 `cargo test -p ide-diagnostics`
-  （465 passed）；`cargo test -p java-analyzer --test per_root_jdk`（20 passed）；
+  （466 passed）；`cargo test -p java-analyzer --test per_root_jdk`（20 passed）、
+  `cargo test -p java-analyzer --test detached_daemon`（1 passed）、
+  `cargo test -p java-analyzer --test transport_security`（3 passed）；
   `cargo check --workspace --all-targets` 通过。
 
 ## 回滚
 去掉窗口启动参数中的 `--shared` 即回到每窗口独立 stdio 进程模式；升级安装时按部署
-流程恢复原有的 `java-analyzer` 二进制，并删除无运行 daemon 时残留的
-`/tmp/java-analyzer-daemon.sock` 与 `.lock` 文件。
+流程恢复原有的 `java-analyzer` 二进制。无运行 daemon 时可能残留默认私有目录中的
+`daemon.sock` / `daemon.lock`（`$XDG_RUNTIME_DIR/java-analyzer/` 或用户缓存目录下的
+`java-analyzer/`），可手动删除；不是 `/tmp` 下的固定路径。

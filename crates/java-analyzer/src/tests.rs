@@ -7042,7 +7042,8 @@ fn library_usage_stubs_follow_client_locale() {
     };
     let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/consumer.jar\"]\n";
     let main = "package app;\n\nimport api.Same;\n\nclass Main {\n    int run() {\n        return Same.id();\n    }\n}\n";
-    let api_src = "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n";
+    let api_src =
+        "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n";
     let consumer_src = "package lib;\n\nimport api.Same;\n\npublic class Consumer {\n    public static int twice() {\n        return Same.id() * 2;\n    }\n}\n";
     let project = TempProject::new(&[
         ("java-analyzer.toml", config),
@@ -7055,7 +7056,14 @@ fn library_usage_stubs_follow_client_locale() {
         .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
     let status = std::process::Command::new(&javac)
         .current_dir(project.path("build"))
-        .args(["-g", "-parameters", "-d", "classes", "api/Same.java", "lib/Consumer.java"])
+        .args([
+            "-g",
+            "-parameters",
+            "-d",
+            "classes",
+            "api/Same.java",
+            "lib/Consumer.java",
+        ])
         .status()
         .unwrap();
     assert!(status.success());
@@ -7068,8 +7076,7 @@ fn library_usage_stubs_follow_client_locale() {
     );
     let capabilities = json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } });
     let options = json!({ "downloadSources": false, "decompiler": true });
-    let mut client =
-        Client::start_with_locale(&project.root, capabilities, options, Some("en"));
+    let mut client = Client::start_with_locale(&project.root, capabilities, options, Some("en"));
     let url = project.url("app/src/app/Main.java");
     client.open(&url, main);
     client.wait_server_request("workspace/semanticTokens/refresh");
@@ -8986,6 +8993,176 @@ fn did_change_workspace_folders_unloads_removed_root() {
         "移除 B 根后 A 的跳转: {result}"
     );
     client.shutdown();
+}
+
+const RENAME_UTIL_DISK: &str =
+    "package app;\n\npublic class Util {\n    void oldMethod() {\n    }\n}\n";
+const RENAME_UTIL_UNSAVED: &str = "package app;\n\npublic class Util {\n    // unsaved line 1\n    // unsaved line 2\n    void oldMethod() {\n    }\n\n    void unsavedOnly() {\n    }\n}\n";
+const RENAME_USE: &str = "package app;\n\npublic class Use {\n    void run() {\n        Util util = new Util();\n        util.oldMethod();\n    }\n}\n";
+const RENAME_DISK_ONLY: &str = "package app;\n\npublic class DiskOnly {\n}\n";
+
+fn shared_rename_project() -> TempProject {
+    TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Util.java", RENAME_UTIL_DISK),
+        ("src/app/Use.java", RENAME_USE),
+        ("src/app/DiskOnly.java", RENAME_DISK_ONLY),
+    ])
+}
+
+fn wait_for_client_count(shared: &SharedDaemon, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if shared.clients.lock().unwrap().len() == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("daemon 客户端数量没有变成 {expected}");
+}
+
+fn wait_until_symbol_absent(client: &mut Client, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if !workspace_symbol_names(client, name)
+            .iter()
+            .any(|symbol| symbol == name)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("符号 {name} 在 15 秒内没有消失");
+}
+
+/// 等到工程导入完成：没被任何窗口打开的磁盘文件里的类也能被工作区符号查到。
+fn wait_until_disk_only_loaded(client: &mut Client) {
+    let mut loaded = false;
+    for () in polling() {
+        if workspace_symbol_names(client, "DiskOnly")
+            .iter()
+            .any(|symbol| symbol == "DiskOnly")
+        {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(loaded, "工程导入没有完成");
+    assert!(
+        workspace_symbol_names(client, "unsavedOnly")
+            .iter()
+            .any(|symbol| symbol == "unsavedOnly"),
+        "A 的未保存文本没有进入分析层"
+    );
+}
+
+/// 一个窗口带着未保存文本离开（没有 didClose）后，另一个窗口的重命名要按磁盘内容算位置。
+fn assert_rename_after_window_leaves(leave: fn(Client)) {
+    let project = shared_rename_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let a = daemon.connect(&project.root);
+    let mut b = daemon.connect(&project.root);
+    let use_url = project.url("src/app/Use.java");
+    let util_url = project.url("src/app/Util.java");
+    b.open(&use_url, RENAME_USE);
+    a.open(&util_url, RENAME_UTIL_UNSAVED);
+
+    wait_until_disk_only_loaded(&mut b);
+
+    leave(a);
+    wait_for_client_count(&daemon, 1);
+    wait_until_symbol_absent(&mut b, "unsavedOnly");
+
+    let edit = b.request_raw(
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": use_url },
+            "position": position_of(RENAME_USE, "oldMethod()", 0, 1),
+            "newName": "newMethod",
+        }),
+    );
+    let changes = edit["changes"]
+        .as_object()
+        .unwrap_or_else(|| panic!("rename 没有返回 changes: {edit}"));
+    let use_edits = changes
+        .get(use_url.as_str())
+        .unwrap_or_else(|| panic!("rename 缺少 Use.java 的编辑: {edit}"));
+    let util_edits = changes
+        .get(util_url.as_str())
+        .unwrap_or_else(|| panic!("rename 缺少 Util.java 的编辑: {edit}"));
+    let updated_use = apply_lsp_edits(RENAME_USE, use_edits);
+    let updated_util = apply_lsp_edits(RENAME_UTIL_DISK, util_edits);
+    assert!(
+        updated_use.contains("util.newMethod();"),
+        "Use.java 没有改到调用: {updated_use}\n{edit}"
+    );
+    assert!(
+        updated_util.contains("void newMethod()"),
+        "Util.java 按旧未保存文本算错了位置: {updated_util}\n{edit}"
+    );
+
+    b.shutdown();
+    daemon.join();
+}
+
+fn drop_client(client: Client) {
+    drop(client);
+}
+
+fn shutdown_client(client: Client) {
+    client.shutdown();
+}
+
+/// 窗口被直接杀掉（连接断开、没有 didClose）后，未保存文本不能继续影响别的窗口。
+#[test]
+fn disconnected_window_unsaved_text_does_not_shift_other_window_rename() {
+    assert_rename_after_window_leaves(drop_client);
+}
+
+/// 窗口发 `shutdown`/`exit` 但不发 `didClose` 就退出，也不能继续影响别的窗口。
+#[test]
+fn exited_window_unsaved_text_does_not_shift_other_window_rename() {
+    assert_rename_after_window_leaves(shutdown_client);
+}
+
+/// 两个窗口开着同一个文件：一个窗口 didClose 不能丢掉另一个窗口还没保存的文本；
+/// 最后一个窗口也关闭后才回到磁盘内容。
+#[test]
+fn closing_file_in_one_window_keeps_other_windows_unsaved_text() {
+    let project = shared_rename_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let mut a = daemon.connect(&project.root);
+    let mut b = daemon.connect(&project.root);
+    let util_url = project.url("src/app/Util.java");
+    a.open(&util_url, RENAME_UTIL_UNSAVED);
+    b.open(&util_url, RENAME_UTIL_UNSAVED);
+
+    wait_until_disk_only_loaded(&mut b);
+
+    a.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": util_url } }),
+    );
+    // 同一个连接上的后续请求排在 didClose 之后，等它返回就说明 didClose 已处理。
+    let _ = a.request_raw("workspace/symbol", json!({ "query": "unsavedOnly" }));
+    assert!(
+        workspace_symbol_names(&mut b, "unsavedOnly")
+            .iter()
+            .any(|symbol| symbol == "unsavedOnly"),
+        "A 关闭文件后把 B 的未保存文本也清掉了"
+    );
+
+    b.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": util_url } }),
+    );
+    let _ = b.request_raw("workspace/symbol", json!({ "query": "unsavedOnly" }));
+    wait_until_symbol_absent(&mut b, "unsavedOnly");
+
+    a.shutdown();
+    b.shutdown();
+    daemon.join();
 }
 
 // ---------------------------------------------------------------------------

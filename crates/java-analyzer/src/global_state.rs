@@ -251,6 +251,8 @@ pub struct GlobalState {
     roots: Vec<PathBuf>,
     /// 每个客户端声明的根目录：某个根不再被任何客户端引用时卸载它对应的工程
     client_roots: FxHashMap<ClientId, Vec<PathBuf>>,
+    /// 每个打开的文件由哪些客户端打开：最后一个关闭或断开时才放掉编辑器里的文本
+    open_by: FxHashMap<PathBuf, FxHashSet<ClientId>>,
     /// 已经从工作区移除、等下一次工程导入完成后清掉的根
     unload_roots: Vec<PathBuf>,
     project: Arc<ProjectGraph>,
@@ -343,6 +345,7 @@ impl GlobalState {
             signatures: Arc::default(),
             roots: Vec::new(),
             client_roots: FxHashMap::default(),
+            open_by: FxHashMap::default(),
             unload_roots: Vec::new(),
             project: Arc::new(ProjectGraph::default()),
             base_project: Arc::new(ProjectGraph::default()),
@@ -634,8 +637,37 @@ impl GlobalState {
         }
     }
 
+    /// 一个客户端不再打开这个文件；没有别的客户端开着它时，放掉编辑器里的文本，回到磁盘内容。
+    fn release_open(&mut self, path: &Path, client: ClientId) {
+        if let Some(owners) = self.open_by.get_mut(path) {
+            owners.remove(&client);
+            if !owners.is_empty() {
+                return;
+            }
+            self.open_by.remove(path);
+        }
+        let file_id = self.vfs_mut().set_overlay(path, None);
+        self.open_files.remove(&file_id);
+        self.signatures
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&file_id);
+        if let Ok(url) = proto::path_to_url(path) {
+            self.semantic_tokens.remove(&url);
+        }
+    }
+
     /// 移除一个已断开的客户端及其会话状态；它声明的根不再被引用时触发卸载并重载剩余工程。
     fn remove_client(&mut self, client: ClientId) {
+        let open: Vec<PathBuf> = self
+            .open_by
+            .iter()
+            .filter(|(_, owners)| owners.contains(&client))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in open {
+            self.release_open(&path, client);
+        }
         self.clients.lock().unwrap().remove(&client);
         self.req_queues.remove(&client);
         self.shutting_down.remove(&client);
@@ -1659,6 +1691,10 @@ impl GlobalState {
                 let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
                     return;
                 };
+                self.open_by
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(self.current_client.unwrap_or(ClientId(0)));
                 let empty = p.text_document.text.trim().is_empty();
                 let file_id = self
                     .vfs_mut()
@@ -1744,12 +1780,7 @@ impl GlobalState {
                 let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
                     return;
                 };
-                let file_id = self.vfs_mut().set_overlay(&path, None);
-                self.open_files.remove(&file_id);
-                self.signatures
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&file_id);
+                self.release_open(&path, self.current_client.unwrap_or(ClientId(0)));
                 self.semantic_tokens.remove(&p.text_document.uri);
                 if !self.config.pull_diagnostics {
                     self.notify::<notif::PublishDiagnostics>(lsp_types::PublishDiagnosticsParams {
@@ -2574,6 +2605,7 @@ impl GlobalState {
                 }
             }
             self.open_files.retain(|id, _| !pruned_ids.contains(id));
+            self.open_by.retain(|path, _| !pruned_paths.contains(path));
             self.pending_opens.retain(|id| !pruned_ids.contains(id));
             self.signatures
                 .write()
