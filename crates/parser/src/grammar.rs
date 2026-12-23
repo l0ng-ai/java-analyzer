@@ -277,23 +277,30 @@ fn annotation(p: &mut Parser<'_>) {
     if p.at(T!['(']) {
         let args = p.start();
         p.bump(T!['(']);
+        let mut before = p.pos();
         while !p.at(EOF) && !p.at(T![')']) {
-            let before = p.pos();
-            let arg = p.start();
-            if p.at(IDENT) && p.nth(1) == T![=] {
-                name_ref(p);
-                p.bump(T![=]);
-            }
-            element_value(p);
-            arg.complete(p, ANNOTATION_ARG);
+            before = p.pos();
+            annotation_arg(p);
             if !list_comma(p, T![')'], "此处应为表达式") || p.pos() == before {
                 break;
             }
         }
+        rest_of_values(p, T![')'], annotation_arg, p.pos() == before);
         p.expect(T![')']);
         args.complete(p, ANNOTATION_ARG_LIST);
     }
     m.complete(p, ANNOTATION);
+}
+
+/// 注解实参：`值` 或 `名字 = 值`。
+fn annotation_arg(p: &mut Parser<'_>) {
+    let m = p.start();
+    if p.at(IDENT) && p.nth(1) == T![=] {
+        name_ref(p);
+        p.bump(T![=]);
+    }
+    element_value(p);
+    m.complete(p, ANNOTATION_ARG);
 }
 
 /// 注解元素值：嵌套注解、`{...}` 数组或条件表达式。
@@ -303,13 +310,15 @@ fn element_value(p: &mut Parser<'_>) {
         T!['{'] => {
             let m = p.start();
             p.bump(T!['{']);
+            let mut before = p.pos();
             while !p.at(EOF) && !p.at(T!['}']) {
-                let before = p.pos();
+                before = p.pos();
                 element_value(p);
                 if !p.eat(T![,]) || p.pos() == before {
                     break;
                 }
             }
+            rest_of_values(p, T!['}'], element_value, p.pos() == before);
             p.expect(T!['}']);
             m.complete(p, ARRAY_INITIALIZER);
         }
@@ -317,4 +326,130 @@ fn element_value(p: &mut Parser<'_>) {
             expressions::conditional_expr(p, true);
         }
     }
+}
+
+/// 注解的值列表因为语法错误（少逗号、多了 `[` 等）提前结束时，把自己的右括号之前剩下的内容
+/// 留在列表里：能当值的照常解析，其余的包进 `ERROR`。
+///
+/// `reported`：列表就是因为当前 token 不是值而停下的，已经报过错。
+/// 右括号还没写时什么都不做：后面的成员、参数不能被当成注解的值。
+fn rest_of_values(
+    p: &mut Parser<'_>,
+    close: SyntaxKind,
+    value: fn(&mut Parser<'_>),
+    mut reported: bool,
+) {
+    let slot = usize::from(close == T!['}']);
+    if p.unclosed_at[slot] == Some(p.pos()) {
+        return;
+    }
+    let Some(len) = list_close(p, close) else {
+        p.unclosed_at[slot] = Some(p.pos());
+        return;
+    };
+    let end = p.pos() + len;
+    let at_value = |p: &Parser<'_>| {
+        expressions::starts_unary_not_plus_minus(p.current())
+            || matches!(
+                p.current(),
+                AT | L_CURLY | PLUS | MINUS | PLUS_PLUS | MINUS_MINUS
+            )
+    };
+    let mut separated = false;
+    while p.pos() < end {
+        if p.eat(T![,]) {
+            separated = true;
+        } else if at_value(p) {
+            if !separated {
+                p.error("此处应为 `,`");
+            }
+            value(p);
+            separated = false;
+        } else {
+            let m = p.start();
+            if !reported {
+                p.error("此处应为表达式");
+            }
+            while p.pos() < end && !p.at(T![,]) && !at_value(p) {
+                p.bump_any();
+            }
+            m.complete(p, ERROR);
+            separated = true;
+        }
+        reported = false;
+    }
+}
+
+/// [`list_close`] 最多看多少个 token：残缺的文件里可能有很多没写完的注解，每个都会往后找。
+const LIST_CLOSE_LOOKAHEAD: usize = 2000;
+
+/// 注解的值列表在当前位置出错之后，自己的右括号是第几个前瞻 token。
+/// 先遇到像是声明的内容，或者右括号更像是外层的，都算没有。
+fn list_close(p: &Parser<'_>, close: SyntaxKind) -> Option<usize> {
+    // `f(@A(1 String s)`：圆括号里除了这些，后面的内容更可能是参数
+    if close == T![')']
+        && !p.current().is_literal()
+        && !(p.at(IDENT) && p.nth(1) == T![=])
+        && !matches!(p.current(), L_BRACK | R_BRACK | COLON | EQ | ERROR_TOKEN)
+    {
+        return None;
+    }
+    // 这些 token 前面的右圆括号属于参数表、方法调用等，不是注解的
+    let after_outer_paren = |kind| {
+        matches!(
+            kind,
+            L_CURLY | ARROW | THROWS_KW | IMPLEMENTS_KW | SEMICOLON
+        )
+    };
+    let (mut parens, mut braces) = (0usize, 0usize);
+    let mut declares = false;
+    let mut prev = EOF;
+    for i in 0..LIST_CLOSE_LOOKAHEAD {
+        let kind = p.nth(i);
+        let next = p.nth(i + 1);
+        match kind {
+            EOF | SEMICOLON | THROWS_KW | INTERFACE_KW | ENUM_KW => return None,
+            // `Foo.class`、`void.class` 是值
+            CLASS_KW if prev != DOT => return None,
+            VOID_KW if next != DOT => return None,
+            _ if kind.is_modifier_keyword() => return None,
+            // 方法体、类体。这里放行的前一个 token 要和 `Parse::reparse` 里的一致
+            L_CURLY if !matches!(prev, COMMA | EQ | L_PAREN | L_CURLY) => return None,
+            IDENT if prev.is_primitive_type_keyword() => return None,
+            // `类型 名字`。只看这个不够：`{METHOD FIELD}` 只是少了逗号
+            IDENT if parens + braces == 0 && matches!(prev, IDENT | GT | R_BRACK) => {
+                if next == T![:] || close == T!['}'] && matches!(next, L_PAREN | EQ) {
+                    return None;
+                }
+                declares |= next != T![=];
+            }
+            L_PAREN => parens += 1,
+            R_PAREN if parens > 0 => parens -= 1,
+            R_PAREN => {
+                // `int f(String @A(1 [] a) []`、`… a) @B []`：方法的数组维度。注解的圆括号不能配对着跳过：
+                // 会看过所在块的花括号，`Parse::reparse` 就不能只重做那个块
+                let own = close == T![')']
+                    && braces == 0
+                    && !after_outer_paren(next)
+                    && !(declares
+                        && (next == T!['[']
+                            || next == AT && p.nth(i + 2) == IDENT && p.nth(i + 3) == T!['[']));
+                return own.then_some(i);
+            }
+            L_CURLY => braces += 1,
+            R_CURLY if braces > 0 => braces -= 1,
+            R_CURLY => {
+                // 数组后面必须还是注解的内容，否则这是外层类体、枚举体的右花括号
+                let own = match next {
+                    R_PAREN => !after_outer_paren(p.nth(i + 2)),
+                    COMMA => p.nth(i + 2) == IDENT && p.nth(i + 3) == T![=],
+                    _ => false,
+                };
+                return (own && close == T!['}'] && parens == 0).then_some(i);
+            }
+            _ => {}
+        }
+        prev = kind;
+    }
+    None
 }

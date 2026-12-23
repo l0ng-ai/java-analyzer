@@ -15,6 +15,9 @@ pub(crate) struct Parser<'t> {
     steps: Cell<u32>,
     /// 正在解析 `case` 标签：这里的 `x ->` 是分支箭头，不是 lambda
     no_lambda: bool,
+    /// 注解的值列表最近一次没找到右括号的位置，`)` 和 `}` 各一个。层层嵌套的列表会在同一个位置
+    /// 依次出错，不用每层都重新前瞻
+    pub(crate) unclosed_at: [Option<usize>; 2],
 }
 
 /// 防止语法规则写错导致死循环：连续这么多次前瞻都没有消费 token 就 panic。
@@ -28,6 +31,7 @@ impl<'t> Parser<'t> {
             events: Vec::new(),
             steps: Cell::new(0),
             no_lambda: false,
+            unclosed_at: [None; 2],
         }
     }
 
