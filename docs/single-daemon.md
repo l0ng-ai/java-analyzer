@@ -148,7 +148,8 @@ stdio 模式，不会直接报错退出。
   （涉及导入器、`ProjectGraph`/`ModuleData` 与链接层）。
 
 ## 验证
-- `cargo test -p java-analyzer --bin java-analyzer`：173 passed。
+- `cargo test -p java-analyzer --bin java-analyzer`：175 passed（合并上游 `01e283f` 后；
+  其中 173 项来自本分支，含上游新增的 `closing_a_file_falls_back_to_its_current_disk_contents`）。
   覆盖：
   - 两个客户端共用一个 daemon、共享工作区，响应路由回对应客户端；
   - 一个客户端 `shutdown`/`exit` 不影响其他窗口、单客户端 shutdown 拒绝后续请求；
@@ -173,10 +174,12 @@ stdio 模式，不会直接报错退出。
   进程组发 `SIGKILL` 后 daemon 仍存活并服务新窗口、最后一个客户端断开后空闲超时
   退出并删除 socket。
 - `cargo test -p base-db`（7 passed）与 `cargo test -p ide-diagnostics`
-  （466 passed）；`cargo test -p java-analyzer --test per_root_jdk`（20 passed）、
+  （469 passed）；`cargo test -p java-analyzer --test per_root_jdk`（20 passed）、
   `cargo test -p java-analyzer --test detached_daemon`（1 passed）、
   `cargo test -p java-analyzer --test transport_security`（3 passed）；
-  `cargo check --workspace --all-targets` 通过。
+  `cargo check --workspace --all-targets` 通过；`cargo test --workspace` 全量通过。
+  最后所有者释放文件 overlay 前会同步磁盘上的当前内容，因此新文件关闭编辑器后
+  仍留在工程内（保留上游 #851 的 `closing_a_file_falls_back_to_its_current_disk_contents`）。
 
 ## 回滚
 去掉窗口启动参数中的 `--shared` 即回到每窗口独立 stdio 进程模式；升级安装时按部署
