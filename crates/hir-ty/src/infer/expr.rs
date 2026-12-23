@@ -2925,15 +2925,30 @@ impl InferCtx<'_> {
                             continue;
                         }
                         let range = arg.syntax().text_range();
-                        let known =
-                            self.result.expr_types.get(&range).is_some_and(|t| {
-                                !t.contains_unknown() && !t.type_args().is_empty()
-                            });
-                        if known {
+                        let own = self.result.expr_types.get(&range);
+                        if own.is_some_and(|t| !t.contains_unknown() && !t.type_args().is_empty()) {
                             continue;
                         }
+                        let own_class = own.and_then(Ty::as_class);
                         let param = resolved.param_ty(idx);
-                        let arg_ty = resolved.finish_ty(db, self.platform, &param, None);
+                        let mut arg_ty = resolved.finish_ty(db, self.platform, &param, None);
+                        // 被构造的是形参类型的子类型（形参 `Map<K, V>`，实参
+                        // `new LinkedHashMap<>() {}`）：父类型仍是被构造的类，只取它的类型实参
+                        if let Some(class) = own_class.filter(|c| arg_ty.as_class() != Some(*c)) {
+                            let generic = this_ty(db, class);
+                            let owner = GenericOwner::Class(class);
+                            let Some(target) =
+                                self.target_subst_from_expected(&generic, &arg_ty, owner)
+                            else {
+                                continue;
+                            };
+                            arg_ty = generic.subst(&target);
+                            if arg_ty.mentions_params_where(&|param| {
+                                param.owner == owner && !self.type_param_in_scope(param)
+                            }) {
+                                continue;
+                            }
+                        }
                         if !arg_ty.contains_unknown() && !arg_ty.type_args().is_empty() {
                             self.result.expr_types.insert(range, arg_ty);
                         }
@@ -4572,6 +4587,9 @@ impl InferCtx<'_> {
                     continue;
                 }
                 let first = first.clone();
+                if self.primitive_arg_fixes_param(call, idx, arg_exprs, &first) {
+                    continue;
+                }
                 if let Some(refined) = self.retarget_known_arg(call, idx, arg, &first, expected) {
                     arg_tys[idx] = Some(refined);
                     continue;
@@ -4755,7 +4773,7 @@ impl InferCtx<'_> {
                 continue;
             }
             self.record_arg_ty(arg, refined.clone());
-            arg_tys[idx] = Some(refined.clone());
+            let first = arg_tys[idx].replace(refined.clone());
             // 只更新这个实参对应的形参本身：`Map.of(1, new Box<>(2))` 的目标里 K、V 都是
             // Object 时，不能把 K 也改成菱形构造的类型。
             let Ty::TypeParam(param) = call.formal_param_ty(idx) else {
@@ -4764,11 +4782,55 @@ impl InferCtx<'_> {
             if target.get(param) != Some(&formal) {
                 continue;
             }
+            // The bound from the first pass (`Box<Integer>`) no longer holds: checked against the
+            // target it would reject `List<Box<Number>> a = List.of(new Box<>(1), new Box<>(2))`.
+            if let Some(first) = first {
+                call.inference
+                    .replace_argument_bound(param, &first, &refined);
+            }
             call.inference.bindings.set(param, refined);
             call.inference.conflicting.retain(|p| *p != param);
             call.inference.from_raw.retain(|p| *p != param);
             call.inference.approximate.retain(|p| *p != param);
         }
+    }
+
+    /// 基本类型的调用实参（`foldLeft(o.longValue(), (p, n) -> ..)`）是否已经定下了形参 `U`：返回
+    /// 类型就是 `U` 时目标类型只给出上界，别的实参又都是以 `U` 为形参的 lambda 时，要先解出 `U`
+    /// 才能检查 lambda（JLS §18.5.2.2），`U` 就是装箱后的实参类型，不能按目标类型放宽。
+    /// 方法引用等会给 `U` 带来别的下界，返回 `false`，仍按目标类型调整。
+    fn primitive_arg_fixes_param(
+        &self,
+        call: &Call,
+        idx: usize,
+        arg_exprs: &[ast::Expr],
+        first: &Ty,
+    ) -> bool {
+        let formal = call.formal_param_ty(idx);
+        let Ty::TypeParam(param) = formal else {
+            return false;
+        };
+        let owner = GenericOwner::Method(call.method);
+        if !matches!(first, Ty::Primitive(_)) || param.owner != owner || call.sig.ret != formal {
+            return false;
+        }
+        let mentions = |ty: &Ty| ty.mentions_params_where(&|p| p == param);
+        // `V extends U`：`V` 的下界也是 `U` 的下界
+        let bounds_other = (0..call.sig.n_type_params)
+            .map(|idx| TypeParamId { owner, idx })
+            .filter(|other| *other != param)
+            .any(|other| type_param_bounds(self.db, other).iter().any(mentions));
+        !bounds_other
+            && arg_exprs.iter().enumerate().all(|(other, arg)| {
+                let formal = call.formal_param_ty(other);
+                if other == idx || !mentions(&formal) {
+                    return true;
+                }
+                matches!(arg, ast::Expr::LambdaExpr(_))
+                    && self
+                        .functional_sig(&formal)
+                        .is_some_and(|(params, _)| params.iter().any(mentions))
+            })
     }
 
     /// 类型已经完整的泛型调用实参（`List.of(List.of("a"))` 里单独推出 `List<String>` 的
