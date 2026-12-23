@@ -622,15 +622,16 @@ fn lower_bounds_only(ty: &Ty) -> Ty {
 }
 
 /// What a value of type `ty` is at minimum: values of `? extends X` and `? super X` are at
-/// least `X`, a captured wildcard takes its lower bound; unknown and unbounded wildcards
-/// (any value possible) are uncertain, so `None`.
+/// least `X`, a captured wildcard takes its lower bound (without one, its upper
+/// bound: a method reference takes the capture if it takes that); unknown and
+/// unbounded wildcards (any value possible) are uncertain, so `None`.
 fn receiver_value_type(ty: &Ty) -> Option<Ty> {
     match ty {
         Ty::Wildcard(crate::ty::Wildcard::Extends(bound) | crate::ty::Wildcard::Super(bound)) => {
             Some((**bound).clone())
         }
-        Ty::Wildcard(crate::ty::Wildcard::Capture { lower, .. }) => {
-            lower.as_ref().map(|lower| (**lower).clone())
+        Ty::Wildcard(crate::ty::Wildcard::Capture { lower, upper, .. }) => {
+            Some((**lower.as_ref().unwrap_or(upper)).clone())
         }
         Ty::Wildcard(_) | Ty::Unknown => None,
         other => Some(other.clone()),
@@ -4732,32 +4733,56 @@ impl InferCtx<'_> {
                 // or the type parameter to re-aim sits in a nested position of the
                 // argument's own result). javac infers the poly argument together with the
                 // call (JLS 18.5.2): re-infer the whole argument against the formal, the
-                // same way the not-yet-typed branch below does. Only accept a clean
-                // result that differs from the first pass, so real errors stay reported
-                // and correct types are not rewritten for nothing.
+                // same way the not-yet-typed branch below does. Only a clean
+                // and complete result counts. It replaces the first one: merged as two lower
+                // bounds they can only leave `Object`.
                 let with_lambda = contains_lambda(arg);
                 if with_lambda && self.retarget_depth >= MAX_LAMBDA_RETARGET_DEPTH {
                     continue;
                 }
-                let target = call.finish_ty(db, self.platform, &call.param_ty(idx), None);
-                if target.is_unknown() {
-                    continue;
-                }
-                let n_diagnostics = self.result.diagnostics.len();
-                self.retarget_depth += u32::from(with_lambda);
-                let refined = self.infer_expr(arg, Some(&target));
-                self.retarget_depth -= u32::from(with_lambda);
-                let clean = self.result.diagnostics.len() == n_diagnostics;
-                self.result.diagnostics.truncate(n_diagnostics);
-                if clean
-                    && self.method_ref_receivers_still_fit(arg, &refined)
-                    && !refined.is_unknown()
-                    && !refined.contains_unknown()
-                    && refined != first
-                {
-                    call.refine_arg(db, self.platform, idx, &refined);
-                    arg_tys[idx] = Some(refined);
-                }
+                let mut fresh = call.clone();
+                fresh.forget_arg(idx);
+                let target = fresh.finish_ty(db, self.platform, &fresh.param_ty(idx), None);
+                let refined = if target.is_unknown() {
+                    None
+                } else {
+                    self.reinfer_arg(arg, &target).filter(|ty| *ty != first)
+                };
+                let fits = refined.clone().and_then(|refined| {
+                    let next = self.refined_call(&fresh, idx, &refined, expected)?;
+                    Some((next, refined))
+                });
+                let (next, refined) = if let Some(fits) = fits {
+                    fits
+                } else {
+                    // The second result misses the target type. The first one, the target type
+                    // itself or both results together can still fit it.
+                    let Some(expected) = expected else {
+                        continue;
+                    };
+                    if self
+                        .refined_call(&fresh, idx, &first, Some(expected))
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(wider) = self.reinfer_arg_wider(&fresh, idx, arg, expected) {
+                        wider
+                    } else {
+                        let Some(refined) = refined else {
+                            continue;
+                        };
+                        let next = self
+                            .refined_call(call, idx, &refined, Some(expected))
+                            .unwrap_or_else(|| {
+                                fresh.refine_arg(db, self.platform, idx, &refined);
+                                fresh
+                            });
+                        (next, refined)
+                    }
+                };
+                *call = next;
+                arg_tys[idx] = Some(refined);
                 continue;
             }
             let with_lambda = contains_lambda(arg);
@@ -4780,17 +4805,87 @@ impl InferCtx<'_> {
         }
     }
 
-    /// javac 15.13.1: the receiver of a method reference (the written type, or the receiver
-    /// expression's type) must be able to take the values the target function's first
-    /// parameter can take (for `? super X` the lowest value is `X`): `String::length` as
-    /// `Function<? super Integer, ..>` does not work, because `length` cannot be called on
-    /// an `Integer`. A method reference re-inferred against the target type must pass the
-    /// same check: the written receiver lets resolution always succeed, and looking only at
-    /// whether the result type matches would let through an argument javac rejects.
-    /// Uncertain parameter types (unknown, unbounded wildcards) do not block.
+    /// Infers `arg` again against `target`. Only a clean and complete result counts.
+    fn reinfer_arg(&mut self, arg: &ast::Expr, target: &Ty) -> Option<Ty> {
+        let with_lambda = u32::from(contains_lambda(arg));
+        let n_diagnostics = self.result.diagnostics.len();
+        self.retarget_depth += with_lambda;
+        let refined = self.infer_expr(arg, Some(target));
+        self.retarget_depth -= with_lambda;
+        let clean = self.result.diagnostics.len() == n_diagnostics;
+        self.result.diagnostics.truncate(n_diagnostics);
+        (clean
+            && self.method_ref_receivers_still_fit(arg, &refined)
+            && !refined.is_unknown()
+            && !refined.contains_unknown())
+        .then_some(refined)
+    }
+
+    /// `call` with the argument's type `refined`, unless the result misses the target type.
+    fn refined_call(
+        &self,
+        call: &Call,
+        idx: usize,
+        refined: &Ty,
+        expected: Option<&Ty>,
+    ) -> Option<Call> {
+        let mut next = call.clone();
+        next.refine_arg(self.db, self.platform, idx, refined);
+        expected
+            .is_none_or(|expected| {
+                let ret = next.clone().return_ty(self.db, self.platform, None);
+                crate::subtype::is_assignable(self.db, self.platform, &ret, expected)
+            })
+            .then_some(next)
+    }
+
+    /// The target type can want a wider element type than the stream has:
+    /// `Map<String, List<Item>> m = books.collect(groupingBy(Item::name))`. Infer the argument from
+    /// the target type first, then check that it takes the elements.
+    fn reinfer_arg_wider(
+        &mut self,
+        fresh: &Call,
+        idx: usize,
+        arg: &ast::Expr,
+        expected: &Ty,
+    ) -> Option<(Call, Ty)> {
+        let mut targeted = self.with_target_bindings(fresh, Some(expected));
+        let formal = targeted.finish_ty(self.db, self.platform, &targeted.param_ty(idx), None);
+        let Ty::Class(class, args) = &formal else {
+            return None;
+        };
+        let open = args.iter().map(|arg| match arg {
+            Ty::Wildcard(Wildcard::Super(_)) => Ty::Unknown,
+            Ty::Wildcard(Wildcard::Extends(bound)) => (**bound).clone(),
+            other => other.clone(),
+        });
+        let refined = self.reinfer_arg(arg, &Ty::Class(*class, open.collect()))?;
+        if !crate::subtype::is_assignable(self.db, self.platform, &refined, &formal) {
+            return None;
+        }
+        let next = self.refined_call(fresh, idx, &refined, Some(expected))?;
+        Some((next, refined))
+    }
+
+    /// javac 15.13.1: the type written in `Type::instanceMethod` must be able to take the
+    /// values the target function's first parameter can take (for `? super X` the lowest value
+    /// is `X`): `String::length` as `Function<? super Integer, ..>` does not work, because
+    /// `length` cannot be called on an `Integer`. A method reference re-inferred against the
+    /// target type must pass the same check: the written receiver lets resolution always
+    /// succeed, and looking only at whether the result type matches would let through an
+    /// argument javac rejects. `Foo::new` needs a constructor that takes those values. Uncertain
+    /// parameter types (unknown, unbounded wildcards) do not block.
     fn method_ref_receivers_still_fit(&mut self, arg: &ast::Expr, refined: &Ty) -> bool {
         let db = self.db;
         for method_ref in arg.syntax().descendants().filter_map(ast::MethodRef::cast) {
+            // Static methods do not take their receiver from the first parameter
+            let resolved = method_ref
+                .name_ref()
+                .and_then(|name| self.result.resolution(name.syntax().text_range()));
+            if matches!(resolved, Some(Resolution::Method(m)) if method_flags(self, *m).is_static())
+            {
+                continue;
+            }
             let receiver_ty = if let Some(t) = method_ref.receiver_type() {
                 self.lower_ty(&t)
             } else if let Some(e) = method_ref.receiver_expr() {
@@ -4800,16 +4895,22 @@ impl InferCtx<'_> {
                 let value = self.infer_value(&e, None);
                 self.result.diagnostics.truncate(n_diagnostics);
                 match value {
-                    Value::Ty(ty) => ty,
                     Value::Type(class) => Ty::class(class),
-                    Value::Package(_) => continue,
+                    Value::Ty(_) | Value::Package(_) => continue,
                 }
             } else {
                 continue;
             };
-            let Some((fn_params, _)) = self.method_ref_target_formals(&method_ref, refined) else {
+            let Some((fn_params, _)) = self.method_ref_target_formals(&method_ref, arg, refined)
+            else {
                 continue;
             };
+            if method_ref.is_constructor() {
+                if !self.constructor_ref_takes(&receiver_ty, &fn_params) {
+                    return false;
+                }
+                continue;
+            }
             let Some(first) = fn_params.first() else {
                 continue;
             };
@@ -4823,6 +4924,29 @@ impl InferCtx<'_> {
         true
     }
 
+    /// Whether `Foo::new` has a constructor for the values of `fn_params`. Uncertain parameter types
+    /// and constructors whose parameters are still to be inferred count as yes.
+    fn constructor_ref_takes(&self, receiver: &Ty, fn_params: &[Ty]) -> bool {
+        let Ty::Class(class, _) = receiver else {
+            return true;
+        };
+        let Some(values) = fn_params
+            .iter()
+            .map(|param| receiver_value_type(param).filter(|ty| !ty.contains_unknown()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return true;
+        };
+        let generic = constructors(self.db, *class, &Subst::empty())
+            .iter()
+            .flat_map(|constructor| constructor.param_tys(self.db, self.platform))
+            .any(|formal| crate::method_resolution::mentions_type_param(&formal));
+        generic
+            || !self
+                .constructor_ref_target(receiver, *class, Some(&values), &[], false)
+                .1
+    }
+
     /// The formal of the call a method reference belongs to, substituted with the type
     /// parameters' values under the re-inference: walk up from the method reference to its
     /// owning method call, align the call's return type with the re-inferred `refined` to
@@ -4832,6 +4956,7 @@ impl InferCtx<'_> {
     fn method_ref_target_formals(
         &self,
         method_ref: &ast::MethodRef,
+        arg: &ast::Expr,
         refined: &Ty,
     ) -> Option<(Vec<Ty>, Ty)> {
         let db = self.db;
@@ -4865,7 +4990,13 @@ impl InferCtx<'_> {
         // `Collector<Integer, ?, Map<Integer, List<Integer>>>` gives `T = Integer`,
         // `K = Integer`)
         let mut probe = Inference::new(vec![GenericOwner::Method(method)]);
-        probe.unify(db, self.platform, &sig.ret, refined);
+        // A call nested in the re-inferred one has its own type:
+        // `Map.copyOf(items.collect(groupingBy(Item::name)))`
+        let ty = match self.result.expr_types.get(&call_expr.syntax().text_range()) {
+            Some(own) if call_expr.syntax() != arg.syntax() => own,
+            _ => refined,
+        };
+        probe.unify(db, self.platform, &sig.ret, ty);
         let formal = formal_param.subst(&probe.bindings);
         self.functional_sig(&formal)
     }
@@ -5029,6 +5160,10 @@ impl InferCtx<'_> {
         let ast::Expr::MethodCall(call) = expr else {
             return None;
         };
+        // JLS 15.12: with written type arguments (`List.<Book>of(b)`) it is not a poly expression
+        if call.type_arg_list().is_some() {
+            return None;
+        }
         let (Some(name), Some(args)) = (call.name_ref(), call.arg_list()) else {
             return None;
         };
@@ -8104,6 +8239,61 @@ impl InferCtx<'_> {
         })
     }
 
+    /// `Foo::new` 按函数类型的形参选中的构造器，以及是否确定没有构造器适用。
+    fn constructor_ref_target(
+        &self,
+        receiver: &Ty,
+        class: ClassId,
+        fn_params: Option<&[Ty]>,
+        explicit_type_args: &[Ty],
+        approximate_target: bool,
+    ) -> (Option<MethodId>, bool) {
+        let db = self.db;
+        // `Foo<String>::new` 代换写出的类型实参，原始的 `Foo::new` 留给推断
+        let subst = if receiver.type_args().is_empty() {
+            Subst::empty()
+        } else {
+            Subst::for_receiver(db, self.platform, receiver)
+        };
+        let candidates = constructors(db, class, &subst);
+        // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
+        // 包外的 protected 构造器在匿名类里 javac 也会选，说不准
+        let from_classes = self.access_sites();
+        let access = |candidate: &MethodCandidate| {
+            let flags = method_flags(self, candidate.id);
+            let accessible = from_classes.iter().any(|from| {
+                crate::members::is_constructor_accessible(
+                    db,
+                    flags,
+                    candidate.id.class,
+                    *from,
+                    false,
+                )
+            });
+            (accessible || flags.visibility() != hir_def::Visibility::Protected)
+                .then_some(accessible)
+        };
+        let choice = method_ref_target(
+            db,
+            self.platform,
+            &candidates,
+            fn_params,
+            &|_| false,
+            None,
+            VariableArity {
+                explicit_type_args,
+                diamond_class: receiver.type_args().is_empty().then_some(class),
+                approximate_target,
+                uncertain_members: false,
+                access: &access,
+            },
+        );
+        (
+            choice.chosen.map(|chosen| chosen.id),
+            choice.inapplicable && choice.ambiguous.is_none(),
+        )
+    }
+
     /// 解析方法引用，返回被引用方法的返回类型（构造器引用返回被构造的类型）。
     fn infer_method_ref(&mut self, method_ref: &ast::MethodRef, target: Option<&Ty>) -> Ty {
         let db = self.db;
@@ -8177,7 +8367,7 @@ impl InferCtx<'_> {
                 return receiver;
             }
             // `Foo::new`：按函数类型的形参选构造器，记在整个方法引用上（跳转、悬停用）
-            if let Ty::Class(class, args) = &receiver {
+            if let Ty::Class(class, _) = &receiver {
                 // 抽象类 / 接口不能实例化
                 let abstract_class = class_header(db, *class).is_some_and(|data| {
                     data.flags.contains(Modifiers::ABSTRACT) || data.is_interface()
@@ -8225,52 +8415,20 @@ impl InferCtx<'_> {
                         return receiver;
                     }
                 }
-                // `Foo<String>::new` 代换写出的类型实参，原始的 `Foo::new` 留给推断
-                let subst = if args.is_empty() {
-                    Subst::empty()
-                } else {
-                    Subst::for_receiver(db, self.platform, &receiver)
-                };
-                let candidates = constructors(db, *class, &subst);
-                // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
-                // 包外的 protected 构造器在匿名类里 javac 也会选，说不准
-                let from_classes = self.access_sites();
-                let access = |candidate: &MethodCandidate| {
-                    let flags = method_flags(self, candidate.id);
-                    let accessible = from_classes.iter().any(|from| {
-                        crate::members::is_constructor_accessible(
-                            db,
-                            flags,
-                            candidate.id.class,
-                            *from,
-                            false,
-                        )
-                    });
-                    (accessible || flags.visibility() != hir_def::Visibility::Protected)
-                        .then_some(accessible)
-                };
-                let choice = method_ref_target(
-                    db,
-                    self.platform,
-                    &candidates,
+                let (chosen, inapplicable) = self.constructor_ref_target(
+                    &receiver,
+                    *class,
                     fn_params.as_deref(),
-                    &|_| false,
-                    None,
-                    VariableArity {
-                        explicit_type_args: &explicit_type_args,
-                        diamond_class: args.is_empty().then_some(*class),
-                        approximate_target,
-                        uncertain_members: false,
-                        access: &access,
-                    },
+                    &explicit_type_args,
+                    approximate_target,
                 );
-                if let Some(chosen) = choice.chosen {
+                if let Some(chosen) = chosen {
                     self.result
                         .resolutions
-                        .insert(range, Resolution::Method(chosen.id));
+                        .insert(range, Resolution::Method(chosen));
                 }
                 if target_certain {
-                    if choice.inapplicable && choice.ambiguous.is_none() {
+                    if inapplicable {
                         self.diagnostic(
                             range,
                             InferDiagnosticKind::InvalidMethodRef {
