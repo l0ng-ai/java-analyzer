@@ -14,11 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
-use std::fs::OpenOptions;
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 #[cfg(unix)]
-use std::io::{BufReader, BufWriter, Read as _, Write as _};
+use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 #[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
@@ -52,16 +54,110 @@ pub enum Inbound {
 /// 客户端编号到"发回该客户端"的通道的映射。
 pub type ClientMap = Arc<Mutex<HashMap<ClientId, Sender<Message>>>>;
 
-/// socket 文件名。权限控制到本人，临时目录在 macOS 上是每用户的。
-/// 测试或多实例隔离可用 `JAVA_ANALYZER_SOCKET` 覆盖。
-pub fn socket_path() -> PathBuf {
+/// socket 路径。
+///
+/// 默认放在当前用户私有的运行时目录：优先 `$XDG_RUNTIME_DIR/java-analyzer/`，
+/// 否则用户缓存目录（macOS 为 `~/Library/Caches/java-analyzer/`）下的同名目录。
+/// 该目录必须属于当前用户且只允许本人访问（0700），否则拒绝使用，避免多用户
+/// 机器上被其它用户抢先占用或读到连接。
+/// 测试或多实例隔离可用 `JAVA_ANALYZER_SOCKET` 覆盖；覆盖路径的父目录同样校验。
+#[cfg(unix)]
+pub fn socket_path() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("JAVA_ANALYZER_SOCKET") {
         if !path.is_empty() {
-            return PathBuf::from(path);
+            let path = PathBuf::from(path);
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            ensure_private_dir(parent)?;
+            return Ok(path);
         }
     }
-    // 默认固定放 /tmp，方便跨窗口（以及排查时）命中同一个文件
-    PathBuf::from("/tmp/java-analyzer-daemon.sock")
+    let dir = default_daemon_dir()?;
+    ensure_private_dir(&dir)?;
+    Ok(dir.join("daemon.sock"))
+}
+
+#[cfg(unix)]
+fn default_daemon_dir() -> io::Result<PathBuf> {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        let runtime = PathBuf::from(runtime);
+        if validate_private_dir(&runtime).is_ok() {
+            return Ok(runtime.join("java-analyzer"));
+        }
+        tracing::warn!(
+            "XDG_RUNTIME_DIR={} 不属于当前用户或权限不安全，改用用户缓存目录",
+            runtime.display()
+        );
+    }
+    let cache = dirs::cache_dir().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot locate the current user's cache directory",
+        )
+    })?;
+    Ok(cache.join("java-analyzer"))
+}
+
+/// 确保 `dir` 存在且是当前用户独占的 0700 目录（不跟随符号链接）。
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => validate_private_dir(dir),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            // 上一行的 mode 会被 umask 掉低位，这里再显式收紧到 0700。
+            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+            validate_private_dir(dir)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn validate_private_dir(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a directory (or is a symlink); refusing to use it",
+                dir.display()
+            ),
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is owned by uid {}, not the current user (uid {euid})",
+                dir.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} has mode {mode:o}; it must be private to the current user (0700)",
+                dir.display()
+            ),
+        ));
+    }
+    if mode & 0o700 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} has mode {mode:o}; the current user needs read/write/search access",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -70,7 +166,11 @@ pub struct SocketGuard(pub PathBuf);
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Ok(meta) = fs::symlink_metadata(&self.0) {
+            if meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
     }
 }
 
@@ -101,19 +201,16 @@ pub fn connect_retry(path: &PathBuf) -> std::io::Result<UnixStream> {
 /// 已有 daemon 时返回 `None`；否则清理残留 socket 并绑定一个新的监听 socket。
 ///
 /// 用同目录下的 `.lock` 文件加 `flock`，避免多个窗口同时拉起 daemon 时互相删掉
-/// 对方刚绑定的 socket。
-pub fn bind_daemon(path: &Path) -> std::io::Result<Option<(UnixListener, std::fs::File)>> {
+/// 对方刚绑定的 socket。socket 与锁文件都只允许当前用户访问，目录必须是当前
+/// 用户独占的 0700 目录；遇到非 socket 的同名文件会拒绝替换。
+pub fn bind_daemon(path: &Path) -> io::Result<Option<(UnixListener, std::fs::File)>> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
     let lock_path = path.with_extension("lock");
-    if let Some(parent) = lock_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+    let lock = open_private_lock_file(&lock_path)?;
     // 用非阻塞加锁并在等待期间探测 socket：多个窗口同时拉起 daemon 时，
     // 输家看到已有 daemon 就立刻退出，不能一直阻塞到赢家空闲退出。
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
@@ -142,14 +239,84 @@ pub fn bind_daemon(path: &Path) -> std::io::Result<Option<(UnixListener, std::fs
     if UnixStream::connect(path).is_ok() {
         return Ok(None);
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} exists and is not a socket; refusing to replace it",
+                        path.display()
+                    ),
+                ));
+            }
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} is owned by uid {}, not the current user (uid {euid})",
+                        path.display(),
+                        meta.uid()
+                    ),
+                ));
+            }
+            fs::remove_file(path)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
     // 返回锁文件句柄：调用方必须把它保留到 daemon 退出，否则 `flock` 会随 File
     // 被释放，别的窗口再拉起 daemon 时会删掉正在用的 socket。
-    UnixListener::bind(path).map(|listener| Some((listener, lock)))
+    let listener = UnixListener::bind(path)?;
+    if let Err(err) = fs::set_permissions(path, Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(Some((listener, lock)))
+}
+
+#[cfg(unix)]
+fn open_private_lock_file(lock_path: &Path) -> io::Result<std::fs::File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)?;
+    let meta = lock.metadata()?;
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular file", lock_path.display()),
+        ));
+    }
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is owned by uid {}, not the current user (uid {euid})",
+                lock_path.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} has mode {mode:o}; it must not be accessible by other users (0600)",
+                lock_path.display()
+            ),
+        ));
+    }
+    if mode != 0o600 {
+        lock.set_permissions(Permissions::from_mode(0o600))?;
+    }
+    Ok(lock)
 }
 
 #[cfg(unix)]
@@ -277,4 +444,148 @@ pub fn run_proxy(stream: UnixStream) -> anyhow::Result<()> {
     let _ = up.join();
     let _ = down.join();
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(mode: u32) -> Self {
+            let path = PathBuf::from(format!(
+                "/tmp/java-analyzer-transport-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn bind_daemon_creates_private_socket_and_lock() {
+        let dir = TestDir::new(0o700);
+        let socket = dir.0.join("daemon.sock");
+        let (listener, lock) = bind_daemon(&socket).unwrap().expect("should bind");
+        drop(listener);
+        drop(lock);
+
+        let sock_meta = fs::symlink_metadata(&socket).unwrap();
+        assert!(sock_meta.file_type().is_socket());
+        assert_eq!(sock_meta.mode() & 0o777, 0o600);
+        assert_eq!(sock_meta.uid(), unsafe { libc::geteuid() });
+
+        let lock_meta = fs::symlink_metadata(socket.with_extension("lock")).unwrap();
+        assert!(lock_meta.file_type().is_file());
+        assert_eq!(lock_meta.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn bind_daemon_rejects_insecure_parent_directory() {
+        let dir = TestDir::new(0o755);
+        let socket = dir.0.join("daemon.sock");
+        let err = bind_daemon(&socket).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(!socket.exists());
+        assert!(!socket.with_extension("lock").exists());
+    }
+
+    #[test]
+    fn bind_daemon_refuses_non_socket_at_socket_path() {
+        let dir = TestDir::new(0o700);
+        let socket = dir.0.join("daemon.sock");
+        fs::write(&socket, "keep me").unwrap();
+        let err = bind_daemon(&socket).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(fs::read_to_string(&socket).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn bind_daemon_refuses_symlink_at_socket_path() {
+        let dir = TestDir::new(0o700);
+        let target = dir.0.join("target");
+        fs::write(&target, "keep me").unwrap();
+        let socket = dir.0.join("daemon.sock");
+        std::os::unix::fs::symlink(&target, &socket).unwrap();
+        let err = bind_daemon(&socket).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn bind_daemon_rejects_insecure_lock_file() {
+        let dir = TestDir::new(0o700);
+        let socket = dir.0.join("daemon.sock");
+        let lock = socket.with_extension("lock");
+        fs::write(&lock, "").unwrap();
+        fs::set_permissions(&lock, Permissions::from_mode(0o644)).unwrap();
+        let err = bind_daemon(&socket).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn bind_daemon_rejects_symlink_lock_file() {
+        let dir = TestDir::new(0o700);
+        let socket = dir.0.join("daemon.sock");
+        let target = dir.0.join("target.lock");
+        std::os::unix::fs::symlink(&target, socket.with_extension("lock")).unwrap();
+        let err = bind_daemon(&socket).unwrap_err();
+        let is_eloop = err.raw_os_error() == Some(libc::ELOOP);
+        assert!(
+            is_eloop
+                || matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+                ),
+            "{err}"
+        );
+        assert!(!target.exists());
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn bind_daemon_replaces_stale_socket() {
+        let dir = TestDir::new(0o700);
+        let socket = dir.0.join("daemon.sock");
+        let (listener, lock) = bind_daemon(&socket).unwrap().expect("first bind");
+        drop(listener);
+        drop(lock);
+        assert!(fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket());
+
+        let (listener, lock) = bind_daemon(&socket).unwrap().expect("rebind stale socket");
+        assert!(fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket());
+        drop(listener);
+        drop(lock);
+    }
+
+    #[test]
+    fn private_dir_validation_rejects_symlink_and_insecure_modes() {
+        let dir = TestDir::new(0o700);
+        let symlink = dir.0.join("link");
+        std::os::unix::fs::symlink(&dir.0, &symlink).unwrap();
+        assert!(validate_private_dir(&symlink).is_err());
+        let open = dir.0.join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, Permissions::from_mode(0o750)).unwrap();
+        assert!(validate_private_dir(&open).is_err());
+    }
 }

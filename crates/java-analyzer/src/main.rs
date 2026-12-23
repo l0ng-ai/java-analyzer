@@ -59,7 +59,9 @@ java-analyzer - Java 语言服务器
 环境变量:
   JA_LOG   日志过滤（tracing 语法，例如 `info` 或 `java_analyzer=debug`），日志写到标准错误
   LANG     命令行输出的语言：以 `zh` 开头时输出中文，否则输出英文（也看 LC_ALL / LC_MESSAGES）
-  JAVA_ANALYZER_SOCKET            共享 daemon 的 Unix socket 路径（默认 /tmp/java-analyzer-daemon.sock）
+  JAVA_ANALYZER_SOCKET            共享 daemon 的 Unix socket 路径（默认在用户私有目录：
+                                  `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock`，否则用户缓存
+                                  目录下的 `java-analyzer/daemon.sock`；目录必须为本人 0700）
   JAVA_ANALYZER_IDLE_TIMEOUT_MS   共享 daemon 在最后一个窗口断开后保留工程的毫秒数（默认 30000）
 ";
 
@@ -87,7 +89,10 @@ Environment:
   JA_LOG   log filter (tracing syntax, e.g. `info` or `java_analyzer=debug`); logs go to stderr
   LANG     language of command-line output: Chinese when it starts with `zh`, English otherwise
            (LC_ALL / LC_MESSAGES are honored too)
-  JAVA_ANALYZER_SOCKET            Unix socket path of the shared daemon (default /tmp/java-analyzer-daemon.sock)
+  JAVA_ANALYZER_SOCKET            Unix socket path of the shared daemon (default under the
+                                  user's private directory: `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock`
+                                  or the user cache directory; the directory must be owned by the
+                                  current user with mode 0700)
   JAVA_ANALYZER_IDLE_TIMEOUT_MS   how long the shared daemon keeps a project after the last window
                                   disconnects, in milliseconds (default 30000)
 ";
@@ -502,7 +507,7 @@ fn daemon_idle_timeout() -> Duration {
 /// 还没有 daemon 时，先以 `setsid` 拉起脱离本进程组/会话的 `--daemon`，再把本进程变成
 /// proxy，这样窗口关闭（编辑器会向进程组发信号）不会影响 daemon 和其他窗口。
 fn run_shared() -> anyhow::Result<()> {
-    let path = transport::socket_path();
+    let path = transport::socket_path()?;
     // 先立即探一次：没有 daemon 时不要先等重试，直接拉起独立 daemon。
     if let Ok(stream) = transport::connect_once(&path) {
         return transport::run_proxy(stream);
@@ -544,7 +549,7 @@ fn run_daemon_process() -> anyhow::Result<()> {
             _ => libc::_exit(0),
         }
     }
-    let path = transport::socket_path();
+    let path = transport::socket_path()?;
     let Some((listener, lock)) = transport::bind_daemon(&path)? else {
         tracing::info!("已有 java-analyzer daemon 在运行，本次 daemon 启动退出");
         return Ok(());
