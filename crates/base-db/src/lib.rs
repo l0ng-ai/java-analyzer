@@ -309,7 +309,7 @@ pub fn line_index(db: &dyn Db, file: SourceFile) -> Arc<LineIndex> {
 // ---------------------------------------------------------------------------
 
 /// 面向用户的文案（诊断、代码操作的名字、提示）用哪种语言。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lang {
     Zh,
     En,

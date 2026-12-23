@@ -24,9 +24,11 @@ pub struct TaskPool {
     high: Sender<Job>,
     normal: Sender<Job>,
     background: Sender<Job>,
+    /// 每个工作线程专属的队列，用于把同一件事（例如整理 mimalloc 堆）交给所有线程各做一次。
+    private: Vec<Sender<Job>>,
 }
 
-fn worker(queues: Vec<Receiver<Job>>) {
+fn worker(queues: Vec<Receiver<Job>>, private: Receiver<Job>) {
     loop {
         // 先按优先级非阻塞地取
         let mut job = None;
@@ -34,6 +36,11 @@ fn worker(queues: Vec<Receiver<Job>>) {
             if let Ok(found) = queue.try_recv() {
                 job = Some(found);
                 break;
+            }
+        }
+        if job.is_none() {
+            if let Ok(found) = private.try_recv() {
+                job = Some(found);
             }
         }
         let job = match job {
@@ -44,9 +51,15 @@ fn worker(queues: Vec<Receiver<Job>>) {
                 for queue in &queues {
                     select.recv(queue);
                 }
+                let private_index = select.recv(&private);
                 let operation = select.select();
                 let index = operation.index();
-                match operation.recv(&queues[index]) {
+                let received = if index == private_index {
+                    operation.recv(&private)
+                } else {
+                    operation.recv(&queues[index])
+                };
+                match received {
                     Ok(job) => job,
                     // 发送端全部关闭：进程正在退出
                     Err(_) => return,
@@ -72,12 +85,15 @@ impl TaskPool {
             .saturating_sub(background_threads + high_only_threads)
             .max(1);
 
-        let spawn = |name: String, queues: Vec<Receiver<Job>>| {
+        let mut private = Vec::new();
+        let mut spawn = |name: String, queues: Vec<Receiver<Job>>| {
+            let (private_tx, private_rx) = unbounded::<Job>();
+            private.push(private_tx);
             thread::Builder::new()
                 .name(name)
                 // 类型推断的递归可能很深
                 .stack_size(16 * 1024 * 1024)
-                .spawn(move || worker(queues))
+                .spawn(move || worker(queues, private_rx))
                 .expect("无法创建工作线程");
         };
         for i in 0..high_only_threads {
@@ -99,6 +115,15 @@ impl TaskPool {
             high,
             normal,
             background,
+            private,
+        }
+    }
+
+    /// 在池中的每个工作线程上各执行一次 `make_job()` 返回的任务（例如整理各自的
+    /// mimalloc 堆）。与普通 `spawn` 不同，任务绑定到线程，不会被某一个线程全部领走。
+    pub fn broadcast(&self, mut make_job: impl FnMut() -> Box<dyn FnOnce() + Send + 'static>) {
+        for sender in &self.private {
+            let _ = sender.send(make_job());
         }
     }
 

@@ -56,6 +56,31 @@ stdio 模式，不会直接报错退出。
   对应工程；daemon 中最后一个客户端断开时先保留工程等待空闲超时，期间重连同根可
   直接复用，声明不同根时才卸载旧根并导入新根。
 
+## 内存与性能
+- 每次工程重载（根目录增减、引擎配置变更等）都从新的 `AnalysisHost` 重新开始，
+  并在索引/替换结果完成后整理空闲内存：`mimalloc` 的 purge delay 在 stdio 和
+  daemon 两条启动路径上都缩短为 1ms（保留 `MIMALLOC_PURGE_DELAY` 的显式设置）；
+  `release_idle_worker_memory` 会同时整理主线程、rayon 线程和任务线程池各工作线程的
+  mimalloc 堆，其中任务线程池通过每个 worker 的私有队列广播，保证每个线程都被覆盖。
+- 后台任务（工程加载、库用法计划、反编译桩、索引预热、源码下载等）处理用户可见
+  文案时沿用发起该工作的客户端语言；按体缓存的诊断结果把 `Lang` 纳入缓存键，避免
+  不同 locale 的客户端读到另一种语言的诊断文案。
+- macOS（Apple Silicon）上 4 个本地工程依次打开，统计所有 java-analyzer 进程
+  （daemon、各代理与单进程模式进程）的 RSS 之和，每项两轮，单位 MB：
+
+  | 方式 | 索引后空闲 | 打开文件并取诊断后 |
+  |---|---:|---:|
+  | 每个项目一个进程 | 825 / 812 | 849 / 838 |
+  | `--shared` | 655 / 641 | 662 / 647 |
+  | 一个进程给全部根 | 443 / 435 | 458 / 448 |
+
+  `--shared` 的窗口从启动到可用（逐个加入）为 0.6 / 2.7 / 3.0 / 6.9 秒（第一轮，
+  累计），代理进程合计约 10 MB。优化前同机同项目的空闲值为：每项目一个进程
+  847 / 873、`--shared` 711 / 719、一个进程给全部根 441 / 456。`--shared` 相比
+  优化前下降约 8%–11%，相比一次给出全部根仍有约 50% 的差距：验证表明旧工程数据在重载完成后确实已经释放，
+  差距主要来自逐步加入根时反复整体重载带来的分配峰值与 allocator 未及时归还的空闲页
+  （与 audichuang 在 #691 的结论一致），没有通过“只导入新增根”进一步缩小。
+
 ## 已知限制
 - 仅 Unix/macOS（依赖 Unix socket、`flock`、`setsid`/`fork`）；Windows 上仅回退
   普通 stdio 并打日志，未实现原生传输。
@@ -66,9 +91,12 @@ stdio 模式，不会直接报错退出。
   `JAVA_ANALYZER_IDLE_TIMEOUT_MS` 调整）。
 - daemon 按用户全局 socket 共享，同一用户下不同项目/工作区的 `--shared` 窗口会
   连到同一个 daemon（测试可用 `JAVA_ANALYZER_SOCKET` 隔离）。
+- 已知的会话隔离边界：窗口断开后，它编辑过但未保存的文件文本仍留在共享 VFS 中；
+  不同窗口里相同坐标的模块在链接时未按客户端/版本隔离（`link_modules_by_coordinates`）。
+  这两项是现有共享分析引擎的架构限制，本 PR 未改动。
 
 ## 验证
-- `cargo test -p java-analyzer --bin java-analyzer`：161 passed。
+- `cargo test -p java-analyzer --bin java-analyzer`：162 passed。
   覆盖：
   - 两个客户端共用一个 daemon、共享工作区，响应路由回对应客户端；
   - 一个客户端 `shutdown`/`exit` 不影响其他窗口、单客户端 shutdown 拒绝后续请求；
@@ -80,13 +108,16 @@ stdio 模式，不会直接报错退出。
   - `didChangeWorkspaceFolders` 按根卸载/共享根保留、最后一个窗口关闭卸载其文件；
   - 非引擎客户端断开移除根后的重载使用引擎配置、未初始化窗口不阻塞引擎交接；
   - thread-local 语言与按语言分键的诊断缓存回归；
+  - 后台（rayon/任务线程池）生成反编译桩沿用请求客户端语言、同一数据库切换语言时
+    按体诊断分别产出中英文文案；
   - 原有单客户端 stdio 模式回归。
 - `cargo test -p java-analyzer --test detached_daemon`：1 passed（Unix 真实进程）。
   覆盖：第一个 `--shared` 窗口拉起独立 `--daemon`、daemon 脱离窗口进程组、对窗口
   进程组发 `SIGKILL` 后 daemon 仍存活并服务新窗口、最后一个客户端断开后空闲超时
   退出并删除 socket。
 - `cargo test -p base-db`（7 passed）与 `cargo test -p ide-diagnostics`
-  （464 passed）；`cargo check --workspace --all-targets` 通过。
+  （465 passed）；`cargo test -p java-analyzer --test per_root_jdk`（20 passed）；
+  `cargo check --workspace --all-targets` 通过。
 
 ## 回滚
 去掉窗口启动参数中的 `--shared` 即回到每窗口独立 stdio 进程模式；升级安装时按部署

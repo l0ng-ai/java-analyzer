@@ -460,19 +460,23 @@ pub(crate) fn server_capabilities(config: &Config) -> anyhow::Result<serde_json:
     Ok(value)
 }
 
-/// 让 rayon 的每个工作线程整理一次自己的 mimalloc 堆，尽量把空闲页还给系统。
+/// 让当前线程、rayon 工作线程和普通线程池的工作线程各整理一次自己的 mimalloc 堆，
+/// 尽量把空闲页还给系统。
 ///
 /// 导入时类路径和源码由 rayon 线程并行读取，之后这些线程可能长时间闲着。它们堆里的空闲页和
 /// 别的线程释放回来的块，有一部分要等线程自己再分配时才会回收，在那之前一直算在常驻内存里，
 /// 重新导入之后还会更多。异步执行，不等各线程做完。
-pub(crate) fn release_idle_worker_memory() {
+pub(crate) fn release_idle_worker_memory(pool: &crate::task_pool::TaskPool) {
     extern "C" {
         fn mi_collect(force: bool);
     }
+    // 当前（主）线程也可能释放了旧结果，它自己的堆也要整理。
+    unsafe { mi_collect(true) };
     rayon::spawn_broadcast(|_| unsafe { mi_collect(true) });
+    pool.broadcast(|| Box::new(|| unsafe { mi_collect(true) }));
 }
 
-fn run_server() -> anyhow::Result<()> {
+fn configure_mimalloc_purge_delay() {
     // 索引后工作线程可能直接空闲，等不到下一次分配触发延迟回收。
     // 缩短 mimalloc 的回收延迟，保留 MIMALLOC_PURGE_DELAY 的显式设置。
     extern "C" {
@@ -480,6 +484,10 @@ fn run_server() -> anyhow::Result<()> {
     }
     const PURGE_DELAY: std::ffi::c_int = 15; // mi_option_purge_delay，单位毫秒
     unsafe { mi_option_set_default(PURGE_DELAY, 1) };
+}
+
+fn run_server() -> anyhow::Result<()> {
+    configure_mimalloc_purge_delay();
 
     let (connection, io_threads) = Connection::stdio();
     serve(connection)?;
@@ -552,6 +560,7 @@ fn run_daemon_process() -> anyhow::Result<()> {
 /// 独立 daemon：不占用任何窗口的 stdio，所有窗口都通过平台 IPC 接入。
 #[cfg(unix)]
 fn run_daemon(listener: Box<dyn platform::Listener>) -> anyhow::Result<()> {
+    configure_mimalloc_purge_delay();
     let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
     let clients: transport::ClientMap = Default::default();
     transport::spawn_accept(listener, inbound_tx, clients.clone());

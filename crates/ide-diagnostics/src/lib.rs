@@ -2570,7 +2570,7 @@ fn body_groups(view: &View<'_>, syntax_ok: bool, groups: &mut Groups) {
                 continue;
             }
             db.unwind_if_revision_cancelled();
-            match query(db, ws, body) {
+            match query(db, ws, body, base_db::lang()) {
                 BodyChecks::Empty => cached.push((body, node)),
                 BodyChecks::Found(found) => {
                     groups.extend_shifted(&found, hir::body_member(&node).text_range().start());
@@ -2588,7 +2588,7 @@ fn body_groups(view: &View<'_>, syntax_ok: bool, groups: &mut Groups) {
     }
 }
 
-type BodyQuery = fn(&dyn Db, base_db::Workspace, BodyId) -> BodyChecks;
+type BodyQuery = fn(&dyn Db, base_db::Workspace, BodyId, base_db::Lang) -> BodyChecks;
 
 /// 一个体单独检查的结果。大多数体没有诊断，不占额外的内存。
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2611,13 +2611,23 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
 /// 都不会让它重新执行。
 #[salsa::tracked]
-fn body_basic(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> BodyChecks {
+fn body_basic(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    body: BodyId,
+    _lang: base_db::Lang,
+) -> BodyChecks {
     in_body_tree(db, body, basic_groups)
 }
 
 /// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
 #[salsa::tracked]
-fn body_full(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> BodyChecks {
+fn body_full(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    body: BodyId,
+    _lang: base_db::Lang,
+) -> BodyChecks {
     in_body_tree(db, body, full_groups)
 }
 
@@ -2690,6 +2700,35 @@ mod tests {
             whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
         );
         diags.into_iter().map(|d| (d.code, d.message)).collect()
+    }
+
+    /// 界面语言切换后，按体缓存的诊断不能复用另一种语言的文案（两种语言各算一次）。
+    #[test]
+    fn body_diagnostics_cache_is_keyed_by_language() {
+        let text = r#"
+class Main {
+    void m() {
+        final int[] a = new int[1];
+        a.length = 1;
+    }
+}
+"#;
+        let previous = base_db::lang();
+        base_db::set_lang(base_db::Lang::Zh);
+        let zh: Vec<String> = check_messages(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, message)| message)
+            .collect();
+        base_db::set_lang(base_db::Lang::En);
+        let en: Vec<String> = check_messages(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, message)| message)
+            .collect();
+        base_db::set_lang(previous);
+        assert_eq!(zh, ["不能给 final 变量 `length` 赋值"]);
+        assert_eq!(en, ["Cannot assign a value to final variable `length`"]);
     }
 
     /// 和 `check` 一样，但返回诊断的文案，用来钉住双语提示。

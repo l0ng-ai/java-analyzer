@@ -1289,8 +1289,11 @@ impl GlobalState {
                     .filter(|params| params.scope == lsp_ext::UsagesScope::All)
             {
                 let snap = self.snapshot();
+                let lang = snap.lang;
                 let tx = self.task_tx.clone();
                 self.pool.spawn(Tier::Background, move || {
+                    // 后台任务不在消息处理线程上：带上发起请求的客户端语言
+                    base_db::set_lang(lang);
                     let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         library_usages::plan(&snap, &params)
                     }));
@@ -1575,10 +1578,12 @@ impl GlobalState {
             // 再用指纹判断类的内容是否真的变了；没变就不重建类路径、不刷新诊断。
             // 目录容器要读并解析每个 class 文件，放到后台做，主循环才能继续处理编辑和取消。
             let client = self.current_client.unwrap_or(ClientId(0));
+            let lang = base_db::lang();
             let tx = self.task_tx.clone();
             // 加库不改变模块，各模块用的 JDK 也就不变
             let plan = self.class_path.plan().clone();
             self.pool.spawn(Tier::Background, move || {
+                base_db::set_lang(lang);
                 let class_path = Arc::new(project_model::build_class_paths(&graph, &plan));
                 let managed = library_snapshot::managed_library_ids(&graph, &snapshot);
                 let fingerprint = class_path.fingerprint_of(&managed);
@@ -2413,10 +2418,12 @@ impl GlobalState {
             .cloned()
             .unwrap_or_else(|| PathBuf::from("."));
         let tx = self.task_tx.clone();
+        let lang = base_db::lang();
         self.downloading_sources = true;
         let spawned = std::thread::Builder::new()
             .name("download-sources".to_owned())
             .spawn(move || {
+                base_db::set_lang(lang);
                 let sources = project_model::download_sources(&jar, &root);
                 let _ = tx.send(Task::SourcesDownloaded { jar, sources });
             });
@@ -2535,10 +2542,11 @@ impl GlobalState {
         self.build_files = project.build_files;
         self.libraries.clear();
 
-        // 有根被关闭：清掉那些根下的文件和已算好的分析数据，再重建分析库，
-        // 让旧工程的语法树、类型和索引真正释放（只换 project 不会释放 salsa 里已经算过的数据）。
+        // 根变化（关闭或新增）都要清掉对应的旧文件和已算好的分析数据，再重建分析库。
+        // 每次重新导入都从新的 AnalysisHost 开始：只换 project 不会释放 salsa 里已经算过的
+        // 数据和各线程堆里被取代的旧页，逐步加入根时会越积越多。
         let removed_roots = std::mem::take(&mut self.unload_roots);
-        let reset = !removed_roots.is_empty();
+        let reset = true;
         if reset {
             let pruned: Vec<(FileId, PathBuf)> = {
                 let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
@@ -2703,8 +2711,8 @@ impl GlobalState {
     fn release_replaced_results(&mut self) {
         self.release_replaced_at = None;
         if self.host.release_replaced_results() {
-            // 旧结果在这个线程上释放，空出来的页大多属于当初分配它们的 rayon 线程
-            crate::release_idle_worker_memory();
+            // 旧结果在这个线程上释放，空出来的页大多属于当初分配它们的 rayon/任务线程
+            crate::release_idle_worker_memory(&self.pool);
         } else {
             self.release_replaced_at = Some(Instant::now() + RELEASE_REPLACED_RETRY);
         }
@@ -2718,8 +2726,10 @@ impl GlobalState {
         self.priming = true;
         self.begin_progress(INDEX_TOKEN, base_db::trs!("建立索引", "Indexing"));
         let analysis = self.host.analysis();
+        let lang = base_db::lang();
         let tx = self.task_tx.clone();
         self.pool.spawn(Tier::Background, move || {
+            base_db::set_lang(lang);
             let start = Instant::now();
             let task = match analysis.prime_caches() {
                 Ok((files, symbols)) => Task::Primed {
@@ -2806,7 +2816,7 @@ impl GlobalState {
                 millis,
             } => {
                 self.priming = false;
-                crate::release_idle_worker_memory();
+                crate::release_idle_worker_memory(&self.pool);
                 self.release_replaced_results();
                 tracing::info!("索引完成: {files} 个文件, {symbols} 个符号, {millis} ms");
                 self.end_progress(

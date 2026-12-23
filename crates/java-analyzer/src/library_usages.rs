@@ -128,12 +128,19 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
         .map(|chunk| (chunk.to_vec(), snap.analysis.clone()))
         .collect();
     let libraries = snap.libraries.clone();
+    let lang = snap.lang;
     let materialized: Vec<anyhow::Result<Option<PathBuf>>> = chunks
         .into_par_iter()
         .flat_map_iter(|(chunk, analysis)| {
             let libraries = libraries.clone();
             chunk.into_iter().map(move |(name, container)| {
-                libraries.materialize(&analysis, &name, Some(container), decompile)
+                // 反编译的桩文件头等文案走 base_db::tr!，rayon worker 上要带上发起窗口的语言
+                let previous = base_db::lang();
+                base_db::set_lang(lang);
+                let result =
+                    libraries.materialize(&analysis, &name, Some(container), decompile);
+                base_db::set_lang(previous);
+                result
             })
         })
         .collect();
