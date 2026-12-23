@@ -282,7 +282,7 @@ pub enum InferDiagnosticKind {
     /// 没有一个重载能接受这组实参
     ArgumentMismatch {
         name: Name,
-        args: String,
+        args: base_db::LocalizedText,
     },
     /// 运算符不能用在这样的操作数上
     BadOperand {
@@ -300,9 +300,9 @@ pub enum InferDiagnosticKind {
         first: String,
         second: String,
     },
-    /// 方法引用的写法和被引用的方法对不上（静态与实例的查找、类型实参），`reason` 已经翻译好
+    /// 方法引用的写法和被引用的方法对不上（静态与实例的查找、类型实参），`reason` 带中英文两份
     InvalidMethodRef {
-        reason: String,
+        reason: base_db::LocalizedText,
     },
     /// 两条按需静态导入带进了不同的同名成员（JLS §6.5.5.1）
     AmbiguousImport {
@@ -355,10 +355,10 @@ pub enum InferDiagnosticKind {
     NotAnArray {
         ty: String,
     },
-    /// `var` 声明推不出类型（`var x;`、`var x = null;`）。`reason` 已经本地化
+    /// `var` 声明推不出类型（`var x;`、`var x = null;`）。`reason` 带中英文两份
     CannotInferVar {
         name: Name,
-        reason: String,
+        reason: base_db::LocalizedText,
     },
     /// 增强 for 遍历的值既不是数组也不是 `Iterable`
     NotIterable {
@@ -2331,7 +2331,7 @@ impl<'a> InferCtx<'a> {
                                 name.syntax().text_range(),
                                 InferDiagnosticKind::CannotInferVar {
                                     name: name.text(),
-                                    reason: base_db::tr!(
+                                    reason: base_db::tr_both!(
                                         "初始值是 void",
                                         "variable initializer is 'void'"
                                     ),
@@ -2366,32 +2366,32 @@ impl<'a> InferCtx<'a> {
         };
         let init = declarator.initializer();
         let reason = if n_declarators > 1 {
-            base_db::tr!(
+            base_db::tr_both!(
                 "`var` 不能用在声明多个变量的语句里",
                 "'var' is not allowed in a compound declaration"
             )
         } else if declarator.extra_dims() > 0 {
-            base_db::tr!(
+            base_db::tr_both!(
                 "`var` 声明的变量不能带数组维度",
                 "'var' is not allowed as an element type of an array"
             )
         } else {
             match &init {
-                None => base_db::tr!("没有初始值", "variable has no initializer"),
+                None => base_db::tr_both!("没有初始值", "variable has no initializer"),
                 Some(ast::Expr::Literal(lit))
                     if lit.kind() == Some(syntax::SyntaxKind::NULL_KW) =>
                 {
-                    base_db::tr!("初始值是 null", "variable initializer is 'null'")
+                    base_db::tr_both!("初始值是 null", "variable initializer is 'null'")
                 }
-                Some(ast::Expr::ArrayInitializer(_)) => base_db::tr!(
+                Some(ast::Expr::ArrayInitializer(_)) => base_db::tr_both!(
                     "数组初始化器需要明确的目标类型",
                     "array initializer needs an explicit target type"
                 ),
-                Some(ast::Expr::LambdaExpr(_)) => base_db::tr!(
+                Some(ast::Expr::LambdaExpr(_)) => base_db::tr_both!(
                     "lambda 表达式需要明确的目标类型",
                     "lambda expression needs an explicit target type"
                 ),
-                Some(ast::Expr::MethodRef(_)) => base_db::tr!(
+                Some(ast::Expr::MethodRef(_)) => base_db::tr_both!(
                     "方法引用需要明确的目标类型",
                     "method reference needs an explicit target type"
                 ),
@@ -2499,7 +2499,7 @@ impl<'a> InferCtx<'a> {
                                         name.syntax().text_range(),
                                         InferDiagnosticKind::CannotInferVar {
                                             name: name.text(),
-                                            reason: base_db::tr!(
+                                            reason: base_db::tr_both!(
                                                 "`var` 声明的变量不能带数组维度",
                                                 "'var' is not allowed as an element type of an array"
                                             ),

@@ -350,6 +350,40 @@ macro_rules! tr {
     };
 }
 
+/// 同一条文案的中文和英文两份，供不能依赖当前线程语言的缓存结果使用。
+/// 构造时两种语言都准备好，展示时再按界面语言取用。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LocalizedText {
+    zh: String,
+    en: String,
+}
+
+impl LocalizedText {
+    pub fn new(zh: impl Into<String>, en: impl Into<String>) -> Self {
+        Self {
+            zh: zh.into(),
+            en: en.into(),
+        }
+    }
+
+    /// 按当前线程的界面语言取文案。
+    pub fn localize(&self) -> &str {
+        match lang() {
+            Lang::Zh => &self.zh,
+            Lang::En => &self.en,
+        }
+    }
+}
+
+/// 同时生成中英文两份文案，返回 [`LocalizedText`]。用于会随查询结果缓存、之后在别的
+/// 界面语言下复用的文本，不能在这里读取当前线程语言。
+#[macro_export]
+macro_rules! tr_both {
+    ($zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        $crate::LocalizedText::new(format!($zh $(, $arg)*), format!($en $(, $arg)*))
+    };
+}
+
 /// 不带参数的文案，结果是 `&'static str`。
 #[macro_export]
 macro_rules! trs {

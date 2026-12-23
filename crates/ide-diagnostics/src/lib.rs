@@ -675,13 +675,16 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
-                InferDiagnosticKind::ArgumentMismatch { name, args } => (
-                    base_db::tr!(
-                        "`{name}` 没有可以接受实参 ({args}) 的重载",
-                        "No overload of `{name}` accepts the arguments ({args})"
-                    ),
-                    DiagnosticCode::ArgumentMismatch,
-                ),
+                InferDiagnosticKind::ArgumentMismatch { name, args } => {
+                    let args = args.localize();
+                    (
+                        base_db::tr!(
+                            "`{name}` 没有可以接受实参 ({args}) 的重载",
+                            "No overload of `{name}` accepts the arguments ({args})"
+                        ),
+                        DiagnosticCode::ArgumentMismatch,
+                    )
+                }
                 InferDiagnosticKind::BadOperand { op, operands } => (
                     base_db::tr!(
                         "运算符 `{op}` 不能用于 {operands}",
@@ -707,10 +710,16 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::AmbiguousCall,
                 ),
-                InferDiagnosticKind::InvalidMethodRef { reason } => (
-                    base_db::tr!("方法引用不合法：{reason}", "Invalid method reference: {reason}"),
-                    DiagnosticCode::TypeMismatch,
-                ),
+                InferDiagnosticKind::InvalidMethodRef { reason } => {
+                    let reason = reason.localize();
+                    (
+                        base_db::tr!(
+                            "方法引用不合法：{reason}",
+                            "Invalid method reference: {reason}"
+                        ),
+                        DiagnosticCode::TypeMismatch,
+                    )
+                }
                 InferDiagnosticKind::AmbiguousImport { name } => (
                     base_db::tr!(
                         "引用 {name} 有歧义",
@@ -814,13 +823,16 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
-                InferDiagnosticKind::CannotInferVar { name, reason } => (
-                    base_db::tr!(
-                        "无法推断局部变量 `{name}` 的类型：{reason}",
-                        "Cannot infer type for local variable `{name}`: {reason}"
-                    ),
-                    DiagnosticCode::TypeMismatch,
-                ),
+                InferDiagnosticKind::CannotInferVar { name, reason } => {
+                    let reason = reason.localize();
+                    (
+                        base_db::tr!(
+                            "无法推断局部变量 `{name}` 的类型：{reason}",
+                            "Cannot infer type for local variable `{name}`: {reason}"
+                        ),
+                        DiagnosticCode::TypeMismatch,
+                    )
+                }
                 InferDiagnosticKind::IntegerLiteralOutOfRange => (
                     base_db::trs!("整数太大", "Integer number too large").to_owned(),
                     DiagnosticCode::IntegerLiteralOutOfRange,
@@ -2177,23 +2189,26 @@ fn compact_source_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagn
 /// （推送、拉取、整个工程的诊断、代码操作里的压制和修复）只算一次。
 pub fn diagnostics(db: &dyn Db, file: SourceFile, config: &DiagnosticsConfig) -> Vec<Diagnostic> {
     if *config == DiagnosticsConfig::default() {
-        return default_diagnostics(db, file, diagnostics_lang_key(base_db::lang()))
+        return default_diagnostics(db, file, base_db::lang())
             .as_ref()
             .clone();
     }
     compute_diagnostics(db, file, config, Split::Bodies)
 }
 
-fn diagnostics_lang_key(lang: base_db::Lang) -> u8 {
-    match lang {
-        base_db::Lang::Zh => 0,
-        base_db::Lang::En => 1,
-    }
+/// 在指定界面语言下运行检查，结束后恢复线程原来的语言。缓存键带语言，但查询体里
+/// 读线程语言的地方（推断错误、体上的文案）必须按缓存键的语言执行。
+fn with_lang<T>(lang: base_db::Lang, f: impl FnOnce() -> T) -> T {
+    let previous = base_db::lang();
+    base_db::set_lang(lang);
+    let result = f();
+    base_db::set_lang(previous);
+    result
 }
 
 /// 默认配置下的诊断（缓存）。
 pub fn cached_diagnostics(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<Diagnostic>> {
-    default_diagnostics(db, file, diagnostics_lang_key(base_db::lang()))
+    default_diagnostics(db, file, base_db::lang())
 }
 
 /// 整个文件一起检查（不按体缓存）得到的诊断。和 [`diagnostics`] 的结果应当完全相同，
@@ -2213,14 +2228,16 @@ pub fn whole_file_diagnostics(
 fn default_diagnostics(
     db: &dyn Db,
     file: SourceFile,
-    _lang: u8,
+    lang: base_db::Lang,
 ) -> std::sync::Arc<Vec<Diagnostic>> {
-    std::sync::Arc::new(compute_diagnostics(
-        db,
-        file,
-        &DiagnosticsConfig::default(),
-        Split::Bodies,
-    ))
+    with_lang(lang, || {
+        std::sync::Arc::new(compute_diagnostics(
+            db,
+            file,
+            &DiagnosticsConfig::default(),
+            Split::Bodies,
+        ))
+    })
 }
 
 fn compute_diagnostics(
@@ -2615,9 +2632,9 @@ fn body_basic(
     db: &dyn Db,
     _ws: base_db::Workspace,
     body: BodyId,
-    _lang: base_db::Lang,
+    lang: base_db::Lang,
 ) -> BodyChecks {
-    in_body_tree(db, body, basic_groups)
+    with_lang(lang, || in_body_tree(db, body, basic_groups))
 }
 
 /// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
@@ -2626,9 +2643,9 @@ fn body_full(
     db: &dyn Db,
     _ws: base_db::Workspace,
     body: BodyId,
-    _lang: base_db::Lang,
+    lang: base_db::Lang,
 ) -> BodyChecks {
-    in_body_tree(db, body, full_groups)
+    with_lang(lang, || in_body_tree(db, body, full_groups))
 }
 
 fn in_body_tree(db: &dyn Db, body: BodyId, check: fn(&View<'_>, &mut Groups)) -> BodyChecks {
@@ -2729,6 +2746,38 @@ class Main {
         base_db::set_lang(previous);
         assert_eq!(zh, ["不能给 final 变量 `length` 赋值"]);
         assert_eq!(en, ["Cannot assign a value to final variable `length`"]);
+    }
+
+    /// 推断错误的 reason 会和体一起进 salsa 缓存；换界面语言后不能复用另一种语言的
+    /// reason。先在中文下算、再在英文下算，英文诊断里不能出现中文。
+    #[test]
+    fn inference_reason_is_cached_in_both_languages() {
+        let text = r#"
+class Main {
+    void m() {
+        var x = null;
+    }
+}
+"#;
+        let previous = base_db::lang();
+        base_db::set_lang(base_db::Lang::Zh);
+        let zh: Vec<String> = check_messages(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, message)| message)
+            .collect();
+        base_db::set_lang(base_db::Lang::En);
+        let en: Vec<String> = check_messages(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, message)| message)
+            .collect();
+        base_db::set_lang(previous);
+        assert_eq!(zh, ["无法推断局部变量 `x` 的类型：初始值是 null"]);
+        assert_eq!(
+            en,
+            ["Cannot infer type for local variable `x`: variable initializer is 'null'"]
+        );
     }
 
     /// 和 `check` 一样，但返回诊断的文案，用来钉住双语提示。

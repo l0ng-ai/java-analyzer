@@ -3963,20 +3963,23 @@ impl InferCtx<'_> {
                         explicit_type_args,
                     )
                 {
-                    let shown: Vec<String> = args
-                        .iter()
-                        .map(|arg| match arg {
-                            Arg::Ty(ty) => ty.display(db),
-                            Arg::Lambda { .. } => "lambda".to_owned(),
-                            Arg::MethodRef { .. } => {
-                                base_db::tr!("方法引用", "method reference")
-                            }
-                        })
-                        .collect();
+                    let shown = |method_ref: &str| -> String {
+                        args.iter()
+                            .map(|arg| match arg {
+                                Arg::Ty(ty) => ty.display(db),
+                                Arg::Lambda { .. } => "lambda".to_owned(),
+                                Arg::MethodRef { .. } => method_ref.to_owned(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
                     let range = key.unwrap_or_else(|| arg_list.syntax().text_range());
                     let kind = InferDiagnosticKind::ArgumentMismatch {
                         name,
-                        args: shown.join(", "),
+                        args: base_db::LocalizedText::new(
+                            shown("方法引用"),
+                            shown("method reference"),
+                        ),
                     };
                     if !construction {
                         self.diagnostic(range, kind);
@@ -7737,7 +7740,7 @@ impl InferCtx<'_> {
                 self.diagnostic(
                     range,
                     InferDiagnosticKind::InvalidMethodRef {
-                        reason: base_db::tr!(
+                        reason: base_db::tr_both!(
                             "原始类型的构造器引用不能写构造器的类型实参",
                             "explicit type arguments on a constructor reference to a raw type"
                         ),
@@ -7762,12 +7765,12 @@ impl InferCtx<'_> {
         let all_static = statics.iter().all(|s| *s);
         let all_instance = statics.iter().all(|s| !*s);
         let reason = if !is_type && all_static {
-            Some(base_db::tr!(
+            Some(base_db::tr_both!(
                 "静态方法 `{name}` 不能通过实例引用",
                 "static method '{name}' referenced through an instance"
             ))
         } else if is_type && all_static && written_args {
-            Some(base_db::tr!(
+            Some(base_db::tr_both!(
                 "静态方法 `{name}` 不能通过参数化类型引用",
                 "static method '{name}' referenced through a parameterized type"
             ))
@@ -7790,18 +7793,18 @@ impl InferCtx<'_> {
                 })
             };
             if all_static && !takes(n) {
-                Some(base_db::tr!(
+                Some(base_db::tr_both!(
                     "静态方法 `{name}` 不接受 {n} 个参数",
                     "static method '{name}' does not take {n} argument(s)"
                 ))
             } else if all_instance && n == 0 {
-                Some(base_db::tr!(
+                Some(base_db::tr_both!(
                     "实例方法 `{name}` 需要一个接收者",
                     "instance method '{name}' needs a receiver"
                 ))
             } else if all_instance && !takes(n - 1) {
                 let m = n - 1;
-                Some(base_db::tr!(
+                Some(base_db::tr_both!(
                     "实例方法 `{name}` 不接受 {m} 个参数（第一个参数是接收者）",
                     "instance method '{name}' does not take {m} argument(s) (the first one is the receiver)"
                 ))
@@ -7943,7 +7946,7 @@ impl InferCtx<'_> {
                             self.diagnostic(
                                 range,
                                 InferDiagnosticKind::InvalidMethodRef {
-                                    reason: base_db::tr!(
+                                    reason: base_db::tr_both!(
                                         "数组构造器引用需要一个 `int` 参数",
                                         "array constructor reference needs one int argument"
                                     ),
@@ -7953,7 +7956,7 @@ impl InferCtx<'_> {
                             self.diagnostic(
                                 range,
                                 InferDiagnosticKind::InvalidMethodRef {
-                                    reason: base_db::tr!(
+                                    reason: base_db::tr_both!(
                                         "数组构造器引用的结果类型不匹配",
                                         "bad return type in array constructor reference"
                                     ),
@@ -7977,7 +7980,7 @@ impl InferCtx<'_> {
                     self.diagnostic(
                         range,
                         InferDiagnosticKind::InvalidMethodRef {
-                            reason: base_db::tr!(
+                            reason: base_db::tr_both!(
                                 "`{name}` 是抽象类型，不能实例化",
                                 "'{name}' is abstract; cannot be instantiated"
                             ),
@@ -8004,7 +8007,7 @@ impl InferCtx<'_> {
                         self.diagnostic(
                             range,
                             InferDiagnosticKind::InvalidMethodRef {
-                                reason: base_db::tr!(
+                                reason: base_db::tr_both!(
                                     "构造 `{name}` 需要外层实例",
                                     "an enclosing instance that contains '{name}' is required"
                                 ),
@@ -8062,7 +8065,7 @@ impl InferCtx<'_> {
                         self.diagnostic(
                             range,
                             InferDiagnosticKind::InvalidMethodRef {
-                                reason: base_db::tr!(
+                                reason: base_db::tr_both!(
                                     "构造器的形参和函数类型的形参对不上",
                                     "constructor parameters do not match the functional interface"
                                 ),
@@ -8305,7 +8308,7 @@ impl InferCtx<'_> {
                     self.diagnostic(
                         method_ref.syntax().text_range(),
                         InferDiagnosticKind::InvalidMethodRef {
-                            reason: base_db::tr!(
+                            reason: base_db::tr_both!(
                                 "被引用的方法对函数类型的形参不适用",
                                 "the referenced method is not applicable to the functional interface parameters"
                             ),

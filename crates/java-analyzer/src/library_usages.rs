@@ -137,8 +137,7 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
                 // 反编译的桩文件头等文案走 base_db::tr!，rayon worker 上要带上发起窗口的语言
                 let previous = base_db::lang();
                 base_db::set_lang(lang);
-                let result =
-                    libraries.materialize(&analysis, &name, Some(container), decompile);
+                let result = libraries.materialize(&analysis, &name, Some(container), decompile);
                 base_db::set_lang(previous);
                 result
             })
