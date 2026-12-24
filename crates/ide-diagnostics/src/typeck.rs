@@ -1650,6 +1650,9 @@ fn static_context(
         if flags.is_static() || (what == base_db::trs!("字段", "field") && owner.is_interface()) {
             continue;
         }
+        if may_be_enum_label(result, &name) {
+            continue;
+        }
         if instance_available(db, sema, file, &name, declaring, false) != Some(false) {
             continue;
         }
@@ -2621,6 +2624,20 @@ fn selector_type_unknown(result: &InferenceResult, block: &SyntaxNode) -> bool {
         .and_then(|switch| switch.children().find_map(ast::Expr::cast))
         .and_then(|selector| result.type_of(selector.syntax().text_range()))
         .is_some_and(Ty::is_unknown)
+}
+
+/// 名字单独作 `case` 标签，选择器的类型又不知道：可能是枚举常量，不是解析到的同名字段。
+fn may_be_enum_label(result: &InferenceResult, name: &SyntaxNode) -> bool {
+    name.parent()
+        .filter(|expr| expr.kind() == SyntaxKind::NAME_EXPR)
+        .and_then(|expr| expr.parent())
+        .filter(|label| label.kind() == SyntaxKind::SWITCH_LABEL)
+        .and_then(|label| {
+            label
+                .ancestors()
+                .find(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
+        })
+        .is_some_and(|block| selector_type_unknown(result, &block))
 }
 
 /// switch 选择器的类型是否不可信，见调用处。只看确定会误导的两种形状。
@@ -7659,7 +7676,10 @@ fn check_prologue_member(
             let Some(flags) = field_flags(db, *field) else {
                 return;
             };
-            if flags.is_static() || !owns_instance(db, platform, class, field.class) {
+            if flags.is_static()
+                || !owns_instance(db, platform, class, field.class)
+                || may_be_enum_label(result, name)
+            {
                 return;
             }
             let Some(data) = class_data(db, field.class) else {
