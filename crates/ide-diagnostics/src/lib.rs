@@ -645,6 +645,33 @@ fn unresolved_field(name: &str, receiver: &str) -> (String, DiagnosticCode) {
     )
 }
 
+/// 解析不了的 `name` 是 `X.y`、`X.class`、`X::m` 里的 `X`，由 import 指向 [`hir::class_in_replaced_jar`]。
+fn names_class_in_replaced_jar(view: &View<'_>, name: &str, range: TextRange) -> bool {
+    let imported = hir::file_scope(view.db, view.file)
+        .imports()
+        .iter()
+        .any(|import| {
+            !import.is_static
+                && !import.is_on_demand
+                && import.segments.last().is_some_and(|last| last == name)
+                && hir::class_in_replaced_jar(view.db, view.file, &import.segments)
+        });
+    if !imported {
+        return false;
+    }
+    let first = view.root.token_at_offset(range.end()).right_biased();
+    let mut next = std::iter::successors(first, |token| token.next_token())
+        .map(|token| token.kind())
+        .filter(|kind| !kind.is_trivia());
+    match next.next() {
+        Some(SyntaxKind::COLON_COLON) => true,
+        Some(SyntaxKind::DOT) => {
+            matches!(next.next(), Some(SyntaxKind::IDENT | SyntaxKind::CLASS_KW))
+        }
+        _ => false,
+    }
+}
+
 /// 推断时发现的错误。写了一半的语句里的错误由调用方去掉（要看整个文件的语法错误）。
 fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for body in &view.bodies {
@@ -652,6 +679,11 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let result = body.result(view);
         for diag in result.diagnostics() {
             let (message, code) = match &diag.kind {
+                InferDiagnosticKind::UnresolvedName { name }
+                    if names_class_in_replaced_jar(view, name, diag.range) =>
+                {
+                    continue
+                }
                 InferDiagnosticKind::UnresolvedName { name } => unresolved_name(name),
                 InferDiagnosticKind::UnresolvedField { name, receiver } => {
                     unresolved_field(name, receiver)
@@ -1557,6 +1589,7 @@ fn import_diagnostics(
                     .is_some()
         } else {
             hir::resolve_qualified_class_visible(db, file, &segments).is_some()
+                || hir::class_in_replaced_jar(db, file, &segments)
         };
         if !resolved && !borrowed_import(db, file, &segments, is_static, on_demand) {
             out.push(Diagnostic {
@@ -3307,6 +3340,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let count = roots
@@ -3536,6 +3570,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {

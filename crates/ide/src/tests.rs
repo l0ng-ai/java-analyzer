@@ -807,6 +807,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         dependencies,
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -1460,6 +1461,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -4285,6 +4287,7 @@ class Main {}
             dependencies,
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -4367,6 +4370,7 @@ record Pair(int a, int b) {}
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -4557,6 +4561,7 @@ class App {}
         dependencies: Vec::new(),
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -4703,6 +4708,7 @@ class Main extends spring.Holder {
             .collect(),
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -4944,6 +4950,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
             .collect(),
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -6532,6 +6539,7 @@ fn unimported_types_complete_from_the_module_library_version() {
             .collect(),
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {

@@ -135,6 +135,8 @@ pub struct LoadedProject {
     unresolved: Vec<UnresolvedDep>,
     /// 导入器报告的模块坐标（Gradle 的 `group` 和 `name`）；Maven 模块的坐标合并时从 pom 读
     coordinates: Vec<(base_db::ModuleId, String, String)>,
+    /// Maven 模块的目录 → 版本
+    versions: FxHashMap<PathBuf, String>,
     /// 没有显式配置 JDK 时工程要求的 JDK 版本（见 [`requested_jdk_version`]）；显式配置了时为 `None`
     requested_jdk: Option<u32>,
     /// 各组工作区根用的 JDK（见 [`assign_platforms`]）
@@ -386,6 +388,7 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
             dependencies,
             output_dirs,
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         });
     }
@@ -497,6 +500,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             dependencies: Vec::new(),
             output_dirs: conventional_output_dirs(root),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         libraries: Vec::new(),
@@ -624,6 +628,7 @@ fn load_root(
     let pom = root.join("pom.xml");
     let mut unresolved = Vec::new();
     let mut coordinates = Vec::new();
+    let mut versions = FxHashMap::default();
     let mut toolchain_jdk = None;
     let (kind, mut graph) = if !config.modules.is_empty() {
         (
@@ -639,6 +644,7 @@ fn load_root(
                 }
                 unresolved = import.unresolved;
                 toolchain_jdk = import.toolchain_jdk;
+                versions = import.versions;
                 let graph = ProjectGraph {
                     modules: import.modules,
                     libraries: import.libraries,
@@ -710,6 +716,7 @@ fn load_root(
         build_files,
         unresolved,
         coordinates,
+        versions,
         requested_jdk,
         platforms: PlatformPlan::default(),
     }
@@ -882,7 +889,12 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             })
             .collect();
         coordinates.extend(merged.coordinates.iter().cloned());
-        link_modules_by_coordinates(&mut merged.graph, &coordinates, &merged.unresolved);
+        link_modules_by_coordinates(
+            &mut merged.graph,
+            &coordinates,
+            &merged.unresolved,
+            &merged.versions,
+        );
         // 补进来的兄弟模块是打开的那个工程的一部分，不分组
         if !configured && opened > 1 {
             merged.platforms = assign_platforms(&merged.graph, &imports);
@@ -1096,10 +1108,13 @@ fn real_path(path: &Path) -> PathBuf {
 /// 把"依赖名为 `group:artifact:version` 的库"改成依赖坐标相同的工作区模块；
 /// 本地仓库里没有、但坐标和另一个根里的模块相同的依赖，补上对那个模块的依赖。
 /// 被链接的模块自己的依赖跟着传递过来（它的 jar 可能没装进本地仓库，传递依赖没有展开）。
+/// 工作区里的是另一个版本时（`versions`：模块目录 → 版本），换掉的 jar 记在 [`ModuleData::replaced_jars`]。
+/// 版本相同时源码才是新的，jar 里多出来的类是已经删掉的，不记。
 fn link_modules_by_coordinates(
     graph: &mut ProjectGraph,
     coordinates: &[(base_db::ModuleId, String, String)],
     unresolved: &[UnresolvedDep],
+    versions: &FxHashMap<PathBuf, String>,
 ) {
     if coordinates.is_empty() {
         return;
@@ -1117,6 +1132,20 @@ fn link_modules_by_coordinates(
                 .map(|(id, _, _)| *id)
         })
         .collect();
+    let base =
+        |version: &str| maven::snapshot_base_version(version).unwrap_or_else(|| version.to_owned());
+    let library_differs: Vec<bool> = graph
+        .libraries
+        .iter()
+        .zip(&library_module)
+        .map(|(lib, target)| {
+            target
+                .and_then(|target| versions.get(&graph.module(target).root))
+                .filter(|version| !version.is_empty() && !version.contains("${"))
+                .zip(lib.name.split(':').nth(2))
+                .is_some_and(|(own, wanted)| base(own) != base(wanted))
+        })
+        .collect();
     // `xxx-tests.jar`：依赖的是那个模块的测试代码
     let library_is_tests: Vec<bool> = graph
         .libraries
@@ -1128,6 +1157,9 @@ fn link_modules_by_coordinates(
             if let DependencyTarget::Library(lib) = dependency.target {
                 if let Some(Some(target)) = library_module.get(lib.0 as usize) {
                     if target.0 as usize != i {
+                        if library_differs[lib.0 as usize] {
+                            module.replaced_jars.push(*dependency);
+                        }
                         dependency.target = if library_is_tests[lib.0 as usize] {
                             DependencyTarget::ModuleTests(*target)
                         } else {
@@ -1192,6 +1224,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
             build_files: Vec::new(),
             unresolved: Vec::new(),
             coordinates: Vec::new(),
+            versions: FxHashMap::default(),
             requested_jdk: None,
             platforms: PlatformPlan::default(),
         };
@@ -1234,6 +1267,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
                 merged.messages.push(message);
             }
         }
+        merged.versions.extend(project.versions);
         merged.build_files.extend(project.build_files);
         merged.requested_jdk = merged.requested_jdk.max(project.requested_jdk);
     }
@@ -1459,6 +1493,7 @@ mod tests {
             }],
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let jar = |name: &str| LibraryData {
@@ -1624,6 +1659,7 @@ mod tests {
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let graph = |modules| ProjectGraph {
@@ -1716,6 +1752,7 @@ mod tests {
             dependencies,
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -1809,6 +1846,7 @@ mod tests {
             dependencies,
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -1845,7 +1883,23 @@ mod tests {
             "com.acme".to_owned(),
             "lib".to_owned(),
         )];
-        link_modules_by_coordinates(&mut graph, &coordinates, &[]);
+        // 只有确定工作区里是另一个版本时才记下换掉的 jar
+        for (version, replaced) in [
+            (None, false),
+            (Some("${revision}"), false),
+            (Some("1.0-SNAPSHOT"), false),
+            (Some("1.0-20240101.120000-3"), false),
+            (Some("1.1-SNAPSHOT"), true),
+        ] {
+            let mut graph = graph.clone();
+            let versions = version.map(|version| (PathBuf::from("/lib"), version.to_owned()));
+            let versions = versions.into_iter().collect();
+            link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions);
+            let jar = dep(DependencyTarget::Library(LibraryId(0)));
+            let expected = if replaced { vec![jar] } else { Vec::new() };
+            assert_eq!(graph.modules[1].replaced_jars, expected, "{version:?}");
+        }
+        link_modules_by_coordinates(&mut graph, &coordinates, &[], &FxHashMap::default());
         assert_eq!(
             graph.modules[1].dependencies[0].target,
             DependencyTarget::Module(base_db::ModuleId(0))

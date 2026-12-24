@@ -140,6 +140,14 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   depends on `old`, without depending on `old` itself. As for any class of `old`, it does not
   notice that a compile task has its own class path, that a resource directory holds another class
   with that name, or that a dependency belongs to another source set or is `compileOnly`.
+- **Another version of a dependency in the workspace**: a dependency on a module of another
+  workspace folder points to that module's sources, whichever version is checked out. When the
+  build uses the installed jar of another version, importing a top-level class that only this jar
+  has is not reported as unresolved, but uses of the class are not checked, and completion does not
+  offer it. Other ways to name such a class (wildcard and static imports, nested classes, qualified
+  names), code in a module with a `module-info.java`, and a dependency on a Gradle project still
+  report it as unresolved. Members that only one of the two versions has are checked against the
+  sources.
 - **Libraries**: sources are analyzed against the project's class path (JDK-internal classes left
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the

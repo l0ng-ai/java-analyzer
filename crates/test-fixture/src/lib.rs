@@ -80,6 +80,7 @@ impl Fixture {
                 dependencies: Vec::new(),
                 output_dirs: Vec::new(),
                 encoding: None,
+                replaced_jars: Vec::new(),
                 transitive_dependencies: false,
             }],
             ..ProjectGraph::default()

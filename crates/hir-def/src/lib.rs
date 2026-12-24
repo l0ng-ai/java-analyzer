@@ -67,7 +67,7 @@ pub use crate::{
         method_type_param, methods_named, ClassHeader, FieldRef, FileScope, MethodRef,
     },
     visibility::{
-        borrows_sources, is_preferred_from, is_visible_from, lookup_class_from,
-        package_visible_from,
+        borrows_sources, class_in_replaced_jar, is_preferred_from, is_visible_from,
+        lookup_class_from, package_visible_from,
     },
 };

@@ -3700,6 +3700,251 @@ fn jdk_classes_win_over_copies_in_dependency_jars() {
     client.shutdown();
 }
 
+/// 依赖的 jar 换成工作区里另一个版本的工程后，单类型 import 指向 jar 里才有的顶层类时不报；
+/// 别的写法和 javac 拒绝的写法照常报。
+#[test]
+fn imports_of_classes_only_the_replaced_jar_has() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        eprintln!("skipped: JAVA_HOME is not set");
+        return;
+    };
+    // 本地仓库的位置整个进程共用，同时运行的别的测试载入工程时会改掉它：在单独的进程里跑
+    const CHILD: &str = "JAVA_ANALYZER_TEST_REPLACED_JARS";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::imports_of_classes_only_the_replaced_jar_has",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    let dependency = |artifact: &str, version: &str, rest: &str| {
+        format!("<dependency><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>{version}</version>{rest}</dependency>")
+    };
+    let pom = |artifact: &str, version: &str, dependencies: &[String]| {
+        format!("<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>{version}</version><properties><maven.compiler.release>17</maven.compiler.release></properties><dependencies>{}</dependencies></project>", dependencies.concat())
+    };
+    // （jar 的路径，源码）：安装在本地仓库里的版本
+    let installed = [
+        ("common/1.0/common-1.0", "p/Outer", "package p; public class Outer { public class Inner {} public static class Valid {} private static class Secret {} }"),
+        ("common/1.0/common-1.0", "p/Lib", "package p; public class Lib { private static final int KEY = 1; static final int NUMBER = 2; protected static final int PROT = 3; private static void hidden() {} static void func() {} protected static void run() {} private static class Secret {} static class Local {} protected static class Protected {} }"),
+        ("common/1.0/common-1.0", "q/Base", "package q; public class Base { public static class Kid {} }"),
+        ("common/1.0/common-1.0", "q/Both", "package q; public class Both extends Base { public class Inner {} }"),
+        ("common/1.0/common-1.0", "t/Old", "package t; public class Old { public static final int N = 1; public static void run() {} public class Inner {} }"),
+        ("common/1.0/common-1.0-tests", "x/TestOnly", "package x; public class TestOnly {}"),
+        ("common/1.0/common-1.0-tests", "p/Outer", "package p; public class Outer { public static class OnlyInTests {} }"),
+        ("common/1.1/common-1.1", "y/NewerOnly", "package y; public class NewerOnly {}"),
+        ("common/1.1/common-1.1", "p/Outer", "package p; public class Outer { public static class OnlyInNewer {} }"),
+        ("same/1.0/same-1.0", "z/Deleted", "package z; public class Deleted {}"),
+        ("foo/1.0/foo-1.0", "r/Twice", "package r; public class Twice {}"),
+        ("bar/1.0/bar-1.0", "r/Twice", "package r; class Twice {}"),
+        ("named/1.0/named-1.0", "module-info", "module named { exports n; exports n.friends to java.base; }"),
+        ("named/1.0/named-1.0", "n/Open", "package n; public class Open { public static final int N = 1; }"),
+        ("named/1.0/named-1.0", "n/friends/Friend", "package n.friends; public class Friend {}"),
+    ];
+    // （文件，源码，应该报的错误）
+    let cases: &[(&str, &str, &[&str])] = &[
+        // javac 接受，不报
+        ("app/src/main/java/a/Uses.java", "package a; import t.Old; class Uses { Old f; int n = Old.N; Class<?> c = Old.class; Runnable r = Old::run; Object o() { Old.run(); return new Old(); } }", &[]),
+        ("app/src/main/java/r/SamePackage.java", "package r; import r.Twice; class SamePackage { Twice f; }", &[]),
+        ("app/src/test/java/a/InTests.java", "package a; import x.TestOnly; class InTests { TestOnly f; }", &[]),
+        ("aaa/src/main/java/k/PublicFirst.java", "package k; import r.Twice; class PublicFirst { Twice f; }", &[]),
+        // javac 接受，但这些写法不处理，照常报
+        ("app/src/main/java/a/Star.java", "package a; import t.*; class Star { Old f; }", &["Cannot resolve import `t`", "Cannot resolve type `Old`"]),
+        ("app/src/main/java/a/FullName.java", "package a; class FullName { t.Old f; Object o = t.Old.class; }", &["Cannot resolve symbol `t.Old`"]),
+        ("app/src/main/java/a/Nested.java", "package a; import p.Outer.Valid; class Nested { Valid f; }", &["Cannot resolve import `p.Outer.Valid`"]),
+        ("app/src/main/java/a/Static.java", "package a; import static t.Old.N; class Static { int n = N; }", &["Cannot resolve import `t.Old.N`"]),
+        ("app/src/main/java/a/StaticNested.java", "package a; import static p.Outer.*; class StaticNested { Valid f; }", &["Cannot resolve import `p.Outer`", "Cannot resolve type `Valid`"]),
+        // 版本相同：工作区的源码比装好的 jar 新，类已经删掉了
+        ("app/src/main/java/a/SameVersion.java", "package a; import z.Deleted; class SameVersion { Deleted f; }", &["Cannot resolve import `z.Deleted`"]),
+        // javac 拒绝
+        ("app/src/main/java/a/Value.java", "package a; import t.Old; class Value { Object f = Old; Object g() { return Old.new Inner(); } }", &["Cannot resolve symbol `Old`", "Cannot resolve symbol `Old`"]),
+        ("app/src/main/java/a/OtherProject.java", "package a; import y.NewerOnly; class OtherProject { NewerOnly f; }", &["Cannot resolve import `y.NewerOnly`"]),
+        ("app/src/main/java/a/TestScope.java", "package a; import x.TestOnly; class TestScope { TestOnly f; }", &["Cannot resolve import `x.TestOnly`"]),
+        ("unread/src/test/java/u/UnreadTest.java", "package u; import n.Open; class UnreadTest { Open f; }", &["Cannot resolve import `n.Open`"]),
+        ("twin/src/main/java/w/Twin.java", "package w; import n.Open; class Twin { Open f; }", &["Cannot resolve import `n.Open`"]),
+        ("app/src/main/java/a/Typo.java", "package a; import p.*; class Typo { Outer.Missing f; }", &["Cannot resolve type `Outer.Missing`"]),
+        ("app/src/main/java/a/Secret.java", "package a; import p.*; class Secret { Outer.Secret f; }", &["Cannot resolve type `Outer.Secret`"]),
+        ("app/src/main/java/a/OtherVersion.java", "package a; import p.Outer.OnlyInNewer; class OtherVersion { OnlyInNewer f; }", &["Cannot resolve import `p.Outer.OnlyInNewer`"]),
+        ("app/src/main/java/a/TestJar.java", "package a; import p.Outer.OnlyInTests; class TestJar { OnlyInTests f; }", &["Cannot resolve import `p.Outer.OnlyInTests`"]),
+        ("app/src/main/java/a/StaticAccess.java", "package a; import static p.Lib.KEY; import static p.Lib.NUMBER; import static p.Lib.PROT; import static p.Lib.hidden; import static p.Lib.func; import static p.Lib.run; import static p.Lib.Secret; import static p.Lib.Local; import static p.Lib.Protected; class StaticAccess {}", &["Cannot resolve import `p.Lib.KEY`", "Cannot resolve import `p.Lib.NUMBER`", "Cannot resolve import `p.Lib.PROT`", "Cannot resolve import `p.Lib.hidden`", "Cannot resolve import `p.Lib.func`", "Cannot resolve import `p.Lib.run`", "Cannot resolve import `p.Lib.Secret`", "Cannot resolve import `p.Lib.Local`", "Cannot resolve import `p.Lib.Protected`"]),
+        ("app/src/main/java/a/InnerStaticStar.java", "package a; import static q.Both.*; class InnerStaticStar { Inner f; }", &["Cannot resolve type `Inner`"]),
+        ("app/src/main/java/a/InheritedStar.java", "package a; import q.Both.*; class InheritedStar { Kid f; }", &["Cannot resolve type `Kid`"]),
+        ("app/src/main/java/a/FirstJar.java", "package a; import r.Twice; class FirstJar { Twice f; }", &["Cannot resolve import `r.Twice`"]),
+        ("app/src/main/java/a/NoInstance.java", "package a; import p.*; class NoInstance { Object f() { return Outer.new Inner(); } }", &["Cannot resolve symbol `Outer`"]),
+        ("unread/src/main/java/u/Unread.java", "package u; import n.Open; import static n.Open.N; class Unread { Open f; int n = N; }", &["Cannot resolve import `n.Open`", "Cannot resolve import `n.Open.N`"]),
+        ("reads/src/main/java/s/Unexported.java", "package s; import n.friends.Friend; class Unexported { Friend f; }", &["Cannot resolve import `n.friends.Friend`"]),
+    ];
+    let mut files: Vec<(String, String)> = vec![];
+    let common = dependency("common", "1.0", "");
+    let tests_jar = dependency(
+        "common",
+        "1.0",
+        "<classifier>tests</classifier><scope>test</scope>",
+    );
+    let foo = dependency("foo", "1.0", "");
+    let bar = dependency("bar", "1.0", "");
+    let named = dependency("named", "1.0", "");
+    for (artifact, version, dependencies) in [
+        // 先载入、依赖顺序和 app 相反
+        ("aaa", "1.0", vec![foo.clone(), bar.clone()]),
+        (
+            "app",
+            "1.0",
+            vec![common, tests_jar, bar, foo, dependency("same", "1.0", "")],
+        ),
+        ("client", "1.0", vec![dependency("common", "1.1", "")]),
+        ("unread", "1.0", vec![named.clone()]),
+        ("twin", "1.0", vec![named.clone()]),
+        ("same", "1.0", vec![]),
+        ("reads", "1.0", vec![named]),
+        ("common", "2.0", vec![]),
+        ("foo", "2.0", vec![]),
+        ("bar", "2.0", vec![]),
+        ("named", "2.0", vec![]),
+    ] {
+        files.push((
+            format!("{artifact}/java-analyzer.toml"),
+            "[maven]\nlocal_repository = \"../m2\"\n".to_owned(),
+        ));
+        files.push((
+            format!("{artifact}/pom.xml"),
+            pom(artifact, version, &dependencies),
+        ));
+        files.push((
+            format!("{artifact}/src/main/java/kept/{artifact}/Kept.java"),
+            format!("package kept.{artifact};\n\npublic class Kept {{}}\n"),
+        ));
+    }
+    for (path, text) in [
+        (
+            "common/src/main/java/p/Kept.java",
+            "package p; public class Kept {}",
+        ),
+        (
+            "common/src/main/java/q/Both.java",
+            "package q; public class Both {}",
+        ),
+        ("unread/src/main/java/module-info.java", "module unread {}"),
+        // 和 unread 声明同名的模块
+        ("twin/src/main/java/module-info.java", "module unread {}"),
+        (
+            "reads/src/main/java/module-info.java",
+            "module reads { requires named; }",
+        ),
+    ] {
+        files.push((path.to_owned(), text.to_owned()));
+    }
+    for (artifact, version) in [
+        ("common", "1.0"),
+        ("common", "1.1"),
+        ("same", "1.0"),
+        ("foo", "1.0"),
+        ("bar", "1.0"),
+        ("named", "1.0"),
+    ] {
+        files.push((
+            format!("m2/com/example/{artifact}/{version}/{artifact}-{version}.pom"),
+            pom(artifact, version, &[]),
+        ));
+    }
+    files.extend(
+        cases
+            .iter()
+            .map(|(path, text, _)| (path.to_string(), text.to_string())),
+    );
+    files.extend(
+        installed
+            .iter()
+            .map(|(jar, class, text)| (format!("build/{jar}/{class}.java"), text.to_string())),
+    );
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let project = TempProject::new(&files);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let mut jars: Vec<&str> = installed.iter().map(|(jar, ..)| *jar).collect();
+    jars.dedup();
+    for jar in jars {
+        let build = project.path(&format!("build/{jar}"));
+        let sources = installed.iter().filter(|(of, ..)| *of == jar);
+        let status = std::process::Command::new(&javac)
+            .current_dir(&build)
+            .args(["-d", "classes"])
+            .args(sources.map(|(_, class, _)| format!("{class}.java")))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut entries = vec![];
+        let mut dirs = vec![build.join("classes")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let name = path.strip_prefix(build.join("classes")).unwrap();
+                    let name = name.to_str().unwrap().replace('\\', "/");
+                    entries.push((name, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let entries: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        write_jar(
+            &project.path(&format!("m2/com/example/{jar}.jar")),
+            &entries,
+        );
+    }
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "semanticTokens": { "refreshSupport": true } },
+        }),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url(cases[0].0), cases[0].1);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let mut wrong = vec![];
+    for (path, text, expected) in cases {
+        let url = project.url(path);
+        if *path != cases[0].0 {
+            client.open(&url, text);
+        }
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        let errors: Vec<&str> = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["severity"] == 1)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        if errors != *expected {
+            wrong.push(format!("{path}: {errors:?}"));
+        }
+    }
+    client.shutdown();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn class_file_off_the_class_path_opens_the_same_stub_as_a_library_class() {
     let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\n";

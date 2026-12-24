@@ -157,6 +157,9 @@ pub struct ModuleData {
     /// 编译时开启了预览特性（`--enable-preview`）
     pub preview: bool,
     pub dependencies: Vec<Dependency>,
+    /// 构建时用的 jar，在 `dependencies` 里换成了工作区里同坐标、不同版本的模块。
+    /// 类型按那个模块的源码解析；这里只用来避免把它没有、jar 里有的类报成不存在
+    pub replaced_jars: Vec<Dependency>,
     /// 编译输出目录（`kind` 为 `Main` 或 `Test`），例如 Maven 的 `target/classes`、
     /// Gradle 的 `build/classes/java/main`。调试器拼运行时类路径时用；目录不一定已经存在
     pub output_dirs: Vec<SourceRoot>,

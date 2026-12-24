@@ -1649,6 +1649,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             dependencies,
             output_dirs,
             encoding: project.encoding.clone().filter(|e| !e.trim().is_empty()),
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         });
     }

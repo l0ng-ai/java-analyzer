@@ -45,6 +45,8 @@ pub struct MavenImport {
     pub unresolved: Vec<crate::UnresolvedDep>,
     /// maven-toolchains-plugin 要求的 JDK 版本（`<toolchains><jdk><version>`），多个模块取最高的
     pub toolchain_jdk: Option<u32>,
+    /// 模块目录 → 模块自己的版本
+    pub versions: FxHashMap<PathBuf, String>,
     facts: CombineFacts,
 }
 
@@ -1741,7 +1743,7 @@ struct Resolver {
 }
 
 /// 时间戳快照版本（`1.0-20240101.120000-3`）的基础版本 `1.0-SNAPSHOT`；别的版本返回 `None`。
-fn snapshot_base_version(version: &str) -> Option<String> {
+pub(crate) fn snapshot_base_version(version: &str) -> Option<String> {
     let (rest, build) = version.rsplit_once('-')?;
     let (base, stamp) = rest.rsplit_once('-')?;
     let (date, time) = stamp.split_once('.')?;
@@ -3932,10 +3934,12 @@ fn import_once(
                 dependencies: Vec::new(),
                 output_dirs: Vec::new(),
                 encoding: None,
+                replaced_jars: Vec::new(),
                 transitive_dependencies: false,
             });
             continue;
         };
+        import.versions.insert(eff.dir.clone(), eff.version.clone());
         let mut dependencies = Vec::new();
         let resolved = resolver.resolve_dependencies(&eff);
         let module_missing = resolver.missing_hits > missing_before;
@@ -4122,6 +4126,7 @@ fn import_once(
             dependencies,
             output_dirs: output_dirs(&eff),
             encoding: eff.encoding.clone(),
+            replaced_jars: Vec::new(),
             transitive_dependencies: true,
         });
     }
