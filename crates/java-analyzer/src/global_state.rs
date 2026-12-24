@@ -400,6 +400,7 @@ impl GlobalState {
     }
 
     /// 独立 daemon：没有任何 stdio 主客户端，等窗口通过 socket 接入。
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn new_daemon(config: Config, clients: ClientMap, idle_timeout: Duration) -> GlobalState {
         let config = Arc::new(config);
         let mut state = Self::empty(config, clients);
@@ -1071,7 +1072,7 @@ impl GlobalState {
             let clients = self.clients.lock().unwrap();
             clients
                 .iter()
-                .filter(|(client, _)| self.client_config(**client).is_some_and(|cfg| allowed(cfg)))
+                .filter(|(client, _)| self.client_config(**client).is_some_and(&allowed))
                 .map(|(_, sender)| sender.clone())
                 .collect()
         };
@@ -1224,7 +1225,7 @@ impl GlobalState {
     {
         let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
         for client in clients {
-            if self.client_config(client).is_some_and(|cfg| allowed(cfg)) {
+            if self.client_config(client).is_some_and(&allowed) {
                 self.request_to::<R>(client, params.clone(), |_, _| {});
             }
         }
@@ -1253,7 +1254,7 @@ impl GlobalState {
             // 并且只拒绝它自己的延迟请求，不能波及其他共享窗口
             self.shutting_down.insert(client);
             let deferred = std::mem::take(&mut self.deferred_requests);
-            let (mine, others): (Vec<(ClientId, Request)>, Vec<(ClientId, Request)>) = deferred
+            let (mine, others) = deferred
                 .into_iter()
                 .partition(|(owner, _)| *owner == client);
             self.deferred_requests = others;
@@ -2700,7 +2701,7 @@ impl GlobalState {
             {
                 continue;
             }
-            let previous_client = std::mem::replace(&mut self.current_client, Some(client));
+            let previous_client = self.current_client.replace(client);
             let previous_config = self.config.clone();
             let previous_lang = base_db::lang();
             if let Some(config) = self.client_configs.get(&client) {
@@ -2722,7 +2723,7 @@ impl GlobalState {
             {
                 continue;
             }
-            let previous_client = std::mem::replace(&mut self.current_client, Some(client));
+            let previous_client = self.current_client.replace(client);
             let previous_config = self.config.clone();
             let previous_lang = base_db::lang();
             if let Some(config) = self.client_configs.get(&client) {

@@ -9443,9 +9443,7 @@ fn daemon_keeps_each_windows_language_for_responses() {
     let chinese = pull(&mut secondary);
     assert!(!chinese.is_empty(), "中文窗口没有诊断");
     assert!(
-        chinese
-            .iter()
-            .any(|message| message.chars().any(|c| !c.is_ascii())),
+        chinese.iter().any(|message| !message.is_ascii()),
         "中文窗口的诊断没有本地化: {chinese:?}"
     );
 
