@@ -4030,6 +4030,149 @@ fn is_default_method(method: &InheritedMethod) -> bool {
         && method.flags.visibility() != Visibility::Private
 }
 
+fn same_tys(db: &dyn Db, platform: hir::Platform, a: &[Ty], b: &[Ty]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_ty(db, platform, a, b))
+}
+
+/// 同一个库在工作区里有两个版本时，依赖 jar 的签名引用其中一份，自己的代码引用看得到的那一份；
+/// javac 只认看得到的。返回祖先里要换成另一份的 `(祖先, 看得到的那一份)`。
+///
+/// 只有按名字看两边的继承关系完全一样时才返回：有祖先看不到、两份的父类型不同、同一个泛型类
+/// 以不同的类型实参被继承，或者继承链上有原始类型时为 `None`，调用方照旧把各份当成不同的类型。
+fn visible_copies(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+) -> Option<Vec<(ClassId, ClassId)>> {
+    let file = hir::class_source_file(db, class)?;
+    let root = this_ty(db, class);
+    if !raw_inherited_from_ty(db, &root).is_empty() {
+        return None;
+    }
+    let mut inherited_args = FxHashMap::default();
+    let mut copies = Vec::new();
+    for ty in all_super_tys(db, platform, &root) {
+        let Ty::Class(owner, args) = &ty else {
+            continue;
+        };
+        let owner = *owner;
+        let subst = Subst::for_class(db, platform, owner, args);
+        for sup in class_supertypes(db, owner).iter() {
+            let Ty::Class(id, args) = sup.subst(&subst) else {
+                continue;
+            };
+            let known = inherited_args
+                .entry(id.binary_name(db))
+                .or_insert_with(|| args.clone());
+            if !same_tys(db, platform, known, &args) {
+                return None;
+            }
+        }
+        if owner == class {
+            continue;
+        }
+        let visible = hir::lookup_class_from(db, Some(file), &owner.binary_name(db))?;
+        if visible == owner {
+            continue;
+        }
+        let (ours, theirs) = (class_header(db, owner)?, class_header(db, visible)?);
+        let supers: Vec<Ty> = class_supertypes(db, visible)
+            .iter()
+            .map(|sup| sup.subst(&copy_subst(db, platform, visible, owner)))
+            .collect();
+        if ours.kind != theirs.kind
+            || ours.type_params.len() != theirs.type_params.len()
+            || !hierarchy_is_resolved(db, visible)
+            || !same_tys(db, platform, &class_supertypes(db, owner), &supers)
+        {
+            return None;
+        }
+        copies.push((owner, visible));
+    }
+    Some(copies)
+}
+
+/// 把副本 `from` 的类型参数按位置换成 `to` 的。
+fn copy_subst(db: &dyn Db, platform: hir::Platform, from: ClassId, to: ClassId) -> Subst {
+    match this_ty(db, to) {
+        Ty::Class(_, args) => Subst::for_class(db, platform, from, &args),
+        _ => Subst::empty(),
+    }
+}
+
+/// 两份副本里和 `method` 同名、形参个数相同的方法声明完全一样，顺序不论。
+fn same_named_methods(
+    db: &dyn Db,
+    platform: hir::Platform,
+    a: ClassId,
+    b: ClassId,
+    method: &InheritedMethod,
+) -> bool {
+    let named = |class: ClassId| -> Vec<MethodId> {
+        let Some(data) = class_data(db, class) else {
+            return Vec::new();
+        };
+        data.methods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                !m.is_constructor && m.name == method.name && m.params.len() == method.params.len()
+            })
+            .map(|(idx, _)| MethodId {
+                class,
+                idx: idx as u32,
+            })
+            .collect()
+    };
+    let flags = |id: MethodId| {
+        hir::method_data(db, id).map(|m| {
+            (
+                m.flags.is_abstract(),
+                m.flags.is_static(),
+                m.flags.visibility(),
+            )
+        })
+    };
+    let (ours, theirs) = (named(a), named(b));
+    let copy = copy_subst(db, platform, b, a);
+    let same_method = |x: MethodId, y: MethodId| {
+        let (sig_x, sig_y) = (method_sig(db, x), method_sig(db, y));
+        if sig_x.n_type_params != sig_y.n_type_params || flags(x) != flags(y) {
+            return false;
+        }
+        let param = |id: MethodId, idx: u32| hir::TypeParamId {
+            owner: GenericOwner::Method(id),
+            idx,
+        };
+        let mut subst = copy.clone();
+        for idx in 0..sig_y.n_type_params {
+            subst.set(param(y, idx), Ty::TypeParam(param(x, idx)));
+        }
+        let same = |x: &[Ty], y: &[Ty]| {
+            let y: Vec<Ty> = y.iter().map(|ty| ty.subst(&subst)).collect();
+            same_tys(db, platform, x, &y)
+        };
+        same(&sig_x.params, &sig_y.params)
+            && same(
+                std::slice::from_ref(&sig_x.ret),
+                std::slice::from_ref(&sig_y.ret),
+            )
+            && same(&sig_x.throws, &sig_y.throws)
+            && (0..sig_x.n_type_params).all(|idx| {
+                same(
+                    &type_param_bounds(db, param(x, idx)),
+                    &type_param_bounds(db, param(y, idx)),
+                )
+            })
+    };
+    // 两个版本里的顺序多半相同，先比同一位置的
+    ours.len() == theirs.len()
+        && ours
+            .iter()
+            .zip(&theirs)
+            .all(|(&x, &y)| same_method(x, y) || theirs.iter().any(|&other| same_method(x, other)))
+}
+
 /// 继承来的默认方法冲突（JLS §8.4.8.4、§9.4.1.3）：同一个签名从互不相关的接口继承了
 /// 两个默认方法，或者同时继承了默认方法和抽象方法。
 ///
@@ -4081,6 +4224,8 @@ fn default_method_conflicts(
         }
         groups.push(vec![method]);
     }
+    let copies = std::cell::LazyCell::new(|| visible_copies(db, platform, class));
+    let mut same_in_copies = FxHashMap::default();
     for group in groups {
         if !group.iter().any(|m| is_default_method(m))
             || uncertain_own.contains(&(group[0].name.to_string(), group[0].params.len()))
@@ -4099,7 +4244,7 @@ fn default_method_conflicts(
             continue;
         }
         // 互相覆写的声明只留最具体的那个
-        let effective: Vec<&InheritedMethod> = group
+        let mut effective: Vec<&InheritedMethod> = group
             .iter()
             .copied()
             .filter(|m| {
@@ -4108,6 +4253,41 @@ fn default_method_conflicts(
                     .any(|n| n.id != m.id && overrides(db, n.id, m.id))
             })
             .collect();
+        // 几份副本按名字当成同一个类型：同一个方法被覆写了其中一份的去掉，否则只留一份。只会去掉
+        // 方法，所以不会报出原来没有的冲突。`A<T>` 的 `f(T)` 和 `f(String)` 在 `A<String>` 里签名相同，
+        // 是两个方法：同一份里的方法不互为副本，不同份的还要比声明时的形参
+        if effective.len() > 1
+            && group.iter().any(|m| m.owner.is_copy())
+            && copies.as_ref().is_some_and(|copies| {
+                *same_in_copies
+                    .entry((&group[0].name, group[0].params.len()))
+                    .or_insert_with(|| {
+                        copies
+                            .iter()
+                            .all(|&(a, b)| same_named_methods(db, platform, a, b, group[0]))
+                    })
+            })
+        {
+            let same_owner = |a: &InheritedMethod, b: &InheritedMethod| {
+                a.owner.binary_name(db) == b.owner.binary_name(db)
+            };
+            let twins = |a: &InheritedMethod, b: &InheritedMethod| {
+                a.owner != b.owner && same_owner(a, b) && a.declared_keys == b.declared_keys
+            };
+            let mut kept: Vec<&InheritedMethod> = Vec::new();
+            for m in effective {
+                let overridden = group.iter().any(|twin| {
+                    twins(twin, m)
+                        && group
+                            .iter()
+                            .any(|n| !same_owner(n, m) && overrides(db, n.id, twin.id))
+                });
+                if !overridden && !kept.iter().any(|k| twins(k, m)) {
+                    kept.push(m);
+                }
+            }
+            effective = kept;
+        }
         let defaults: Vec<&InheritedMethod> = effective
             .iter()
             .copied()

@@ -4525,6 +4525,272 @@ class Main extends spring.Holder {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+#[test]
+fn two_versions_of_an_interface_do_not_conflict_with_each_other() {
+    // old 和 new 是同一个库的两个版本：ext 的签名里用的是 old 那一份，app 自己写的是 new 那一份
+    use base_db::{
+        salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind, ModuleData,
+        ModuleId, ProjectGraph, Scope, SourceRootKind,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut fx = fixture(
+        r#"
+//- /old/src/main/java/lib/Base.java
+package lib;
+public interface Base<T> {
+    default T one(T t) { return t; }
+    default int two() { return 2; }
+    default <R> R three(T t, R r) { return r; }
+}
+//- /new/src/main/java/lib/Base.java
+package lib;
+public interface Base<U> {
+    default U one(U t) { return t; }
+    default int two() { return 2; }
+    default <Q> Q three(U t, Q r) { return r; }
+    default int four() { return 4; }
+}
+//- /old/src/main/java/lib/Top.java
+package lib;
+public interface Top { default int run() { return 1; } }
+//- /new/src/main/java/lib/Top.java
+package lib;
+public interface Top { default int run() { return 1; } }
+//- /old/src/main/java/lib/Sub.java
+package lib;
+public interface Sub extends Top {}
+//- /new/src/main/java/lib/Sub.java
+package lib;
+public interface Sub {}
+//- /old/src/main/java/lib/Task.java
+package lib;
+public interface Task { void go(); }
+//- /new/src/main/java/lib/Task.java
+package lib;
+public interface Task { void go(); }
+//- /old/src/main/java/lib/Job.java
+package lib;
+public interface Job extends Task { default void go() {} }
+//- /new/src/main/java/lib/Job.java
+package lib;
+public interface Job { default void go() {} }
+//- /old/src/main/java/lib/Box.java
+package lib;
+public interface Box<T> { default void open() {} }
+//- /new/src/main/java/lib/Box.java
+package lib;
+public interface Box<T> { default void open() {} }
+//- /old/src/main/java/lib/Pair.java
+package lib;
+public interface Pair<T> {
+    default void put(T t, String s) {}
+    default void put(T t, Integer i) {}
+}
+//- /new/src/main/java/lib/Pair.java
+package lib;
+public interface Pair<T> {
+    default void put(T t, Integer i) {}
+    default void put(T t, String s) {}
+}
+//- /old/src/main/java/lib/Alias.java
+package lib;
+public interface Alias<T> { default void f(T t) {} default void f(String s) {} }
+//- /new/src/main/java/lib/Alias.java
+package lib;
+public interface Alias<T> { default void f(T t) {} default void f(String s) {} }
+//- /old/src/main/java/lib/Deep.java
+package lib;
+public interface Deep<T extends CharSequence, U extends java.io.Serializable> {
+    default void f(T[][][][][][][][][][][][][][][][] t) {}
+    default void f(U[][][][][][][][][][][][][][][][] u) {}
+}
+//- /new/src/main/java/lib/Deep.java
+package lib;
+public interface Deep<T extends CharSequence, U extends java.io.Serializable> {
+    default void f(T[][][][][][][][][][][][][][][][] t) {}
+    default void f(U[][][][][][][][][][][][][][][][] u) {}
+}
+//- /ext/src/main/java/ext/ExtDeep.java
+package ext;
+public interface ExtDeep<T extends CharSequence, U extends java.io.Serializable> extends lib.Deep<T, U> {}
+//- /ext/src/main/java/ext/ExtPair.java
+package ext;
+public interface ExtPair<T> extends lib.Pair<T> {}
+//- /ext/src/main/java/ext/ExtAlias.java
+package ext;
+public interface ExtAlias<T> extends lib.Alias<T> {}
+//- /ext/src/main/java/ext/OwnAlias.java
+package ext;
+public interface OwnAlias<T> extends lib.Alias<T> { default void f(T t) {} }
+//- /ext/src/main/java/ext/ExtBase.java
+package ext;
+public interface ExtBase<T> extends lib.Base<T> {
+    default int two() { return 4; }
+    default int extra() { return 5; }
+}
+//- /ext/src/main/java/ext/ExtSub.java
+package ext;
+public interface ExtSub extends lib.Sub { default int run() { return 2; } }
+//- /ext/src/main/java/ext/ExtJob.java
+package ext;
+public interface ExtJob extends lib.Job {}
+//- /ext/src/main/java/ext/TextBox.java
+package ext;
+public interface TextBox extends lib.Box<String> {}
+//- /ext/src/main/java/ext/NumberBox.java
+package ext;
+public interface NumberBox extends lib.Box<Integer> {}
+//- /app/src/main/java/app/Valid.java
+package app;
+import ext.*;
+import lib.*;
+interface Overloads extends Pair<Long>, ExtPair<Long> {}
+interface Mapper extends Base<String>, ExtBase<String> {}
+class Both implements ExtBase<String>, Base<String> {}
+enum Kind implements Base<String>, ExtBase<String> { A }
+interface Own extends Base<String> { default String one(String s) { return s; } }
+class Overridden implements Own, ExtBase<String> {}
+class Nested {
+    void f() {
+        class Local implements Base<String>, ExtBase<String> {}
+        new Mapper() {};
+    }
+}
+//- /app/src/main/java/app/Invalid.java
+package app;
+import ext.*;
+import lib.*;
+interface Other { default int extra() { return 1; } }
+interface Unrelated extends Other, Base<String>, ExtBase<String> {}
+interface Same { default String one(String s) { return s; } }
+interface SameSignature extends Same, Base<String>, ExtBase<String> {}
+// 新版的 Sub 不再继承 Top，新版的 Job 不再继承 Task
+class NoLongerOverridden implements ExtSub, Top {}
+interface NoLongerATask extends Job, ExtJob, Task {}
+// 同一个泛型接口不能以不同的类型实参继承
+interface MixedArguments extends Box<String>, TextBox, NumberBox {}
+// f(T) 和 f(String) 是同一个类型里的两个方法
+interface TwoMethods extends Alias<String>, ExtAlias<String> {}
+class OneOverridden implements OwnAlias<String>, Alias<String> {}
+interface OneCopy extends Deep<String, String> {}
+interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
+"#,
+    );
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    let names = ["old", "ext", "new", "app"];
+    for (module, path) in [
+        (0, "/old/src/main/java/lib/Base.java"),
+        (2, "/new/src/main/java/lib/Base.java"),
+        (0, "/old/src/main/java/lib/Top.java"),
+        (2, "/new/src/main/java/lib/Top.java"),
+        (0, "/old/src/main/java/lib/Sub.java"),
+        (2, "/new/src/main/java/lib/Sub.java"),
+        (0, "/old/src/main/java/lib/Task.java"),
+        (2, "/new/src/main/java/lib/Task.java"),
+        (0, "/old/src/main/java/lib/Job.java"),
+        (2, "/new/src/main/java/lib/Job.java"),
+        (0, "/old/src/main/java/lib/Pair.java"),
+        (2, "/new/src/main/java/lib/Pair.java"),
+        (0, "/old/src/main/java/lib/Alias.java"),
+        (2, "/new/src/main/java/lib/Alias.java"),
+        (0, "/old/src/main/java/lib/Deep.java"),
+        (2, "/new/src/main/java/lib/Deep.java"),
+        (1, "/ext/src/main/java/ext/ExtDeep.java"),
+        (1, "/ext/src/main/java/ext/ExtPair.java"),
+        (1, "/ext/src/main/java/ext/ExtAlias.java"),
+        (1, "/ext/src/main/java/ext/OwnAlias.java"),
+        (0, "/old/src/main/java/lib/Box.java"),
+        (2, "/new/src/main/java/lib/Box.java"),
+        (1, "/ext/src/main/java/ext/ExtBase.java"),
+        (1, "/ext/src/main/java/ext/ExtSub.java"),
+        (1, "/ext/src/main/java/ext/ExtJob.java"),
+        (1, "/ext/src/main/java/ext/TextBox.java"),
+        (1, "/ext/src/main/java/ext/NumberBox.java"),
+        (3, "/app/src/main/java/app/Valid.java"),
+        (3, "/app/src/main/java/app/Invalid.java"),
+    ] {
+        let file = fx.file_by_path(path);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(module)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+    }
+    let module = |idx: usize, deps: &[u32]| ModuleData {
+        name: names[idx].to_owned(),
+        root: PathBuf::from(format!("/{}", names[idx])),
+        source_roots: Vec::new(),
+        api_release: None,
+        language_level: None,
+        preview: false,
+        test_language_level: None,
+        dependencies: deps
+            .iter()
+            .map(|&m| Dependency {
+                target: DependencyTarget::Module(ModuleId(m)),
+                scope: Scope::Compile,
+            })
+            .collect(),
+        output_dirs: Vec::new(),
+        encoding: None,
+        transitive_dependencies: false,
+    };
+    let project = ProjectGraph {
+        modules: vec![
+            module(0, &[]),
+            module(1, &[0]),
+            module(2, &[]),
+            module(3, &[2, 1]),
+        ],
+        ..ProjectGraph::default()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+
+    let errors = |path: &str| -> Vec<(String, String)> {
+        let file = fx.file_by_path(path);
+        ide_diagnostics::diagnostics(
+            &fx.db,
+            file.source,
+            &ide_diagnostics::DiagnosticsConfig::default(),
+        )
+        .into_iter()
+        .filter(|d| d.severity == ide_diagnostics::Severity::Error)
+        .map(|d| {
+            (
+                d.code.as_str().to_owned(),
+                slice(&fx, &NavFile::Source(file.file_id), d.range).to_owned(),
+            )
+        })
+        .collect()
+    };
+    let valid = errors("/app/src/main/java/app/Valid.java");
+    assert!(valid.is_empty(), "{valid:#?}");
+    // 真正的冲突照报
+    assert_eq!(
+        errors("/app/src/main/java/app/Invalid.java"),
+        [
+            "Unrelated",
+            "SameSignature",
+            "NoLongerOverridden",
+            "NoLongerATask",
+            "MixedArguments",
+            "TwoMethods",
+            "OneOverridden",
+            "OneCopy",
+            "TwoCopies"
+        ]
+        .map(|name| ("incompatible-defaults".to_owned(), name.to_owned()))
+    );
+}
+
 fn goto_in_annotation(marker: &str) -> (String, SymbolKind) {
     let fx = fixture(&format!(
         r#"
