@@ -10008,10 +10008,12 @@ fn annotation_type_decl_of(
 ) -> Option<(SourceFile, ast::AnnotationTypeDecl)> {
     let source = Definition::Class(class).source(db)?;
     let root = base_db::parse(db, source.file).syntax_node();
-    let node = root
+    // 声明占满整个文件时，编译单元的范围和它相同
+    let decl = root
         .descendants()
-        .find(|node| node.text_range() == source.full_range)?;
-    Some((source.file, ast::AnnotationTypeDecl::cast(node)?))
+        .filter_map(ast::AnnotationTypeDecl::cast)
+        .find(|decl| decl.syntax().text_range() == source.full_range)?;
+    Some((source.file, decl))
 }
 
 /// `@Repeatable(X.class)` 里的 `X`。

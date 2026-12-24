@@ -12059,6 +12059,23 @@ public @interface Repeatable { Class<?> value(); }
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    /// 注解类型的声明占满整个文件时，它和编译单元的范围相同。
+    #[test]
+    fn repeatable_annotation_filling_its_file() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+@A @A class C { }
+@interface AList { A[] value(); }
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+//- /A.java
+@java.lang.annotation.Repeatable(AList.class) @interface A { }"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
     /// #426：容器没有 value()、value() 类型不对、其余元素没有默认值都要报，
     /// 重复使用这个注解时再多一条“不是合法的可重复注解”。
     #[test]
