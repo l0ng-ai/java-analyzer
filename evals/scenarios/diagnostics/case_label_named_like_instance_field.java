@@ -5,7 +5,7 @@ class Main {
     enum Kind { A, open }
     record Out(Kind kind) {}
 
-    int open;
+    int open = 1;
 
     Main(Object o) {}
 

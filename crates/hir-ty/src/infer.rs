@@ -749,6 +749,7 @@ pub(crate) fn infer_tracked(
     let mut cx = InferCtx::new(db, &source, body);
     cx.infer_body(body, &node);
     cx.drop_enum_label_diagnostics(&node);
+    cx.drop_enum_label_resolutions(&node);
     Arc::new(cx.result)
 }
 
@@ -846,6 +847,8 @@ pub(crate) struct InferCtx<'a> {
     pub(crate) retarget_depth: u32,
     /// Lombok 构造器的实参个数不对。单独放，体推断完才并进结果：推断的过程会看已有的诊断
     pub(crate) lombok_count_mismatches: Vec<InferDiagnostic>,
+    /// 推断时选择器类型未知的 `case` 简单名标签
+    unknown_labels: Vec<ast::NameExpr>,
     result: BodyInference,
 }
 
@@ -909,6 +912,7 @@ impl<'a> InferCtx<'a> {
             standalone_new: false,
             retarget_depth: 0,
             lombok_count_mismatches: Vec::new(),
+            unknown_labels: Vec::new(),
             result: BodyInference::default(),
         }
     }
@@ -1171,7 +1175,7 @@ impl<'a> InferCtx<'a> {
         ) {
             return false;
         }
-        matches!(self.lower_ref(&type_ref, ty.syntax()), Ty::Class(class, _)
+        matches!(self.lower_ty(ty), Ty::Class(class, _)
             if matches!(class.binary_name(self.db).as_str(), "lombok/val" | "lombok/var"))
     }
 
@@ -2836,6 +2840,9 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
+        if let (ast::Expr::NameExpr(name_expr), Ty::Unknown) = (expr, scrutinee) {
+            self.unknown_labels.push(name_expr.clone());
+        }
         let actual = self.infer_expr(expr, Some(scrutinee));
         // `case "a":` 用在 int 的 switch 上
         let constant_switch = scrutinee
@@ -2861,6 +2868,48 @@ impl<'a> InferCtx<'a> {
             ) || !self.may_be_enum_label(node, diagnostic.range)
         });
         self.result.diagnostics = diagnostics;
+    }
+
+    /// 选择器的类型推不出来时，`case` 里的简单名按作用域解析到的变量如果不可能是常量变量，标签就
+    /// 不会是它：合法的程序里只能是枚举常量。留着这个解析结果，给变量改名会改掉标签，查找引用、
+    /// 未使用检查也会把标签算作变量的使用。可能是常量变量的保留，由改名去提醒。
+    fn drop_enum_label_resolutions(&mut self, node: &SyntaxNode) {
+        let mut locals: FxHashMap<LocalId, bool> = FxHashMap::default();
+        for label in std::mem::take(&mut self.unknown_labels) {
+            let Some(name) = label.name_ref().map(|n| n.syntax().text_range()) else {
+                continue;
+            };
+            if !self.may_be_enum_label(node, name) {
+                continue;
+            }
+            let never_constant = match self.result.resolution(name) {
+                Some(Resolution::Field(field)) => {
+                    crate::constness::field_never_constant(self.db, *field)
+                }
+                Some(Resolution::Local(local)) => *locals
+                    .entry(*local)
+                    .or_insert_with(|| self.local_never_constant(node, *local)),
+                _ => false,
+            };
+            if never_constant {
+                self.result.resolutions.remove(&name);
+                self.result
+                    .expr_types
+                    .insert(label.syntax().text_range(), Ty::Unknown);
+            }
+        }
+    }
+
+    fn local_never_constant(&self, node: &SyntaxNode, local: LocalId) -> bool {
+        let data = &self.result.locals[local as usize];
+        // 形参、模式变量等没有初值。紧凑构造器的隐含形参声明在体外面，不能到体里找它的声明
+        if !matches!(data.kind, LocalKind::Local | LocalKind::LocalClassField) {
+            return true;
+        }
+        node.covering_element(data.decl_range)
+            .ancestors()
+            .find_map(ast::VariableDeclarator::cast)
+            .is_some_and(|declarator| crate::constness::local_never_constant(&declarator, &data.ty))
     }
 
     fn may_be_enum_label(&self, node: &SyntaxNode, name: TextRange) -> bool {

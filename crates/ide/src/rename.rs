@@ -930,6 +930,12 @@ pub(crate) fn rename(
 
     items.retain(|(file, range, _)| !qualified.iter().any(|(f, r, _)| f == file && r == range));
     items.extend(qualified);
+    let mut label_enums = capture::LabelEnums::default();
+    for (file_id, range, text) in &items {
+        if let Some(file) = base_db::source_file(db, *file_id) {
+            capture::check_label(db, file, *range, text, &mut label_enums)?;
+        }
+    }
     let mut change = SourceChange::from_replacements(items);
     change.file_renames = file_renames;
     Ok(change)

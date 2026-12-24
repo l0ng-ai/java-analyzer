@@ -5,7 +5,10 @@
 
 use base_db::Db;
 use hir_def::{FieldConstant, FieldId, PrimitiveType, TypeRef};
-use hir_ty::{body_syntax, field_data, infer, BodyId, InferenceResult, LocalKind, Resolution, Ty};
+use hir_ty::{
+    body_syntax, field_data, infer, never_in_constant, BodyId, InferenceResult, LocalKind,
+    Resolution, Ty,
+};
 
 use crate::LocalDef;
 use syntax::{
@@ -661,23 +664,10 @@ fn field_not_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: Field
     else {
         return true;
     };
-    initializer.syntax().descendants().any(|node| {
-        matches!(
-            node.kind(),
-            SyntaxKind::METHOD_CALL
-                | SyntaxKind::NEW_EXPR
-                | SyntaxKind::ARRAY_ACCESS
-                | SyntaxKind::ARRAY_INITIALIZER
-                | SyntaxKind::ARRAY_CREATION_EXPR
-                | SyntaxKind::LAMBDA_EXPR
-                | SyntaxKind::METHOD_REF
-                | SyntaxKind::ASSIGN_EXPR
-                | SyntaxKind::POSTFIX_EXPR
-                | SyntaxKind::INSTANCEOF_EXPR
-                | SyntaxKind::THIS_EXPR
-                | SyntaxKind::SWITCH_EXPR
-        )
-    })
+    initializer
+        .syntax()
+        .descendants()
+        .any(|node| never_in_constant(node.kind()))
 }
 
 /// 字段的常量值：带常量初值的 `final` 字段，或者 class 文件里带 `ConstantValue` 的字段。

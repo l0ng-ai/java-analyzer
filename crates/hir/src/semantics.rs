@@ -541,6 +541,28 @@ impl<'db> Semantics<'db> {
             .cloned()
     }
 
+    /// `name` 单独作 `case` 标签，而且 switch 选择器的类型未知时，返回这个 switch 的块：标签可能是
+    /// 某个枚举的常量，也可能是常量变量。
+    pub fn unknown_selector_label(
+        &self,
+        file: SourceFile,
+        name: &ast::NameRef,
+    ) -> Option<ast::SwitchBlock> {
+        let label = name.syntax().parent()?.parent()?;
+        if label.kind() != SyntaxKind::SWITCH_LABEL {
+            return None;
+        }
+        let block = label.ancestors().find_map(ast::SwitchBlock::cast)?;
+        let selector = block
+            .syntax()
+            .parent()?
+            .children()
+            .find_map(ast::Expr::cast)?;
+        self.type_of_expr(file, &selector)?
+            .is_unknown()
+            .then_some(block)
+    }
+
     fn resolution_to_def(&self, body: BodyId, resolution: &Resolution) -> Option<Definition> {
         Some(match resolution {
             Resolution::Local(id) => Definition::Local(LocalDef { body, id: *id }),
