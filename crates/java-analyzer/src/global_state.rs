@@ -87,6 +87,8 @@ pub struct Snapshot {
     pub analysis: Analysis,
     pub config: Arc<Config>,
     pub vfs: Arc<RwLock<Vfs>>,
+    /// 编辑器里打开着的文件：文本是客户端的，开头的 BOM 占一列（见 [`Doc::on_disk`]）
+    pub open_files: Vec<FileId>,
     pub libraries: Arc<LibraryFiles>,
     pub semantic_tokens: Arc<proto::SemanticTokensCache>,
     pub signatures: Arc<RwLock<Signatures>>,
@@ -129,11 +131,42 @@ impl Snapshot {
             "文件不在数据库里",
             "The file is not in the database"
         ))?;
-        Ok(Doc {
+        let doc = Doc {
             text,
             index,
             encoding: self.config.encoding,
+        };
+        if !doc.text.starts_with('\u{feff}') || self.open_files.contains(&file_id) {
+            return Ok(doc);
+        }
+        let path = {
+            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+            vfs.file_path(file_id).to_path_buf()
+        };
+        // 其他编码（如 GB18030）解出来的 U+FEFF，客户端不一定去掉：照旧占一列
+        let java = path.extension() == Some("java".as_ref());
+        Ok(if java && vfs::starts_with_utf8_bom(&path) {
+            doc.on_disk()
+        } else {
+            doc
         })
+    }
+
+    /// 物化出来的库源码，按磁盘上的内容。
+    pub fn library_doc(&self, path: &Path) -> anyhow::Result<Doc> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| base_db::tr!("读取 {}", "Reading {}", path.display()))?;
+        let doc = Doc::new(Arc::from(text), self.config.encoding);
+        let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+        let file_id = vfs.file_id(path);
+        drop(vfs);
+        if let Some(file_id) = file_id.filter(|id| self.open_files.contains(id)) {
+            let text = self.analysis.file_text(file_id)?;
+            if text.is_some_and(|text| text.starts_with('\u{feff}')) {
+                return Ok(doc);
+            }
+        }
+        Ok(doc.on_disk())
     }
 }
 
@@ -336,6 +369,7 @@ impl GlobalState {
             analysis: self.host.analysis(),
             config: self.config.clone(),
             vfs: self.vfs.clone(),
+            open_files: self.open_files.keys().copied().collect(),
             libraries: self.libraries.clone(),
             semantic_tokens: self.semantic_tokens.clone(),
             signatures: self.signatures.clone(),

@@ -5,7 +5,6 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Context;
 use ide::{
     CompletionItemKind, DefKey, Diagnostic, FileId, FoldKind, HlMods, HlRange, HlTag, LineCol,
     LineIndex, NavFile, NavigationTarget, Severity, StructureNode, SymbolKind,
@@ -46,6 +45,14 @@ impl Doc {
             index,
             encoding,
         }
+    }
+
+    /// 没有打开的文件：客户端从磁盘读它时去掉开头的 BOM，不算进第一行的列。
+    pub fn on_disk(mut self) -> Doc {
+        if self.text.starts_with('\u{feff}') {
+            self.index = Arc::new(self.index.after_bom());
+        }
+        self
     }
 
     /// LSP 位置 → 偏移。超出文件末尾的位置收敛到末尾（客户端的文本可能比我们新）。
@@ -438,10 +445,8 @@ pub fn nav_location(
             else {
                 return Ok(None);
             };
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| base_db::tr!("读取 {}", "Reading {}", path.display()))?;
-            let located = ide::locate_module_declaration(&text);
-            let doc = Doc::new(Arc::from(text), snap.config.encoding);
+            let doc = snap.library_doc(&path)?;
+            let located = ide::locate_module_declaration(&doc.text);
             let (full_range, focus_range) = match located {
                 Some((full, focus)) => (doc.range(full), doc.range(focus)),
                 None => (Range::default(), Range::default()),
@@ -466,10 +471,8 @@ pub fn nav_location(
             else {
                 return Ok(None);
             };
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| base_db::tr!("读取 {}", "Reading {}", path.display()))?;
-            let located = ide::locate_in_library_source(&text, class, member.as_ref());
-            let doc = Doc::new(Arc::from(text), snap.config.encoding);
+            let doc = snap.library_doc(&path)?;
+            let located = ide::locate_in_library_source(&doc.text, class, member.as_ref());
             let (full_range, focus_range) = match located {
                 Some(source) => (doc.range(source.full_range), doc.range(source.focus_range)),
                 None => (Range::default(), Range::default()),
@@ -697,7 +700,7 @@ struct SemanticTokenCursor {
 impl SemanticTokenCursor {
     fn new(doc: &Doc) -> Self {
         Self {
-            offset: TextSize::default(),
+            offset: doc.index.line_start(0).unwrap_or_default(),
             line: 0,
             character: 0,
             next_line: doc.index.line_start(1),

@@ -505,6 +505,217 @@ fn will_rename_files_edits_even_with_fully_qualified_references() {
 }
 
 #[test]
+fn positions_in_closed_files_do_not_count_the_byte_order_mark() {
+    const LIB: &str = "package app; public class Lib { public void hi() {} }\n";
+    const USE: &str = "package app; import java.util.List; class Use { void m(Lib l) { l.hi(); } }\r\nclass Second { Lib lib; }\r\n";
+    const CALLER: &str =
+        "package app;\n\nclass Caller {\n    void run(Lib lib) {\n        lib.hi();\n    }\n}\n";
+    let lib_on_disk = format!("\u{feff}{LIB}");
+    let use_on_disk = format!("\u{feff}{USE}");
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Lib.java", &lib_on_disk),
+        ("src/app/Use.java", &use_on_disk),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    let lib_url = project.url("src/app/Lib.java");
+    let use_url = project.url("src/app/Use.java");
+    let caller_url = project.url("src/app/Caller.java");
+    let at = |url: &Url, text: &str, needle: &str| json!({ "textDocument": { "uri": url }, "position": position_of(text, needle, 0, 0) });
+    let range = |text: &str, needle: &str| json!({ "start": position_of(text, needle, 0, 0), "end": position_of(text, needle, 0, needle.len() as u32) });
+
+    for encoding in ["utf-8", "utf-16"] {
+        let mut client = Client::start(
+            &project.root,
+            json!({ "general": { "positionEncodings": [encoding] } }),
+        );
+        client.open(&project.url("src/app/Main.java"), MAIN);
+        client.open(&caller_url, CALLER);
+        wait_until_loaded(&mut client, &project);
+
+        // 客户端读文件时去掉 BOM，第一行的列从 BOM 之后算起；其余行不受影响
+        let mut rename = at(&caller_url, CALLER, "hi()");
+        rename["newName"] = json!("hello");
+        let edit = client.request_raw("textDocument/rename", rename.clone());
+        assert_eq!(
+            edit["changes"][lib_url.as_str()][0]["range"],
+            range(LIB, "hi"),
+            "{encoding}: {edit}"
+        );
+        assert_eq!(
+            edit["changes"][use_url.as_str()][0]["range"],
+            range(USE, "hi"),
+            "{encoding}: {edit}"
+        );
+        let edit = client.request_raw(
+            "workspace/willRenameFiles",
+            json!({ "files": [{ "oldUri": lib_url, "newUri": project.url("src/app/util/Lib.java") }] }),
+        );
+        assert_eq!(
+            edit["changes"][lib_url.as_str()][0]["range"],
+            range(LIB, "app"),
+            "{encoding}: {edit}"
+        );
+        // 请求里的位置按同样的规则换算
+        let definition = client.request_raw("textDocument/definition", at(&use_url, USE, "Lib l"));
+        assert_eq!(definition[0]["range"], range(LIB, "Lib"), "{encoding}");
+        let definition =
+            client.request_raw("textDocument/definition", at(&use_url, USE, "Lib lib"));
+        assert_eq!(definition[0]["range"], range(LIB, "Lib"), "{encoding}");
+
+        // 打开的文件以客户端发来的文本为准：它带着 BOM 时，BOM 占一个字符
+        client.open(&lib_url, &lib_on_disk);
+        let edit = client.request_raw("textDocument/rename", rename.clone());
+        assert_eq!(
+            edit["changes"][lib_url.as_str()][0]["range"]["start"]["character"],
+            position_of(LIB, "hi", 0, if encoding == "utf-8" { 3 } else { 1 })["character"],
+            "{encoding}: {edit}"
+        );
+        client.notify_raw(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": lib_url } }),
+        );
+        client.open(&lib_url, LIB);
+        let edit = client.request_raw("textDocument/rename", rename);
+        assert_eq!(
+            edit["changes"][lib_url.as_str()][0]["range"],
+            range(LIB, "hi"),
+            "{encoding}: {edit}"
+        );
+        client.shutdown();
+    }
+}
+
+/// javac 拒绝以 UTF-8 BOM 开头的文件，不管声明的是哪种编码。
+#[test]
+fn a_byte_order_mark_in_a_closed_file_is_an_error() {
+    const LIB: &str = "package app; public class Lib {}\n";
+    let on_disk = format!("\u{feff}{LIB}");
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Lib.java", &on_disk),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": {
+                "diagnostic": { "refreshSupport": true },
+                "didChangeWatchedFiles": { "dynamicRegistration": true },
+            },
+        }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    // 导入完成时的那次刷新
+    client.wait_server_request("workspace/diagnostic/refresh");
+    let lib_url = project.url("src/app/Lib.java");
+    // 单个文件和整个工程的诊断要一致
+    let errors = |client: &mut Client| {
+        let document = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": lib_url } }),
+        )["items"]
+            .clone();
+        let report = client.request_raw("workspace/diagnostic", json!({ "previousResultIds": [] }));
+        let workspace = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["uri"] == lib_url.as_str())
+            .map_or(json!([]), |file| file["items"].clone());
+        assert_eq!(document, workspace);
+        document.as_array().unwrap().clone()
+    };
+    let assert_reported = |errors: Vec<Value>| {
+        let [error] = &errors[..] else {
+            panic!("应当只有一条: {errors:?}");
+        };
+        let start = json!({ "line": 0, "character": 0 });
+        assert_eq!(error["range"], json!({ "start": start, "end": start }));
+        assert_eq!(error["code"], "syntax-error");
+        assert_eq!(error["severity"], 1);
+    };
+
+    assert_reported(errors(&mut client));
+    // 编辑器读文件时去掉了 BOM：以它的文本为准
+    client.open(&lib_url, LIB);
+    assert_eq!(errors(&mut client), Vec::<Value>::new());
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": lib_url } }),
+    );
+    client.wait_server_request("workspace/diagnostic/refresh");
+    assert_reported(errors(&mut client));
+
+    // 只去掉 BOM 也要请客户端重新拉取
+    std::fs::write(project.path("src/app/Lib.java"), LIB).unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": lib_url, "type": 2 }] }),
+    );
+    client.wait_server_request("workspace/diagnostic/refresh");
+    assert_eq!(errors(&mut client), Vec::<Value>::new());
+    client.shutdown();
+}
+
+#[test]
+fn positions_in_a_library_source_do_not_count_the_byte_order_mark() {
+    const WIDGET: &str = "package demo; public class Widget {}\n";
+    const USE: &str = "package app;\n\nclass Use {\n    demo.Widget widget;\n}\n";
+    let project = TempProject::new(&[
+        (
+            "java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/demo.jar\"]\n",
+        ),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Use.java", USE),
+    ]);
+    write_jar(
+        &project.path("lib/demo.jar"),
+        &[("demo/Widget.class", class_bytes("demo/Widget"))],
+    );
+    write_jar(
+        &project.path("lib/demo-sources.jar"),
+        &[("demo/Widget.java", format!("\u{feff}{WIDGET}").into_bytes())],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let use_url = project.url("src/app/Use.java");
+    let definition = client.request_raw(
+        "textDocument/definition",
+        json!({ "textDocument": { "uri": use_url }, "position": position_of(USE, "Widget", 0, 0) }),
+    );
+    assert_eq!(
+        definition[0]["range"]["start"],
+        position_of(WIDGET, "Widget", 0, 0),
+        "{definition}"
+    );
+    // 打开之后以客户端的文本为准：它开头有 BOM 时占一列
+    let widget_url: Url = definition[0]["uri"].as_str().unwrap().parse().unwrap();
+    client.open(&widget_url, &format!("\u{feff}{WIDGET}"));
+    let definition = client.request_raw(
+        "textDocument/definition",
+        json!({ "textDocument": { "uri": use_url }, "position": position_of(USE, "Widget", 0, 0) }),
+    );
+    assert_eq!(
+        definition[0]["range"]["start"],
+        position_of(WIDGET, "Widget", 0, 1),
+        "{definition}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn incremental_edits_and_pushed_diagnostics() {
     let project = manual_project();
     // 没有声明 pull 诊断能力：服务器应当主动推送
@@ -892,6 +1103,113 @@ fn closed_files_are_decoded_with_the_module_encoding() {
         location["range"]["start"],
         position_of(utf8_text, "help()", 0, 0)
     );
+    client.shutdown();
+}
+
+/// 只有 UTF-8 的 BOM 不占列：GB18030 自己的 BOM 照旧占一列；GBK 的「锘」字开头的字节和
+/// UTF-8 的 BOM 相同，不是 BOM。
+#[test]
+fn byte_order_marks_in_other_encodings() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>a</artifactId>\n  <version>1</version>\n  <properties>\n    <maven.compiler.release>25</maven.compiler.release>\n    <project.build.sourceEncoding>GB18030</project.build.sourceEncoding>\n  </properties>\n</project>\n";
+    let greeter = "\u{feff}package app; public class Greeter { public void greet() {} } // 问候\n";
+    let main = "package app;\n\npublic class Main {\n    void run() {\n        new Greeter().greet();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/java/app/Greeter.java", ""),
+        ("src/main/java/app/Main.java", main),
+        ("src/main/java/Demo.java", ""),
+        (
+            "src/main/java/Types.java",
+            "class A {} class \\u9518\\u7dfc {}\n",
+        ),
+    ]);
+    let encoding = vfs::encoding_for_label("GB18030").unwrap();
+    for (path, text) in [
+        ("src/main/java/app/Greeter.java", greeter),
+        (
+            "src/main/java/Demo.java",
+            "锘緼 x; // 中文\nvoid main() {}\n",
+        ),
+    ] {
+        std::fs::write(project.path(path), encoding.encode(text).0).unwrap();
+    }
+    let demo = std::fs::read(project.path("src/main/java/Demo.java")).unwrap();
+    assert!(demo.starts_with(b"\xef\xbb\xbfA"));
+
+    let mut client = Client::start(
+        &project.root,
+        json!({ "textDocument": { "diagnostic": {} } }),
+    );
+    let url = project.url("src/main/java/app/Main.java");
+    client.open(&url, main);
+    let location = request_until_found(
+        &mut client,
+        "textDocument/definition",
+        &json!({ "textDocument": { "uri": url }, "position": position_of(main, "greet()", 0, 1) }),
+    );
+    assert_eq!(
+        location[0]["range"]["start"],
+        position_of(greeter, "greet()", 0, 0)
+    );
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": project.url("src/main/java/Demo.java") } }),
+    );
+    assert_eq!(report["items"], json!([]));
+    client.shutdown();
+}
+
+/// Lombok 和 Spring 不去掉配置文件的 BOM：第一行的键不是看上去的那个。
+#[test]
+fn a_byte_order_mark_stays_in_config_files() {
+    const VALUE: &str = "package org.springframework.beans.factory.annotation;\n\npublic @interface Value {\n    String value();\n}\n";
+    const USE: &str = "package app;\n\nimport org.springframework.beans.factory.annotation.Value;\n\nclass Use {\n    @Value(\"${app.timeout}\") int timeout;\n\n    int read(Model model) {\n        return model.getSize();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/lombok/Data.java",
+            "package lombok;\n\npublic @interface Data {}\n",
+        ),
+        (
+            "src/app/lombok.config",
+            "\u{feff}lombok.accessors.fluent = true\n",
+        ),
+        (
+            "src/app/Model.java",
+            "package app;\n\n@lombok.Data\nclass Model {\n    private int size;\n}\n",
+        ),
+        (
+            "src/org/springframework/beans/factory/annotation/Value.java",
+            VALUE,
+        ),
+        (
+            "src/main/resources/application.properties",
+            "\u{feff}  app.timeout=60\napp.enabled=true\n",
+        ),
+        ("src/app/Use.java", USE),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({ "textDocument": { "diagnostic": {} } }),
+    );
+    let url = project.url("src/app/Use.java");
+    client.open(&url, USE);
+    request_until_found(
+        &mut client,
+        "textDocument/definition",
+        &json!({ "textDocument": { "uri": url }, "position": position_of(USE, "getSize", 0, 1) }),
+    );
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let codes: Vec<&Value> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| &item["code"])
+        .collect();
+    assert_eq!(codes, ["unresolved-config-property"], "{report}");
     client.shutdown();
 }
 

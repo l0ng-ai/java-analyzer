@@ -296,6 +296,11 @@ impl Lexer<'_> {
             None => return EOF,
         };
         match c {
+            // 开头的 BOM（或 \uFEFF 转义）：javac 拒绝，但它不是声明的一部分，只报这一个错
+            '\u{feff}' if start == 0 => {
+                self.error(start, "无法识别的字符");
+                WHITESPACE
+            }
             c if is_java_whitespace(c) => {
                 self.eat_while(is_java_whitespace);
                 WHITESPACE
@@ -672,6 +677,16 @@ mod tests {
         assert!(errors.is_empty());
         let total: u32 = tokens.iter().map(|t| t.len).sum();
         assert_eq!(total as usize, text.len());
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_one_error_outside_the_declaration() {
+        let text = "\u{feff}class A {}";
+        assert_eq!(kinds(text), kinds("class A {}"));
+        let (_, errors) = tokenize(text);
+        assert_eq!(errors.len(), 1);
+        assert_eq!((errors[0].offset, errors[0].len), (0, 3));
+        assert!(kinds("class \u{feff}A {}").contains(&ERROR_TOKEN));
     }
 
     #[test]

@@ -171,7 +171,14 @@ pub(super) fn add_package_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         .syntax()
         .children_with_tokens()
         .find(|element| !element.kind().is_trivia())
-        .map_or(TextSize::from(0), |element| element.text_range().start());
+        .map_or_else(
+            // 只有空白和注释：放在文件开头，在 BOM 之后
+            || match cu.syntax().text().char_at(0.into()) {
+                Some(bom @ '\u{feff}') => TextSize::of(bom),
+                _ => TextSize::from(0),
+            },
+            |element| element.text_range().start(),
+        );
     if ctx.range.start() > offset {
         return;
     }

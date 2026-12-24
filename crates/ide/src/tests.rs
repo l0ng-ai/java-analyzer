@@ -1602,6 +1602,17 @@ $0class Wrong {}
 }
 
 #[test]
+fn assist_add_package_declaration_after_a_byte_order_mark() {
+    let mut fx = fixture("//- /app/src/main/java/com/example/Empty.java\n\u{feff}$0\n");
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "add_package").expect("应当提供添加包声明的修复");
+    assert_eq!(text, "\u{feff}package com.example;\n\n\n");
+}
+
+#[test]
 fn rename_local_variable() {
     let fx = fixture("class Main {\n    int f() {\n        int co$0unt = 1;\n        count++;\n        return count;\n    }\n}\n");
     let change = crate::rename::rename(&fx.db, position(&fx), "total").unwrap();

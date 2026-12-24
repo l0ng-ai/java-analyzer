@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use encoding_rs::Encoding;
@@ -134,6 +135,13 @@ pub fn decode(bytes: Vec<u8>, encoding: Option<&'static Encoding>) -> String {
 /// 读文件；非法 UTF-8 用替换字符兜底。不在源码根下的文件（配置文件等）用这个。
 pub fn read_file_lossy(path: &Path) -> Option<String> {
     read_file(path, None)
+}
+
+/// 磁盘上的文件是不是以 UTF-8 的 BOM 开头。
+pub fn starts_with_utf8_bom(path: &Path) -> bool {
+    let mut head = [0; 3];
+    std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut head).is_ok())
+        && head == *b"\xef\xbb\xbf"
 }
 
 /// 读文件并按 [`decode`] 的规则解码。

@@ -15,7 +15,7 @@ pub struct LineCol {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineIndex {
-    /// 每一行的起始偏移；第一个元素恒为 0
+    /// 每一行的起始偏移；第一个元素是 0，或者不算进第一行的 BOM 的长度
     line_starts: Vec<TextSize>,
     len: TextSize,
 }
@@ -48,12 +48,19 @@ impl LineIndex {
         }
     }
 
+    /// 第一行的列从开头的 BOM 之后算起。调用方保证文本以 BOM 开头。
+    pub fn after_bom(&self) -> LineIndex {
+        let mut index = self.clone();
+        index.line_starts[0] = TextSize::of('\u{feff}');
+        index
+    }
+
     pub fn line_count(&self) -> u32 {
         self.line_starts.len() as u32
     }
 
     pub fn line_col(&self, offset: TextSize) -> LineCol {
-        let offset = offset.min(self.len);
+        let offset = offset.min(self.len).max(self.line_starts[0]);
         let line = self.line_starts.partition_point(|start| *start <= offset) - 1;
         LineCol {
             line: line as u32,
@@ -139,6 +146,19 @@ impl LineIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_after_a_byte_order_mark() {
+        let text = "\u{feff}é x\ny";
+        let index = LineIndex::new(text).after_bom();
+        let at = |offset: u32| index.line_col(offset.into());
+        assert_eq!(at(0), LineCol { line: 0, col: 0 });
+        assert_eq!(at(3), LineCol { line: 0, col: 0 });
+        assert_eq!(index.utf16_col(text, at(6)), 2);
+        assert_eq!(at(8), LineCol { line: 1, col: 0 });
+        assert_eq!(index.offset_utf16(text, 0, 0), Some(3.into()));
+        assert_eq!(index.offset_utf8_clamped(text, 0, 3), Some(6.into()));
+    }
 
     #[test]
     fn line_col_roundtrip() {

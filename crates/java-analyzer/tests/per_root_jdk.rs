@@ -542,6 +542,22 @@ const OLD: &str = "class Use {\n    boolean blank(String s) { return s.isBlank()
 /// `legacy` is a package only in the Java 9 JDK.
 const NEW: &str = "import legacy.*;\nclass Use {\n    boolean blank(String s) { return s.isBlank(); }\n    Object hex() { return legacy.Gone.hex(); }\n}\n";
 
+/// The offsets and the text read again for the line numbers both include the byte order mark.
+#[test]
+fn analysis_stats_on_a_file_with_a_byte_order_mark() {
+    let ws = workspace("byte-order-mark");
+    ws.root(
+        "bom",
+        9,
+        &[],
+        "\u{feff}class T {\nMissing x;\n/*中*/Missing y;\n}\n",
+    );
+    let (lines, text) = errors(&ws, &["bom"]);
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].starts_with("bom/src/bom.java:2:"), "{text}");
+    assert!(lines[1].starts_with("bom/src/bom.java:3:"), "{text}");
+}
+
 /// Each root alone: the old one has no `isBlank` and has `legacy.Gone`; the new one has no
 /// `legacy` package.
 #[test]

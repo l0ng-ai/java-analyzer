@@ -19,7 +19,7 @@ pub use crate::loader::{
     decode, encoding_for_label, is_editorconfig, is_lombok_config, is_resource_file,
     is_spring_config, is_spring_metadata, is_spring_resource, load_dir_configs, load_java_files,
     load_lombok_configs, load_spring_configs, read_file, read_file_lossy, select_source_root,
-    LoadedFile, SourceEncodings,
+    starts_with_utf8_bom, LoadedFile, SourceEncodings,
 };
 pub use crate::spelling::misspelled_components;
 pub use encoding_rs::Encoding;
@@ -308,6 +308,17 @@ mod tests {
         vfs.take_changes();
         vfs.set_disk_contents(path, Some("x".into()));
         assert!(!vfs.has_changes());
+    }
+
+    /// 数据库里的文本带着 BOM：只有它不同时也要取消正在进行的查询
+    #[test]
+    fn a_byte_order_mark_alone_is_a_change() {
+        let mut vfs = Vfs::default();
+        let path = Path::new("/p/A.java");
+        vfs.set_disk_contents(path, Some("\u{feff}x".into()));
+        vfs.take_changes();
+        vfs.set_overlay(path, Some("x".into()));
+        assert_eq!(vfs.take_changes().len(), 1);
     }
 
     /// 重新加载会把每个文件再读一遍；文本没变时必须保留交给数据库的那份分配，
