@@ -1013,10 +1013,43 @@ const LOMBOK_WITHOUT_STATIC_MEMBERS: &[&str] = &[
     "UtilityClass",
 ];
 
+/// 日志注解只加一个静态字段，不加方法。
+const LOMBOK_LOGS: &[&str] = &[
+    "CommonsLog",
+    "CustomLog",
+    "Flogger",
+    "JBossLog",
+    "Log",
+    "Log4j",
+    "Log4j2",
+    "Slf4j",
+    "XSlf4j",
+];
+
+/// 类或外层类的成员上有 Lombok 注解，它生成的方法没有合成，或者不一定全。
+fn has_unmodeled_lombok_members(db: &dyn base_db::Db, class: ClassId) -> bool {
+    std::iter::successors(Some(class), |class| hir_def::outer_class(db, *class)).any(|class| {
+        class_header(db, class).is_none_or(|data| {
+            data.flags.contains(Modifiers::LOMBOK_UNMODELED_METHODS)
+                || data.flags.contains(Modifiers::LOMBOK_MEMBER_GENERATES)
+                || data
+                    .fields
+                    .iter()
+                    .any(|field| field.flags.contains(Modifiers::LOMBOK_DELEGATE))
+        })
+    })
+}
+
 /// Lombok 是否可能给类加了源码里看不见的静态字段或成员类型（方法不算）。
 /// 外层类也看：`@FieldNameConstants` 会往手写的 `Fields` 里补常量，成员上的 `@Builder` 会往手写的
 /// 构建器里补字段。
 fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) -> bool {
+    has_other_lombok_annotation(db, class, false)
+}
+
+/// 类或外层类上有没有 [`LOMBOK_WITHOUT_STATIC_MEMBERS`] 以外的 Lombok 注解（或者看不出来有没有）。
+/// `only_methods`：只关心方法，日志注解不算，单个导入的别的库的注解也不算。
+fn has_other_lombok_annotation(db: &dyn base_db::Db, class: ClassId, only_methods: bool) -> bool {
     if class_header(db, class).is_none_or(|data| data.flags.contains(Modifiers::SYNTHETIC)) {
         return true;
     }
@@ -1037,10 +1070,13 @@ fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) ->
         }
         data.annotations.iter().any(|annotation| {
             let name = annotation_path(annotation).rsplit(['.', '/', '$']).next();
-            scope
-                .as_ref()
-                .is_some_and(|scope| scope.is_lombok_annotation(annotation))
-                && !name.is_some_and(|name| LOMBOK_WITHOUT_STATIC_MEMBERS.contains(&name))
+            scope.as_ref().is_some_and(|scope| {
+                scope.is_lombok_annotation(annotation)
+                    && !(only_methods && scope.imports_annotation_from_elsewhere(annotation))
+            }) && !name.is_some_and(|name| {
+                LOMBOK_WITHOUT_STATIC_MEMBERS.contains(&name)
+                    || only_methods && LOMBOK_LOGS.contains(&name)
+            })
         })
     })
 }
@@ -1102,6 +1138,45 @@ fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) 
             .to_lowercase()
             .strip_suffix(property.as_str())
             .is_some_and(|prefix| prefix.chars().count() <= 2)
+    })
+}
+
+/// 比 [`lombok_surely_lacks_method`] 多认日志注解和别的库的注解，名字则比得更宽：前缀可以来自外层类的
+/// `@Accessors`、`lombok.config` 或者算不出来的常量，所以某个字段的名字以它结尾就不算确定。
+fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
+    let Some(data) = class_data(db, class) else {
+        return false;
+    };
+    // class 文件里的方法是全的
+    if class_source_file(db, class).is_none() {
+        return true;
+    }
+    if has_unmodeled_lombok_members(db, class)
+        || has_other_lombok_annotation(db, class, true)
+        // 静态工厂方法的名字可能取不出来
+        || !data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS)
+            && LOMBOK_CONSTRUCTORS
+                .iter()
+                .any(|annotation| has_lombok_annotation(db, class, Some(annotation)))
+    {
+        return false;
+    }
+    // Lombok 把首字母转成大写：`ıd` → `getId`
+    let fold = |text: &str| -> String {
+        text.chars()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let mut names = vec![fold(name)];
+    names.extend(["get", "set", "is", "with"].iter().filter_map(|prefix| {
+        name.strip_prefix(prefix)
+            .filter(|rest| !rest.is_empty())
+            .map(fold)
+    }));
+    !data.fields.iter().any(|field| {
+        let field = fold(&field.name);
+        names.iter().any(|name| field.ends_with(name.as_str()))
     })
 }
 
@@ -2529,16 +2604,18 @@ impl InferCtx<'_> {
             return false;
         };
         let db = self.db;
-        !self.suppress_unresolved
-            && !self.extension_methods
-            && !receiver.contains_unknown()
-            && self.hierarchy_is_resolved(*class)
-            && std::iter::once(*class)
-                .chain(all_supers(db, *class).iter().copied())
-                .all(|class| {
-                    !class_may_have_lombok_members(db, class)
-                        || lombok_surely_lacks_method(db, class, name)
-                })
+        if self.suppress_unresolved
+            || self.extension_methods
+            || receiver.contains_unknown()
+            || !self.hierarchy_is_resolved(*class)
+        {
+            return false;
+        }
+        let supers = all_supers(db, *class);
+        let mut classes = std::iter::once(*class).chain(supers.iter().copied());
+        classes.clone().all(|class| {
+            !class_may_have_lombok_members(db, class) || lombok_surely_lacks_method(db, class, name)
+        }) || classes.all(|class| lombok_adds_no_method_like(db, class, name))
     }
 
     /// `Type.name`、`value.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`]
