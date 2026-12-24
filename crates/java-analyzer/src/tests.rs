@@ -7426,6 +7426,110 @@ fn files_changed_on_disk_refresh_pulled_diagnostics() {
     client.shutdown();
 }
 
+/// 包目录只改了大小写，编辑器里旧路径的文档还开着。不区分大小写的文件系统上两个路径是同一个文件，
+/// 只能索引一次，关掉旧文档后也不能留下它；区分大小写时是两个文件，照常报重复的类。
+#[test]
+fn a_file_open_under_two_spellings_is_indexed_once() {
+    let old_text = "package app.Tools;\n\npublic class Widget {}\n";
+    let new_text = "package app.tools;\n\npublic class Widget {}\n";
+    let user = "package app;\n\nimport app.tools.Widget;\n\nclass Use {\n    Widget w;\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Tools/Widget.java", old_text),
+        ("src/app/Use.java", user),
+    ]);
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let old_url = project.url("src/app/Tools/Widget.java");
+    let new_url = project.url("src/app/tools/Widget.java");
+    let user_url = project.url("src/app/Use.java");
+    client.open(&old_url, old_text);
+    client.open(&user_url, user);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+
+    let ignores_case = project.path("src/app/tools").exists();
+    if ignores_case {
+        std::fs::rename(project.path("src/app/Tools"), project.path("src/app/tools")).unwrap();
+    } else {
+        std::fs::create_dir(project.path("src/app/tools")).unwrap();
+    }
+    std::fs::write(project.path("src/app/tools/Widget.java"), new_text).unwrap();
+    // 旧文档也换成了新的文本
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": old_url, "version": 2 },
+            "contentChanges": [{ "text": new_text }],
+        }),
+    );
+    client.open(&new_url, new_text);
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [
+            { "uri": old_url, "type": 1 },
+            { "uri": new_url, "type": 1 },
+        ] }),
+    );
+
+    let widgets = |client: &mut Client| -> Vec<Url> {
+        let result = client.request_raw("workspace/symbol", json!({ "query": "Widget" }));
+        let mut urls: Vec<Url> = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| Url::parse(symbol["location"]["uri"].as_str().unwrap()).unwrap())
+            // 模糊搜索也会找到 JDK 里的类
+            .filter(|url| *url == old_url || *url == new_url)
+            .collect();
+        urls.sort();
+        urls
+    };
+    // 只报在靠后的那个文件上；没有 JDK 时不报语义诊断
+    let duplicates = |client: &mut Client| -> usize {
+        [&old_url, &new_url]
+            .map(|url| {
+                let report = client.request_raw(
+                    "textDocument/diagnostic",
+                    json!({ "textDocument": { "uri": url } }),
+                );
+                let items = report["items"].as_array().unwrap();
+                items
+                    .iter()
+                    .filter(|d| d["code"] == "duplicate-class")
+                    .count()
+            })
+            .iter()
+            .sum()
+    };
+    let expected = usize::from(!ignores_case && std::env::var_os("JAVA_HOME").is_some());
+    assert_eq!(duplicates(&mut client), expected);
+    if ignores_case {
+        assert_eq!(widgets(&mut client), [new_url.clone()]);
+        wait_pulled(&mut client, &old_url, "package-mismatch", 0);
+    } else {
+        assert_eq!(widgets(&mut client), [old_url.clone(), new_url.clone()]);
+    }
+
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": old_url } }),
+    );
+    if ignores_case {
+        assert_eq!(widgets(&mut client), [new_url.clone()]);
+        assert_eq!(
+            definition_target(&mut client, &user_url, user, "Widget w"),
+            new_url
+        );
+    }
+    client.shutdown();
+}
+
 #[test]
 fn spring_config_associations_cover_both_directions() {
     let properties = "app.timeout=60\napp.enabled=true\n";
