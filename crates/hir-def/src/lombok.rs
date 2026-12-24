@@ -1231,12 +1231,14 @@ fn parent_builder(
 /// ```
 ///
 /// 父类构建器的设置方法通过继承得到，在子类构建器上返回 `B`，所以先调父类的设置方法再调子类的
-/// 也能接着链下去。实际创建实例的私有类 `FooBuilderImpl` 外面看不到，不生成。
+/// 也能接着链下去。实际创建实例的私有类 `FooBuilderImpl` 外面看不到，不生成；用户自己写了的
+/// （在 `members` 里）由 [`complete_builder_impl`] 补上缺的方法。
 fn add_super_builder(
     data: &mut ClassData,
     ann: &[SmolStr],
     template: &str,
     params: Vec<BuilderParam>,
+    members: &mut [Option<ClassData>],
     out: &mut Vec<ClassData>,
 ) {
     const KIND: &str = "SuperBuilder";
@@ -1311,6 +1313,7 @@ fn add_super_builder(
     }
     // 抽象类没有 `builder()` / `toBuilder()`：没有可以实例化的构建器
     if !data.flags.is_abstract() {
+        complete_builder_impl(data, &class_name, build_name, members);
         let builder_method = option(ann, KIND, "builderMethodName").unwrap_or("builder");
         if !builder_method.is_empty() && !declared(data, builder_method, 0) {
             let mut factory = method(
@@ -1334,6 +1337,62 @@ fn add_super_builder(
         }
     }
     out.push(builder);
+}
+
+/// 用户自己写了 `@SuperBuilder` 的 `FooBuilderImpl`：Lombok 总是生成 `self()`，没有叫 `build` 的方法
+/// （不看形参）时生成 `build()`。不是静态的、抽象的 `FooBuilderImpl` Lombok 报错，不补。生成的
+/// 返回类型用外层泛型类的类型参数名，`FooBuilderImpl` 的类型参数不同名时编译不过，也不补。
+fn complete_builder_impl(
+    data: &ClassData,
+    builder_name: &str,
+    build_name: &str,
+    members: &mut [Option<ClassData>],
+) {
+    let binary = format!("{}${builder_name}Impl", data.binary_name);
+    let names =
+        |params: &[TypeParamData]| -> Vec<Name> { params.iter().map(|p| p.name.clone()).collect() };
+    let own = names(&data.type_params);
+    let Some(builder_impl) = members.iter_mut().flatten().find(|c| {
+        c.binary_name == binary
+            && c.kind == ClassKind::Class
+            && c.flags.is_static()
+            && !c.flags.is_abstract()
+            && (own.is_empty() || names(&c.type_params) == own)
+    }) else {
+        return;
+    };
+    if !declared(builder_impl, "self", 0) {
+        builder_impl.methods.push(method(
+            Name::new("self"),
+            Vec::new(),
+            applied(&binary, &data.type_params),
+            Modifiers(Modifiers::PROTECTED | Modifiers::SYNTHETIC),
+            data.decl,
+        ));
+    }
+    // 生成的 `build()` 返回 `Foo<T>`：外层类是泛型时，`FooBuilderImpl` 直接继承 `FooBuilder<T, ..>` 才
+    // 确定它能实现父类的，传别的类型实参、中间隔着自己写的类时保守地不补
+    let returns_own = own.is_empty()
+        || builder_impl
+            .superclass
+            .as_ref()
+            .and_then(type_parts)
+            .is_some_and(|(name, args)| {
+                name == builder_name
+                    && args.iter().zip(&own).all(|(arg, own)| {
+                        type_parts(arg)
+                            .is_some_and(|(name, args)| name == own.as_str() && args.is_empty())
+                    })
+            });
+    if returns_own && !builder_impl.methods.iter().any(|m| m.name == build_name) {
+        builder_impl.methods.push(method(
+            Name::new(build_name),
+            Vec::new(),
+            generic_self(data),
+            SYNTHETIC_PUBLIC,
+            data.decl,
+        ));
+    }
 }
 
 /// Lombok 的 `camelCaseToConstant`：第一个之后的每个大写字母前都加 `_`（`aURL` 是 `A_U_R_L`），
@@ -1482,6 +1541,7 @@ pub(crate) fn apply(
     data: &mut ClassData,
     input: &LombokInput,
     config: &LombokConfig,
+    members: &mut [Option<ClassData>],
 ) -> Vec<ClassData> {
     let mut generated = Vec::new();
     // 构建器的类名可能算不准；旧版本（1.18.4 之前）的 `@FieldNameConstants` 可以写在字段上，
@@ -1881,6 +1941,7 @@ pub(crate) fn apply(
                 &class_ann,
                 config.builder_template(),
                 field_params(),
+                members,
                 &mut generated,
             );
         }
@@ -2318,6 +2379,55 @@ mod tests {
         let of = data.methods.iter().find(|m| m.name == "of").unwrap();
         assert!(of.flags.is_static());
         assert_eq!(of.type_params.len(), 1);
+    }
+
+    #[test]
+    fn super_builder_completes_a_declared_impl() {
+        let methods = |modifiers: &str, attrs: &str, body: &str| {
+            let text = format!(
+                "@lombok.experimental.SuperBuilder{attrs} {modifiers} P {{ int a; \
+                 static class PBuilderImpl extends PBuilder<P, PBuilderImpl> {{ {body} }} }}"
+            );
+            methods_of(&text, "PBuilderImpl")
+        };
+        assert_eq!(methods("class", "", ""), ["<init>/0", "build/0", "self/0"]);
+        assert_eq!(
+            methods("class", "", "public P build() { return null; }"),
+            ["<init>/0", "build/0", "self/0"]
+        );
+        // 叫 `build` 的方法（`@Tolerate` 的除外，这里不区分）让 Lombok 不再生成 `build()`
+        assert_eq!(
+            methods("class", "", "public P build(int x) { return null; }"),
+            ["<init>/0", "build/1", "self/0"]
+        );
+        assert_eq!(
+            methods("class", "(buildMethodName = \"make\")", ""),
+            ["<init>/0", "make/0", "self/0"]
+        );
+        // 抽象类没有可以实例化的构建器，Lombok 不管这个类
+        assert_eq!(methods("abstract class", "", ""), ["<init>/0"]);
+
+        let declared = |outer: &str, builder_impl: &str| {
+            let text = format!(
+                "@lombok.experimental.SuperBuilder class {outer} {{ int a; {builder_impl} {{}} }}"
+            );
+            methods_of(&text, "PBuilderImpl")
+        };
+        let both = ["<init>/0", "build/0", "self/0"];
+        let same = "static class PBuilderImpl<T> extends PBuilder<T, P<T>, PBuilderImpl<T>>";
+        assert_eq!(declared("P<T>", same), both);
+        let generic = "static class PBuilderImpl<Z> extends PBuilder<P, PBuilderImpl<Z>>";
+        assert_eq!(declared("P", generic), both);
+        // Lombok 报错，或者生成的方法编译不过
+        let inner = "class PBuilderImpl extends PBuilder<P, PBuilderImpl>";
+        assert_eq!(declared("P", inner), ["<init>/0"]);
+        let renamed = "static class PBuilderImpl<X> extends PBuilder<X, P<X>, PBuilderImpl<X>>";
+        assert_eq!(declared("P<T>", renamed), ["<init>/0"]);
+        let other_argument =
+            "static class PBuilderImpl<T> extends PBuilder<T[], P<T[]>, PBuilderImpl<T>>";
+        assert_eq!(declared("P<T>", other_argument), ["<init>/0", "self/0"]);
+        let indirect = "static class PBuilderImpl<T> extends Mid<T, PBuilderImpl<T>>";
+        assert_eq!(declared("P<T>", indirect), ["<init>/0", "self/0"]);
     }
 
     #[test]
