@@ -22,8 +22,8 @@ use std::{
 };
 
 use base_db::{
-    Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ModuleId, Scope, SourceRoot,
-    SourceRootKind,
+    Compilation, CompiledDir, Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData,
+    ModuleId, PathFilter, Scope, SourceRoot, SourceRootKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -136,6 +136,36 @@ struct RawRelocation {
     version: Option<String>,
 }
 
+/// build-helper-maven-plugin 的一个 execution，或者插件级的配置（`id` 为 `None`，对全部 execution
+/// 生效）。
+#[derive(Clone, Debug)]
+struct AddedSources {
+    id: Option<String>,
+    /// 编译 main、test 之前一定会加进去的目录（未插值）；写法不能确定时为 `None`
+    dirs: Option<[Vec<String>; 2]>,
+}
+
+/// maven-compiler-plugin 编译源码目录里的哪些文件。
+#[derive(Clone, Debug, Default, PartialEq)]
+enum CompileFilter {
+    #[default]
+    All,
+    /// 未插值
+    Matching(PathFilter),
+    /// 有多处配置要合并，或者写法不能确定
+    Unclear,
+}
+
+impl CompileFilter {
+    fn merge(&mut self, other: &CompileFilter) {
+        if *self == CompileFilter::All {
+            *self = other.clone();
+        } else if *other != CompileFilter::All && self != other {
+            *self = CompileFilter::Unclear;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RawPom {
     parent: Option<RawParent>,
@@ -155,6 +185,10 @@ struct RawPom {
     /// build-helper-maven-plugin 的 add-source / add-test-source 额外源码目录（未插值）
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
+    /// 上面两项里能确定生效的，见 [`added_sources`]
+    added_sources: Vec<AddedSources>,
+    /// main 和 test 各编译哪些文件
+    compile_filters: [CompileFilter; 2],
     /// `<build>` 里的 `directory`、`outputDirectory`、`testOutputDirectory`
     build_dir: Option<String>,
     output_dir: Option<String>,
@@ -279,14 +313,24 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         == Some("groovy-eclipse-compiler")
             });
         }
+        // Maven 4 的 `<sources>` 取代 `<sourceDirectory>`
+        if build.child("sources").is_some() {
+            pom.compile_filters = [CompileFilter::Unclear, CompileFilter::Unclear];
+        }
         let plugin_lists = [
-            build.child("plugins"),
-            build.path(&["pluginManagement", "plugins"]),
+            (build.child("plugins"), false),
+            (build.path(&["pluginManagement", "plugins"]), true),
         ];
-        for plugins in plugin_lists.into_iter().flatten() {
-            for plugin in plugins.children_named("plugin") {
+        for (plugins, managed) in plugin_lists {
+            for plugin in plugins.into_iter().flat_map(|p| p.children_named("plugin")) {
                 match plugin.child_text("artifactId") {
-                    Some("maven-compiler-plugin") => {}
+                    Some("maven-compiler-plugin") => {
+                        for (all, own) in
+                            pom.compile_filters.iter_mut().zip(compile_filters(plugin))
+                        {
+                            all.merge(&own);
+                        }
+                    }
                     Some("maven-toolchains-plugin") => {
                         if let Some(version) = toolchain_jdk_version(plugin) {
                             pom.toolchain_jdk = Some(version);
@@ -297,6 +341,7 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         let (extra, extra_test) = build_helper_sources(plugin);
                         pom.extra_sources.extend(extra);
                         pom.extra_test_sources.extend(extra_test);
+                        pom.added_sources.extend(added_sources(plugin, managed));
                         continue;
                     }
                     _ => continue,
@@ -379,6 +424,105 @@ fn build_helper_sources(plugin: &XmlNode) -> (Vec<String>, Vec<String>) {
         }
     }
     (main, test)
+}
+
+/// 和 [`build_helper_sources`] 读的是同一个插件，但只认一定在编译之前生效的写法；`managed`：写在
+/// `<pluginManagement>` 里，不一定运行。
+fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
+    const BEFORE_COMPILE: &[&str] = &[
+        "validate",
+        "initialize",
+        "generate-sources",
+        "process-sources",
+        "generate-resources",
+        "process-resources",
+    ];
+    const BEFORE_TEST_COMPILE: &[&str] = &[
+        "compile",
+        "process-classes",
+        "generate-test-sources",
+        "process-test-sources",
+        "generate-test-resources",
+        "process-test-resources",
+    ];
+    let inherited = |node: &XmlNode| !node.child("inherited").is_some_and(|n| n.text != "true");
+    let read = |execution: &XmlNode| {
+        let config = execution.child("configuration")?;
+        let only_sources = config.children.iter().all(|c| c.name == "sources");
+        if managed || !inherited(plugin) || !inherited(execution) || !only_sources {
+            return None;
+        }
+        let goals = execution.child("goals")?;
+        let has_goal = |name: &str| goals.children_named("goal").any(|goal| goal.text == name);
+        // 空的 `<phase/>` 和 `none` 一样不运行
+        let phase = execution.child("phase").map(|phase| phase.text.as_str());
+        let dirs = |goal: &str, phases: &[&[&str]]| -> Option<Vec<String>> {
+            if !has_goal(goal) {
+                return Some(Vec::new());
+            }
+            if !phase.is_none_or(|phase| phases.iter().any(|p| p.contains(&phase))) {
+                return None;
+            }
+            let sources = config.child("sources")?.children_named("source");
+            let sources = sources.map(|source| source.text.clone());
+            Some(sources.filter(|source| !source.is_empty()).collect())
+        };
+        Some([
+            dirs("add-source", &[BEFORE_COMPILE])?,
+            dirs("add-test-source", &[BEFORE_COMPILE, BEFORE_TEST_COMPILE])?,
+        ])
+    };
+    let config = plugin.child("configuration").map(|_| AddedSources {
+        id: None,
+        dirs: None,
+    });
+    let executions = plugin.child("executions").into_iter();
+    let executions = executions.flat_map(|e| e.children_named("execution"));
+    config
+        .into_iter()
+        .chain(executions.map(|execution| AddedSources {
+            id: Some(text(execution, "id").unwrap_or_else(|| "default".to_owned())),
+            dirs: read(execution),
+        }))
+        .collect()
+}
+
+/// maven-compiler-plugin 的 main、test 编译各用哪些 `<includes>` / `<excludes>`。
+fn compile_filters(plugin: &XmlNode) -> [CompileFilter; 2] {
+    let executions = plugin.child("executions").into_iter();
+    let mut executions = executions.flat_map(|e| e.children_named("execution"));
+    let names = [["includes", "excludes"], ["testIncludes", "testExcludes"]];
+    let configures = |config: &XmlNode, name: &str| config.child(name).is_some();
+    let unclear = executions.any(|execution| {
+        let phase = execution.child("phase");
+        phase.is_some_and(|phase| matches!(phase.text.as_str(), "" | "none"))
+            || execution.child("configuration").is_some_and(|config| {
+                let mut names = names.iter().flatten().chain(&["compileSourceRoots"]);
+                names.any(|name| configures(config, name))
+            })
+    });
+    let config = plugin.child("configuration");
+    if unclear || config.is_some_and(|config| configures(config, "compileSourceRoots")) {
+        return [CompileFilter::Unclear, CompileFilter::Unclear];
+    }
+    names.map(|[includes, excludes]| {
+        let patterns = |name: &str| -> Option<Vec<String>> {
+            let Some(list) = config.and_then(|config| config.child(name)) else {
+                return Some(Vec::new());
+            };
+            let patterns: Vec<String> = list.children.iter().map(|p| p.text.clone()).collect();
+            (!patterns.is_empty() && patterns.iter().all(|p| !p.is_empty())).then_some(patterns)
+        };
+        match (patterns(includes), patterns(excludes)) {
+            (Some(includes), Some(excludes)) if includes.is_empty() && excludes.is_empty() => {
+                CompileFilter::All
+            }
+            (Some(includes), Some(excludes)) => {
+                CompileFilter::Matching(PathFilter { includes, excludes })
+            }
+            _ => CompileFilter::Unclear,
+        }
+    })
 }
 
 /// maven-toolchains-plugin 配置里的 JDK 版本：插件级的 `<configuration>` 或某个 execution 的。
@@ -1369,6 +1513,10 @@ struct Effective {
     /// build-helper-maven-plugin 额外加的源码目录（未插值，和 build 目录一样先继承再按模块插值）
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
+    added_sources: Vec<AddedSources>,
+    compile_filters: [CompileFilter; 2],
+    /// 模块自己的 `<packaging>`，不继承
+    packaging: Option<String>,
     build_dir: Option<String>,
     output_dir: Option<String>,
     test_output_dir: Option<String>,
@@ -2129,6 +2277,7 @@ impl Resolver {
         let mut eff = Effective {
             dir,
             artifact: raw.artifact.clone(),
+            packaging: raw.packaging.clone(),
             incomplete: match &parent {
                 Some(parent) => parent.incomplete,
                 None => raw.parent.is_some(),
@@ -2145,6 +2294,8 @@ impl Resolver {
             eff.test_source_dir = parent.test_source_dir.clone();
             eff.extra_sources = parent.extra_sources.clone();
             eff.extra_test_sources = parent.extra_test_sources.clone();
+            eff.added_sources = parent.added_sources.clone();
+            eff.compile_filters = parent.compile_filters.clone();
             eff.build_dir = parent.build_dir.clone();
             eff.output_dir = parent.output_dir.clone();
             eff.test_output_dir = parent.test_output_dir.clone();
@@ -2318,6 +2469,10 @@ impl Resolver {
         eff.extra_sources.extend(raw.extra_sources.iter().cloned());
         eff.extra_test_sources
             .extend(raw.extra_test_sources.iter().cloned());
+        eff.added_sources.extend(raw.added_sources.iter().cloned());
+        for (all, own) in eff.compile_filters.iter_mut().zip(&raw.compile_filters) {
+            all.merge(own);
+        }
         let mut seen = FxHashSet::default();
         eff.extra_sources
             .retain(|source| seen.insert(source.clone()));
@@ -2902,22 +3057,24 @@ fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// `<sourceDirectory>` 这类配置写的源码目录。
+fn source_path(eff: &Effective, dir: &str) -> PathBuf {
+    eff.dir.join(interpolate(dir, &eff.properties))
+}
+
+fn without_parent_dirs(path: PathBuf) -> PathBuf {
+    if path.components().any(|part| part == Component::ParentDir) {
+        crate::canonicalize(&path).unwrap_or(path)
+    } else {
+        path
+    }
+}
+
 fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
-    let resolve = |dir: &str| {
-        let path = PathBuf::from(interpolate(dir, &eff.properties));
-        if path.is_absolute() {
-            path
-        } else {
-            eff.dir.join(path)
-        }
-    };
+    let resolve = |dir: &str| source_path(eff, dir);
     let mut roots = Vec::new();
     let mut add = |path: PathBuf, kind, configured| {
-        let path = if path.components().any(|part| part == Component::ParentDir) {
-            crate::canonicalize(&path).unwrap_or(path)
-        } else {
-            path
-        };
+        let path = without_parent_dirs(path);
         // 显式配置的目录可能稍后才创建。
         let keep = match path.metadata() {
             Ok(metadata) => metadata.is_dir(),
@@ -2959,6 +3116,74 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
     let mut seen = FxHashSet::default();
     roots.retain(|root| seen.insert((root.path.clone(), root.kind)));
     roots
+}
+
+/// main 和 test 编译哪些目录。只收能确定的写法，其余的不列：那里的类照常报不存在。
+fn compilations(eff: &Effective) -> [Compilation; 2] {
+    let compiles_java = matches!(
+        eff.packaging.as_deref(),
+        None | Some("jar" | "war" | "ejb" | "maven-plugin" | "bundle")
+    );
+    if !compiles_java || eff.incomplete {
+        return Default::default();
+    }
+    // `skipAddSource` / `skipAddTestSource` 也可以用属性设置
+    let mut properties = eff.properties.keys();
+    let added_unclear = eff.added_sources.iter().any(|added| added.id.is_none())
+        || properties.any(|name| name.starts_with("buildhelper."));
+    // 同一个 id 的 execution 写了几处时 Maven 会合并
+    let written_once = |added: &&AddedSources| {
+        let mut others = eff
+            .added_sources
+            .iter()
+            .filter(|other| other.id == added.id);
+        others.nth(1).is_none()
+    };
+    let added: Vec<&[Vec<String>; 2]> = eff
+        .added_sources
+        .iter()
+        .filter(|_| !added_unclear)
+        .filter(written_once)
+        .filter_map(|added| added.dirs.as_ref())
+        .collect();
+    let own = [
+        eff.source_dir.as_deref().unwrap_or("src/main/java"),
+        eff.test_source_dir.as_deref().unwrap_or("src/test/java"),
+    ];
+    [0, 1].map(|set| {
+        let filters = match &eff.compile_filters[set] {
+            CompileFilter::All => Vec::new(),
+            CompileFilter::Matching(filter) => {
+                let patterns = |list: &[String]| -> Vec<String> {
+                    list.iter()
+                        .map(|p| interpolate(p, &eff.properties))
+                        .collect()
+                };
+                let (includes, excludes) = (patterns(&filter.includes), patterns(&filter.excludes));
+                // `%regex[..]`、`glob:..` 和没有定义的属性
+                if includes
+                    .iter()
+                    .chain(&excludes)
+                    .any(|p| p.contains(['%', ':', '$']))
+                {
+                    return Compilation::default();
+                }
+                vec![Arc::new(PathFilter { includes, excludes })]
+            }
+            CompileFilter::Unclear => return Compilation::default(),
+        };
+        let added = added.iter().flat_map(|dirs| &dirs[set]).map(String::as_str);
+        Compilation {
+            sources: std::iter::once(own[set])
+                .chain(added)
+                .map(|dir| CompiledDir {
+                    path: without_parent_dirs(source_path(eff, dir)),
+                    filters: filters.clone(),
+                })
+                .collect(),
+            class_dirs: Vec::new(),
+        }
+    })
 }
 
 /// 编译输出目录：默认 `target/classes` 和 `target/test-classes`，可被 `<build>` 里的配置覆盖。
@@ -4110,7 +4335,7 @@ fn import_once(
             name: eff.artifact.clone(),
             root: eff.dir.clone(),
             source_roots: roots,
-            compilations: Default::default(),
+            compilations: compilations(&eff),
             language_level: eff.level,
             test_language_level: eff.test_level,
             // JDK 的 API 整个工作区共用一份：测试代码用更高的 `--release` 编译时放宽到它
@@ -5982,6 +6207,146 @@ mod tests {
                 (child.join("server/src/test/java"), SourceRootKind::Test),
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只有确定会参与编译的目录才列进 [`ModuleData::compilations`]。
+    #[test]
+    fn compilations_list_only_certain_directories() {
+        let dir = temp_dir("compilations");
+        std::fs::create_dir_all(dir.join("shared/java")).unwrap();
+        let dir = crate::canonicalize(&dir).unwrap();
+        let plugin = |artifact: &str, body: &str| {
+            format!("<plugin><artifactId>{artifact}</artifactId>{body}</plugin>")
+        };
+        let compiler = |body: &str| plugin("maven-compiler-plugin", body);
+        let config = |body: &str| compiler(&format!("<configuration>{body}</configuration>"));
+        let execution = |id: &str, head: &str, goal: &str, config: &str| {
+            format!(
+                "<execution><id>{id}</id>{head}<goals><goal>{goal}</goal></goals><configuration>\
+                 <sources><source>${{project.basedir}}/../shared/java</source></sources>{config}\
+                 </configuration></execution>"
+            )
+        };
+        let helper = |executions: &str| {
+            plugin(
+                "build-helper-maven-plugin",
+                &format!("<executions>{executions}</executions>"),
+            )
+        };
+        let phase = |phase: &str| format!("<phase>{phase}</phase>");
+        let borrow_main = helper(&execution("x", "", "add-source", ""));
+        let import = |parent: &str, managed: &str, head: &str, plugins: &str| {
+            let build = |managed: &str, plugins: &str| {
+                format!(
+                    "<build><pluginManagement><plugins>{managed}</plugins></pluginManagement>\
+                     <plugins>{plugins}</plugins></build>"
+                )
+            };
+            write(
+                &dir.join("pom.xml"),
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>1</version><packaging>pom</packaging>{}</project>",
+                    build(managed, parent)
+                ),
+            );
+            write(
+                &dir.join("app/pom.xml"),
+                &format!(
+                    "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>1</version></parent><artifactId>app</artifactId>{head}{}</project>",
+                    build("", plugins)
+                ),
+            );
+            let mut resolver = resolver(dir.join("repo"));
+            let eff = resolver.effective(&dir.join("app/pom.xml"), 0).unwrap();
+            compilations(&eff).map(|compilation| {
+                let sources = compilation.sources.iter().map(|source| {
+                    let path = source.path.strip_prefix(&dir).unwrap();
+                    let mut text = path.to_string_lossy().replace('\\', "/");
+                    for filter in &source.filters {
+                        text += &format!(" +{:?} -{:?}", filter.includes, filter.excludes);
+                    }
+                    text
+                });
+                sources.collect::<Vec<_>>().join(", ")
+            })
+        };
+        let (main, test) = ("app/src/main/java", "app/src/test/java");
+        let borrowed = format!("{main}, shared/java");
+        let test_borrowed = format!("{test}, shared/java");
+
+        // 目录从哪里来
+        assert_eq!(import("", "", "", ""), [main, test]);
+        assert_eq!(import("", "", "", &borrow_main), [&*borrowed, test]);
+        assert_eq!(import(&borrow_main, "", "", ""), [&*borrowed, test]);
+        let borrow_test = |head: &str| helper(&execution("x", head, "add-test-source", ""));
+        for head in ["", &phase("process-classes")] {
+            let plugins = borrow_test(head);
+            assert_eq!(import("", "", "", &plugins), [main, &*test_borrowed]);
+        }
+        let not_certain = [
+            borrow_test(&phase("package")),
+            helper(&execution("x", &phase("process-classes"), "add-source", "")),
+            helper(&execution("x", &phase("none"), "add-source", "")),
+            helper(&execution("x", "<phase/>", "add-source", "")),
+            helper(&execution(
+                "x",
+                "",
+                "add-source",
+                "<skipAddSource>true</skipAddSource>",
+            )),
+            helper(&execution(
+                "x",
+                "<inherited>false</inherited>",
+                "add-source",
+                "",
+            )),
+            borrow_main.replace(
+                "</plugin>",
+                "<configuration><skip>true</skip></configuration></plugin>",
+            ),
+        ];
+        for plugins in &not_certain {
+            assert_eq!(import("", "", "", plugins), [main, test], "{plugins}");
+        }
+        let unbind = helper("<execution><id>x</id><phase>none</phase></execution>");
+        assert_eq!(import(&borrow_main, "", "", &unbind), [main, test]);
+        assert_eq!(import("", &borrow_main, "", ""), [main, test]);
+        let skip = "<properties><buildhelper.addsource.skip>true</buildhelper.addsource.skip></properties>";
+        assert_eq!(import("", "", skip, &borrow_main), [main, test]);
+        assert_eq!(import("", "", "<packaging>pom</packaging>", ""), ["", ""]);
+
+        // 编译其中的哪些文件
+        let head = "<properties><skipped>demo/skip/**</skipped></properties>";
+        let excludes = config("<excludes><exclude>${skipped}</exclude></excludes>");
+        let filtered = format!("{main} +[] -[\"demo/skip/**\"]");
+        assert_eq!(import("", "", head, &excludes), [&*filtered, test]);
+        assert_eq!(import("", &excludes, head, &config("")), [&*filtered, test]);
+        assert_eq!(import(&excludes, "", head, &excludes), [&*filtered, test]);
+        let includes = config("<testIncludes><include>**/*Test.java</include></testIncludes>");
+        let filtered = format!("{test} +[\"**/*Test.java\"] -[]");
+        assert_eq!(import("", "", "", &includes), [main, &*filtered]);
+        let other = config("<excludes><exclude>other/**</exclude></excludes>");
+        assert_eq!(import(&other, "", head, &excludes), ["", test]);
+        for exclude in ["${undefined}/**", "%regex[demo.*]", ""] {
+            let excludes = format!("<excludes><exclude>{exclude}</exclude></excludes>");
+            assert_eq!(
+                import("", "", "", &config(&excludes)),
+                ["", test],
+                "{exclude}"
+            );
+        }
+        for execution in [
+            "<phase>none</phase>",
+            "<phase/>",
+            "<configuration><excludes><exclude>demo/**</exclude></excludes></configuration>",
+        ] {
+            let execution = format!("<execution><id>default-compile</id>{execution}</execution>");
+            let plugins = compiler(&format!("<executions>{execution}</executions>"));
+            assert_eq!(import("", "", "", &plugins), ["", ""], "{plugins}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

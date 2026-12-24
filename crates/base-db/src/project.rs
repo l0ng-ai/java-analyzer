@@ -50,7 +50,7 @@ pub struct Dependency {
 /// 模块的 main 或 test 编译。只列构建脚本直接写成路径的目录。
 ///
 /// 文件只归一个模块，但别的模块也可以编译它（Gradle 的 `compileJava { source "../old/src" }`、
-/// `srcDir "../old/src"`）。这里只用来避免把这样的类报成不存在。
+/// `srcDir "../old/src"`，Maven 的 build-helper-maven-plugin）。这里只用来避免把这样的类报成不存在。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Compilation {
     pub sources: Vec<CompiledDir>,
@@ -66,7 +66,8 @@ pub struct CompiledDir {
     pub filters: Vec<Arc<PathFilter>>,
 }
 
-/// Gradle 的 `include` / `exclude`，相对于目录、区分大小写。没有 `include` 时全部包含。
+/// Gradle 和 maven-compiler-plugin 的 `include` / `exclude`，相对于目录、区分大小写。没有 `include`
+/// 时全部包含。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PathFilter {
     pub includes: Vec<String>,

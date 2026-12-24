@@ -120,7 +120,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Spring configuration files, `lombok.config` and `.editorconfig` are read as UTF-8 (invalid bytes
   become U+FFFD). The server never writes workspace files itself, so edits to closed files are
   saved by the editor in the encoding it uses for them.
-- **Gradle directories compiled by several modules**: a module can compile source directories that
+- **Directories compiled by several modules**: a Gradle module can compile source directories that
   belong to another module (`compileJava { source "../new/src/main/java" }`,
   `srcDir "../new/src/main/java"`). In that module, and in modules that depend on it, uses of
   those classes are not checked, and completion and navigation do not find them. A file that
@@ -140,6 +140,15 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   depends on `old`, without depending on `old` itself. As for any class of `old`, it does not
   notice that a compile task has its own class path, that a resource directory holds another class
   with that name, or that a dependency belongs to another source set or is `compileOnly`.
+  The same holds for Maven modules (`<source>../old/src/test/java</source>` of
+  `build-helper-maven-plugin`, `<sourceDirectory>`, `<testSourceDirectory>`). There the classes are
+  still reported as unresolved unless the POMs clearly add the directory before the compilation: for
+  example not when an execution of `build-helper-maven-plugin` is only managed, has
+  `<inherited>false`, is declared in several POMs, configures more than `<sources>` or runs in a
+  late phase, or when the plugin itself has a `<configuration>`. They are also reported when
+  `maven-compiler-plugin` excludes them, although `javac` can still find an excluded class through
+  its source path, when its `<includes>` and `<excludes>` belong to one execution or differ between
+  POMs, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
 - **Libraries**: sources are analyzed against the project's class path (JDK-internal classes left
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the

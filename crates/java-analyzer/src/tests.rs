@@ -968,6 +968,96 @@ fn closed_utf16_maven_entity_resolves_in_mapper() {
     }
 }
 
+/// `app` 的测试代码用 build-helper-maven-plugin 编译 `old` 的一个测试目录。
+#[test]
+fn classes_borrowed_by_a_maven_module_are_not_reported_missing() {
+    let pom = |artifact: &str, body: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+             <artifactId>{artifact}</artifactId><version>1</version>{body}</project>"
+        )
+    };
+    let root = pom(
+        "root",
+        "<packaging>pom</packaging><modules><module>old</module><module>tools/app</module></modules>",
+    );
+    let app = pom(
+        "app",
+        "<build><plugins><plugin><groupId>org.codehaus.mojo</groupId>\
+         <artifactId>build-helper-maven-plugin</artifactId><executions><execution>\
+         <goals><goal>add-test-source</goal></goals><configuration><sources>\
+         <source>${project.basedir}/../../old/src/test/java/demo/shared</source>\
+         </sources></configuration></execution></executions></plugin>\
+         <plugin><artifactId>maven-compiler-plugin</artifactId><configuration><testExcludes>\
+         <testExclude>skip/**</testExclude></testExcludes></configuration></plugin></plugins></build>",
+    );
+    let use_path = "tools/app/src/test/java/demo/app/UseShared.java";
+    let use_shared = "package demo.app;\nimport demo.shared.Shared;\nimport demo.shared.Gone;\n\
+        import demo.shared.skip.Skipped;\nimport demo.other.Other;\n\
+        class UseShared { Object made = Shared.make(); }\n";
+    let main_path = "tools/app/src/main/java/demo/app/InMain.java";
+    let in_main = "package demo.app;\nimport demo.shared.Shared;\nclass InMain {}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", &root),
+        ("old/pom.xml", &pom("old", "")),
+        ("tools/app/pom.xml", &app),
+        (
+            "old/src/test/java/demo/shared/Shared.java",
+            "package demo.shared;\npublic class Shared { public static Object make() { return null; } }\n",
+        ),
+        (
+            "old/src/test/java/demo/shared/skip/Skipped.java",
+            "package demo.shared.skip;\npublic class Skipped {}\n",
+        ),
+        (
+            "old/src/test/java/demo/other/Other.java",
+            "package demo.other;\npublic class Other {}\n",
+        ),
+        (use_path, use_shared),
+        (main_path, in_main),
+        ("jdk/release", "JAVA_VERSION=\"1.8.0_402\"\n"),
+    ]);
+    // 语义诊断需要标准库；夹具不依赖机器上安装的 JDK。
+    let mut object = class_bytes("java/lang/Object");
+    let superclass = object.len() - 10;
+    object[superclass..superclass + 2].fill(0);
+    write_jar(
+        &project.path("jdk/jre/lib/rt.jar"),
+        &[("java/lang/Object.class", object)],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "window": { "workDoneProgress": true },
+            "textDocument": { "diagnostic": {} },
+        }),
+        json!({ "jdkHome": project.path("jdk"), "maven": { "useCli": false } }),
+    );
+    client.wait_notification("$/progress", |p| {
+        p["token"] == "java-analyzer/load" && p["value"]["kind"] == "end"
+    });
+    for (path, text, missing) in [
+        (use_path, use_shared, &[2, 3, 4][..]),
+        (main_path, in_main, &[1][..]),
+    ] {
+        let uri = project.url(path);
+        client.open(&uri, text);
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+        let unresolved: Vec<_> = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"].as_str().unwrap().starts_with("unresolved-"))
+            .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(unresolved, missing, "{path}: {report}");
+    }
+    client.shutdown();
+}
+
 #[test]
 fn maven_runner_alias_does_not_hide_same_package_type() {
     let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\
