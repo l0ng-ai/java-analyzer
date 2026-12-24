@@ -363,6 +363,17 @@ impl FileScope {
         })
     }
 
+    /// 注解的首段简单名由单个导入引入，而且不是 Lombok 的。这样的导入遮住 `import lombok.*`。
+    pub fn imports_annotation_from_elsewhere(&self, annotation: &str) -> bool {
+        let first = annotation_path(annotation).split(['.', '/', '$']).next();
+        self.0.imports.iter().any(|import| {
+            !import.is_static
+                && !import.is_on_demand
+                && import.segments.first().is_some_and(|s| s != "lombok")
+                && import.segments.last().map(|s| s.as_str()) == first
+        })
+    }
+
     pub fn static_imports(&self) -> impl Iterator<Item = &Import> {
         self.0.imports.iter().filter(|i| i.is_static)
     }

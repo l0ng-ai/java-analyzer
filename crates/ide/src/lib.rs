@@ -89,7 +89,7 @@ pub use crate::{
     aop_markers::{AopAdviceKind, AopMarker, AopMarkerDirection, AopMarkerTarget},
     assists::{
         Assist, AssistKind, ExtractInterfaceInfo, ExtractInterfaceMember, InvertBooleanInfo,
-        InvertBooleanKind, RefactorProblem, RefactorSeverity,
+        InvertBooleanKind, RefactorProblem, RefactorSeverity, ADD_IMPORT_MORE,
     },
     beans::{BeanMarker, BeanMarkerDirection, BeanMarkerTarget},
     change_signature::{

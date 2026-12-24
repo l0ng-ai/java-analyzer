@@ -51,8 +51,8 @@ pub use crate::{
         lower_type, param_null_annotation, SourceMap,
     },
     modules::{
-        has_source_modules, module_graph, module_import_candidates, module_imports, ModuleGraph,
-        ModuleInfo,
+        has_module_info_file, has_source_modules, module_graph, module_import_candidates,
+        module_imports, ModuleGraph, ModuleInfo,
     },
     platform::{classes_on, is_on_earlier_platform, library_identity, Platform},
     resolver::{

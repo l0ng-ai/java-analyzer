@@ -6356,6 +6356,88 @@ class C {}
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn unimported_types_in_annotation_values_are_reported() {
+        let errors = errors_in_all_files(
+            r#"
+//- /pkg/Mode.java
+package pkg;
+public enum Mode { ASYNC }
+//- /pkg/Inner.java
+package pkg;
+public @interface Inner { Mode mode(); }
+//- /pkg/Outer.java
+package pkg;
+public @interface Outer { Inner nested(); }
+//- /use/Main.java
+package use;
+import pkg.Inner;
+import pkg.Outer;
+@interface Map {
+    int code() default 0;
+    Class<?> type() default Object.class;
+}
+class Main {
+    @Outer(nested = @Inner(mode = Mode.ASYNC))
+    @Map(code = Missing.CODE, type = Missing.class)
+    void run() {}
+}
+"#,
+        );
+        let unresolved: Vec<(&str, DiagnosticCode, &str)> = errors
+            .iter()
+            .filter(|(path, _, _)| path == "/use/Main.java")
+            .map(|(path, code, text)| (path.as_str(), *code, text.as_str()))
+            .collect();
+        assert_eq!(
+            unresolved,
+            [
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Mode"),
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Missing"),
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Missing"),
+            ],
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn compiled_generated_sources_in_annotation_values_are_clean() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/app/Map.java
+package app;
+public @interface Map {
+    int code() default 0;
+    Class<?> type() default Object.class;
+}
+//- /app/target/generated-sources/annotations/app/Generated.java
+package app;
+public class Generated {
+    public static final int CODE = 1;
+}
+//- /app/src/main/java/app/Main.java
+package app;
+class Main {
+    @Map(type = Generated.class, code = Generated.CODE)
+    void generated(@Map(type = app.Generated.class) int p) {}
+}
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+            ],
+        );
+        let main = fx.file_by_path("/app/src/main/java/app/Main.java").source;
+        let diags = diagnostics(&fx.db, main, &DiagnosticsConfig::default());
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
     /// #706：Lombok 往手写的构建器类里补存放设置项的字段。构建器实例方法里不加限定的 `label`
     /// 是构建器自己的可变字段，不是外层类的 final 实例字段（不是 static-context，也不是给 final 赋值）。
     #[test]
@@ -12055,6 +12137,23 @@ import java.lang.annotation.Repeatable;
 package java.lang.annotation;
 public @interface Repeatable { Class<?> value(); }
 "#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 注解类型的声明占满整个文件时，它和编译单元的范围相同。
+    #[test]
+    fn repeatable_annotation_filling_its_file() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+@A @A class C { }
+@interface AList { A[] value(); }
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+//- /A.java
+@java.lang.annotation.Repeatable(AList.class) @interface A { }"#,
         );
         assert!(diags.is_empty(), "{diags:?}");
     }
@@ -17910,6 +18009,132 @@ class G extends A<String> { @Override void f(String s) { } }
         assert_eq!(clashes, ["f", "f"], "{diags:?}");
     }
 
+    /// name clash 比较声明处的擦除：`Base<T>.put(T)` 擦除成 `put(Object)`，和子类的
+    /// `put(List<Integer>)` 不冲突，哪怕代换后是 `put(List<String>)`；`T` 有 `List` 上界时
+    /// 才冲突。没有覆写的抽象方法照样要报缺少实现。
+    #[test]
+    fn name_clash_compares_declared_erasures() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+class Base<T> { void put(T t) { } void all(T[] t) { } }
+class Overloads extends Base<List<String>> {
+    void put(List<Integer> l) { }
+    void all(List<Integer>[] l) { }
+}
+class Middle<U> extends Base<List<U>> { }
+class Indirect extends Middle<String> { void put(List<Integer> l) { } }
+
+class Bounded<T extends List<?>> { void put(T t) { } }
+class Clash extends Bounded<List<String>> { void put(List<Integer> l) { } }
+class Overrider extends Base<List<String>> { @Override void put(List<String> l) { } }
+class Below extends Overrider { void put(List<Integer> l) { } }
+
+interface Sink<T> { void put(T t); }
+abstract class Partial implements Sink<List<String>> { public void put(List<Integer> l) { } }
+class Missing implements Sink<List<String>> { public void put(List<Integer> l) { } }
+class Both implements Sink<List<String>> {
+    public void put(List<Integer> l) { }
+    public void put(List<String> l) { }
+}
+class Raw implements Sink<List<String>> { public void put(List l) { } }
+"#,
+        );
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code != DiagnosticCode::RawType)
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::NameClash, "put"),
+                (DiagnosticCode::NameClash, "put"),
+                (DiagnosticCode::MissingImplementation, "Missing"),
+                (DiagnosticCode::NameClash, "put"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 声明的方法覆写的方法也参与 name clash：`put(List<String>)` 覆写 `First<T>.put(T)`，
+    /// `Second<U>.put(U)` 同样擦除成 `put(Object)`。两个都覆写了就不冲突。
+    #[test]
+    fn overridden_method_clashes_with_another_supertype() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+interface First<T> { void put(T t); }
+interface Second<U> { void put(U u); }
+abstract class Different implements First<List<String>>, Second<List<Integer>> { public void put(List<String> l) { } }
+class Same implements First<String>, Second<String> { public void put(String s) { } }
+class Erased implements First<List<String>>, Second<List<Integer>> { public void put(List l) { } }
+"#,
+        );
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code != DiagnosticCode::RawType)
+            .collect();
+        assert_eq!(
+            errors,
+            [&(DiagnosticCode::NameClash, "put".to_string())],
+            "{diags:?}"
+        );
+    }
+
+    /// 父类里只是擦除后相同的重载不算实现，真正的实现访问级别更窄时照常报在类上；没有继承到的
+    /// 私有方法、重新声明成抽象的方法不算。
+    #[test]
+    fn inherited_overload_is_not_an_implementation() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+interface Sink<T> { void put(T t); }
+abstract class Partial implements Sink<List<String>> { public void put(List<Integer> l) { } }
+class Missing extends Partial { }
+
+abstract class Generic<U> implements Sink<U> { public void put(List<String> l) { } }
+class Implemented extends Generic<List<String>> { }
+
+class Narrow<T> { void put(T t) { } }
+class Weaker extends Narrow<List<String>> implements Sink<List<String>> {
+    public void put(List<Integer> l) { }
+}
+class Hidden<T> { private void put(T t) { } }
+abstract class NotInherited extends Hidden<List<String>> implements Sink<List<String>> {
+    public void put(List<Integer> l) { }
+}
+class Unrelated { void put(List<Integer> l) { } }
+abstract class Widened extends Unrelated implements Sink<List<String>> {
+    @Override public void put(List<Integer> l) { }
+}
+
+class Values { List<String> values() { return null; } }
+abstract class Redeclared extends Values { @Override abstract java.util.ArrayList<String> values(); }
+"#,
+        );
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                !matches!(
+                    code,
+                    DiagnosticCode::UnusedPrivateMember | DiagnosticCode::UnusedParameter
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::MissingImplementation, "Missing".to_string()),
+                (DiagnosticCode::InvalidOverride, "Weaker".to_string()),
+            ],
+        );
+    }
+
     /// #527：类型参数只能由 lambda / 方法引用的形参类型推断、又没有函数式接口上界时，
     /// javac 推断失败；有目标类型或显式类型实参时是合法的，lambda 的类型也不能是 `?`。
     #[test]
@@ -21020,6 +21245,96 @@ class Main {
         assert!(
             bad.iter()
                 .all(|(_, text)| text.contains("joining") || text.contains("String::length")),
+            "{diags:?}"
+        );
+    }
+    /// A generic method invocation argument whose own type variable is pinned by its own
+    /// arguments (`newListWith(-1)` gives `E = Integer`) still must not pin the outer call's
+    /// type parameter: it is a poly expression and javac infers it together with the call
+    /// (JLS 18.5.1), so `E` takes the value the outer bound requires (`Object` when another
+    /// argument forced `T = Object`). The first pass pinned `R = List<Integer>` and reported
+    /// a false argument-mismatch. Real shapes that must adapt: a varargs factory argument
+    /// next to an `Object[]` array, and a poly argument of `into(R)` on a receiver whose own
+    /// type parameter stays free. Shapes javac rejects must stay reported: an argument whose
+    /// type is written out (`new ArrayList<Integer>()`), an inner call whose type parameter
+    /// cannot take the required value (`E extends Number` vs `Object`), and an expected type
+    /// that pins `R` to a type no solution satisfies.
+    #[test]
+    fn inapplicable_call_adapts_a_generic_invocation_argument_to_the_formal_bound() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.util.Collection;
+import java.util.List;
+import java.util.ArrayList;
+
+class Arrays2 {
+    static <T> List<T> asList(T... xs) { return null; }
+    static <E extends Number> List<E> nums(E... es) { return null; }
+}
+
+class Lists2 {
+    static <E> List<E> with(E... es) { return null; }
+}
+
+interface Repo<T> {
+    <R extends Collection<T>> R into(R target);
+}
+
+final class EmptyRepo<T> implements Repo<T> {
+    private EmptyRepo() { }
+    static <T> Repo<T> getInstance() { return null; }
+    public <R extends Collection<T>> R into(R target) { return target; }
+}
+
+class Drop {
+    static <T, R extends Collection<T>> R drop(T[] array, int count, R target) { return target; }
+}
+
+class Main {
+    static Object[] objs() { return null; }
+    Object ok1() {
+        Integer[] ints = { 1 };
+        return Drop.drop(ints, 5, Lists2.with(-1));
+    }
+    Object ok2() {
+        return Drop.drop(objs(), 5, Lists2.with(-1));
+    }
+    Object ok3() {
+        return EmptyRepo.getInstance().into(Lists2.with(-1));
+    }
+    Object bad1() {
+        return Drop.drop(objs(), 5, new ArrayList<Integer>());
+    }
+    Object bad2() {
+        return Drop.drop(objs(), 5, Arrays2.nums(1));
+    }
+    List<Integer> bad3() {
+        return Drop.drop(objs(), 5, Lists2.with(-1));
+    }
+    void run() {
+        System.out.println("" + ok1() + ok2() + ok3() + bad1() + bad2() + bad3());
+    }
+}
+"#,
+        );
+        let bad: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert_eq!(bad.len(), 3, "{diags:?}");
+        assert!(
+            bad.iter()
+                .all(|(code, _)| *code == DiagnosticCode::ArgumentMismatch),
+            "{diags:?}"
+        );
+        assert!(
+            bad.iter().all(|(_, text)| text.contains("drop")),
             "{diags:?}"
         );
     }

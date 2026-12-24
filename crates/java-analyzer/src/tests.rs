@@ -1447,6 +1447,107 @@ fn wait_for_code_action(
     panic!("代码操作 `{title}` 一直没有出现");
 }
 
+/// 8 个以后接着列的导入只关联没解析的那个名字的诊断；没有这种诊断时不关联。
+#[test]
+fn extra_import_actions_carry_only_the_unresolved_name() {
+    let text = "package app;\r\n\r\nclass Main {\r\n    /* 测𝄞 */ Thing thing;\r\n}\r\n";
+    let packages: Vec<(String, String)> = (1..=9)
+        .map(|i| {
+            let class = format!("package p{i};\n\npublic class Thing {{}}\n");
+            (format!("src/p{i}/Thing.java"), class)
+        })
+        .collect();
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Main.java", text),
+    ];
+    files.extend(
+        packages
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str())),
+    );
+    for (encoding, column) in [("utf-8", 18), ("utf-16", 14)] {
+        let project = TempProject::new(&files);
+        let capabilities = json!({
+            "general": { "positionEncodings": [encoding] },
+            "textDocument": { "diagnostic": {} },
+        });
+        let mut client = Client::start(&project.root, capabilities);
+        let main = project.url("src/app/Main.java");
+        client.open(&main, text);
+        let range = |from: u32, to: u32| {
+            json!({
+                "start": { "line": 3, "character": column + from },
+                "end": { "line": 3, "character": column + to },
+            })
+        };
+        let mut imports = |cursor: u32, diagnostics: &[Value]| {
+            let actions = client.request_raw(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": main },
+                    "range": range(cursor, cursor),
+                    "context": { "diagnostics": diagnostics },
+                }),
+            );
+            let actions = actions.as_array().cloned().unwrap_or_default();
+            let carried = |title: &str| {
+                let titled = |a: &&Value| a["title"].as_str().is_some_and(|t| t.contains(title));
+                actions
+                    .iter()
+                    .find(titled)
+                    .map(|a| a["diagnostics"].clone())
+            };
+            carried("p8.Thing").zip(carried("p9.Thing"))
+        };
+        assert!(polling().any(|()| {
+            std::thread::sleep(Duration::from_millis(50));
+            imports(1, &[]).is_some()
+        }));
+        assert_eq!(imports(1, &[]), Some((Value::Null, Value::Null)));
+
+        let diagnostic =
+            |range: Value, code: &str| json!({ "range": range, "message": code, "code": code });
+        let mut other_tool = diagnostic(range(0, 5), "unresolved-type");
+        other_tool["source"] = json!("other");
+        let mut without_code = diagnostic(range(0, 5), "");
+        without_code.as_object_mut().unwrap().remove("code");
+        let unrelated = vec![
+            // 名字还没打完时的诊断
+            diagnostic(range(0, 3), "unresolved-type"),
+            diagnostic(range(1, 1), "unresolved-type"),
+            // 整个字段
+            diagnostic(range(0, 11), "unresolved-type"),
+            diagnostic(range(0, 5), "unhandled-exception"),
+            other_tool,
+            without_code,
+        ];
+        let sent = json!(unrelated);
+        assert_eq!(imports(1, &unrelated), Some((sent, Value::Null)));
+        for code in ["unresolved-type", "unresolved-name"] {
+            let own = diagnostic(range(0, 5), code);
+            let mut all = unrelated.clone();
+            all.push(own.clone());
+            for cursor in [0, 1, 5] {
+                let expected = Some((json!(all), json!([own])));
+                assert_eq!(imports(cursor, &all), expected, "{encoding} {cursor}");
+            }
+        }
+
+        // 服务器自己发的诊断
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": main } }),
+        );
+        let own = report["items"].as_array().unwrap().iter();
+        let own: Vec<&Value> = own.filter(|d| d["code"] == "unresolved-type").collect();
+        assert_eq!(own.len(), 1, "{report}");
+        assert_eq!(own[0]["range"], range(0, 5));
+        assert_eq!(own[0]["source"], "java-analyzer");
+        client.shutdown();
+    }
+}
+
 const PACKAGE_MISMATCH_CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
 const PACKAGE_MISMATCH: &str = "package a.b;\n\nclass Wrong {}\n";
 
@@ -7423,6 +7524,110 @@ fn files_changed_on_disk_refresh_pulled_diagnostics() {
     );
     client.wait_server_request("workspace/diagnostic/refresh");
     wait_pulled_unresolved(&mut client, &caller, 0);
+    client.shutdown();
+}
+
+/// 包目录只改了大小写，编辑器里旧路径的文档还开着。不区分大小写的文件系统上两个路径是同一个文件，
+/// 只能索引一次，关掉旧文档后也不能留下它；区分大小写时是两个文件，照常报重复的类。
+#[test]
+fn a_file_open_under_two_spellings_is_indexed_once() {
+    let old_text = "package app.Tools;\n\npublic class Widget {}\n";
+    let new_text = "package app.tools;\n\npublic class Widget {}\n";
+    let user = "package app;\n\nimport app.tools.Widget;\n\nclass Use {\n    Widget w;\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Tools/Widget.java", old_text),
+        ("src/app/Use.java", user),
+    ]);
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let old_url = project.url("src/app/Tools/Widget.java");
+    let new_url = project.url("src/app/tools/Widget.java");
+    let user_url = project.url("src/app/Use.java");
+    client.open(&old_url, old_text);
+    client.open(&user_url, user);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+
+    let ignores_case = project.path("src/app/tools").exists();
+    if ignores_case {
+        std::fs::rename(project.path("src/app/Tools"), project.path("src/app/tools")).unwrap();
+    } else {
+        std::fs::create_dir(project.path("src/app/tools")).unwrap();
+    }
+    std::fs::write(project.path("src/app/tools/Widget.java"), new_text).unwrap();
+    // 旧文档也换成了新的文本
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": old_url, "version": 2 },
+            "contentChanges": [{ "text": new_text }],
+        }),
+    );
+    client.open(&new_url, new_text);
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [
+            { "uri": old_url, "type": 1 },
+            { "uri": new_url, "type": 1 },
+        ] }),
+    );
+
+    let widgets = |client: &mut Client| -> Vec<Url> {
+        let result = client.request_raw("workspace/symbol", json!({ "query": "Widget" }));
+        let mut urls: Vec<Url> = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| Url::parse(symbol["location"]["uri"].as_str().unwrap()).unwrap())
+            // 模糊搜索也会找到 JDK 里的类
+            .filter(|url| *url == old_url || *url == new_url)
+            .collect();
+        urls.sort();
+        urls
+    };
+    // 只报在靠后的那个文件上；没有 JDK 时不报语义诊断
+    let duplicates = |client: &mut Client| -> usize {
+        [&old_url, &new_url]
+            .map(|url| {
+                let report = client.request_raw(
+                    "textDocument/diagnostic",
+                    json!({ "textDocument": { "uri": url } }),
+                );
+                let items = report["items"].as_array().unwrap();
+                items
+                    .iter()
+                    .filter(|d| d["code"] == "duplicate-class")
+                    .count()
+            })
+            .iter()
+            .sum()
+    };
+    let expected = usize::from(!ignores_case && std::env::var_os("JAVA_HOME").is_some());
+    assert_eq!(duplicates(&mut client), expected);
+    if ignores_case {
+        assert_eq!(widgets(&mut client), std::slice::from_ref(&new_url));
+        wait_pulled(&mut client, &old_url, "package-mismatch", 0);
+    } else {
+        assert_eq!(widgets(&mut client), [old_url.clone(), new_url.clone()]);
+    }
+
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": old_url } }),
+    );
+    if ignores_case {
+        assert_eq!(widgets(&mut client), std::slice::from_ref(&new_url));
+        assert_eq!(
+            definition_target(&mut client, &user_url, user, "Widget w"),
+            new_url
+        );
+    }
     client.shutdown();
 }
 

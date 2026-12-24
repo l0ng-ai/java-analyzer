@@ -17,7 +17,7 @@ use smol_str::SmolStr;
 
 use crate::{index_container, ClassContainer, ClassSummary};
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 #[derive(Archive, Serialize, Deserialize)]
 struct CachedSummary {
@@ -26,6 +26,10 @@ struct CachedSummary {
     super_name: Option<String>,
     interfaces: Vec<String>,
 }
+
+/// `CachedSummary::access` 里表示 `!at_own_path` 的位。class 文件只有模块描述符会用到它
+/// （`ACC_MODULE`），描述符不进索引；单独存一个字段每个类要多占 4 字节。
+const MISPLACED: u16 = 0x8000;
 
 #[derive(Archive, Serialize, Deserialize)]
 struct CachedIndex {
@@ -92,13 +96,14 @@ fn read_cache(path: &std::path::Path) -> Option<Vec<ClassSummary>> {
             .iter()
             .map(|c| ClassSummary {
                 name: SmolStr::new(c.name.as_str()),
-                access: c.access.to_native(),
+                access: c.access.to_native() & !MISPLACED,
                 super_name: c.super_name.as_ref().map(|s| SmolStr::new(s.as_str())),
                 interfaces: c
                     .interfaces
                     .iter()
                     .map(|s| SmolStr::new(s.as_str()))
                     .collect(),
+                at_own_path: c.access.to_native() & MISPLACED == 0,
             })
             .collect(),
     )
@@ -111,7 +116,10 @@ fn write_cache(path: &std::path::Path, summaries: &[ClassSummary]) -> std::io::R
             .iter()
             .map(|s| CachedSummary {
                 name: s.name.to_string(),
-                access: s.access,
+                access: match s.at_own_path {
+                    true => s.access & !MISPLACED,
+                    false => s.access | MISPLACED,
+                },
                 super_name: s.super_name.as_ref().map(|n| n.to_string()),
                 interfaces: s.interfaces.iter().map(|n| n.to_string()).collect(),
             })
@@ -126,4 +134,51 @@ fn write_cache(path: &std::path::Path, summaries: &[ClassSummary]) -> std::io::R
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     fs::write(&tmp, &bytes)?;
     fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Archive, Serialize)]
+    struct SummaryV1 {
+        name: String,
+        access: u16,
+        super_name: Option<String>,
+        interfaces: Vec<String>,
+    }
+
+    #[derive(Archive, Serialize)]
+    struct IndexV1 {
+        version: u32,
+        classes: Vec<SummaryV1>,
+    }
+
+    #[test]
+    fn index_written_by_the_previous_format_is_rebuilt() {
+        let path = std::env::temp_dir().join(format!("ja-index-{}.idx", std::process::id()));
+        let old = IndexV1 {
+            version: 1,
+            classes: vec![SummaryV1 {
+                name: "a/C".into(),
+                access: 1,
+                super_name: Some("java/lang/Object".into()),
+                interfaces: Vec::new(),
+            }],
+        };
+        fs::write(&path, rkyv::to_bytes::<rancor::Error>(&old).unwrap()).unwrap();
+        assert_eq!(read_cache(&path), None);
+
+        let summaries =
+            [("a/C", true), ("a/Boot", false)].map(|(name, at_own_path)| ClassSummary {
+                name: name.into(),
+                access: 1,
+                super_name: None,
+                interfaces: vec!["a/I".into()],
+                at_own_path,
+            });
+        write_cache(&path, &summaries).unwrap();
+        assert_eq!(read_cache(&path).as_deref(), Some(&summaries[..]));
+        fs::remove_file(path).unwrap();
+    }
 }

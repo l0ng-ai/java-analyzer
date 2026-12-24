@@ -1650,6 +1650,9 @@ fn static_context(
         if flags.is_static() || (what == base_db::trs!("字段", "field") && owner.is_interface()) {
             continue;
         }
+        if may_be_enum_label(result, &name) {
+            continue;
+        }
         if instance_available(db, sema, file, &name, declaring, false) != Some(false) {
             continue;
         }
@@ -2623,6 +2626,20 @@ fn selector_type_unknown(result: &InferenceResult, block: &SyntaxNode) -> bool {
         .is_some_and(Ty::is_unknown)
 }
 
+/// 名字单独作 `case` 标签，选择器的类型又不知道：可能是枚举常量，不是解析到的同名字段。
+fn may_be_enum_label(result: &InferenceResult, name: &SyntaxNode) -> bool {
+    name.parent()
+        .filter(|expr| expr.kind() == SyntaxKind::NAME_EXPR)
+        .and_then(|expr| expr.parent())
+        .filter(|label| label.kind() == SyntaxKind::SWITCH_LABEL)
+        .and_then(|label| {
+            label
+                .ancestors()
+                .find(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
+        })
+        .is_some_and(|block| selector_type_unknown(result, &block))
+}
+
 /// switch 选择器的类型是否不可信，见调用处。只看确定会误导的两种形状。
 fn selector_is_untrusted(
     db: &dyn Db,
@@ -2929,7 +2946,7 @@ fn return_values(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     continue;
                 }
                 match method.return_type() {
-                    Some(ty) => ty.syntax().text() != "void",
+                    Some(ty) => !ty.is_void(),
                     None => continue,
                 }
             }
@@ -3793,6 +3810,14 @@ fn method_clashes(
             {
                 continue;
             }
+            // javac 比较的是声明处的擦除：`A<T>.f(T)` 擦除成 `f(Object)`，在 `A<List<String>>`
+            // 的子类里和 `f(List<Integer>)` 只是重载。声明的方法覆写了的方法也要比较
+            if !same_declared_erasure(db, a.id, b.id)
+                && !(declared_a && overridden_clashes(db, a, b))
+                && !(declared_b && overridden_clashes(db, b, a))
+            {
+                continue;
+            }
             // 同一个类里形参完全相同是重复定义（[`duplicate_methods`]），不是 name clash
             if declared_a && declared_b && a.params == b.params {
                 continue;
@@ -3820,6 +3845,47 @@ fn method_clashes(
             ));
         }
     }
+}
+
+/// 两个方法的形参在声明处擦除后相同，类和方法自己的类型参数都擦除成上界。
+fn same_declared_erasure(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
+    let erased = |method: MethodId| {
+        let platform = hir::Platform::of_class(db, method.class);
+        method_sig(db, method)
+            .params
+            .iter()
+            .map(|param| param.erasure(db, platform).display_qualified(db))
+            .collect::<Vec<_>>()
+    };
+    erased(a) == erased(b)
+}
+
+/// `own` 覆写的某个方法和 `other` 在声明处擦除后相同：`C implements A<List<String>>,
+/// B<List<Integer>>` 的 `put(List<String>)` 覆写 `A<T>.put(T)`，它和 `B<U>.put(U)` 都擦除成
+/// `put(Object)`。
+fn overridden_clashes(db: &dyn Db, own: &InheritedMethod, other: &InheritedMethod) -> bool {
+    !own.flags.is_static()
+        && overridden_methods(db, own.id)
+            .methods
+            .iter()
+            .any(|o| same_declared_erasure(db, o.method, other.id))
+}
+
+/// `concrete` 只是代换之后再擦除才和 `abstract_method` 相同，并没有实现它：
+/// `put(List<Integer>)` 对 `I<List<String>>` 的 `put(T)`。[`method_clashes`] 不报这样的一对。
+/// 除了 `class` 自己的方法，只看继承了抽象方法的非泛型父类里的。
+fn is_unrelated_overload(
+    db: &dyn Db,
+    class: ClassId,
+    concrete: &InheritedMethod,
+    abstract_method: &InheritedMethod,
+) -> bool {
+    let owner = concrete.owner;
+    (owner == class
+        || (class_header(db, owner).is_some_and(|data| data.type_params.is_empty())
+            && hir::all_supers(db, owner).contains(&abstract_method.owner)))
+        && !same_declared_erasure(db, concrete.id, abstract_method.id)
+        && certainly_not_overriding(db, concrete.id, abstract_method.id)
 }
 
 /// 父类里的具体方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
@@ -3939,6 +4005,7 @@ fn unimplemented_abstract_methods(
                         && !c.owner_is_interface
                         && is_inherited(db, class, c)
                         && inherited_implements(db, platform, c, m)
+                        && !is_unrelated_overload(db, class, c, m)
                 })
                 && !implemented_in_superclass(db, platform, class, methods, m)
         })
@@ -3978,6 +4045,149 @@ fn is_default_method(method: &InheritedMethod) -> bool {
         && !method.flags.is_abstract()
         && !method.flags.is_static()
         && method.flags.visibility() != Visibility::Private
+}
+
+fn same_tys(db: &dyn Db, platform: hir::Platform, a: &[Ty], b: &[Ty]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_ty(db, platform, a, b))
+}
+
+/// 同一个库在工作区里有两个版本时，依赖 jar 的签名引用其中一份，自己的代码引用看得到的那一份；
+/// javac 只认看得到的。返回祖先里要换成另一份的 `(祖先, 看得到的那一份)`。
+///
+/// 只有按名字看两边的继承关系完全一样时才返回：有祖先看不到、两份的父类型不同、同一个泛型类
+/// 以不同的类型实参被继承，或者继承链上有原始类型时为 `None`，调用方照旧把各份当成不同的类型。
+fn visible_copies(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+) -> Option<Vec<(ClassId, ClassId)>> {
+    let file = hir::class_source_file(db, class)?;
+    let root = this_ty(db, class);
+    if !raw_inherited_from_ty(db, &root).is_empty() {
+        return None;
+    }
+    let mut inherited_args = FxHashMap::default();
+    let mut copies = Vec::new();
+    for ty in all_super_tys(db, platform, &root) {
+        let Ty::Class(owner, args) = &ty else {
+            continue;
+        };
+        let owner = *owner;
+        let subst = Subst::for_class(db, platform, owner, args);
+        for sup in class_supertypes(db, owner).iter() {
+            let Ty::Class(id, args) = sup.subst(&subst) else {
+                continue;
+            };
+            let known = inherited_args
+                .entry(id.binary_name(db))
+                .or_insert_with(|| args.clone());
+            if !same_tys(db, platform, known, &args) {
+                return None;
+            }
+        }
+        if owner == class {
+            continue;
+        }
+        let visible = hir::lookup_class_from(db, Some(file), &owner.binary_name(db))?;
+        if visible == owner {
+            continue;
+        }
+        let (ours, theirs) = (class_header(db, owner)?, class_header(db, visible)?);
+        let supers: Vec<Ty> = class_supertypes(db, visible)
+            .iter()
+            .map(|sup| sup.subst(&copy_subst(db, platform, visible, owner)))
+            .collect();
+        if ours.kind != theirs.kind
+            || ours.type_params.len() != theirs.type_params.len()
+            || !hierarchy_is_resolved(db, visible)
+            || !same_tys(db, platform, &class_supertypes(db, owner), &supers)
+        {
+            return None;
+        }
+        copies.push((owner, visible));
+    }
+    Some(copies)
+}
+
+/// 把副本 `from` 的类型参数按位置换成 `to` 的。
+fn copy_subst(db: &dyn Db, platform: hir::Platform, from: ClassId, to: ClassId) -> Subst {
+    match this_ty(db, to) {
+        Ty::Class(_, args) => Subst::for_class(db, platform, from, &args),
+        _ => Subst::empty(),
+    }
+}
+
+/// 两份副本里和 `method` 同名、形参个数相同的方法声明完全一样，顺序不论。
+fn same_named_methods(
+    db: &dyn Db,
+    platform: hir::Platform,
+    a: ClassId,
+    b: ClassId,
+    method: &InheritedMethod,
+) -> bool {
+    let named = |class: ClassId| -> Vec<MethodId> {
+        let Some(data) = class_data(db, class) else {
+            return Vec::new();
+        };
+        data.methods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                !m.is_constructor && m.name == method.name && m.params.len() == method.params.len()
+            })
+            .map(|(idx, _)| MethodId {
+                class,
+                idx: idx as u32,
+            })
+            .collect()
+    };
+    let flags = |id: MethodId| {
+        hir::method_data(db, id).map(|m| {
+            (
+                m.flags.is_abstract(),
+                m.flags.is_static(),
+                m.flags.visibility(),
+            )
+        })
+    };
+    let (ours, theirs) = (named(a), named(b));
+    let copy = copy_subst(db, platform, b, a);
+    let same_method = |x: MethodId, y: MethodId| {
+        let (sig_x, sig_y) = (method_sig(db, x), method_sig(db, y));
+        if sig_x.n_type_params != sig_y.n_type_params || flags(x) != flags(y) {
+            return false;
+        }
+        let param = |id: MethodId, idx: u32| hir::TypeParamId {
+            owner: GenericOwner::Method(id),
+            idx,
+        };
+        let mut subst = copy.clone();
+        for idx in 0..sig_y.n_type_params {
+            subst.set(param(y, idx), Ty::TypeParam(param(x, idx)));
+        }
+        let same = |x: &[Ty], y: &[Ty]| {
+            let y: Vec<Ty> = y.iter().map(|ty| ty.subst(&subst)).collect();
+            same_tys(db, platform, x, &y)
+        };
+        same(&sig_x.params, &sig_y.params)
+            && same(
+                std::slice::from_ref(&sig_x.ret),
+                std::slice::from_ref(&sig_y.ret),
+            )
+            && same(&sig_x.throws, &sig_y.throws)
+            && (0..sig_x.n_type_params).all(|idx| {
+                same(
+                    &type_param_bounds(db, param(x, idx)),
+                    &type_param_bounds(db, param(y, idx)),
+                )
+            })
+    };
+    // 两个版本里的顺序多半相同，先比同一位置的
+    ours.len() == theirs.len()
+        && ours
+            .iter()
+            .zip(&theirs)
+            .all(|(&x, &y)| same_method(x, y) || theirs.iter().any(|&other| same_method(x, other)))
 }
 
 /// 继承来的默认方法冲突（JLS §8.4.8.4、§9.4.1.3）：同一个签名从互不相关的接口继承了
@@ -4031,6 +4241,8 @@ fn default_method_conflicts(
         }
         groups.push(vec![method]);
     }
+    let copies = std::cell::LazyCell::new(|| visible_copies(db, platform, class));
+    let mut same_in_copies = FxHashMap::default();
     for group in groups {
         if !group.iter().any(|m| is_default_method(m))
             || uncertain_own.contains(&(group[0].name.to_string(), group[0].params.len()))
@@ -4049,7 +4261,7 @@ fn default_method_conflicts(
             continue;
         }
         // 互相覆写的声明只留最具体的那个
-        let effective: Vec<&InheritedMethod> = group
+        let mut effective: Vec<&InheritedMethod> = group
             .iter()
             .copied()
             .filter(|m| {
@@ -4058,6 +4270,41 @@ fn default_method_conflicts(
                     .any(|n| n.id != m.id && overrides(db, n.id, m.id))
             })
             .collect();
+        // 几份副本按名字当成同一个类型：同一个方法被覆写了其中一份的去掉，否则只留一份。只会去掉
+        // 方法，所以不会报出原来没有的冲突。`A<T>` 的 `f(T)` 和 `f(String)` 在 `A<String>` 里签名相同，
+        // 是两个方法：同一份里的方法不互为副本，不同份的还要比声明时的形参
+        if effective.len() > 1
+            && group.iter().any(|m| m.owner.is_copy())
+            && copies.as_ref().is_some_and(|copies| {
+                *same_in_copies
+                    .entry((&group[0].name, group[0].params.len()))
+                    .or_insert_with(|| {
+                        copies
+                            .iter()
+                            .all(|&(a, b)| same_named_methods(db, platform, a, b, group[0]))
+                    })
+            })
+        {
+            let same_owner = |a: &InheritedMethod, b: &InheritedMethod| {
+                a.owner.binary_name(db) == b.owner.binary_name(db)
+            };
+            let twins = |a: &InheritedMethod, b: &InheritedMethod| {
+                a.owner != b.owner && same_owner(a, b) && a.declared_keys == b.declared_keys
+            };
+            let mut kept: Vec<&InheritedMethod> = Vec::new();
+            for m in effective {
+                let overridden = group.iter().any(|twin| {
+                    twins(twin, m)
+                        && group
+                            .iter()
+                            .any(|n| !same_owner(n, m) && overrides(db, n.id, twin.id))
+                });
+                if !overridden && !kept.iter().any(|k| twins(k, m)) {
+                    kept.push(m);
+                }
+            }
+            effective = kept;
+        }
         let defaults: Vec<&InheritedMethod> = effective
             .iter()
             .copied()
@@ -4132,13 +4379,25 @@ fn inherited_implementation_problem(
         {
             continue;
         }
-        let Some(implementation) = methods.iter().find(|m| {
+        let mut candidates = methods.iter().filter(|m| {
             !m.owner_is_interface
                 && m.name == abstract_method.name
                 && m.keys == abstract_method.keys
-        }) else {
+        });
+        let Some(mut implementation) = candidates.next() else {
             continue;
         };
+        // 类自己的重载挡不住父类里真正的实现
+        if implementation.owner == class
+            && is_unrelated_overload(db, class, implementation, abstract_method)
+        {
+            let Some(inherited) = candidates.find(|m| {
+                is_inherited(db, class, m) && m.same_params(db, platform, abstract_method)
+            }) else {
+                continue;
+            };
+            implementation = inherited;
+        }
         if implementation.owner == class || implementation.is_abstract() {
             continue;
         }
@@ -7597,7 +7856,10 @@ fn check_prologue_member(
             let Some(flags) = field_flags(db, *field) else {
                 return;
             };
-            if flags.is_static() || !owns_instance(db, platform, class, field.class) {
+            if flags.is_static()
+                || !owns_instance(db, platform, class, field.class)
+                || may_be_enum_label(result, name)
+            {
                 return;
             }
             let Some(data) = class_data(db, field.class) else {
@@ -7843,7 +8105,8 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if matches!(
             node.kind(),
             SyntaxKind::MODIFIER_LIST | SyntaxKind::ENUM_CONSTANT | SyntaxKind::TYPE_PARAM
-        ) {
+        ) || ast::Type::cast(node.clone()).is_some_and(|ty| ty.is_void())
+        {
             repeated_annotation_checks(db, sema, file, &node, out);
         }
         if let Some(field) = ast::FieldDecl::cast(node.clone()) {
@@ -9945,10 +10208,12 @@ fn annotation_type_decl_of(
 ) -> Option<(SourceFile, ast::AnnotationTypeDecl)> {
     let source = Definition::Class(class).source(db)?;
     let root = base_db::parse(db, source.file).syntax_node();
-    let node = root
+    // 声明占满整个文件时，编译单元的范围和它相同
+    let decl = root
         .descendants()
-        .find(|node| node.text_range() == source.full_range)?;
-    Some((source.file, ast::AnnotationTypeDecl::cast(node)?))
+        .filter_map(ast::AnnotationTypeDecl::cast)
+        .find(|decl| decl.syntax().text_range() == source.full_range)?;
+    Some((source.file, decl))
 }
 
 /// `@Repeatable(X.class)` 里的 `X`。

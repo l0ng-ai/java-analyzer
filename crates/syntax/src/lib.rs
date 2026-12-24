@@ -192,6 +192,26 @@ impl Parse<ast::CompilationUnit> {
             return None;
         }
 
+        // 注解的值列表出错之后会往后找自己的右括号（parser 的 `list_close`），可能看进这样的块里：
+        // 块的内容会改变块外的结构
+        let seen_by_annotation = block
+            .first_token()
+            .and_then(|brace| {
+                std::iter::successors(brace.prev_token(), |t| t.prev_token())
+                    .find(|t| !t.kind().is_trivia())
+            })
+            .is_some_and(|t| {
+                use SyntaxKind::*;
+                matches!(t.kind(), COMMA | EQ | L_PAREN | L_CURLY)
+            })
+            && self
+                .errors
+                .iter()
+                .any(|err| err.range.start() < old_range.start());
+        if seen_by_annotation {
+            return None;
+        }
+
         let (green, block_errors) = build::build_block(fragment)?;
         let new_root = block.replace_with(green);
 
@@ -530,6 +550,20 @@ class A {
         assert_eq!(methods, ["first:true", "annotated:true", "after:false"]);
     }
 
+    /// 注解实参有语法错误时，剩下的实参不能变成字段（否则重命名会改到注解里）。
+    #[test]
+    fn broken_annotation_before_void_keeps_the_method() {
+        let parse = CompilationUnit::parse("class A { <T> @B(a = 1 b = 2) void f() {} int b; }");
+        assert!(!parse.errors().is_empty());
+        let names: Vec<_> = parse
+            .syntax_node()
+            .descendants()
+            .filter_map(ast::Name::cast)
+            .map(|name| name.syntax().text().to_string())
+            .collect();
+        assert_eq!(names, ["A", "T", "f", "b"]);
+    }
+
     #[test]
     fn module_info() {
         check_ok(
@@ -633,6 +667,131 @@ class A {
         assert!(has_field_access, "`foo.` 应当解析为缺成员名的 FIELD_ACCESS");
     }
 
+    /// 注解的括号里有语法错误时，错误留在注解里，注解的目标和后面的成员照常解析。
+    #[test]
+    fn broken_annotation_arguments_keep_the_members() {
+        for (members, errors) in [
+            // 少逗号
+            (r#"@A({1 2}) int a;"#, 1),
+            (r#"@A({"/a" "/b", "/c"}) int a;"#, 1),
+            (r#"@A({ONE TWO, THREE}) int a;"#, 1),
+            (r#"@A({X.class Y.class}) int a;"#, 1),
+            (r#"@A({@B(1) @B(2)}) int a;"#, 1),
+            (r#"@A("x" "y") int a;"#, 1),
+            (r#"@A({"x",, "y"}) int a;"#, 1),
+            (r#"@A(x = 1,, y = 2) int a;"#, 1),
+            (r#"@A(x = 1 y = {2 3}) int a;"#, 2),
+            // 多余的符号
+            (r#"@A([]) int a;"#, 1),
+            (r#"@A(["x", "y"]) int a;"#, 2),
+            (r#"@A([] x = "y") int a;"#, 1),
+            (r#"@A(x = 1], y = 2) int a;"#, 1),
+            (r#"@A(["x" ONE]) int a;"#, 3),
+            (r#"@A({if}) int a;"#, 1),
+            (r#"@A({"x"}[]) int a;"#, 1),
+            (r#"@A({"x": "y"}) int a;"#, 1),
+            (r#"@A(x: "y") int a;"#, 1),
+            (r#"@A("x" = "y") int a;"#, 1),
+            (r#"@A(#) @B int a;"#, 2),
+            (r#"@A([] x = ONE, TWO) @B int a;"#, 1),
+            (r#"@A(x = {1 2}, y = void.class) int a;"#, 1),
+            (r#"int a @A([]) [];"#, 1),
+            (r#"int[] a = new int @A([1]) [2];"#, 2),
+            // 右括号还没写：后面的声明不是注解的值
+            (r#"@A("x" int a;"#, 1),
+            (r#"@A({"x" String a;"#, 2),
+            (r#"@A({ONE String a = "x".concat("y");"#, 2),
+            (r#"@A({@B(1) @Override public int a;"#, 2),
+            (r#"@A({"x", "y") int a;"#, 1),
+            (r#"@A({"x", "y"} int a;"#, 1),
+        ] {
+            let text = format!("class C {{ {members} void after() {{ }} }}");
+            let parse = CompilationUnit::parse(&text);
+            let root = parse.syntax_node();
+            assert_eq!(root.text().to_string(), text);
+            assert_eq!(
+                parse.errors().len(),
+                errors,
+                "{text}: {:#?}",
+                parse.errors()
+            );
+            let found: Vec<(SyntaxKind, String)> = root
+                .descendants()
+                .find(|n| n.kind() == SyntaxKind::CLASS_BODY)
+                .unwrap()
+                .children()
+                .map(|n| {
+                    let name = n
+                        .descendants()
+                        .find(|c| c.kind() == SyntaxKind::NAME)
+                        .map_or_else(String::new, |c| c.text().to_string());
+                    (n.kind(), name)
+                })
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    (SyntaxKind::FIELD_DECL, "a".to_owned()),
+                    (SyntaxKind::METHOD_DECL, "after".to_owned())
+                ],
+                "{text}"
+            );
+        }
+
+        // 参数、方法体和枚举常量也不能被当成注解的值
+        for (text, kind, names) in [
+            (
+                r#"class C { void f(@A({"x" String a, int b) { } }"#,
+                SyntaxKind::PARAM,
+                ["a", "b"],
+            ),
+            (
+                r#"class C { void f(@A("x" String a, @B("x" "y") int b) { } }"#,
+                SyntaxKind::PARAM,
+                ["a", "b"],
+            ),
+            (
+                r#"enum E { A { @A({1 String f() throws X { } }, B { int g() { } } }"#,
+                SyntaxKind::METHOD_DECL,
+                ["f", "g"],
+            ),
+            (
+                r#"class C { int f(String @A({1} [] a, String b) [] { } }"#,
+                SyntaxKind::PARAM,
+                ["a", "b"],
+            ),
+            (
+                r#"enum E { A { @A({1 { } }, B }"#,
+                SyntaxKind::ENUM_CONSTANT,
+                ["A", "B"],
+            ),
+            (
+                r#"enum E { A { @A({1 String a }, B }"#,
+                SyntaxKind::ENUM_CONSTANT,
+                ["A", "B"],
+            ),
+            (
+                r#"class C { @A({ONE String f() { } int g() { } }"#,
+                SyntaxKind::METHOD_DECL,
+                ["f", "g"],
+            ),
+            (
+                r#"class C { enum E { @A({ONE TWO, THREE } }"#,
+                SyntaxKind::ENUM_CONSTANT,
+                ["TWO", "THREE"],
+            ),
+        ] {
+            let found: Vec<String> = CompilationUnit::parse(text)
+                .syntax_node()
+                .descendants()
+                .filter(|n| n.kind() == kind)
+                .filter_map(|n| n.children().find(|c| c.kind() == SyntaxKind::NAME))
+                .map(|n| n.text().to_string())
+                .collect();
+            assert_eq!(found, names, "{text}");
+        }
+    }
+
     #[test]
     fn garbage_never_panics() {
         for text in [
@@ -651,10 +810,26 @@ class A {
             "class A { int @B([) [] x; }",
             "class A { Object x = new int @B(#) [1]; }",
             "class A { List<@B(#) ?> x; }",
+            "class A { <T> @B(a = 1 b = 2) void f() {} }",
+            "class A { <T> @B([) void f() {} }",
+            "class A { <T> @B(new C() { ) void f() {} } }",
         ] {
             check_lossless(text);
         }
     }
+
+    /// 每一层都在同一个位置出错：前瞻不能每层重来，否则会超过 parser 的步数上限。
+    #[test]
+    fn deeply_nested_broken_annotations_do_not_hit_the_step_limit() {
+        let text = format!("class C {{ @A({}{}", "{".repeat(8000), "1 x ".repeat(1000));
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || check_lossless(&text))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// 把 `old` 改成 `new`：增量结果必须与整文件解析完全一致。
     fn check_reparse(old: &str, new: &str, expect_incremental: bool) {
         let old_parse = CompilationUnit::parse(old);
@@ -732,6 +907,20 @@ class A {
             (
                 "0xz{.o?{o?x.?.??}<o}<?hc.}xd<?h",
                 "0xz{.o?{o?x.?.?c.}xd<?}<o}<?hc.}xd<?h",
+            ),
+            // 少了 `;` 之后，注解能找到自己的右括号，块成了注解的内容
+            (
+                "class C { @A(1 2, { foo(); } ) int x; void after() {} }",
+                "class C { @A(1 2, { foo() } ) int x; void after() {} }",
+            ),
+            // 注解找右括号时不能看过块的花括号
+            (
+                "class C { void f() { @A(1 String s) @B( } ) [] x; }",
+                "class C { void f() { @A(1 2 String s) @B( } ) [] x; }",
+            ),
+            (
+                "class C { @A(1 2 Foo bar) @B( void f() { g(); } }",
+                "class C { @A(1 2 Foo bar) @B( void f() { g(); ) [ ; } }",
             ),
         ] {
             let old_parse = CompilationUnit::parse(old);
