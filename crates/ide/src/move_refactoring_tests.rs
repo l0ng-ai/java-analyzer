@@ -280,6 +280,47 @@ class Main {
 }
 
 #[test]
+fn imports_replace_the_package_declaration_on_a_move_to_the_default_package() {
+    let others = "//- /app/B.java\npackage app;\npublic class B {}\n\
+        //- /app/B2.java\npackage app;\npublic class B2 {}\n\
+        //- /app/Mark.java\npackage app;\npublic @interface Mark { Class<?> value(); }\n\
+        //- /app/Hidden.java\npackage app;\n@interface Hidden {}\n";
+    for (source, expected) in [
+        (
+            "package app;\r\n\r\nclass Cat { B2 b2; B b; }\r\n",
+            "import app.B;\r\nimport app.B2;\r\n\r\nclass Cat { B2 b2; B b; }\r\n",
+        ),
+        (
+            "/* l */\npackage app; // c\nclass Cat { B b; }\n",
+            "/* l */\nimport app.B; // c\nclass Cat { B b; }\n",
+        ),
+        (
+            "package app;\n\nimport java.util.List;\n\nclass Cat { List<B> list; }\n",
+            "import app.B;\nimport java.util.List;\n\nclass Cat { List<B> list; }\n",
+        ),
+        (
+            "@Mark(B.class) package app;\n\nclass Cat { Object b = new B(); }\n",
+            "import app.B;\n\nclass Cat { Object b = new B(); }\n",
+        ),
+        // 只有被删掉的声明用到的类不需要 import
+        ("@Hidden package app;\n\nclass Cat {}\n", "class Cat {}\n"),
+    ] {
+        let fx = fixture(&format!("{others}//- /app/Cat.java\n{source}"));
+        let cat = fx.file_by_path("/app/Cat.java").file_id;
+        let change = crate::move_class::move_files(&fx.db, &[(cat, String::new())]);
+        let mut edits = change.edits[0].1.clone();
+        edits.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
+        assert!(
+            edits
+                .windows(2)
+                .all(|pair| pair[0].range.end() <= pair[1].range.start()),
+            "{source:?}: {edits:?}"
+        );
+        assert_eq!(text(&apply(&fx, &change), "/app/Cat.java"), expected);
+    }
+}
+
+#[test]
 fn nested_class_gains_static_when_moved() {
     let fx = fixture(
         r#"

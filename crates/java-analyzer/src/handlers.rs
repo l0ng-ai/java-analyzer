@@ -1917,15 +1917,27 @@ pub fn will_rename_files(
         let change = snap.analysis.move_files(&moves)?;
         changes_list.push(change);
     }
+    // 移到默认包的文件里，package 声明整个被删掉或换掉，改名不能再改它里面的引用
+    let mut removed_packages: std::collections::HashMap<FileId, _> = Default::default();
+    for (file_id, _) in moves.iter().filter(|(_, package)| package.is_empty()) {
+        if let Some(range) = snap.analysis.package_declaration(*file_id)? {
+            removed_packages.insert(*file_id, range);
+        }
+    }
     // 同目录改名：文件名对应的顶层类跟着改
     for (file_id, old_stem, new_stem) in renames {
         let Some(offset) = snap.analysis.top_level_class_offset(file_id, &old_stem)? else {
             continue;
         };
-        if let Ok(change) = snap
+        if let Ok(mut change) = snap
             .analysis
             .rename(FilePosition { file_id, offset }, &new_stem)?
         {
+            for (edited, edits) in &mut change.edits {
+                if let Some(removed) = removed_packages.get(edited) {
+                    edits.retain(|edit| !removed.contains_range(edit.range));
+                }
+            }
             changes_list.push(change);
         }
     }

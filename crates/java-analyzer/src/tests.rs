@@ -6784,6 +6784,53 @@ fn move_static_member_to_another_class() {
     client.shutdown();
 }
 
+/// 一个文件只改一次 package 声明：同一批里的改名和目录移动不能再改被删掉的那段。
+#[test]
+fn a_batch_edits_a_removed_package_declaration_once() {
+    const CAT: &str = "package /** @see Bee */ app;\nclass Cat { Dog dog; }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Cat.java", CAT),
+        ("src/app/Dog.java", "package app;\npublic class Dog {}\n"),
+        ("src/app/Bee.java", "package app;\npublic class Bee {}\n"),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let file =
+        |old: &str, new: &str| json!({ "oldUri": project.url(old), "newUri": project.url(new) });
+    let cat = file("src/app/Cat.java", "src/Cat.java");
+    for (other, import) in [
+        (
+            file("src/app/Bee.java", "src/app/Be.java"),
+            "import app.Dog;",
+        ),
+        (file("src/app", "src/lib"), "import lib.Dog;"),
+    ] {
+        for files in [[&cat, &other], [&other, &cat]] {
+            let edit = client.request_raw("workspace/willRenameFiles", json!({ "files": files }));
+            let edits = edit["changes"][project.url("src/app/Cat.java").as_str()]
+                .as_array()
+                .unwrap();
+            assert_eq!(edits.len(), 1, "{edit}");
+            assert_eq!(
+                edits[0]["range"],
+                json!({
+                    "start": { "line": 0, "character": 0 },
+                    "end": position_of(CAT, "app;", 0, 4),
+                })
+            );
+            assert!(
+                edits[0]["newText"].as_str().unwrap().contains(import),
+                "{edit}"
+            );
+        }
+    }
+    client.shutdown();
+}
+
 #[test]
 fn move_file_to_another_package_renames_it() {
     let project = TempProject::new(&[
