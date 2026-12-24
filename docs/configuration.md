@@ -128,7 +128,8 @@ The version comes from the JDK's `release` file or, for JDK 6 and the `jre` dire
 older than a module's language level produces a warning in the server log and a `jdkWarning`
 in `java-analyzer/projectClasspath`. Maven profile activation via `<activation><jdk>` uses
 the initial JDK selected at import time, before the project language levels are known. `<jdk>` is
-matched against the full `java.version` of that JDK, as Maven does.
+matched against the full `java.version` of that JDK, as Maven does. `<activation><os>` checks `<family>`,
+`<name>` and `<arch>` against the system and architecture java-analyzer runs on; `<version>` is ignored.
 
 ### Language levels and preview features
 

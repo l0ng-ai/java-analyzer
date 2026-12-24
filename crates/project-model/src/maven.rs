@@ -1057,22 +1057,8 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
     }
     if let Some(os) = activation.child("os") {
         any = true;
-        let family = text(os, "family").or_else(|| text(os, "name"));
-        if let Some(family) = family {
-            let (negated, family) = match family.strip_prefix('!') {
-                Some(rest) => (true, rest.to_ascii_lowercase()),
-                None => (false, family.to_ascii_lowercase()),
-            };
-            let matches = match family.as_str() {
-                "windows" => cfg!(windows),
-                "mac" | "mac os x" => cfg!(target_os = "macos"),
-                "unix" => cfg!(unix),
-                "linux" => cfg!(target_os = "linux"),
-                _ => false,
-            };
-            if matches == negated {
-                return false;
-            }
+        if !os_matches(os, OS_NAME, OS_ARCH) {
+            return false;
         }
     }
     if let Some(property) = activation.child("property") {
@@ -1115,6 +1101,48 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
         }
     }
     any
+}
+
+/// 小写的 `os.name`。Windows 的 `os.name` 带版本（`windows 11`），这里只写 `windows`。
+const OS_NAME: &str = if cfg!(target_os = "macos") {
+    "mac os x"
+} else {
+    std::env::consts::OS
+};
+
+/// `os.arch`，按本进程的架构，不是 JDK 的。JVM 对 x86 的叫法随系统不同。
+const OS_ARCH: &str = if cfg!(all(target_arch = "x86_64", not(target_os = "macos"))) {
+    "amd64"
+} else if cfg!(all(target_arch = "x86", target_os = "linux")) {
+    "i386"
+} else {
+    std::env::consts::ARCH
+};
+
+/// `<os>` 是否满足，规则和 Maven 的 `OperatingSystemProfileActivator` 一样：写了的 `<family>`、
+/// `<name>`、`<arch>` 都得满足，不分大小写，`!` 取反。不看 `<version>`。
+/// 判断不了的 `<name>`、`<arch>`（带属性的，Windows 上带版本的名字）在写了 `<family>` 时不看。
+fn os_matches(os: &XmlNode, os_name: &str, os_arch: &str) -> bool {
+    let has_family = text(os, "family").is_some();
+    let undecidable =
+        |value: &str| value.contains("${") || (os_name == "windows" && value.contains("windows "));
+    let holds = |tag: &str, test: &dyn Fn(&str) -> bool| {
+        text(os, tag).is_none_or(|value| {
+            let value = value.to_ascii_lowercase();
+            if tag != "family" && has_family && undecidable(&value) {
+                return true;
+            }
+            match value.strip_prefix('!') {
+                Some(value) => !test(value),
+                None => test(&value),
+            }
+        })
+    };
+    holds("family", &|family| match family {
+        "unix" => !os_name.contains("windows"),
+        _ => os_name.contains(family),
+    }) && holds("name", &|name| name == os_name)
+        && holds("arch", &|arch| arch == os_arch)
 }
 
 /// 一个 JDK 的 `java.version`，区间要比较的数字先拆好。
@@ -3834,6 +3862,76 @@ mod tests {
         }
     }
 
+    /// 期望值取自 Maven 的 `help:active-profiles -Dos.name=… -Dos.arch=…`，最后三行除外。
+    #[test]
+    fn os_activation_specs() {
+        let systems = [
+            ("windows", "amd64"),
+            ("linux", "amd64"),
+            ("linux", "aarch64"),
+            ("mac os x", "x86_64"),
+            ("mac os x", "aarch64"),
+        ];
+        for (spec, expected) in [
+            // org.openjfx:javafx 的 profile
+            (
+                "<family>windows</family><arch>amd64</arch>",
+                [true, false, false, false, false],
+            ),
+            (
+                "<family>windows</family><arch>x86</arch>",
+                [false, false, false, false, false],
+            ),
+            (
+                "<name>linux</name><arch>amd64</arch>",
+                [false, true, false, false, false],
+            ),
+            (
+                "<name>linux</name><arch>aarch64</arch>",
+                [false, false, true, false, false],
+            ),
+            (
+                "<name>mac os x</name><arch>x86_64</arch>",
+                [false, false, false, true, false],
+            ),
+            (
+                "<name>mac os x</name><arch>aarch64</arch>",
+                [false, false, false, false, true],
+            ),
+            // 只写 `<arch>`，取反，不分大小写
+            ("<arch>amd64</arch>", [true, true, false, false, false]),
+            ("<arch>!AArch64</arch>", [true, true, false, true, false]),
+            // `<family>` 和 `<name>` 都要满足
+            ("<family>unix</family>", [false, true, true, true, true]),
+            ("<family>mac</family>", [false, false, false, true, true]),
+            ("<family>Linux</family>", [false, true, true, false, false]),
+            ("<family>!windows</family>", [false, true, true, true, true]),
+            (
+                "<family>unix</family><name>Linux</name>",
+                [false, true, true, false, false],
+            ),
+            (
+                "<family>unix</family><name>!Mac OS X</name>",
+                [false, true, true, false, false],
+            ),
+            ("<name>mac</name>", [false, false, false, false, false]),
+            // 判断不了的，和 Maven 可能不同
+            (
+                "<family>windows</family><name>Windows 11</name>",
+                [true, false, false, false, false],
+            ),
+            ("<name>Windows 11</name>", [false; 5]),
+            (
+                "<family>unix</family><arch>${target.arch}</arch>",
+                [false, true, true, true, true],
+            ),
+        ] {
+            let os = xml::parse(&format!("<os>{spec}</os>")).unwrap();
+            let actual = systems.map(|(name, arch)| os_matches(&os, name, arch));
+            assert_eq!(actual, expected, "{spec}");
+        }
+    }
+
     #[test]
     fn profiles_activated_by_conditions() {
         let dir = temp_dir("profiles");
@@ -3896,6 +3994,20 @@ mod tests {
             ),
         );
         assert_eq!(value().as_deref(), Some("neg"));
+
+        // 按架构分的 profile 只激活本机架构的，不是最后一个
+        write_pom(
+            profile(
+                "this-arch",
+                &format!("<os><arch>{OS_ARCH}</arch></os>"),
+                "this-arch",
+            ) + &profile(
+                "other-arch",
+                &format!("<os><name>{OS_NAME}</name><arch>sparc</arch></os>"),
+                "other-arch",
+            ),
+        );
+        assert_eq!(value().as_deref(), Some("this-arch"));
 
         write(&dir.join("marker.txt"), "");
         write_pom(profile(
