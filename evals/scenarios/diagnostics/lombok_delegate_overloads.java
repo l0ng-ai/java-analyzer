@@ -83,6 +83,28 @@ class Hidden extends Tree implements HasDog {
     @Delegate Node node;
     String name = dog("rex");
 }
+//- /app/Inside.java
+package app;
+import java.util.List;
+import lombok.experimental.Delegate;
+class Inside {
+    class Member {
+        class Inner implements HasDog { @Delegate Node node; }
+    }
+    void run() {
+        new Object() {
+            class /*@anonymous*/InAnonymous implements HasDog { @Delegate Node node; }
+        };
+        class /*@local*/Local implements List<Dog> { @Delegate List<Dog> dogs; }
+        class Holder {
+            static class /*@nested*/Nested implements HasDog { @Delegate Node node; }
+        }
+        class Written implements HasDog {
+            @Delegate Node node;
+            public Dog dog() { return null; }
+        }
+    }
+}
 //- /app/Use.java
 package app;
 import java.util.List;
@@ -128,4 +150,7 @@ class Use {
 //? diag type-mismatch generic
 //? diag type-mismatch excludes
 //? diag type-mismatch types
+//? diag missing-implementation anonymous
+//? diag missing-implementation local
+//? diag missing-implementation nested
 //? diag exact

@@ -403,6 +403,7 @@ impl Ctx<'_> {
         lombok.class = data.annotations.clone();
         lombok.retain(|annotation| {
             crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
+                && !crate::lombok_constructors::has_no_effect(annotation, decl, &self.imports)
         });
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         for generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config) {

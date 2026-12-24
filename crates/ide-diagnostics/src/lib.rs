@@ -10472,6 +10472,100 @@ class Use {
         assert_eq!(inaccessible, ["Point", "Req", "No"], "{errors:#?}");
     }
 
+    /// `@UtilityClass` 的外层不全是静态的（或在方法体里）时 Lombok 只报错，类不会变成 final，能转成接口。
+    #[test]
+    fn lombok_utility_class_that_cannot_be_static() {
+        let diags = without_unused(check(
+            r#"
+//- /app/Main.java
+package app;
+import lombok.experimental.UtilityClass;
+class Main {
+    @UtilityClass class Member {}
+    interface Api { class Nested { @UtilityClass class Tool {} } }
+    class Inner { static class Nested { @UtilityClass class Tool {} } }
+    record Point(int x) { @UtilityClass class Tool {} }
+    @UtilityClass class Outer {
+        @UtilityClass class Tool { int size() { return 1; } }
+        class Plain { @UtilityClass class Tool { int size() { return 1; } } }
+    }
+    int sizes = Outer.Tool.size() + Outer.Plain.Tool.size();
+    int choice = switch (0) {
+        default:
+            @UtilityClass class Local {}
+            Local local = null;
+            Object task = (Runnable) local;
+            yield 0;
+    };
+    Object made(Member member, Api.Nested.Tool tool) {
+        return member == null ? (Runnable) member : (Runnable) tool;
+    }
+    void run(Inner.Nested.Tool inner, Point.Tool point) {
+        @UtilityClass class Local {}
+        class Holder { static class Nested { @UtilityClass static class Tool {} } }
+        Local local = null;
+        Holder.Nested.Tool nested = null;
+        Runnable[] tasks = {
+            (Runnable) inner, (Runnable) point, (Runnable) local, (Runnable) nested,
+        };
+    }
+}
+//- /lombok/experimental/UtilityClass.java
+package lombok.experimental;
+public @interface UtilityClass {}
+"#,
+        ));
+        assert_eq!(
+            diags,
+            ["member", "tool"].map(|name| (DiagnosticCode::TypeMismatch, name.to_owned())),
+            "{diags:?}"
+        );
+    }
+
+    /// `try (new Object() { .. }.field)`：Lombok 不处理里面的类，`@Value` 不会让它变成 final。
+    #[test]
+    fn lombok_ignores_classes_in_a_resource_expression() {
+        let diags = without_unused(check(
+            r#"
+//- /app/Main.java
+package app;
+import lombok.Value;
+class Main {
+    interface Res extends AutoCloseable { void close(); }
+    void run() {
+        try (new Object() {
+            final Res res = open();
+            Res open() {
+                @Value class Seen {}
+                Seen ignored = null;
+                Object task = (Runnable) ignored;
+                return null;
+            }
+        }.res) {
+        }
+        try (Res res = new Object() {
+            Res open() {
+                @Value class Seen {}
+                Seen handled = null;
+                Object task = (Runnable) handled;
+                return null;
+            }
+        }.open()) {
+        }
+    }
+}
+//- /lombok/Value.java
+package lombok;
+public @interface Value {}
+"#,
+        ));
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::TypeMismatch, "handled".to_owned())],
+            "{diags:?}"
+        );
+    }
+
     /// #470：`@UtilityClass` 里声明的构造器、以及 `new` 一个工具类都报错；
     /// 通过类名调用静态成员不报。
     #[test]
