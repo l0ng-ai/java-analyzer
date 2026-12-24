@@ -488,8 +488,10 @@ fn run_server() -> anyhow::Result<()> {
 }
 
 /// 独立 daemon 在所有窗口断开后保留工程的默认时间。
+#[cfg_attr(not(unix), allow(dead_code))]
 const DEFAULT_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn daemon_idle_timeout() -> Duration {
     std::env::var("JAVA_ANALYZER_IDLE_TIMEOUT_MS")
         .ok()

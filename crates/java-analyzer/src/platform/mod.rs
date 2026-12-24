@@ -13,6 +13,9 @@
 //!
 //! Unix 实现见 `unix` 模块；Windows 实现应提供同名类型和函数并在这里按平台
 //! 重导出。共享代码只依赖下面的 `Stream` / `Listener` trait 和 `Endpoint`。
+//!
+//! 非 Unix 平台暂未接入共享 daemon，先保留这套接口，等 Windows 平台补全。
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;

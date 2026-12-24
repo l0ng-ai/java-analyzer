@@ -365,6 +365,7 @@ impl GlobalState {
     }
 
     /// 独立 daemon：没有任何 stdio 主客户端，等窗口通过 socket 接入。
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn new_daemon(config: Config, clients: ClientMap, idle_timeout: Duration) -> GlobalState {
         let config = Arc::new(config);
         let mut state = Self::empty(config, clients);
@@ -565,7 +566,7 @@ impl GlobalState {
             }
             return;
         };
-        let previous_client = std::mem::replace(&mut self.current_client, Some(client));
+        let previous_client = self.current_client.replace(client);
         match message {
             Message::Request(request) => {
                 if request.method == lsp_types::request::Initialize::METHOD {
@@ -943,7 +944,7 @@ impl GlobalState {
             // 并且只拒绝它自己的延迟请求，不能波及其他共享窗口
             self.shutting_down.insert(client);
             let deferred = std::mem::take(&mut self.deferred_requests);
-            let (mine, others): (Vec<(ClientId, Request)>, Vec<(ClientId, Request)>) = deferred
+            let (mine, others) = deferred
                 .into_iter()
                 .partition(|(owner, _)| *owner == client);
             self.deferred_requests = others;
@@ -2257,7 +2258,7 @@ impl GlobalState {
             {
                 continue;
             }
-            let previous_client = std::mem::replace(&mut self.current_client, Some(client));
+            let previous_client = self.current_client.replace(client);
             if !self.req_queue().incoming.is_completed(&request.id) {
                 self.dispatch(request);
             }
@@ -2269,7 +2270,7 @@ impl GlobalState {
             {
                 continue;
             }
-            let previous_client = std::mem::replace(&mut self.current_client, Some(client));
+            let previous_client = self.current_client.replace(client);
             self.fill_new_file(path);
             self.current_client = previous_client;
         }
