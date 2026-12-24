@@ -7834,7 +7834,7 @@ impl InferCtx<'_> {
         let mut segments = Vec::new();
         is_type
             && path(&receiver_expr, &mut segments).is_some()
-            && matches!((receiver, self.lower_ref(&hir_def::TypeRef::Path(segments))),
+            && matches!((receiver, self.lower_ref(&hir_def::TypeRef::Path(segments), receiver_expr.syntax())),
                 (Ty::Class(class, _), Ty::Class(looked_up, _)) if *class == looked_up)
     }
 
