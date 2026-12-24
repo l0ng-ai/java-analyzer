@@ -3091,12 +3091,8 @@ fn abstract_enum_constants(
     }
 }
 
-/// 类声明层面的检查：名字是 `name`，类上的诊断报在 `range` 上。
-///
-/// - 擦除之后形参相同的两个方法互不覆写（javac 的 name clash）；
-/// - 具体类没有实现某个抽象方法（返回类型不兼容的同签名方法不算实现）；
-/// - 从父类继承来、用来实现抽象方法的方法不合格：静态方法、访问级别更窄、返回类型不兼容
-///   （javac 报在类上："`A.m()` 不能实现 `I.m()`"）。
+/// 类声明层面的检查：名字是 `name`，类上的诊断报在 `range` 上。除了 [`inherited_method_checks`]，
+/// 具体类没有实现某个抽象方法时也报（返回类型不兼容的同签名方法不算实现）。
 fn missing_implementation(
     db: &dyn Db,
     platform: hir::Platform,
@@ -3105,27 +3101,10 @@ fn missing_implementation(
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
-    let Some(data) = class_data(db, class) else {
+    let Some(methods) = inherited_method_checks(db, platform, class, range, out) else {
         return;
     };
-    if uses_lombok(db, class) || !hierarchy_is_resolved(db, class) {
-        return;
-    }
-    let Some(methods) = inherited_methods(db, platform, class) else {
-        return;
-    };
-    method_clashes(db, class, &methods, range, out);
-    default_method_conflicts(db, platform, class, &methods, range, out);
-    if !matches!(
-        data.kind,
-        ClassKind::Class | ClassKind::Record | ClassKind::Enum
-    ) {
-        return;
-    }
-    if let Some(message) = inherited_implementation_problem(db, platform, class, &methods) {
-        out.push(error(range, DiagnosticCode::InvalidOverride, message));
-    }
-    if data.flags.is_abstract() {
+    if class_data(db, class).is_none_or(|data| data.flags.is_abstract()) {
         return;
     }
     let missing = unimplemented_abstract_methods(db, platform, class, &methods);
@@ -3145,6 +3124,40 @@ fn missing_implementation(
             }
         ),
     ));
+}
+
+/// 继承来的方法之间、以及它们和类自己的方法之间的检查，类上的诊断报在 `range` 上：
+///
+/// - 擦除之后形参相同的两个方法互不覆写（javac 的 name clash）；
+/// - 互不相关的接口的默认方法冲突；
+/// - 从父类继承来、用来实现抽象方法的方法不合格：静态方法、访问级别更窄、返回类型不兼容
+///   （javac 报在类上："`A.m()` 不能实现 `I.m()`"）。
+///
+/// 返回类、枚举、记录的继承方法；接口和判断不了的类返回 `None`。
+fn inherited_method_checks(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+    range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) -> Option<Vec<InheritedMethod>> {
+    let data = class_data(db, class)?;
+    if uses_lombok(db, class) || !hierarchy_is_resolved(db, class) {
+        return None;
+    }
+    let methods = inherited_methods(db, platform, class)?;
+    method_clashes(db, class, &methods, range, out);
+    default_method_conflicts(db, platform, class, &methods, range, out);
+    if !matches!(
+        data.kind,
+        ClassKind::Class | ClassKind::Record | ClassKind::Enum
+    ) {
+        return None;
+    }
+    if let Some(message) = inherited_implementation_problem(db, platform, class, &methods) {
+        out.push(error(range, DiagnosticCode::InvalidOverride, message));
+    }
+    Some(methods)
 }
 
 /// 类自己和父类型里声明的一个方法，父类型的类型实参已经代换进去。
@@ -4195,7 +4208,7 @@ fn same_named_methods(
 ///
 /// 类自己声明了同签名的方法时冲突已经由显式覆写解决；父类声明了同签名的方法时接口方法
 /// 不参与继承（抽象方法由缺少实现的检查负责）。具体类的“默认方法 + 抽象方法”只报缺少
-/// 实现，不报冲突（javac 也是如此）。
+/// 实现，不报冲突（javac 也是如此）；有常量带类体的枚举两样都不报（javac 报冲突）。
 fn default_method_conflicts(
     db: &dyn Db,
     platform: hir::Platform,
@@ -8165,7 +8178,13 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     let range = name.syntax().text_range();
                     functional_interface_annotation(db, sema, file, &decl, class, out);
                     cyclic_inheritance(db, sema, file, &decl, class, out);
-                    missing_implementation(db, view.platform, class, &name.text(), range, out);
+                    // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
+                    if enum_has_constant_bodies(&node) {
+                        inherited_method_checks(db, view.platform, class, range, out);
+                        abstract_enum_constants(db, view.platform, class, &node, &name, out);
+                    } else {
+                        missing_implementation(db, view.platform, class, &name.text(), range, out);
+                    }
                 }
                 continue;
             }
