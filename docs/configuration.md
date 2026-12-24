@@ -308,8 +308,10 @@ bean diagnostics.
 
 `lombok.config` controls `lombok.accessors.chain`, `lombok.accessors.fluent`,
 `lombok.accessors.prefix`, `lombok.getter.noIsPrefix`, `lombok.log.fieldName`,
-`lombok.builder.className`, `lombok.fieldNameConstants.innerTypeName` and
-`lombok.fieldNameConstants.uppercase`.
+`lombok.builder.className`, `lombok.fieldNameConstants.innerTypeName`,
+`lombok.fieldNameConstants.uppercase`, `lombok.fieldDefaults.defaultFinal` and
+`lombok.fieldDefaults.defaultPrivate`. The last two apply only to classes that use
+Lombok annotations themselves.
 The server reads configuration from the repository and module roots down to the source
 file's directory. Inner files override outer ones. `+=` and `-=` update inherited
 values, `clear` removes one, and `config.stopBubbling = true` stops lookup above

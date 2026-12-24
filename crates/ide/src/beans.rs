@@ -569,6 +569,7 @@ impl PointCollector<'_> {
             SyntaxKind::CLASS_DECL | SyntaxKind::RECORD_DECL
         ) && is_stereotyped(&class_annotations, stereotypes);
         let Some(body) = decl.body() else { return };
+        let data = class_data(self.db, class);
         let ctors: Vec<ast::ConstructorDecl> = body
             .syntax()
             .children()
@@ -592,11 +593,16 @@ impl PointCollector<'_> {
             }
             let list = annotations(field.syntax());
             let injected = find(&list, FIELD_INJECT).is_some();
-            let is_final = has_modifier(field.syntax(), SyntaxKind::FINAL_KW);
             let non_null = find(&list, &["NonNull"]).is_some();
             let Some(ty) = field.ty() else { continue };
             for declarator in field.declarators() {
                 let initialized = declarator.initializer().is_some();
+                // 不只看写出来的 `final`：`@FieldDefaults` 和 `lombok.config` 也能让字段变成 final
+                let is_final = declarator.name().is_some_and(|name| {
+                    data.as_ref()
+                        .and_then(|data| data.field_named(&name.text()))
+                        .is_some_and(|(_, field)| field.flags.is_final())
+                });
                 let generated = match lombok {
                     Some(LombokConstructor::All) => !(is_final && initialized),
                     Some(LombokConstructor::Required) => !initialized && (is_final || non_null),

@@ -446,6 +446,10 @@ pub struct LombokConfig {
     pub constants_type_name: Option<String>,
     /// `lombok.fieldNameConstants.uppercase`：`firstName` 的常量叫 `FIRST_NAME`
     pub uppercase_constants: bool,
+    /// `lombok.fieldDefaults.defaultFinal`：没写 `@FieldDefaults(makeFinal = ...)` 时实例字段也是 final
+    pub default_final: bool,
+    /// `lombok.fieldDefaults.defaultPrivate`：没写 `@FieldDefaults(level = ...)` 时包级访问的实例字段是私有的
+    pub default_private: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
 }
@@ -468,7 +472,8 @@ impl LombokConfig {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(key) = line.strip_prefix("clear ") {
+            let cleared = line.strip_prefix("clear");
+            if let Some(key) = cleared.filter(|key| key.starts_with(char::is_whitespace)) {
                 match config_key(key).as_str() {
                     "lombok.accessors.chain" => self.chain = None,
                     "lombok.accessors.fluent" => self.fluent = None,
@@ -479,6 +484,8 @@ impl LombokConfig {
                     "lombok.builder.classname" => self.builder_class_name = None,
                     "lombok.fieldnameconstants.innertypename" => self.constants_type_name = None,
                     "lombok.fieldnameconstants.uppercase" => self.uppercase_constants = false,
+                    "lombok.fielddefaults.defaultfinal" => self.default_final = false,
+                    "lombok.fielddefaults.defaultprivate" => self.default_private = false,
                     _ => {}
                 }
                 continue;
@@ -522,6 +529,13 @@ impl LombokConfig {
                     self.constants_type_name = (!raw.is_empty()).then(|| raw.to_owned())
                 }
                 ("lombok.fieldnameconstants.uppercase", '=') => self.uppercase_constants = flag,
+                // 带引号的 `"true"` Lombok 不当作 true
+                ("lombok.fielddefaults.defaultfinal", '=') => {
+                    self.default_final = raw.eq_ignore_ascii_case("true")
+                }
+                ("lombok.fielddefaults.defaultprivate", '=') => {
+                    self.default_private = raw.eq_ignore_ascii_case("true")
+                }
                 _ => {}
             }
         }
@@ -1566,12 +1580,15 @@ pub(crate) fn apply(
     }
 
     // `@FieldDefaults` / `@Value`：包级访问的实例字段改成指定的访问级别，实例字段变成 final。
-    // `@PackagePrivate` / `@NonFinal` 的字段除外；静态字段保守起见不动
+    // `@PackagePrivate` / `@NonFinal` 的字段除外；静态字段保守起见不动。没写的参数取 `lombok.config`
+    // 里的；写了 `@FieldDefaults` 时 `@Value` 不再管字段
+    let value_defaults = is_value && !has(&class_ann, "FieldDefaults");
     let default_level = level(&class_ann, "FieldDefaults", "level")
-        .or(is_value.then_some(Level::Private))
+        .or((value_defaults || config.default_private).then_some(Level::Private))
         .and_then(Level::bits)
         .filter(|bits| *bits != 0);
-    let make_final = flag(&class_ann, "FieldDefaults", "makeFinal") || is_value;
+    let make_final = option(&class_ann, "FieldDefaults", "makeFinal")
+        .map_or(value_defaults || config.default_final, |v| v == "true");
     if default_level.is_some() || make_final {
         for (idx, field) in data.fields.iter_mut().enumerate() {
             if field.flags.is_static() || field.is_enum_constant() || field.name.starts_with('$') {
@@ -1768,6 +1785,17 @@ pub(crate) fn apply(
             !(f.flags.is_final() && input.initialized(*idx) && !builder_default(*idx))
         })
         .collect();
+    // 构建器设置的字段：`@Value` 的类里有初值的字段除外，`@FieldDefaults` 让它不是 final 时也一样
+    let builder_args: Vec<&(usize, FieldData)> = all_args
+        .iter()
+        .copied()
+        .filter(|(idx, _)| {
+            !(is_value
+                && input.initialized(*idx)
+                && !builder_default(*idx)
+                && !has(input.annotations(*idx), "NonFinal"))
+        })
+        .collect();
     // 必需：没有初值的 final 字段和 `@NonNull` 字段
     let required: Vec<&(usize, FieldData)> = instance_fields
         .iter()
@@ -1816,7 +1844,7 @@ pub(crate) fn apply(
         }
         // `@SuperBuilder` 的构造器（接收构建器）和构建器一起生成
         if class_builder && implied {
-            add_constructor(data, to_params(&all_args), Level::Package, None);
+            add_constructor(data, to_params(&builder_args), Level::Package, None);
         }
 
         // `@StandardException`：异常的四个标准构造器
@@ -1851,7 +1879,7 @@ pub(crate) fn apply(
 
     // 构建器
     let field_params = || -> Vec<BuilderParam> {
-        all_args
+        builder_args
             .iter()
             .map(|(idx, f)| BuilderParam {
                 name: f.name.clone(),
@@ -2553,6 +2581,138 @@ mod tests {
         assert!(field("c").is_final() && field("c").visibility() == Visibility::Public);
         assert!(!field("s").is_final() && field("s").visibility() == Visibility::Package);
         assert_eq!(methods_of(text, "G"), ["<init>/2"]);
+    }
+
+    /// 期望的修饰符和构造器是 Lombok 1.18.48 对同样的类生成的。
+    #[test]
+    fn field_defaults_from_config() {
+        let mut both = super::LombokConfig::default();
+        both.apply_file(
+            "lombok.fieldDefaults.defaultFinal = true\nLOMBOK.fieldDefaults.defaultPrivate = TRUE\n",
+        );
+        let class = |text: &str, config: &super::LombokConfig| {
+            let tree = CompilationUnit::parse(text).tree();
+            let (tree, _) = crate::lower::lower_file_with(&tree, || "A.java".into(), config);
+            ClassData::clone(&tree.classes[0])
+        };
+        let field = |data: &ClassData, name: &str| {
+            let flags = data.field_named(name).unwrap().1.flags;
+            (flags.visibility(), flags.is_final())
+        };
+        let constructor = |data: &ClassData| {
+            let found = data.methods.iter().find(|m| m.is_constructor);
+            found.map(|m| m.params.len())
+        };
+        use Visibility::{Package, Private, Protected, Public};
+
+        let text = "@lombok.RequiredArgsConstructor @lombok.Setter class A { String a; @lombok.experimental.NonFinal int b; int init = 1; static int s = 2; @lombok.experimental.PackagePrivate String pp; protected String prot; public String pub; int $d; }";
+        let data = class(text, &both);
+        for (name, expected) in [
+            ("a", (Private, true)),
+            ("b", (Private, false)),
+            ("init", (Private, true)),
+            ("s", (Package, false)),
+            ("pp", (Package, true)),
+            ("prot", (Protected, true)),
+            ("pub", (Public, true)),
+            ("$d", (Package, false)),
+        ] {
+            assert_eq!(field(&data, name), expected, "{name}");
+        }
+        assert_eq!(constructor(&data), Some(4));
+        let setters: Vec<_> = data.methods.iter().filter(|m| !m.is_constructor).collect();
+        assert_eq!(setters.len(), 1);
+        assert_eq!(setters[0].name, "setB");
+
+        // 注解上写了的参数优先，没写的那个仍然取配置
+        let make_final = "@lombok.experimental.FieldDefaults(makeFinal = false) @lombok.RequiredArgsConstructor class A { String a; }";
+        let level = "@lombok.experimental.FieldDefaults(level = lombok.AccessLevel.PROTECTED) @lombok.RequiredArgsConstructor class A { String a; }";
+        let data = class(make_final, &both);
+        assert_eq!(field(&data, "a"), (Private, false));
+        assert_eq!(constructor(&data), Some(0));
+        let data = class(level, &both);
+        assert_eq!(field(&data, "a"), (Protected, true));
+        assert_eq!(constructor(&data), Some(1));
+
+        // 里层的 `lombok.config` 可以关掉或清掉
+        for text in [
+            "lombok.fieldDefaults.defaultFinal = false",
+            "clear lombok.fieldDefaults.defaultFinal",
+        ] {
+            let mut config = both.clone();
+            config.apply_file(text);
+            assert_eq!(field(&class(make_final, &config), "a"), (Private, false));
+            assert_eq!(field(&class(level, &config), "a"), (Protected, false));
+        }
+        both.apply_file("clear lombok.fieldDefaults.defaultPrivate");
+        assert_eq!(field(&class(make_final, &both), "a"), (Package, false));
+    }
+
+    /// 写了 `@FieldDefaults` 时 `@Value` 不再让字段变成 private final（Lombok 1.18.48）。
+    #[test]
+    fn field_defaults_replace_those_of_value() {
+        for (options, expected) in [
+            ("", (Visibility::Private, true)),
+            (
+                "level = lombok.AccessLevel.PROTECTED",
+                (Visibility::Protected, false),
+            ),
+            ("makeFinal = false", (Visibility::Package, false)),
+            ("makeFinal = true", (Visibility::Package, true)),
+        ] {
+            let defaults = match options {
+                "" => String::new(),
+                _ => format!("@lombok.experimental.FieldDefaults({options})"),
+            };
+            let data = class_of(
+                &format!("@lombok.Value {defaults} class V {{ String s; }}"),
+                "V",
+            );
+            let flags = data.fields[0].flags;
+            assert_eq!(
+                (flags.visibility(), flags.is_final()),
+                expected,
+                "{options}"
+            );
+            assert!(data.flags.is_final());
+            assert_eq!(visibility(&data, "<init>", 1), Visibility::Public);
+        }
+
+        // 字段不是 final，`@Value` 的构造器带上有初值的；构建器和它的构造器仍然不带，除非写了 `@NonFinal`
+        let constructor = |annotations: &str| {
+            let text = format!("@lombok.Value {annotations} @lombok.experimental.FieldDefaults(level = lombok.AccessLevel.PRIVATE) class V {{ int a = 1; String b; @lombok.experimental.NonFinal int c = 2; }}");
+            methods_of(&text, "V")
+                .into_iter()
+                .find(|m| m.starts_with("<init>"))
+        };
+        assert_eq!(constructor("").as_deref(), Some("<init>/3"));
+        assert_eq!(constructor("@lombok.Builder").as_deref(), Some("<init>/2"));
+        for (annotation, methods) in [
+            ("Builder", ["b/1", "build/0", "c/1"].as_slice()),
+            (
+                "experimental.SuperBuilder",
+                &["b/1", "build/0", "c/1", "self/0"],
+            ),
+        ] {
+            let text = format!("@lombok.Value @lombok.{annotation} @lombok.experimental.FieldDefaults(level = lombok.AccessLevel.PRIVATE) class V {{ int a = 1; String b; @lombok.experimental.NonFinal int c = 2; }}");
+            assert_eq!(methods_of(&text, "VBuilder"), methods, "{annotation}");
+        }
+    }
+
+    #[test]
+    fn field_default_config_values() {
+        for (text, expected) in [
+            ("lombok.fieldDefaults.defaultFinal = True", true),
+            ("lombok.fieldDefaults.defaultFinal = \"true\"", false),
+            ("lombok.fieldDefaults.defaultFinal = true\nclear\tlombok.fieldDefaults.defaultFinal", false),
+            ("lombok.fieldDefaults.defaultFinal = true\nclearlombok.fieldDefaults.defaultFinal", true),
+        ] {
+            let mut config = super::LombokConfig::default();
+            config.apply_file(text);
+            assert_eq!(config.default_final, expected, "{text}");
+            config.apply_file(&text.replace("defaultFinal", "defaultPrivate"));
+            assert_eq!(config.default_private, expected, "{text}");
+        }
     }
 
     #[test]
