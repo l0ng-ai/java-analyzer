@@ -112,6 +112,9 @@ Register the server in a Zed extension's `extension.toml` and have
 `language_server_command` return the `java-analyzer` executable. Then enable it in
 `settings.json`. See the [Zed language extension guide](https://zed.dev/docs/extensions/languages#language-servers).
 
+The [zed-java-analyzer](https://github.com/mystery4f/zed-java-analyzer) extension does
+this and also registers the debug adapter.
+
 ```json
 {
   "languages": {
@@ -1462,7 +1465,9 @@ See [Helix commands](https://docs.helix-editor.com/commands.html#debug-start).
 Register a debug adapter in a Zed extension. Have its `get_dap_binary` launch
 `java-analyzer` with the `dap` argument, then add a configuration under
 `.zed/debug.json`. See the [Zed debugger extension guide](https://zed.dev/docs/extensions/debugger-extensions)
-and [debug task configuration](https://zed.dev/docs/debugger#configuration).
+and [debug task configuration](https://zed.dev/docs/debugger#configuration). The
+[zed-java-analyzer](https://github.com/mystery4f/zed-java-analyzer) extension implements
+this adapter and maps Java main class runnables to launch configurations.
 
 ```json
 [

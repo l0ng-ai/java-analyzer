@@ -10,11 +10,12 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 use base_db::{
-    Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId, ModuleData, ModuleId, Scope,
-    SourceRoot, SourceRootKind,
+    Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
+    ModuleData, ModuleId, PathFilter, Scope, SourceRoot, SourceRootKind,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,177 @@ def javaAnalyzerGroovySrcDirs = { ss ->
         return groovy == null ? [] : groovy.srcDirs.toList()
     } catch (Throwable ignored) {
         return []
+    }
+}
+// The directories javac reads for a source set, with their include / exclude patterns. Only what the build
+// declares as a plain path: another module may own that directory (compileJava { source "../old/src" },
+// srcDir "../old/src"). Gradle's getters for sources evaluate lazy values, so this reads the private fields
+// that hold the declarations; what is lazy, or not in the expected field, is left out. Static compilation
+// keeps a metaClass of the build script out of the other calls.
+@groovy.transform.CompileStatic
+class JavaAnalyzerDirs {
+    static final String SOURCE_TASK = 'org.gradle.api.tasks.SourceTask'
+    static final String SOURCE_DIRS = 'org.gradle.api.internal.file.DefaultSourceDirectorySet'
+    static final String FILES = 'org.gradle.api.internal.file.collections.DefaultConfigurableFileCollection'
+    static final String TREE = 'org.gradle.api.internal.file.collections.DefaultConfigurableFileTree'
+    // Walking any other collection could run build code
+    static final List<String> LISTS = ['java.util.ArrayList', 'java.util.LinkedList', 'java.util.LinkedHashSet', 'java.util.HashSet', 'java.util.Arrays$ArrayList', 'java.util.Collections$SingletonList', 'java.util.Collections$EmptyList']
+
+    static void check(boolean ok) {
+        if (!ok) throw new IllegalStateException()
+    }
+    // Build scripts, buildSrc and plugins have class loaders of their own
+    static boolean gradleOwned(Class c) {
+        ClassLoader l = c.getClassLoader()
+        l != null && (l.is(org.gradle.api.Project.class.getClassLoader()) || l.is(org.gradle.api.plugins.JavaBasePlugin.class.getClassLoader()))
+    }
+    static Object raw(Object o, String owner, String name) {
+        check(o != null)
+        Class c = o.getClass()
+        while (c != null && c.getName() != owner) c = c.getSuperclass()
+        check(c != null && gradleOwned(c))
+        java.lang.reflect.Field field = c.getDeclaredField(name)
+        field.setAccessible(true)
+        field.get(o)
+    }
+    // Gradle's class itself or the subclass Gradle generates for it, not a user subclass
+    static boolean isExactly(Object o, String name) {
+        Class c = o == null ? null : o.getClass()
+        if (c != null && gradleOwned(c) && c.getName() == name.concat('_Decorated')) c = c.getSuperclass()
+        c != null && gradleOwned(c) && c.getName() == name
+    }
+    static List items(Object c) {
+        check(c != null)
+        if (LISTS.contains(c.getClass().getName())) return new ArrayList((Collection) c)
+        check(isExactly(c, FILES))
+        Object value = raw(c, FILES, 'value')
+        if (value.getClass().getName() == FILES.concat('$EmptyCollector')) return []
+        new ArrayList((Collection) raw(value, FILES.concat('$UnresolvedItemsCollector'), 'items'))
+    }
+    // Only text that survives the JSON export
+    static String text(Object o) {
+        check(o != null && o.getClass().is(String.class) && java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode((String) o))
+        (String) o
+    }
+    static Map filter(Object o) {
+        Class type = org.gradle.api.tasks.util.PatternSet.class
+        check(o.getClass().is(type) || o.getClass().getSuperclass().is(type) && gradleOwned(o.getClass()))
+        org.gradle.api.tasks.util.PatternSet patterns = (org.gradle.api.tasks.util.PatternSet) o
+        check(patterns.isCaseSensitive() && patterns.getIncludeSpecs().isEmpty() && patterns.getExcludeSpecs().isEmpty())
+        List<String> includes = []
+        for (Object p : (Iterable) patterns.getIncludes()) includes.add(text(p))
+        List<String> excludes = []
+        for (Object p : (Iterable) patterns.getExcludes()) excludes.add(text(p))
+        Map result = [:]
+        result.put('includes', includes)
+        result.put('excludes', excludes)
+        result
+    }
+    static String literal(Object o) {
+        check(o != null)
+        Class c = o.getClass()
+        if (c.is(org.codehaus.groovy.runtime.GStringImpl.class)) {
+            String[] strings = ((GString) o).getStrings()
+            Object[] values = ((GString) o).getValues()
+            StringBuilder s = new StringBuilder()
+            for (int i = 0; i < strings.length; i++) {
+                s.append(strings[i])
+                if (i < values.length) s.append(literal(values[i]))
+            }
+            return s.toString()
+        }
+        c.is(File.class) ? ((File) o).getPath() : text(o)
+    }
+    static String path(Object o, File base) {
+        String s
+        if (isExactly(o, 'org.gradle.api.internal.file.DefaultFilePropertyFactory$FixedDirectory')) {
+            s = ((org.gradle.api.file.Directory) o).getAsFile().getPath()
+        } else if (o instanceof java.nio.file.Path && o.getClass().getClassLoader() == null) {
+            s = o.toString()
+        } else {
+            s = literal(o)
+        }
+        // A URL, or a separator that Gradle and java.io.File read differently
+        check(!text(s).isEmpty() && !s.startsWith('file:') && (File.separatorChar == (char) '\\' || s.indexOf('\\') < 0))
+        File file = new File(s)
+        (file.isAbsolute() ? file : new File(base, s)).toPath().normalize().toString()
+    }
+    static boolean isPath(Object o) {
+        try {
+            path(o, null)
+            return true
+        } catch (Throwable ignored) {
+            return false
+        }
+    }
+    // The place of a filter in the list of the source set: many directories can share one with many patterns
+    static Integer filterIndex(List<Map> filters, IdentityHashMap<Object, Integer> known, Object patterns) {
+        if (!known.containsKey(patterns)) {
+            known.put(patterns, null)
+            filters.add(filter(patterns))
+            known.put(patterns, filters.size() - 1)
+        }
+        check(known.get(patterns) != null)
+        known.get(patterns)
+    }
+
+    // The getters of a source set and of its directory sets can run code of the build (conventionMapping),
+    // so nothing here calls them. javaSets maps each model to the directory set the export already read.
+    static Map javaSets() {
+        new IdentityHashMap<Object, Object>()
+    }
+    static void keep(Map javaSets, List models, Object javaSet) {
+        if (!models.isEmpty()) javaSets.put(models.get(models.size() - 1), javaSet)
+    }
+    // Adds what javac reads to the model of the source set the task compiles, if that is main or test
+    static void export(Object task, Map javaSets, List<Map> models, String projectDir) {
+        try {
+            check(isExactly(task, 'org.gradle.api.tasks.compile.JavaCompile'))
+            String name = ((Task) task).getName()
+            String setName = name == 'compileJava' ? 'main' : name == 'compileTestJava' ? 'test' : null
+            if (setName == null) return
+            for (Map model : models) {
+                if (setName.equals(model.get('name'))) model.putAll(compilation(task, javaSets.get(model), new File(projectDir)))
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+    static Map compilation(Object task, Object javaSet, File projectDir) {
+        check(isExactly(javaSet, SOURCE_DIRS))
+        check(Boolean.TRUE == raw(task, 'org.gradle.api.internal.AbstractTask', 'enabled'))
+        Object taskFilter = raw(task, SOURCE_TASK, 'patternSet')
+        List<Map> dirs = []
+        List<Map> filters = []
+        IdentityHashMap<Object, Integer> known = new IdentityHashMap<Object, Integer>()
+        for (Object o : items(raw(task, SOURCE_TASK, 'sourceFiles'))) {
+            List declared = [o]
+            List patterns = [taskFilter]
+            if (o.is(javaSet)) {
+                declared = items(raw(o, SOURCE_DIRS, 'source'))
+                patterns = [raw(o, SOURCE_DIRS, 'patterns'), raw(o, SOURCE_DIRS, 'filter'), taskFilter]
+            } else if (isExactly(o, TREE)) {
+                ConfigurableFileTree tree = (ConfigurableFileTree) o
+                // Another project may have made the tree. getDir() evaluates a lazy path, so check it first
+                if (!isPath(raw(o, TREE, 'dir'))) continue
+                declared = [tree.getDir()]
+                patterns = [tree.getPatterns(), taskFilter]
+            }
+            for (Object dir : declared) {
+                try {
+                    Map entry = [:]
+                    entry.put('path', path(dir, projectDir))
+                    List<Integer> indexes = []
+                    for (Object p : patterns) indexes.add(filterIndex(filters, known, p))
+                    entry.put('filters', indexes)
+                    dirs.add(entry)
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        Map result = [:]
+        result.put('compiledDirs', dirs)
+        result.put('filters', filters)
+        result
     }
 }
 allprojects { p ->
@@ -176,6 +348,7 @@ allprojects { p ->
                     ]
                 }
 
+                def javaSets = JavaAnalyzerDirs.javaSets()
                 sourceSets.each { ss ->
                     def classpath = []
                     def coordinates = [:]
@@ -234,14 +407,16 @@ allprojects { p ->
                             classpath << path
                         }
                     }
+                    def javaSet = ss.java
                     sets << [
                         name       : ss.name,
-                        srcDirs    : (ss.java.srcDirs + javaAnalyzerGroovySrcDirs(ss)).collect { it.absolutePath }.unique(),
+                        srcDirs    : (javaSet.srcDirs + javaAnalyzerGroovySrcDirs(ss)).collect { it.absolutePath }.unique(),
                         classpath  : classpath,
                         outputDirs : ss.output.classesDirs.files.collect { it.absolutePath },
                         coordinates: coordinates,
                         unresolved : unresolved,
                     ]
+                    JavaAnalyzerDirs.keep(javaSets, sets, javaSet)
                 }
                 def level = null
                 try {
@@ -264,6 +439,7 @@ allprojects { p ->
                 def encoding = null
                 try {
                     compileTasks.each { task ->
+                        JavaAnalyzerDirs.export(task, javaSets, sets, projectDir)
                         if (task.options.compilerArgs.contains('--enable-preview')) {
                             preview = true
                         }
@@ -330,12 +506,30 @@ struct GradleSourceSet {
     classpath: Vec<PathBuf>,
     #[serde(default)]
     output_dirs: Vec<PathBuf>,
+    /// 编译任务读的目录，见 [`base_db::Compilation`]；只有 `main` 和 `test` 有
+    #[serde(default)]
+    compiled_dirs: Vec<GradleCompiledDir>,
+    #[serde(default)]
+    filters: Vec<GradleFilter>,
     /// classpath 里来自仓库的构件 → `group:name:version`
     #[serde(default)]
     coordinates: FxHashMap<PathBuf, String>,
     /// 解析不到的依赖（`group:name`）：可能是另一个工作区根里的模块
     #[serde(default)]
     unresolved: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct GradleCompiledDir {
+    path: PathBuf,
+    /// [`GradleSourceSet::filters`] 的下标
+    filters: Vec<usize>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct GradleFilter {
+    includes: Vec<String>,
+    excludes: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -1233,6 +1427,49 @@ fn test_output(project: &GradleProject, entry: &Path) -> TestOutput {
     }
 }
 
+fn compilation(
+    projects: &[GradleProject],
+    project: &GradleProject,
+    set: &GradleSourceSet,
+) -> Compilation {
+    let is_jar =
+        |entry: &Path| entry.extension().is_some_and(|ext| ext == "jar") && !entry.is_dir();
+    // 自己构建目录里的 jar 不进依赖，不知道里面有哪些类
+    if set
+        .classpath
+        .iter()
+        .any(|entry| is_jar(entry) && entry.starts_with(&project.build_dir))
+    {
+        return Compilation::default();
+    }
+    let filter = |filter: &GradleFilter| {
+        Arc::new(PathFilter {
+            includes: filter.includes.clone(),
+            excludes: filter.excludes.clone(),
+        })
+    };
+    let filters: Vec<Arc<PathFilter>> = set.filters.iter().map(filter).collect();
+    let sources = set.compiled_dirs.iter().filter_map(|dir| {
+        let dir_filters = dir.filters.iter().map(|idx| filters.get(*idx).cloned());
+        Some(CompiledDir {
+            path: dir.path.clone(),
+            filters: dir_filters.collect::<Option<_>>()?,
+        })
+    });
+    let is_output = |entry: &PathBuf| {
+        let mut sets = projects.iter().flat_map(|project| &project.source_sets);
+        sets.any(|set| set.output_dirs.contains(entry))
+    };
+    let class_dirs = set.classpath.iter();
+    Compilation {
+        sources: sources.collect(),
+        class_dirs: class_dirs
+            .filter(|entry| !is_jar(entry) && !is_output(entry))
+            .cloned()
+            .collect(),
+    }
+}
+
 fn convert(projects: Vec<GradleProject>) -> GradleImport {
     let mut import = GradleImport::default();
     let mut library_ids: FxHashMap<PathBuf, LibraryId> = FxHashMap::default();
@@ -1397,6 +1634,11 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             name: project.name.clone(),
             root: project.dir.clone(),
             source_roots,
+            compilations: ["main", "test"].map(|name| {
+                let set = project.source_sets.iter().find(|set| set.name == name);
+                set.map(|set| compilation(&projects, project, set))
+                    .unwrap_or_default()
+            }),
             language_level: project
                 .language_level
                 .as_deref()
@@ -1897,6 +2139,286 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
         assert_eq!(
             json.unwrap().replace(char::is_whitespace, ""),
             r#"[{"path":":"}]"#
+        );
+    }
+
+    /// 用 PATH 上真的 Gradle 导出：直接写成路径的目录才导出；provider、闭包等不求值；Gradle 内部的字段
+    /// 改了名时只是没有这些目录，其余不变。更早的 Gradle 没有这些字段，那里不导出。
+    #[test]
+    #[ignore = "runs the gradle on PATH (6.3 or later)"]
+    fn real_gradle_exports_only_directories_declared_as_paths() {
+        let root = crate::canonicalize(&std::env::temp_dir())
+            .unwrap()
+            .join(format!("ja-gradle-compiled-{}", std::process::id()));
+        let shared = root.join("old/src/main/java");
+        std::fs::create_dir_all(shared.join("demo")).unwrap();
+        std::fs::write(
+            shared.join("demo/Shared.java"),
+            "package demo; class Shared {}",
+        )
+        .unwrap();
+        let projects = [
+            ("old", ""),
+            ("string", "source '../old/src/main/java'"),
+            ("file", "source file('../old/src/main/java')"),
+            ("path", "source file('../old/src/main/java').toPath()"),
+            (
+                "directory",
+                "source project(':old').layout.projectDirectory.dir('src/main/java')",
+            ),
+            ("gstring", "source \"${rootDir}/${'old'}/src/main/java\""),
+            (
+                "tree",
+                "source fileTree('../old/src/main/java') { exclude 'a/**' }",
+            ),
+            (
+                "other-tree",
+                "source project(':old').fileTree('src/main/java')",
+            ),
+            (
+                "task-filter",
+                "source '../old/src/main/java'; exclude 'a/**'",
+            ),
+            (
+                "src-dir",
+                "}; sourceSets.main.java { srcDir '../old/src/main/java'",
+            ),
+            (
+                "lazy-gstring",
+                "source \"${-> new File(rootDir, 'count') << 'x'; rootDir}/old/src/main/java\"",
+            ),
+            ("provider", "source provider { lazy() }"),
+            ("callable", "source new LazyFile(file('../old/src/main/java').path)"),
+            ("callable-tree", "source fileTree(new LazyFile(file('../old/src/main/java').path))"),
+            (
+                "lazy-pattern",
+                "source '../old/src/main/java'; excludes << \"${-> new File(rootDir, 'count') << 'x'; 'a'}\"",
+            ),
+            ("closure", "source { lazy() }"),
+            ("files", "source files({ lazy() })"),
+            ("tree-provider", "source fileTree(provider { lazy() })"),
+            (
+                "single-file",
+                "source '../old/src/main/java/demo/Shared.java'",
+            ),
+            (
+                "code-filter",
+                "source fileTree('../old/src/main/java') { exclude { false } }",
+            ),
+            (
+                "task-code-filter",
+                "source '../old/src/main/java'; exclude { false }",
+            ),
+            (
+                "src-dir-code-filter",
+                "}; sourceSets.main.java { srcDir '../old/src/main/java'; exclude { false }",
+            ),
+            ("disabled", "source '../old/src/main/java'; enabled = false"),
+            (
+                "configuration",
+                "}; configurations { probe }; configurations.probe.incoming.beforeResolve { lazy() }; \
+                 compileJava { source configurations.probe",
+            ),
+            (
+                "src-dir-provider",
+                "}; sourceSets.main.java { srcDir provider { lazy() }",
+            ),
+            (
+                "foreign-set",
+                "}; evaluationDependsOn(':src-dir'); compileJava { source project(':src-dir').sourceSets.main.java",
+            ),
+            (
+                "getter",
+                "source '../old/src/main/java' }; \
+                 sourceSets.main.metaClass.getCompileJavaTaskName = { -> lazy(); 'compileJava' }; \
+                 tasks.compileJava.metaClass.getSource = { -> lazy()",
+            ),
+            (
+                "rule",
+                "}; sourceSets.addRule('rule') { String name -> if (name == 'missing') lazy()",
+            ),
+            (
+                "project-dir",
+                "source '../old/src/main/java' }; gradle.taskGraph.whenReady { \
+                 project.metaClass.getProjectDir = { -> lazy() }",
+            ),
+            (
+                "convention",
+                "source '../old/src/main/java' }; \
+                 [sourceSets.main, sourceSets.test].each { set -> \
+                     ['name', 'java', 'resources', 'output', 'compileClasspath', 'compileJavaTaskName'].each { \
+                         def value = set.\"$it\"; set.conventionMapping.map(it) { lazy(); value } \
+                     }; \
+                     if (set.java.hasProperty('conventionMapping')) { \
+                         ['name', 'filter', 'srcDirs', 'srcDirTrees'].each { \
+                             def value = set.java.\"$it\"; set.java.conventionMapping.map(it) { lazy(); value } \
+                         } \
+                     }",
+            ),
+            (
+                "list-method",
+                "source '../old/src/main/java' }; gradle.taskGraph.whenReady { \
+                 ArrayList.metaClass.leftShift = { Object o -> lazy(); delegate.add(o); delegate }",
+            ),
+            (
+                "not-unicode",
+                "source '../old/src/main/java'; exclude new String([0xD800] as char[])",
+            ),
+            (
+                "task-class-path",
+                "source '../old/src/main/java'; classpath = files('x.jar') + classpath",
+            ),
+            (
+                "other-set",
+                "}; sourceSets { extra }; compileExtraJava { source '../old/src/main/java'",
+            ),
+        ];
+        let mut settings = String::new();
+        for (name, compile) in projects {
+            settings.push_str(&format!("include '{name}'\n"));
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let build = format!(
+                "apply plugin: 'java'\n\
+                 def lazy = {{ new File(rootDir, 'evaluated') << project.name; file('../old/src/main/java') }}\n\
+                 class LazyFile extends File implements java.util.concurrent.Callable<File> {{\n\
+                     LazyFile(String path) {{ super(path) }}\n\
+                     File call() {{ new File(System.getProperty('evaluated')) << 'x'; new File(path) }}\n\
+                 }}\n\
+                 System.setProperty('evaluated', new File(rootDir, 'evaluated').path)\n\
+                 compileJava {{ {compile} }}\n"
+            );
+            std::fs::write(dir.join("build.gradle"), build).unwrap();
+        }
+        std::fs::write(root.join("settings.gradle"), settings).unwrap();
+
+        let launcher = launcher(&root, None).unwrap();
+        // 惰性的值求过几次
+        let evaluated = || {
+            ["count", "evaluated"].map(|name| {
+                let text = std::fs::read_to_string(root.join(name)).unwrap_or_default();
+                let _ = std::fs::remove_file(root.join(name));
+                text
+            })
+        };
+        let export = |script: &str| -> Vec<serde_json::Value> {
+            let init = root.join("init.gradle");
+            std::fs::write(&init, script).unwrap();
+            let model = export(&launcher, &root, &init, &root.join("model"), None, &[]);
+            serde_json::from_str(&model.unwrap()).unwrap()
+        };
+        let without_dirs = INIT_SCRIPT
+            .replace(
+                "JavaAnalyzerDirs.export(task, javaSets, sets, projectDir)",
+                "",
+            )
+            .replace("JavaAnalyzerDirs.keep(javaSets, sets, javaSet)", "");
+        assert_ne!(without_dirs, INIT_SCRIPT);
+        let expected_model = export(&without_dirs);
+        let expected_evaluated = evaluated();
+
+        let model = export(INIT_SCRIPT);
+        assert_eq!(evaluated(), expected_evaluated);
+        let mut exported: Vec<(String, usize)> = Vec::new();
+        for project in &model {
+            let sets = project["sourceSets"].as_array().unwrap();
+            for (set, dir) in sets
+                .iter()
+                .filter_map(|set| Some((set, set["compiledDirs"].as_array()?)))
+                .flat_map(|(set, dirs)| dirs.iter().map(move |dir| (set, dir)))
+            {
+                if dir["path"] != serde_json::json!(shared) {
+                    continue;
+                }
+                let excludes = dir["filters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|idx| &set["filters"][idx.as_u64().unwrap() as usize])
+                    .filter(|f| f["excludes"] == serde_json::json!(["a/**"]))
+                    .count();
+                exported.push((project["name"].as_str().unwrap().to_owned(), excludes));
+            }
+        }
+        exported.sort();
+        let expected = [
+            ("convention", 0),
+            ("directory", 0),
+            ("file", 0),
+            ("getter", 0),
+            ("gstring", 0),
+            ("list-method", 0),
+            ("old", 0),
+            ("other-tree", 0),
+            ("path", 0),
+            ("project-dir", 0),
+            ("src-dir", 0),
+            ("string", 0),
+            ("task-class-path", 0),
+            ("task-filter", 1),
+            ("tree", 1),
+        ];
+        assert_eq!(exported, expected.map(|(name, n)| (name.to_owned(), n)));
+
+        let strip = |mut model: Vec<serde_json::Value>| {
+            for project in &mut model {
+                for set in project["sourceSets"].as_array_mut().unwrap() {
+                    let set = set.as_object_mut().unwrap();
+                    set.remove("compiledDirs");
+                    set.remove("filters");
+                }
+            }
+            model
+        };
+        assert_eq!(strip(model), expected_model);
+        for field in [
+            "sourceFiles",
+            "patternSet",
+            "source",
+            "patterns",
+            "value",
+            "items",
+            "dir",
+            "enabled",
+            "filter",
+        ] {
+            let script = INIT_SCRIPT.replace(&format!("'{field}')"), "'renamed')");
+            assert_ne!(script, INIT_SCRIPT);
+            let model = export(&script);
+            for project in &model {
+                // `dir` 只在脚本用了 `fileTree` 时才读
+                if field != "dir" || project["name"].as_str().unwrap().contains("tree") {
+                    let exported = &project["sourceSets"][0]["compiledDirs"];
+                    assert!(exported.is_null(), "{field}: {project}");
+                }
+            }
+            assert_eq!(strip(model), expected_model, "{field}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 编译的目录连同过滤器进入模型；类路径上既不是 jar 也不是输出目录的目录也记下来
+    #[test]
+    fn compilations_keep_filters_and_class_directories() {
+        let model = serde_json::json!([
+            {"name": "old", "dir": "/old", "buildDir": "/old/build", "sourceSets": [
+                {"name": "main", "outputDirs": ["/old/build/classes"], "compiledDirs": [
+                    {"path": "/shared", "filters": [0]}, {"path": "/shared2", "filters": [0]}],
+                    "filters": [{"includes": ["**/*.java"], "excludes": ["a/**"]}]}]},
+            {"name": "app", "dir": "/app", "buildDir": "/app/build", "sourceSets": [
+                {"name": "main", "classpath": ["/app/build/libs/x.jar"], "compiledDirs": [{"path": "/shared", "filters": []}]},
+                {"name": "test", "classpath": ["/app/build/resources/main", "/old/build/classes", "/x.jar", "/classes"]}]}
+        ]);
+        let import = convert(serde_json::from_value(model).unwrap());
+        let [main, test] = &import.modules[0].compilations;
+        assert_eq!(main.sources[0].path, Path::new("/shared"));
+        assert_eq!(main.sources[0].filters[0].excludes, ["a/**"]);
+        assert_eq!(*test, Compilation::default());
+        let [main, test] = &import.modules[1].compilations;
+        assert_eq!(*main, Compilation::default());
+        assert_eq!(
+            test.class_dirs,
+            ["/app/build/resources/main", "/classes"].map(PathBuf::from)
         );
     }
 

@@ -187,6 +187,7 @@ mod tests {
                     kind: SourceRootKind::Test,
                 },
             ],
+            compilations: Default::default(),
             language_level: Some(17),
             api_release: None,
             test_language_level: None,

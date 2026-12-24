@@ -72,6 +72,7 @@ impl Fixture {
                 name: "fixture".to_owned(),
                 root: std::path::PathBuf::from("/"),
                 source_roots: Vec::new(),
+                compilations: Default::default(),
                 language_level: Some(level),
                 test_language_level: None,
                 api_release: None,

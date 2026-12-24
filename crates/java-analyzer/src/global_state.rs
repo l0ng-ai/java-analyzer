@@ -18,7 +18,7 @@ use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestI
 use lsp_types::{notification::Notification as _, request::Request as _, Url};
 use project_model::LoadedProject;
 use rustc_hash::{FxHashMap, FxHashSet};
-use vfs::{ChangeKind, LoadedFile, Vfs};
+use vfs::{ChangeKind, ChangedFile, LoadedFile, Vfs};
 
 use crate::{
     config::Config,
@@ -235,6 +235,8 @@ pub struct GlobalState {
     open_files: FxHashMap<FileId, i32>,
     /// 刚在编辑器里打开、还没告诉分析层的 Java 文件（见 [`ide::Change::opened`]）
     pending_opens: Vec<FileId>,
+    /// 没放进数据库的文件：见 [`Vfs::duplicate_spellings`]
+    duplicate_spellings: FxHashSet<FileId>,
     loading: bool,
     reload_requested: bool,
     priming: bool,
@@ -305,6 +307,7 @@ impl GlobalState {
             build_files: Vec::new(),
             open_files: FxHashMap::default(),
             pending_opens: Vec::new(),
+            duplicate_spellings: FxHashSet::default(),
             loading: false,
             reload_requested: false,
             priming: false,
@@ -1116,7 +1119,7 @@ impl GlobalState {
                         .and_then(|id| vfs.file_contents(id).cloned())
                 };
                 let text = p.text.or_else(|| current.map(|text| text.to_string()));
-                if let Some(text) = text {
+                if let Some(text) = text.filter(|_| !self.is_misspelled(&path)) {
                     self.vfs_mut().set_disk_contents(&path, Some(text));
                 }
                 if is_build_file(&path) {
@@ -1198,9 +1201,21 @@ impl GlobalState {
         }
     }
 
-    /// 磁盘上的当前内容，按文件所在模块的编码解码；文件不存在时为 `None`。
+    /// 源码根以下的部分和磁盘上的名字只差大小写：目录改过名，编辑器用的还是旧路径。
+    /// 源码根本身的写法以工程模型为准，不检查。
+    fn is_misspelled(&self, path: &Path) -> bool {
+        self.project
+            .source_root_of(path)
+            .and_then(|(_, root)| path.strip_prefix(&root.path).ok())
+            .is_some_and(|relative| {
+                vfs::misspelled_components(path, relative.components().count()) > 0
+            })
+    }
+
+    /// 磁盘上的当前内容，按文件所在模块的编码解码；文件不存在、或者磁盘上不是这个写法
+    /// （见 [`Self::is_misspelled`]）时为 `None`。
     fn read_from_disk(&self, path: &Path) -> Option<String> {
-        path.is_file()
+        (path.is_file() && !self.is_misspelled(path))
             .then(|| vfs::read_file(path, self.source_encodings.for_path(path)))
             .flatten()
     }
@@ -1402,7 +1417,28 @@ impl GlobalState {
     /// （[`ide::Change::opened`]）、Spring 配置文件有变化时资源文件的新全集。
     fn take_file_changes(&mut self) -> FileChanges {
         let mut vfs = self.vfs_mut();
-        let changes = vfs.take_changes();
+        let mut changes = vfs.take_changes();
+        // 同一个磁盘文件只有一种写法进数据库；换了留下的那个时，两边都要更新
+        let duplicates = vfs.duplicate_spellings();
+        if !duplicates.is_empty() || !self.duplicate_spellings.is_empty() {
+            changes.retain(|changed| !duplicates.contains(&changed.file_id));
+            let hidden = duplicates.difference(&self.duplicate_spellings);
+            changes.extend(hidden.map(|&file_id| ChangedFile {
+                file_id,
+                kind: ChangeKind::Delete,
+            }));
+            for &file_id in self.duplicate_spellings.difference(&duplicates) {
+                if changes.iter().any(|changed| changed.file_id == file_id) {
+                    continue;
+                }
+                if let Some(text) = vfs.file_contents(file_id) {
+                    changes.push(ChangedFile {
+                        file_id,
+                        kind: ChangeKind::Create(text.clone()),
+                    });
+                }
+            }
+        }
         let unseen = changes.iter().any(|changed| {
             let path = vfs.file_path(changed.file_id);
             !self.open_files.contains_key(&changed.file_id)
@@ -1437,6 +1473,7 @@ impl GlobalState {
             })
             .collect();
         drop(vfs);
+        self.duplicate_spellings = duplicates;
         let opened = std::mem::take(&mut self.pending_opens);
         let resources = configs_changed.then(|| self.all_resources());
         (files, opened, resources, unseen)
@@ -1447,7 +1484,9 @@ impl GlobalState {
         let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
         let list = vfs
             .iter()
-            .filter(|(_, path)| vfs::is_resource_file(path))
+            .filter(|(id, path)| {
+                vfs::is_resource_file(path) && !self.duplicate_spellings.contains(id)
+            })
             .filter_map(|(file_id, path)| {
                 Some(base_db::ResourceFile {
                     file_id,

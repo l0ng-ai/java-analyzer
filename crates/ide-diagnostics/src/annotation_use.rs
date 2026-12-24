@@ -450,8 +450,7 @@ fn mismatch_message(db: &dyn Db, actual: &Ty, expected: &Ty) -> String {
 }
 
 /// 注解元素值里找不到的名字，规则和方法体里的一样。拿不准的不报：有 import 解析不了、
-/// 名字可能是局部变量或匿名类的成员、可能是没有读到的类（Kotlin 源码、还没生成的代码）、
-/// 可能是 `@FieldNameConstants` 按 `lombok.config` 改了名的常量。
+/// 名字可能是局部变量或匿名类的成员、可能是 `@FieldNameConstants` 按 `lombok.config` 改了名的常量。
 /// `package-info.java` 和 `module-info.java` 里没有所在的类，也不报。
 fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
     let (db, file) = (ctx.db, ctx.file);
@@ -477,17 +476,6 @@ fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
     {
         return Vec::new();
     }
-    let may_be_type = |name: &ast::NameRef| {
-        name.syntax()
-            .parent()
-            .and_then(|expr| expr.parent())
-            .is_some_and(|parent| {
-                matches!(
-                    parent.kind(),
-                    SyntaxKind::FIELD_ACCESS | SyntaxKind::CLASS_LITERAL
-                )
-            })
-    };
     let unknown = |name: &ast::NameRef| ctx.sema.classify_name_ref(file, name).is_none();
     let names: Vec<ast::NameRef> = node
         .descendants()
@@ -581,8 +569,6 @@ fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
                 InferDiagnosticKind::UnresolvedName { name } => {
                     // import 带进来的名字解析不了时，import 那里已经报过
                     if !static_imports_resolved
-                        || name_ref.text() != name.as_str()
-                        || may_be_type(name_ref)
                         || known_type_names(db, file).contains(name.as_str())
                     {
                         return None;

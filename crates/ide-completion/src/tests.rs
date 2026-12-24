@@ -1670,6 +1670,7 @@ class Main {}
             name: "app".to_owned(),
             root: PathBuf::from("/app"),
             source_roots: roots.to_vec(),
+            compilations: Default::default(),
             language_level: None,
             test_language_level: None,
             api_release: None,

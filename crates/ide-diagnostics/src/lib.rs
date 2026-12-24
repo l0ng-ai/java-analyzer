@@ -1148,7 +1148,7 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             .get_or_insert_with(|| known_type_names(db, file))
             .contains(name.as_str())
             && !hir::local_class_declared_later(db, &scope, &name);
-        if resolved || known_here {
+        if resolved || known_here || hir::borrowed_simple_type(db, file, &name).is_some() {
             continue;
         }
         // 记录头部的组件类型可以用记录自己继承来的成员类型
@@ -1335,6 +1335,14 @@ fn unresolved_qualified_names(
         None => {
             // 文件里声明或 import 了这个名字却解析不出来：拿不准，不当作包
             if known.contains(first_text.as_str()) {
+                return None;
+            }
+            // `Shared.Inner`：`Shared` 只在编译这个模块时才有，成员类型还是要存在
+            let members: Vec<hir::Name> = rest.iter().map(|name| name.text()).collect();
+            if hir::borrowed_simple_type(db, file, &first_text)
+                .and_then(|class| hir::borrowed_member_type(db, file, class, &members))
+                .is_some()
+            {
                 return None;
             }
             Prefix::Package(
@@ -1550,7 +1558,7 @@ fn import_diagnostics(
         } else {
             hir::resolve_qualified_class_visible(db, file, &segments).is_some()
         };
-        if !resolved {
+        if !resolved && !borrowed_import(db, file, &segments, is_static, on_demand) {
             out.push(Diagnostic {
                 range: name.syntax().text_range(),
                 message: base_db::tr!(
@@ -1797,6 +1805,65 @@ fn member_range(node: &SyntaxNode) -> TextRange {
             )
         })
         .map_or_else(|| node.text_range(), |member| member.text_range())
+}
+
+/// 解析不了的 import 指向的是 [`hir::borrowed_class`]（或它的成员、它的包）：编译时是有的，不报。
+/// 单个静态导入的成员要由归属模块的那一份直接声明、是静态的并且可访问。
+fn borrowed_import(
+    db: &dyn Db,
+    file: SourceFile,
+    segments: &[hir::Name],
+    is_static: bool,
+    on_demand: bool,
+) -> bool {
+    if !hir::borrows_sources(db, base_db::workspace(db)) {
+        return false;
+    }
+    let platform = hir::Platform::of_file(db, file);
+    if on_demand || !is_static {
+        if hir::borrowed_qualified_type(db, file, segments).is_some() {
+            return true;
+        }
+        if !on_demand || is_static {
+            return false;
+        }
+        let classes = hir::package_classes(db, platform, &segments.join("/"));
+        let mut borrowed = classes.iter().filter(|name| {
+            let class = std::slice::from_ref(*name);
+            hir::borrowed_qualified_type(db, file, &[segments, class].concat()).is_some()
+        });
+        // 别的按需导入也带进同名的类型时，用到它有歧义
+        let unique = |name: &hir::Name| hir::on_demand_import_candidates(db, file, name).is_empty();
+        return borrowed.next().is_some_and(unique) && borrowed.all(unique);
+    }
+    let Some((member, qualifier)) = segments.split_last() else {
+        return false;
+    };
+    let Some(class) = hir::borrowed_qualified_type(db, file, qualifier) else {
+        return false;
+    };
+    let usable = |flags: hir::Modifiers| {
+        flags.is_static()
+            && match flags.visibility() {
+                hir::Visibility::Public => true,
+                hir::Visibility::Private => false,
+                _ => hir::class_header(db, class)
+                    .is_some_and(|data| data.package() == hir::file_scope(db, file).package()),
+            }
+    };
+    hir::borrowed_member_type(db, file, class, std::slice::from_ref(member))
+        .and_then(|member| hir::class_header(db, member))
+        .is_some_and(|data| data.flags.is_static())
+        || hir::class_data(db, class).is_some_and(|data| {
+            let fields = data.fields.iter().map(|field| (&field.name, field.flags));
+            let methods = data
+                .methods
+                .iter()
+                .map(|method| (&method.name, method.flags));
+            fields
+                .chain(methods)
+                .any(|(name, flags)| name == member && usable(flags))
+        })
 }
 
 /// 单个静态导入 `import static Type.member;` 的成员检查：成员必须存在，并且至少有一个
@@ -3232,6 +3299,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             name: name.to_owned(),
             root: std::path::PathBuf::from(format!("/{name}")),
             source_roots: Vec::new(),
+            compilations: Default::default(),
             language_level: None,
             test_language_level: None,
             api_release: None,
@@ -3269,6 +3337,141 @@ class JC implements IB { void m() { JC.super.g("x"); } }
     ) {
         assign_modules(fx, roots);
         assign_module_dependencies(fx, deps);
+    }
+
+    /// 源码目录 /m0 归模块 0，模块 1 编译时也读它（Gradle 的 `compileJava { source … }`、`srcDir`）。
+    /// 模块 1 和依赖它的模块 2 里不报这些类不存在；目录里没有的名字、被排除的文件、不编译它的
+    /// 模块 3、不由 main / test 编译的文件照常报。已经看得到同名的类时一切照旧：模块 4 依赖模块 0，模块 5 先依赖
+    /// 模块 6，模块 8 的类路径上有一个目录。模块 7 是命名模块。
+    #[test]
+    fn classes_borrowed_from_another_module_are_not_reported_missing() {
+        use DiagnosticCode::{
+            ConflictingImport, UnresolvedImport, UnresolvedMethod, UnresolvedName, UnresolvedType,
+        };
+        let cases: &[(&str, &str, &[DiagnosticCode])] = &[
+            ("/m1/a/Single.java", "import demo.Shared; class Single { Shared s; Object o = Shared.K; Object p = new Shared().nope(); }", &[]),
+            ("/m1/a/OnDemand.java", "import demo.*; class OnDemand { @Mark Shared s; Object o = Shared.K; Shared.Inner i; }", &[]),
+            ("/m1/a/Static.java", "import static demo.Shared.K; import static demo.Shared.f; import static demo.Shared.Inner; class Static { Object o = K; Inner i; }", &[]),
+            ("/m1/a/StaticOnDemand.java", "import static demo.Shared.*; class StaticOnDemand { Object o = K; Inner i; }", &[]),
+            ("/m1/a/Nested.java", "import demo.Shared.Inner; class Nested { Inner i; }", &[]),
+            ("/m1/a/Qualified.java", "class Qualified { demo.Shared s; Object o = demo.Shared.K; }", &[]),
+            ("/m1/demo/Same.java", "class Same { @Mark Shared s; Object o = Shared.K; Shared.Inner i; Hidden h; Object c = Shared.class; Runnable r = Shared::f; java.util.function.Supplier<Shared> n = Shared::new; }", &[]),
+            ("/m2/a/App.java", "import demo.Shared; class App { Shared s; }", &[]),
+            ("/m1/a/Missing.java", "import demo.Nope; class Missing { Absent a; Object o = demo.Gone.K; Object p = Gone.K; }", &[UnresolvedImport, UnresolvedType, UnresolvedName, UnresolvedName]),
+            ("/m1/a/MissingMember.java", "import demo.Shared.Nope; import static demo.Shared.nope; import static demo.Shared.instance; import static demo.Shared.secret; class MissingMember {}", &[UnresolvedImport; 4]),
+            ("/m1/demo/Value.java", "class Value { Object o = Shared; Object p = demo.Shared; Shared.Nope n; }", &[UnresolvedName, UnresolvedName, UnresolvedType]),
+            ("/m1/a/Members.java", "import demo.Shared; class Members { Object a = Shared.Inner.class, b = demo.Shared.Inner.class; Runnable r = Shared.Inner::new; }", &[]),
+            ("/m1/a/NoMember.java", "import demo.*; class NoMember { Object a = Shared.Gone.class, b = demo.Shared.Gone.class; Runnable r = Shared.Gone::new; }", &[UnresolvedName; 3]),
+            ("/m1/a/Clash.java", "import demo.Shared; import other.Shared; class Clash {}", &[ConflictingImport]),
+            ("/m1/b/Local.java", "import demo.Shared; class Local {} class Shared {}", &[ConflictingImport]),
+("/m1/a/Inherits.java", "import demo.Plain; import demo.Holder; class Inherits extends Holder { Plain.OnlyHere a; static class Nested { Plain.OnlyHere b; } }", &[]),
+            ("/m1/a/ThisSuper.java", "import demo.*; class ThisSuper { Object a = Shared.Gone.this; String b = demo.Shared.Gone.super.toString(); }", &[UnresolvedName; 2]),
+            ("/m1/a/StarClash.java", "import demo.sub.*; import other.*; class StarClash { Deep d; }", &[UnresolvedImport]),
+            ("/m1/a/Inaccessible.java", "import demo.Hidden; class Inaccessible {}", &[UnresolvedImport]),
+            ("/m1/a/Excluded.java", "import demo.skip.Excluded; class Excluded1 {}", &[UnresolvedImport]),
+            ("/m1/extra/OtherSet.java", "import demo.Shared; class OtherSet {}", &[UnresolvedImport]),
+            ("/m2/tests/OfTest.java", "import demo.Shared; class OfTest {}", &[]),
+            ("/m1/a/BinaryName.java", "import demo.Shared$Inner; class BinaryName {}", &[UnresolvedImport]),
+            ("/m1/a/Inherited.java", "import demo.Child.Inner; import static demo.Child.K; class Inherited {}", &[UnresolvedImport; 2]),
+            ("/m2/a/First.java", "import static demo.Twice.FIRST; class First {}", &[]),
+            ("/m1/a/Twice.java", "import demo.Twice; class Twice1 {}", &[UnresolvedImport]),
+            ("/m1/tests/InTest.java", "import demo.Shared; class InTest { Shared s; }", &[]),
+            ("/m3/a/Other.java", "import demo.Shared; class Other { Object o = Shared.K; }", &[UnresolvedImport, UnresolvedName]),
+            ("/m2/a/Deep.java", "import demo.sub.Deep; class Deep1 {}", &[]),
+            ("/m5/a/Before.java", "import demo.Shared; import demo.Shared.Inner; import demo.sub.Deep; class Before {}", &[UnresolvedImport; 2]),
+            ("/m5/a/Star.java", "import demo.sub.*; class Star { Deep d; }", &[UnresolvedType]),
+            ("/m7/a/Modular.java", "import demo.Shared; class Modular {}", &[UnresolvedImport]),
+            ("/m8/a/ClassDir.java", "import demo.Shared; import demo.Child; class ClassDir {}", &[UnresolvedImport]),
+            ("/m4/a/Sees.java", "import demo.Shared; import demo.Nope; class Sees { Object o = new Shared().nope(); }", &[UnresolvedImport, UnresolvedMethod]),
+        ];
+        let owned = [
+            ("/m0/demo/Shared.java", "public class Shared { public static int K; public static void f() {} public int instance; private static int secret; public static class Inner {} }"),
+            ("/m1/other/Shared.java", "public class Shared {}"),
+            ("/m1/other/Deep.java", "public class Deep {}"),
+            ("/m0/demo/Mark.java", "public @interface Mark {}"),
+            ("/m0/demo/Hidden.java", "class Hidden {}"),
+            ("/m0/demo/Child.java", "public class Child extends Shared {}"),
+            ("/m0/demo/Twice.java", "public class Twice {}"),
+            ("/m3/demo/Twice.java", "public class Twice { public static int FIRST; }"),
+            ("/m0/demo/skip/Excluded.java", "public class Excluded {}"),
+            ("/m0/demo/Plain.java", "public class Plain {}"),
+            ("/m0/demo/Holder.java", "public class Holder { public static class Plain { public static class OnlyHere {} } }"),
+            ("/m0/demo/sub/Deep.java", "public class Deep {}"),
+            ("/m6/demo/Shared$Inner.java", "public class Shared$Inner {}"),
+            ("/m6/demo/sub.java", "public class sub {}"),
+        ];
+        let sources = owned.into_iter().chain(cases.iter().map(|c| (c.0, c.1)));
+        let mut text = String::new();
+        let mut places = Vec::new();
+        for (path, source) in sources {
+            let package = path[4..path.rfind('/').unwrap()].replace('/', ".");
+            text.push_str(&format!("//- {path}\npackage {package}; {source}\n"));
+            let kind = match package.as_str() {
+                "tests" => SourceRootKind::Test,
+                _ => SourceRootKind::Main,
+            };
+            places.push((path, path[2..3].parse().unwrap(), kind));
+        }
+        text.push_str("//- /m7/module-info.java\nmodule m {}\n");
+        places.push(("/m7/module-info.java", 7, SourceRootKind::Main));
+        let mut fx = fixture(&text);
+        assign_modules_with_deps(&mut fx, &places, &[(2, 3), (2, 1), (4, 0), (5, 6), (5, 1)]);
+        let class_dir = std::env::temp_dir().join(format!("ja-class-dir-{}", std::process::id()));
+        std::fs::create_dir_all(class_dir.join("demo")).unwrap();
+        std::fs::write(class_dir.join("demo/Shared.class"), "").unwrap();
+        let borrow = |fx: &mut test_fixture::Fixture, test: bool| {
+            let ws = workspace(&fx.db);
+            let mut project = (**ws.project(&fx.db)).clone();
+            let dir = |path: String, excludes: &[&str]| base_db::CompiledDir {
+                path: path.into(),
+                filters: vec![Arc::new(base_db::PathFilter {
+                    includes: vec!["**/*.java".to_owned()],
+                    excludes: excludes.iter().map(|s| s.to_string()).collect(),
+                })],
+            };
+            // 模块编译自己的 main 和 test；有的模块的 main（或 test）还编译 /m0 和 /m3/demo
+            for (module, data) in project.modules.iter_mut().enumerate() {
+                data.source_roots = vec![base_db::SourceRoot {
+                    path: format!("/m{module}").into(),
+                    kind: SourceRootKind::Main,
+                }];
+                data.compilations = [false, true].map(|tests| {
+                    let mut sources = match tests {
+                        false => vec![dir(format!("/m{module}"), &["extra/**", "tests/**"])],
+                        true => vec![dir(format!("/m{module}/tests"), &[])],
+                    };
+                    if matches!(module, 1 | 4 | 7 | 8) && tests == test {
+                        sources.push(dir("/m0".to_owned(), &["demo/skip/**"]));
+                        sources.push(dir("/m3".to_owned(), &["a/**"]));
+                    }
+                    base_db::Compilation {
+                        sources,
+                        class_dirs: Vec::from_iter((module == 8).then(|| class_dir.clone())),
+                    }
+                });
+            }
+            ws.set_project(&mut fx.db).to(Arc::new(project));
+        };
+        let errors = |fx: &test_fixture::Fixture, path: &str| -> Vec<DiagnosticCode> {
+            let file = fx.files.iter().find(|f| f.path == path).unwrap();
+            diagnostics(&fx.db, file.source, &DiagnosticsConfig::default())
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .map(|d| d.code)
+                .collect()
+        };
+        borrow(&mut fx, false);
+        for (path, _, expected) in cases {
+            assert_eq!(errors(&fx, path), *expected, "{path}");
+        }
+        // 只有测试代码编译这个目录：主代码里照常报
+        borrow(&mut fx, true);
+        assert_eq!(
+            errors(&fx, "/m1/a/Single.java"),
+            [UnresolvedImport, UnresolvedName]
+        );
+        assert_eq!(errors(&fx, "/m1/tests/InTest.java"), []);
+        std::fs::remove_dir_all(&class_dir).unwrap();
     }
 
     /// 给 [`assign_modules`] 装好的工程模块加依赖（模块 -> 依赖的模块）。名字解析看的是工程
@@ -3325,6 +3528,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             name: "app".to_owned(),
             root: std::path::PathBuf::from("/app"),
             source_roots,
+            compilations: Default::default(),
             language_level: None,
             test_language_level: None,
             api_release: None,
@@ -6353,6 +6557,88 @@ class C {}
 @SuppressWarnings("unused") class F {}
 "#,
         );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn unimported_types_in_annotation_values_are_reported() {
+        let errors = errors_in_all_files(
+            r#"
+//- /pkg/Mode.java
+package pkg;
+public enum Mode { ASYNC }
+//- /pkg/Inner.java
+package pkg;
+public @interface Inner { Mode mode(); }
+//- /pkg/Outer.java
+package pkg;
+public @interface Outer { Inner nested(); }
+//- /use/Main.java
+package use;
+import pkg.Inner;
+import pkg.Outer;
+@interface Map {
+    int code() default 0;
+    Class<?> type() default Object.class;
+}
+class Main {
+    @Outer(nested = @Inner(mode = Mode.ASYNC))
+    @Map(code = Missing.CODE, type = Missing.class)
+    void run() {}
+}
+"#,
+        );
+        let unresolved: Vec<(&str, DiagnosticCode, &str)> = errors
+            .iter()
+            .filter(|(path, _, _)| path == "/use/Main.java")
+            .map(|(path, code, text)| (path.as_str(), *code, text.as_str()))
+            .collect();
+        assert_eq!(
+            unresolved,
+            [
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Mode"),
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Missing"),
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Missing"),
+            ],
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn compiled_generated_sources_in_annotation_values_are_clean() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/app/Map.java
+package app;
+public @interface Map {
+    int code() default 0;
+    Class<?> type() default Object.class;
+}
+//- /app/target/generated-sources/annotations/app/Generated.java
+package app;
+public class Generated {
+    public static final int CODE = 1;
+}
+//- /app/src/main/java/app/Main.java
+package app;
+class Main {
+    @Map(type = Generated.class, code = Generated.CODE)
+    void generated(@Map(type = app.Generated.class) int p) {}
+}
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+            ],
+        );
+        let main = fx.file_by_path("/app/src/main/java/app/Main.java").source;
+        let diags = diagnostics(&fx.db, main, &DiagnosticsConfig::default());
         assert!(diags.is_empty(), "{diags:?}");
     }
 
@@ -12055,6 +12341,23 @@ import java.lang.annotation.Repeatable;
 package java.lang.annotation;
 public @interface Repeatable { Class<?> value(); }
 "#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 注解类型的声明占满整个文件时，它和编译单元的范围相同。
+    #[test]
+    fn repeatable_annotation_filling_its_file() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+@A @A class C { }
+@interface AList { A[] value(); }
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+//- /A.java
+@java.lang.annotation.Repeatable(AList.class) @interface A { }"#,
         );
         assert!(diags.is_empty(), "{diags:?}");
     }

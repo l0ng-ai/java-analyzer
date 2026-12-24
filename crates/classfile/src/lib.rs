@@ -23,7 +23,10 @@ use smol_str::SmolStr;
 
 pub use crate::sources::read_source;
 pub use crate::{
-    container::{ClassContainer, CtSymContainer, DirContainer, JImageContainer, JarContainer},
+    container::{
+        unlisted_classes, ClassContainer, CtSymContainer, DirContainer, JImageContainer,
+        JarContainer,
+    },
     reader::{
         access, parse_class, parse_header, parse_module_info, AnnotationArgs, ClassFile,
         ClassFileError, ClassHeader, ConstValue, FieldInfo, InnerClassInfo, MethodInfo,
@@ -38,6 +41,9 @@ pub struct ClassSummary {
     pub access: u16,
     pub super_name: Option<SmolStr>,
     pub interfaces: Vec<SmolStr>,
+    /// class 文件就放在类名对应的路径上。可执行 jar 的 `BOOT-INF/classes/` 下的不是：
+    /// 编译器和 [`ClassPath::load`] 按类名都找不到它
+    pub at_own_path: bool,
 }
 
 impl ClassSummary {
@@ -111,8 +117,10 @@ pub struct ClassPath {
     subtypes: FxHashMap<SmolStr, Vec<u32>>,
     /// 各容器里的模块声明（同名的取靠前的），第一次用到时才读
     modules: OnceLock<(Vec<ModuleDescriptor>, Vec<u32>)>,
-    /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序）
-    shadowed: FxHashMap<SmolStr, Vec<u32>>,
+    /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序），以及那一份能不能导入
+    shadowed: FxHashMap<SmolStr, Vec<(u32, bool)>>,
+    /// JDK 的类所在的包
+    jdk_packages: FxHashSet<SmolStr>,
 }
 
 /// 对每个容器求 `f`（按容器顺序），给在查询里调用的方法用。
@@ -174,12 +182,18 @@ impl ClassPath {
     }
 
     fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {
+        let is_jdk = self.is_jdk_container(container_idx);
         for summary in summaries {
+            if is_jdk && !self.jdk_packages.contains(package_of(&summary.name)) {
+                self.jdk_packages
+                    .insert(SmolStr::new(package_of(&summary.name)));
+            }
             if self.classes.contains_key(&summary.name) {
+                let importable = summary.is_public() && summary.at_own_path;
                 self.shadowed
                     .entry(summary.name)
                     .or_default()
-                    .push(container_idx);
+                    .push((container_idx, importable));
                 continue;
             }
             let summary_idx = self.summaries.len() as u32;
@@ -265,7 +279,7 @@ impl ClassPath {
 
     /// 只统计 `containers` 里的类的指纹（二进制名、容器和摘要）：路径没变但目录里的
     /// class 文件重新编译过时，用它判断重建后的类路径是否真的不同。同名类被更靠前的
-    /// 容器遮蔽时摘要不可见，只记名字和容器。
+    /// 容器遮蔽时摘要不可见，只记名字、容器和能不能导入。
     pub fn fingerprint_of(&self, containers: &[u32]) -> u64 {
         use std::hash::{Hash, Hasher};
         let wanted: FxHashSet<u32> = containers.iter().copied().collect();
@@ -284,17 +298,18 @@ impl ClassPath {
             summary.access.hash(&mut hasher);
             summary.super_name.hash(&mut hasher);
             summary.interfaces.hash(&mut hasher);
+            summary.at_own_path.hash(&mut hasher);
         }
         let mut shadowed: Vec<_> = self
             .shadowed
             .iter()
-            .filter(|(_, copies)| copies.iter().any(|c| wanted.contains(c)))
+            .filter(|(_, copies)| copies.iter().any(|(c, _)| wanted.contains(c)))
             .collect();
         shadowed.sort_unstable_by_key(|(name, _)| *name);
         for (name, copies) in shadowed {
             name.hash(&mut hasher);
-            for container in copies.iter().filter(|c| wanted.contains(c)) {
-                container.hash(&mut hasher);
+            for copy in copies.iter().filter(|(c, _)| wanted.contains(c)) {
+                copy.hash(&mut hasher);
             }
         }
         hasher.finish()
@@ -424,8 +439,26 @@ impl ClassPath {
                     .get(binary_name)
                     .into_iter()
                     .flatten()
-                    .copied(),
+                    .map(|&(container, _)| container),
             )
+    }
+
+    /// 包里有没有 JDK 的类。JDK 9 起别处的同名包读不到，JDK 自己的包又不一定导出。
+    pub fn is_jdk_package(&self, package: &str) -> bool {
+        self.jdk_packages.contains(package)
+    }
+
+    /// 第 `container` 个容器里的顶层类 `binary_name` 是不是公开的，而且编译器按类名读得到。
+    pub fn is_importable(&self, container: u32, binary_name: &str) -> bool {
+        let primary = self.classes.get(binary_name).is_some_and(|entry| {
+            let summary = &self.summaries[entry.summary as usize];
+            entry.container == container && summary.is_public() && summary.at_own_path
+        });
+        primary
+            || self
+                .shadowed
+                .get(binary_name)
+                .is_some_and(|copies| copies.contains(&(container, true)))
     }
 
     pub fn has_package(&self, package: &str) -> bool {
@@ -485,6 +518,7 @@ impl ClassPath {
 fn summarize_class(name: &str, bytes: &[u8]) -> Option<ClassSummary> {
     match parse_header(bytes) {
         Ok(header) => Some(ClassSummary {
+            at_own_path: header.name == name,
             name: SmolStr::new(&header.name),
             access: header.access,
             super_name: header.super_name.as_deref().map(SmolStr::new),
@@ -612,6 +646,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 每一份副本各算各的：非公开的、放错路径的（可执行 jar 的 `BOOT-INF/classes/`）不能导入。
+    #[test]
+    fn importable_is_decided_per_copy() {
+        struct Classes(bool, Vec<(&'static str, &'static str, bool)>);
+        impl ClassContainer for Classes {
+            fn display_name(&self) -> String {
+                "classes".into()
+            }
+            fn path(&self) -> &std::path::Path {
+                std::path::Path::new("/nonexistent/classes.jar")
+            }
+            fn class_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn for_each_class(&self, f: &mut dyn FnMut(&str, &[u8])) {
+                for (entry, name, public) in &self.1 {
+                    let mut bytes = simple_class_bytes(name);
+                    // 访问标志在末尾的 类、父类、4 个计数 之前
+                    let access = bytes.len() - 13;
+                    assert_eq!(bytes[access], 0x21);
+                    bytes[access] = 0x20 | u8::from(*public);
+                    f(entry, &bytes);
+                }
+            }
+            fn is_jdk(&self) -> bool {
+                self.0
+            }
+        }
+        let build = |third_public| {
+            ClassPath::build(vec![
+                Arc::new(Classes(
+                    false,
+                    vec![
+                        ("a/C", "a/C", true),
+                        ("BOOT-INF/classes/a/Boot", "a/Boot", true),
+                        ("BOOT-INF/classes/a/Both", "a/Both", true),
+                        ("a/Both", "a/Both", true),
+                    ],
+                )) as Arc<dyn ClassContainer>,
+                Arc::new(Classes(
+                    false,
+                    vec![("a/C", "a/C", false), ("a/Boot", "a/Boot", true)],
+                )),
+                Arc::new(Classes(false, vec![("a/C", "a/C", third_public)])),
+                Arc::new(Classes(true, vec![("j/Jdk", "j/Jdk", true)])),
+            ])
+        };
+        let path = build(true);
+        let importable = |name: &str| -> Vec<u32> {
+            path.containers_of(name)
+                .filter(|&c| path.is_importable(c, name))
+                .collect()
+        };
+        assert_eq!(importable("a/C"), [0, 2]);
+        assert_eq!(importable("a/Boot"), [1]);
+        assert!(path.is_importable(0, "a/Both"));
+        assert!(!path.is_importable(1, "a/Both"));
+        assert!(path.is_jdk_package("j") && !path.is_jdk_package("a"));
+
+        // 被遮蔽的那一份改成非公开：指纹要变，不然查到的还是旧结果
+        assert_eq!(path.fingerprint_of(&[2]), build(true).fingerprint_of(&[2]));
+        assert_ne!(path.fingerprint_of(&[2]), build(false).fingerprint_of(&[2]));
+    }
+
     #[test]
     fn name_helpers() {
         assert_eq!(simple_name("java/util/Map$Entry"), "Entry");
@@ -665,6 +766,39 @@ mod tests {
             bytes.extend(value.to_be_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn unlisted_classes_follow_the_manifest_and_versions() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ja-unlisted-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("classes")).unwrap();
+        let write_jar = |name: &str, manifest: &str, class: &str| {
+            let mut jar = zip::ZipWriter::new(std::fs::File::create(dir.join(name)).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            jar.start_file("meta-inf/Manifest.mf", options).unwrap();
+            jar.write_all(manifest.as_bytes()).unwrap();
+            jar.start_file(class, options).unwrap();
+            jar.finish().unwrap();
+        };
+        write_jar(
+            "a.jar",
+            "Class-Path: classes/ missing.jar b.\r\n jar\r\n",
+            "demo/A.class",
+        );
+        write_jar(
+            "b.jar",
+            "A: b\rClass-Path: classes/../b.jar FILE:c%20d.jar\r",
+            "demo/B.class",
+        );
+        write_jar("c d.jar", "", "META-INF/versions/9/demo/C.class");
+
+        let (classes, dirs) = unlisted_classes(&dir.join("a.jar"));
+        let mut classes: Vec<_> = classes.into_iter().collect();
+        classes.sort();
+        assert_eq!(classes, ["demo/B", "demo/C"]);
+        assert_eq!(dirs, [dir.join("classes")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -742,6 +876,7 @@ mod tests {
             access: 0,
             super_name: None,
             interfaces: vec![],
+            at_own_path: true,
         };
         assert!(mk("a/B$1").is_anonymous_or_local());
         assert!(mk("a/B$1Local").is_anonymous_or_local());

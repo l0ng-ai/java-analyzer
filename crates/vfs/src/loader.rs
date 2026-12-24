@@ -1,5 +1,6 @@
 //! 从磁盘批量加载源码文件。
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -11,22 +12,34 @@ pub struct LoadedFile {
     pub text: String,
 }
 
+/// 选中文件所在的源码根：内部根优先，然后取最深的根，同级时保留输入顺序。
+/// 每个候选给出根目录、它是否位于声明模块内，以及调用方需要取回的数据。
+pub fn select_source_root<'a, T>(
+    path: &Path,
+    roots: impl Iterator<Item = (&'a Path, bool, T)>,
+) -> Option<T> {
+    roots
+        .filter(|(root, _, _)| path.starts_with(root))
+        .min_by_key(|(root, internal, _)| Reverse((*internal, root.components().count())))
+        .map(|(_, _, value)| value)
+}
+
 /// 各源码根的源文件编码（来自构建文件里的 `project.build.sourceEncoding` 等）。
-/// 路径落在多个互相嵌套的根下时取最深的那个；没有声明编码的根按 UTF-8 读，
+/// 编码取自文件的主源码根；没有声明编码的根按 UTF-8 读，
 /// 除非调用方给了 `fallback`：那时没有声明的根按 fallback 读（已声明的仍优先）。
 #[derive(Debug, Default, Clone)]
 pub struct SourceEncodings {
-    roots: Vec<(PathBuf, Option<&'static Encoding>)>,
+    roots: Vec<(PathBuf, bool, Option<&'static Encoding>)>,
     fallback: Option<&'static Encoding>,
 }
 
 impl SourceEncodings {
-    /// `roots`：源码根和它所在模块声明的编码名（没有声明时为 `None`）。
+    /// `roots`：源码根、它是否位于声明模块内、模块声明的编码名（没有声明时为 `None`）。
     /// 认不出的编码名当作没有声明。
-    pub fn new<'a>(roots: impl IntoIterator<Item = (PathBuf, Option<&'a str>)>) -> Self {
+    pub fn new<'a>(roots: impl IntoIterator<Item = (PathBuf, bool, Option<&'a str>)>) -> Self {
         let roots = roots
             .into_iter()
-            .map(|(root, label)| {
+            .map(|(root, internal, label)| {
                 let encoding = label.and_then(|label| {
                     let encoding = encoding_for_label(label);
                     if encoding.is_none() {
@@ -37,7 +50,7 @@ impl SourceEncodings {
                     }
                     encoding
                 });
-                (root, encoding)
+                (root, internal, encoding)
             })
             .collect();
         SourceEncodings {
@@ -57,15 +70,13 @@ impl SourceEncodings {
     /// 路径所在源码根声明的编码；没有声明时按 fallback（没有 fallback 时为 `None`，
     /// 调用方按 UTF-8 读）。不在任何源码根下时也为 `None`。
     pub fn for_path(&self, path: &Path) -> Option<&'static Encoding> {
-        let (_, encoding) = self
-            .roots
-            .iter()
-            .filter(|(root, _)| path.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count())?;
-        match encoding {
-            Some(encoding) => Some(*encoding),
-            None => self.fallback,
-        }
+        select_source_root(
+            path,
+            self.roots
+                .iter()
+                .map(|(root, internal, encoding)| (root.as_path(), *internal, *encoding)),
+        )?
+        .or(self.fallback)
     }
 }
 
@@ -537,8 +548,10 @@ mod tests {
         // 没有声明编码的模块里的 GBK 文件：按 UTF-8 读，非法字节变成替换字符
         std::fs::write(plain_root.join("C.java"), &gbk_bytes).unwrap();
 
-        let encodings =
-            SourceEncodings::new([(gbk_root.clone(), Some("GBK")), (plain_root.clone(), None)]);
+        let encodings = SourceEncodings::new([
+            (gbk_root.clone(), true, Some("GBK")),
+            (plain_root.clone(), true, None),
+        ]);
         let files = load_java_files(&[gbk_root, plain_root], &encodings);
         let text = |name: &str| {
             files
@@ -744,9 +757,9 @@ mod tests {
     #[test]
     fn deepest_source_root_decides_the_encoding() {
         let encodings = SourceEncodings::new([
-            (PathBuf::from("/p/src"), Some("GBK")),
-            (PathBuf::from("/p/src/generated"), None),
-            (PathBuf::from("/q/src"), Some("not-an-encoding")),
+            (PathBuf::from("/p/src"), true, Some("GBK")),
+            (PathBuf::from("/p/src/generated"), true, None),
+            (PathBuf::from("/q/src"), true, Some("not-an-encoding")),
         ]);
         let gbk = Some(encoding_rs::GBK);
         assert_eq!(encodings.for_path(Path::new("/p/src/A.java")), gbk);
@@ -761,9 +774,9 @@ mod tests {
     #[test]
     fn fallback_encoding_applies_only_where_nothing_is_declared() {
         let encodings = SourceEncodings::new([
-            (PathBuf::from("/p/src"), Some("GBK")),
-            (PathBuf::from("/p/src/generated"), None),
-            (PathBuf::from("/q/src"), Some("not-an-encoding")),
+            (PathBuf::from("/p/src"), true, Some("GBK")),
+            (PathBuf::from("/p/src/generated"), true, None),
+            (PathBuf::from("/q/src"), true, Some("not-an-encoding")),
         ])
         .with_fallback(Some(encoding_rs::SHIFT_JIS));
         let gbk = Some(encoding_rs::GBK);

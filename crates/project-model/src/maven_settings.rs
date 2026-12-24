@@ -7,7 +7,7 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Output, Stdio},
     sync::RwLock,
 };
 
@@ -447,7 +447,7 @@ fn maven_home_of(settings: &Path) -> Option<PathBuf> {
 }
 
 /// `dir` 或上层目录里的 Maven Wrapper。
-fn maven_wrapper(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn maven_wrapper(dir: &Path) -> Option<PathBuf> {
     let name = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
     dir.ancestors().map(|d| d.join(name)).find(|p| p.is_file())
 }
@@ -472,22 +472,39 @@ pub(crate) fn maven_command(dir: &Path, setup: &ResolvedSetup) -> Command {
 thread_local! {
     /// 单元测试里不真的运行 Maven，只记下当前线程想运行几次
     pub(crate) static MAVEN_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 代替 Maven：收到要运行的命令，返回它的标准输出
+    pub(crate) static MAVEN_STUB: std::cell::RefCell<Option<MavenStub>> =
+        const { std::cell::RefCell::new(None) };
 }
+#[cfg(test)]
+pub(crate) type MavenStub = Box<dyn FnMut(&Command) -> String>;
 
 /// 运行 Maven 并记日志：为什么运行、用了多久、结果。启动不了时返回 `None`。
 pub(crate) fn run_maven(command: &mut Command, reason: &str) -> Option<ExitStatus> {
-    #[cfg(test)]
-    {
-        let _ = (command, reason);
-        MAVEN_RUNS.with(|runs| runs.set(runs.get() + 1));
-        None
-    }
-    #[cfg(not(test))]
-    run_maven_now(command, reason)
+    Some(run_maven_now(command, reason)?.status)
+}
+
+/// 和 [`run_maven`] 一样，返回 Maven 的标准输出（失败的原因写在里面）；启动不了时是空的。
+pub(crate) fn run_maven_for_output(command: &mut Command, reason: &str) -> String {
+    let output = run_maven_now(command.stdout(Stdio::piped()), reason);
+    output.map_or_else(String::new, |output| {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    })
+}
+
+#[cfg(test)]
+fn run_maven_now(command: &mut Command, _reason: &str) -> Option<Output> {
+    MAVEN_RUNS.with(|runs| runs.set(runs.get() + 1));
+    let stdout = MAVEN_STUB.with(|stub| Some(stub.borrow_mut().as_mut()?(command)))?;
+    Some(Output {
+        status: ExitStatus::default(),
+        stdout: stdout.into_bytes(),
+        stderr: Vec::new(),
+    })
 }
 
 #[cfg(not(test))]
-fn run_maven_now(command: &mut Command, reason: &str) -> Option<ExitStatus> {
+fn run_maven_now(command: &mut Command, reason: &str) -> Option<Output> {
     let line = std::iter::once(command.get_program())
         .chain(command.get_args())
         .map(|arg| arg.to_string_lossy())
@@ -498,13 +515,14 @@ fn run_maven_now(command: &mut Command, reason: &str) -> Option<ExitStatus> {
         .map(|d| d.display().to_string())
         .unwrap_or_default();
     let start = std::time::Instant::now();
-    let result = command.status();
+    let result = command.output();
     let ms = start.elapsed().as_millis();
     match &result {
-        Ok(status) if status.success() => {
+        Ok(output) if output.status.success() => {
             tracing::info!("mvn（{reason}）用时 {ms} ms：{line}（在 {dir}）")
         }
-        Ok(status) => {
+        Ok(output) => {
+            let status = output.status;
             tracing::warn!("mvn（{reason}）用时 {ms} ms，失败（{status}）：{line}（在 {dir}）")
         }
         Err(err) => tracing::warn!("无法运行 mvn（{reason}）：{err}：{line}（在 {dir}）"),

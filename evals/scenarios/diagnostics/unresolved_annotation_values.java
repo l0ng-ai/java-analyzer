@@ -1,3 +1,6 @@
+//- /app/CompiledKotlin.java libdir:kotlin
+package app;
+public class CompiledKotlin { public static final int CODE = 1; }
 //- /app/Verb.java
 package app;
 public enum Verb { GET, POST }
@@ -40,8 +43,11 @@ class Main implements Codes {
         @Sub(local) int q = p;
     }
 
-    /** 可能是没有读到的类：Kotlin 源码、还没生成的代码。 */
-    @Map(type = Generated.class, code = Generated.CODE) void generated(@Map(type = app.Generated.class) int p) {}
+    /** 漏掉 import 或不存在的类型名照常报未解析符号，和方法体一致。 */
+    @Map(type = /*@unimported_class*/Generated.class, code = /*@unimported_const*/Generated.CODE) void generated(@Map(type = app./*@unimported_qualified*/Generated.class) int p) {}
+
+    /** 编译后的 Kotlin / 生成类目录在类路径上时不报错。 */
+    @Map(type = CompiledKotlin.class, code = CompiledKotlin.CODE) void compiled(@Map(type = app.CompiledKotlin.class) int p) {}
 
     /** 已经在 import 上报过。 */
     @Map(type = Missing.class, code = Missing.CODE) void imported() {}
@@ -102,6 +108,14 @@ class Inherits extends Partial {
 package app;
 import static app.Partial.Twin;
 class Imports { @Sub(Twin.IMPORTED_CONSTANT) int i; }
+//- /other/UnimportedEnum.java
+package other;
+import app.Map;
+@interface Outer { Map report(); }
+class UnimportedEnum {
+    @Outer(report = @Map(method = /*@unimported_enum*/Verb.GET))
+    void f() {}
+}
 //? diag unresolved-type unread_super
 //? diag unresolved-field qualified
 //? diag unresolved-field on_class
@@ -114,4 +128,8 @@ class Imports { @Sub(Twin.IMPORTED_CONSTANT) int i; }
 //? diag unresolved-name param
 //? diag unresolved-name on_constant
 //? diag unresolved-import import
+//? diag unresolved-name unimported_class
+//? diag unresolved-name unimported_const
+//? diag unresolved-name unimported_qualified
+//? diag unresolved-name unimported_enum
 //? diag exact
