@@ -34,6 +34,14 @@ impl XmlNode {
             .filter(|t| !t.is_empty())
     }
 
+    /// Applies `edit` to the text of this element and of everything in it.
+    pub fn edit_text(&mut self, edit: &impl Fn(&mut String)) {
+        edit(&mut self.text);
+        for child in &mut self.children {
+            child.edit_text(edit);
+        }
+    }
+
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attrs
             .iter()

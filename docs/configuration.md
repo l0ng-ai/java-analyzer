@@ -55,9 +55,17 @@ read other files or turn profiles off (`-s`, `-gs` or `-P=` in `.mvn/maven.confi
 `-P` in `MAVEN_ARGS`; `-Duser.home` or `-Dmaven.conf` in the JVM options; any of these in a
 `mavenrc` file; `M2_HOME` naming another installation), or when one of the files can't be read
 exactly: it isn't valid XML in its declared encoding or an ID contains `${...}` or non-ASCII
-characters. Profiles defined in the settings files themselves (their properties and activation) are
-not read. Edits to a settings file apply at the next import. With `JA_LOG=info` the log lists the
+characters. Edits to a settings file apply at the next import. With `JA_LOG=info` the log lists the
 requested profile IDs and where each one comes from, or why none was used.
+
+Properties of profiles defined in those settings files are read under the same conditions. A
+profile applies when it is listed in `<activeProfiles>`, selected with `-P` or `maven.profiles`,
+`activeByDefault`, or activated by its JDK, OS, property or file condition, and isn't turned off
+with `!id`. Its properties override those of the project's POMs, can activate POM profiles, and are
+overridden by `-D` in `.mvn/maven.config`; imported BOMs and library POMs don't see them. A `<file>`
+condition is checked once, relative to the project root, and a property condition sees `-D` options
+and `env.NAME` but not Java system properties. Repositories of these profiles are used
+only by Maven itself.
 
 Source downloads use `mvn dependency:get` with Maven's mirror and authentication settings. If
 Maven is unavailable, the server tries `curl` against the configured mirror for `central` or

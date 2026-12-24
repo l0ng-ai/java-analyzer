@@ -27,7 +27,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     jdk::parse_feature_version,
-    maven_settings::{active_profiles, maven_command, resolved_setup, run_maven, ResolvedSetup},
+    maven_settings::{
+        maven_command, resolved_setup, run_maven, settings_profiles, ResolvedSetup,
+        SettingsProfiles,
+    },
     xml::{self, XmlNode},
 };
 
@@ -708,7 +711,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
         // `-P` 只作用于工程自己的 POM；`!id` 停用的 profile 不管激活条件和 `activeByDefault` 都不生效。
         // 每个 profile 带上是否被 `-P` 激活
         let profiles: Vec<(&XmlNode, bool)> = match role {
-            PomRole::Project => EXPLICIT_PROFILES.with(|explicit| {
+            PomRole::Project | PomRole::Module => EXPLICIT_PROFILES.with(|explicit| {
                 let explicit = explicit.borrow();
                 profiles
                     .iter()
@@ -727,7 +730,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
                 *explicit
                     || profile
                         .child("activation")
-                        .is_some_and(|activation| activation_matches(activation, dir))
+                        .is_some_and(|activation| activation_matches(activation, dir, role))
             })
             .map(|(profile, _)| *profile)
             .collect();
@@ -875,6 +878,10 @@ thread_local! {
     /// 的 `<activeProfiles>`，和 `USER_PROPERTIES` 一起设好
     static EXPLICIT_PROFILES: std::cell::RefCell<ExplicitProfiles> =
         std::cell::RefCell::default();
+    /// Properties of the active profiles that `settings.xml` itself defines. They override those of
+    /// the project's POMs, but not `USER_PROPERTIES`
+    static SETTINGS_PROPERTIES: std::cell::RefCell<FxHashMap<String, String>> =
+        std::cell::RefCell::default();
 }
 
 /// 读 `root_pom` 所在工程的 POM 之前调用：profile 激活和插值要用它的用户属性、`-P` 和
@@ -886,9 +893,9 @@ fn set_user_properties(
 ) -> (Vec<(String, String)>, Option<String>) {
     let mut args = maven_config_args(root_pom);
     let root = root_pom.parent().unwrap_or(Path::new("."));
-    let (active, skipped) = match active_profiles(root, &args, maven_config_dir(root_pom)) {
-        Ok(active) => (active, None),
-        Err(reason) => (Vec::new(), Some(reason)),
+    let (settings, skipped) = match settings_profiles(root, &args, maven_config_dir(root_pom)) {
+        Ok(settings) => (settings, None),
+        Err(reason) => (SettingsProfiles::default(), Some(reason)),
     };
     let configured = maven_config_profiles(&args).active;
     if !selected.is_empty() {
@@ -909,12 +916,27 @@ fn set_user_properties(
         })
         .collect();
     sources.sort();
-    for (id, file) in active {
+    for (id, file) in settings.active {
         // `-P !id` 优先于 `<activeProfiles>`
         if !profiles.inactive.contains(&id) && profiles.active.insert(id.clone()) {
             sources.push((id, file.display().to_string()));
         }
     }
+    // Unlike in a POM, an `activeByDefault` profile stays active next to other active profiles
+    let properties = settings
+        .defined
+        .into_iter()
+        .filter(|profile| !profiles.inactive.contains(&profile.id))
+        .filter(|profile| {
+            profiles.active.contains(&profile.id)
+                || profile.activation.as_ref().is_some_and(|activation| {
+                    text(activation, "activeByDefault").as_deref() == Some("true")
+                        || activation_matches(activation, root, PomRole::Descriptor)
+                })
+        })
+        .flat_map(|profile| profile.properties)
+        .collect();
+    SETTINGS_PROPERTIES.with(|p| *p.borrow_mut() = properties);
     EXPLICIT_PROFILES.with(|p| *p.borrow_mut() = profiles);
     (sources, skipped)
 }
@@ -924,6 +946,10 @@ fn set_user_properties(
 enum PomRole {
     /// reactor 模块和它们的父 POM：用户属性覆盖 POM 里的同名属性，`-P` 生效
     Project,
+    /// A reactor module (and its parents) that another module depends on: Maven uses the model of the
+    /// module itself, so it is read like `Project`, but cached separately to count missing artifacts
+    /// for each dependent module
+    Module,
     /// 工程导入的 BOM 和它的父 POM：用户属性覆盖，`-P` 不生效（Maven 构建导入的 POM 时不传 profile id）
     Import,
     /// 依赖的描述 POM：用户属性只补上没定义的属性，`-P` 不生效
@@ -1039,9 +1065,10 @@ fn maven_config_properties(args: &[String]) -> FxHashMap<String, String> {
 /// profile 的激活条件是否满足：写了的条件都得满足（`jdk`、`os`、`property`、`file`）。
 /// 只有 `activeByDefault` 时不算条件激活。
 ///
-/// `<property>` 只看 `.mvn/maven.config` 定义的用户属性，不看系统属性：和 Maven 一样，没有 `<value>`
+/// `<property>` 只看 `.mvn/maven.config` 定义的用户属性和环境变量（`env.NAME`），不看系统属性：和 Maven 一样，没有 `<value>`
 /// 时按属性是否非空判断，`<value>` 按是否相等判断，`!` 取反。
-fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
+/// In the project's own POMs (`role`) the properties of active settings profiles count too.
+fn activation_matches(activation: &XmlNode, dir: &Path, role: PomRole) -> bool {
     let mut any = false;
     if let Some(jdk) = text(activation, "jdk") {
         any = true;
@@ -1082,7 +1109,13 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
             Some(rest) => (true, rest),
             None => (false, name.as_str()),
         };
-        let defined = USER_PROPERTIES.with(|p| p.borrow().get(name).cloned());
+        let defined = USER_PROPERTIES
+            .with(|p| p.borrow().get(name).cloned())
+            .or_else(|| {
+                matches!(role, PomRole::Project | PomRole::Module)
+                    .then(|| SETTINGS_PROPERTIES.with(|p| p.borrow().get(name).cloned()))?
+            })
+            .or_else(|| std::env::var(name.strip_prefix("env.")?).ok());
         let matches = match text(property, "value").filter(|v| !v.is_empty()) {
             Some(value) => match value.strip_prefix('!') {
                 Some(value) => defined.as_deref() != Some(value),
@@ -1948,9 +1981,12 @@ impl Resolver {
         depth: u32,
         role: PomRole,
     ) -> Option<Arc<Effective>> {
-        // 没有 `-P` 时导入的 BOM 和工程自己的 POM 读出来一样，共用缓存
+        // 没有 `-P` 和 `settings.xml` 的属性时导入的 BOM 和工程自己的 POM 读出来一样，共用缓存
         let role = match role {
-            PomRole::Import if EXPLICIT_PROFILES.with(|p| p.borrow().is_empty()) => {
+            PomRole::Import
+                if EXPLICIT_PROFILES.with(|p| p.borrow().is_empty())
+                    && SETTINGS_PROPERTIES.with(|p| p.borrow().is_empty()) =>
+            {
                 PomRole::Project
             }
             role => role,
@@ -2074,6 +2110,9 @@ impl Resolver {
         for (key, value) in &raw.properties {
             eff.properties.insert(key.clone(), value.clone());
         }
+        if matches!(role, PomRole::Project | PomRole::Module) {
+            SETTINGS_PROPERTIES.with(|settings| eff.properties.extend(settings.borrow().clone()));
+        }
         // 用户属性：工程的 POM 和命令行一样，优先于 POM 里的同名属性（`project.*` 除外，
         // 它们在下面才写入）；依赖的描述 POM 里只补上没定义的，Maven 把它们并进系统属性（MNG-7563）
         USER_PROPERTIES.with(|user| {
@@ -2142,7 +2181,7 @@ impl Resolver {
             let (bom_coord, version) = self.relocate(&bom.coord(), &version);
             let path = self.pom_for(&bom_coord, &version);
             let bom_role = match role {
-                PomRole::Project | PomRole::Import => PomRole::Import,
+                PomRole::Project | PomRole::Module | PomRole::Import => PomRole::Import,
                 PomRole::Descriptor => PomRole::Descriptor,
             };
             match self.effective_as(&path, depth + 1, bom_role) {
@@ -2330,7 +2369,12 @@ impl Resolver {
         queue: &mut VecDeque<Pending>,
     ) {
         let pom_path = self.pom_for(coord, version);
-        let Some(dep_pom) = self.effective_as(&pom_path, 0, PomRole::Descriptor) else {
+        let role = if self.reactor.contains_key(coord) {
+            PomRole::Module
+        } else {
+            PomRole::Descriptor
+        };
+        let Some(dep_pom) = self.effective_as(&pom_path, 0, role) else {
             return;
         };
         if dep_pom.invalid {
@@ -3124,9 +3168,13 @@ fn import_with(
 
     let snapshot = sorted_missing(&missing);
     // `mvn` 解析出的依赖取决于 `.mvn/maven.config` 的属性和 `-P`，改了它们要重新解析
-    let mut user_properties: Vec<(String, String)> =
-        USER_PROPERTIES.with(|p| p.borrow().clone().into_iter().collect());
-    user_properties.sort();
+    let sorted = |properties: &FxHashMap<String, String>| {
+        let mut properties: Vec<_> = properties.clone().into_iter().collect();
+        properties.sort();
+        properties
+    };
+    let user_properties = USER_PROPERTIES.with(|p| sorted(&p.borrow()));
+    let settings_properties = SETTINGS_PROPERTIES.with(|p| sorted(&p.borrow()));
     let mut profiles: Vec<(bool, String)> = EXPLICIT_PROFILES.with(|p| {
         let p = p.borrow();
         let active = p.active.iter().map(|id| (true, id.clone()));
@@ -3137,7 +3185,7 @@ fn import_with(
     profiles.sort();
     let cache_key = (
         root_pom.to_path_buf(),
-        format!("{key}\n{user_properties:?}\n{profiles:?}"),
+        format!("{key}\n{user_properties:?}\n{settings_properties:?}\n{profiles:?}"),
     );
     let cached = DEPENDENCY_LIST_CACHE.lock().ok().and_then(|cache| {
         cache
@@ -5884,6 +5932,195 @@ mod tests {
         );
         let beside = import_with(&dir.join("v/pom.xml"), false, None, &setup).unwrap();
         assert_eq!(beside.libraries.len(), 1);
+        crate::maven_settings::PROFILE_DIRS.with(|dirs| *dirs.borrow_mut() = Default::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Properties of the profiles defined in `settings.xml`. The versions are those that
+    /// `mvn dependency:tree` of Maven 3.10.3 lists for the same files and options.
+    #[test]
+    fn settings_profile_properties() {
+        let dir = temp_dir("settings-properties");
+        let repo = dir.join("repo");
+        for artifact in [
+            "own",
+            "inherited",
+            "over",
+            "by-default",
+            "managed",
+            "flagged",
+        ] {
+            for version in ["1", "2", "3", "4", "5"] {
+                install_version(&repo, artifact, version, "");
+            }
+        }
+        // An imported BOM doesn't see the settings
+        install_version(
+            &repo,
+            "bom",
+            "1",
+            &format!(
+                "<properties><own.v>4</own.v></properties><dependencyManagement><dependencies>{}\
+                 </dependencies></dependencyManagement>",
+                with_version(dep("managed", ""), "${own.v}")
+            ),
+        );
+        let root = dir.join("w/pom.xml");
+        write(
+            &root,
+            &format!(
+                "<project><groupId>g</groupId><artifactId>top</artifactId><version>1</version>\
+                 <packaging>pom</packaging><properties><own.v>1</own.v><inherited.v>1</inherited.v>\
+                 <over.v>1</over.v><default.v>1</default.v></properties>\
+                 <modules><module>app</module><module>user</module></modules>\
+                 <dependencyManagement><dependencies>{}</dependencies></dependencyManagement></project>",
+                dep("bom", "<type>pom</type><scope>import</scope>")
+            ),
+        );
+        let parent = "<parent><groupId>g</groupId><artifactId>top</artifactId>\
+                      <version>1</version></parent>";
+        write(
+            &dir.join("w/app/pom.xml"),
+            &format!(
+                "<project>{parent}<artifactId>app</artifactId><properties><own.v>3</own.v></properties>\
+                 <dependencies>{}{}{}{}{}</dependencies><profiles><profile><id>f</id><activation>\
+                 <property><name>flag</name><value>on</value></property></activation>\
+                 <dependencies>{}</dependencies></profile></profiles></project>",
+                with_version(dep("own", ""), "${own.v}"),
+                with_version(dep("inherited", ""), "${inherited.v}"),
+                with_version(dep("over", ""), "${over.v}"),
+                with_version(dep("by-default", ""), "${default.v}"),
+                "<dependency><groupId>g</groupId><artifactId>managed</artifactId></dependency>",
+                dep("flagged", ""),
+            ),
+        );
+        write(
+            &dir.join("w/user/pom.xml"),
+            &format!(
+                "<project>{parent}<artifactId>user</artifactId><dependencies>{}</dependencies></project>",
+                dep("app", "")
+            ),
+        );
+
+        let profile = |id: &str, activation: &str, properties: &str| {
+            format!(
+                "<profile><id>{id}</id><activation>{activation}</activation>\
+                 <properties>{properties}</properties></profile>"
+            )
+        };
+        let settings = |profiles: &[String], active: &[&str]| {
+            let active: String = active
+                .iter()
+                .map(|id| format!("<activeProfile>{id}</activeProfile>"))
+                .collect();
+            format!(
+                "<settings><profiles>{}</profiles><activeProfiles>{active}</activeProfiles></settings>",
+                profiles.concat()
+            )
+        };
+        let by_default = profile(
+            "d",
+            "<activeByDefault>true</activeByDefault>",
+            "<default.v>2</default.v>",
+        );
+        let corp = "<own.v>2</own.v><inherited.v>2</inherited.v><over.v>2</over.v><flag>on</flag>";
+        let listed = settings(
+            &[
+                profile("corp", "", corp),
+                profile("second", "", "<inherited.v>4</inherited.v>"),
+                by_default.clone(),
+            ],
+            &["second", "corp"],
+        );
+        let only_default = settings(std::slice::from_ref(&by_default), &[]);
+        let jdk = settings(
+            &[
+                by_default,
+                profile("j", "<jdk>[1.8,)</jdk>", "<own.v>5</own.v>"),
+            ],
+            &[],
+        );
+        let inactive = settings(
+            &[profile(
+                "corp",
+                "",
+                "<own.v>5</own.v><inherited.v>5</inherited.v>",
+            )],
+            &[],
+        );
+        let global = settings(
+            &[
+                profile("corp", "", "<own.v>5</own.v><default.v>5</default.v>"),
+                profile("second", "", "<inherited.v>5</inherited.v>"),
+                profile("gl", "", "<over.v>4</over.v><inherited.v>3</inherited.v>"),
+            ],
+            &["gl"],
+        );
+        let env = settings(
+            &[
+                profile(
+                    "e",
+                    "<property><name>env.PATH</name></property>",
+                    "<own.v>5</own.v>",
+                ),
+                profile(
+                    "n",
+                    "<property><name>!env.PATH</name></property>",
+                    "<over.v>5</over.v>",
+                ),
+            ],
+            &[],
+        );
+        let none = "<settings/>".to_owned();
+
+        crate::maven_settings::PROFILE_DIRS.with(|dirs| {
+            *dirs.borrow_mut() = (dir.join("home"), Some(dir.join("maven")));
+        });
+        // The versions of own, inherited, over, by-default and managed, and whether `flagged` is there
+        for (user, installation, option, expected) in [
+            (&none, &none, "", "3 1 1 1 4"),
+            (&listed, &none, "", "2 4 2 2 4 1"),
+            (&listed, &none, "-Dover.v=3", "2 4 3 2 4 1"),
+            (&only_default, &none, "", "3 1 1 2 4"),
+            (&jdk, &none, "", "5 1 1 2 4"),
+            (&env, &none, "", "5 1 1 1 4"),
+            (&listed, &global, "", "2 3 4 2 4 1"),
+            (&only_default, &none, "-P!d", "3 1 1 1 4"),
+            (&only_default, &inactive, "-Pcorp", "5 5 1 2 4"),
+            (&listed, &none, "-P!corp", "3 4 1 2 4"),
+            (&only_default, &none, "-Pf", "3 1 1 2 4 1"),
+        ] {
+            write(&dir.join("home/.m2/settings.xml"), user);
+            write(&dir.join("maven/conf/settings.xml"), installation);
+            write(&dir.join("w/.mvn/maven.config"), option);
+            let setup = ResolvedSetup {
+                repo: repo.clone(),
+                settings: None,
+                profiles: Vec::new(),
+            };
+            let import = import_with(&root, false, Some("21.0.2"), &setup).unwrap();
+            assert!(
+                import.unresolved.is_empty(),
+                "{option}: {:?}",
+                import.unresolved
+            );
+            let versions = |module: usize| {
+                let versions: Vec<&str> = import.modules[module]
+                    .dependencies
+                    .iter()
+                    .filter_map(|dep| match dep.target {
+                        DependencyTarget::Library(id) => {
+                            import.libraries[id.0 as usize].name.rsplit(':').next()
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                versions.join(" ")
+            };
+            assert_eq!(versions(1), expected, "{option} {user} {installation}");
+            // Another module that depends on it gets the same ones
+            assert_eq!(versions(2), expected, "{option} {user} {installation}");
+        }
         crate::maven_settings::PROFILE_DIRS.with(|dirs| *dirs.borrow_mut() = Default::default());
         let _ = std::fs::remove_dir_all(&dir);
     }

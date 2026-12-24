@@ -13,7 +13,7 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::xml;
+use crate::xml::{self, XmlNode};
 
 /// 显式指定的 Maven 设置：编辑器配置里的 `maven.settings` / `maven.localRepository`，
 /// 或者 `java-analyzer.toml` 的 `[maven]` 节。
@@ -211,22 +211,40 @@ pub(crate) fn existing_settings_files() -> Vec<PathBuf> {
 
 #[cfg(test)]
 thread_local! {
-    /// 单元测试里 [`active_profiles`] 看的用户目录和 Maven 安装目录：不读开发者自己的设置
+    /// 单元测试里 [`settings_profiles`] 看的用户目录和 Maven 安装目录：不读开发者自己的设置
     pub(crate) static PROFILE_DIRS: std::cell::RefCell<(PathBuf, Option<PathBuf>)> =
         const { std::cell::RefCell::new((PathBuf::new(), None)) };
 }
 
-/// `root` 处的工程在 `<activeProfiles>` 里激活的 profile id 和写它的设置文件，用户级的在前。和 Maven 一样，
+/// What the settings files say about profiles.
+#[derive(Debug, Default)]
+pub(crate) struct SettingsProfiles {
+    /// The `<activeProfiles>` ids and the file that lists each one, those of the user file first
+    pub active: Vec<(String, PathBuf)>,
+    /// The `<profile>` elements, those of the user file first. An id that the user file defines
+    /// hides the profiles with that id in the installation's file
+    pub defined: Vec<SettingsProfile>,
+}
+
+/// A `<profile>` of a settings file.
+#[derive(Debug)]
+pub(crate) struct SettingsProfile {
+    pub id: String,
+    pub activation: Option<XmlNode>,
+    pub properties: Vec<(String, String)>,
+}
+
+/// `root` 处的工程在 `<activeProfiles>` 里激活的 profile id 和设置文件自己定义的 profile。和 Maven 一样，
 /// 两份设置取并集；id 按原文，没有 `-P` 的逗号和 `!` 写法。
 ///
 /// 和 `-P` 一样跟着工程走：只看这个根自己的 `java-analyzer.toml`，不用整个工作区共用的那份。
 /// 说不准 Maven 实际读哪份设置、或者有一份读不全时一个都不激活：只激活一部分会选错依赖。`Err` 是原因。
 /// `args` 和 `mvn_dir` 是工程的 `.mvn/maven.config` 的参数和放 `.mvn` 的目录。
-pub(crate) fn active_profiles(
+pub(crate) fn settings_profiles(
     root: &Path,
     args: &[String],
     mvn_dir: Option<&Path>,
-) -> Result<Vec<(String, PathBuf)>, String> {
+) -> Result<SettingsProfiles, String> {
     #[cfg(not(test))]
     let env = Environment::current();
     #[cfg(test)]
@@ -270,20 +288,34 @@ pub(crate) fn active_profiles(
         .settings
         .map(|path| env.expand(&path))
         .filter(|path| path.is_file());
-    let mut profiles = Vec::new();
+    let mut profiles = SettingsProfiles::default();
     for file in settings_files(&env.home, user.as_deref(), Some(&install)) {
-        let Some(ids) = active_profile_ids(&file) else {
+        let Some((ids, mut defined)) = profiles_in(&file) else {
             return Err(format!("{} 读不全", file.display()));
         };
-        profiles.extend(ids.into_iter().map(|id| (id, file.clone())));
+        let expand = |text: &mut String| *text = interpolate(text, &env.home, Some(&install));
+        for profile in &mut defined {
+            profile
+                .activation
+                .iter_mut()
+                .for_each(|a| a.edit_text(&expand));
+            profile.properties.iter_mut().for_each(|(_, v)| expand(v));
+        }
+        defined.retain(|own| profiles.defined.iter().all(|user| user.id != own.id));
+        profiles
+            .active
+            .extend(ids.into_iter().map(|id| (id, file.clone())));
+        profiles.defined.extend(defined);
     }
     Ok(profiles)
 }
 
-/// 设置文件里的 `<activeProfile>`；有读不准的（带前缀的元素、`${...}`、可能解错码的非 ASCII 字符）时是 `None`。
-fn active_profile_ids(file: &Path) -> Option<Vec<String>> {
+/// 设置文件里的 `<activeProfile>` 和 `<profile>`；`<activeProfile>` 有读不准的（带前缀的元素、`${...}`、
+/// 可能解错码的非 ASCII 字符）时是 `None`。
+fn profiles_in(file: &Path) -> Option<(Vec<String>, Vec<SettingsProfile>)> {
     let text = xml::read(file).filter(|text| !text.contains(":activeProfile"))?;
-    let ids: Vec<String> = xml::parse(&text)?
+    let root = xml::parse(&text)?;
+    let ids: Vec<String> = root
         .children_named("activeProfiles")
         .flat_map(|list| list.children_named("activeProfile"))
         .map(|id| id.text.clone())
@@ -291,7 +323,21 @@ fn active_profile_ids(file: &Path) -> Option<Vec<String>> {
         .collect();
     ids.iter()
         .all(|id| id.is_ascii() && !id.contains("${"))
-        .then_some(ids)
+        .then_some(())?;
+    let defined = root
+        .children_named("profiles")
+        .flat_map(|list| list.children_named("profile"))
+        .map(|profile| SettingsProfile {
+            id: profile.child_text("id").unwrap_or("default").to_owned(),
+            activation: profile.child("activation").cloned(),
+            properties: profile
+                .children_named("properties")
+                .flat_map(|properties| &properties.children)
+                .map(|property| (property.name.clone(), property.text.clone()))
+                .collect(),
+        })
+        .collect();
+    Some((ids, defined))
 }
 
 /// 实际运行的 Maven 的安装目录：`PATH` 上第一个 `mvn` 的，它不看 `MAVEN_HOME`；没有 `mvn` 时是 `fallback`。
@@ -810,8 +856,9 @@ mod tests {
         });
         let ids = |root: &str, args: &[&str]| -> Vec<String> {
             let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-            active_profiles(&dir.join(root), &args, Some(&dir.join(root)))
+            settings_profiles(&dir.join(root), &args, Some(&dir.join(root)))
                 .unwrap_or_default()
+                .active
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect()
