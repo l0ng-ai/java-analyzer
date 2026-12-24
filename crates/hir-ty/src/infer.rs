@@ -1663,7 +1663,11 @@ impl<'a> InferCtx<'a> {
         to: &Ty,
         inferred: &dyn Fn(TypeParamId) -> Option<Vec<Ty>>,
     ) -> bool {
-        let reliable = |class: ClassId| self.hierarchy_is_reliable(class);
+        // 捕获变量的上界可能退回了父类（见 `supertypes_certain`），碰到 Lombok 类时不拿它下结论
+        let captured = contains_wildcard(from);
+        let reliable = |class: ClassId| {
+            self.supertypes_are_certain(class) && (!captured || self.hierarchy_is_reliable(class))
+        };
         let in_scope = |param: TypeParamId| self.type_param_in_scope(param);
         crate::subtype::Incompatibility::new(self.db, self.platform, &reliable, &in_scope)
             .with_inferred(inferred)
@@ -1682,8 +1686,8 @@ impl<'a> InferCtx<'a> {
             || to.contains_unknown()
             || crate::method_resolution::mentions_type_param(from)
             || crate::method_resolution::mentions_type_param(to)
-            || !self.hierarchy_is_reliable(*from_class)
-            || !self.hierarchy_is_reliable(*to_class)
+            || !self.supertypes_are_certain(*from_class)
+            || !self.supertypes_are_certain(*to_class)
         {
             return false;
         }
@@ -1721,7 +1725,7 @@ impl<'a> InferCtx<'a> {
         let (Ty::Class(from_class, from_args), Ty::Class(to_class, to_args)) = (from, to) else {
             return false;
         };
-        if !self.hierarchy_is_reliable(*from_class) || !self.hierarchy_is_reliable(*to_class) {
+        if !self.supertypes_are_certain(*from_class) || !self.supertypes_are_certain(*to_class) {
             return false;
         }
         let distinct = |a: &Ty, b: &Ty| {
