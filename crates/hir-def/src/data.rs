@@ -605,8 +605,18 @@ pub struct ClassData {
     pub annotations: Vec<SmolStr>,
     /// 注解类型上 `@Target` 写明的适用位置；没写 `@Target`（或不是注解类型）时为 `None`
     pub targets: Option<AnnotationTargets>,
+    /// 写了 `types` / `excludes` 的 `@Delegate` 字段
+    pub delegate_filters: Vec<DelegateFilter>,
     pub decl: Option<DeclIdx>,
     pub is_source: bool,
+}
+
+/// `@Delegate(types = .., excludes = ..)` 里写的类。
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct DelegateFilter {
+    pub field: Name,
+    pub types: Vec<TypeRef>,
+    pub excludes: Vec<TypeRef>,
 }
 
 impl ClassData {

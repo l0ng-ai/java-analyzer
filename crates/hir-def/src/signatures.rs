@@ -26,7 +26,7 @@ use crate::{
         ClassData, ClassId, DeclIdx, FieldData, Import, ItemTree, MethodData, MethodId, Modifiers,
         Name, TypeParamData,
     },
-    index::{class_data, item_tree},
+    index::{class_data, delegating_class, item_tree},
 };
 
 /// 类的头部：修饰符、类型参数、父类型、外层类、注解等，再加上各个成员的名字和泛型方法的
@@ -34,21 +34,28 @@ use crate::{
 ///
 /// 相等只比较这些部分（不比较成员的类型、修饰符和声明下标）：作为查询结果时，改成员的签名
 /// 不会让它看起来变了。通过它只应该读这些部分；成员的签名要通过按成员缓存的查询读。
+///
+/// `@Delegate` 转发来的方法不在里面：展开它们要解析类型名，解析类型名又要读头部。按名字查方法用
+/// [`methods_named`]。
 #[derive(Clone)]
-pub struct ClassHeader(Arc<ClassData>);
+pub struct ClassHeader {
+    data: Arc<ClassData>,
+    /// 带 `@Delegate`，[`class_data`] 里的方法更多
+    delegates: bool,
+}
 
 impl std::ops::Deref for ClassHeader {
     type Target = ClassData;
 
     fn deref(&self) -> &ClassData {
-        &self.0
+        &self.data
     }
 }
 
 impl ClassHeader {
     /// 各个方法的名字、是不是构造器和类型参数，按下标。
     fn method_names(&self) -> impl Iterator<Item = (&Name, bool, &[TypeParamData])> + '_ {
-        self.0
+        self.data
             .methods
             .iter()
             .map(|m| (&m.name, m.is_constructor, m.type_params.as_slice()))
@@ -56,13 +63,13 @@ impl ClassHeader {
 
     /// 各个字段的名字，按下标。
     fn field_names(&self) -> impl Iterator<Item = &Name> + '_ {
-        self.0.fields.iter().map(|f| &f.name)
+        self.data.fields.iter().map(|f| &f.name)
     }
 }
 
 impl PartialEq for ClassHeader {
     fn eq(&self, other: &Self) -> bool {
-        let (a, b) = (&*self.0, &*other.0);
+        let (a, b) = (&*self.data, &*other.data);
         let ClassData {
             name,
             binary_name,
@@ -78,6 +85,7 @@ impl PartialEq for ClassHeader {
             outer,
             annotations,
             targets,
+            delegate_filters: _,
             decl: _,
             is_source,
         } = a;
@@ -96,6 +104,7 @@ impl PartialEq for ClassHeader {
             && *is_source == b.is_source
             && self.method_names().eq(other.method_names())
             && self.field_names().eq(other.field_names())
+            && self.delegates == other.delegates
     }
 }
 
@@ -104,7 +113,7 @@ impl Eq for ClassHeader {}
 impl std::fmt::Debug for ClassHeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClassHeader")
-            .field("binary_name", &self.0.binary_name)
+            .field("binary_name", &self.data.binary_name)
             .finish_non_exhaustive()
     }
 }
@@ -118,7 +127,26 @@ pub fn class_header(db: &dyn Db, id: ClassId) -> Option<ClassHeader> {
 // 多参数的追踪函数会自动把参数驻留。
 #[salsa::tracked]
 fn class_header_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Option<ClassHeader> {
-    class_data(db, id).map(ClassHeader)
+    if let Some(data) = delegating_class(db, id) {
+        return Some(ClassHeader {
+            data,
+            delegates: true,
+        });
+    }
+    class_data(db, id).map(|data| ClassHeader {
+        data,
+        delegates: false,
+    })
+}
+
+/// 按名字查方法时要看的类数据：带 `@Delegate` 的类要算上转发来的方法。
+fn data_with_methods(db: &dyn Db, id: ClassId) -> Option<Arc<ClassData>> {
+    let header = class_header(db, id)?;
+    if header.delegates {
+        class_data(db, id)
+    } else {
+        Some(header.data)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,9 +273,8 @@ impl std::fmt::Debug for FieldRef {
 
 /// 方法 `method` 的类型参数里名为 `name` 的那个的下标。
 pub fn method_type_param(db: &dyn Db, method: MethodId, name: &str) -> Option<u32> {
-    // 类的头部带着各个泛型方法的类型参数
-    let header = class_header(db, method.class)?;
-    let m = header.methods.get(method.idx as usize)?;
+    let data = data_with_methods(db, method.class)?;
+    let m = data.methods.get(method.idx as usize)?;
     m.type_params
         .iter()
         .position(|p| p.name == name)
@@ -260,8 +287,8 @@ pub fn method_type_param(db: &dyn Db, method: MethodId, name: &str) -> Option<u3
 
 /// `class` 自己声明的名为 `name` 的方法（不含构造器）在 `ClassData::methods` 里的下标。
 pub fn methods_named(db: &dyn Db, class: ClassId, name: &str) -> Vec<u32> {
-    class_header(db, class)
-        .map(|header| header.methods_named(name).map(|(idx, _)| idx).collect())
+    data_with_methods(db, class)
+        .map(|data| data.methods_named(name).map(|(idx, _)| idx).collect())
         .unwrap_or_default()
 }
 

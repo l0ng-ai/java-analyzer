@@ -1035,6 +1035,54 @@ class Other {
     );
 }
 
+/// 转发来的方法不在类的头部里：加上、去掉 `@Delegate`，改被委派的接口，别的文件里的调用都要重算。
+#[test]
+fn edits_of_delegates_reach_calls_in_other_files() {
+    let mut fx = fixture(
+        r#"
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /p/Finder.java
+package p;
+interface Finder { String find(int key); }
+//- /p/Service.java
+package p;
+class Service { Finder finder; }
+//- /p/Use.java
+package p;
+class Use { int use(Service service) { return service.find(1); } }
+"#,
+    );
+    let finder = source(&fx, "/p/Finder.java");
+    let service = source(&fx, "/p/Service.java");
+    let use_file = source(&fx, "/p/Use.java");
+    let unresolved = diagnostics_of(&fx.db, use_file).0;
+    assert!(
+        unresolved.iter().any(|d| d.contains("UnresolvedMethod")),
+        "{unresolved:?}"
+    );
+
+    let annotation = "@lombok.experimental.Delegate ";
+    replace(
+        &mut fx.db,
+        service,
+        "Finder finder",
+        &format!("{annotation}Finder finder"),
+    );
+    let mismatched = diagnostics_of(&fx.db, use_file).0;
+    assert!(
+        mismatched.iter().any(|d| d.contains("TypeMismatch")),
+        "{mismatched:?}"
+    );
+
+    replace(&mut fx.db, finder, "String find", "int find");
+    assert_eq!(diagnostics_of(&fx.db, use_file).0, Vec::<String>::new());
+
+    replace(&mut fx.db, service, annotation, "");
+    assert_eq!(diagnostics_of(&fx.db, use_file).0, unresolved);
+}
+
 /// `import static p.Tree.*` 让 `Tree` 的父类型解析回到 `Tree` 自己的成员类型。编辑后 salsa
 /// 验证旧的祖先表时直接重算父类型查询，回到自己的递归要照样截断，不能报依赖循环。
 #[test]

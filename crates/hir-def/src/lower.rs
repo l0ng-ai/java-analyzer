@@ -290,6 +290,7 @@ impl Ctx<'_> {
             nested: Vec::new(),
             outer: outer.map(|o| SmolStr::new(o.binary_name)),
             annotations,
+            delegate_filters: Vec::new(),
             targets: if kind == ClassKind::Annotation {
                 declared_targets(decl.modifier_list())
             } else {
@@ -529,6 +530,7 @@ impl Ctx<'_> {
             nested: Vec::new(),
             outer: None,
             annotations: Vec::new(),
+            delegate_filters: Vec::new(),
             targets: None,
             decl: Some(decl_idx),
             is_source: true,
@@ -636,6 +638,7 @@ impl Ctx<'_> {
             nested: Vec::new(),
             outer: Some(SmolStr::new(outer)),
             annotations: Vec::new(),
+            delegate_filters: Vec::new(),
             targets: None,
             decl: Some(decl_idx),
             is_source: true,

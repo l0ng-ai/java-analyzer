@@ -25,8 +25,8 @@ use syntax::{
 };
 
 use crate::data::{
-    ClassData, ClassKind, FieldConstant, FieldData, MethodData, Modifiers, Name, ParamData,
-    PrimitiveType, TypeParamData, TypeRef, Visibility, WildcardBound,
+    ClassData, ClassKind, DelegateFilter, FieldConstant, FieldData, MethodData, Modifiers, Name,
+    ParamData, PathSegment, PrimitiveType, TypeParamData, TypeRef, Visibility, WildcardBound,
 };
 
 /// Lombok 的 `onX` / `onX_` 参数名映射到字节码里实际的注解元素名（去掉 Java 8+ 的尾随 `_`）。
@@ -98,6 +98,7 @@ pub(crate) const WITH_OPTIONS: &[&str] = &[
     "StandardException",
     "FieldDefaults",
     "Singular",
+    "Delegate",
 ];
 
 /// 注解参数记成的伪注解：`@简单名(参数名=值)`。不认识的注解、取不出值的参数不记。
@@ -136,6 +137,24 @@ fn option_value(arg: &syntax::SyntaxNode, named: bool) -> Option<String> {
         let eq = tokens.iter().position(|t| t.kind() == SyntaxKind::EQ)?;
         tokens.drain(..=eq);
     }
+    // `@Delegate` 的 `types = {A.class, b.C.class}` → `A,b.C`
+    let classes: Vec<String> = arg
+        .descendants()
+        .filter_map(ast::ClassLiteral::cast)
+        .map(|class| {
+            let names: Vec<String> = class
+                .syntax()
+                .descendants_with_tokens()
+                .filter_map(|e| e.into_token())
+                .filter(|t| t.kind() == SyntaxKind::IDENT)
+                .map(|t| t.text().to_owned())
+                .collect();
+            names.join(".")
+        })
+        .collect();
+    if !classes.is_empty() {
+        return Some(classes.join(","));
+    }
     let strings: Vec<&str> = tokens
         .iter()
         .filter(|t| t.kind() == SyntaxKind::STRING_LITERAL)
@@ -171,6 +190,18 @@ fn option<'a>(annotations: &'a [SmolStr], name: &str, key: &str) -> Option<&'a s
     annotations
         .iter()
         .find_map(|a| a.strip_prefix(prefix.as_str())?.strip_suffix(')'))
+}
+
+/// `a.B` 这样写的类名。
+fn class_path(text: &str) -> TypeRef {
+    TypeRef::Path(
+        text.split('.')
+            .map(|name| PathSegment {
+                name: Name::new(name),
+                args: Vec::new(),
+            })
+            .collect(),
+    )
 }
 
 fn flag(annotations: &[SmolStr], name: &str, key: &str) -> bool {
@@ -998,6 +1029,7 @@ fn member_class(
         nested: Vec::new(),
         outer: Some(outer.binary_name.clone()),
         annotations: Vec::new(),
+        delegate_filters: Vec::new(),
         targets: None,
         decl,
         is_source: true,
@@ -1456,6 +1488,7 @@ fn field_name_constants(
         nested: Vec::new(),
         outer: Some(data.binary_name.clone()),
         annotations: Vec::new(),
+        delegate_filters: Vec::new(),
         targets: None,
         decl: data.decl,
         is_source: true,
@@ -1561,6 +1594,19 @@ pub(crate) fn apply(
         if has(&extra.annotations, "Delegate") {
             if let Some(field) = data.fields.get_mut(extra.idx) {
                 field.flags.insert(Modifiers::LOMBOK_DELEGATE);
+                let classes = |key| -> Vec<TypeRef> {
+                    text_option(&extra.annotations, "Delegate", key)
+                        .map(|list| list.split(',').map(class_path).collect())
+                        .unwrap_or_default()
+                };
+                let (types, excludes) = (classes("types"), classes("excludes"));
+                if !types.is_empty() || !excludes.is_empty() {
+                    data.delegate_filters.push(DelegateFilter {
+                        field: field.name.clone(),
+                        types,
+                        excludes,
+                    });
+                }
             }
         }
     }
