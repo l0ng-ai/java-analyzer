@@ -18288,6 +18288,112 @@ class Erased implements First<List<String>>, Second<List<Integer>> { public void
         );
     }
 
+    /// 哪些父类型的方法参与冲突检查（和 javac 一致）：接口的私有方法、父类的私有方法不被继承；静态方法
+    /// 不和接口的方法比较；代换之后签名相同时，子接口的声明压过父接口的。
+    #[test]
+    fn only_inherited_methods_clash() {
+        let errors = |src: &str| -> Vec<(DiagnosticCode, String)> {
+            check(src)
+                .into_iter()
+                .filter(|(code, _)| {
+                    matches!(
+                        code,
+                        DiagnosticCode::NameClash
+                            | DiagnosticCode::IncompatibleDefaults
+                            | DiagnosticCode::InvalidOverride
+                            | DiagnosticCode::MissingImplementation
+                    )
+                })
+                .collect()
+        };
+        let valid = errors(
+            r#"
+import java.util.List;
+
+interface Private { private void f(String t) { } private void g(List<String> t) { } }
+class Sub implements Private { public int f(String o) { return 1; } void g(List<Integer> o) { } }
+interface SubPrivate extends Private { default int f(String o) { return 1; } }
+record Rec(int i) implements Private { public int f(String o) { return 1; } }
+class Anon { Object o = new Private() { public int f(String o) { return 1; } }; }
+
+interface Default { default void f(List<String> t) { } }
+class Static implements Default { static void f(List<Integer> o) { } }
+enum Constants { A; static int compareTo(Object o) { return 0; } }
+
+interface Text { default void f(String t) { } }
+interface Generic<T> extends Text { default void f(T t) { } }
+interface Abstract { void f(String t); }
+class Same implements Generic<String> { }
+interface SameInterface extends Text, Generic<String> { }
+abstract class SameAbstract implements Generic<String> { }
+
+class Hidden { private void f(String t) { } }
+abstract class NotImplemented extends Hidden implements Abstract { }
+"#,
+        );
+        assert_eq!(valid, []);
+
+        let invalid = errors(
+            r#"
+import java.util.List;
+
+interface Default { default void f(List<String> t) { } }
+class Instance implements Default { public void f(List<Integer> o) { } }
+class Parent { void s(List<String> t) { } }
+class Static extends Parent { static void s(List<Integer> o) { } }
+interface Private { private void p(List<String> t) { } private void p(List<Integer> t) { } }
+interface Named { default void n(String t) { } }
+
+interface Text { default void f(String t) { } }
+interface Generic<T> extends Text { default void f(T t) { } }
+interface Other { default void f(String t) { } }
+interface Overloaded<T> { default void f(T t) { } default void f(String t) { } }
+class Unrelated implements Generic<String>, Other { }
+class Twice implements Overloaded<String> { }
+
+interface Abstract { void f(String t); }
+interface GenericAbstract<T> extends Abstract { default void f(T t) { } }
+class Substituted implements GenericAbstract<String> { }
+class Hidden { private void f(String t) { } }
+class Missing extends Hidden implements Abstract { }
+class Package { void f(String t) { } }
+abstract class Weaker extends Package implements Abstract { }
+interface Bounded<T> { <X extends T> void b(X t); }
+abstract class Private2 implements Bounded<String> { private void b(String t) { } }
+abstract class Inherits extends Private2 { }
+interface GenericMethod<T> extends Text { <X> void f(T t); }
+interface Conflict extends Text, Abstract, GenericMethod<String> { }
+interface GenericAbstractMethod { <X> void f(String t); }
+interface GenericClash extends Text, Generic<String>, GenericAbstractMethod { }
+interface Number1 { default Integer r(String t) { return 0; } }
+interface Number2<T> extends Number1 { default Double r(T t) { return 0.0; } }
+interface Returns extends Number2<String> { }
+interface RawBase<T> extends Generic<String> { }
+interface RawConflict extends Text, Abstract, RawBase { }
+"#,
+        );
+        let expected = [
+            (DiagnosticCode::NameClash, "f"),
+            (DiagnosticCode::NameClash, "s"),
+            (DiagnosticCode::NameClash, "p"),
+            (DiagnosticCode::IncompatibleDefaults, "Unrelated"),
+            (DiagnosticCode::IncompatibleDefaults, "Twice"),
+            (DiagnosticCode::MissingImplementation, "Substituted"),
+            (DiagnosticCode::MissingImplementation, "Missing"),
+            (DiagnosticCode::InvalidOverride, "Weaker"),
+            // javac 在 Private2 里也报，这里还没有报
+            (DiagnosticCode::InvalidOverride, "Inherits"),
+            (DiagnosticCode::IncompatibleDefaults, "Conflict"),
+            (DiagnosticCode::IncompatibleDefaults, "GenericClash"),
+            (DiagnosticCode::IncompatibleDefaults, "Returns"),
+            (DiagnosticCode::IncompatibleDefaults, "RawConflict"),
+        ];
+        assert_eq!(
+            invalid,
+            expected.map(|(code, text)| (code, text.to_owned()))
+        );
+    }
+
     /// 父类里只是擦除后相同的重载不算实现，真正的实现访问级别更窄时照常报在类上；没有继承到的
     /// 私有方法、重新声明成抽象的方法不算。
     #[test]

@@ -3178,9 +3178,9 @@ impl InheritedMethod {
                 .all(|(a, b)| same_ty(db, platform, a, b))
     }
 
-    /// 访问级别；接口的方法隐含 public。
+    /// 访问级别；接口的方法除了写明 private 的都隐含 public。
     fn rank(&self) -> u8 {
-        if self.owner_is_interface {
+        if self.owner_is_interface && self.flags.visibility() != Visibility::Private {
             3
         } else {
             visibility_rank(self.flags.visibility())
@@ -3800,6 +3800,12 @@ fn method_clashes(
             if a.name != b.name || a.keys.len() != b.keys.len() {
                 continue;
             }
+            // 静态方法只隐藏父类的方法，和父接口的方法没有关系（javac Check.checkHideClashes）
+            if (a.flags.is_static() && !declared_b && b.owner_is_interface)
+                || (b.flags.is_static() && !declared_a && a.owner_is_interface)
+            {
+                continue;
+            }
             // 两边都要完全确定，并且擦除之后相同。声明处擦除后的签名相同也算：`A<T>.f(T)`
             // 在 `A<String>` 里是 `f(String)`，子类声明的 `f(Object)` 和它擦除后相同
             if !keys_clash(&a.keys, &b.keys) && !keys_clash(&a.declared_keys, &b.declared_keys) {
@@ -4032,7 +4038,6 @@ fn overridden_by_inherited(
             && other.name == method.name
             && other.keys.len() == method.keys.len()
             && !other.flags.is_static()
-            && !(other.owner_is_interface && other.flags.visibility() == Visibility::Private)
             && is_inherited(db, class, other)
             && overrides(db, other.id, method.id)
             && inherited_implements(db, platform, other, method)
@@ -4226,11 +4231,7 @@ fn default_method_conflicts(
                 uncertain_own.insert((method.name.to_string(), method.params.len()));
                 continue;
             }
-        } else if uncertain
-            || method.flags.is_static()
-            || (method.owner_is_interface && method.flags.visibility() == Visibility::Private)
-            || !is_inherited(db, class, method)
-        {
+        } else if uncertain || method.flags.is_static() || !is_inherited(db, class, method) {
             continue;
         }
         for group in &mut groups {
@@ -4242,6 +4243,15 @@ fn default_method_conflicts(
         groups.push(vec![method]);
     }
     let copies = std::cell::LazyCell::new(|| visible_copies(db, platform, class));
+    // 返回类型不兼容是另一种冲突，不能去掉。有原始类型、类型实参不一致或几份副本不同（copies 是
+    // None）时，这里看到的签名和继承关系不可靠
+    let more_specific = |n: &InheritedMethod, m: &InheritedMethod| {
+        n.owner != m.owner
+            && hir::is_subclass_of(db, n.owner, m.owner)
+            && (return_type_compatible(db, platform, &n.ret, &m.ret, true)
+                || return_type_compatible(db, platform, &m.ret, &n.ret, true))
+            && copies.is_some()
+    };
     let mut same_in_copies = FxHashMap::default();
     for group in groups {
         if !group.iter().any(|m| is_default_method(m))
@@ -4260,14 +4270,19 @@ fn default_method_conflicts(
         {
             continue;
         }
-        // 互相覆写的声明只留最具体的那个
+        // 只留最具体的声明。和 javac（Types.prune）一样看接口的继承关系，不只看声明处是否覆写：
+        // `Q<T> extends P` 的 `f(T)` 在 `Q<String>` 里压过 `P.f(String)`
+        // 有泛型方法时还要比类型参数，不这样算
+        let no_generic = group
+            .iter()
+            .all(|m| hir::method_data(db, m.id).is_some_and(|d| d.type_params.is_empty()));
         let mut effective: Vec<&InheritedMethod> = group
             .iter()
             .copied()
             .filter(|m| {
-                !group
-                    .iter()
-                    .any(|n| n.id != m.id && overrides(db, n.id, m.id))
+                !group.iter().any(|n| {
+                    n.id != m.id && (overrides(db, n.id, m.id) || no_generic && more_specific(n, m))
+                })
             })
             .collect();
         // 几份副本按名字当成同一个类型：同一个方法被覆写了其中一份的去掉，否则只留一份。只会去掉
@@ -4387,9 +4402,13 @@ fn inherited_implementation_problem(
         let Some(mut implementation) = candidates.next() else {
             continue;
         };
-        // 类自己的重载挡不住父类里真正的实现
-        if implementation.owner == class
-            && is_unrelated_overload(db, class, implementation, abstract_method)
+        // 类自己的重载、没有继承到的方法都挡不住父类里真正的实现；没有继承到、但所在的类自己就
+        // 实现了那个接口的，仍然是（不合格的）实现
+        if (implementation.owner == class
+            && is_unrelated_overload(db, class, implementation, abstract_method))
+            || (!implementation.is_abstract()
+                && !is_inherited(db, class, implementation)
+                && !hir::is_subclass_of(db, implementation.owner, abstract_method.owner))
         {
             let Some(inherited) = candidates.find(|m| {
                 is_inherited(db, class, m) && m.same_params(db, platform, abstract_method)
