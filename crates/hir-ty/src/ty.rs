@@ -492,6 +492,10 @@ impl Subst {
         }
     }
 
+    pub fn remove(&mut self, id: TypeParamId) {
+        self.entries.retain(|entry| entry.0 != id);
+    }
+
     pub fn extend(&mut self, other: &Subst) {
         for (id, ty) in &other.entries {
             self.insert(*id, ty.clone());

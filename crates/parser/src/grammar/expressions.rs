@@ -129,7 +129,7 @@ fn unary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     }
 }
 
-fn starts_unary_not_plus_minus(kind: SyntaxKind) -> bool {
+pub(super) fn starts_unary_not_plus_minus(kind: SyntaxKind) -> bool {
     kind.is_literal()
         || kind.is_primitive_type_keyword()
         || matches!(

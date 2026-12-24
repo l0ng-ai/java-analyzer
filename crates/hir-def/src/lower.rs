@@ -345,6 +345,9 @@ impl Ctx<'_> {
                 let Some(pname) = param.name().map(|n| n.text()) else {
                     continue;
                 };
+                if has_unmodeled_lombok(param.modifier_list(), &["With", "Delegate"]) {
+                    data.flags.insert(Modifiers::LOMBOK_UNMODELED_METHODS);
+                }
                 let ty = lower_param_type(&param);
                 let idx = self.alloc_decl(param.syntax());
                 record_components.push((pname, ty, idx, param.is_varargs()));
@@ -396,6 +399,10 @@ impl Ctx<'_> {
             );
         }
 
+        lombok.class = data.annotations.clone();
+        lombok.retain(|annotation| {
+            crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
+        });
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         for generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config) {
             // 用户自己写了一部分的同名成员类型（定制的构建器）：只补缺的成员
@@ -445,6 +452,9 @@ impl Ctx<'_> {
         for member in members {
             match member {
                 ast::Member::FieldDecl(field) => {
+                    if has_unmodeled_lombok(field.modifier_list(), &[]) {
+                        data.flags.insert(Modifiers::LOMBOK_UNMODELED_METHODS);
+                    }
                     self.lower_field(&field, is_interface, data, lombok);
                     self.lower_local_types(field.syntax(), binary_name, None);
                 }
@@ -456,6 +466,9 @@ impl Ctx<'_> {
                         method.modifier_list(),
                         method.param_list(),
                     ));
+                    if has_unmodeled_lombok(method.modifier_list(), &["Delegate"]) {
+                        data.flags.insert(Modifiers::LOMBOK_UNMODELED_METHODS);
+                    }
                     if has_builder_after_type_params(&method) {
                         data.flags.insert(Modifiers::LOMBOK_MEMBER_GENERATES);
                     }
@@ -981,6 +994,15 @@ fn has_builder_after_type_params(method: &ast::MethodDecl) -> bool {
                 .filter_map(|annotation| annotation.name())
                 .any(|name| crate::lombok::is_builder_annotation(&name.text()))
         })
+}
+
+/// 成员上有没有 `@WithBy`、`@Wither` 或 `more` 里的注解：它们生成的方法没有合成。只看名字。
+fn has_unmodeled_lombok(modifiers: Option<ast::ModifierList>, more: &[&str]) -> bool {
+    modifiers
+        .iter()
+        .flat_map(|list| list.annotations())
+        .filter_map(|annotation| annotation.name()?.segments().pop())
+        .any(|name| matches!(name.as_str(), "WithBy" | "Wither") || more.contains(&name.as_str()))
 }
 
 /// 带 `@Builder` 的构造器 / 方法：记下方法和各形参上的注解，交给 Lombok 生成构建器。

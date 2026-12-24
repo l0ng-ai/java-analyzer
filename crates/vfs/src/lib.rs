@@ -4,13 +4,16 @@
 //! 关闭后回落到磁盘内容。
 
 mod loader;
+mod spelling;
 
 use std::{
+    cmp::Reverse,
+    hash::BuildHasher,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 pub use crate::loader::{
     decode, encoding_for_label, is_editorconfig, is_lombok_config, is_resource_file,
@@ -18,6 +21,7 @@ pub use crate::loader::{
     load_lombok_configs, load_spring_configs, read_file, read_file_lossy, LoadedFile,
     SourceEncodings,
 };
+pub use crate::spelling::misspelled_components;
 pub use encoding_rs::Encoding;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,6 +60,10 @@ pub struct Vfs {
     ids: FxHashMap<PathBuf, FileId>,
     files: Vec<FileState>,
     changes: Vec<ChangedFile>,
+    /// 转成小写的路径的哈希 → 第一个这样写的文件
+    folded: FxHashMap<u64, FileId>,
+    /// 路径只差大小写的文件，每组至少两个
+    spellings: Vec<Vec<FileId>>,
 }
 
 impl Vfs {
@@ -96,7 +104,60 @@ impl Vfs {
         self.paths.push(path.to_path_buf());
         self.ids.insert(path.to_path_buf(), id);
         self.files.push(FileState::default());
+        self.register_spelling(id);
         id
+    }
+
+    fn register_spelling(&mut self, id: FileId) {
+        let folded = spelling::fold(self.file_path(id));
+        let first = *self
+            .folded
+            .entry(FxBuildHasher.hash_one(&folded))
+            .or_insert(id);
+        if first == id || spelling::fold(self.file_path(first)) != folded {
+            return;
+        }
+        match self.spellings.iter_mut().find(|group| group[0] == first) {
+            Some(group) => group.push(id),
+            None => self.spellings.push(vec![first, id]),
+        }
+    }
+
+    /// 和另一个文件其实是磁盘上的同一个、只是路径的大小写不同的文件：每个磁盘文件只留一个，其余的在这里。
+    /// 编辑器里打开着的优先，其次是写法和磁盘上一致的。区分大小写的文件系统上它们是不同的文件，不在这里。
+    pub fn duplicate_spellings(&self) -> FxHashSet<FileId> {
+        let mut res = FxHashSet::default();
+        for group in &self.spellings {
+            let live: Vec<FileId> = group
+                .iter()
+                .copied()
+                .filter(|id| self.exists(*id))
+                .collect();
+            if live.len() < 2 {
+                continue;
+            }
+            let mut kept: FxHashMap<PathBuf, FileId> = FxHashMap::default();
+            let rank = |id: FileId| {
+                let misspelled = misspelled_components(self.file_path(id), usize::MAX);
+                (self.is_overlaid(id), Reverse(misspelled), Reverse(id))
+            };
+            for id in live {
+                let Ok(real) = std::fs::canonicalize(self.file_path(id)) else {
+                    continue;
+                };
+                let best = kept.entry(real).or_insert(id);
+                if *best != id {
+                    let (keep, hide) = if rank(id) > rank(*best) {
+                        (id, *best)
+                    } else {
+                        (*best, id)
+                    };
+                    *best = keep;
+                    res.insert(hide);
+                }
+            }
+        }
+        res
     }
 
     /// 更新磁盘内容；`None` 表示文件已被删除。
@@ -185,6 +246,58 @@ mod tests {
         let changes = vfs.take_changes();
         assert_eq!(changes.len(), 1, "同一文件的变更应折叠");
         assert!(vfs.take_changes().is_empty());
+    }
+
+    /// 只差大小写的两个路径：区分大小写的文件系统上是两个文件，否则只留一个。
+    #[test]
+    fn spellings_of_one_file_are_reported_once() {
+        let dir = std::env::temp_dir().join(format!("ja-vfs-spelling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::write(dir.join("tools/A.java"), "x").unwrap();
+        let (real, old) = (dir.join("tools/A.java"), dir.join("Tools/A.java"));
+
+        let mut vfs = Vfs::default();
+        let old_id = vfs.set_overlay(&old, Some("x".into()));
+        let real_id = vfs.set_disk_contents(&real, Some("x".into()));
+        let ignores_case = old.exists();
+        if ignores_case {
+            // 只有旧写法开着：用编辑器里的文本
+            assert_eq!(vfs.duplicate_spellings(), FxHashSet::from_iter([real_id]));
+            // 都开着时用磁盘上的写法
+            vfs.set_overlay(&real, Some("x".into()));
+            assert_eq!(vfs.duplicate_spellings(), FxHashSet::from_iter([old_id]));
+            vfs.set_overlay(&old, None);
+            assert_eq!(misspelled_components(&old, 2), 1);
+            assert_eq!(misspelled_components(&old, 1), 0);
+        } else {
+            std::fs::create_dir_all(dir.join("Tools")).unwrap();
+            std::fs::write(&old, "x").unwrap();
+            assert_eq!(misspelled_components(&old, 2), 0);
+        }
+        assert!(vfs.duplicate_spellings().is_empty());
+        assert_eq!(misspelled_components(&real, 2), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目录里真有这个名字的符号链接不算写错大小写。
+    #[cfg(unix)]
+    #[test]
+    fn links_that_differ_in_case_are_not_misspelled() {
+        let dir = std::env::temp_dir().join(format!("ja-vfs-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::write(dir.join("tools/A.java"), "x").unwrap();
+        // 不区分大小写的文件系统上建不了这样的链接
+        if std::os::unix::fs::symlink(dir.join("tools"), dir.join("Tools")).is_ok() {
+            let (real, link) = (dir.join("tools/A.java"), dir.join("Tools/A.java"));
+            assert_eq!(misspelled_components(&link, 2), 0);
+            let mut vfs = Vfs::default();
+            vfs.set_disk_contents(&real, Some("x".into()));
+            let link_id = vfs.set_disk_contents(&link, Some("x".into()));
+            assert_eq!(vfs.duplicate_spellings(), FxHashSet::from_iter([link_id]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

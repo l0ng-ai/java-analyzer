@@ -1151,6 +1151,7 @@ impl<'a> InferCtx<'a> {
         // 子树里的位置换成声明下标界限，才能和局部类的声明下标比较
         self.lower_ref_at(
             &lower_type(ty),
+            ty.syntax(),
             Some(self.source.decl_limit(ty.syntax().text_range().start())),
         )
     }
@@ -1170,32 +1171,56 @@ impl<'a> InferCtx<'a> {
         ) {
             return false;
         }
-        matches!(self.lower_ref(&type_ref), Ty::Class(class, _)
+        matches!(self.lower_ref(&type_ref, ty.syntax()), Ty::Class(class, _)
             if matches!(class.binary_name(self.db).as_str(), "lombok/val" | "lombok/var"))
     }
 
-    fn lower_ref(&self, type_ref: &hir_def::TypeRef) -> Ty {
-        self.lower_ref_at(type_ref, None)
+    fn lower_ref(&self, type_ref: &hir_def::TypeRef, at: &SyntaxNode) -> Ty {
+        self.lower_ref_at(type_ref, at, None)
     }
 
-    fn lower_ref_at(&self, type_ref: &hir_def::TypeRef, limit: Option<DeclIdx>) -> Ty {
+    /// `at` 是写着这个类型的节点。
+    fn lower_ref_at(
+        &self,
+        type_ref: &hir_def::TypeRef,
+        at: &SyntaxNode,
+        limit: Option<DeclIdx>,
+    ) -> Ty {
+        let mut scope = self.scope;
+        if limit.is_some() {
+            scope.decl_limit = limit;
+        }
         // 匿名类 / 局部类的类体里，简单名可以指向从父类型继承来的成员类型
         if self.frames.len() > 1 {
             if let hir_def::TypeRef::Path(segments) = type_ref {
                 if let [segment] = segments.as_slice() {
-                    let inherited = self
-                        .frames
-                        .iter()
-                        .skip(1)
-                        .rev()
-                        .find_map(|frame| match &frame.this_ty {
-                            Ty::Class(class, _) => {
-                                hir_def::member_type(self.db, *class, &segment.name)
-                                    .map(|member| (member, &frame.this_ty))
-                            }
-                            _ => None,
-                        });
-                    if let (Some((class, site)), true) = (inherited, segment.args.is_empty()) {
+                    let inherited =
+                        self.frames
+                            .iter()
+                            .skip(1)
+                            .rev()
+                            .enumerate()
+                            .find_map(|(depth, frame)| match &frame.this_ty {
+                                Ty::Class(class, _) => {
+                                    hir_def::member_type(self.db, *class, &segment.name)
+                                        .map(|member| (member, &frame.this_ty, depth))
+                                }
+                                _ => None,
+                            });
+                    if let (Some((class, site, depth)), true) = (inherited, segment.args.is_empty())
+                    {
+                        // 更内层的局部类在前。作用域不知道块在哪里结束，要再核对一次
+                        let inner = TypeScope {
+                            decl_limit: Some(self.source.decl_limit(at.text_range().start())),
+                            ..scope
+                        };
+                        let ty = lower_type_ref(self.db, &inner, type_ref);
+                        if ty
+                            .as_class()
+                            .is_some_and(|local| self.is_local_class_inside(local, at, depth))
+                        {
+                            return ty;
+                        }
                         // 经由父类型继承来的内部类：外层实参来自把这一层看成声明它的类。
                         // 本类自己是泛型时这里是原始类型，不带外层实参
                         let own_generic = hir_def::class_header(self.db, class)
@@ -1210,11 +1235,45 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
-        let mut scope = self.scope;
-        if limit.is_some() {
-            scope.decl_limit = limit;
-        }
         lower_type_ref(self.db, &scope, type_ref)
+    }
+
+    /// `class` 是不是局部类，声明它的块或 `case` 分支包着 `at`（JLS §6.3），而且在从内往外第 `depth` 层
+    /// （从 0 数）类体之内：这样的局部类先于这一层继承来的成员类型。
+    fn is_local_class_inside(&self, class: ClassId, at: &SyntaxNode, depth: usize) -> bool {
+        let Some(data) = class_header(self.db, class) else {
+            return false;
+        };
+        let decl = self
+            .source
+            .decls
+            .iter()
+            .find(|(_, _, idx)| data.decl == Some(*idx));
+        let Some(&(_, range, _)) = decl else {
+            return false;
+        };
+        let mut bodies = 0;
+        for node in at.ancestors() {
+            match node.kind() {
+                SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE
+                    if node.text_range().contains_range(range) =>
+                {
+                    let child = node
+                        .child_or_token_at_range(range)
+                        .and_then(|c| c.into_node());
+                    if let Some(child) = child.filter(|c| c.text_range() == range) {
+                        // 没有登记成类的匿名类不在作用域里，隔着它时作用域的答案不可靠
+                        let crossed = &self.frames[self.frames.len().saturating_sub(bodies)..];
+                        return bodies <= depth
+                            && !crossed.iter().any(|frame| frame.anonymous)
+                            && self.declared_class(&child) == Some(class);
+                    }
+                }
+                kind if ast::ClassBody::can_cast(kind) => bodies += 1,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn this_ty(&self) -> Ty {
@@ -3031,6 +3090,7 @@ impl<'a> InferCtx<'a> {
                 method: None,
                 in_class_header: false,
                 decl_limit: Some(self.source.decl_limit(body.syntax().text_range().start())),
+                annotation_name: false,
             };
         }
         self.frames.push(Frame {
@@ -3157,7 +3217,7 @@ impl<'a> InferCtx<'a> {
             for (i, param) in params.params().enumerate() {
                 let ty = match sig.as_ref().and_then(|sig| sig.params.get(i)) {
                     Some(ty) => ty.clone(),
-                    None => self.lower_ref(&hir_def::lower_param_type(&param)),
+                    None => self.lower_ref(&hir_def::lower_param_type(&param), param.syntax()),
                 };
                 if let Some(name) = param.name() {
                     self.declare(&name, ty, LocalKind::Param);
