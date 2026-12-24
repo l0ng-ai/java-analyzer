@@ -4,7 +4,8 @@
 //! 上层（补全、跳转、类型推断）就能像对待手写成员一样对待它们。合成成员带 `SYNTHETIC`
 //! 标志，声明位置指向触发它的字段（或类），所以"跳转到定义"会落在字段上。
 //!
-//! 只按注解的简单名识别（`@Getter` 和 `@lombok.Getter` 等价）。会解读参数的注解（见
+//! 这里只按注解的简单名识别（`@Getter` 和 `@lombok.Getter` 等价），不是 Lombok 的同名注解由
+//! [`LombokInput::retain`] 事先去掉。会解读参数的注解（见
 //! [`WITH_OPTIONS`]）在降级时把每个参数记成一条伪注解 `@Getter(value=NONE)` 跟在注解名后面：
 //! `AccessLevel` 取最后一段，字符串去掉引号，数组用逗号连起来。据此支持的定制有
 //! `AccessLevel`（字段级覆盖类级，`NONE` 不生成）、构造器的 `staticName` / `access`、
@@ -556,6 +557,7 @@ pub(crate) fn config_key(key: &str) -> String {
 /// 降级时收集的、`ClassData` 里没有而 Lombok 需要的信息。
 #[derive(Default)]
 pub(crate) struct LombokInput {
+    pub(crate) class: Vec<SmolStr>,
     pub(crate) fields: Vec<FieldExtra>,
     pub(crate) builder_methods: Vec<BuilderMethod>,
 }
@@ -579,6 +581,29 @@ pub(crate) fn is_builder_annotation(name: &str) -> bool {
 }
 
 impl LombokInput {
+    /// 只留下 `keep` 认可的注解，参数的伪注解跟着它前面的注解走。
+    pub(crate) fn retain(&mut self, keep: impl Fn(&SmolStr) -> bool) {
+        let retain = |annotations: &mut Vec<SmolStr>| {
+            let mut kept = true;
+            annotations.retain(|annotation| {
+                if !annotation.starts_with('@') {
+                    kept = keep(annotation);
+                }
+                kept
+            });
+        };
+        retain(&mut self.class);
+        for field in &mut self.fields {
+            retain(&mut field.annotations);
+        }
+        for method in &mut self.builder_methods {
+            retain(&mut method.annotations);
+            method.params.iter_mut().for_each(retain);
+        }
+        self.builder_methods
+            .retain(|method| has(&method.annotations, "Builder"));
+    }
+
     fn annotations(&self, idx: usize) -> &[SmolStr] {
         self.fields
             .iter()
@@ -1334,7 +1359,7 @@ fn field_name_constants(
     input: &LombokInput,
     config: &LombokConfig,
 ) -> Option<ClassData> {
-    let ann = &data.annotations;
+    let ann = &input.class;
     let bits = level(ann, "FieldNameConstants", "level")
         .unwrap_or(Level::Public)
         .bits()?;
@@ -1472,7 +1497,7 @@ pub(crate) fn apply(
     // 实例方法（链式设置方法、`withX`）返回的本类类型，泛型类带上自己的类型参数
     let generic = generic_self(data);
     let self_ty = &generic;
-    let class_ann = data.annotations.clone();
+    let class_ann = input.class.clone();
     let any_field_annotation = input.fields.iter().any(|f| {
         ["Getter", "Setter", "With", "Delegate"]
             .iter()
@@ -1957,8 +1982,6 @@ mod tests {
         assert_eq!(config.log_custom_declaration, None);
     }
 
-    /// Lombok 按不分大小写的方式查配置键（`ConfigurationKey` 的 `CASE_INSENSITIVE_ORDER`）；
-    /// 值和 `clear` 关键字照原样。
     #[test]
     fn lombok_config_names_of_generated_types() {
         let mut config = super::LombokConfig::default();
@@ -2015,6 +2038,8 @@ mod tests {
         }
     }
 
+    /// Lombok 按不分大小写的方式查配置键（`ConfigurationKey` 的 `CASE_INSENSITIVE_ORDER`）；
+    /// 值和 `clear` 关键字照原样。
     #[test]
     fn lombok_config_keys_ignore_case() {
         let mut config = super::LombokConfig::default();
@@ -2532,7 +2557,7 @@ mod tests {
 
     #[test]
     fn field_name_constants_and_standard_exception() {
-        let text = "@lombok.experimental.FieldNameConstants class H { String name; int age; @FieldNameConstants.Exclude int x; static int s; }";
+        let text = "@lombok.experimental.FieldNameConstants class H { String name; int age; @lombok.experimental.FieldNameConstants.Exclude int x; static int s; }";
         let fields = class_of(text, "Fields");
         assert_eq!(fields.binary_name, "H$Fields");
         let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
@@ -2555,7 +2580,7 @@ mod tests {
     #[test]
     fn field_name_constants_includes_explicit_static_fields() {
         // 静态字段默认跳过，`@Include` 显式加入；`@Exclude` 优先于 `@Include`
-        let text = "@lombok.experimental.FieldNameConstants class A { String name; static int plain; @FieldNameConstants.Include static int key; @FieldNameConstants.Include @FieldNameConstants.Exclude int both; }";
+        let text = "@lombok.experimental.FieldNameConstants class A { String name; static int plain; @lombok.experimental.FieldNameConstants.Include static int key; @lombok.experimental.FieldNameConstants.Include @lombok.experimental.FieldNameConstants.Exclude int both; }";
         let fields = class_of(text, "Fields");
         let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["name", "key"]);
@@ -2565,7 +2590,7 @@ mod tests {
         );
 
         // `onlyExplicitlyIncluded`：只有 `@Include` 的字段，静态和实例都一样
-        let text = "@lombok.experimental.FieldNameConstants(onlyExplicitlyIncluded = true) class B { String plain; @FieldNameConstants.Include static String key; @FieldNameConstants.Include int instance; }";
+        let text = "@lombok.experimental.FieldNameConstants(onlyExplicitlyIncluded = true) class B { String plain; @lombok.experimental.FieldNameConstants.Include static String key; @lombok.experimental.FieldNameConstants.Include int instance; }";
         let fields = class_of(text, "Fields");
         let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["key", "instance"]);
