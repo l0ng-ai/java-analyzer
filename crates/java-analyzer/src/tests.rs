@@ -7510,7 +7510,7 @@ fn a_file_open_under_two_spellings_is_indexed_once() {
     let expected = usize::from(!ignores_case && std::env::var_os("JAVA_HOME").is_some());
     assert_eq!(duplicates(&mut client), expected);
     if ignores_case {
-        assert_eq!(widgets(&mut client), [new_url.clone()]);
+        assert_eq!(widgets(&mut client), std::slice::from_ref(&new_url));
         wait_pulled(&mut client, &old_url, "package-mismatch", 0);
     } else {
         assert_eq!(widgets(&mut client), [old_url.clone(), new_url.clone()]);
@@ -7521,7 +7521,7 @@ fn a_file_open_under_two_spellings_is_indexed_once() {
         json!({ "textDocument": { "uri": old_url } }),
     );
     if ignores_case {
-        assert_eq!(widgets(&mut client), [new_url.clone()]);
+        assert_eq!(widgets(&mut client), std::slice::from_ref(&new_url));
         assert_eq!(
             definition_target(&mut client, &user_url, user, "Widget w"),
             new_url
