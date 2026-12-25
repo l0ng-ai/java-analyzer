@@ -23,8 +23,15 @@ use std::net::Shutdown;
 /// 一条双向字节流：Unix domain socket 或 Windows 命名管道。
 pub trait Stream: Read + Write + Send {
     /// 复制一个指向同一连接的句柄，用于拆成读线程和写线程。
+    ///
+    /// 返回的两个句柄必须支持同时读写：一个线程阻塞在读上时，另一个线程仍要能写入。
+    /// Windows 实现需使用 overlapped I/O；同步命名管道句柄会让挂起的读阻碍写操作。
     fn try_clone(&self) -> io::Result<Box<dyn Stream>>;
-    /// 关闭连接的读/写方向；用于向对端传递 EOF。
+    /// 关闭连接；允许直接关闭整条连接，用于向对端传递 EOF。
+    ///
+    /// Windows 命名管道不支持半关闭（只关写方向后继续读），实现可以忽略 `how` 并关闭
+    /// 整条连接。共享代码不能依赖“关闭写方向后还能继续读”；当前调用点（proxy 的
+    /// stdin 结束、daemon 的写线程结束）在调用时该方向的会话均已完成。
     fn shutdown(&self, how: Shutdown) -> io::Result<()>;
 }
 
