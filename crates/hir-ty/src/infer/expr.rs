@@ -1273,6 +1273,32 @@ fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) 
     })
 }
 
+/// For unqualified calls, only relax the Lombok guard for logging annotations.
+/// Other Lombok transformations (including on enclosing classes) retain the
+/// conservative behavior of unqualified lookup.
+fn only_logging_lombok(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
+    lombok_adds_no_method_like(db, class, name)
+        && std::iter::successors(Some(class), |class| hir_def::outer_class(db, *class)).all(
+            |class| {
+                let Some(data) = class_header(db, class) else {
+                    return false;
+                };
+                let Some(file) = class_source_file(db, class) else {
+                    return true;
+                };
+                let scope = hir_def::file_scope(db, file);
+                data.annotations.iter().all(|annotation| {
+                    !scope.is_lombok_annotation(annotation)
+                        || scope.imports_annotation_from_elsewhere(annotation)
+                        || annotation_path(annotation)
+                            .rsplit(['.', '/', '$'])
+                            .next()
+                            .is_some_and(|name| LOMBOK_LOGS.contains(&name))
+                })
+            },
+        )
+}
+
 /// 类及其所有祖先的声明父类型是否都解析成功。
 /// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 读它）。
 #[salsa::tracked]
@@ -2843,6 +2869,38 @@ impl InferCtx<'_> {
                 self.hierarchy_is_resolved(class)
             }
         };
+        self.unqualified_sources_are(ok, false)
+    }
+
+    /// Missing unqualified methods in a logging-only class are just as certain
+    /// as qualified calls, provided implicit receivers and static imports are complete.
+    fn can_report_missing_unqualified_method(&self, name: &str) -> bool {
+        if self.can_report_unqualified(true) {
+            return true;
+        }
+        if self.suppress_unresolved || self.extension_methods {
+            return false;
+        }
+        let db = self.db;
+        self.unqualified_sources_are(
+            |class| {
+                self.hierarchy_is_resolved(class)
+                    && std::iter::once(class)
+                        .chain(all_supers(db, class).iter().copied())
+                        .all(|class| {
+                            !class_may_have_lombok_members(db, class)
+                                || only_logging_lombok(db, class, name)
+                        })
+            },
+            true,
+        )
+    }
+
+    fn unqualified_sources_are(
+        &self,
+        ok: impl Fn(ClassId) -> bool,
+        check_import_hierarchy: bool,
+    ) -> bool {
         let frames_ok = self.frames.iter().all(|frame| match &frame.this_ty {
             Ty::Class(class, _) => ok(*class),
             _ => false,
@@ -2865,7 +2923,7 @@ impl InferCtx<'_> {
                 &import.segments[..import.segments.len().saturating_sub(1)]
             };
             resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
-                .is_some()
+                .is_some_and(|class| !check_import_hierarchy || ok(class))
         })
     }
 
@@ -3082,7 +3140,7 @@ impl InferCtx<'_> {
             let can_report = match &receiver_ty {
                 Some(ty) if self.in_local_class_with_this(ty) => false,
                 Some(ty) => self.can_report_missing_method(ty, &name),
-                None => self.can_report_unqualified(true),
+                None => self.can_report_missing_unqualified_method(&name),
             };
             if can_report {
                 let receiver = receiver_ty.map(|ty| ty.display(db));
