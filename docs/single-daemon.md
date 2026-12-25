@@ -1,188 +1,242 @@
-# 多窗口共享 java-analyzer（独立 daemon）
+# Shared multi-window java-analyzer (standalone daemon)
 
-## 概述
-多个编辑器窗口使用 `--shared` 时共用一个**独立**分析 daemon：各窗口进程只是
-stdin/stdout 与 Unix socket 之间的字节代理，不再由某个窗口兼任 daemon。
-关闭/杀掉某个窗口（包括按进程组清理）不会带走 daemon 或其他窗口的服务。
+## Overview
+When multiple editor windows run with `--shared`, they share one **standalone** analysis
+daemon: each window process is only a byte proxy between stdin/stdout and the daemon's
+Unix socket; no window doubles as the daemon. Closing or killing a window (including
+process-group termination) does not take down the daemon or interrupt service for other
+windows.
 
-本功能分两步落地：传输层与独立 daemon 生命周期在前一个 PR；本 PR 增加按客户端的
-会话路由、能力/配置/locale 隔离、根目录引用计数卸载，以及共享引擎配置交接。
-不带 `--shared` 时仍走原有 stdio 路径，行为不变。
+The feature ships in two PRs: the transport layer and standalone daemon lifecycle come
+first; this PR adds per-client session routing, capabilities/configuration/locale
+isolation, reference-counted workspace-root unloading, and shared engine configuration
+handoff. Without `--shared`, the existing stdio path and behavior are unchanged.
 
-## 使用
-让每个窗口以 `java-analyzer --shared` 启动（只能配合 stdio LSP 使用）：
+## Usage
+Start each window with `java-analyzer --shared` (only valid with stdio LSP):
 
-- 已有 daemon 时，进程只做代理；
-- 没有 daemon 时，以 `setsid` + `fork` 拉起脱离窗口进程组/会话的独立
-  `java-analyzer --daemon`（stdio 指向 `/dev/null`），再把自身变成代理；
-- 所有窗口（包括第一个）都通过 Unix socket 接入 daemon，不再有独占 stdio 的主客户端。
+- If a daemon is already running, the process only proxies;
+- If no daemon is running, the process starts the standalone `java-analyzer --daemon`
+  with `setsid` + `fork` so the daemon leaves the window's process group/session (its
+  stdio points to `/dev/null`), then turns itself into a proxy;
+- All windows (including the first) connect to the daemon over a Unix socket; there is no
+  primary client owning stdio.
 
-环境变量：
+Environment variables:
 
-- `JAVA_ANALYZER_SOCKET`：覆盖 daemon 的 Unix socket 路径（测试或多实例隔离使用）。
-  默认位于当前用户私有的运行时目录：优先 `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock`，
-  否则用户缓存目录（macOS 为 `~/Library/Caches/java-analyzer/daemon.sock`）；目录权限
-  必须为当前用户独占的 `0700`，socket 与同目录的 `daemon.lock` 权限为 `0600`，否则
-  拒绝使用。
-- `JAVA_ANALYZER_IDLE_TIMEOUT_MS`：最后一个客户端断开后 daemon 保留已导入工程的
-  空闲时长，默认 `30000` 毫秒；`0` 或非法值回退默认值。
+- `JAVA_ANALYZER_SOCKET`: overrides the daemon's Unix socket path (for tests or isolating
+  multiple instances). The default is a private per-user runtime directory:
+  `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock` when available, otherwise the user cache
+  directory (`~/Library/Caches/java-analyzer/daemon.sock` on macOS). The directory must be
+  0700 and owned by the current user, and the socket and sibling `daemon.lock` must be
+  0600; otherwise the daemon refuses to use them.
+- `JAVA_ANALYZER_IDLE_TIMEOUT_MS`: how long the daemon keeps loaded projects after the
+  last client disconnects, in milliseconds; default `30000`; `0` or invalid values fall
+  back to the default.
 
-非 Unix 平台（Windows）上 `--shared` / `--daemon` 会打一条警告日志并退回普通
-stdio 模式，不会直接报错退出。
+On non-Unix platforms (Windows), `--shared` / `--daemon` log a warning and fall back to
+plain stdio instead of exiting with an error.
 
-## 进程与清理
-- daemon 在 `.lock` 文件上使用非阻塞 `flock` 选主；抢不到锁时若已有可连 socket
-  就直接退出，不会阻塞等待锁，也不会删掉对方 socket。拿到锁后清掉残留 socket 再监听；
-  退出时先删除 socket 再释放锁。
-- 最后一个客户端断开后 daemon 不立即退出：保留已加载工程，等空闲超时再退出并清理
-  socket；期间新窗口可复用同一个 daemon。
-- 单个客户端的 `shutdown`/`exit` 只影响它自己；一个窗口退出不会拒绝或中断其他窗口
-  正在处理的请求。
-- 打开文件按 `open_by` 记录所有者：`didOpen` 登记客户端，`didClose` 或窗口断开/
-  `shutdown`/`exit`（包括没有 `didClose` 的退出）时由 `remove_client` 释放该客户端的
-  所有打开项；只有最后一个所有者离开才清掉编辑器 overlay、让文件回到磁盘内容，不会
-  把别的窗口仍打开的未保存文本一起丢掉。
+## Process and cleanup
+- The daemon uses a non-blocking `flock` on the `.lock` file to elect a leader. If it
+  cannot take the lock and an existing socket accepts connections, the losing process
+  exits immediately without waiting for the lock and does not delete the other daemon's
+  socket. After taking the lock it removes any stale socket before listening; on exit it
+  deletes the socket before releasing the lock.
+- After the last client disconnects, the daemon does not exit immediately: it keeps loaded
+  projects until the idle timeout expires, then exits and removes the socket; new windows
+  can reuse the same daemon during that period.
+- A client's `shutdown`/`exit` only affects that client; closing one window neither
+  rejects nor cancels requests in flight in other windows.
+- Open files are recorded per owner in `open_by`: `didOpen` registers the client;
+  `didClose`, window disconnect, `shutdown`, and `exit` (including exits without
+  `didClose`) call `remove_client` to release every open entry for that client. Only when
+  the last owner leaves is the editor overlay cleared and the file restored to its disk
+  content, so unsaved text still open in another window is not discarded.
 
-## 按客户端的会话状态
-- daemon 为每个客户端单独保存 `capabilities`、`initializationOptions`（解析为
-  `Config`）和 `locale`：
-  - `initialize` 响应的 `serverCapabilities` 按该客户端配置生成；
-  - completion / codeLens / 新文件模板 / applyEdit / snippet 等按该客户端配置；
-  - 进度通知、动态注册监听器、pull diagnostics、`diagnostics.refresh` 等按能力过滤
-    并按客户端发送；
-  - 语言按客户端线程局部保存（`base_db::LANG` 为 thread-local）；诊断缓存键包含
-    语言，避免不同 locale 窗口互相污染。
-- 共享工程导入使用一份“引擎配置”：取第一个完成 `initialize` 的客户端。当前引擎
-  客户端的配置变更会更新引擎配置并在需要时重载工程；其他窗口的
-  `didChangeConfiguration` 只影响自己的请求/通知行为。
-- 引擎窗口断开后，自动把引擎交给仍在线的、已完成 `initialize` 的最小 `ClientId`；
-  若其工程模型相关选项（JDK、编码、Maven、Gradle 等）与旧引擎不同则重新导入。
-  尚未 `initialize` 的连接不会被选为引擎。
-- 每个客户端声明的工作区根目录做并集并引用计数：窗口关闭或
-  `didChangeWorkspaceFolders` 移除根时，只有最后一个引用该根的客户端离开才卸载
-  对应工程；daemon 中最后一个客户端断开时先保留工程等待空闲超时，期间重连同根可
-  直接复用，声明不同根时才卸载旧根并导入新根。
+## Per-client session state
+- The daemon stores `capabilities`, `initializationOptions` (parsed into `Config`), and
+  `locale` separately for each client:
+  - `serverCapabilities` in the `initialize` response are generated from that client's
+    configuration;
+  - completion / codeLens / new-file template / applyEdit / snippets and so on follow that
+    client's configuration;
+  - progress notifications, dynamic capability registration, pull diagnostics,
+    `diagnostics.refresh`, etc. are capability-filtered and sent to the target client;
+  - language is stored per client in thread-local storage (`base_db::LANG` is
+    thread-local); diagnostic cache keys include the language so windows with different
+    locales do not contaminate each other.
+- Shared project import uses one "engine configuration": the first client to complete
+  `initialize`. Configuration changes from the current engine client update the engine
+  configuration and reload projects when needed; `didChangeConfiguration` from other
+  windows affects only their own requests/notifications.
+- When the engine window disconnects, engine ownership automatically passes to the
+  online, initialized client with the smallest `ClientId`. If its project-model options
+  (JDK, encoding, Maven, Gradle, etc.) differ from the old engine, projects are reimported.
+  Connections that have not completed `initialize` are never selected as engine.
+- Workspace roots declared by each client are unioned and reference-counted: when a window
+  closes or `didChangeWorkspaceFolders` removes a root, its project is unloaded only after
+  the last client referencing that root leaves. When the last client disconnects from the
+  daemon, projects are kept until the idle timeout; a reconnect declaring the same root
+  can reuse them, while declaring different roots unloads the old roots and imports the
+  new ones.
 
-## 内存与性能
-- 每次工程重载（根目录增减、引擎配置变更等）都从新的 `AnalysisHost` 重新开始，
-  并在索引/替换结果完成后整理空闲内存：`mimalloc` 的 purge delay 在 stdio 和
-  daemon 两条启动路径上都缩短为 1ms（保留 `MIMALLOC_PURGE_DELAY` 的显式设置）；
-  `release_idle_worker_memory` 会同时整理主线程、rayon 线程和任务线程池各工作线程的
-  mimalloc 堆，其中任务线程池通过每个 worker 的私有队列广播，保证每个线程都被覆盖。
-- 后台任务（工程加载、库用法计划、反编译桩、索引预热、源码下载等）处理用户可见
-  文案时沿用发起该工作的客户端语言；按体缓存的诊断结果把 `Lang` 纳入缓存键，避免
-  不同 locale 的客户端读到另一种语言的诊断文案。类型推断缓存里的诊断参数和原因
-  （如参数不匹配、无法推断变量类型、无效方法引用）在计算时同时保存中英文两份文本，
-  生成最终诊断时再按当前客户端语言选取，因此 rayon/任务线程池上的后台推断也不受
-  线程当前语言影响。
-- 按维护者要求完成的 macOS 完整对比（2026-12-23，同一 release 构建 `47c7f6d`，
-  binary sha256 `d99fd56d62898a451923a13322ba96b0c00c0ce60322747bb9b363aac3d081f5`）：
-  macOS 13.6 x86_64（iMacPro1,1，AMD Ryzen 9 3950X 16 核 / 32GB；环境默认 OpenJDK
-  23.0.2，另有 8/11/17/18/21，未安装 JDK 25。Linux 评审数据用的是 JDK 25，平台与
-  JDK 不同）。测试对象是当时打开的 8 个工程：promotion-engine、vega、voucher-engine、
-  marketing-calculate-engine、marketing-dal、coupon-engine、excel-springboot-starter、
-  ic-unexadmin；这些工程此前已由 OpenIDEA 内置原版 java-analyzer（0.3.32）加载过，
-  磁盘与依赖缓存已预热。每种方式两轮，顺序固定为上述 8 个工程；`per_process` 和
-  `--shared` 在上一窗口静止后才启动下一窗口，`single_all` 在 `initialize` 时一次给出
-  全部 8 个根。每个项目打开 `src/main/java` 下最大的 5 个 `.java` 文件（共 40 个），
-  逐个用 `textDocument/diagnostic` 取诊断。静止 = `java-analyzer/load` 与
-  `java-analyzer/index` 均结束且 2 秒内无消息；可用 = `workspace/symbol` 首次返回该根
-  下的符号。所有模式均统计各自启动的全部 java-analyzer 进程之和（测试期间
-  OpenIDEA 自带的原版 analyzer 进程常驻，但不属于任何测试方式，未计入）。macOS 无
-  PSS，同时记录 `footprint -f bytes` 的 `phys_footprint`（更接近活动监视器的“内存”
-  列）与 `ps` RSS，二者都按进程相加（共享页会跨进程重复计入，不是去重口径）。单位
-  MiB：
+## Memory and performance
+- Every project reload (roots added/removed, engine configuration changes, etc.) starts
+  from a fresh `AnalysisHost` and releases idle memory after the index/replacement results
+  are ready: the `mimalloc` purge delay is shortened to 1 ms on both the stdio and daemon
+  startup paths (an explicit `MIMALLOC_PURGE_DELAY` is preserved); `release_idle_worker_memory`
+  trims the mimalloc heaps of the main thread, rayon threads, and every worker of the task
+  thread pool. The task pool broadcasts through each worker's private queue, so every
+  thread is covered.
+- Background tasks (project loading, library-usage plans, decompiled stubs, index
+  priming, source downloads, etc.) use the originating client's language for user-visible
+  messages; per-body diagnostic caches include `Lang` in the cache key, so clients with
+  different locales do not receive diagnostics in another language. Inference-cache
+  diagnostic arguments and reasons (e.g., argument mismatch, cannot infer variable type,
+  invalid method reference) are stored in both Chinese and English when computed, and the
+  final diagnostics pick the current client's language, so background inference on
+  rayon/task-pool threads is independent of the thread's current language.
+- macOS comparison requested by the maintainers (2026-12-23, same release build `47c7f6d`,
+  binary SHA-256 `d99fd56d62898a451923a13322ba96b0c00c0ce60322747bb9b363aac3d081f5`):
+  macOS 13.6 x86_64 (iMacPro1,1, AMD Ryzen 9 3950X 16-core / 32 GB; default OpenJDK 23.0.2,
+  with 8/11/17/18/21 also installed and no JDK 25. The Linux reviewer data used JDK 25, so
+  platform and JDK differ). The workload was the eight projects open at the time:
+  promotion-engine, vega, voucher-engine, marketing-calculate-engine, marketing-dal,
+  coupon-engine, excel-springboot-starter, and ic-unexadmin; all had previously been
+  loaded by OpenIDEA's bundled stock java-analyzer (0.3.32), so disk and dependency caches
+  were warm. Two runs per mode, with a fixed project order: `per_process` and `--shared`
+  started the next window only after the previous one was idle, while `single_all` passed
+  all eight roots in one `initialize`. Each project opened the five largest `.java` files
+  under `src/main/java` (40 total) and requested diagnostics with `textDocument/diagnostic`
+  one by one. Idle means `java-analyzer/load` and `java-analyzer/index` both finished and
+  no messages arrived for 2 seconds; available means `workspace/symbol` first returned a
+  symbol under that root. Each mode sums all java-analyzer processes it started (the stock
+  analyzer bundled with OpenIDEA ran throughout the test but belonged to no test mode and
+  was excluded). macOS has no PSS, so both `footprint -f bytes`'s `phys_footprint` (closer
+  to Activity Monitor's "Memory" column) and `ps` RSS were recorded, summed by process
+  (shared pages are double-counted across processes, not deduplicated). Units are MiB:
 
-  | 方式 | footprint 空闲 | footprint 诊断后 | RSS 空闲 | RSS 诊断后 |
+  | Mode | footprint idle | footprint after diagnostics | RSS idle | RSS after diagnostics |
   |---|---:|---:|---:|---:|
-  | 每个项目一个进程 | 1464.19 / 1460.32 | 1912.62 / 1914.09 | 2581.61 / 2603.84 | 2710.09 / 2728.12 |
+  | One process per project | 1464.19 / 1460.32 | 1912.62 / 1914.09 | 2581.61 / 2603.84 | 2710.09 / 2728.12 |
   | `--shared` | 459.57 / 490.61 | 1039.20 / 1051.48 | 1073.74 / 1054.50 | 1134.98 / 1116.55 |
-  | 一个进程给全部根 | 431.82 / 445.94 | 758.76 / 761.49 | 670.93 / 675.37 | 791.69 / 796.09 |
+  | One process for all roots | 431.82 / 445.94 | 758.76 / 761.49 | 670.93 / 675.37 | 791.69 / 796.09 |
 
-  两轮均值（空闲 / 诊断后）：footprint 依次为 1462.26 / 1913.36、475.09 / 1045.34、
-  438.88 / 760.12；RSS 依次为 2592.73 / 2719.11、1064.12 / 1125.76、673.15 / 793.89。
-  `--shared` 相对每项目一进程，按 footprint 少 67.5%（空闲）和 45.4%（诊断后），按
-  RSS 少 59.0% 和 58.6%；相对一次给全部根，空闲高 8.2%（footprint）/ 58.1%（RSS），
-  诊断后高 37.5% / 41.8%。`--shared` 进程组为 1 个 daemon + 8 个代理：空闲时 daemon
-  footprint 448.56 / 479.61 MB，8 个代理合计 11.00 / 10.99 MB，代理 RSS 合计约
-  20 MB。整轮总耗时：每项目一进程 56.30 / 51.03 秒，`--shared` 83.47 / 84.10 秒，
-  一次给全部根 24.18 / 22.18 秒。
-- 后加入窗口从启动到可服务（`workspace/symbol` 返回该根符号）的时间：`--shared`
-  1.67–6.51 秒（14 个窗口样本）；同样顺序下 `per_process` 为 0.86–2.56 秒；
-  `single_all` 从启动到可服务为 5.91 / 7.13 秒（同时给出全部根）。
-- 诊断一致性：40 个文件中 38 个的规范化诊断在三种方式下完全一致；`voucher-engine`
-  的 `VoucherOperationServiceImpl.java`（`per_process` 37 条，`--shared` 与
-  `single_all` 38 条）和 `VoucherOperationReposotory.java`（70 条 vs 85 条）在共享
-  根模式下多出未解析 import/方法。原因是“已知限制”里的 `link_modules_by_coordinates`
-  忽略版本并跨根链接：`voucher-engine` 依赖的 `com.baozun.marketing:voucher-dal-sdk`
-  被链到工作区 `marketing-dal` 源码，而该源码缺少对应 DTO/方法；`--shared` 与
-  `single_all` 完全一致，同一方式两轮也一致。本次未改动该链接逻辑。
-- 这组数据不能与早先 4 个本地工程的 RSS-only 观测直接混用：项目集、规模、构建和
-  指标均不同。Linux 评审数据（`d34bfa9`、JDK 25、4 个和 7 个小型开源工程）中
-  `--shared` 相对每项目一进程的 RSS 只省约 8%–12%，相对一次给全部根仍高约 44%–59%；
-  这里的结构相同：`--shared` 相对每项目一进程的 RSS 省 59%，相对一次给全部根在
-  诊断后高 37.5%（footprint）/ 41.8%（RSS），即 `--shared` 比每窗口独立进程明显省，
-  但离一次给全部根的下限仍有距离。逐步加入根时反复整体重载带来的分配峰值与
-  allocator 保留页仍是主要差距来源（与 audichuang 在 #691 的结论一致），没有通过
-  “只导入新增根”进一步缩小。
+  Two-run means (idle / after diagnostics): footprint 1462.26 / 1913.36, 475.09 / 1045.34
+  and 438.88 / 760.12; RSS 2592.73 / 2719.11, 1064.12 / 1125.76 and 673.15 / 793.89.
+  Compared with one process per project, `--shared` uses 67.5% less footprint and 59.0%
+  less RSS at idle, and 45.4% / 58.6% less after diagnostics. Compared with one process
+  for all roots, it is 8.2% (footprint) / 58.1% (RSS) higher at idle, and 37.5% / 41.8%
+  higher after diagnostics. The `--shared` process group is one daemon plus eight proxies:
+  at idle the daemon footprint is 448.56 / 479.61 MB, the eight proxies total
+  11.00 / 10.99 MB, and proxy RSS totals about 20 MB. Total wall time per round: one
+  process per project 56.30 / 51.03 s, `--shared` 83.47 / 84.10 s, one process for all
+  roots 24.18 / 22.18 s.
+- Time for a later window from launch to available (`workspace/symbol` returning a symbol
+  for its root): `--shared` 1.67–6.51 s (14 window samples); under the same order
+  `per_process` took 0.86–2.56 s; `single_all`, with all roots given at once, took
+  5.91 / 7.13 s from launch to available.
+- Diagnostic consistency: for 38 of 40 files, normalized diagnostics matched exactly
+  across the three modes. In `voucher-engine`, `VoucherOperationServiceImpl.java`
+  (`per_process` 37, `--shared` and `single_all` 38) and `VoucherOperationReposotory.java`
+  (70 vs 85) had extra unresolved imports/methods in shared-root modes. The cause is the
+  known limitation that `link_modules_by_coordinates` ignores versions and links across
+  roots: `voucher-engine` depends on `com.baozun.marketing:voucher-dal-sdk`, which was
+  linked to the workspace `marketing-dal` source that lacks the corresponding DTOs and
+  methods; `--shared` matched `single_all` exactly, and both runs of a mode matched. The
+  linking logic was not changed.
+- These numbers cannot be mixed directly with the earlier RSS-only observations on four
+  local projects: project sets, sizes, builds, and metrics differ. In the Linux reviewer
+  data (`d34bfa9`, JDK 25, four and seven small open-source projects), `--shared` saved
+  only about 8%–12% RSS compared with one process per project and was still about 44%–59%
+  higher than one process for all roots; the shape here is the same: `--shared` saves 59%
+  RSS compared with per-project processes and is still 37.5% (footprint) / 41.8% (RSS)
+  higher than all-roots after diagnostics—clearly lower than separate processes per
+  window, but still short of the all-roots lower bound. Repeated full reloads as roots
+  join incrementally, with allocation peaks and allocator-retained pages, remain the main
+  source of the gap (matching audichuang's conclusion in #691); importing only the newly
+  added root was not attempted.
 
-## 已知限制
-- 仅 Unix/macOS（依赖 Unix socket、`flock`、`setsid`/`fork`）；Windows 上仅回退
-  普通 stdio 并打日志，未实现原生传输。
-- 工程模型（`ProjectGraph`）只维护一份合并结果：不同窗口 `jdkHome` 不同时无法
-  同时按各自 JDK 索引同一份多根工程，实际以引擎窗口配置为准；其他客户端无关的
-  工程模型选项（如各窗口不同的 JDK）不能同时生效。新引擎选项不同时会触发工程重载。
-- 空闲保留期默认 30 秒内 daemon 仍占用已加载工程的内存（可用
-  `JAVA_ANALYZER_IDLE_TIMEOUT_MS` 调整）。
-- daemon 按用户共享（不是按项目隔离）：同一用户下不同项目/工作区的 `--shared` 窗口
-  会连到同一个 daemon 的私有 socket（测试可用 `JAVA_ANALYZER_SOCKET` 隔离）。
-- 共享 VFS 中，窗口在线期间的未保存编辑对其他窗口可见，并会参与其他窗口的分析与
-  rename/diagnostics 计算；没有按窗口隔离未保存文本。窗口断开后残留的 overlay 已由
-  `open_by` 所有权清理修掉，但“窗口还活着、共享未保存文本”这一语义仍是现有架构限制。
-- `link_modules_by_coordinates` 只按 `group:artifact` 链接工作区模块，忽略版本、客户端
-  与窗口归属。两个窗口各自打开相同坐标但不同版本的模块，或一个窗口依赖某版本的库而
-  另一个窗口打开了同坐标的另一个版本源码时，前者可能被错误地接到后者的源码上；这会
-  **对正常代码报“找不到方法/类型”等假错误**，也可能让补全/跳转指向错误版本。macOS
-  8 工程实测中 `voucher-engine` 2 个文件多出的诊断即由此产生（见上文“诊断一致性”）。
-  本 PR 未改动该链接逻辑；如果要避免假错误，需要按客户端/窗口隔离链接或至少校验版本
-  （涉及导入器、`ProjectGraph`/`ModuleData` 与链接层）。
+## Known limitations
+- Unix/macOS only (depends on Unix sockets, `flock`, and `setsid`/`fork`); on Windows it
+  only falls back to plain stdio with a log message, with no native transport yet.
+- The project model (`ProjectGraph`) maintains one merged result: when windows have
+  different `jdkHome` values, the same multi-root project cannot be indexed separately
+  with each JDK, and the engine window's configuration wins. Project-model options that
+  cannot be isolated per client (such as different JDKs) do not take effect per window.
+  Choosing a new engine with different options triggers a project reload.
+- During the default 30-second idle period, the daemon still holds memory for loaded
+  projects (adjust with `JAVA_ANALYZER_IDLE_TIMEOUT_MS`).
+- The daemon is shared per user, not isolated per project: `--shared` windows for
+  different projects/workspaces under the same user connect to the same daemon's private
+  socket (use `JAVA_ANALYZER_SOCKET` in tests to isolate instances).
+- In the shared VFS, unsaved edits from live windows are visible to other windows and
+  participate in their analysis and rename/diagnostics computations; unsaved text is not
+  isolated per window. Leftover overlays after a window disconnects are fixed by `open_by`
+  ownership cleanup, but sharing unsaved text between live windows remains an
+  architectural limitation.
+- `link_modules_by_coordinates` links workspace modules only by `group:artifact`, ignoring
+  versions, clients, and window ownership. If two windows open modules with the same
+  coordinates but different versions, or one window depends on a library version while
+  another opens the source of a different version with the same coordinates, the former
+  can be linked to the wrong source. This **reports false "cannot find method/type" errors
+  in valid code** and can make completion or navigation point to the wrong version. In the
+  macOS eight-project run, the two extra-diagnostic files in `voucher-engine` came from
+  this (see "Diagnostic consistency" above). This PR does not change the linking logic;
+  avoiding false errors would require per-client/window linking or at least version
+  validation (involving the importer, `ProjectGraph`/`ModuleData`, and the linking layer).
 
-## 验证
-- `cargo test -p java-analyzer --bin java-analyzer`：175 passed（合并上游 `01e283f` 后；
-  其中 173 项来自本分支，含上游新增的 `closing_a_file_falls_back_to_its_current_disk_contents`）。
-  覆盖：
-  - 两个客户端共用一个 daemon、共享工作区，响应路由回对应客户端；
-  - 一个客户端 `shutdown`/`exit` 不影响其他窗口、单客户端 shutdown 拒绝后续请求；
-  - 最后一个客户端断开后等待空闲超时才退出、空闲期内重连复用/切换根；
-  - 每个窗口独立的 `initializationOptions`（codeLens 命令不同）、capabilities
-    （snippet 能力不同）和 locale（诊断消息语言互不污染）；
-  - 引擎窗口断开后新引擎按自己的编码重载、新引擎改配置触发重载；
-  - 非引擎窗口改配置不污染引擎配置（stdio+shared 与独立 daemon 模式）；
-  - `didChangeWorkspaceFolders` 按根卸载/共享根保留、最后一个窗口关闭卸载其文件；
-  - 非引擎客户端断开移除根后的重载使用引擎配置、未初始化窗口不阻塞引擎交接；
-  - thread-local 语言与按语言分键的诊断缓存回归；
-  - 类型推断诊断的中英文参数/原因随推理缓存保存，同一数据库在不同语言下分别产出
-    对应语言的诊断文案；
-  - 后台（rayon/任务线程池）生成反编译桩沿用请求客户端语言、同一数据库切换语言时
-    按体诊断分别产出中英文文案；
-  - 一个窗口关闭/断开/退出（包括未发送 `didClose` 或未保存编辑）后，另一个窗口的
-    rename 仍按磁盘文本计算，不会使用离开窗口的未保存文本；同一文件被多窗口打开时
-    前一个窗口的 `didClose` 不会清掉后一个窗口的未保存编辑；
-  - 原有单客户端 stdio 模式回归。
-- `cargo test -p java-analyzer --test detached_daemon`：1 passed（Unix 真实进程）。
-  覆盖：第一个 `--shared` 窗口拉起独立 `--daemon`、daemon 脱离窗口进程组、对窗口
-  进程组发 `SIGKILL` 后 daemon 仍存活并服务新窗口、最后一个客户端断开后空闲超时
-  退出并删除 socket。
-- `cargo test -p base-db`（7 passed）与 `cargo test -p ide-diagnostics`
-  （469 passed）；`cargo test -p java-analyzer --test per_root_jdk`（20 passed）、
-  `cargo test -p java-analyzer --test detached_daemon`（1 passed）、
-  `cargo test -p java-analyzer --test transport_security`（3 passed）；
-  `cargo check --workspace --all-targets` 通过；`cargo test --workspace` 全量通过。
-  最后所有者释放文件 overlay 前会同步磁盘上的当前内容，因此新文件关闭编辑器后
-  仍留在工程内（保留上游 #851 的 `closing_a_file_falls_back_to_its_current_disk_contents`）。
+## Validation
+- `cargo test -p java-analyzer --bin java-analyzer`: 175 passed (after merging upstream
+  `01e283f`; 173 come from this branch, including upstream's
+  `closing_a_file_falls_back_to_its_current_disk_contents`). Coverage:
+  - two clients share one daemon and workspace, with responses routed to the right
+    client;
+  - one client's `shutdown`/`exit` does not affect other windows; a single-client
+    shutdown rejects later requests;
+  - after the last client disconnects the daemon waits for the idle timeout; reconnecting
+    within the idle period reuses or switches roots;
+  - per-window `initializationOptions` (different codeLens commands), capabilities
+    (different snippet support), and locale (diagnostic message languages do not
+    contaminate each other);
+  - when the engine window disconnects, the new engine reloads with its own encoding;
+    configuration changes in the new engine trigger a reload;
+  - configuration changes in a non-engine window do not contaminate the engine
+    configuration (both stdio+shared and standalone daemon modes);
+  - `didChangeWorkspaceFolders` unloads per root while keeping shared roots; closing the
+    last window unloads its files;
+  - when a non-engine client disconnects and removes its root, the reload uses the engine
+    configuration; an uninitialized window does not block engine handoff;
+  - regressions for thread-local language and language-keyed diagnostic caches;
+  - Chinese and English inference-cache diagnostic arguments/reasons are retained, and the
+    same database produces the corresponding language's diagnostic messages;
+  - background (rayon/task pool) decompiled-stub generation uses the requesting client's
+    language; per-body diagnostics after a language switch on the same database produce
+    Chinese and English messages accordingly;
+  - after one window closes/disconnects/exits (including without `didClose` or with unsaved
+    edits), another window's rename still uses disk text and not the departed window's
+    unsaved text; when multiple windows have the same file open, the earlier window's
+    `didClose` does not clear the later window's unsaved edits;
+  - regressions for the original single-client stdio mode.
+- `cargo test -p java-analyzer --test detached_daemon`: 1 passed (real Unix processes).
+  Covers: the first `--shared` window starts a standalone `--daemon`; the daemon leaves
+  the window's process group; after `SIGKILL` to the window's process group the daemon
+  stays alive and serves a new window; after the last client disconnects it exits on the
+  idle timeout and removes the socket.
+- `cargo test -p base-db` (7 passed) and `cargo test -p ide-diagnostics` (469 passed);
+  `cargo test -p java-analyzer --test per_root_jdk` (20 passed),
+  `cargo test -p java-analyzer --test detached_daemon` (1 passed),
+  `cargo test -p java-analyzer --test transport_security` (3 passed);
+  `cargo check --workspace --all-targets` passes; `cargo test --workspace` passes.
+  Before releasing a file overlay for the last owner, the current on-disk contents are
+  synchronized, so a new file remains in the project after the editor closes it (this
+  preserves upstream #851's `closing_a_file_falls_back_to_its_current_disk_contents`).
 
-## 回滚
-去掉窗口启动参数中的 `--shared` 即回到每窗口独立 stdio 进程模式；升级安装时按部署
-流程恢复原有的 `java-analyzer` 二进制。无运行 daemon 时可能残留默认私有目录中的
-`daemon.sock` / `daemon.lock`（`$XDG_RUNTIME_DIR/java-analyzer/` 或用户缓存目录下的
-`java-analyzer/`），可手动删除；不是 `/tmp` 下的固定路径。
+## Rollback
+Removing `--shared` from the window launch arguments restores the per-window stdio
+process model. For an upgraded installation, restore the original `java-analyzer` binary
+according to the deployment flow. When no daemon is running, a stale `daemon.sock` /
+`daemon.lock` may remain in the default private directory (`$XDG_RUNTIME_DIR/java-analyzer/`
+or the `java-analyzer/` directory under the user cache directory) and can be removed
+manually; it is not a fixed path under `/tmp`.
