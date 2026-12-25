@@ -44,6 +44,20 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # macOS：不区分大小写的文件系统、缓存目录的位置、共享 daemon 的进程行为和 Linux 不同
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+
   # 端到端：对真实 JDK 的源码做语料解析，并跑一遍 analysis-stats
   jdk:
     runs-on: ubuntu-latest
