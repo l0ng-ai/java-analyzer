@@ -1448,10 +1448,13 @@ impl Session {
     /// 没有指定线程时用的线程：`main`，没有就取第一个。
     fn default_thread(&mut self, vm: &Vm) -> anyhow::Result<u64> {
         let threads = vm.all_threads()?;
+        let names = vm.thread_names(&threads);
         let main = threads
             .iter()
             .copied()
-            .find(|&t| vm.thread_name(t).is_ok_and(|name| name == "main"));
+            .zip(names)
+            .find(|(_, name)| name.as_ref().is_ok_and(|name| name == "main"))
+            .map(|(thread, _)| thread);
         main.or_else(|| threads.first().copied())
             .context(trs!("目标 JVM 里没有线程", "The target JVM has no threads"))
     }
@@ -1460,10 +1463,12 @@ impl Session {
         let Some(vm) = self.vm.clone() else {
             return Ok(json!({ "threads": [] }));
         };
+        let all = vm.all_threads()?;
+        let names = vm.thread_names(&all);
         let mut threads = Vec::new();
-        for thread in vm.all_threads()? {
+        for (thread, name) in all.into_iter().zip(names) {
             // 线程可能刚好结束了
-            let Ok(name) = vm.thread_name(thread) else {
+            let Ok(name) = name else {
                 continue;
             };
             let id = self.threads.dap(thread);
@@ -1500,6 +1505,8 @@ impl Session {
             .filter(|&l| l > 0)
             .map_or(total, |l| l as usize);
         let column = if self.columns_start_at1 { 1 } else { 0 };
+        let locations: Vec<Location> = frames.iter().map(|(_, location)| *location).collect();
+        vm.prefetch_frames(&locations);
         let can_pop = self.can_pop_frames().unwrap_or(false);
         let native: Vec<bool> = frames
             .iter()

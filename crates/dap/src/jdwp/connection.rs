@@ -116,7 +116,32 @@ impl Connection {
         data: Vec<u8>,
         timeout: Duration,
     ) -> anyhow::Result<Vec<u8>> {
-        let PendingReply { id, rx } = self.send_command(set, cmd, data)?;
+        let pending = self.send_command(set, cmd, data)?;
+        self.wait(pending, set, cmd, timeout)
+    }
+
+    /// 把同一批命令一次发完再依次等回复：整批只花大约一次往返，连远程 JVM 时差别很大。
+    /// 每个命令各有自己的结果，顺序和 `commands` 一致。
+    pub fn request_all(
+        &self,
+        commands: impl IntoIterator<Item = ((u8, u8), Vec<u8>)>,
+    ) -> Vec<anyhow::Result<Vec<u8>>> {
+        let sent: Vec<_> = commands
+            .into_iter()
+            .map(|((set, cmd), data)| (set, cmd, self.send_command(set, cmd, data)))
+            .collect();
+        sent.into_iter()
+            .map(|(set, cmd, pending)| self.wait(pending?, set, cmd, self.timeout))
+            .collect()
+    }
+
+    fn wait(
+        &self,
+        PendingReply { id, rx }: PendingReply,
+        set: u8,
+        cmd: u8,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
         match rx.recv_timeout(timeout) {
             Ok(reply) => reply_result(reply),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -212,4 +237,44 @@ fn read_loop(
     // 丢掉所有等待者：它们会立刻收到“连接已断开”
     pending.lock().unwrap().clear();
     let _ = events.send(JdwpEvent::Closed);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// 假的 JVM 收齐三个命令才开始回复，还倒着回：逐个往返的实现会等到超时。
+    #[test]
+    fn a_batch_is_sent_before_any_reply_arrives() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let jvm = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut hello = [0u8; HANDSHAKE.len()];
+            peer.read_exact(&mut hello).unwrap();
+            peer.write_all(HANDSHAKE).unwrap();
+            let mut commands = Vec::new();
+            while commands.len() < 3 {
+                match Packet::read_from(&mut peer).unwrap() {
+                    Some(Packet::Command { id, data, .. }) => commands.push((id, data)),
+                    _ => panic!("expected a command"),
+                }
+            }
+            for (id, data) in commands.into_iter().rev() {
+                let error = if data == [2] { 10 } else { 0 };
+                let reply = Packet::Reply { id, error, data };
+                peer.write_all(&reply.encode()).unwrap();
+            }
+            peer
+        });
+        let (events, _events) = crossbeam_channel::unbounded();
+        let conn = Connection::handshake(stream, events, Duration::from_secs(10)).unwrap();
+        let replies = conn.request_all([1, 2, 3].map(|n| ((11, 1), vec![n])));
+        let _peer = jvm.join().unwrap();
+        assert_eq!(replies[0].as_deref().unwrap(), [1]);
+        assert!(super::super::is_error(replies[1].as_ref().unwrap_err(), 10));
+        assert_eq!(replies[2].as_deref().unwrap(), [3]);
+    }
 }

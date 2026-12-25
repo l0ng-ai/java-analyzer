@@ -1,6 +1,11 @@
 //! 常用 JDWP 命令的类型化封装，以及类、方法、行号表等只读信息的缓存。
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 use base_db::tr;
 
@@ -607,11 +612,18 @@ impl Vm {
     // 线程和栈帧
     // ---------------------------------------------------------------
 
-    pub fn thread_name(&self, thread: u64) -> anyhow::Result<String> {
-        let mut w = self.writer();
-        w.object(thread);
-        let data = self.send(cmd::TR_NAME, w.finish())?;
-        Reader::new(&data, self.sizes).string()
+    /// 每个线程的名字，顺序和 `threads` 一致；请求一起发出，线程再多也只等大约一次往返。
+    pub fn thread_names(&self, threads: &[u64]) -> Vec<anyhow::Result<String>> {
+        let requests = threads.iter().map(|&thread| {
+            let mut w = self.writer();
+            w.object(thread);
+            (cmd::TR_NAME, w.finish())
+        });
+        self.conn
+            .request_all(requests)
+            .into_iter()
+            .map(|data| Reader::new(&data?, self.sizes).string())
+            .collect()
     }
 
     pub fn thread_suspend(&self, thread: u64) -> anyhow::Result<()> {
@@ -731,6 +743,76 @@ impl Vm {
     // 类型信息（带缓存）
     // ---------------------------------------------------------------
 
+    /// 一次取齐显示这些栈帧要用的、还没缓存的类型信息（签名、源文件名、方法表、行号表）。
+    /// 查询失败的不记，用到时再单独查询并报告原因。
+    pub fn prefetch_frames(&self, locations: &[Location]) {
+        enum Want {
+            Signature(u64),
+            SourceFile(u64),
+            Methods(u64),
+            LineTable(MethodKey),
+        }
+        let mut wants = Vec::new();
+        {
+            let classes = self.classes.borrow();
+            let line_tables = self.line_tables.borrow();
+            let mut seen_classes = HashSet::new();
+            let mut seen_methods = HashSet::new();
+            for location in locations {
+                let class = location.class;
+                if seen_classes.insert(class) {
+                    let info = classes.get(&class);
+                    if info.is_none_or(|c| c.signature.is_none()) {
+                        wants.push(Want::Signature(class));
+                    }
+                    if info.is_none_or(|c| c.source_file.is_none()) {
+                        wants.push(Want::SourceFile(class));
+                    }
+                    if info.is_none_or(|c| c.methods.is_none()) {
+                        wants.push(Want::Methods(class));
+                    }
+                }
+                let method = (class, location.method);
+                if seen_methods.insert(method) && !line_tables.contains_key(&method) {
+                    wants.push(Want::LineTable(method));
+                }
+            }
+        }
+        let requests = wants.iter().map(|want| {
+            let mut w = self.writer();
+            let command = match *want {
+                Want::Signature(class) => {
+                    w.ref_type(class);
+                    cmd::RT_SIGNATURE
+                }
+                Want::SourceFile(class) => {
+                    w.ref_type(class);
+                    cmd::RT_SOURCE_FILE
+                }
+                Want::Methods(class) => {
+                    w.ref_type(class);
+                    cmd::RT_METHODS
+                }
+                Want::LineTable((class, method)) => {
+                    w.ref_type(class).method(method);
+                    cmd::M_LINE_TABLE
+                }
+            };
+            (command, w.finish())
+        });
+        let replies = self.conn.request_all(requests);
+        for (want, reply) in wants.iter().zip(replies) {
+            let _ = match *want {
+                Want::Signature(class) => self.store_signature(class, reply).map(drop),
+                Want::SourceFile(class) => self.store_source_file(class, reply).map(drop),
+                Want::Methods(class) => self.store_methods(class, reply).map(drop),
+                Want::LineTable((class, method)) => {
+                    self.store_line_table(class, method, reply, false).map(drop)
+                }
+            };
+        }
+    }
+
     pub fn class_signature(&self, class: u64) -> anyhow::Result<String> {
         if let Some(sig) = self
             .classes
@@ -742,8 +824,15 @@ impl Vm {
         }
         let mut w = self.writer();
         w.ref_type(class);
-        let data = self.send(cmd::RT_SIGNATURE, w.finish())?;
-        let sig = Reader::new(&data, self.sizes).string()?;
+        self.store_signature(class, self.send(cmd::RT_SIGNATURE, w.finish()))
+    }
+
+    fn store_signature(
+        &self,
+        class: u64,
+        reply: anyhow::Result<Vec<u8>>,
+    ) -> anyhow::Result<String> {
+        let sig = Reader::new(&reply?, self.sizes).string()?;
         self.remember_signature(class, &sig);
         Ok(sig)
     }
@@ -774,7 +863,15 @@ impl Vm {
         }
         let mut w = self.writer();
         w.ref_type(class);
-        let file = match self.send(cmd::RT_SOURCE_FILE, w.finish()) {
+        self.store_source_file(class, self.send(cmd::RT_SOURCE_FILE, w.finish()))
+    }
+
+    fn store_source_file(
+        &self,
+        class: u64,
+        reply: anyhow::Result<Vec<u8>>,
+    ) -> anyhow::Result<Option<String>> {
+        let file = match reply {
             Ok(data) => Some(Reader::new(&data, self.sizes).string()?),
             Err(err) if super::is_error(&err, error_code::ABSENT_INFORMATION) => None,
             Err(err) => return Err(err),
@@ -798,7 +895,15 @@ impl Vm {
         }
         let mut w = self.writer();
         w.ref_type(class);
-        let data = self.send(cmd::RT_METHODS, w.finish())?;
+        self.store_methods(class, self.send(cmd::RT_METHODS, w.finish()))
+    }
+
+    fn store_methods(
+        &self,
+        class: u64,
+        reply: anyhow::Result<Vec<u8>>,
+    ) -> anyhow::Result<Rc<Vec<MethodInfo>>> {
+        let data = reply?;
         let mut r = Reader::new(&data, self.sizes);
         let n = r.count()?;
         let mut methods = Vec::with_capacity(n);
@@ -1093,7 +1198,18 @@ impl Vm {
         }
         let mut w = self.writer();
         w.ref_type(class).method(method);
-        let table = match self.send(cmd::M_LINE_TABLE, w.finish()) {
+        let reply = self.send(cmd::M_LINE_TABLE, w.finish());
+        self.store_line_table(class, method, reply, empty_on_error)
+    }
+
+    fn store_line_table(
+        &self,
+        class: u64,
+        method: u64,
+        reply: anyhow::Result<Vec<u8>>,
+        empty_on_error: bool,
+    ) -> anyhow::Result<Rc<LineTable>> {
+        let table = match reply {
             Ok(data) => {
                 let mut r = Reader::new(&data, self.sizes);
                 let _start = r.u64()?;
