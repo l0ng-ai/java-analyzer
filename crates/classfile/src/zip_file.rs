@@ -6,7 +6,8 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    hash::{Hash, Hasher},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -14,6 +15,8 @@ use std::{
     },
     time::SystemTime,
 };
+
+use rustc_hash::FxHasher;
 
 /// 判断包是否被替换的依据。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,8 @@ pub(crate) struct Reopening {
     path: Arc<Path>,
     handle: Arc<Mutex<Option<File>>>,
     pos: u64,
+    /// 从这个位置起读到的是这些字节，不是文件的内容（见 [`Positions::archive`]）
+    tail: Option<(u64, Vec<u8>)>,
 }
 
 impl Reopening {
@@ -52,9 +57,19 @@ impl Reopening {
 impl Read for Reopening {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let pos = self.pos;
+        let mut limit = buf.len();
+        if let Some((start, tail)) = &self.tail {
+            if pos >= *start {
+                let from = (pos - start).min(tail.len() as u64) as usize;
+                let n = (&tail[from..]).read(buf)?;
+                self.pos += n as u64;
+                return Ok(n);
+            }
+            limit = limit.min((start - pos).try_into().unwrap_or(usize::MAX));
+        }
         let n = self.file(|file| {
             file.seek(SeekFrom::Start(pos))?;
-            file.read(buf)
+            file.read(&mut buf[..limit])
         })?;
         self.pos += n as u64;
         Ok(n)
@@ -66,10 +81,11 @@ impl Seek for Reopening {
         let target = match to {
             SeekFrom::Start(n) => Some(n),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
-            SeekFrom::End(d) => self
-                .file(|file| file.metadata())?
-                .len()
-                .checked_add_signed(d),
+            SeekFrom::End(d) => match &self.tail {
+                Some((start, tail)) => start + tail.len() as u64,
+                None => self.file(|file| file.metadata())?.len(),
+            }
+            .checked_add_signed(d),
         };
         self.pos = target
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
@@ -87,6 +103,124 @@ struct Loaded {
 const MAX_ENTRIES: usize = 64 * 1024;
 const MAX_ARCHIVES: usize = 128;
 
+/// 目录记录的固定部分的长度，后面是名字、扩展字段和注释。
+const HEADER: usize = 46;
+
+/// 读一条目录记录的固定部分；返回名字的长度和它后面两个字段的总长度。不是目录记录时返回 `None`。
+fn read_header(reader: &mut impl Read, header: &mut [u8; HEADER]) -> Option<(usize, usize)> {
+    reader.read_exact(header).ok()?;
+    let len = |at: usize| usize::from(u16::from_le_bytes([header[at], header[at + 1]]));
+    header
+        .starts_with(b"PK\x01\x02")
+        .then(|| (len(28), len(30) + len(32)))
+}
+
+fn name_tag(name: &str) -> u16 {
+    let mut hasher = FxHasher::default();
+    name.hash(&mut hasher);
+    hasher.finish() as u16
+}
+
+/// 条目数超过 [`MAX_ENTRIES`] 的包不保留目录（AWS SDK 的 `bundle` 有 40 万条，解析后约 240 MB），
+/// 每条只留两个字节的名字哈希，每 [`GROUP`] 条留一个位置。读条目时按哈希找到候选，再从文件里取那条目录记录。
+struct Positions {
+    /// 目录在文件里的位置
+    start: u64,
+    /// 目录结尾记录里写的目录位置；包前面有多余的字节时比 `start` 小
+    recorded_start: u32,
+    /// 各条目录记录的名字哈希，按目录里的顺序
+    tags: Vec<u16>,
+    /// 每组第一条记录相对 `start` 的位置
+    groups: Vec<u32>,
+}
+
+const GROUP: usize = 16;
+
+impl Positions {
+    /// `zip` 是刚解析出的完整目录。各条记录的原始名字和它的条目不是依次一一对应（有重名、名字要转码、
+    /// 末尾有没计入总数的记录）时返回 `None`。
+    fn new(zip: &zip::ZipArchive<Reopening>, reader: Reopening) -> Option<Positions> {
+        let start = zip.central_directory_start();
+        let recorded_start = u32::try_from(start - zip.offset()).ok()?;
+        let mut reader = BufReader::new(reader);
+        reader.seek(SeekFrom::Start(start)).ok()?;
+        let mut tags = Vec::with_capacity(zip.len());
+        let mut groups = Vec::with_capacity(zip.len().div_ceil(GROUP));
+        let (mut header, mut name, mut at) = ([0; HEADER], Vec::new(), 0u32);
+        for index in 0..zip.len() {
+            let (name_len, rest) = read_header(&mut reader, &mut header)?;
+            name.resize(name_len, 0);
+            reader.read_exact(&mut name).ok()?;
+            let name = std::str::from_utf8(&name).ok()?;
+            if zip.index_for_name(name) != Some(index) {
+                return None;
+            }
+            if index % GROUP == 0 {
+                groups.push(at);
+            }
+            tags.push(name_tag(name));
+            reader.seek_relative(rest as i64).ok()?;
+            at = at.checked_add((HEADER + name_len + rest) as u32)?;
+        }
+        if read_header(&mut reader, &mut header).is_some() {
+            return None;
+        }
+        Some(Positions {
+            start,
+            recorded_start,
+            tags,
+            groups,
+        })
+    }
+
+    /// 第 `index` 条目录记录，名字不是 `name` 时返回 `None`。
+    fn record(&self, index: usize, name: &str, reader: Reopening) -> Option<Vec<u8>> {
+        let mut reader = BufReader::with_capacity(4096, reader);
+        let at = self.start + u64::from(self.groups[index / GROUP]);
+        reader.seek(SeekFrom::Start(at)).ok()?;
+        let mut header = [0; HEADER];
+        for _ in 0..index % GROUP {
+            let (name_len, rest) = read_header(&mut reader, &mut header)?;
+            reader.seek_relative((name_len + rest) as i64).ok()?;
+        }
+        let (name_len, rest) = read_header(&mut reader, &mut header)?;
+        let mut record = header.to_vec();
+        record.resize(HEADER + name_len + rest, 0);
+        reader.read_exact(&mut record[HEADER..]).ok()?;
+        (&record[HEADER..HEADER + name_len] == name.as_bytes()).then_some(record)
+    }
+
+    /// 只含 `name` 这一条的包：文件里目录之前的内容不变，目录换成这一条记录。
+    /// `reader` 每次给出一个从头读这个文件的 reader。
+    fn archive(
+        &self,
+        name: &str,
+        reader: impl Fn() -> Reopening,
+    ) -> Option<zip::ZipArchive<Reopening>> {
+        let tag = name_tag(name);
+        let mut tail = (0..self.tags.len())
+            .filter(|&index| self.tags[index] == tag)
+            .find_map(|index| self.record(index, name, reader()))?;
+        let len = tail.len() as u32;
+        // 目录结尾记录：磁盘号、条目数、目录的长度和位置，没有注释
+        tail.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+        tail.extend(len.to_le_bytes());
+        tail.extend(self.recorded_start.to_le_bytes());
+        tail.extend([0, 0]);
+        // 不让它自己找目录：包前面有多余的字节时，它会先找到最后一个条目里内嵌的包的目录
+        let config = zip::read::Config {
+            archive_offset: zip::read::ArchiveOffset::Known(
+                self.start - u64::from(self.recorded_start),
+            ),
+        };
+        let reader = Reopening {
+            tail: Some((self.start, tail)),
+            ..reader()
+        };
+        zip::ZipArchive::with_config(config, reader).ok()
+    }
+}
+
 #[derive(Default)]
 struct Directories {
     idle: hashlink::LinkedHashMap<usize, Loaded>,
@@ -102,9 +236,6 @@ impl Directories {
 
     fn put(&mut self, id: usize, loaded: Loaded) {
         let len = loaded.zip.len();
-        if len > MAX_ENTRIES {
-            return;
-        }
         while self.entries + len > MAX_ENTRIES || self.idle.len() >= MAX_ARCHIVES {
             let (_, old) = self.idle.pop_front().unwrap();
             self.entries -= old.zip.len();
@@ -116,11 +247,20 @@ impl Directories {
 
 static DIRECTORIES: LazyLock<Mutex<Directories>> = LazyLock::new(Default::default);
 
+/// 条目 `name` 的内容；没有这个条目或读不出时返回 `None`。
+pub(crate) fn read_entry(zip: &mut zip::ZipArchive<Reopening>, name: &str) -> Option<Vec<u8>> {
+    let mut file = zip.by_name(name).ok()?;
+    let mut bytes = Vec::with_capacity(file.size() as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 pub(crate) struct CachedZip {
     // 同一个路径可能有多个独立的源码索引，fresh 必须按实例判断。
     id: usize,
     path: Arc<Path>,
-    access: Mutex<()>,
+    /// 读取期间一直锁着；条目太多的包在这里留下条目的位置，得不出位置时留 `None`，不再重试
+    access: Mutex<Option<(Stamp, Option<Positions>)>>,
     handle: Arc<Mutex<Option<File>>>,
 }
 
@@ -139,7 +279,7 @@ impl CachedZip {
         CachedZip {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             path: path.into(),
-            access: Mutex::new(()),
+            access: Mutex::default(),
             handle: Arc::default(),
         }
     }
@@ -150,22 +290,47 @@ impl CachedZip {
         &self,
         f: impl FnOnce(&mut zip::ZipArchive<Reopening>, bool) -> T,
     ) -> Option<T> {
-        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
+        self.open(None, f)
+    }
+
+    /// 同 [`Self::with`]，但 `f` 只读条目 `name`：条目太多的包只给出这一条，没有它时返回 `None`。
+    pub(crate) fn with_entry<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&mut zip::ZipArchive<Reopening>, bool) -> T,
+    ) -> Option<T> {
+        self.open(Some(name), f)
+    }
+
+    fn reader(&self) -> Reopening {
+        Reopening {
+            path: self.path.clone(),
+            handle: self.handle.clone(),
+            pos: 0,
+            tail: None,
+        }
+    }
+
+    fn open<T>(
+        &self,
+        only: Option<&str>,
+        f: impl FnOnce(&mut zip::ZipArchive<Reopening>, bool) -> T,
+    ) -> Option<T> {
+        let mut positions = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let mut loaded = DIRECTORIES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(self.id);
         let result = (|| {
             let stamp = Stamp::of(&self.path)?;
+            positions.take_if(|(s, _)| *s != stamp);
+            if let (Some(name), Some((_, Some(positions)))) = (only, &*positions) {
+                return Some(f(&mut positions.archive(name, || self.reader())?, false));
+            }
             let fresh = loaded.as_ref().is_none_or(|l| l.stamp != stamp);
             if fresh {
                 loaded = None;
-                let reader = Reopening {
-                    path: self.path.clone(),
-                    handle: self.handle.clone(),
-                    pos: 0,
-                };
-                match zip::ZipArchive::new(reader) {
+                match zip::ZipArchive::new(self.reader()) {
                     Ok(zip) => loaded = Some(Loaded { stamp, zip }),
                     Err(err) => {
                         tracing::warn!("无法打开 {}: {err}", self.path.display());
@@ -175,6 +340,10 @@ impl CachedZip {
             }
             loaded.as_mut().map(|l| f(&mut l.zip, fresh))
         })();
+        let oversized = loaded.take_if(|l| l.zip.len() > MAX_ENTRIES);
+        if let (Some(l), Some(_), None) = (oversized, only, &*positions) {
+            *positions = Some((l.stamp, Positions::new(&l.zip, self.reader())));
+        }
         *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(loaded) = loaded {
             DIRECTORIES
@@ -193,22 +362,72 @@ mod tests {
     use super::*;
 
     fn write_jar(path: &Path, entries: &[(&str, &str)]) {
-        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        write_zip(path, entries, zip::CompressionMethod::Deflated);
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &str)], method: zip::CompressionMethod) {
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
         for (name, text) in entries {
-            zip.start_file(*name, zip::write::SimpleFileOptions::default())
-                .unwrap();
+            zip.start_file(*name, options).unwrap();
             zip.write_all(text.as_bytes()).unwrap();
         }
-        zip.finish().unwrap();
+        fs::write(path, zip.finish().unwrap().into_inner()).unwrap();
     }
 
     fn read(zip: &CachedZip, name: &str) -> Option<String> {
-        zip.with(|archive, _| {
-            let mut text = String::new();
-            archive.by_name(name).ok()?.read_to_string(&mut text).ok()?;
-            Some(text)
-        })
-        .flatten()
+        let bytes = zip.with_entry(name, |archive, _| read_entry(archive, name));
+        String::from_utf8(bytes.flatten()?).ok()
+    }
+
+    #[test]
+    fn a_jar_with_too_many_entries_keeps_positions_instead_of_its_directory() {
+        let dir = std::env::temp_dir().join(format!("ja-zip-large-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("bundle.jar");
+        let names: Vec<_> = (0..=MAX_ENTRIES).map(|i| format!("p/C{i}.class")).collect();
+        let mut entries: Vec<_> = names.iter().map(|name| (name.as_str(), "")).collect();
+        entries[7].1 = "old";
+        entries.push(("名字.class", "utf-8"));
+        entries.push(("m/q/Q.java", "source"));
+        // 包前面有多余的字节（可执行 jar 的启动脚本），最后一个条目是未压缩的内嵌包
+        entries.push(("lib/inner.jar", "PK\u{1}\u{2}"));
+        write_zip(&jar, &entries, zip::CompressionMethod::Stored);
+        let mut bytes = b"#!/bin/sh\nexec java -jar \"$0\"\n".to_vec();
+        bytes.extend(fs::read(&jar).unwrap());
+        fs::write(&jar, &bytes).unwrap();
+
+        let zip = CachedZip::new(jar.clone());
+        let fresh = |name| zip.with_entry(name, |_, fresh| fresh);
+        assert_eq!(fresh("p/C7.class"), Some(true));
+        assert_eq!(fresh("p/C7.class"), Some(false));
+        assert!(!DIRECTORIES.lock().unwrap().idle.contains_key(&zip.id));
+        assert_eq!(read(&zip, "p/C7.class").as_deref(), Some("old"));
+        assert_eq!(read(&zip, "p/C65536.class").as_deref(), Some(""));
+        assert_eq!(read(&zip, "名字.class").as_deref(), Some("utf-8"));
+        assert_eq!(read(&zip, "p/Missing.class"), None);
+        assert_eq!(zip.with(|archive, _| archive.len()), Some(MAX_ENTRIES + 4));
+        assert_eq!(fresh("p/C7.class"), Some(false));
+        assert!(zip.handle.lock().unwrap().is_none());
+        let source = |name| crate::read_source(&jar, name);
+        assert_eq!(source("m/q/Q.java").as_deref(), Some("source"));
+        assert_eq!(source("q/Q.java").as_deref(), Some("source"));
+
+        let download = dir.join("bundle.jar.tmp");
+        write_jar(&download, &[("p/C7.class", "small")]);
+        fs::rename(&download, &jar).unwrap();
+        assert_eq!(read(&zip, "p/C7.class").as_deref(), Some("small"));
+        assert_eq!(read(&zip, "p/C8.class"), None);
+        assert!(zip.access.lock().unwrap().is_none());
+        assert_eq!(source("q/Q.java"), None);
+
+        fs::write(&jar, &bytes).unwrap();
+        assert_eq!(read(&zip, "p/C8.class").as_deref(), Some(""));
+        assert_eq!(fresh("p/C7.class"), Some(false));
+
+        fs::remove_file(&jar).unwrap();
+        assert_eq!(read(&zip, "p/C7.class"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -226,6 +445,93 @@ mod tests {
         assert_eq!(archives[0].with(|_, fresh| fresh), Some(true));
         assert_eq!(read(&archives[0], "A.class").as_deref(), Some("data"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 目录里每个名字经 [`Positions`] 和经完整目录读到的一样；不能用 [`Positions`] 时返回 `false`。
+    fn same_through_positions(jar: &Path) -> bool {
+        let cached = CachedZip::new(jar.to_owned());
+        let mut zip = zip::ZipArchive::new(cached.reader()).unwrap();
+        let Some(positions) = Positions::new(&zip, cached.reader()) else {
+            return false;
+        };
+        let names: Vec<_> = zip.file_names().map(str::to_owned).collect();
+        for name in &names {
+            let mut one = positions.archive(name, || cached.reader()).unwrap();
+            assert_eq!(
+                read_entry(&mut one, name),
+                read_entry(&mut zip, name),
+                "{name}"
+            );
+        }
+        true
+    }
+
+    #[test]
+    fn positions_are_used_only_when_they_read_the_same_entries() {
+        let dir = std::env::temp_dir().join(format!("ja-zip-positions-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("lib.jar");
+        let names: Vec<_> = (0..2 * GROUP).map(|i| format!("a/A{i:02}.class")).collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), &name[3..]))
+            .collect();
+        write_jar(&jar, &entries);
+        assert!(same_through_positions(&jar));
+
+        let bytes = fs::read(&jar).unwrap();
+        // 最后一条和第一条重名：ZipArchive 取最后一条
+        let rename = |bytes: &[u8], from: &[u8], to: &[u8]| {
+            let mut bytes = bytes.to_vec();
+            for at in 0..bytes.len() - from.len() {
+                if bytes[at..].starts_with(from) {
+                    bytes[at..at + to.len()].copy_from_slice(to);
+                }
+            }
+            bytes
+        };
+        fs::write(&jar, rename(&bytes, b"a/A31.class", b"a/A00.class")).unwrap();
+        assert!(!same_through_positions(&jar));
+        // 没有标明是 UTF-8 的名字按 CP437 解码
+        fs::write(
+            &jar,
+            rename(&bytes, b"a/A31.class", "a/é1.class".as_bytes()),
+        )
+        .unwrap();
+        assert!(!same_through_positions(&jar));
+        // 比目录结尾记录里的条目数多一条
+        let end = bytes.len() - 22;
+        let mut short = bytes.clone();
+        for at in [end + 8, end + 10] {
+            short[at] -= 1;
+        }
+        fs::write(&jar, short).unwrap();
+        assert!(!same_through_positions(&jar));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_source_is_found_with_and_without_a_module_directory() {
+        let dir = std::env::temp_dir().join(format!("ja-zip-sources-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("lib-sources.jar");
+        let source = |name| crate::read_source(&jar, name);
+        write_jar(
+            &jar,
+            &[
+                ("a/A.java", "direct"),
+                ("m/a/A.java", "module"),
+                ("m/b/B.java", "b"),
+            ],
+        );
+        assert_eq!(source("a/A.java").as_deref(), Some("direct"));
+        assert_eq!(source("b/B.java").as_deref(), Some("b"));
+        assert_eq!(source("c/C.java"), None);
+
+        write_jar(&jar, &[("a/A.java", "direct 2"), ("n/b/B.java", "moved")]);
+        assert_eq!(source("a/A.java").as_deref(), Some("direct 2"));
+        assert_eq!(source("b/B.java").as_deref(), Some("moved"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

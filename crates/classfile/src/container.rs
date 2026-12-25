@@ -13,7 +13,7 @@ use crate::{
     jimage::JImage,
     reader::parse_module_info,
     summarize_class,
-    zip_file::{CachedZip, Reopening},
+    zip_file::{self, CachedZip, Reopening},
     ClassSummary, ModuleDescriptor,
 };
 
@@ -313,13 +313,9 @@ impl JarContainer {
     }
 
     fn read_entry(&self, entry: &str) -> Option<Vec<u8>> {
-        self.with_archive(|archive| {
-            let mut file = archive.by_name(entry).ok()?;
-            let mut buf = Vec::with_capacity(file.size() as usize);
-            file.read_to_end(&mut buf).ok()?;
-            Some(buf)
-        })
-        .flatten()
+        self.archive
+            .with_entry(entry, |archive, _| zip_file::read_entry(archive, entry))
+            .flatten()
     }
 }
 

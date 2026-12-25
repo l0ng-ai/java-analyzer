@@ -4,15 +4,14 @@
 
 use std::{
     collections::HashMap,
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
-use crate::zip_file::{CachedZip, Reopening};
+use crate::zip_file::{read_entry, CachedZip, Reopening};
 
-/// `java/util/List.java` → 压缩包里的条目名。JDK 9+ 的 `src.zip` 多一层模块目录
-/// （`java.base/java/util/List.java`），去掉第一段之后的路径也登记进来。
+/// 去掉第一段之后的路径 → 压缩包里的条目名：JDK 9+ 的 `src.zip` 多一层模块目录
+/// （`java.base/java/util/List.java`）。
 fn source_index(zip: &zip::ZipArchive<Reopening>) -> HashMap<String, String> {
     let mut index = HashMap::new();
     for name in zip.file_names() {
@@ -25,18 +24,13 @@ fn source_index(zip: &zip::ZipArchive<Reopening>) -> HashMap<String, String> {
                 .or_insert_with(|| name.to_owned());
         }
     }
-    // 不带模块目录的布局优先级更高：整条路径直接命中
-    for name in zip.file_names() {
-        if name.ends_with(".java") {
-            index.insert(name.to_owned(), name.to_owned());
-        }
-    }
     index
 }
 
 struct Archive {
     zip: CachedZip,
-    index: Mutex<HashMap<String, String>>,
+    /// 有源文件不能按整条路径直接找到时才建
+    index: Mutex<Option<HashMap<String, String>>>,
 }
 
 fn archive(path: &Path) -> Option<Arc<Archive>> {
@@ -58,17 +52,21 @@ fn archive(path: &Path) -> Option<Arc<Archive>> {
 /// 源码包 `archive_path` 里 `relative`（形如 `java/util/List.java`）的文本。
 pub fn read_source(archive_path: &Path, relative: &str) -> Option<String> {
     let archive = archive(archive_path)?;
+    let read = |zip: &mut zip::ZipArchive<Reopening>, fresh| {
+        let mut index = archive.index.lock().unwrap_or_else(|e| e.into_inner());
+        if fresh {
+            *index = None;
+        }
+        // 不带模块目录的布局优先级更高：整条路径直接命中
+        let bytes = read_entry(zip, relative).or_else(|| {
+            let index = index.get_or_insert_with(|| source_index(zip));
+            read_entry(zip, index.get(relative)?)
+        })?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
     archive
         .zip
-        .with(|zip, fresh| {
-            let mut index = archive.index.lock().unwrap_or_else(|e| e.into_inner());
-            if fresh {
-                *index = source_index(zip);
-            }
-            let mut file = zip.by_name(index.get(relative)?).ok()?;
-            let mut bytes = Vec::with_capacity(file.size() as usize);
-            file.read_to_end(&mut bytes).ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        })
+        .with_entry(relative, read)
+        .or_else(|| archive.zip.with(read))
         .flatten()
 }
