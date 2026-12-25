@@ -1492,6 +1492,37 @@ struct Managed {
 // `kotlin-bom` 管理的 `kotlin-stdlib-common:pom` 不能改 jar 依赖的版本
 type ManagedKey = (String, String, String, Option<String>);
 
+/// 受管条目表：受管键 → 受管版本信息。
+type ManagedMap = FxHashMap<ManagedKey, Managed>;
+/// 导入的 BOM 组合（路径与读取身份，依次）。
+type ImportedManagedKey = Vec<(PathBuf, PomRole)>;
+
+/// 一个 POM 的有效 `<dependencyManagement>`：自己（含继承来的）声明的条目优先，其次是导入的 BOM，
+/// 先导入的优先。
+///
+/// BOM 带来的条目常有上千条，许多模块导入同一组 BOM。它们放在按 BOM 组合共享的表里
+/// （见 [`Resolver::imported_managed`]），不在每个 POM 里各复制一份。
+#[derive(Clone, Debug, Default)]
+struct ManagedTable {
+    own: ManagedMap,
+    imported: Arc<ManagedMap>,
+}
+
+impl ManagedTable {
+    fn get(&self, key: &ManagedKey) -> Option<&Managed> {
+        self.own.get(key).or_else(|| self.imported.get(key))
+    }
+
+    /// 所有生效的条目，每个键一次
+    fn iter(&self) -> impl Iterator<Item = (&ManagedKey, &Managed)> {
+        self.own.iter().chain(
+            self.imported
+                .iter()
+                .filter(|(key, _)| !self.own.contains_key(*key)),
+        )
+    }
+}
+
 /// 继承、插值之后的有效 POM。
 #[derive(Clone, Debug, Default)]
 struct Effective {
@@ -1501,7 +1532,7 @@ struct Effective {
     dir: PathBuf,
     properties: FxHashMap<String, String>,
     deps: Vec<RawDep>,
-    managed: FxHashMap<ManagedKey, Managed>,
+    managed: ManagedTable,
     /// 继承链上没插值的 `<dependencies>` 和 `<dependencyManagement>`，都是自己在前、祖先在后。
     /// Maven 先合并继承链、再用最终的属性插值：子模块覆盖的属性（`<logback.version>`）
     /// 对父 POM 里写的依赖和受管版本、以及父 POM 导入哪个版本的 BOM 都生效
@@ -1888,6 +1919,8 @@ struct Resolver {
     missing_bom: bool,
     /// [`Resolver::relocate`] 的结果：(坐标, 版本) → relocation 之后的 (坐标, 版本)
     relocations: FxHashMap<(Coord, String), (Coord, String)>,
+    /// [`Resolver::imported_managed`] 的结果：按导入的 BOM（路径与读取身份，依次）共享
+    imported_managed: FxHashMap<ImportedManagedKey, Arc<ManagedMap>>,
 }
 
 /// 时间戳快照版本（`1.0-20240101.120000-3`）的基础版本 `1.0-SNAPSHOT`；别的版本返回 `None`。
@@ -2180,6 +2213,33 @@ impl Resolver {
         (coord, version)
     }
 
+    /// 依次导入 `boms`（POM 路径、读取身份和解析结果）得到的受管条目：先导入的优先。
+    /// 导入同一组 BOM 的 POM 共用一张表；有效 POM 按 `(路径, PomRole)` 缓存，同一键的内容不会变。
+    fn imported_managed(
+        &mut self,
+        boms: Vec<(PathBuf, PomRole, Arc<Effective>)>,
+    ) -> Arc<ManagedMap> {
+        if boms.is_empty() {
+            return Arc::default();
+        }
+        let key: ImportedManagedKey = boms
+            .iter()
+            .map(|(path, role, _)| (path.clone(), *role))
+            .collect();
+        if let Some(cached) = self.imported_managed.get(&key) {
+            return cached.clone();
+        }
+        let mut table = FxHashMap::default();
+        for (_, _, bom) in &boms {
+            for (key, managed) in bom.managed.iter() {
+                table.entry(key.clone()).or_insert_with(|| managed.clone());
+            }
+        }
+        let table = Arc::new(table);
+        self.imported_managed.insert(key, table.clone());
+        table
+    }
+
     /// 工程自己的有效 POM（reactor 模块和它们的父 POM）。
     fn effective(&mut self, pom_path: &Path, depth: u32) -> Option<Arc<Effective>> {
         self.effective_as(pom_path, depth, PomRole::Project)
@@ -2381,7 +2441,7 @@ impl Resolver {
                 boms.push(dep);
                 continue;
             }
-            eff.managed.entry(dep.managed_key()).or_insert(Managed {
+            eff.managed.own.entry(dep.managed_key()).or_insert(Managed {
                 version: dep.version,
                 scope: dep.scope,
                 exclusions: dep.exclusions,
@@ -2389,6 +2449,7 @@ impl Resolver {
             });
         }
         let mut invalid_bom = None;
+        let mut imported_boms: Vec<(PathBuf, PomRole, Arc<Effective>)> = Vec::new();
         for bom in boms {
             let Some(version) = bom
                 .version
@@ -2410,11 +2471,7 @@ impl Resolver {
                     if imported.invalid {
                         invalid_bom = Some(format!("{}:{}", bom.group, bom.artifact));
                     }
-                    for (key, managed) in &imported.managed {
-                        eff.managed
-                            .entry(key.clone())
-                            .or_insert_with(|| managed.clone());
-                    }
+                    imported_boms.push((path, bom_role, imported));
                 }
                 // 依赖库自己（或它的父 POM）导入的 BOM 只影响它没写版本号的那些传递依赖，
                 // Maven 遇到这种缺件也只是跳过：不算缺件，免得为此去跑 `mvn`
@@ -2431,6 +2488,7 @@ impl Resolver {
                 }
             }
         }
+        eff.managed.imported = self.imported_managed(imported_boms);
 
         eff.groovy_sources |= raw.groovy_sources;
         // #673: a child's own dependency declaration overrides an inherited one.
@@ -4112,6 +4170,7 @@ fn import_once(
         missing_direct: Vec::new(),
         missing_bom: false,
         relocations: FxHashMap::default(),
+        imported_managed: FxHashMap::default(),
     };
     resolver.index_reactor(poms);
 
@@ -4576,6 +4635,7 @@ mod tests {
             missing_direct: Vec::new(),
             missing_bom: false,
             relocations: FxHashMap::default(),
+            imported_managed: FxHashMap::default(),
         }
     }
 
@@ -5306,6 +5366,100 @@ mod tests {
             class_path(&graph, false),
             [repo.join("g/junit/1/junit-1.jar")]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 受管版本的优先级：自己声明的 > 先导入的 BOM > 后导入的 BOM，BOM 再导入的 BOM 排在它自己的
+    /// 条目之后。导入同一组 BOM 的模块共用一张受管表，各自声明的条目互不影响。
+    #[test]
+    fn managed_versions_prefer_own_then_earlier_boms() {
+        let dir = temp_dir("managed-precedence");
+        let repo = dir.join("repo");
+        for artifact in ["a", "b", "c", "d"] {
+            for version in ["1", "2", "3"] {
+                install_version(&repo, artifact, version, "");
+            }
+        }
+        let managed = |entries: &[(&str, &str)], boms: &[&str]| {
+            let mut body = String::from("<dependencyManagement><dependencies>");
+            for (artifact, version) in entries {
+                body += &format!(
+                    "<dependency><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+                     <version>{version}</version></dependency>"
+                );
+            }
+            for bom in boms {
+                body += &format!(
+                    "<dependency><groupId>g</groupId><artifactId>{bom}</artifactId>\
+                     <version>1</version><type>pom</type><scope>import</scope></dependency>"
+                );
+            }
+            body + "</dependencies></dependencyManagement>"
+        };
+        let unversioned = |artifacts: &[&str]| {
+            let deps: String = artifacts
+                .iter()
+                .map(|a| {
+                    format!(
+                        "<dependency><groupId>g</groupId><artifactId>{a}</artifactId></dependency>"
+                    )
+                })
+                .collect();
+            format!("<dependencies>{deps}</dependencies>")
+        };
+        install_version(
+            &repo,
+            "bom-nested",
+            "1",
+            &managed(&[("c", "3"), ("d", "3")], &[]),
+        );
+        install_version(
+            &repo,
+            "bom-first",
+            "1",
+            &managed(&[("a", "1"), ("b", "1"), ("c", "1")], &["bom-nested"]),
+        );
+        install_version(
+            &repo,
+            "bom-second",
+            "1",
+            &managed(&[("a", "2"), ("b", "2"), ("c", "2"), ("d", "2")], &[]),
+        );
+
+        let module = |name: &str, own: &[(&str, &str)]| {
+            let own = managed(own, &["bom-first", "bom-second"]);
+            write(
+                &dir.join(name).join("pom.xml"),
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>{name}</artifactId>\
+                     <version>1</version>{}{own}</project>",
+                    unversioned(&["a", "b", "c", "d"])
+                ),
+            );
+            dir.join(name).join("pom.xml")
+        };
+        let poms = [module("app", &[("b", "3")]), module("other", &[])];
+        let (import, missing) = import_once(&poms, &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(import.messages.is_empty(), "{:?}", import.messages);
+        let graph = base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        };
+        let names = |module: u32| -> Vec<String> {
+            graph
+                .module(ModuleId(module))
+                .dependencies
+                .iter()
+                .filter_map(|dep| match dep.target {
+                    DependencyTarget::Library(id) => Some(graph.library(id).name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(names(0), ["g:a:1", "g:b:3", "g:c:1", "g:d:3"]);
+        assert_eq!(names(1), ["g:a:1", "g:b:1", "g:c:1", "g:d:3"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
