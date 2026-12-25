@@ -1296,6 +1296,21 @@ fn annotations_follow_target() {
     );
 }
 
+/// 限定类型前面能不能写类型注解：后面的段是非静态的成员类时可以；类型参数后面的注解也是方法的声明注解。
+#[test]
+fn annotations_before_qualified_types() {
+    let shown = |member: &str| {
+        let items = complete(&format!(
+            "import java.lang.annotation.*;\n@Target(ElementType.TYPE_USE) @interface AnnUse {{}}\n@Target(ElementType.METHOD) @interface AnnMethod {{}}\nclass Outer {{\n    class Inner {{}}\n    static class Nested {{}}\n}}\nclass Main {{\n    {member}\n}}\n"
+        ));
+        let labels = labels(&items);
+        ["AnnUse", "AnnMethod"].map(|name| labels.contains(&name))
+    };
+    assert_eq!(shown("void f(@Ann$0 Outer.Inner p) {}"), [true, false]);
+    assert_eq!(shown("void f(@Ann$0 Outer.Nested p) {}"), [false, false]);
+    assert!(shown("<T> @Ann$0 Outer.Nested f() { return null; }")[1]);
+}
+
 #[test]
 fn frequently_used_names_rank_higher() {
     let items = complete(

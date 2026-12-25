@@ -10109,10 +10109,12 @@ fn container_exceeds_repeated(
 fn inapplicable_container(
     db: &dyn Db,
     sema: &Semantics<'_>,
+    use_file: SourceFile,
     class: ClassId,
     annotation: &ast::Annotation,
 ) -> Option<String> {
-    let site = ide_db::annotations::annotation_site(annotation.syntax())?;
+    let scope = sema.type_scope(use_file, annotation.syntax());
+    let site = ide_db::annotations::annotation_site(db, &scope, annotation.syntax())?;
     // javac 不检查记录组件上隐含的容器
     if site.accepts & AnnotationTargets::RECORD_COMPONENT != 0 {
         return None;
@@ -10178,7 +10180,7 @@ fn repeated_annotation_checks(
                 ));
             }
             Repeatability::Repeatable => {
-                if let Some(container) = inapplicable_container(db, sema, class, &uses[0]) {
+                if let Some(container) = inapplicable_container(db, sema, file, class, &uses[0]) {
                     out.push(error(
                         uses[0].syntax().text_range(),
                         DiagnosticCode::InvalidAnnotation,

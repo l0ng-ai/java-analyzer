@@ -23,13 +23,13 @@ pub(crate) fn annotation_target_diagnostics(
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     for annotation in root.descendants().filter_map(ast::Annotation::cast) {
-        let Some(site) = annotation_site(annotation.syntax()) else {
-            continue;
-        };
         let Some(name) = annotation.name() else {
             continue;
         };
         let scope = sema.type_scope(file, annotation.syntax());
+        let Some(site) = annotation_site(db, &scope, annotation.syntax()) else {
+            continue;
+        };
         let Some(TypeNs::Class(class)) = hir::resolve_type_path(db, &scope, &name.segments())
         else {
             continue;

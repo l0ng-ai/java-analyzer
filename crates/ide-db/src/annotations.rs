@@ -1,6 +1,8 @@
 //! 注解写在什么位置：被注解的东西对应 `@Target` 里的哪些 `ElementType`（JLS 9.6.4.1、9.7.4）。
 
-use hir::AnnotationTargets as T;
+use base_db::Db;
+use hir::{AnnotationTargets as T, ClassId, Modifiers, TypeNs, TypeScope};
+use syntax::ast::{self, AstNode};
 use syntax::{SyntaxKind, SyntaxNode};
 
 /// 一个注解所在的位置。
@@ -23,23 +25,22 @@ impl AnnotationSite {
 const DECL_TYPE_USE: u16 = T::TYPE_USE;
 
 /// `ANNOTATION` 节点所在的位置。认不出来时（注解的参数里、残缺的代码）返回 `None`。
-pub fn annotation_site(annotation: &SyntaxNode) -> Option<AnnotationSite> {
+///
+/// 限定类型（`@A Outer.Inner f`）上的注解能不能当类型注解要看 `Inner` 是不是 `static`，所以需要解析类型名。
+pub fn annotation_site(
+    db: &dyn Db,
+    scope: &TypeScope,
+    annotation: &SyntaxNode,
+) -> Option<AnnotationSite> {
     debug_assert_eq!(annotation.kind(), SyntaxKind::ANNOTATION);
     let parent = annotation.parent()?;
     match parent.kind() {
         SyntaxKind::MODIFIER_LIST => {
             let owner = parent.parent()?;
-            let site = declaration_site(&owner)?;
-            // 注解写在限定类型之前时只是声明注解，不能同时当类型注解（JLS 9.7.4）：
-            // `@TU java.lang.String f`、`@TU Outer.Inner f`。中间隔着类型参数不影响，
-            // `@TU <T> String m()` 注解的是返回类型。
-            if declared_type(&owner).is_some_and(|ty| declared_type_is_qualified(&ty)) {
-                return Some(AnnotationSite {
-                    accepts: site.accepts & !DECL_TYPE_USE,
-                    certain: site.certain,
-                });
-            }
-            Some(site)
+            // 中间隔着类型参数不影响：`@TU <T> String m()` 注解的是返回类型。
+            let admissible = declared_type(&owner)
+                .is_none_or(|ty| admits_type_annotation(db, scope, &leading_segment(ty)));
+            declaration_type_site(&owner, admissible)
         }
         SyntaxKind::ENUM_CONSTANT => AnnotationSite::new(T::FIELD | DECL_TYPE_USE, true),
         SyntaxKind::TYPE_PARAM => AnnotationSite::new(T::TYPE_PARAMETER | DECL_TYPE_USE, true),
@@ -47,41 +48,135 @@ pub fn annotation_site(annotation: &SyntaxNode) -> Option<AnnotationSite> {
         SyntaxKind::CLASS_TYPE
         | SyntaxKind::PRIMITIVE_TYPE
         | SyntaxKind::ARRAY_TYPE
-        | SyntaxKind::WILDCARD_TYPE => type_annotation_site(annotation, &parent),
+        | SyntaxKind::WILDCARD_TYPE => type_annotation_site(db, scope, annotation, &parent),
         _ => None,
     }
 }
 
-/// 类型位置上的注解。紧挨着声明类型开头写的注解同时是那个声明的注解；
-/// 限定类型的非最后一段（`@A java.lang.String`、`java.@A lang.String`）javac 不接受。
-fn type_annotation_site(annotation: &SyntaxNode, ty: &SyntaxNode) -> Option<AnnotationSite> {
-    if ty.kind() == SyntaxKind::CLASS_TYPE
-        && ty
-            .parent()
-            .is_some_and(|p| p.kind() == SyntaxKind::CLASS_TYPE)
-    {
-        // 限定类型里被注解的是非最后一段（包名或外层类型），类型注解不能写在这里。
-        return Some(AnnotationSite {
-            accepts: 0,
-            certain: true,
-        });
-    }
-    if ty.kind() == SyntaxKind::ARRAY_TYPE || ty.kind() == SyntaxKind::WILDCARD_TYPE {
+/// 类型位置上的注解。紧挨着声明类型开头写的注解（`<T> @A java.lang.String m()`）也写在那个声明上。
+fn type_annotation_site(
+    db: &dyn Db,
+    scope: &TypeScope,
+    annotation: &SyntaxNode,
+    ty: &SyntaxNode,
+) -> Option<AnnotationSite> {
+    // 数组维度（`int @A []`）和通配符上的注解只能是类型注解
+    if matches!(
+        ty.kind(),
+        SyntaxKind::ARRAY_TYPE | SyntaxKind::WILDCARD_TYPE
+    ) {
         return AnnotationSite::new(T::TYPE_USE, true);
     }
-    // 限定类型（`java.util.@A List`）里写在后面的注解只能当类型注解；整段类型之前的注解
-    // 才在 `MODIFIER_LIST` 里、算声明注解。
-    if declared_type_is_qualified(ty) {
-        return AnnotationSite::new(T::TYPE_USE, true);
+    let admissible = admits_type_annotation(db, scope, ty);
+    match declared_type_owner(ty).filter(|_| is_leading_annotation(annotation, ty)) {
+        Some(owner) => declaration_type_site(&owner, admissible),
+        None => AnnotationSite::new(if admissible { T::TYPE_USE } else { 0 }, true),
     }
-    // 数组维度上的注解（`int @A []`）只能是类型注解；基本类型 / 类类型开头的注解可以是声明注解。
-    let Some(owner) = declared_type_owner(ty) else {
-        return AnnotationSite::new(T::TYPE_USE, true);
+}
+
+/// 声明类型前面的位置：可以写声明注解，`admissible` 时还可以写类型注解。
+fn declaration_type_site(owner: &SyntaxNode, admissible: bool) -> Option<AnnotationSite> {
+    let mut site = declaration_site(owner)?;
+    if !admissible {
+        site.accepts &= !DECL_TYPE_USE;
+    }
+    Some(site)
+}
+
+/// 限定类型的这一段前面能不能写类型注解（JLS 9.7.4）：这一段得是类型而不是包，并且后面有几段，
+/// 整个类型就得带着几层外层类的实例。最后一段总是可以；不能确定时当作不可以。
+fn admits_type_annotation(db: &dyn Db, scope: &TypeScope, segment: &SyntaxNode) -> bool {
+    let resolve = |ty: &SyntaxNode| match hir::resolve_type_path(
+        db,
+        scope,
+        &ast::ClassType::cast(ty.clone())?.segments(),
+    )? {
+        TypeNs::Class(class) => Some(class),
+        TypeNs::TypeParam(_) => None,
     };
-    if !is_leading_annotation(annotation, ty) {
-        return AnnotationSite::new(T::TYPE_USE, true);
+    let Some((later, whole)) = segment
+        .ancestors()
+        .skip(1)
+        .take_while(|n| n.kind() == SyntaxKind::CLASS_TYPE)
+        .enumerate()
+        .last()
+    else {
+        return true;
+    };
+    let (Some(_), Some(class)) = (resolve(segment), resolve(&whole)) else {
+        return false;
+    };
+    match nesting_check(&whole) {
+        // 和 javac 一样沿声明的外层类往外数，继承来的成员类也从声明它的类算起
+        NestingCheck::Always => {
+            std::iter::successors(Some(class), |&c| {
+                is_inner_member(db, c)
+                    .then(|| hir::outer_class(db, c))
+                    .flatten()
+            })
+            .count()
+                > later + 1
+        }
+        NestingCheck::PackageOnly => true,
+        NestingCheck::Forbidden => false,
     }
-    declaration_site(&owner)
+}
+
+/// 非静态的成员类。局部类、匿名类有没有外层实例要看它声明在哪里，不算在内。
+fn is_inner_member(db: &dyn Db, class: ClassId) -> bool {
+    hir::class_header(db, class).is_some_and(|data| {
+        data.outer.is_some()
+            && !data.flags.is_static()
+            && !data.flags.contains(Modifiers::LOCAL_CLASS)
+    })
+}
+
+/// javac 对限定类型里靠前的注解查到什么程度，取决于类型写在哪里。
+enum NestingCheck {
+    /// 后面的段是静态成员类时报错
+    Always,
+    /// 只有写在包名上才报错
+    PackageOnly,
+    /// 这里的类型不能写注解：类字面量、`permits`、记录模式
+    Forbidden,
+}
+
+fn nesting_check(ty: &SyntaxNode) -> NestingCheck {
+    let root = ty.ancestors().find(|n| match n.kind() {
+        SyntaxKind::CLASS_TYPE
+        | SyntaxKind::ARRAY_TYPE
+        | SyntaxKind::WILDCARD_TYPE
+        | SyntaxKind::UNION_TYPE
+        | SyntaxKind::INTERSECTION_TYPE => false,
+        SyntaxKind::TYPE_ARG_LIST => n
+            .parent()
+            .is_none_or(|p| p.kind() != SyntaxKind::CLASS_TYPE),
+        _ => true,
+    });
+    match root.map(|n| n.kind()) {
+        Some(
+            SyntaxKind::METHOD_DECL
+            | SyntaxKind::FIELD_DECL
+            | SyntaxKind::LOCAL_VAR_DECL
+            | SyntaxKind::PARAM
+            | SyntaxKind::RESOURCE
+            | SyntaxKind::TYPE_PATTERN
+            | SyntaxKind::CAST_EXPR
+            | SyntaxKind::INSTANCEOF_EXPR
+            | SyntaxKind::NEW_EXPR
+            | SyntaxKind::ARRAY_CREATION_EXPR,
+        ) => NestingCheck::Always,
+        // `TYPE_ARG_LIST`：方法、构造器调用的类型实参
+        Some(
+            SyntaxKind::EXTENDS_CLAUSE
+            | SyntaxKind::IMPLEMENTS_CLAUSE
+            | SyntaxKind::THROWS_CLAUSE
+            | SyntaxKind::TYPE_PARAM
+            | SyntaxKind::TYPE_ARG_LIST
+            | SyntaxKind::METHOD_REF,
+        ) => NestingCheck::PackageOnly,
+        _ => NestingCheck::Forbidden,
+    }
 }
 
 /// 声明里写明的类型（返回类型、字段类型、局部变量类型、形参类型等）。
@@ -97,25 +192,22 @@ fn declared_type(owner: &SyntaxNode) -> Option<SyntaxNode> {
     })
 }
 
-/// 类型是不是带 `.` 的限定名：`java.lang.String`、`Outer.Inner`。
-fn declared_type_is_qualified(ty: &SyntaxNode) -> bool {
-    let mut ty = ty.clone();
-    while ty.kind() == SyntaxKind::ARRAY_TYPE {
-        match ty.children().next() {
-            Some(inner) => ty = inner,
-            None => return false,
-        }
+/// 声明类型最左边的一段：`java.lang.String[]` 的 `java`。
+fn leading_segment(mut ty: SyntaxNode) -> SyntaxNode {
+    while matches!(ty.kind(), SyntaxKind::ARRAY_TYPE | SyntaxKind::CLASS_TYPE) {
+        let Some(inner) = ty.children().find(|c| ast::Type::can_cast(c.kind())) else {
+            break;
+        };
+        ty = inner;
     }
-    ty.kind() == SyntaxKind::CLASS_TYPE && ty.children().any(|c| c.kind() == SyntaxKind::CLASS_TYPE)
+    ty
 }
 
 /// 注解是不是写在类型的最前面（`@A String` 里的 `@A`，不是 `String @A []` 里的）。
 fn is_leading_annotation(annotation: &SyntaxNode, ty: &SyntaxNode) -> bool {
-    if !annotation.parent().is_some_and(|p| p == *ty) {
-        return false;
-    }
     !ty.children().any(|c| {
-        c.kind() == SyntaxKind::NAME_REF && c.text_range().start() < annotation.text_range().start()
+        matches!(c.kind(), SyntaxKind::NAME_REF | SyntaxKind::CLASS_TYPE)
+            && c.text_range().start() < annotation.text_range().start()
     })
 }
 
@@ -124,7 +216,7 @@ fn declared_type_owner(ty: &SyntaxNode) -> Option<SyntaxNode> {
     let mut top = ty.clone();
     while top
         .parent()
-        .is_some_and(|p| p.kind() == SyntaxKind::ARRAY_TYPE)
+        .is_some_and(|p| matches!(p.kind(), SyntaxKind::ARRAY_TYPE | SyntaxKind::CLASS_TYPE))
     {
         top = top.parent()?;
     }
@@ -259,41 +351,91 @@ fn param_site(param: &SyntaxNode) -> Option<AnnotationSite> {
 
 #[cfg(test)]
 mod tests {
-    use syntax::ast::{self, AstNode};
+    use std::sync::Arc;
+
+    use base_db::{
+        salsa::Setter, workspace, FileEntry, FileId, FileKind, FileSet, SourceFile, SourceRootKind,
+    };
 
     use super::*;
+    use crate::RootDatabase;
 
+    /// `text` 是默认包里的 `B.java`，旁边有一个 `p.C`。
     fn site_of(text: &str, name: &str) -> Option<AnnotationSite> {
-        let root = ast::CompilationUnit::parse(text).syntax_node();
+        let mut db = RootDatabase::new();
+        let mut set = FileSet::default();
+        let sources = [
+            ("/B.java", text),
+            ("/p/C.java", "package p; public class C {}"),
+        ];
+        let files = sources.iter().enumerate().map(|(idx, (path, content))| {
+            let source = SourceFile::new(
+                &db,
+                FileId(idx as u32),
+                Arc::from(*content),
+                base_db::file_stem(path),
+                base_db::file_dir(path),
+            );
+            let kind = FileKind::Workspace {
+                module: None,
+                root: SourceRootKind::Main,
+            };
+            set.insert(FileId(idx as u32), FileEntry { source, kind });
+            source
+        });
+        let file = files.collect::<Vec<_>>()[0];
+        workspace(&db).set_files(&mut db).to(Arc::new(set));
+        let root = base_db::parse(&db, file).syntax_node();
         let annotation = root
             .descendants()
             .filter_map(ast::Annotation::cast)
             .find(|a| a.name().is_some_and(|n| n.text() == name))
             .expect("找不到注解");
-        annotation_site(annotation.syntax())
+        let scope = hir::Semantics::new(&db).type_scope(file, annotation.syntax());
+        annotation_site(&db, &scope, annotation.syntax())
     }
 
-    /// 类型开头的注解是否同时算声明注解，取决于类型是不是限定名；前面有没有类型参数不影响。
+    /// 类型开头可以写声明注解；能不能写类型注解取决于限定名的第一段。前面有没有类型参数不影响。
     #[test]
     fn sites_of_type_positions() {
         let text = r#"
 class B {
     @Simple int simple;
-    @Qualified java.lang.String qualified;
-    java.lang.@Late String late;
+    @Qualified p.C qualified;
+    @Outer Mid.Inner outer;
+    @Static Mid.Nested nested;
+    @Unknown missing.Name unknown;
+    p.@Late C late;
+    static void local() {
+        class L { class I {} class S extends L {} }
+        @LocalMember L.I member;
+        @LocalOuter L.S.I outer;
+    }
     int @Dim [] dims;
     <X> @Generic X genericReturn() { return null; }
     @Leading <X> X leading() { return null; }
     @LeadingVoid <X> void leadingVoid() {}
     @EscapedVoid <X> v\u006fid escapedVoid() {}
-    @LeadingQualified <X> java.lang.String leadingQualified() { return null; }
+    @LeadingQualified <X> p.C leadingQualified() { return null; }
+    <X> @AfterQualified p.C[] afterQualified() { return null; }
+    <X> @AfterOuter Mid.Inner afterOuter() { return null; }
+    java.util.List<@ArgQualified p.C> arg;
     @GenericCtor <X> B(X x) {}
     @Plain String plainReturn() { return null; }
+}
+class Mid {
+    class Inner {}
+    static class Nested {}
 }
 "#;
         let site = |name| site_of(text, name).unwrap();
         assert_eq!(site("Simple").accepts, T::FIELD | T::TYPE_USE);
         assert_eq!(site("Qualified").accepts, T::FIELD);
+        assert_eq!(site("Outer").accepts, T::FIELD | T::TYPE_USE);
+        assert_eq!(site("Static").accepts, T::FIELD);
+        assert_eq!(site("LocalMember").accepts, T::LOCAL_VARIABLE | T::TYPE_USE);
+        assert_eq!(site("LocalOuter").accepts, T::LOCAL_VARIABLE);
+        assert_eq!(site("Unknown").accepts, T::FIELD);
         assert_eq!(
             site("Late"),
             AnnotationSite {
@@ -313,6 +455,9 @@ class B {
         assert_eq!(site("LeadingVoid").accepts, T::METHOD);
         assert_eq!(site("EscapedVoid").accepts, T::METHOD);
         assert_eq!(site("LeadingQualified").accepts, T::METHOD);
+        assert_eq!(site("AfterQualified").accepts, T::METHOD);
+        assert_eq!(site("AfterOuter").accepts, T::METHOD | T::TYPE_USE);
+        assert_eq!(site("ArgQualified").accepts, 0);
         assert_eq!(site("GenericCtor").accepts, T::CONSTRUCTOR | T::TYPE_USE);
         assert_eq!(site("Plain").accepts, T::METHOD | T::TYPE_USE);
     }

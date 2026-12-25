@@ -878,7 +878,7 @@ impl<'a> CompletionContext<'a> {
                     }
                     SyntaxKind::PACKAGE_DECL => Some(ContextKind::Package { qualifier }),
                     SyntaxKind::ANNOTATION => {
-                        self.annotation_site = annotation_site(&owner);
+                        self.annotation_site = annotation_site(self.db, &self.scope, &owner);
                         if qualifier.is_empty() {
                             self.member_annotation = lone_member_annotation(&owner);
                         }
