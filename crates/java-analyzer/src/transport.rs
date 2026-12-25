@@ -7,9 +7,6 @@
 //!
 //! 平台相关的连接、实例锁和进程脱离实现在 [`crate::platform`]；本模块只依赖
 //! `Stream` / `Listener` trait，负责 LSP 帧到消息的转换和转发。
-//!
-//! 非 Unix 平台暂未接入共享 daemon，先保留这套实现和接口，等 Windows 平台补全。
-#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};

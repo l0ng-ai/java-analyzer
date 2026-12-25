@@ -886,6 +886,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vfs",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

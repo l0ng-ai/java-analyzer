@@ -62,12 +62,16 @@ fn daemon_default_socket_is_private_and_exits_when_idle() {
     fs::create_dir(&home).unwrap();
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let expected_dir = if cfg!(target_os = "macos") {
+    let cache_dir = if cfg!(target_os = "macos") {
         home.join("Library/Caches/java-analyzer")
     } else {
         home.join(".cache/java-analyzer")
     };
-    let socket = expected_dir.join("daemon.sock");
+    // 索引缓存先建了这个目录，别人可读：不能妨碍 daemon 启动
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let expected_dir = cache_dir.join("daemon");
+    let socket = expected_dir.join(format!("daemon-{}.sock", env!("CARGO_PKG_VERSION")));
     let lock = socket.with_extension("lock");
 
     // 直接拉起 `--daemon`：它会 double-fork 到后台并被 init/launchd 收养；

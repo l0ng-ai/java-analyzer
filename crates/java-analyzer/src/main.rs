@@ -58,9 +58,8 @@ java-analyzer - Java 语言服务器
 环境变量:
   JA_LOG   日志过滤（tracing 语法，例如 `info` 或 `java_analyzer=debug`），日志写到标准错误
   LANG     命令行输出的语言：以 `zh` 开头时输出中文，否则输出英文（也看 LC_ALL / LC_MESSAGES）
-  JAVA_ANALYZER_SOCKET            共享 daemon 的 Unix socket 路径（默认在用户私有目录：
-                                  `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock`，否则用户缓存
-                                  目录下的 `java-analyzer/daemon.sock`；目录必须为本人 0700）
+  JAVA_ANALYZER_SOCKET            共享 daemon 的 Unix socket 路径（所在目录必须为本人 0700）或
+                                  Windows 命名管道名；默认每个用户、每个版本各一个
   JAVA_ANALYZER_IDLE_TIMEOUT_MS   共享 daemon 在最后一个窗口断开后保留工程的毫秒数（默认 30000）
 ";
 
@@ -88,10 +87,9 @@ Environment:
   JA_LOG   log filter (tracing syntax, e.g. `info` or `java_analyzer=debug`); logs go to stderr
   LANG     language of command-line output: Chinese when it starts with `zh`, English otherwise
            (LC_ALL / LC_MESSAGES are honored too)
-  JAVA_ANALYZER_SOCKET            Unix socket path of the shared daemon (default under the
-                                  user's private directory: `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock`
-                                  or the user cache directory; the directory must be owned by the
-                                  current user with mode 0700)
+  JAVA_ANALYZER_SOCKET            Unix socket path of the shared daemon (its directory must be owned
+                                  by the current user with mode 0700), or the named pipe on Windows;
+                                  by default each user and each version has its own
   JAVA_ANALYZER_IDLE_TIMEOUT_MS   how long the shared daemon keeps a project after the last window
                                   disconnects, in milliseconds (default 30000)
 ";
@@ -191,11 +189,11 @@ fn main() {
         Some("dap") => base_db::Lang::En,
         _ => base_db::Lang::Zh,
     };
-    base_db::set_lang(lang_from_env(fallback));
+    base_db::set_default_lang(lang_from_env(fallback));
     let result = match args.first().map(String::as_str) {
         None | Some("lsp") => run_server(),
         Some("--shared") => run_shared(),
-        // 内部参数：由 --shared 的第一个进程以 setsid 拉起，不直接面向用户
+        // 内部参数：由 --shared 的第一个进程拉起，不直接面向用户
         Some("--daemon") => run_daemon_process(),
         Some("dap") => dap::run_stdio(),
         Some("--version") | Some("-V") => {
@@ -246,9 +244,9 @@ fn main() {
     }
 }
 
-/// 工作区的根目录。多根工作区的每个文件夹各自作为一个根导入。
+/// 客户端声明的工作区根目录。多根工作区的每个文件夹各自作为一个根导入。
 #[allow(deprecated)] // `root_uri` 已被 `workspace_folders` 取代，但旧客户端只发前者
-pub(crate) fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
+pub(crate) fn declared_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = params
         .workspace_folders
         .iter()
@@ -263,10 +261,16 @@ pub(crate) fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
                 .and_then(|uri| uri.to_file_path().ok()),
         );
     }
+    roots.dedup();
+    roots
+}
+
+/// 同 [`declared_roots`]，客户端没有声明时用当前目录。
+fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
+    let mut roots = declared_roots(params);
     if roots.is_empty() {
         roots.push(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     }
-    roots.dedup();
     roots
 }
 
@@ -496,10 +500,8 @@ fn run_server() -> anyhow::Result<()> {
 }
 
 /// 独立 daemon 在所有窗口断开后保留工程的默认时间。
-#[cfg_attr(not(unix), allow(dead_code))]
 const DEFAULT_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[cfg_attr(not(unix), allow(dead_code))]
 fn daemon_idle_timeout() -> Duration {
     std::env::var("JAVA_ANALYZER_IDLE_TIMEOUT_MS")
         .ok()
@@ -509,12 +511,11 @@ fn daemon_idle_timeout() -> Duration {
         .unwrap_or(DEFAULT_DAEMON_IDLE_TIMEOUT)
 }
 
-#[cfg(unix)]
 /// `--shared`：多个窗口共用一个独立 daemon。
 ///
 /// 每个窗口的 `--shared` 进程都只做 proxy：连上已有 daemon 就把 stdin/stdout 原样转发。
-/// 还没有 daemon 时，先以 `setsid` 拉起脱离本进程组/会话的 `--daemon`，再把本进程变成
-/// proxy，这样窗口关闭（编辑器会向进程组发信号）不会影响 daemon 和其他窗口。
+/// 还没有 daemon 时，先拉起脱离本窗口的 `--daemon`，再把本进程变成 proxy，这样窗口关闭
+/// （编辑器会向进程组发信号，或者结束整个进程树）不会影响 daemon 和其他窗口。
 fn run_shared() -> anyhow::Result<()> {
     let endpoint = platform::endpoint()?;
     // 先立即探一次：没有 daemon 时不要先等重试，直接拉起独立 daemon。
@@ -527,25 +528,10 @@ fn run_shared() -> anyhow::Result<()> {
     transport::run_proxy(stream)
 }
 
-/// 非 Unix 平台没有 Unix socket/会话脱离能力：`--shared` 退回普通 stdio 模式。
-#[cfg(not(unix))]
-fn run_shared() -> anyhow::Result<()> {
-    tracing::warn!("--shared 目前只支持 Unix 平台，退回普通 stdio 模式");
-    run_server()
-}
-
-/// 非 Unix 平台上的 `--daemon`（正常不会由 `--shared` 拉起）：退回普通 stdio。
-#[cfg(not(unix))]
-fn run_daemon_process() -> anyhow::Result<()> {
-    tracing::warn!("--daemon 只支持 Unix 平台，退回普通 stdio 模式");
-    run_server()
-}
-
 /// `--daemon` 入口：取得 daemon 监听端点后运行，直到空闲超时；已有 daemon 时直接退出。
-#[cfg(unix)]
 fn run_daemon_process() -> anyhow::Result<()> {
-    // 再 fork 一次让 daemon 被 init/launchd 收养：关窗口的编辑器可能按父子进程树杀进程，
-    // 只 setsid 保证不了不随父进程一起被杀。父进程立即退出，由第一个窗口的 spawn 线程回收。
+    // 再起一个进程、让父进程立即退出：关窗口的编辑器可能按父子进程树杀进程，
+    // daemon 不能留在窗口的进程树里。
     platform::prepare_daemon_process()?;
     let endpoint = platform::endpoint()?;
     let Some((listener, lock)) = platform::bind_daemon(&endpoint)? else {
@@ -560,7 +546,6 @@ fn run_daemon_process() -> anyhow::Result<()> {
 }
 
 /// 独立 daemon：不占用任何窗口的 stdio，所有窗口都通过平台 IPC 接入。
-#[cfg(unix)]
 fn run_daemon(listener: Box<dyn platform::Listener>) -> anyhow::Result<()> {
     configure_mimalloc_purge_delay();
     let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
@@ -599,7 +584,9 @@ fn serve_with(
     );
     config.client_name = params.client_info.as_ref().map(|info| info.name.clone());
     // 界面文案的语言跟随客户端
-    base_db::set_lang(base_db::lang_of_locale(params.locale.as_deref()));
+    let lang = base_db::lang_of_locale(params.locale.as_deref());
+    base_db::set_default_lang(lang);
+    base_db::set_lang(lang);
     let roots = workspace_roots(&params);
     tracing::info!("工作区根目录: {roots:?}");
 

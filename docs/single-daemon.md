@@ -3,7 +3,7 @@
 ## Overview
 When multiple editor windows run with `--shared`, they share one **standalone** analysis
 daemon: each window process is only a byte proxy between stdin/stdout and the daemon's
-Unix socket; no window doubles as the daemon. Closing or killing a window (including
+Unix socket (a named pipe on Windows); no window doubles as the daemon. Closing or killing a window (including
 process-group termination) does not take down the daemon or interrupt service for other
 windows.
 
@@ -17,32 +17,38 @@ Start each window with `java-analyzer --shared` (only valid with stdio LSP):
 
 - If a daemon is already running, the process only proxies;
 - If no daemon is running, the process starts the standalone `java-analyzer --daemon`
-  with `setsid` + `fork` so the daemon leaves the window's process group/session (its
-  stdio points to `/dev/null`), then turns itself into a proxy;
-- All windows (including the first) connect to the daemon over a Unix socket; there is no
-  primary client owning stdio.
+  detached from the window (its stdio points to the null device), then turns itself into a
+  proxy. On Unix the daemon leaves the window's process group and session with `setsid` +
+  `fork`; on Windows it is started by an intermediate process that exits at once, so
+  `taskkill /T` on the window does not reach it;
+- All windows (including the first) connect to the daemon over a Unix socket or a Windows
+  named pipe; there is no primary client owning stdio.
 
 Environment variables:
 
-- `JAVA_ANALYZER_SOCKET`: overrides the daemon's Unix socket path (for tests or isolating
-  multiple instances). The default is a private per-user runtime directory:
-  `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock` when available, otherwise the user cache
-  directory (`~/Library/Caches/java-analyzer/daemon.sock` on macOS). The directory must be
-  0700 and owned by the current user, and the socket and sibling `daemon.lock` must be
-  0600; otherwise the daemon refuses to use them.
+- `JAVA_ANALYZER_SOCKET`: overrides the daemon's endpoint (for tests or isolating multiple
+  instances).
+  - On Unix it is a socket path. The default is `daemon-<version>.sock` in a private
+    per-user directory: `$XDG_RUNTIME_DIR/java-analyzer/` when available, otherwise
+    `java-analyzer/daemon/` in the user cache directory (`~/Library/Caches` on macOS). The
+    directory must be 0700 and owned by the current user, and the socket and the `.lock` file
+    next to it must be 0600; otherwise the daemon refuses to use them.
+  - On Windows it is a pipe name; any other string, such as a file path, is turned into one.
+    The default contains the version and the current user's SID. Only the current user can
+    open the pipe, and a window refuses a pipe that another user created.
+  - The version is part of the default name because editors bundle different versions: a
+    window never connects to a daemon of another version.
 - `JAVA_ANALYZER_IDLE_TIMEOUT_MS`: how long the daemon keeps loaded projects after the
   last client disconnects, in milliseconds; default `30000`; `0` or invalid values fall
   back to the default.
 
-On non-Unix platforms (Windows), `--shared` / `--daemon` log a warning and fall back to
-plain stdio instead of exiting with an error.
-
 ## Process and cleanup
-- The daemon uses a non-blocking `flock` on the `.lock` file to elect a leader. If it
+- On Unix the daemon uses a non-blocking `flock` on the `.lock` file to elect a leader. If it
   cannot take the lock and an existing socket accepts connections, the losing process
   exits immediately without waiting for the lock and does not delete the other daemon's
   socket. After taking the lock it removes any stale socket before listening; on exit it
-  deletes the socket before releasing the lock.
+  deletes the socket before releasing the lock. On Windows the first instance of the pipe
+  plays the role of the lock, and nothing is left behind on disk.
 - After the last client disconnects, the daemon does not exit immediately: it keeps loaded
   projects until the idle timeout expires, then exits and removes the socket; new windows
   can reuse the same daemon during that period.
@@ -80,6 +86,9 @@ plain stdio instead of exiting with an error.
   daemon, projects are kept until the idle timeout; a reconnect declaring the same root
   can reuse them, while declaring different roots unloads the old roots and imports the
   new ones.
+- Modules are linked by coordinates (`group:artifact`) only between roots opened in the same
+  window. Another window may have a different version of a dependency open; each window sees
+  its projects the way it would in a process of its own.
 
 ## Memory and performance
 - Every project reload (roots added/removed, engine configuration changes, etc.) starts
@@ -140,12 +149,11 @@ plain stdio instead of exiting with an error.
 - Diagnostic consistency: for 38 of 40 files, normalized diagnostics matched exactly
   across the three modes. In `voucher-engine`, `VoucherOperationServiceImpl.java`
   (`per_process` 37, `--shared` and `single_all` 38) and `VoucherOperationReposotory.java`
-  (70 vs 85) had extra unresolved imports/methods in shared-root modes. The cause is the
-  known limitation that `link_modules_by_coordinates` ignores versions and links across
-  roots: `voucher-engine` depends on `com.baozun.marketing:voucher-dal-sdk`, which was
-  linked to the workspace `marketing-dal` source that lacks the corresponding DTOs and
-  methods; `--shared` matched `single_all` exactly, and both runs of a mode matched. The
-  linking logic was not changed.
+  (70 vs 85) had extra unresolved imports/methods in shared-root modes. At the time,
+  modules were also linked across windows: `voucher-engine` depends on
+  `com.baozun.marketing:voucher-dal-sdk`, which was linked to the `marketing-dal` source of
+  another window that lacks the corresponding DTOs and methods. `--shared` no longer links
+  across windows.
 - These numbers cannot be mixed directly with the earlier RSS-only observations on four
   local projects: project sets, sizes, builds, and metrics differ. In the Linux reviewer
   data (`d34bfa9`, JDK 25, four and seven small open-source projects), `--shared` saved
@@ -159,8 +167,6 @@ plain stdio instead of exiting with an error.
   added root was not attempted.
 
 ## Known limitations
-- Unix/macOS only (depends on Unix sockets, `flock`, and `setsid`/`fork`); on Windows it
-  only falls back to plain stdio with a log message, with no native transport yet.
 - The project model (`ProjectGraph`) maintains one merged result: when windows have
   different `jdkHome` values, the same multi-root project cannot be indexed separately
   with each JDK, and the engine window's configuration wins. Project-model options that
@@ -176,68 +182,10 @@ plain stdio instead of exiting with an error.
   isolated per window. Leftover overlays after a window disconnects are fixed by `open_by`
   ownership cleanup, but sharing unsaved text between live windows remains an
   architectural limitation.
-- `link_modules_by_coordinates` links workspace modules only by `group:artifact`, ignoring
-  versions, clients, and window ownership. If two windows open modules with the same
-  coordinates but different versions, or one window depends on a library version while
-  another opens the source of a different version with the same coordinates, the former
-  can be linked to the wrong source. This **reports false "cannot find method/type" errors
-  in valid code** and can make completion or navigation point to the wrong version. In the
-  macOS eight-project run, the two extra-diagnostic files in `voucher-engine` came from
-  this (see "Diagnostic consistency" above). This PR does not change the linking logic;
-  avoiding false errors would require per-client/window linking or at least version
-  validation (involving the importer, `ProjectGraph`/`ModuleData`, and the linking layer).
-
-## Validation
-- `cargo test -p java-analyzer --bin java-analyzer`: 182 passed (after merging upstream
-  `9a6667b`; 173 come from this branch, including upstream's
-  `closing_a_file_falls_back_to_its_current_disk_contents` and
-  `maven_home_triggers_reload`). Coverage:
-  - two clients share one daemon and workspace, with responses routed to the right
-    client;
-  - one client's `shutdown`/`exit` does not affect other windows; a single-client
-    shutdown rejects later requests;
-  - after the last client disconnects the daemon waits for the idle timeout; reconnecting
-    within the idle period reuses or switches roots;
-  - per-window `initializationOptions` (different codeLens commands), capabilities
-    (different snippet support), and locale (diagnostic message languages do not
-    contaminate each other);
-  - when the engine window disconnects, the new engine reloads with its own encoding;
-    configuration changes in the new engine trigger a reload;
-  - configuration changes in a non-engine window do not contaminate the engine
-    configuration (both stdio+shared and standalone daemon modes);
-  - `didChangeWorkspaceFolders` unloads per root while keeping shared roots; closing the
-    last window unloads its files;
-  - when a non-engine client disconnects and removes its root, the reload uses the engine
-    configuration; an uninitialized window does not block engine handoff;
-  - regressions for thread-local language and language-keyed diagnostic caches;
-  - Chinese and English inference-cache diagnostic arguments/reasons are retained, and the
-    same database produces the corresponding language's diagnostic messages;
-  - background (rayon/task pool) decompiled-stub generation uses the requesting client's
-    language; per-body diagnostics after a language switch on the same database produce
-    Chinese and English messages accordingly;
-  - after one window closes/disconnects/exits (including without `didClose` or with unsaved
-    edits), another window's rename still uses disk text and not the departed window's
-    unsaved text; when multiple windows have the same file open, the earlier window's
-    `didClose` does not clear the later window's unsaved edits;
-  - regressions for the original single-client stdio mode.
-- `cargo test -p java-analyzer --test detached_daemon`: 1 passed (real Unix processes).
-  Covers: the first `--shared` window starts a standalone `--daemon`; the daemon leaves
-  the window's process group; after `SIGKILL` to the window's process group the daemon
-  stays alive and serves a new window; after the last client disconnects it exits on the
-  idle timeout and removes the socket.
-- `cargo test -p base-db` (8 passed) and `cargo test -p ide-diagnostics` (482 passed);
-  `cargo test -p java-analyzer --test per_root_jdk` (21 passed),
-  `cargo test -p java-analyzer --test detached_daemon` (1 passed),
-  `cargo test -p java-analyzer --test transport_security` (3 passed);
-  `cargo check --workspace --all-targets` passes; `cargo test --workspace` passes.
-  Before releasing a file overlay for the last owner, the current on-disk contents are
-  synchronized, so a new file remains in the project after the editor closes it (this
-  preserves upstream #851's `closing_a_file_falls_back_to_its_current_disk_contents`).
 
 ## Rollback
 Removing `--shared` from the window launch arguments restores the per-window stdio
 process model. For an upgraded installation, restore the original `java-analyzer` binary
-according to the deployment flow. When no daemon is running, a stale `daemon.sock` /
-`daemon.lock` may remain in the default private directory (`$XDG_RUNTIME_DIR/java-analyzer/`
-or the `java-analyzer/` directory under the user cache directory) and can be removed
+according to the deployment flow. When no daemon is running, a stale `.sock` / `.lock`
+file may remain in the default private directory on Unix and can be removed
 manually; it is not a fixed path under `/tmp`.

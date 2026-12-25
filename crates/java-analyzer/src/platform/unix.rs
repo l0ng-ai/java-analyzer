@@ -61,7 +61,9 @@ impl Listener for UnixListener {
 /// socket 路径。
 ///
 /// 默认放在当前用户私有的运行时目录：优先 `$XDG_RUNTIME_DIR/java-analyzer/`，
-/// 否则用户缓存目录（macOS 为 `~/Library/Caches/java-analyzer/`）下的同名目录。
+/// 否则用户缓存目录（macOS 为 `~/Library/Caches`）下的 `java-analyzer/daemon/`。缓存目录下的
+/// `java-analyzer/` 本身还放着索引缓存，普通模式按 umask 建它，权限通常是 0755，不能直接用。
+/// 文件名带版本号：不同编辑器自带的版本可能不同，新版本的窗口不能连到旧版本的 daemon。
 /// 该目录必须属于当前用户且只允许本人访问（0700），否则拒绝使用，避免多用户
 /// 机器上被其它用户抢先占用或读到连接。
 /// 测试或多实例隔离可用 `JAVA_ANALYZER_SOCKET` 覆盖；覆盖路径的父目录同样校验。
@@ -79,7 +81,11 @@ pub fn endpoint() -> io::Result<Endpoint> {
     }
     let dir = default_daemon_dir()?;
     ensure_private_dir(&dir)?;
-    Ok(Endpoint(dir.join("daemon.sock")))
+    Ok(Endpoint(dir.join(concat!(
+        "daemon-",
+        env!("CARGO_PKG_VERSION"),
+        ".sock"
+    ))))
 }
 
 fn default_daemon_dir() -> io::Result<PathBuf> {
@@ -99,7 +105,7 @@ fn default_daemon_dir() -> io::Result<PathBuf> {
             "cannot locate the current user's cache directory",
         )
     })?;
-    Ok(cache.join("java-analyzer"))
+    Ok(cache.join("java-analyzer").join("daemon"))
 }
 
 /// 确保 `dir` 存在且是当前用户独占的 0700 目录（不跟随符号链接）。

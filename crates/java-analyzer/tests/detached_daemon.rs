@@ -1,6 +1,6 @@
-#![cfg(unix)]
-//! 真实进程级回归：`--shared` 窗口只做 proxy，分析进程是 setsid + double-fork 出来的
-//! 独立 `--daemon`，不随某个窗口的进程组/进程树被杀；最后一个窗口断开后按空闲超时退出。
+//! 真实进程级回归：`--shared` 窗口只做 proxy，分析进程是脱离窗口的独立 `--daemon`（Unix 上
+//! setsid + double-fork，Windows 上经中间进程启动），不随某个窗口的进程组/进程树被杀；
+//! 最后一个窗口断开后按空闲超时退出。
 //!
 //! 这些行为是进程边界上的保证，单测里的内存 `SharedDaemon` 覆盖不到，所以在独立测试
 //! 二进制里用真实子进程和临时 socket 验证。
@@ -8,14 +8,15 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-const IDLE_MS: u64 = 2500;
-const TIMEOUT: Duration = Duration::from_secs(15);
+/// Windows 上查询进程要启动 PowerShell，一次可能要几秒，空闲时间得比它长。
+const IDLE_MS: u64 = if cfg!(windows) { 10_000 } else { 2500 };
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 40 } else { 15 });
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_java-analyzer")
@@ -74,15 +75,13 @@ impl LspProxy {
     }
 
     fn spawn_configured(cwd: &Path, configure: impl FnOnce(&mut Command)) -> Self {
-        use std::os::unix::process::CommandExt;
-
         let mut cmd = Command::new(binary());
         cmd.arg("--shared");
         configure(&mut cmd);
-        cmd
-            // 每个窗口一个进程组，模拟编辑器按进程组/进程树清理窗口进程。
-            .process_group(0)
-            .current_dir(cwd)
+        // 每个窗口一个进程组，模拟编辑器按进程组/进程树清理窗口进程。
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -106,8 +105,8 @@ impl LspProxy {
         }
     }
 
-    fn pid(&self) -> i32 {
-        self.child.as_ref().expect("proxy 仍在运行").id() as i32
+    fn pid(&self) -> u32 {
+        self.child.as_ref().expect("proxy 仍在运行").id()
     }
 
     fn send(&mut self, message: &Value) {
@@ -223,19 +222,21 @@ impl LspProxy {
         assert!(status.success(), "proxy 收到 exit 后异常退出: {status}");
     }
 
-    /// 模拟编辑器直接杀掉该窗口的整个进程组。
-    fn kill_process_group(&mut self) {
-        let pid = self.pid();
-        // SAFETY: 负 pid 表示向该进程组发信号；测试里每个 proxy 都被放进独立进程组。
-        let rc = unsafe { libc::kill(-pid, libc::SIGKILL) };
-        assert_eq!(
-            rc,
-            0,
-            "kill(-{pid}, SIGKILL) 失败: {}",
-            io::Error::last_os_error()
-        );
+    /// 模拟编辑器直接杀掉该窗口的整个进程组（Windows 上是进程树）。
+    fn kill_window(&mut self) {
+        kill_tree(self.pid());
         let status = self.wait_exit(TIMEOUT);
-        assert!(!status.success(), "被 SIGKILL 的进程不应正常退出: {status}");
+        assert!(!status.success(), "被强杀的进程不应正常退出: {status}");
+        // daemon 不能还拿着窗口的标准输出，否则编辑器等不到 EOF
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("窗口退出后它的标准输出没有关闭"),
+            }
+        }
     }
 }
 
@@ -250,12 +251,14 @@ impl Drop for LspProxy {
 
 #[derive(Debug, Clone)]
 struct ProcRow {
-    pid: i32,
-    ppid: i32,
-    pgid: i32,
+    pid: u32,
+    ppid: u32,
+    #[cfg(unix)]
+    pgid: u32,
     command: String,
 }
 
+#[cfg(unix)]
 fn ps_rows() -> Vec<ProcRow> {
     let output = Command::new("ps")
         .args(["-axww", "-o", "pid=,ppid=,pgid=,command="])
@@ -280,6 +283,76 @@ fn ps_rows() -> Vec<ProcRow> {
         .collect()
 }
 
+#[cfg(windows)]
+fn ps_rows() -> Vec<ProcRow> {
+    let script = "Get-CimInstance Win32_Process -Filter \"Name='java-analyzer.exe'\" | \
+                  ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }";
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .expect("执行 powershell");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let ppid = fields.next()?.parse().ok()?;
+            // 命令行里的程序路径带引号
+            let command = fields.collect::<Vec<_>>().join(" ").replace('"', "");
+            Some(ProcRow { pid, ppid, command })
+        })
+        .collect()
+}
+
+/// 按进程组（Windows 上按进程树，和编辑器执行的 `taskkill /T /F` 一样）强杀窗口。
+#[cfg(unix)]
+fn kill_tree(pid: u32) {
+    // SAFETY: 负 pid 表示向该进程组发信号；测试里每个 proxy 都被放进独立进程组。
+    let rc = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let err = io::Error::last_os_error();
+    assert_eq!(rc, 0, "kill(-{pid}, SIGKILL) 失败: {err}");
+}
+
+#[cfg(windows)]
+fn kill_tree(pid: u32) {
+    taskkill(&["/T", "/F", "/PID", &pid.to_string()]);
+}
+
+#[cfg(windows)]
+fn taskkill(args: &[&str]) {
+    let output = Command::new("taskkill").args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "taskkill {args:?} 失败: {output:?}"
+    );
+}
+
+/// 只强杀 daemon 自己。
+fn kill_daemon(pid: u32) {
+    // SAFETY: SIGKILL 仅发给本测试确认的 daemon pid。
+    #[cfg(unix)]
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    #[cfg(windows)]
+    taskkill(&["/F", "/PID", &pid.to_string()]);
+}
+
+/// daemon 的端点还在不在：Unix 上是 socket 文件，Windows 上是由这个路径换成的管道名。
+#[cfg(unix)]
+fn endpoint_exists(socket: &Path) -> bool {
+    socket.exists()
+}
+
+#[cfg(windows)]
+fn endpoint_exists(socket: &Path) -> bool {
+    let name = socket.to_string_lossy().replace(['\\', '/', ':'], "-");
+    let name = format!("java-analyzer-{name}");
+    std::fs::read_dir(r"\\.\pipe\")
+        .expect("列出命名管道")
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy() == name)
+}
+
 /// 只匹配本测试二进制启动的 `--daemon` 进程，避免命中其它 java-analyzer 或 shell。
 fn test_daemons() -> Vec<ProcRow> {
     let prefix = format!("{} ", binary());
@@ -291,13 +364,24 @@ fn test_daemons() -> Vec<ProcRow> {
         .collect()
 }
 
-fn proc_by_pid(pid: i32) -> Option<ProcRow> {
+#[cfg(unix)]
+fn proc_by_pid(pid: u32) -> Option<ProcRow> {
     ps_rows().into_iter().find(|row| row.pid == pid)
 }
 
-fn pid_alive(pid: i32) -> bool {
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    let output = Command::new("tasklist")
+        .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+        .output()
+        .expect("执行 tasklist");
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
     // SAFETY: signal 0 只检查进程是否存在与权限。
-    let rc = unsafe { libc::kill(pid, 0) };
+    let rc = unsafe { libc::kill(pid as i32, 0) };
     if rc == 0 {
         return true;
     }
@@ -338,8 +422,13 @@ impl TempDir {
     fn new() -> Self {
         // macOS 的 temp_dir() 是 /var/folders/... 很长，socket 路径会超过 SUN_LEN；
         // 这里显式用 /tmp，同时保持唯一目录便于清理。
-        let path = PathBuf::from(format!(
-            "/tmp/java-analyzer-detached-{}-{}",
+        let base = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let path = base.join(format!(
+            "java-analyzer-detached-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -348,6 +437,7 @@ impl TempDir {
         ));
         std::fs::create_dir_all(&path).expect("创建临时目录");
         // daemon 只接受仅当前用户可访问的 0700 目录。
+        #[cfg(unix)]
         std::fs::set_permissions(
             &path,
             <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
@@ -369,32 +459,32 @@ fn detached_daemon_survives_window_group_kill_and_exits_when_idle() {
     let project = dir.0.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let socket = dir.0.join("daemon.sock");
-    let lock = socket.with_extension("lock");
 
     // 1. 第一个窗口启动后，实际分析进程是独立 daemon，不在窗口的进程树/进程组/会话里。
     let mut first = LspProxy::spawn(&socket, &project);
     first.initialize();
     let daemon = wait_single_daemon();
-    let first_row = proc_by_pid(first.pid()).expect("第一个 proxy 进程");
     let daemon_pid = daemon.pid;
-    assert_ne!(daemon_pid, first_row.pid, "daemon 不能是窗口 proxy 自己");
-    assert_ne!(
-        daemon.ppid, first_row.pid,
-        "daemon 必须被 init/launchd 收养，脱离窗口父子树"
-    );
-    assert_ne!(daemon.pgid, first_row.pgid, "daemon 不能留在窗口的进程组");
-    // SAFETY: 查询会话 id。
-    let daemon_sid = unsafe { libc::getsid(daemon_pid) };
-    let proxy_sid = unsafe { libc::getsid(first_row.pid) };
-    assert!(
-        daemon_sid > 0 && daemon_sid != proxy_sid,
-        "daemon 应在独立会话: daemon={daemon_sid} proxy={proxy_sid}"
-    );
-    assert_eq!(
-        daemon_sid, daemon.pgid,
-        "setsid 后会话号应等于 daemon 的进程组号"
-    );
-    assert!(socket.exists(), "daemon 应监听临时 socket");
+    assert_ne!(daemon_pid, first.pid(), "daemon 不能是窗口 proxy 自己");
+    assert_ne!(daemon.ppid, first.pid(), "daemon 必须脱离窗口的父子进程树");
+    assert!(!pid_alive(daemon.ppid) || cfg!(unix), "中间进程应已退出");
+    #[cfg(unix)]
+    {
+        let first_row = proc_by_pid(first.pid()).expect("第一个 proxy 进程");
+        assert_ne!(daemon.pgid, first_row.pgid, "daemon 不能留在窗口的进程组");
+        // SAFETY: 查询会话 id。
+        let daemon_sid = unsafe { libc::getsid(daemon_pid as i32) } as u32;
+        let proxy_sid = unsafe { libc::getsid(first_row.pid as i32) } as u32;
+        assert!(
+            daemon_sid > 0 && daemon_sid != proxy_sid,
+            "daemon 应在独立会话: daemon={daemon_sid} proxy={proxy_sid}"
+        );
+        assert_eq!(
+            daemon_sid, daemon.pgid,
+            "setsid 后会话号应等于 daemon 的进程组号"
+        );
+    }
+    assert!(endpoint_exists(&socket), "daemon 应监听测试指定的端点");
 
     // 2. 第二个窗口接入同一个 daemon，不会再多起一个分析进程；各自关闭互不影响。
     let mut second = LspProxy::spawn(&socket, &project);
@@ -412,7 +502,7 @@ fn detached_daemon_survives_window_group_kill_and_exits_when_idle() {
     first.workspace_symbols();
 
     // 3. 模拟编辑器关掉第一个窗口：杀掉该窗口整个进程组。daemon 必须存活并能被新窗口接回。
-    first.kill_process_group();
+    first.kill_window();
     assert!(
         pid_alive(daemon_pid),
         "第一个窗口进程组被杀后独立 daemon 必须存活"
@@ -435,7 +525,7 @@ fn detached_daemon_survives_window_group_kill_and_exits_when_idle() {
         pid_alive(daemon_pid),
         "还有空闲保留期，daemon 不应在最后一个窗口断开时立刻死亡"
     );
-    assert!(socket.exists(), "空闲保留期内 socket 应保持可重连");
+    assert!(endpoint_exists(&socket), "空闲保留期内 socket 应保持可重连");
     let gone = wait_until(
         Duration::from_millis(IDLE_MS + 6000),
         Duration::from_millis(50),
@@ -447,7 +537,7 @@ fn detached_daemon_survives_window_group_kill_and_exits_when_idle() {
         elapsed >= Duration::from_millis(IDLE_MS - 200),
         "daemon 退出过早（{elapsed:?}），最后一个窗口断开后应保留至少 ~{IDLE_MS}ms"
     );
-    assert!(!socket.exists(), "daemon 退出后应删除 socket 文件");
+    assert!(!endpoint_exists(&socket), "daemon 退出后应删除 socket 文件");
     assert!(wait_until(
         Duration::from_secs(2),
         Duration::from_millis(20),
@@ -466,20 +556,20 @@ fn detached_daemon_survives_window_group_kill_and_exits_when_idle() {
         Duration::from_millis(50),
         || !pid_alive(revived_daemon.pid)
     ));
-    assert!(!socket.exists());
+    assert!(!endpoint_exists(&socket));
 
     // 5. daemon 被强杀留下残留 socket：旧 proxy 应自行退出；新窗口能清掉残留并拉起新的 daemon。
     let mut victim = LspProxy::spawn(&socket, &project);
     victim.initialize();
     let old_daemon = wait_single_daemon();
     assert_ne!(old_daemon.pid, revived_daemon.pid);
-    // SAFETY: SIGKILL 仅发给本测试确认的 daemon pid。
-    assert_eq!(unsafe { libc::kill(old_daemon.pid, libc::SIGKILL) }, 0);
+    kill_daemon(old_daemon.pid);
     assert!(wait_until(
         Duration::from_secs(3),
         Duration::from_millis(20),
         || !pid_alive(old_daemon.pid)
     ));
+    #[cfg(unix)]
     assert!(
         socket.exists(),
         "SIGKILL 不会执行 SocketGuard，socket 应残留"
@@ -504,7 +594,7 @@ fn detached_daemon_survives_window_group_kill_and_exits_when_idle() {
         Duration::from_millis(50),
         || !pid_alive(new_daemon.pid)
     ));
-    assert!(!socket.exists());
+    assert!(!endpoint_exists(&socket));
 
     // 6. 两个窗口同时冷启动：竞争锁失败的一方看到已有 daemon 后立即退出，不能留一个阻塞的 daemon。
     let mut left = LspProxy::spawn(&socket, &project);
@@ -536,9 +626,10 @@ fn detached_daemon_survives_window_group_kill_and_exits_when_idle() {
         ),
         "最后一个窗口断开且空闲超时后 daemon 应退出"
     );
-    assert!(!socket.exists());
+    assert!(!endpoint_exists(&socket));
+    #[cfg(unix)]
     assert!(
-        lock.exists(),
+        socket.with_extension("lock").exists(),
         "lock 文件保留属正常，进程退出后 flock 自动释放"
     );
 }
