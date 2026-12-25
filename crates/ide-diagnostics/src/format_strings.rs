@@ -53,8 +53,8 @@ fn parse_format(format: &str) -> Parsed {
         }
         if i < chars.len() && chars[i] == '$' && i > digits_start {
             let n: String = chars[digits_start..i].iter().collect();
-            match n.parse::<usize>() {
-                Ok(n) if n > 0 => explicit = Some(n - 1),
+            match n.parse::<i32>() {
+                Ok(n) if n > 0 => explicit = Some((n - 1) as usize),
                 _ => return Parsed::Malformed,
             }
             i += 1;
@@ -93,7 +93,12 @@ fn parse_format(format: &str) -> Parsed {
         }
         if conversion == 't' || conversion == 'T' {
             // 日期时间还要一个后缀字符
-            if i >= chars.len() {
+            // Formatter accepts only the specified date/time suffixes (case-sensitive).
+            const DATE_TIME_SUFFIXES: &str = "HIklMSLNpzZsQBbhAaCYyjmdeRTrDFc";
+            if !chars
+                .get(i)
+                .is_some_and(|c| DATE_TIME_SUFFIXES.contains(*c))
+            {
                 return Parsed::Malformed;
             }
             i += 1;
@@ -163,17 +168,25 @@ fn mismatch(db: &dyn Db, conversion: char, ty: &Ty) -> bool {
         other => other.unboxed(db),
     };
     let is_string = is_class(db, ty, "java/lang/String");
+    let character = unboxed == Some(PrimitiveType::Char);
+    let long = unboxed == Some(PrimitiveType::Long);
+    let big_integer = is_class(db, ty, "java/math/BigInteger");
+    let big_decimal = is_class(db, ty, "java/math/BigDecimal");
     let integral = matches!(
         unboxed,
         Some(PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Int | PrimitiveType::Long)
-    ) || is_class(db, ty, "java/math/BigInteger");
-    let floating = matches!(unboxed, Some(PrimitiveType::Float | PrimitiveType::Double))
-        || is_class(db, ty, "java/math/BigDecimal");
+    ) || big_integer;
+    let floating =
+        matches!(unboxed, Some(PrimitiveType::Float | PrimitiveType::Double)) || big_decimal;
     let boolean = unboxed == Some(PrimitiveType::Boolean);
     match conversion {
-        'd' | 'o' | 'x' | 'X' => is_string || boolean || floating,
-        'e' | 'E' | 'f' | 'g' | 'G' | 'a' | 'A' => is_string || boolean || integral,
-        'c' | 'C' => is_string || boolean || floating,
+        'd' | 'o' | 'x' | 'X' => is_string || boolean || floating || character,
+        'e' | 'E' | 'f' | 'g' | 'G' => is_string || boolean || integral || character,
+        'a' | 'A' => is_string || boolean || integral || character || big_decimal,
+        'c' | 'C' => is_string || boolean || floating || long || big_integer,
+        // Long is the only supported primitive/wrapper for date/time conversions.
+        // Other reference types may implement TemporalAccessor, so remain conservative.
+        't' | 'T' => is_string || unboxed.is_some_and(|p| p != PrimitiveType::Long),
         _ => false,
     }
 }
