@@ -302,7 +302,7 @@ impl Checker<'_> {
             | LocalKind::ForeachVar => {}
             _ => return None,
         }
-        let start = match self.root.covering_element(local.decl_range) {
+        let start = match self.root.covering_element(self.result.local_decl_range(id)) {
             syntax::NodeOrToken::Node(node) => node,
             syntax::NodeOrToken::Token(token) => token.parent()?,
         };

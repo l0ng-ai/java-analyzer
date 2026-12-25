@@ -531,7 +531,7 @@ impl Inverter<'_> {
         let hir::BodyId::Method(method) = local.body else {
             return;
         };
-        let decl_range = hir::infer(self.db, local.body).local(local.id).decl_range;
+        let decl_range = hir::infer(self.db, local.body).local_decl_range(local.id);
         let Some(index) = hir::body_syntax(self.db, local.body)
             .and_then(|(_, node)| node.children().find_map(ast::ParamList::cast))
             .and_then(|list| {

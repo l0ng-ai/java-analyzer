@@ -103,11 +103,12 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if data.kind != LocalKind::Local {
         return;
     }
+    let decl_range = infer.local_decl_range(local.id);
 
     // 声明必须是 `T x = init;`：单个声明符、有初值、直接位于块里
     let Some(declarator) = ctx
         .root
-        .covering_element(data.decl_range)
+        .covering_element(decl_range)
         .ancestors()
         .find_map(ast::VariableDeclarator::cast)
     else {
@@ -344,21 +345,21 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
     let mut outputs = Vec::new();
     let mut types = Vec::new();
 
-    for data in infer.locals() {
+    for (_, decl_range, data) in infer.locals_with_ranges() {
         if matches!(
             data.kind,
             LocalKind::LocalClassField | LocalKind::LocalClassMethod
         ) {
             continue;
         }
-        let Some(id) = infer.local_at_decl(data.decl_range) else {
+        let Some(id) = infer.local_at_decl(decl_range) else {
             continue;
         };
         let def = Definition::Local(LocalDef { body, id });
         let refs: Vec<Reference> = references_in_file(ctx.db, ctx.file, &def, data.name.as_str());
         let inside = |r: &&Reference| selection.contains_range(r.range);
         let used_after = refs.iter().any(|r| r.range.start() >= selection.end());
-        let declared_inside = selection.contains_range(data.decl_range);
+        let declared_inside = selection.contains_range(decl_range);
 
         if declared_inside {
             if used_after {
@@ -366,14 +367,14 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
             }
             continue;
         }
-        if data.decl_range.start() > selection.end() || !refs.iter().any(|r| inside(&r)) {
+        if decl_range.start() > selection.end() || !refs.iter().any(|r| inside(&r)) {
             continue;
         }
         if data.ty.contains_unknown() || matches!(data.ty, Ty::Null | Ty::Intersection(_)) {
             return None;
         }
         params.push((
-            data.decl_range.start(),
+            decl_range.start(),
             data.ty.display(ctx.db),
             data.name.to_string(),
         ));
@@ -477,7 +478,9 @@ fn extracted_throws(
         };
         let infer = hir::infer(ctx.db, local.body);
         let data = infer.local(local.id);
-        if data.kind == LocalKind::CatchParam && !selection.contains_range(data.decl_range) {
+        if data.kind == LocalKind::CatchParam
+            && !selection.contains_range(infer.local_decl_range(local.id))
+        {
             return None;
         }
     }

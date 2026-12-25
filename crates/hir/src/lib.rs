@@ -37,7 +37,7 @@ pub use hir_ty::{
     find_super, find_super_keeping_raw, functional_method, infer, infer_annotation_value,
     inherited_field, is_accessible, is_accessible_via, is_assignable, is_constructor_accessible,
     is_subtype, lookup_field, lookup_methods, lower_type_ref, lub, method_data, method_flags,
-    method_sig, non_interface_components, resolve_call, this_ty, type_param_bounds,
+    method_sig, non_interface_components, resolve_call, suspend_lru, this_ty, type_param_bounds,
     type_param_name, Arg, BodyId, BodyTree, CallInfo, FieldCandidate, InferDiagnostic,
     InferDiagnosticKind, InferenceResult, InheritedField, LocalData, LocalId, LocalKind,
     MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,

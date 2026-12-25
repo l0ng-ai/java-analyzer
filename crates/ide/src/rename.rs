@@ -635,7 +635,8 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                     .min_by_key(|body| body.len())
                     .copied()
             };
-            let own_scope = scope_of(result.local(local.id).decl_range);
+            let own_decl = result.local_decl_range(local.id);
+            let own_scope = scope_of(own_decl);
             let uses: Vec<TextRange> = result
                 .resolutions()
                 .filter(|(_, r)| matches!(r, hir::Resolution::Local(id) if *id == local.id))
@@ -650,12 +651,11 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                 }
                 // 被改名的符号自己在局部类、匿名类里时照旧：方法体里有同名的局部符号就冲突
                 // （改名后可能遮蔽外层的同名符号）
-                let scope = scope_of(other.decl_range);
+                let scope = scope_of(result.local_decl_range(id as u32));
                 own_scope.is_some() || scope == own_scope || used_in(scope)
             });
             // 局部类、匿名类里同名的字段：类体里用到了被改名的符号时，改名后会被字段捕获；
             // 被改名的符号自己声明在这个类里时只是合法地遮蔽自己类的字段
-            let own_decl = result.local(local.id).decl_range;
             let field_capture = body_node
                 .iter()
                 .flat_map(|node| node.descendants())

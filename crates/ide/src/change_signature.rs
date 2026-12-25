@@ -745,16 +745,21 @@ const SCOPE_KINDS: &[SyntaxKind] = &[
 ];
 
 /// 局部符号在 `offset` 处是否可见。
-fn local_in_scope(root: &SyntaxNode, local: &LocalData, offset: TextSize) -> bool {
+fn local_in_scope(
+    root: &SyntaxNode,
+    local: &LocalData,
+    decl_range: TextRange,
+    offset: TextSize,
+) -> bool {
     if matches!(
         local.kind,
         LocalKind::LocalClassField | LocalKind::LocalClassMethod
-    ) || local.decl_range.end() > offset
-        || !root.text_range().contains_range(local.decl_range)
+    ) || decl_range.end() > offset
+        || !root.text_range().contains_range(decl_range)
     {
         return false;
     }
-    let node = match root.covering_element(local.decl_range) {
+    let node = match root.covering_element(decl_range) {
         syntax::NodeOrToken::Node(node) => node,
         syntax::NodeOrToken::Token(token) => match token.parent() {
             Some(node) => node,
@@ -980,7 +985,7 @@ fn body_local_conflict(
     };
     // The scope the equal-name symbol belongs to, so that a legal shadow in a nested
     // construct is not refused when nothing re-binds
-    let scope_of = |local: &LocalData| {
+    let scope_of = |local: &LocalData, decl_range: TextRange| {
         let kind = match local.kind {
             LocalKind::CatchParam => SyntaxKind::CATCH_CLAUSE,
             LocalKind::Resource => SyntaxKind::TRY_STMT,
@@ -989,15 +994,16 @@ fn body_local_conflict(
             LocalKind::LocalClassField => SyntaxKind::CLASS_BODY,
             _ => SyntaxKind::BLOCK,
         };
-        root.covering_element(local.decl_range)
+        root.covering_element(decl_range)
             .ancestors()
             .find(|n| n.kind() == kind)
     };
     for (lid, local) in result.locals().iter().enumerate() {
+        let decl_range = result.local_decl_range(lid as u32);
         if local.name != name || local.kind == LocalKind::Param || pid == Some(lid as u32) {
             continue;
         }
-        let Some(scope) = scope_of(local) else {
+        let Some(scope) = scope_of(local, decl_range) else {
             continue;
         };
         let range = scope.text_range();
@@ -1013,7 +1019,7 @@ fn body_local_conflict(
                 | SyntaxKind::CATCH_CLAUSE
                 | SyntaxKind::FOREACH_STMT => true,
                 // A block local hides the parameter only from its declaration on
-                _ => use_range.start() >= local.decl_range.end(),
+                _ => use_range.start() >= decl_range.end(),
             }
         };
         // A local in the body's outermost block is a plain redeclaration
@@ -1620,7 +1626,7 @@ impl<'a> Refactoring<'a> {
                 let ours = match self.sema.classify_name_ref(self.file, &name_ref) {
                     None => true,
                     Some(Definition::Local(local)) => {
-                        !inside(infer(db, local.body).local(local.id).decl_range)
+                        !inside(infer(db, local.body).local_decl_range(local.id))
                     }
                     Some(Definition::Field(field)) => Definition::Field(field)
                         .source(db)
@@ -2649,9 +2655,9 @@ impl<'a> Refactoring<'a> {
         if let Some(body) = self.sema.body_of(file, call) {
             let root = base_db::parse(db, file).syntax_node();
             let result = infer(db, body);
-            let found = result.locals().iter().any(|local| {
+            let found = result.locals_with_ranges().any(|(_, decl_range, local)| {
                 local.name == name.as_str()
-                    && local_in_scope(&root, local, offset)
+                    && local_in_scope(&root, local, decl_range, offset)
                     && assignable(db, platform, Some(&local.ty), ty)
             });
             if found {

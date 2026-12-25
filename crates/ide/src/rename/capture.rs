@@ -112,7 +112,7 @@ pub(super) fn field_rename(
             let node = name_ref.syntax();
             let other = match sema.classify_name_ref(file, &name_ref) {
                 Some(Definition::Local(local)) => {
-                    let decl = hir::infer(db, local.body).local(local.id).decl_range;
+                    let decl = hir::infer(db, local.body).local_decl_range(local.id);
                     if inherits && !body.contains_decl(decl) {
                         return Err(captured_error(new_name));
                     }
@@ -215,7 +215,7 @@ pub(super) fn local_rename(
     new_name: &str,
 ) -> Result<Qualified, String> {
     let sema = Semantics::new(db);
-    let decl = hir::infer(db, local.body).local(local.id).decl_range;
+    let decl = hir::infer(db, local.body).local_decl_range(local.id);
     let Some((file, body)) = hir::body_syntax(db, local.body) else {
         return Ok(Vec::new());
     };

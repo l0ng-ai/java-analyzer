@@ -562,7 +562,7 @@ impl Refactoring<'_> {
             };
             let target = match self.sema.classify_name_ref(self.file, &name_ref) {
                 Some(Definition::Local(local)) => {
-                    let decl_range = hir::infer(db, local.body).local(local.id).decl_range;
+                    let decl_range = hir::infer(db, local.body).local_decl_range(local.id);
                     pack.indices.iter().position(|&i| {
                         self.old.params[i]
                             .node

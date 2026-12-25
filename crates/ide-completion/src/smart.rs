@@ -290,7 +290,7 @@ fn add_lambda(
     // 已经在作用域里的名字不拿来当形参名
     let mut taken: Vec<String> = crate::completions::visible_locals(ctx)
         .into_iter()
-        .map(|l| l.name.to_string())
+        .map(|l| l.local.name.to_string())
         .collect();
     let mut names: Vec<String> = Vec::new();
     for ty in &params {

@@ -231,10 +231,11 @@ fn final_assignments(
     }
 
     for (idx, local) in result.locals().iter().enumerate() {
-        if !body.text_range().contains_range(local.decl_range) {
+        let decl_range = result.local_decl_range(idx as u32);
+        if !body.text_range().contains_range(decl_range) {
             continue;
         }
-        let decl = match body.covering_element(local.decl_range) {
+        let decl = match body.covering_element(decl_range) {
             syntax::NodeOrToken::Node(node) => Some(node),
             syntax::NodeOrToken::Token(token) => token.parent(),
         };
@@ -303,7 +304,7 @@ fn final_assignments(
         }
         // 没有初值的 final：只有可能重复赋值时才报
         let mut analysis = MaybeAssigned::new(targets);
-        analysis.reset_at(local.decl_range, initial);
+        analysis.reset_at(decl_range, initial);
         analysis.run(body, initial);
         for &range in analysis.reports() {
             out.push(error(
@@ -742,14 +743,20 @@ fn not_effectively_final(
             continue;
         };
         if let Some(id) = local_of(&name) {
-            if resolved_between(&name, result.local(id).decl_range)
+            if resolved_between(&name, result.local_decl_range(id))
                 && !may_be_unreachable(db, result, body, &target)
             {
                 // Existing initialized locals need no per-write allocation.
                 // Only blank declarations need the flow-analysis input.
                 let writes =
                     assigned.entry(id).or_insert_with(|| {
-                        match non_final_local_initialized(db, platform, body, result.local(id)) {
+                        match non_final_local_initialized(
+                            db,
+                            platform,
+                            body,
+                            result.local(id),
+                            result.local_decl_range(id),
+                        ) {
                             Some(true) => CaptureWrites::Initialized,
                             Some(false) => CaptureWrites::Blank(Vec::new()),
                             None => CaptureWrites::Ineligible,
@@ -794,9 +801,10 @@ fn not_effectively_final(
             continue;
         };
         let local = result.local(id);
+        let decl_range = result.local_decl_range(id);
         if in_case_label(&name)
             || in_type_position(&name)
-            || !resolved_between(&name, local.decl_range)
+            || !resolved_between(&name, decl_range)
         {
             continue;
         }
@@ -809,7 +817,7 @@ fn not_effectively_final(
             CaptureWrites::Initialized => true,
             CaptureWrites::Blank(writes) => *reassigned
                 .entry(id)
-                .or_insert_with(|| blank_local_reassigned(body, local.decl_range, writes)),
+                .or_insert_with(|| blank_local_reassigned(body, decl_range, writes)),
             CaptureWrites::Ineligible => false,
         };
         if is_resource {
@@ -827,12 +835,12 @@ fn not_effectively_final(
             ));
             continue;
         }
-        if declared_in_field_initializer(body, local.decl_range) {
+        if declared_in_field_initializer(body, decl_range) {
             continue;
         }
         let Some(boundary) = name
             .ancestors()
-            .take_while(|a| !a.text_range().contains_range(local.decl_range))
+            .take_while(|a| !a.text_range().contains_range(decl_range))
             .find(|a| {
                 matches!(
                     a.kind(),
@@ -1072,7 +1080,7 @@ fn has_constant_condition(
             })
             .unwrap_or(true),
         Some(Resolution::Local(id)) => {
-            let range = result.local(*id).decl_range;
+            let range = result.local_decl_range(*id);
             !body.text_range().contains_range(range)
                 || body
                     .covering_element(range)
@@ -1251,12 +1259,13 @@ fn non_final_local_initialized(
     platform: hir::Platform,
     body: &SyntaxNode,
     local: &hir::LocalData,
+    decl_range: TextRange,
 ) -> Option<bool> {
     // 记录紧凑构造器的形参声明在体外
-    if !body.text_range().contains_range(local.decl_range) {
+    if !body.text_range().contains_range(decl_range) {
         return None;
     }
-    let decl = match body.covering_element(local.decl_range) {
+    let decl = match body.covering_element(decl_range) {
         syntax::NodeOrToken::Node(node) => node,
         syntax::NodeOrToken::Token(token) => token.parent()?,
     };
@@ -1283,7 +1292,7 @@ fn non_final_local_initialized(
             }
             (declarator
                 .name()
-                .is_some_and(|n| n.syntax().text_range() == local.decl_range)
+                .is_some_and(|n| n.syntax().text_range() == decl_range)
                 && !has_final(&decl)
                 && !is_lombok_val(db, platform, &decl))
             .then(|| declarator.initializer().is_some())
@@ -1296,7 +1305,7 @@ fn non_final_local_initialized(
             SyntaxKind::PARAM,
         ) => (ast::Param::cast(owner.clone())
             .and_then(|p| p.name())
-            .is_some_and(|n| n.syntax().text_range() == local.decl_range)
+            .is_some_and(|n| n.syntax().text_range() == decl_range)
             && !has_final(&owner)
             && !is_lombok_val(db, platform, &owner))
         .then_some(true),
@@ -2021,9 +2030,9 @@ fn check_constructor_access(
         return;
     }
     // 实参不适用时 javac 报的是 "no suitable constructor"，不是访问错误
-    if result.diagnostics().iter().any(|diag| {
-        matches!(diag.kind, hir::InferDiagnosticKind::ArgumentMismatch { .. })
-            && (diag.range == name_range || diag.range == args.syntax().text_range())
+    if result.diagnostics().any(|(range, kind)| {
+        matches!(kind, hir::InferDiagnosticKind::ArgumentMismatch { .. })
+            && (range == name_range || range == args.syntax().text_range())
     }) {
         return;
     }
@@ -2911,7 +2920,7 @@ fn names_non_constant(
             match data.kind {
                 hir::LocalKind::Local => {
                     let decl = body
-                        .covering_element(data.decl_range)
+                        .covering_element(result.local_decl_range(*local))
                         .ancestors()
                         .find(|n| n.kind() == SyntaxKind::LOCAL_VAR_DECL);
                     decl.is_some_and(|decl| !has_final(&decl))
@@ -5238,10 +5247,11 @@ fn selector_type_declared(
         return false;
     };
     let local = result.local(*id);
+    let decl_range = result.local_decl_range(*id);
     match local.kind {
         LocalKind::Param => true,
-        LocalKind::Local if body.text_range().contains_range(local.decl_range) => {
-            let decl = match body.covering_element(local.decl_range) {
+        LocalKind::Local if body.text_range().contains_range(decl_range) => {
+            let decl = match body.covering_element(decl_range) {
                 syntax::NodeOrToken::Node(node) => Some(node),
                 syntax::NodeOrToken::Token(token) => token.parent(),
             };

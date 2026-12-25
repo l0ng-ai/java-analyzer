@@ -1019,7 +1019,7 @@ impl Checker<'_> {
             Some(Resolution::Local(id)) => {
                 let local = result.local(*id);
                 let root = throw.ancestors().last().unwrap_or_else(|| throw.clone());
-                let decl = match root.covering_element(local.decl_range) {
+                let decl = match root.covering_element(result.local_decl_range(*id)) {
                     syntax::NodeOrToken::Node(node) => Some(node),
                     syntax::NodeOrToken::Token(token) => token.parent(),
                 };
@@ -1239,8 +1239,7 @@ impl Checker<'_> {
                 .collect();
             let has_errors = result
                 .diagnostics()
-                .iter()
-                .any(|d| roots.iter().any(|r| r.text_range().contains_range(d.range)));
+                .any(|(range, _)| roots.iter().any(|r| r.text_range().contains_range(range)));
             if has_errors {
                 continue;
             }

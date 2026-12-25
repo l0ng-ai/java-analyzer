@@ -58,13 +58,15 @@ fn classify_use(
     };
     match ctx.sema.classify_name_ref(ctx.file, name_ref)? {
         Definition::Local(local) => {
-            let data = hir::infer(db, local.body).local(local.id).clone();
+            let result = hir::infer(db, local.body);
+            let decl_range = result.local_decl_range(local.id);
+            let data = result.local(local.id);
             if data.kind != LocalKind::Param {
                 return None;
             }
             let index = param_decls
                 .iter()
-                .position(|r| r.contains_range(data.decl_range))?;
+                .position(|r| r.contains_range(decl_range))?;
             Some(Use::Param(index, name_ref.syntax().text_range()))
         }
         Definition::Field(field) => {

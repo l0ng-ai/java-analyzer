@@ -239,9 +239,21 @@ pub enum LocalKind {
 pub struct LocalData {
     pub name: Name,
     pub ty: Ty,
-    /// 声明处名字节点的范围
-    pub decl_range: TextRange,
+    /// 声明处名字节点的范围（相对于推断时的子树；对外的绝对位置见
+    /// [`InferenceResult::local_decl_range`]）
+    pub(crate) decl_range: TextRange,
     pub kind: LocalKind,
+}
+
+impl LocalData {
+    pub fn new(name: Name, ty: Ty, decl_range: TextRange, kind: LocalKind) -> LocalData {
+        LocalData {
+            name,
+            ty,
+            decl_range,
+            kind,
+        }
+    }
 }
 
 /// 一个名字引用解析到了什么。
@@ -478,10 +490,9 @@ pub struct CallInfo {
     pub choice_certain: bool,
 }
 
-/// 一个体的推断结果，范围都相对于推断时用的子树（见 [`BodySource`]）：体之外的编辑
-/// （包括让体整体挪动位置的编辑）不会改变它。
-#[derive(Default, PartialEq, Eq, Debug)]
-pub(crate) struct BodyInference {
+/// 推断过程中按相对位置累积的结果；结束时冻结成紧凑的 [`BodyInference`]。
+#[derive(Default)]
+pub(crate) struct BodyInferenceBuilder {
     /// 表达式节点范围 → 类型
     expr_types: FxHashMap<TextRange, Ty>,
     /// 名字引用（`NAME_REF`）范围 → 解析结果。
@@ -495,7 +506,7 @@ pub(crate) struct BodyInference {
     diagnostics: Vec<InferDiagnostic>,
 }
 
-impl BodyInference {
+impl BodyInferenceBuilder {
     pub(crate) fn type_of(&self, expr_range: TextRange) -> Option<&Ty> {
         self.expr_types.get(&expr_range)
     }
@@ -503,46 +514,75 @@ impl BodyInference {
     pub(crate) fn resolution(&self, name_range: TextRange) -> Option<&Resolution> {
         self.resolutions.get(&name_range)
     }
+
+    /// 冻结成和查询结果一起常驻的紧凑形式：哈希表变成按范围排序的连续数组，
+    /// `Vec` 收成刚好装下的装箱切片。
+    pub(crate) fn finish(self) -> BodyInference {
+        BodyInference {
+            expr_types: freeze_map(self.expr_types),
+            resolutions: freeze_map(self.resolutions),
+            locals: self.locals.into_boxed_slice(),
+            local_decls: freeze_map(self.local_decls),
+            calls: freeze_map(self.calls),
+            diagnostics: self.diagnostics.into_boxed_slice(),
+        }
+    }
+}
+
+fn freeze_map<V>(map: FxHashMap<TextRange, V>) -> Box<[(TextRange, V)]> {
+    let mut entries: Vec<(TextRange, V)> = map.into_iter().collect();
+    entries.sort_unstable_by_key(|(range, _)| (range.start(), range.end()));
+    entries.into_boxed_slice()
+}
+
+fn lookup_range<V>(slice: &[(TextRange, V)], range: TextRange) -> Option<&V> {
+    slice
+        .binary_search_by_key(&(range.start(), range.end()), |(r, _)| (r.start(), r.end()))
+        .ok()
+        .map(|index| &slice[index].1)
+}
+
+/// 一个体的推断结果，范围都相对于推断时用的子树（见 [`BodySource`]）：体之外的编辑
+/// （包括让体整体挪动位置的编辑）不会改变它。
+#[derive(Default, PartialEq, Eq, Debug)]
+pub(crate) struct BodyInference {
+    /// 表达式节点范围 → 类型
+    expr_types: Box<[(TextRange, Ty)]>,
+    /// 名字引用（`NAME_REF`）范围 → 解析结果。
+    /// 显式构造器调用 `this(...)` / `super(...)` 以 `this` / `super` 表达式的范围为键。
+    resolutions: Box<[(TextRange, Resolution)]>,
+    locals: Box<[LocalData]>,
+    /// 声明处名字节点范围 → 局部变量
+    local_decls: Box<[(TextRange, LocalId)]>,
+    /// 实参列表（`ARG_LIST`）范围 → 调用信息
+    calls: Box<[(TextRange, CallInfo)]>,
+    diagnostics: Box<[InferDiagnostic]>,
+}
+
+impl BodyInference {
+    pub(crate) fn type_of(&self, expr_range: TextRange) -> Option<&Ty> {
+        lookup_range(&self.expr_types, expr_range)
+    }
+
+    pub(crate) fn resolution(&self, name_range: TextRange) -> Option<&Resolution> {
+        lookup_range(&self.resolutions, name_range)
+    }
 }
 
 /// 一个体的推断结果，范围是文件里的绝对位置。
 ///
 /// 内部共享按相对位置存放的 [`BodyInference`]，查询时再换算：体前面的编辑只让偏移变化，
-/// 不需要重新推断。
+/// 不需要重新推断。这里不复制局部变量和诊断，所有读取都按偏移即时换算。
 #[derive(Default, PartialEq, Eq, Debug)]
 pub struct InferenceResult {
     /// 推断用的子树在文件里的起点
     offset: TextSize,
     data: Arc<BodyInference>,
-    /// 换算成绝对位置的局部变量和诊断
-    locals: Vec<LocalData>,
-    diagnostics: Vec<InferDiagnostic>,
 }
 
 impl InferenceResult {
     pub(crate) fn new(data: Arc<BodyInference>, offset: TextSize) -> InferenceResult {
-        let locals = data
-            .locals
-            .iter()
-            .map(|local| LocalData {
-                decl_range: local.decl_range + offset,
-                ..local.clone()
-            })
-            .collect();
-        let diagnostics = data
-            .diagnostics
-            .iter()
-            .map(|diag| InferDiagnostic {
-                range: diag.range + offset,
-                kind: diag.kind.clone(),
-            })
-            .collect();
-        InferenceResult {
-            offset,
-            data,
-            locals,
-            diagnostics,
-        }
+        InferenceResult { offset, data }
     }
 
     /// 文件里的范围 → 推断时的相对范围。
@@ -551,34 +591,62 @@ impl InferenceResult {
     }
 
     pub fn type_of(&self, expr_range: TextRange) -> Option<&Ty> {
-        self.data.expr_types.get(&self.relative(expr_range)?)
+        self.data.type_of(self.relative(expr_range)?)
     }
 
     pub fn resolution(&self, name_range: TextRange) -> Option<&Resolution> {
-        self.data.resolutions.get(&self.relative(name_range)?)
+        self.data.resolution(self.relative(name_range)?)
     }
 
     pub fn local(&self, id: LocalId) -> &LocalData {
-        &self.locals[id as usize]
+        &self.data.locals[id as usize]
     }
 
     pub fn locals(&self) -> &[LocalData] {
-        &self.locals
+        &self.data.locals
+    }
+
+    /// 局部变量声明处名字节点在文件里的绝对范围。
+    pub fn local_decl_range(&self, id: LocalId) -> TextRange {
+        self.data.locals[id as usize].decl_range + self.offset
+    }
+
+    /// 复制一份把声明范围换算到绝对位置的局部变量（用于需要脱离本结果持有数据的调用方）。
+    pub fn local_with_range(&self, id: LocalId) -> LocalData {
+        let local = &self.data.locals[id as usize];
+        LocalData {
+            decl_range: local.decl_range + self.offset,
+            ..local.clone()
+        }
+    }
+
+    /// 依次给出每个局部变量的 id、声明处的绝对范围和相对数据。
+    pub fn locals_with_ranges(
+        &self,
+    ) -> impl Iterator<Item = (LocalId, TextRange, &LocalData)> + '_ {
+        let offset = self.offset;
+        self.data
+            .locals
+            .iter()
+            .enumerate()
+            .map(move |(index, local)| (index as LocalId, local.decl_range + offset, local))
     }
 
     pub fn local_at_decl(&self, name_range: TextRange) -> Option<LocalId> {
-        self.data
-            .local_decls
-            .get(&self.relative(name_range)?)
-            .copied()
+        lookup_range(&self.data.local_decls, self.relative(name_range)?).copied()
     }
 
     pub fn call_info(&self, arg_list_range: TextRange) -> Option<&CallInfo> {
-        self.data.calls.get(&self.relative(arg_list_range)?)
+        lookup_range(&self.data.calls, self.relative(arg_list_range)?)
     }
 
-    pub fn diagnostics(&self) -> &[InferDiagnostic] {
-        &self.diagnostics
+    /// 推断时报告的诊断，范围已经换算到绝对位置。
+    pub fn diagnostics(&self) -> impl Iterator<Item = (TextRange, &InferDiagnosticKind)> + '_ {
+        let offset = self.offset;
+        self.data
+            .diagnostics
+            .iter()
+            .map(move |diag| (diag.range + offset, &diag.kind))
     }
 
     pub fn expr_types(&self) -> impl Iterator<Item = (TextRange, &Ty)> {
@@ -702,7 +770,16 @@ impl BodySource {
     }
 }
 
-#[salsa::tracked]
+pub(crate) fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    let cap = if suspend { usize::MAX } else { 2048 };
+    body_source::set_lru_capacity(db, cap);
+    infer_located::set_lru_capacity(db, cap);
+    infer_tracked::set_lru_capacity(db, cap);
+}
+
+// 体推断时用到，保存的是语法树子树（GreenNode）。按 LRU 淘汰后，大工程不会让所有体的语法
+// 子树常驻，base_db::parse 的 LRU 也才能真正把不再被引用的语法树释放掉。
+#[salsa::tracked(lru = 2048)]
 fn body_source(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> Option<Arc<BodySource>> {
     let (file, node) = body_syntax(db, body)?;
     let anchor = body_anchor(&node);
@@ -725,8 +802,8 @@ pub fn infer(db: &dyn Db, body: BodyId) -> Arc<InferenceResult> {
 }
 
 /// 把按相对位置存放的推断结果放到体在文件里的当前位置上。文件每次编辑后都会重新执行，
-/// 但只是换算位置，不重新推断。
-#[salsa::tracked]
+/// 但只是换算位置，不重新推断。大工程里按 LRU 淘汰，避免所有体的推断结果常驻内存。
+#[salsa::tracked(lru = 2048)]
 fn infer_located(db: &dyn Db, ws: base_db::Workspace, body: BodyId) -> Arc<InferenceResult> {
     let data = infer_tracked(db, ws, body);
     let offset = body_syntax(db, body)
@@ -740,7 +817,8 @@ fn infer_located(db: &dyn Db, ws: base_db::Workspace, body: BodyId) -> Arc<Infer
 //
 // 只依赖体自己的语法（[`body_source`]）和签名级的查询：别的体、别的文件里的编辑，
 // 以及让这个体挪动位置的编辑，都不会让它重新执行。
-#[salsa::tracked]
+// 全量分析后所有体的推断中间结果不必常驻，超过上限按 LRU 淘汰、需要时重算。
+#[salsa::tracked(lru = 2048)]
 pub(crate) fn infer_tracked(
     db: &dyn Db,
     ws: base_db::Workspace,
@@ -757,7 +835,7 @@ pub(crate) fn infer_tracked(
     cx.infer_body(body, &node);
     cx.drop_enum_label_diagnostics(&node);
     cx.drop_enum_label_resolutions(&node);
-    Arc::new(cx.result)
+    Arc::new(cx.result.finish())
 }
 
 /// 注解元素值 `value` 的推断。注解不在任何体里：按 `class` 里的一个表达式推断。
@@ -781,7 +859,7 @@ pub fn infer_annotation_value(
     // 没有对应的体：推断只用到它所在的类
     let mut cx = InferCtx::new(db, &source, BodyId::Initializer { class, idx: 0 });
     cx.infer_expr(&value, None);
-    InferenceResult::new(Arc::new(cx.result), offset)
+    InferenceResult::new(Arc::new(cx.result.finish()), offset)
 }
 
 /// 一层"当前类"。最外层是体所属的具名类，匿名类 / 局部类的类体各压一层。
@@ -861,7 +939,7 @@ pub(crate) struct InferCtx<'a> {
     pub(crate) lombok_count_mismatches: Vec<InferDiagnostic>,
     /// 推断时选择器类型未知的 `case` 简单名标签
     unknown_labels: Vec<ast::NameExpr>,
-    result: BodyInference,
+    result: BodyInferenceBuilder,
 }
 
 /// 一次调用的接收者，用来判断按接收者代换出来的形参类型是否可靠。
@@ -926,7 +1004,7 @@ impl<'a> InferCtx<'a> {
             retarget_depth: 0,
             lombok_count_mismatches: Vec::new(),
             unknown_labels: Vec::new(),
-            result: BodyInference::default(),
+            result: BodyInferenceBuilder::default(),
         }
     }
 

@@ -452,9 +452,10 @@ pub(crate) fn dead_stores(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
         }
         for (idx, local) in result.locals().iter().enumerate() {
+            let decl_range = result.local_decl_range(idx as u32);
             if !reassigned.contains(&(idx as u32))
                 || !matches!(local.kind, LocalKind::Local | LocalKind::Param)
-                || !node.text_range().contains_range(local.decl_range)
+                || !node.text_range().contains_range(decl_range)
                 || local.name.starts_with('_')
             {
                 continue;
@@ -462,7 +463,7 @@ pub(crate) fn dead_stores(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             let Some(refs) = refs_by_local.get(&(idx as u32)) else {
                 continue;
             };
-            check_local(node, &local.name, local.decl_range, refs, out);
+            check_local(node, &local.name, decl_range, refs, out);
         }
     }
 }

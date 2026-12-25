@@ -1397,12 +1397,11 @@ fn uninitialized_reads(
         }
     }
     for (idx, local) in result.locals().iter().enumerate() {
-        if local.kind != hir::LocalKind::Local
-            || !body.text_range().contains_range(local.decl_range)
-        {
+        let decl_range = result.local_decl_range(idx as u32);
+        if local.kind != hir::LocalKind::Local || !body.text_range().contains_range(decl_range) {
             continue;
         }
-        let declarator = match body.covering_element(local.decl_range) {
+        let declarator = match body.covering_element(decl_range) {
             syntax::NodeOrToken::Node(node) => Some(node),
             syntax::NodeOrToken::Token(token) => token.parent(),
         }

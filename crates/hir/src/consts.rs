@@ -694,7 +694,7 @@ pub fn local_constant(db: &dyn Db, local: &LocalDef) -> Option<Constant> {
         return None;
     }
     let (_, node) = body_syntax(db, local.body)?;
-    let name = node.covering_element(data.decl_range);
+    let name = node.covering_element(result.local_decl_range(local.id));
     let declarator = name
         .parent()?
         .ancestors()

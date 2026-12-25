@@ -560,12 +560,11 @@ fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
     };
     inferred
         .diagnostics()
-        .iter()
-        .filter_map(|diag| {
+        .filter_map(|(range, kind)| {
             let name_ref = names
                 .iter()
-                .find(|name| name.syntax().text_range() == diag.range)?;
-            let (message, code) = match &diag.kind {
+                .find(|name| name.syntax().text_range() == range)?;
+            let (message, code) = match kind {
                 InferDiagnosticKind::UnresolvedName { name } => {
                     // import 带进来的名字解析不了时，import 那里已经报过
                     if !static_imports_resolved
@@ -583,7 +582,7 @@ fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
                 _ => return None,
             };
             Some(Diagnostic {
-                range: diag.range,
+                range,
                 message,
                 severity: Severity::Error,
                 code,
