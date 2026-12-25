@@ -14,14 +14,15 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_java-analyzer")
 }
 
+/// 名字要短：macOS 的 socket 路径最多 103 字节，默认路径还要加上缓存目录。
 fn test_dir() -> PathBuf {
     let path = PathBuf::from(format!(
-        "/tmp/java-analyzer-security-{}-{}",
+        "/tmp/ja-sec-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .subsec_nanos()
     ));
     fs::create_dir(&path).expect("创建测试目录");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("设置测试目录权限");
