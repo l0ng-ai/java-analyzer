@@ -417,8 +417,12 @@ impl Ctx<'_> {
                 && !crate::lombok_constructors::has_no_effect(annotation, decl, &self.imports)
         });
         let known = |what| {
+            let unknown_config = match what {
+                Known::Constructors => self.lombok_config.unknown_constructors,
+                Known::Members => self.lombok_config.unknown_members,
+            };
             kind == ClassKind::Class
-                && !self.lombok_config.unknown_constructors
+                && !unknown_config
                 && crate::lombok_constructors::is_known(decl, &self.imports, what)
         };
         if known(Known::Constructors) {

@@ -15,6 +15,7 @@ use base_db::{workspace, Db, FileKind, SourceFile, SourceRootKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
+use crate::lombok_constructors::Known;
 use crate::{
     binary::lower_class_file,
     data::{ClassData, ClassId, CopyOrigin, DeclIdx, ItemTree, Name, COPY_SEPARATOR},
@@ -94,7 +95,8 @@ fn lombok_config_tracked(
         chain.truncate(stop + 1);
     }
     let mut config = crate::lombok::LombokConfig {
-        unknown_constructors: !lombok_configs_are_harmless(db, workspace(db)),
+        unknown_constructors: !lombok_configs_are_harmless(db, workspace(db), Known::Constructors),
+        unknown_members: !lombok_configs_are_harmless(db, workspace(db), Known::Members),
         sets_accessors: lombok_configs_set_accessors(db, workspace(db)),
         ..Default::default()
     };
@@ -104,14 +106,14 @@ fn lombok_config_tracked(
     config
 }
 
-/// 找得到的 `lombok.config` 都不影响构造器。不按目录分：只用来决定报不报，保守一些就够了。
+/// 找得到的 `lombok.config` 都不影响 `what` 是否确定。不按目录分：只用来决定报不报，保守一些就够了。
 #[salsa::tracked]
-fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace) -> bool {
+fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace, what: Known) -> bool {
     lombok_config_files(db, ws)
         .iter()
         .map(|(_, text)| text)
         .chain(ws.lombok_configs(db).iter())
-        .all(|text| crate::lombok_constructors::config_is_harmless(text))
+        .all(|text| crate::lombok_constructors::config_is_harmless(text, what))
 }
 
 /// 找得到的 `lombok.config` 里有 `lombok.accessors.*`。和上面一样不按目录分。

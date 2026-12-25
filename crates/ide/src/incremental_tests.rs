@@ -518,27 +518,30 @@ fn deleted_field_of_a_builder_class_reaches_other_files() {
     }
 }
 
-/// 工程外面的 `lombok.config` 只决定构造器是否确定，不改变生成的成员。
+/// 工程外面的 `lombok.config` 只决定构造器和成员是否确定，不改变生成的成员。
 #[test]
-fn outer_lombok_configs_only_affect_known_constructors() {
+fn outer_lombok_configs_only_affect_what_is_known() {
     let mut fx = fixture("//- /a/A.java\npackage a; @lombok.Data class A { String name; }\n");
     let a = source(&fx, "/a/A.java");
     let class = |db: &RootDatabase| {
         let mut class = (*hir::item_tree(db, a).classes[0]).clone();
-        let known = class
-            .flags
-            .contains(hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+        let known = [
+            hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS,
+            hir::Modifiers::LOMBOK_KNOWN_MEMBERS,
+        ]
+        .map(|flag| class.flags.contains(flag));
         class.flags.remove(
             hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | hir::Modifiers::LOMBOK_KNOWN_MEMBERS,
         );
         (class, known)
     };
     let (before, known) = class(&fx.db);
-    assert!(known);
+    assert_eq!(known, [true, true]);
     for (text, expected) in [
-        ("lombok.accessors.fluent = true", true),
-        ("lombok.fieldDefaults.defaultFinal = true", false),
-        ("", true),
+        ("lombok.accessors.fluent = true", [true, true]),
+        ("lombok.builder.className = *Maker", [true, false]),
+        ("lombok.fieldDefaults.defaultFinal = true", [false, false]),
+        ("", [true, true]),
     ] {
         base_db::workspace(&fx.db)
             .set_lombok_configs(&mut fx.db)

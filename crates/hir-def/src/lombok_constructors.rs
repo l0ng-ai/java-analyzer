@@ -20,7 +20,7 @@ use syntax::{
 use crate::{data::Import, lombok::config_key};
 
 /// 要确定的是 Lombok 往类里加的哪些成员。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Known {
     /// 有哪些构造器、各有几个形参
     Constructors,
@@ -198,9 +198,35 @@ const CONFIG_KEYS: &[&str] = &[
     "lombok.tostring.onlyexplicitlyincluded",
 ];
 
-/// `lombok.config` 里每一行都认得，并且都不影响构造器。不管 `stopBubbling`：多看几个外层的文件
+/// 只影响方法、成员类型和字段常量的其他键，只用于 [`Known::Constructors`]。
+const CONFIG_KEYS_FOR_COUNT: &[&str] = &[
+    "lombok.builder.classname",
+    "lombok.copyjacksonannotationstoaccessors",
+    "lombok.fielddefaults.defaultprivate",
+    "lombok.fieldnameconstants.innertypename",
+    "lombok.fieldnameconstants.uppercase",
+    "lombok.jacksonized.jacksonversion",
+    "lombok.log.apachecommons.apiversion",
+    "lombok.standardexception.addconstructorproperties",
+];
+
+/// 打开时才影响构造器的开关（小写），写成 `false` 和没写一样。只用于 [`Known::Constructors`]。
+const CONFIG_SWITCHES: &[&str] = &[
+    "lombok.fielddefaults.defaultfinal",
+    "lombok.noargsconstructor.extraprivate",
+];
+
+/// `lombok.config` 里每一行都认得，并且都不影响 `what` 是否确定。不管 `stopBubbling`：多看几个外层的文件
 /// 只会更保守。
-pub(crate) fn config_is_harmless(text: &str) -> bool {
+pub(crate) fn config_is_harmless(text: &str, what: Known) -> bool {
+    let for_count = what == Known::Constructors;
+    let harmless = |key: &str| {
+        CONFIG_KEYS.contains(&key)
+            || (for_count && CONFIG_KEYS_FOR_COUNT.contains(&key))
+            || (key.starts_with("lombok.")
+                && key.ends_with(".flagusage")
+                && !key.contains(char::is_whitespace))
+    };
     // Lombok 按 Java 的规则分行，`str::lines` 只认 `\n`
     text.split([
         '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
@@ -208,13 +234,19 @@ pub(crate) fn config_is_harmless(text: &str) -> bool {
     .map(str::trim)
     .filter(|line| !line.is_empty() && !line.starts_with('#'))
     .all(|line| {
-        line.split_once('=').is_some_and(|(key, _)| {
-            let key = config_key(key.strip_suffix(['+', '-']).unwrap_or(key));
-            CONFIG_KEYS.contains(&key.as_str())
-                || (key.starts_with("lombok.")
-                    && key.ends_with(".flagusage")
-                    && !key.contains(char::is_whitespace))
-        })
+        let Some((key, value)) = line.split_once('=') else {
+            // `clear <键>`
+            return line
+                .strip_prefix("clear")
+                .filter(|key| for_count && key.starts_with(char::is_whitespace))
+                .map(config_key)
+                .is_some_and(|key| harmless(&key) || CONFIG_SWITCHES.contains(&key.as_str()));
+        };
+        let key = config_key(key.strip_suffix(['+', '-']).unwrap_or(key));
+        harmless(&key)
+            || (for_count
+                && CONFIG_SWITCHES.contains(&key.as_str())
+                && value.trim().eq_ignore_ascii_case("false"))
     })
 }
 
@@ -778,21 +810,44 @@ mod tests {
                 true,
             ),
             ("lombok.data.flagUsage = warning", true),
-            ("lombok.builder.className = *Creator", false),
-            ("lombok.fieldDefaults.defaultFinal = false", false),
+            ("lombok.builder.className = *Creator", true),
+            ("lombok.fieldDefaults.defaultPrivate = true", true),
+            ("lombok.fieldDefaults.defaultFinal = False", true),
+            ("lombok.fieldDefaults.defaultFinal = true", false),
+            ("lombok.fieldDefaults.defaultFinal = ", false),
+            ("lombok.noArgsConstructor.extraPrivate = false", true),
             ("lombok.noArgsConstructor.extraPrivate = true", false),
             ("dangerousconfig.lombok.disable = true", false),
             ("import ../shared.config", false),
-            ("clear lombok.accessors.chain", false),
+            ("clear lombok.accessors.chain", true),
+            ("clear lombok.fieldDefaults.defaultFinal", true),
+            ("clear lombok.something.new", false),
+            ("clearlombok.accessors.chain", false),
             ("clear lombok.data.flagUsage = x", false),
             ("lombok.accessors.chain", false),
             ("something.new = true", false),
         ] {
-            assert_eq!(config_is_harmless(text), harmless, "{text}");
+            assert_eq!(
+                config_is_harmless(text, Known::Constructors),
+                harmless,
+                "{text}"
+            );
         }
         for separator in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}"] {
             let text = format!("# x{separator}lombok.fieldDefaults.defaultFinal = true");
-            assert!(!config_is_harmless(&text), "{separator:?}");
+            assert!(
+                !config_is_harmless(&text, Known::Constructors),
+                "{separator:?}"
+            );
+        }
+        // 方法的名字按更严的规则
+        for (text, harmless) in [
+            ("lombok.accessors.chain = true", true),
+            ("lombok.builder.className = *Creator", false),
+            ("lombok.fieldDefaults.defaultFinal = false", false),
+            ("clear lombok.accessors.chain", false),
+        ] {
+            assert_eq!(config_is_harmless(text, Known::Members), harmless, "{text}");
         }
     }
 

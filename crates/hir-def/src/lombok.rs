@@ -483,6 +483,8 @@ pub struct LombokConfig {
     pub default_private: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
+    /// 同上，可能改变生成的其他成员
+    pub unknown_members: bool,
     /// 同样的范围里有 `lombok.config` 写了 `lombok.accessors.*`：构建器的设置方法叫什么受它影响，没有建模
     pub sets_accessors: bool,
 }
