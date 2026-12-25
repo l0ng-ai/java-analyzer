@@ -310,6 +310,73 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_date_suffix_and_out_of_range_argument_index() {
+        assert_eq!(parse_format("%tq"), Parsed::Malformed);
+        assert_eq!(parse_format("%T0"), Parsed::Malformed);
+        assert_eq!(parse_format("%2147483648$s"), Parsed::Malformed);
+        assert_eq!(indices("%tY %<tm %tQ %Tc"), vec![0, 0, 1, 2]);
+        assert_eq!(indices("%2147483647$s"), vec![2147483646]);
+    }
+
+    #[test]
+    fn detects_formatter_incompatible_char_long_and_big_number_types() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /Main.java
+class Main {
+    void run(char ch, Character boxed, long lng, Long boxedLong,
+             java.math.BigInteger bigInt, java.math.BigDecimal bigDec, int small) {
+        String.format("%d", ch);
+        String.format("%x", boxed);
+        String.format("%f", ch);
+        String.format("%c", lng);
+        String.format("%C", boxedLong);
+        String.format("%c", bigInt);
+        String.format("%a", bigDec);
+        String.format("%tY", small);
+        String.format("%tY", "text");
+        String.format("%c", ch);
+        String.format("%c", 65);
+        String.format("%d", bigInt);
+        String.format("%f", bigDec);
+        String.format("%a", 1.0);
+        String.format("%tQ", lng);
+        String.format("%tY", (Object) null);
+    }
+}
+//- /java/math/BigInteger.java
+package java.math;
+public class BigInteger {}
+//- /java/math/BigDecimal.java
+package java.math;
+public class BigDecimal {}
+"#,
+        );
+        let file = fx.file_by_path("/Main.java").source;
+        let source = file.text(&fx.db);
+        let diags = crate::diagnostics(&fx.db, file, &crate::DiagnosticsConfig::default());
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|diag| diag.code == DiagnosticCode::MalformedFormatString)
+            .map(|diag| &source[usize::from(diag.range.start())..usize::from(diag.range.end())])
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                "ch",
+                "boxed",
+                "ch",
+                "lng",
+                "boxedLong",
+                "bigInt",
+                "bigDec",
+                "small",
+                "\"text\""
+            ]
+        );
+    }
+
+    #[test]
     fn parses_specifiers() {
         assert_eq!(indices("%s and %d%n100%%"), vec![0, 1]);
         assert_eq!(indices("%2$s %1$s %<s"), vec![1, 0, 0]);
