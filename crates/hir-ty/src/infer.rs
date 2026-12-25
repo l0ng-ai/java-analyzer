@@ -13,6 +13,8 @@
 mod expr;
 mod pattern_scope;
 
+pub(crate) use expr::hierarchy_resolved;
+
 use std::sync::Arc;
 
 use base_db::{Db, SourceFile};

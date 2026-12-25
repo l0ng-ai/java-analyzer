@@ -12,8 +12,11 @@ use hir_def::{
 use rustc_hash::FxHashSet;
 
 use crate::{
-    lower::{field_ty, method_data, method_flags, method_sig, this_ty, type_param_bounds},
-    subtype::all_super_tys,
+    infer::hierarchy_resolved,
+    lower::{
+        field_ty, method_data, method_flags, method_sig, this_ty, type_param_bounds, MethodSig,
+    },
+    subtype::{all_super_tys, is_subtype},
     ty::{Subst, Ty, Wildcard},
 };
 
@@ -31,6 +34,11 @@ pub struct MethodCandidate {
     pub subst: Subst,
     /// 接收者是这个类的原始类型（JLS §4.8）：成员的整个签名按擦除处理
     pub raw: bool,
+    /// The exceptions a call can throw when the receiver inherits the same abstract method
+    /// from unrelated supertypes: only those every declaration allows (JLS §15.12.2.5), as
+    /// seen from the receiver. `None` when the `throws` of the declaration itself applies, and
+    /// from [`all_methods`], which does not look at exceptions.
+    pub throws: Option<Arc<[Ty]>>,
 }
 
 impl MethodCandidate {
@@ -50,6 +58,18 @@ impl MethodCandidate {
         } else {
             ret.subst(&self.subst)
         }
+    }
+
+    /// The exceptions a call can throw, as seen from the receiver.
+    fn throws_tys(&self, db: &dyn Db, platform: hir_def::Platform) -> Vec<Ty> {
+        if let Some(throws) = &self.throws {
+            return throws.to_vec();
+        }
+        let sig = method_sig(db, self.id);
+        if self.raw {
+            return sig.throws.iter().map(|t| t.erasure(db, platform)).collect();
+        }
+        sig.throws.iter().map(|t| t.subst(&self.subst)).collect()
     }
 }
 
@@ -187,6 +207,8 @@ pub fn lookup_methods(
     let mut res: Vec<MethodCandidate> = Vec::new();
     // 已经收下的签名 → 在 `res` 里的下标
     let mut seen: Vec<(Vec<Ty>, usize)> = Vec::new();
+    // The other declarations of a signature, with the index of the one that was kept
+    let mut dropped: Vec<(usize, MethodCandidate)> = Vec::new();
     for ty in all_super_tys(
         db,
         platform,
@@ -209,23 +231,35 @@ pub fn lookup_methods(
             if method.flags.is_static() && inherited_interface_static(db, *class, receiver) {
                 continue;
             }
-            let candidate = MethodCandidate {
+            let mut candidate = MethodCandidate {
                 id,
                 subst: subst.clone(),
                 // 静态方法通过类名调用，不受原始类型影响（`List.of` 照样推断元素类型）
                 raw: raw_receiver_class && !method.flags.is_static(),
+                throws: None,
             };
             let params = candidate.param_tys(db, platform);
             if let Some(&(_, at)) = seen.iter().find(|(seen_params, at)| {
                 same_signature(db, (res[*at].id, seen_params), (id, &params))
             }) {
                 if inherited_wins(db, platform, &res[at], &candidate) {
-                    res[at] = candidate;
+                    std::mem::swap(&mut res[at], &mut candidate);
                 }
+                dropped.push((at, candidate));
                 continue;
             }
             seen.push((params, res.len()));
             res.push(candidate);
+        }
+    }
+    for (at, kept) in res.iter_mut().enumerate() {
+        let others: Vec<&MethodCandidate> = dropped
+            .iter()
+            .filter(|(kept_at, _)| *kept_at == at)
+            .map(|(_, other)| other)
+            .collect();
+        if !others.is_empty() {
+            kept.throws = common_throws(db, platform, receiver, kept, &others);
         }
     }
     res
@@ -251,19 +285,17 @@ fn same_signature(
     {
         return false;
     }
-    let mut renamed = Subst::empty();
-    for idx in 0..n_type_params {
-        renamed.insert(
-            TypeParamId {
-                owner: GenericOwner::Method(id),
-                idx,
-            },
-            Ty::TypeParam(TypeParamId {
-                owner: GenericOwner::Method(other),
-                idx,
-            }),
-        );
-    }
+    let renamed = renamed_type_params(db, id, other);
+    same_bounds(db, id, other, &renamed)
+        && params
+            .iter()
+            .map(|p| p.subst(&renamed))
+            .eq(other_params.iter().cloned())
+}
+
+/// The type parameters of the generic methods `id` and `other`, as many in both, have the same
+/// bounds once those of `id` are renamed.
+fn same_bounds(db: &dyn Db, id: MethodId, other: MethodId, renamed: &Subst) -> bool {
     // class 文件里没写上界的类型参数记着 `Object`，和源码里的空上界一样
     // 两个方法的上界各在自己的声明里解析，和各自那里的 `Object` 比
     let id_platform = hir_def::Platform::of_class(db, id.class);
@@ -282,14 +314,161 @@ fn same_signature(
         type_param_bounds(db, param)
             .iter()
             .filter(|b| *b != object)
-            .map(|b| b.subst(&renamed))
+            .map(|b| b.subst(renamed))
             .collect()
     };
-    (0..n_type_params).all(|idx| bounds(id, &id_object, idx) == bounds(other, &other_object, idx))
-        && params
+    (0..method_sig(db, id).n_type_params)
+        .all(|idx| bounds(id, &id_object, idx) == bounds(other, &other_object, idx))
+}
+
+/// The type parameters of the generic method `from`, renamed to those of `to`.
+fn renamed_type_params(db: &dyn Db, from: MethodId, to: MethodId) -> Subst {
+    let mut renamed = Subst::empty();
+    for idx in 0..method_sig(db, from).n_type_params {
+        let param = |method| TypeParamId {
+            owner: GenericOwner::Method(method),
+            idx,
+        };
+        renamed.insert(param(from), Ty::TypeParam(param(to)));
+    }
+    renamed
+}
+
+/// [`MethodCandidate::throws`] of `kept`, given the other declarations of its signature that
+/// `receiver` has. `None` also when it is not certain that all of them are inherited, that a
+/// call selects them together, or which exceptions they have in common.
+fn common_throws(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    kept: &MethodCandidate,
+    others: &[&MethodCandidate],
+) -> Option<Arc<[Ty]>> {
+    // An overridden declaration is not inherited
+    let overridden = |other: &MethodCandidate| {
+        std::iter::once(kept)
+            .chain(others.iter().copied())
+            .any(|sub| {
+                sub.id.class != other.id.class
+                    && hir_def::is_subclass_of(db, sub.id.class, other.id.class)
+            })
+    };
+    let unrelated: Vec<&MethodCandidate> = others
+        .iter()
+        .copied()
+        .filter(|other| other.id.class != kept.id.class && !overridden(other))
+        .collect();
+    let declared = |method: &MethodCandidate| method_sig(db, method.id).throws.clone();
+    if unrelated.is_empty() {
+        // For `close()` of a resource, which otherwise takes the first bound that declares it: in
+        // `<T extends AutoCloseable & Closeable>` the last one is the most specific
+        let overrides_all = others.iter().all(|other| {
+            other.id.class != kept.id.class
+                && hir_def::is_subclass_of(db, kept.id.class, other.id.class)
+        });
+        let throws = declared(kept);
+        return (matches!(receiver, Ty::TypeParam(_))
+            && overrides_all
+            && throws.iter().all(|ty| matches!(ty, Ty::Class(..))))
+        .then(|| throws.into());
+    }
+    if declared(kept).is_empty() && unrelated.iter().all(|other| declared(other).is_empty()) {
+        return None;
+    }
+    let is_interface = |class: ClassId| class_header(db, class).is_some_and(|d| d.is_interface());
+    let sig = method_sig(db, kept.id);
+    let erased = |sig: &MethodSig| -> Vec<Ty> {
+        sig.params.iter().map(|p| p.erasure(db, platform)).collect()
+    };
+    let public_abstract = |method: &MethodCandidate| {
+        method_flags(db, method.id).is_some_and(|flags| {
+            flags.is_abstract()
+                && (flags.visibility() == hir_def::Visibility::Public
+                    || is_interface(method.id.class))
+        })
+    };
+    let selected_together = public_abstract(kept)
+        && unrelated.iter().all(|other| {
+            let other_sig = method_sig(db, other.id);
+            public_abstract(other)
+                && other_sig.n_type_params == sig.n_type_params
+                && other_sig.varargs == sig.varargs
+                // javac calls these ambiguous: `f(T)` with `T = String` next to `f(String)`
+                && erased(&other_sig) == erased(&sig)
+                && same_bounds(
+                    db,
+                    other.id,
+                    kept.id,
+                    &renamed_type_params(db, other.id, kept.id),
+                )
+        })
+        // An interface method that a concrete superclass method implements is not selected, even
+        // when a subclass declares the method abstract again
+        && !others.iter().any(|other| {
+            !is_interface(other.id.class)
+                && method_flags(db, other.id)
+                    .is_some_and(|flags| !flags.is_abstract() && !flags.is_static())
+        });
+    if !selected_together
+        || kept
+            .param_tys(db, platform)
             .iter()
-            .map(|p| p.subst(&renamed))
-            .eq(other_params.iter().cloned())
+            .any(Ty::contains_unknown)
+    {
+        return None;
+    }
+    // The supertypes of a raw type are erased (JLS §4.8), but `all_super_tys` keeps their type
+    // arguments: a thrown type parameter would be replaced with the wrong type
+    let throws_type_params = std::iter::once(kept)
+        .chain(unrelated.iter().copied())
+        .any(|method| {
+            declared(method)
+                .iter()
+                .any(|ty| !matches!(ty, Ty::Class(..)))
+        });
+    if throws_type_params
+        && all_super_tys(db, platform, receiver)
+            .iter()
+            .any(|ty| matches!(ty, Ty::Class(class, args) if raw_receiver(db, *class, args)))
+    {
+        return None;
+    }
+    let mut common = kept.throws_tys(db, platform);
+    for other in unrelated {
+        common = common_exceptions(db, platform, &common, &other.throws_tys(db, platform))?;
+    }
+    Some(common.into())
+}
+
+/// The exceptions that both lists allow, `None` when that is not certain. An uncaught type
+/// parameter is not reported, so it must not replace an exception that is.
+fn common_exceptions(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    left: &[Ty],
+    right: &[Ty],
+) -> Option<Vec<Ty>> {
+    if !left
+        .iter()
+        .chain(right)
+        .all(|ty| exception_is_known(db, ty))
+    {
+        return None;
+    }
+    let within = |ty: &Ty, throws: &[Ty]| {
+        throws.contains(ty) || throws.iter().any(|sup| is_subtype(db, platform, ty, sup))
+    };
+    let from_left = left.iter().filter(|ty| within(ty, right));
+    let from_right = right
+        .iter()
+        .filter(|ty| !left.contains(ty) && within(ty, left));
+    Some(from_left.chain(from_right).cloned().collect())
+}
+
+/// `ty` is a class and all its supertypes resolve, so not being a subtype is certain.
+fn exception_is_known(db: &dyn Db, ty: &Ty) -> bool {
+    matches!(ty, Ty::Class(class, _) if !ty.contains_unknown()
+            && hierarchy_resolved(db, base_db::workspace(db), *class))
 }
 
 /// 接口的静态方法不会被实现类或子接口继承（JLS §8.4.8、§9.4.1）：只有接收者就是这个接口
@@ -334,7 +513,7 @@ fn inherited_wins(
         && !found_ret.contains_unknown()
         && !existing_ret.contains_unknown()
         && !matches!(existing_ret, Ty::TypeParam(_))
-        && crate::subtype::is_subtype(db, platform, &found_ret, &existing_ret)
+        && is_subtype(db, platform, &found_ret, &existing_ret)
 }
 
 /// `sub` 所在的接口继承 `sup` 所在的接口，并且 `sub` 覆写了 `sup`（JLS §9.4.1.1）。
@@ -403,6 +582,7 @@ pub fn constructors(db: &dyn Db, class: ClassId, subst: &Subst) -> Vec<MethodCan
             id: MethodId { class, idx },
             subst: subst.clone(),
             raw: false,
+            throws: None,
         })
         .collect()
 }
@@ -506,6 +686,7 @@ pub fn all_methods_matching(
                 },
                 subst: subst.clone(),
                 raw: raw_receiver_class && !method.flags.is_static(),
+                throws: None,
             };
             let params = candidate.param_tys(db, platform);
             if let Some((_, at)) = seen.iter().find(|((name, seen_params), at)| {
@@ -563,6 +744,7 @@ fn functional_candidate(
                 id,
                 subst: Subst::empty(),
                 raw: false,
+                throws: None,
             }
         }
     };
@@ -581,7 +763,27 @@ fn functional_candidate(
         id,
         subst: Subst::for_class(db, platform, id.class, args),
         raw: raw_receiver(db, id.class, args),
+        throws: functional_throws(db, platform, ty, id),
     }
+}
+
+/// [`MethodCandidate::throws`] of the abstract method `id` of the functional interface `ty`: the
+/// interface may inherit other declarations of it (JLS §9.9).
+fn functional_throws(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    ty: &Ty,
+    id: MethodId,
+) -> Option<Arc<[Ty]>> {
+    let method = method_data(db, id).filter(|method| !method.throws.is_empty())?;
+    lookup_methods(db, platform, ty, &method.name)
+        .into_iter()
+        .find(|found| {
+            method_data(db, found.id).is_some_and(|other| {
+                other.flags.is_abstract() && other.params.len() == method.params.len()
+            })
+        })?
+        .throws
 }
 
 /// 比较签名时把方法自己的类型参数换成与具体方法无关的占位：不同接口里声明的

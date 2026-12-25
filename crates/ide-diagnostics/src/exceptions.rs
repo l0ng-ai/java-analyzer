@@ -594,15 +594,17 @@ impl Checker<'_> {
             return None;
         }
         let method = hir::functional_method(self.db, self.view.platform, target)?;
-        let sig = method_sig(self.db, method.id);
-        if sig
-            .throws
+        let throws = match &method.throws {
+            Some(throws) => throws.to_vec(),
+            None => method_sig(self.db, method.id).throws.clone(),
+        };
+        if throws
             .iter()
             .any(|ty| !matches!(ty, Ty::Class(..)) || ty.contains_unknown())
         {
             return None;
         }
-        Some(sig.throws.clone())
+        Some(throws)
     }
 
     /// 构造器没有显式 `this(...)` / `super(...)` 时，隐式 `super()` 调用的那个父类无参
@@ -690,7 +692,25 @@ impl Checker<'_> {
                 .expr()
                 .and_then(|e| result.type_of(e.syntax().text_range()).cloned()),
         };
-        self.close_throws_of(&ty?, 0)
+        let ty = ty?;
+        let declared = self.close_throws_of(&ty, 0)?;
+        // A thrown type parameter is not certain, see `lambda_throws`
+        if declared.iter().all(|ty| matches!(ty, Ty::Class(..))) {
+            return self.inherited_close_throws(&ty).or(Some(declared));
+        }
+        Some(declared)
+    }
+
+    /// The exceptions of `close()` when `ty` inherits several declarations of it.
+    fn inherited_close_throws(&self, ty: &Ty) -> Option<Vec<Ty>> {
+        if !matches!(ty, Ty::Class(..) | Ty::TypeParam(_)) {
+            return None;
+        }
+        lookup_methods(self.db, self.view.platform, ty, "close")
+            .into_iter()
+            .find(|candidate| method_sig(self.db, candidate.id).params.is_empty())?
+            .throws
+            .map(|throws| throws.to_vec())
     }
 
     fn close_throws_of(&self, ty: &Ty, depth: u32) -> Option<Vec<Ty>> {

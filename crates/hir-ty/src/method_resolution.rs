@@ -473,6 +473,8 @@ pub struct Call {
     pub sig: Arc<MethodSig>,
     /// 接收者带来的代换（声明类的类型参数）
     pub receiver_subst: Subst,
+    /// [`MethodCandidate::throws`] of the chosen candidate
+    pub inherited_throws: Option<Arc<[Ty]>>,
     /// 方法（以及菱形构造时的类）的类型参数推断状态
     pub inference: Inference,
     /// 是否按可变参数展开的形式调用
@@ -562,6 +564,9 @@ impl Call {
     /// （显式写出的和由实参、目标类型推出的）。推断不出来的类型参数原样保留，
     /// 调用方必须保守处理。
     pub fn throws(&self) -> Vec<Ty> {
+        if let Some(throws) = &self.inherited_throws {
+            return throws.to_vec();
+        }
         self.sig
             .throws
             .iter()
@@ -921,6 +926,7 @@ pub fn resolve_call(
                 method: candidate.id,
                 sig: sig.clone(),
                 receiver_subst: candidate.subst.clone(),
+                inherited_throws: candidate.throws.clone(),
                 inference,
                 varargs_expanded,
                 applicable: true,
@@ -1111,6 +1117,7 @@ pub fn certainly_violates_bounds(
         method: candidate.id,
         sig: sig.clone(),
         receiver_subst: candidate.subst.clone(),
+        inherited_throws: None,
         inference: Inference::new(vec![GenericOwner::Method(candidate.id)]),
         varargs_expanded: false,
         applicable: true,

@@ -1274,9 +1274,13 @@ fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) 
 }
 
 /// 类及其所有祖先的声明父类型是否都解析成功。
-/// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 读它）。
+/// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 和 `members::exception_is_known` 读它）。
 #[salsa::tracked]
-fn hierarchy_resolved(db: &dyn base_db::Db, _ws: base_db::Workspace, class: ClassId) -> bool {
+pub(crate) fn hierarchy_resolved(
+    db: &dyn base_db::Db,
+    _ws: base_db::Workspace,
+    class: ClassId,
+) -> bool {
     std::iter::once(class)
         .chain(all_supers(db, class).iter().copied())
         .all(|c| {
