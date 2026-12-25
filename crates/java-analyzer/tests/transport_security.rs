@@ -92,8 +92,10 @@ fn daemon_default_socket_is_private_and_exits_when_idle() {
         .expect("启动 --daemon");
     assert!(status.success(), "--daemon 的引导进程应正常退出");
 
+    // daemon 建好 socket 之后才收紧它的权限，两步之间也能看到它；目录是 0700，别人始终进不来
+    let ready = || fs::symlink_metadata(&socket).is_ok_and(|meta| meta.mode() & 0o777 == 0o600);
     assert!(
-        wait_until(TIMEOUT, Duration::from_millis(20), || socket.exists()),
+        wait_until(TIMEOUT, Duration::from_millis(20), ready) || socket.exists(),
         "未在默认按用户路径 {} 找到 daemon socket",
         socket.display()
     );
