@@ -1307,6 +1307,8 @@ const EXPORT_ARGS: &[&str] = &[
     "-Dorg.gradle.configuration-cache=false",
     // Gradle 6.5 的这个属性只认 off/on/warn，传 false 会直接失败；以后的版本把 off 当 false
     "-Dorg.gradle.unsafe.configuration-cache=off",
+    // 工程可把弃用警告设为 fail；init script 读取模型会触发 Gradle 的弃用提示，不该让导出失败
+    "-Dorg.gradle.warning.mode=none",
     "-q",
     "--console=plain",
     ":javaAnalyzerModels",
