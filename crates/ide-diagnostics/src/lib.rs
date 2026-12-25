@@ -1198,20 +1198,17 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if known_here {
             continue;
         }
-        // 记录头部的组件类型可以用记录自己继承来的成员类型
-        let inherited_by_decl = node
-            .ancestors()
-            .find_map(ast::TypeDecl::cast)
-            .and_then(|decl| sema.class_of_decl(file, &decl))
-            .is_some_and(|class| hir::member_type(db, class, &name).is_some());
-        if inherited_by_decl {
-            continue;
-        }
         let on_demand = hir::on_demand_import_candidates(db, file, &name);
         // 外围各层类的继承链必须完整，否则名字可能是没解析出来的父类型的成员类型。
         // 类自己的成员类型在类头里不参与解析，所以类头里的名字从外层类查起：否则类头里
         // 解析不了的父类型（`implements Missing`）让自己的继承链不完整，从而永远不报。
-        let mut enclosing = if scope.in_class_header {
+        // 记录的组件也写在类头里
+        let in_header = scope.in_class_header
+            || node
+                .ancestors()
+                .take_while(|n| n.kind() != SyntaxKind::CLASS_BODY)
+                .any(|n| n.kind() == SyntaxKind::RECORD_DECL);
+        let mut enclosing = if in_header {
             scope.class.and_then(|class| hir::outer_class(db, class))
         } else {
             scope.class

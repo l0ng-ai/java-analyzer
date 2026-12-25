@@ -367,29 +367,41 @@ fn resolve_simple_type_with(
     // 别的版本的库里的同名成员类型，或者静态导入指名、这里却访问不到的：每一步都找不到时才用
     let mut stray = None;
     let mut current = scope.class;
+    let mut depth = 0;
     while let Some(class) = current {
         let Some(data) = own.take().cloned().or_else(|| class_header(db, class)) else {
             break;
         };
-        if let Some(idx) = data.type_params.iter().position(|p| p.name == name) {
+        let hidden = |found: ClassId| {
+            scope.annotation_name
+                && class_header(db, found)
+                    .is_some_and(|data| data.flags.contains(crate::Modifiers::SYNTHETIC))
+        };
+        let param = data.type_params.iter().position(|p| p.name == name);
+        // 同名的成员类型和类型参数谁优先（JLS §6.4.1，类头里按 javac 的查找顺序）：
+        // 类体里，直接声明的成员类型 > 类型参数 > 继承来的成员类型；
+        // 类头里，类自己的成员类型看不到，直接外层类的成员类型（含继承来的）> 类型参数，再往外反过来
+        let found = match (scope.in_class_header, depth) {
+            (true, 0) => MemberType::default(),
+            (true, 1) => find_member_type(db, class, name),
+            (true, _) if param.is_some() => MemberType::default(),
+            (false, _) if param.is_some() => MemberType {
+                own: nested_class_or_stray(db, class, name)
+                    .and_then(|(found, stray)| (!stray).then_some(found)),
+                stray: None,
+            },
+            _ => find_member_type(db, class, name),
+        };
+        if let Some(found) = found.own.filter(|found| !hidden(*found)) {
+            return Some(TypeNs::Class(found));
+        }
+        if let Some(idx) = param {
             return Some(TypeNs::TypeParam(TypeParamId {
                 owner: GenericOwner::Class(class),
                 idx: idx as u32,
             }));
         }
-        let skip_members = scope.in_class_header && Some(class) == scope.class;
-        if !skip_members {
-            let hidden = |found: ClassId| {
-                scope.annotation_name
-                    && class_header(db, found)
-                        .is_some_and(|data| data.flags.contains(crate::Modifiers::SYNTHETIC))
-            };
-            let found = find_member_type(db, class, name);
-            if let Some(found) = found.own.filter(|found| !hidden(*found)) {
-                return Some(TypeNs::Class(found));
-            }
-            stray = stray.or(found.stray.filter(|found| !hidden(*found)));
-        }
+        stray = stray.or(found.stray.filter(|found| !hidden(*found)));
         // 局部类：和它声明在同一个体里的局部类（包括它自己），然后是所在方法的类型参数
         if data.flags.contains(crate::Modifiers::LOCAL_CLASS) {
             if let Some((outer, owner)) = local_class_owner(db, class) {
@@ -409,6 +421,7 @@ fn resolve_simple_type_with(
             .outer
             .as_deref()
             .and_then(|outer| sibling_class(db, class, outer));
+        depth += 1;
     }
 
     if let Some(file) = scope.file {

@@ -661,19 +661,30 @@ pub(crate) fn nested_class_or_stray(
     class: ClassId,
     name: &str,
 ) -> Option<(ClassId, bool)> {
+    let origin = class_origin(db, class)?;
+    let declared = crate::signatures::class_header(db, class)
+        .map(|header| header.nested.iter().any(|nested| nested == name));
+    if declared == Some(false) && matches!(origin, ClassOrigin::Source { .. }) {
+        return None;
+    }
     let outer = class.binary_name(db);
     let binary_name = format!("{outer}${name}");
-    let origin = class_origin(db, class)?;
+    // 二进制名对得上的也可能是名字带 $ 的顶层类（`Box$T` 不是 `Box` 的成员）
+    let is_member = |found: &ClassId| {
+        declared != Some(false)
+            || crate::signatures::class_header(db, *found)
+                .is_none_or(|header| header.outer.as_deref() == Some(&*outer))
+    };
     if let Some(found) = class_in_origin(db, &binary_name, origin) {
-        return Some((found, false));
+        return Some((found, false)).filter(|(found, _)| is_member(found));
     }
     if matches!(origin, ClassOrigin::Source { .. }) {
         return None;
     }
-    let found = lookup_class(db, Platform::of_class(db, class), &binary_name)?;
+    let found = lookup_class(db, Platform::of_class(db, class), &binary_name).filter(is_member)?;
     let stray = class_origin(db, found)
         .is_some_and(|origin| class_in_origin(db, &outer, origin).is_some())
-        && class_data(db, class).is_none_or(|data| data.nested.iter().all(|nested| nested != name));
+        && declared != Some(true);
     Some((found, stray))
 }
 
