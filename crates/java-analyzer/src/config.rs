@@ -66,6 +66,8 @@ impl Default for CodeLensUserConfig {
 pub struct MavenConfig {
     /// 本地仓库缺件时是否调用 `mvn`
     pub use_cli: bool,
+    /// Maven 的安装目录；不设置时用 Maven Wrapper 或 `PATH` 上的 `mvn`
+    pub home: Option<PathBuf>,
     /// Maven 本地仓库的位置；不设置时按 Maven 的规则从 `settings.xml` 等处找
     pub local_repository: Option<PathBuf>,
     /// 代替 `~/.m2/settings.xml` 的设置文件（相当于 `mvn -s`）
@@ -78,6 +80,7 @@ impl Default for MavenConfig {
     fn default() -> Self {
         MavenConfig {
             use_cli: true,
+            home: None,
             local_repository: None,
             settings: None,
             profiles: Vec::new(),
@@ -421,6 +424,7 @@ impl Config {
     /// 影响正在进行的导入。
     pub fn apply_project_model_settings(&self) {
         project_model::set_maven_setup(project_model::MavenSetup {
+            home: self.user.maven.home.clone(),
             settings: self.user.maven.settings.clone(),
             local_repository: self.user.maven.local_repository.clone(),
             profiles: self.user.maven.profiles.clone(),
@@ -441,6 +445,7 @@ fn project_model_options_differ(a: &UserConfig, b: &UserConfig) -> bool {
     a.jdk_home != b.jdk_home
         || a.encoding != b.encoding
         || a.maven.use_cli != b.maven.use_cli
+        || a.maven.home != b.maven.home
         || a.maven.local_repository != b.maven.local_repository
         || a.maven.settings != b.maven.settings
         || a.maven.profiles != b.maven.profiles
@@ -481,6 +486,16 @@ mod tests {
         assert!(!c.update(selected));
         assert!(c.update(json!({})), "清空选择也要重新导入");
         assert!(c.user.maven.profiles.is_empty());
+    }
+
+    #[test]
+    fn maven_home_triggers_reload() {
+        let mut c = config(json!({}));
+        let selected = json!({ "maven": { "home": "/opt/maven" } });
+        assert!(c.update(selected.clone()));
+        assert_eq!(c.user.maven.home, Some("/opt/maven".into()));
+        assert!(!c.update(selected));
+        assert!(c.update(json!({ "maven": { "home": null } })));
     }
 
     #[test]

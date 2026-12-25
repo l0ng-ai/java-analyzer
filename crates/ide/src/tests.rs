@@ -799,6 +799,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         name: name.to_owned(),
         root: PathBuf::from(format!("/{name}")),
         source_roots: Vec::new(),
+        compilations: Default::default(),
         language_level: None,
         test_language_level: None,
         api_release: None,
@@ -806,6 +807,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         dependencies,
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -1451,6 +1453,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             name: "app".to_owned(),
             root: PathBuf::from("/app"),
             source_roots,
+            compilations: Default::default(),
             language_level: None,
             test_language_level: None,
             api_release: None,
@@ -1458,6 +1461,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -1605,6 +1609,53 @@ fn rename_local_variable() {
     let change = crate::rename::rename(&fx.db, position(&fx), "total").unwrap();
     let text = &apply_change(&fx, &change)[0].1;
     assert_eq!(text, "class Main {\n    int f() {\n        int total = 1;\n        total++;\n        return total;\n    }\n}\n");
+}
+
+#[test]
+fn rename_field_qualifies_captured_references_in_other_files() {
+    let fx = fixture(
+        r#"
+//- /base/Base.java
+package base;
+public class Base {
+    protected static int co$0unt;
+    protected int size;
+}
+//- /app/Imported.java
+package app;
+import static base.Base.count;
+class Imported { int f(int n) { return count + n; } int g() { return count; } }
+//- /app/Sub.java
+package app;
+class Sub extends base.Base { int f(int n) { return count + n; } int g() { return count; } }
+"#,
+    );
+    let change = crate::rename::rename(&fx.db, position(&fx), "n").unwrap();
+    let files = apply_change(&fx, &change);
+    assert!(
+        files[0].1.contains("import static base.Base.n;"),
+        "{files:?}"
+    );
+    assert!(files[0]
+        .1
+        .contains("{ return base.Base.n + n; } int g() { return n; }"));
+    assert!(files[1]
+        .1
+        .contains("{ return Sub.n + n; } int g() { return n; }"));
+}
+
+#[test]
+fn rename_field_rejects_capture_it_cannot_qualify() {
+    // `Mid.n` hides the renamed field in `Sub`: neither `this.n` nor `super.n` reaches it
+    let fx = fixture(
+        r#"
+class Base { int co$0unt; }
+class Mid extends Base { int n; }
+class Sub extends Mid { int f() { return count + n; } }
+"#,
+    );
+    assert!(crate::rename::rename(&fx.db, position(&fx), "n").is_err());
+    assert!(crate::rename::rename(&fx.db, position(&fx), "m").is_ok());
 }
 
 #[test]
@@ -2306,6 +2357,203 @@ fn assist_add_import_outside_annotation_keeps_all_kinds() {
     assert_eq!(import_candidates(&fx), ["a.Value", "b.Value"]);
 }
 
+/// 把 fixture 的文件（`loose` 除外）放进同一个模块，再列出 8 个以后接着列的导入。
+fn more_import_candidates(
+    text: &str,
+    loose: &[&str],
+    class_paths: base_db::ClassPaths,
+) -> Vec<String> {
+    use base_db::{salsa::Setter, workspace, FileEntry, FileKind, ModuleId, SourceRootKind};
+
+    let mut fx = fixture(text);
+    fx.set_language_level(21);
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for file in fx
+        .files
+        .iter()
+        .filter(|f| !loose.contains(&f.path.as_str()))
+    {
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(0)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+    }
+    ws.set_files(&mut fx.db).to(std::sync::Arc::new(files));
+    ws.set_class_paths(&mut fx.db)
+        .to(std::sync::Arc::new(class_paths));
+    let (_, file_id, offset) = fx.position();
+    let range = TextRange::empty(offset);
+    let assists = crate::assists::assists(&fx.db, crate::FileRange { file_id, range });
+    let first = assists.iter().filter(|a| a.id == "add_import").count();
+    assert!(first <= 8, "{first}");
+    let more: Vec<String> = assists
+        .iter()
+        .filter(|a| a.id == crate::ADD_IMPORT_MORE)
+        .map(|a| a.label.rsplit(' ').next().unwrap().to_owned())
+        .collect();
+    assert!(more.is_empty() || first == 8);
+    more
+}
+
+/// 10 个同名的嵌套类排在最前面（包名大写），`main` 是光标所在的类。
+fn crowded_by_nested(name: &str, main: &str) -> String {
+    let mut text = String::new();
+    for i in 0..10 {
+        text.push_str(&format!(
+            "//- /Api/C{i}.java\npackage Api;\npublic class C{i} {{ public static @interface {name} {{}} }}\n"
+        ));
+    }
+    text.push_str("//- /app/Main.java\npackage app;\n\n");
+    text.push_str(main);
+    text
+}
+
+/// 同名的嵌套类占满前 8 个时，后面肯定能导入的顶层类接着列。
+#[test]
+fn assist_add_import_lists_top_level_classes_past_the_limit() {
+    let field = crowded_by_nested("Message", "class Main {\n    Mess$0age m;\n}\n");
+    let classes = r#"
+//- /org/ai/Message.java
+package org.ai;
+public interface Message {}
+//- /org/mail/Message.java
+package org.mail;
+public class Message {}
+//- /org/hidden/Message.java
+package org.hidden;
+class Message {}
+//- /z/Outer.java
+package z;
+public class Outer {}
+//- /z/Outer/Message.java
+package z.Outer;
+public class Message {}
+//- /testdata/Message.java
+package testdata;
+public class Message {}
+//- /misnamed/Other.java
+package misnamed;
+public class Message {}
+//- /accents/Message.java
+package a²;
+public class Message {}
+"#;
+    let more = |text: &str| {
+        let text = format!("{text}{classes}");
+        more_import_candidates(&text, &["/testdata/Message.java"], Default::default())
+    };
+    let expected = ["org.ai.Message", "org.mail.Message"];
+    assert_eq!(more(&field), expected);
+    // 没有包的类不能导入（只有写在表达式里时才是没解析的名字）
+    let call = field.replace("Mess$0age m;", "Object m = Mess$0age.of();");
+    let call = format!("//- /Message.java\npublic class Message {{}}\n{call}");
+    assert_eq!(more(&call), expected);
+    // 要的是值，不是类型
+    let value = field.replace("Mess$0age m;", "Object m = Mess$0age;");
+    assert!(more(&value).is_empty());
+    // 有 `module-info.java`（没写完的也算）时，模块不一定读得到
+    for declaration in ["", "module ", "module app {}"] {
+        let text = format!("//- /module-info.java\n{declaration}\n{field}");
+        assert!(more(&text).is_empty(), "{declaration}");
+    }
+    // 光标所在的文件不属于工程
+    let text = format!("{field}{classes}");
+    assert!(more_import_candidates(&text, &["/app/Main.java"], Default::default()).is_empty());
+
+    // 注解位置只列注解类型
+    let annotation = crowded_by_nested("Message", "@Mess$0age\nclass Main {}\n");
+    let text = format!(
+        "{annotation}//- /org/ai/Message.java\npackage org.ai;\npublic @interface Message {{}}\n//- /org/mail/Message.java\npackage org.mail;\npublic class Message {{}}\n"
+    );
+    assert_eq!(
+        more_import_candidates(&text, &[], Default::default()),
+        ["org.ai.Message"]
+    );
+
+    // 顶层类再多也有上限
+    let mut many = field;
+    for i in 10..70 {
+        many.push_str(&format!(
+            "//- /p{i}/Message.java\npackage p{i};\npublic class Message {{}}\n"
+        ));
+    }
+    assert_eq!(
+        more_import_candidates(&many, &[], Default::default()).len(),
+        42
+    );
+}
+
+/// 库里的类：名字写不进 import 的、jar 里路径和类名对不上的不列。JDK 的包里别处的类也不列。
+#[test]
+fn assist_add_import_lists_only_importable_library_classes() {
+    use classfile::{ClassContainer, ClassPath};
+
+    struct Jar(bool);
+    impl ClassContainer for Jar {
+        fn is_jdk(&self) -> bool {
+            self.0
+        }
+        fn display_name(&self) -> String {
+            "lib.jar".into()
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("/nonexistent/lib.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn class_summaries(&self) -> Vec<classfile::ClassSummary> {
+            if self.0 {
+                return vec![classfile::ClassSummary {
+                    name: "sys/Jdk".into(),
+                    access: 1,
+                    super_name: None,
+                    interfaces: Vec::new(),
+                    at_own_path: true,
+                }];
+            }
+            [
+                ("BOOT-INF/classes/boot/Message", "boot/Message"),
+                ("lang/enum/Message", "lang/enum/Message"),
+                ("lang/_/Message", "lang/_/Message"),
+                ("org/curator-test/Message", "org/curator-test/Message"),
+                ("org/a²/Message", "org/a²/Message"),
+                ("org/mail/Message", "org/mail/Message"),
+                ("org/record/Message", "org/record/Message"),
+                ("org/v/123ab/Message", "org/v/123ab/Message"),
+            ]
+            .map(|(entry, name)| classfile::ClassSummary {
+                name: name.into(),
+                access: 1,
+                super_name: None,
+                interfaces: Vec::new(),
+                at_own_path: entry == name,
+            })
+            .into()
+        }
+    }
+    let mut text = crowded_by_nested("Message", "class Main {\n    Mess$0age m;\n}\n");
+    text.push_str("//- /sys/Message.java\npackage sys;\npublic class Message {}\n");
+    let class_paths = base_db::ClassPaths::single(ClassPath::build(vec![
+        std::sync::Arc::new(Jar(false)),
+        std::sync::Arc::new(Jar(true)),
+    ]));
+    assert_eq!(
+        more_import_candidates(&text, &[], class_paths),
+        ["org.mail.Message", "org.record.Message"]
+    );
+}
+
 /// 注解位置没有注解类型可导入时，仍然提供“新建注解”的兜底操作。
 #[test]
 fn assist_add_import_on_annotation_without_annotation_type_keeps_create_annotation() {
@@ -2839,6 +3087,26 @@ class Circle imp$0lements Shape {
     let text = assist(&fx, "implement_methods").unwrap();
     assert_eq!(text.matches("import ").count(), 1, "{text}");
     assert!(text.contains("public List<Point> points()"), "{text}");
+}
+
+/// 泛型方法在父类里已经实现：两边的类型参数不是同一个，签名仍然相同；上界不同的才是另一个方法。
+#[test]
+fn assist_implement_methods_knows_inherited_generic_implementations() {
+    let service = "import java.util.function.Function;\ninterface Repo<T> { <V> V getObj(T key, Function<? super Object, V> mapper); }\nabstract class Base<T> implements Repo<T> {\n    public <V> V getObj(T key, Function<? super Object, V> mapper) { return null; }\n}\ninterface Service extends Repo<String> {}\n";
+    let fx = fixture(&format!(
+        "{service}class Impl$0 extends Base<String> implements Service {{}}\n"
+    ));
+    assert_eq!(assist(&fx, "implement_methods"), None);
+    assert_eq!(assist(&fx, "make_class_abstract"), None);
+
+    let fx = fixture(
+        "interface A { <V extends Number> void put(V value); }\nabstract class Base { public <V extends String> void put(V value) {} }\nclass Impl$0 extends Base implements A {}\n",
+    );
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert!(
+        text.contains("<V extends Number> void put(V value)"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -4011,6 +4279,7 @@ class Main {}
             name: name.to_owned(),
             root: PathBuf::from(format!("/{name}")),
             source_roots: Vec::new(),
+            compilations: Default::default(),
             language_level: None,
             api_release: None,
             test_language_level: None,
@@ -4018,6 +4287,7 @@ class Main {}
             dependencies,
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -4092,6 +4362,7 @@ record Pair(int a, int b) {}
             name: "core".to_owned(),
             root: PathBuf::from("/core"),
             source_roots: Vec::new(),
+            compilations: Default::default(),
             language_level: Some(11),
             api_release: Some(17),
             test_language_level: Some(17),
@@ -4099,6 +4370,7 @@ record Pair(int a, int b) {}
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -4281,6 +4553,7 @@ class App {}
         name: name.to_owned(),
         root: PathBuf::from(format!("/{name}")),
         source_roots: Vec::new(),
+        compilations: Default::default(),
         language_level: None,
         api_release: None,
         test_language_level: None,
@@ -4288,6 +4561,7 @@ class App {}
         dependencies: Vec::new(),
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -4420,6 +4694,7 @@ class Main extends spring.Holder {
         name: name.to_owned(),
         root: PathBuf::from(format!("/{name}")),
         source_roots: Vec::new(),
+        compilations: Default::default(),
         language_level: None,
         api_release: None,
         test_language_level: None,
@@ -4433,6 +4708,7 @@ class Main extends spring.Holder {
             .collect(),
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -4456,6 +4732,274 @@ class Main extends spring.Holder {
             .map(|d| d.message)
             .collect();
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn two_versions_of_an_interface_do_not_conflict_with_each_other() {
+    // old 和 new 是同一个库的两个版本：ext 的签名里用的是 old 那一份，app 自己写的是 new 那一份
+    use base_db::{
+        salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind, ModuleData,
+        ModuleId, ProjectGraph, Scope, SourceRootKind,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut fx = fixture(
+        r#"
+//- /old/src/main/java/lib/Base.java
+package lib;
+public interface Base<T> {
+    default T one(T t) { return t; }
+    default int two() { return 2; }
+    default <R> R three(T t, R r) { return r; }
+}
+//- /new/src/main/java/lib/Base.java
+package lib;
+public interface Base<U> {
+    default U one(U t) { return t; }
+    default int two() { return 2; }
+    default <Q> Q three(U t, Q r) { return r; }
+    default int four() { return 4; }
+}
+//- /old/src/main/java/lib/Top.java
+package lib;
+public interface Top { default int run() { return 1; } }
+//- /new/src/main/java/lib/Top.java
+package lib;
+public interface Top { default int run() { return 1; } }
+//- /old/src/main/java/lib/Sub.java
+package lib;
+public interface Sub extends Top {}
+//- /new/src/main/java/lib/Sub.java
+package lib;
+public interface Sub {}
+//- /old/src/main/java/lib/Task.java
+package lib;
+public interface Task { void go(); }
+//- /new/src/main/java/lib/Task.java
+package lib;
+public interface Task { void go(); }
+//- /old/src/main/java/lib/Job.java
+package lib;
+public interface Job extends Task { default void go() {} }
+//- /new/src/main/java/lib/Job.java
+package lib;
+public interface Job { default void go() {} }
+//- /old/src/main/java/lib/Box.java
+package lib;
+public interface Box<T> { default void open() {} }
+//- /new/src/main/java/lib/Box.java
+package lib;
+public interface Box<T> { default void open() {} }
+//- /old/src/main/java/lib/Pair.java
+package lib;
+public interface Pair<T> {
+    default void put(T t, String s) {}
+    default void put(T t, Integer i) {}
+}
+//- /new/src/main/java/lib/Pair.java
+package lib;
+public interface Pair<T> {
+    default void put(T t, Integer i) {}
+    default void put(T t, String s) {}
+}
+//- /old/src/main/java/lib/Alias.java
+package lib;
+public interface Alias<T> { default void f(T t) {} default void f(String s) {} }
+//- /new/src/main/java/lib/Alias.java
+package lib;
+public interface Alias<T> { default void f(T t) {} default void f(String s) {} }
+//- /old/src/main/java/lib/Deep.java
+package lib;
+public interface Deep<T extends CharSequence, U extends java.io.Serializable> {
+    default void f(T[][][][][][][][][][][][][][][][] t) {}
+    default void f(U[][][][][][][][][][][][][][][][] u) {}
+}
+//- /new/src/main/java/lib/Deep.java
+package lib;
+public interface Deep<T extends CharSequence, U extends java.io.Serializable> {
+    default void f(T[][][][][][][][][][][][][][][][] t) {}
+    default void f(U[][][][][][][][][][][][][][][][] u) {}
+}
+//- /ext/src/main/java/ext/ExtDeep.java
+package ext;
+public interface ExtDeep<T extends CharSequence, U extends java.io.Serializable> extends lib.Deep<T, U> {}
+//- /ext/src/main/java/ext/ExtPair.java
+package ext;
+public interface ExtPair<T> extends lib.Pair<T> {}
+//- /ext/src/main/java/ext/ExtAlias.java
+package ext;
+public interface ExtAlias<T> extends lib.Alias<T> {}
+//- /ext/src/main/java/ext/OwnAlias.java
+package ext;
+public interface OwnAlias<T> extends lib.Alias<T> { default void f(T t) {} }
+//- /ext/src/main/java/ext/ExtBase.java
+package ext;
+public interface ExtBase<T> extends lib.Base<T> {
+    default int two() { return 4; }
+    default int extra() { return 5; }
+}
+//- /ext/src/main/java/ext/ExtSub.java
+package ext;
+public interface ExtSub extends lib.Sub { default int run() { return 2; } }
+//- /ext/src/main/java/ext/ExtJob.java
+package ext;
+public interface ExtJob extends lib.Job {}
+//- /ext/src/main/java/ext/TextBox.java
+package ext;
+public interface TextBox extends lib.Box<String> {}
+//- /ext/src/main/java/ext/NumberBox.java
+package ext;
+public interface NumberBox extends lib.Box<Integer> {}
+//- /app/src/main/java/app/Valid.java
+package app;
+import ext.*;
+import lib.*;
+interface Overloads extends Pair<Long>, ExtPair<Long> {}
+interface Mapper extends Base<String>, ExtBase<String> {}
+class Both implements ExtBase<String>, Base<String> {}
+enum Kind implements Base<String>, ExtBase<String> { A }
+interface Own extends Base<String> { default String one(String s) { return s; } }
+class Overridden implements Own, ExtBase<String> {}
+class Nested {
+    void f() {
+        class Local implements Base<String>, ExtBase<String> {}
+        new Mapper() {};
+    }
+}
+//- /app/src/main/java/app/Invalid.java
+package app;
+import ext.*;
+import lib.*;
+interface Other { default int extra() { return 1; } }
+interface Unrelated extends Other, Base<String>, ExtBase<String> {}
+interface Same { default String one(String s) { return s; } }
+interface SameSignature extends Same, Base<String>, ExtBase<String> {}
+// 新版的 Sub 不再继承 Top，新版的 Job 不再继承 Task
+class NoLongerOverridden implements ExtSub, Top {}
+interface NoLongerATask extends Job, ExtJob, Task {}
+// 同一个泛型接口不能以不同的类型实参继承
+interface MixedArguments extends Box<String>, TextBox, NumberBox {}
+// f(T) 和 f(String) 是同一个类型里的两个方法
+interface TwoMethods extends Alias<String>, ExtAlias<String> {}
+class OneOverridden implements OwnAlias<String>, Alias<String> {}
+interface OneCopy extends Deep<String, String> {}
+interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
+"#,
+    );
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    let names = ["old", "ext", "new", "app"];
+    for (module, path) in [
+        (0, "/old/src/main/java/lib/Base.java"),
+        (2, "/new/src/main/java/lib/Base.java"),
+        (0, "/old/src/main/java/lib/Top.java"),
+        (2, "/new/src/main/java/lib/Top.java"),
+        (0, "/old/src/main/java/lib/Sub.java"),
+        (2, "/new/src/main/java/lib/Sub.java"),
+        (0, "/old/src/main/java/lib/Task.java"),
+        (2, "/new/src/main/java/lib/Task.java"),
+        (0, "/old/src/main/java/lib/Job.java"),
+        (2, "/new/src/main/java/lib/Job.java"),
+        (0, "/old/src/main/java/lib/Pair.java"),
+        (2, "/new/src/main/java/lib/Pair.java"),
+        (0, "/old/src/main/java/lib/Alias.java"),
+        (2, "/new/src/main/java/lib/Alias.java"),
+        (0, "/old/src/main/java/lib/Deep.java"),
+        (2, "/new/src/main/java/lib/Deep.java"),
+        (1, "/ext/src/main/java/ext/ExtDeep.java"),
+        (1, "/ext/src/main/java/ext/ExtPair.java"),
+        (1, "/ext/src/main/java/ext/ExtAlias.java"),
+        (1, "/ext/src/main/java/ext/OwnAlias.java"),
+        (0, "/old/src/main/java/lib/Box.java"),
+        (2, "/new/src/main/java/lib/Box.java"),
+        (1, "/ext/src/main/java/ext/ExtBase.java"),
+        (1, "/ext/src/main/java/ext/ExtSub.java"),
+        (1, "/ext/src/main/java/ext/ExtJob.java"),
+        (1, "/ext/src/main/java/ext/TextBox.java"),
+        (1, "/ext/src/main/java/ext/NumberBox.java"),
+        (3, "/app/src/main/java/app/Valid.java"),
+        (3, "/app/src/main/java/app/Invalid.java"),
+    ] {
+        let file = fx.file_by_path(path);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(module)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+    }
+    let module = |idx: usize, deps: &[u32]| ModuleData {
+        name: names[idx].to_owned(),
+        root: PathBuf::from(format!("/{}", names[idx])),
+        source_roots: Vec::new(),
+        compilations: Default::default(),
+        api_release: None,
+        language_level: None,
+        preview: false,
+        test_language_level: None,
+        dependencies: deps
+            .iter()
+            .map(|&m| Dependency {
+                target: DependencyTarget::Module(ModuleId(m)),
+                scope: Scope::Compile,
+            })
+            .collect(),
+        output_dirs: Vec::new(),
+        encoding: None,
+        replaced_jars: Vec::new(),
+        transitive_dependencies: false,
+    };
+    let project = ProjectGraph {
+        modules: vec![
+            module(0, &[]),
+            module(1, &[0]),
+            module(2, &[]),
+            module(3, &[2, 1]),
+        ],
+        ..ProjectGraph::default()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+
+    let errors = |path: &str| -> Vec<(String, String)> {
+        let file = fx.file_by_path(path);
+        ide_diagnostics::diagnostics(
+            &fx.db,
+            file.source,
+            &ide_diagnostics::DiagnosticsConfig::default(),
+        )
+        .into_iter()
+        .filter(|d| d.severity == ide_diagnostics::Severity::Error)
+        .map(|d| {
+            (
+                d.code.as_str().to_owned(),
+                slice(&fx, &NavFile::Source(file.file_id), d.range).to_owned(),
+            )
+        })
+        .collect()
+    };
+    let valid = errors("/app/src/main/java/app/Valid.java");
+    assert!(valid.is_empty(), "{valid:#?}");
+    // 真正的冲突照报
+    assert_eq!(
+        errors("/app/src/main/java/app/Invalid.java"),
+        [
+            "Unrelated",
+            "SameSignature",
+            "NoLongerOverridden",
+            "NoLongerATask",
+            "MixedArguments",
+            "TwoMethods",
+            "OneOverridden",
+            "OneCopy",
+            "TwoCopies"
+        ]
+        .map(|name| ("incompatible-defaults".to_owned(), name.to_owned()))
+    );
 }
 
 fn goto_in_annotation(marker: &str) -> (String, SymbolKind) {
@@ -5981,6 +6525,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         name: name.to_owned(),
         root: PathBuf::from(format!("/{name}")),
         source_roots: Vec::new(),
+        compilations: Default::default(),
         language_level: None,
         api_release: None,
         test_language_level: None,
@@ -5994,6 +6539,7 @@ fn unimported_types_complete_from_the_module_library_version() {
             .collect(),
         output_dirs: Vec::new(),
         encoding: None,
+        replaced_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {

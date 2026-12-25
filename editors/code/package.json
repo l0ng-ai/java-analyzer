@@ -2,7 +2,7 @@
   "name": "java-analyzer",
   "displayName": "java-analyzer",
   "description": "Java language support through the java-analyzer language server",
-  "version": "0.3.34",
+  "version": "0.3.36",
   "publisher": "l0ng-ai",
   "license": "MIT",
   "repository": {
@@ -123,6 +123,14 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Run `mvn` (`./mvnw` first) to download artifacts missing from the local repository (modules of a multi-module project do not need to be installed first); modules still unresolved after that get their class path from `mvn`."
+        },
+        "java-analyzer.maven.home": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "markdownDescription": "Maven installation directory. Its `bin/mvn` is run, even in projects with a Maven wrapper, and its `conf/settings.xml` is read. When unset, `mvn` is `./mvnw` or the one on `PATH`. Changing it re-imports the project."
         },
         "java-analyzer.maven.localRepository": {
           "type": [
@@ -339,6 +347,10 @@
                 "type": "string",
                 "markdownDescription": "JDK used to import the project and launch the program. Defaults to the `java-analyzer.jdkHome` setting; `[jdk]` in `java-analyzer.toml` takes precedence."
               },
+              "mavenHome": {
+                "type": "string",
+                "markdownDescription": "Maven installation directory whose `bin/mvn` is run. Defaults to the `java-analyzer.maven.home` setting; `[maven]` in `java-analyzer.toml` takes precedence."
+              },
               "mavenSettings": {
                 "type": "string",
                 "markdownDescription": "Maven settings file used instead of `~/.m2/settings.xml`. Defaults to the `java-analyzer.maven.settings` setting; `[maven]` in `java-analyzer.toml` takes precedence."
@@ -394,6 +406,10 @@
               "jdkHome": {
                 "type": "string",
                 "markdownDescription": "JDK whose sources are shown for JDK classes. Defaults to the `java-analyzer.jdkHome` setting; `[jdk]` in `java-analyzer.toml` takes precedence."
+              },
+              "mavenHome": {
+                "type": "string",
+                "markdownDescription": "Maven installation directory whose settings are used when locating sources jars. Defaults to the `java-analyzer.maven.home` setting; `[maven]` in `java-analyzer.toml` takes precedence."
               },
               "mavenSettings": {
                 "type": "string",

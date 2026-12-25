@@ -116,6 +116,17 @@ impl Inference {
         }
     }
 
+    /// 忘掉实参给 `param` 的绑定和界。
+    fn forget(&mut self, param: TypeParamId) {
+        self.bindings.remove(param);
+        self.approximate.retain(|p| *p != param);
+        self.from_raw.retain(|p| *p != param);
+        self.conflicting.retain(|p| *p != param);
+        self.upper_bounds.retain(|(p, _)| *p != param);
+        self.lower_bounds.retain(|(p, _)| *p != param);
+        self.argument_bounds.retain(|(p, _)| *p != param);
+    }
+
     fn is_inferable(&self, param: TypeParamId) -> bool {
         self.owners.contains(&param.owner) && !self.bindings.contains(param)
     }
@@ -470,6 +481,11 @@ pub struct Call {
     pub applicable: bool,
     /// 能确定调用有歧义时，另一个同样适用、又不比选中者更不具体的候选
     pub ambiguous: Option<MethodId>,
+    /// This candidate was picked by guessing: no candidate applies and this is the
+    /// first one with a fitting arity, or several apply and none is more specific
+    /// (picking by declaration order is not resolution). Diagnostics that need a
+    /// definite callee (a constructor-call cycle, for example) must not trust it.
+    pub tentative: bool,
 }
 
 impl Call {
@@ -606,6 +622,25 @@ impl Call {
     ) {
         let formal = raw_param(self, arg_idx).subst(&self.receiver_subst);
         self.inference.unify(db, platform, &formal, actual);
+    }
+
+    /// 忘掉只出现在第 `arg_idx` 个形参里的类型参数，好按重新推断的结果再约束一遍：同一个实参的两次
+    /// 结果（`Map<String, List<Item>>` 和 `Map<String, List<Book>>`）不是两个下界，合并起来只剩 `Object`。
+    pub fn forget_arg(&mut self, arg_idx: usize) {
+        // 可变参数的几个实参共用一个形参
+        if self.varargs_expanded && arg_idx + 1 >= self.sig.params.len() {
+            return;
+        }
+        let owner = GenericOwner::Method(self.method);
+        for idx in 0..self.sig.n_type_params {
+            let param = TypeParamId { owner, idx };
+            let only_here = self.sig.params.iter().enumerate().all(|(other, formal)| {
+                (other == arg_idx) == formal.mentions_params_where(&|p| p == param)
+            });
+            if only_here && !self.inference.fixed.contains(&param) {
+                self.inference.forget(param);
+            }
+        }
     }
 
     /// 返回类型。`expected` 用来确定只出现在返回类型里的类型参数；仍未确定的变成 `Unknown`。
@@ -890,6 +925,7 @@ pub fn resolve_call(
                 varargs_expanded,
                 applicable: true,
                 ambiguous: None,
+                tentative: false,
             };
             for (idx, arg) in args.iter().enumerate() {
                 if let Arg::Ty(arg_ty) = arg {
@@ -979,6 +1015,9 @@ pub fn resolve_call(
                         sig.ret = Ty::Unknown;
                         call.sig = Arc::new(sig);
                     }
+                    // Nobody is more specific and the ambiguity cannot be proven: the
+                    // declaration-order pick above is a guess, not resolution
+                    call.tentative = true;
                 }
                 call
             }
@@ -988,6 +1027,7 @@ pub fn resolve_call(
     // 没有适用的候选：返回参数个数最接近的一个，让跳转、悬停等功能仍然可用
     fallback.map(|call| Call {
         applicable: false,
+        tentative: true,
         ..call
     })
 }
@@ -1075,6 +1115,7 @@ pub fn certainly_violates_bounds(
         varargs_expanded: false,
         applicable: true,
         ambiguous: None,
+        tentative: false,
     };
     for (idx, arg) in args.iter().enumerate() {
         match arg {

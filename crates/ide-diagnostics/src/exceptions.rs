@@ -1513,8 +1513,7 @@ impl Checker<'_> {
             // 所以要整条继承链上只声明过这一个同名方法
             let same_name = std::iter::once(receiver)
                 .chain(hir::all_supers(self.db, receiver).iter().copied())
-                .filter_map(|class| hir::class_header(self.db, class))
-                .map(|d| d.methods.iter().filter(|m| m.name == name).count())
+                .map(|class| hir::methods_named(self.db, class, &name).len())
                 .sum::<usize>();
             if candidates.len() != 1
                 || candidates[0].id != method

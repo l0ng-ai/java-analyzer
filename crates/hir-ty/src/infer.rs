@@ -469,6 +469,11 @@ pub struct CallInfo {
     /// 选中的方法在这次调用里抛出的异常：接收者和推断出的类型实参已经代换进去，
     /// 还没定下来的类型参数原样保留。调用不可用或有歧义、确定不了时为 `None`。
     pub throws: Option<Vec<Ty>>,
+    /// The callee is resolution, not a guess: some candidate applied, no provable
+    /// ambiguity, and the pick was not the first-arity-fit / first-declared fallback
+    /// (see [`Call::tentative`]). Diagnostics that need a definite callee must check
+    /// this, navigation (hover, signature help) is fine with guesses.
+    pub choice_certain: bool,
 }
 
 /// 一个体的推断结果，范围都相对于推断时用的子树（见 [`BodySource`]）：体之外的编辑
@@ -749,6 +754,7 @@ pub(crate) fn infer_tracked(
     let mut cx = InferCtx::new(db, &source, body);
     cx.infer_body(body, &node);
     cx.drop_enum_label_diagnostics(&node);
+    cx.drop_enum_label_resolutions(&node);
     Arc::new(cx.result)
 }
 
@@ -844,8 +850,15 @@ pub(crate) struct InferCtx<'a> {
     pub(crate) standalone_new: bool,
     /// 当前嵌套在几层"带 lambda 的实参按目标类型重新推断"里
     pub(crate) retarget_depth: u32,
+    /// Inference owners of the call whose argument is being re-inferred against its
+    /// formal (set around `retarget_args`'s method-reference inference): the reference
+    /// may pin these from its own candidates (`new Flat<>(Blank::new)` pins the
+    /// diamond's `X` from the `Blank(String)` constructor)
+    pub(crate) retarget_owners: Option<Vec<hir_def::GenericOwner>>,
     /// Lombok 构造器的实参个数不对。单独放，体推断完才并进结果：推断的过程会看已有的诊断
     pub(crate) lombok_count_mismatches: Vec<InferDiagnostic>,
+    /// 推断时选择器类型未知的 `case` 简单名标签
+    unknown_labels: Vec<ast::NameExpr>,
     result: BodyInference,
 }
 
@@ -904,11 +917,13 @@ impl<'a> InferCtx<'a> {
             target_uncertain: false,
             call_receiver: CallReceiver::Uncertain,
             lambda_params_certain: false,
+            retarget_owners: None,
             declared_target: false,
             no_target_expr: None,
             standalone_new: false,
             retarget_depth: 0,
             lombok_count_mismatches: Vec::new(),
+            unknown_labels: Vec::new(),
             result: BodyInference::default(),
         }
     }
@@ -1151,6 +1166,7 @@ impl<'a> InferCtx<'a> {
         // 子树里的位置换成声明下标界限，才能和局部类的声明下标比较
         self.lower_ref_at(
             &lower_type(ty),
+            ty.syntax(),
             Some(self.source.decl_limit(ty.syntax().text_range().start())),
         )
     }
@@ -1170,32 +1186,56 @@ impl<'a> InferCtx<'a> {
         ) {
             return false;
         }
-        matches!(self.lower_ref(&type_ref), Ty::Class(class, _)
+        matches!(self.lower_ty(ty), Ty::Class(class, _)
             if matches!(class.binary_name(self.db).as_str(), "lombok/val" | "lombok/var"))
     }
 
-    fn lower_ref(&self, type_ref: &hir_def::TypeRef) -> Ty {
-        self.lower_ref_at(type_ref, None)
+    fn lower_ref(&self, type_ref: &hir_def::TypeRef, at: &SyntaxNode) -> Ty {
+        self.lower_ref_at(type_ref, at, None)
     }
 
-    fn lower_ref_at(&self, type_ref: &hir_def::TypeRef, limit: Option<DeclIdx>) -> Ty {
+    /// `at` 是写着这个类型的节点。
+    fn lower_ref_at(
+        &self,
+        type_ref: &hir_def::TypeRef,
+        at: &SyntaxNode,
+        limit: Option<DeclIdx>,
+    ) -> Ty {
+        let mut scope = self.scope;
+        if limit.is_some() {
+            scope.decl_limit = limit;
+        }
         // 匿名类 / 局部类的类体里，简单名可以指向从父类型继承来的成员类型
         if self.frames.len() > 1 {
             if let hir_def::TypeRef::Path(segments) = type_ref {
                 if let [segment] = segments.as_slice() {
-                    let inherited = self
-                        .frames
-                        .iter()
-                        .skip(1)
-                        .rev()
-                        .find_map(|frame| match &frame.this_ty {
-                            Ty::Class(class, _) => {
-                                hir_def::member_type(self.db, *class, &segment.name)
-                                    .map(|member| (member, &frame.this_ty))
-                            }
-                            _ => None,
-                        });
-                    if let (Some((class, site)), true) = (inherited, segment.args.is_empty()) {
+                    let inherited =
+                        self.frames
+                            .iter()
+                            .skip(1)
+                            .rev()
+                            .enumerate()
+                            .find_map(|(depth, frame)| match &frame.this_ty {
+                                Ty::Class(class, _) => {
+                                    hir_def::member_type(self.db, *class, &segment.name)
+                                        .map(|member| (member, &frame.this_ty, depth))
+                                }
+                                _ => None,
+                            });
+                    if let (Some((class, site, depth)), true) = (inherited, segment.args.is_empty())
+                    {
+                        // 更内层的局部类在前。作用域不知道块在哪里结束，要再核对一次
+                        let inner = TypeScope {
+                            decl_limit: Some(self.source.decl_limit(at.text_range().start())),
+                            ..scope
+                        };
+                        let ty = lower_type_ref(self.db, &inner, type_ref);
+                        if ty
+                            .as_class()
+                            .is_some_and(|local| self.is_local_class_inside(local, at, depth))
+                        {
+                            return ty;
+                        }
                         // 经由父类型继承来的内部类：外层实参来自把这一层看成声明它的类。
                         // 本类自己是泛型时这里是原始类型，不带外层实参
                         let own_generic = hir_def::class_header(self.db, class)
@@ -1210,11 +1250,45 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
-        let mut scope = self.scope;
-        if limit.is_some() {
-            scope.decl_limit = limit;
-        }
         lower_type_ref(self.db, &scope, type_ref)
+    }
+
+    /// `class` 是不是局部类，声明它的块或 `case` 分支包着 `at`（JLS §6.3），而且在从内往外第 `depth` 层
+    /// （从 0 数）类体之内：这样的局部类先于这一层继承来的成员类型。
+    fn is_local_class_inside(&self, class: ClassId, at: &SyntaxNode, depth: usize) -> bool {
+        let Some(data) = class_header(self.db, class) else {
+            return false;
+        };
+        let decl = self
+            .source
+            .decls
+            .iter()
+            .find(|(_, _, idx)| data.decl == Some(*idx));
+        let Some(&(_, range, _)) = decl else {
+            return false;
+        };
+        let mut bodies = 0;
+        for node in at.ancestors() {
+            match node.kind() {
+                SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE
+                    if node.text_range().contains_range(range) =>
+                {
+                    let child = node
+                        .child_or_token_at_range(range)
+                        .and_then(|c| c.into_node());
+                    if let Some(child) = child.filter(|c| c.text_range() == range) {
+                        // 没有登记成类的匿名类不在作用域里，隔着它时作用域的答案不可靠
+                        let crossed = &self.frames[self.frames.len().saturating_sub(bodies)..];
+                        return bodies <= depth
+                            && !crossed.iter().any(|frame| frame.anonymous)
+                            && self.declared_class(&child) == Some(class);
+                    }
+                }
+                kind if ast::ClassBody::can_cast(kind) => bodies += 1,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn this_ty(&self) -> Ty {
@@ -1604,7 +1678,11 @@ impl<'a> InferCtx<'a> {
         to: &Ty,
         inferred: &dyn Fn(TypeParamId) -> Option<Vec<Ty>>,
     ) -> bool {
-        let reliable = |class: ClassId| self.hierarchy_is_reliable(class);
+        // 捕获变量的上界可能退回了父类（见 `supertypes_certain`），碰到 Lombok 类时不拿它下结论
+        let captured = contains_wildcard(from);
+        let reliable = |class: ClassId| {
+            self.supertypes_are_certain(class) && (!captured || self.hierarchy_is_reliable(class))
+        };
         let in_scope = |param: TypeParamId| self.type_param_in_scope(param);
         crate::subtype::Incompatibility::new(self.db, self.platform, &reliable, &in_scope)
             .with_inferred(inferred)
@@ -1623,8 +1701,8 @@ impl<'a> InferCtx<'a> {
             || to.contains_unknown()
             || crate::method_resolution::mentions_type_param(from)
             || crate::method_resolution::mentions_type_param(to)
-            || !self.hierarchy_is_reliable(*from_class)
-            || !self.hierarchy_is_reliable(*to_class)
+            || !self.supertypes_are_certain(*from_class)
+            || !self.supertypes_are_certain(*to_class)
         {
             return false;
         }
@@ -1662,7 +1740,7 @@ impl<'a> InferCtx<'a> {
         let (Ty::Class(from_class, from_args), Ty::Class(to_class, to_args)) = (from, to) else {
             return false;
         };
-        if !self.hierarchy_is_reliable(*from_class) || !self.hierarchy_is_reliable(*to_class) {
+        if !self.supertypes_are_certain(*from_class) || !self.supertypes_are_certain(*to_class) {
             return false;
         }
         let distinct = |a: &Ty, b: &Ty| {
@@ -2777,6 +2855,9 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
+        if let (ast::Expr::NameExpr(name_expr), Ty::Unknown) = (expr, scrutinee) {
+            self.unknown_labels.push(name_expr.clone());
+        }
         let actual = self.infer_expr(expr, Some(scrutinee));
         // `case "a":` 用在 int 的 switch 上
         let constant_switch = scrutinee
@@ -2802,6 +2883,48 @@ impl<'a> InferCtx<'a> {
             ) || !self.may_be_enum_label(node, diagnostic.range)
         });
         self.result.diagnostics = diagnostics;
+    }
+
+    /// 选择器的类型推不出来时，`case` 里的简单名按作用域解析到的变量如果不可能是常量变量，标签就
+    /// 不会是它：合法的程序里只能是枚举常量。留着这个解析结果，给变量改名会改掉标签，查找引用、
+    /// 未使用检查也会把标签算作变量的使用。可能是常量变量的保留，由改名去提醒。
+    fn drop_enum_label_resolutions(&mut self, node: &SyntaxNode) {
+        let mut locals: FxHashMap<LocalId, bool> = FxHashMap::default();
+        for label in std::mem::take(&mut self.unknown_labels) {
+            let Some(name) = label.name_ref().map(|n| n.syntax().text_range()) else {
+                continue;
+            };
+            if !self.may_be_enum_label(node, name) {
+                continue;
+            }
+            let never_constant = match self.result.resolution(name) {
+                Some(Resolution::Field(field)) => {
+                    crate::constness::field_never_constant(self.db, *field)
+                }
+                Some(Resolution::Local(local)) => *locals
+                    .entry(*local)
+                    .or_insert_with(|| self.local_never_constant(node, *local)),
+                _ => false,
+            };
+            if never_constant {
+                self.result.resolutions.remove(&name);
+                self.result
+                    .expr_types
+                    .insert(label.syntax().text_range(), Ty::Unknown);
+            }
+        }
+    }
+
+    fn local_never_constant(&self, node: &SyntaxNode, local: LocalId) -> bool {
+        let data = &self.result.locals[local as usize];
+        // 形参、模式变量等没有初值。紧凑构造器的隐含形参声明在体外面，不能到体里找它的声明
+        if !matches!(data.kind, LocalKind::Local | LocalKind::LocalClassField) {
+            return true;
+        }
+        node.covering_element(data.decl_range)
+            .ancestors()
+            .find_map(ast::VariableDeclarator::cast)
+            .is_some_and(|declarator| crate::constness::local_never_constant(&declarator, &data.ty))
     }
 
     fn may_be_enum_label(&self, node: &SyntaxNode, name: TextRange) -> bool {
@@ -3031,6 +3154,7 @@ impl<'a> InferCtx<'a> {
                 method: None,
                 in_class_header: false,
                 decl_limit: Some(self.source.decl_limit(body.syntax().text_range().start())),
+                annotation_name: false,
             };
         }
         self.frames.push(Frame {
@@ -3157,7 +3281,7 @@ impl<'a> InferCtx<'a> {
             for (i, param) in params.params().enumerate() {
                 let ty = match sig.as_ref().and_then(|sig| sig.params.get(i)) {
                     Some(ty) => ty.clone(),
-                    None => self.lower_ref(&hir_def::lower_param_type(&param)),
+                    None => self.lower_ref(&hir_def::lower_param_type(&param), param.syntax()),
                 };
                 if let Some(name) = param.name() {
                     self.declare(&name, ty, LocalKind::Param);

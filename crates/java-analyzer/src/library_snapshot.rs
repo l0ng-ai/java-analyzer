@@ -291,6 +291,7 @@ mod tests {
                 path: root.join("src"),
                 kind: SourceRootKind::Main,
             }],
+            compilations: Default::default(),
             root,
             language_level: None,
             test_language_level: None,
@@ -299,6 +300,7 @@ mod tests {
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         }
     }

@@ -267,6 +267,12 @@ pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChang
             }
         }
     }
+    // 移到默认包的文件里要删掉的 package 声明
+    let removed_packages: FxHashMap<FileId, TextRange> = moves
+        .iter()
+        .filter(|(_, new_package)| new_package.is_empty())
+        .filter_map(|(file_id, _)| Some((*file_id, package_declaration(db, *file_id)?)))
+        .collect();
     let mut edits: FxHashMap<FileId, Vec<TextEdit>> = FxHashMap::default();
     let mut imports: FxHashMap<FileId, FxHashSet<String>> = FxHashMap::default();
     for (file_id, new_package) in moves {
@@ -277,6 +283,7 @@ pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChang
             new_package,
             &new_package_of_file,
             &new_package_of_class,
+            removed_packages.get(file_id).copied(),
             &mut imports,
             &mut edits,
         );
@@ -307,6 +314,12 @@ pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChang
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
         .map(|(file_id, mut list)| {
+            if let (Some(decl), Some(file)) = (
+                removed_packages.get(&file_id),
+                base_db::source_file(db, file_id),
+            ) {
+                replace_package_with_imports(file.text(db), *decl, &mut list);
+            }
             list.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
             list.dedup();
             (file_id, list)
@@ -318,6 +331,45 @@ pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChang
         file_renames: Vec::new(),
         file_creates: Vec::new(),
     }
+}
+
+/// 文件的 package 声明（连同它的注解；声明前面的文档注释不算）的范围。
+pub(crate) fn package_declaration(db: &dyn Db, file_id: FileId) -> Option<TextRange> {
+    let file = base_db::source_file(db, file_id)?;
+    let decl = Semantics::new(db).parse(file).package()?;
+    Some(decl.syntax().text_range())
+}
+
+/// 新 import 插在 package 声明之后；移到默认包时这个位置在删除范围里面。LSP 不允许修改重叠，
+/// 所以改成用这些 import 替换掉声明 `decl`，声明后面的空白保持原样。同一批里的目录移动对这个
+/// 声明的修改也不再需要。
+fn replace_package_with_imports(text: &str, decl: TextRange, edits: &mut Vec<TextEdit>) {
+    let Some(removed) = edits
+        .iter()
+        .position(|edit| edit.range.contains_range(decl) && edit.new_text.is_empty())
+    else {
+        return;
+    };
+    let mut removed = edits.remove(removed);
+    let mut imports: Vec<String> = Vec::new();
+    edits.retain(|edit| {
+        if !edit.range.is_empty() {
+            return !removed.range.contains_range(edit.range);
+        }
+        let inside =
+            removed.range.start() < edit.range.start() && edit.range.start() < removed.range.end();
+        if inside {
+            imports.extend(edit.new_text.trim().lines().map(str::to_owned));
+        }
+        !inside
+    });
+    if !imports.is_empty() {
+        imports.sort_by(|a, b| a.trim_end_matches(';').cmp(b.trim_end_matches(';')));
+        imports.dedup();
+        let line_end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        removed = TextEdit::replace(decl, imports.join(line_end));
+    }
+    edits.push(removed);
 }
 
 /// 同 `move_files`，但先检查全限定引用、包私有类型和默认包的使用。
@@ -337,6 +389,7 @@ fn move_one(
     new_package: &str,
     new_package_of_file: &FxHashMap<FileId, &str>,
     new_package_of_class: &FxHashMap<hir::ClassId, &str>,
+    removed_package: Option<TextRange>,
     imports: &mut FxHashMap<FileId, FxHashSet<String>>,
     edits: &mut FxHashMap<FileId, Vec<TextEdit>>,
 ) {
@@ -472,8 +525,22 @@ fn move_one(
     if !old_package.is_empty() {
         let prefix = format!("{old_package}.");
         let mut needed: Vec<String> = Vec::new();
+        // 只有随 package 声明一起删掉的注解用到的类不再需要 import。名字按原文找：构造函数、文档里的
+        // 用法都算；有 Unicode 转义时原文里可能找不到，照常 import
+        let only_in_removed_package = |name_ref: &ast::NameRef| {
+            removed_package.is_some_and(|decl| {
+                let name = name_ref.text();
+                decl.contains_range(name_ref.syntax().text_range())
+                    && [
+                        &text[..usize::from(decl.start())],
+                        &text[usize::from(decl.end())..],
+                    ]
+                    .iter()
+                    .all(|rest| !rest.contains(name.as_str()) && !rest.contains("\\u"))
+            })
+        };
         for name_ref in cu.syntax().descendants().filter_map(ast::NameRef::cast) {
-            if !is_simple_name_ref(&name_ref) {
+            if !is_simple_name_ref(&name_ref) || only_in_removed_package(&name_ref) {
                 continue;
             }
             let Some(Definition::Class(class)) = sema.classify_name_ref(file, &name_ref) else {

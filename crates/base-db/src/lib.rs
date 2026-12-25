@@ -13,7 +13,7 @@ mod line_idx;
 mod parse_cache;
 mod project;
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use rustc_hash::FxHashMap;
 use syntax::{ast, Parse};
@@ -27,8 +27,8 @@ pub use crate::{
     line_idx::{LineCol, LineIndex},
     parse_cache::ParseCache,
     project::{
-        Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId, ModuleData, ModuleId,
-        ProjectGraph, Scope, SourceRoot, SourceRootKind,
+        Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
+        ModuleData, ModuleId, PathFilter, ProjectGraph, Scope, SourceRoot, SourceRootKind,
     },
 };
 
@@ -89,7 +89,6 @@ pub fn dir_is_within(dir: &str, ancestor: &str) -> bool {
 /// 工作区文件相对于它所在源码根的目录（`/` 分隔、不带首尾 `/`），以及源码根的种类。
 ///
 /// 文件不属于任何已知源码根（散落文件、库源码、没有工程信息）时返回 `None`。
-/// 路径统一按 [`file_dir`] 的形式比较：`\` 换成 `/`，忽略结尾的 `/`。
 pub fn source_root_package_dir(db: &dyn Db, file: SourceFile) -> Option<(SourceRootKind, String)> {
     let entry = file_entry(db, file.file_id(db))?;
     let FileKind::Workspace {
@@ -101,19 +100,15 @@ pub fn source_root_package_dir(db: &dyn Db, file: SourceFile) -> Option<(SourceR
     };
     let project = workspace(db).project(db);
     let module = project.modules.get(module.0 as usize)?;
-    let dir = file.dir(db).replace('\\', "/");
-    let dir = dir.trim_end_matches('/');
-    let root = module
-        .source_roots
-        .iter()
-        .filter(|root| {
-            let path = root.path.to_string_lossy().replace('\\', "/");
-            dir_is_within(dir, path.trim_end_matches('/'))
-        })
-        .max_by_key(|root| root.path.components().count())?;
-    let path = root.path.to_string_lossy().replace('\\', "/");
-    let relative = dir[path.trim_end_matches('/').len()..].trim_matches('/');
-    Some((root.kind, relative.to_owned()))
+    // file_dir 会把文件系统根的末尾分隔符去掉（`/` 或 `C:/`）。
+    let dir = format!("{}/", file.dir(db));
+    let dir = Path::new(&dir);
+    let root = vfs::select_source_root(dir, module.source_root_candidates())?;
+    let relative = dir.strip_prefix(&root.path).ok()?.to_string_lossy();
+    Some((
+        root.kind,
+        relative.trim_end_matches(['/', '\\']).replace('\\', "/"),
+    ))
 }
 
 /// 文件在工程里的角色。

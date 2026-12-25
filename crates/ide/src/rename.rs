@@ -7,8 +7,13 @@
 //! - 字段：Lombok 生成的 getter / setter / wither / 构建器方法的调用，换成按新字段名生成的名字。
 //!   反过来，在这些生成的访问器上重命名等于重命名字段（`getName` → `getTitle` 把字段改成 `title`）。
 //!
+//! 改名后简单名会被局部变量、内层类的字段捕获的引用，加上 `this.`、`Outer.this.` 或类名限定
+//! （[`capture`]）。
+//!
 //! 冲突检查是保守的：只拦截确定会出错的情况（名字不合法、同一作用域里已有同名符号、
 //! 同一个类里已有参数类型擦除后相同的同名方法、目标在依赖库里）。
+
+mod capture;
 
 use base_db::Db;
 use hir::{
@@ -248,6 +253,12 @@ fn check_renameable(db: &dyn Db, def: &Definition) -> Result<(), String> {
             // 合成成员的声明位置指向触发它的字段或类：只有能归到某个字段的访问器
             // 可以重命名（实际改的是字段），其余的（`builder()`、`build()`、日志器字段 …）不行
             match def {
+                Definition::Class(class)
+                    if class_data(db, *class)
+                        .is_some_and(|d| d.flags.contains(Modifiers::SYNTHETIC)) =>
+                {
+                    return Err(generated());
+                }
                 Definition::Method(method)
                     if is_synthetic_method(db, *method) && !is_constructor(db, *method) =>
                 {
@@ -323,11 +334,12 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
         return Vec::new();
     };
     let mut classes = vec![field.class];
-    classes.extend(hir::nested_class(
-        db,
-        field.class,
-        &format!("{}Builder", data.name),
-    ));
+    // 构建器的类名可以由 `lombok.config` 或 `builderClassName` 改掉，不按名字找
+    classes.extend(
+        data.nested
+            .iter()
+            .filter_map(|name| hir::nested_class(db, field.class, name)),
+    );
     let mut res = Vec::new();
     for class in classes {
         let Some(class_data) = class_data(db, class) else {
@@ -349,6 +361,45 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
                     },
                     kind,
                 ));
+            }
+        }
+    }
+    res
+}
+
+/// 手写的构建器里 Lombok 为字段 `field` 补的私有字段，以及它的名字比字段名多出的后缀
+/// （`@Singular` 映射的 `$key` / `$value`，`@Builder.Default` 的 `$value` / `$set`）。
+pub(crate) fn builder_fields(db: &dyn Db, field: FieldId) -> Vec<(FieldId, String)> {
+    let Some(data) = class_data(db, field.class) else {
+        return Vec::new();
+    };
+    let Some(field_data) = data.fields.get(field.idx as usize) else {
+        return Vec::new();
+    };
+    let mut res = Vec::new();
+    for class in data
+        .nested
+        .iter()
+        .filter_map(|name| hir::nested_class(db, field.class, name))
+    {
+        let Some(class_data) = class_data(db, class) else {
+            continue;
+        };
+        for (idx, f) in class_data.fields.iter().enumerate() {
+            // 静态的是 `@FieldNameConstants` 的常量
+            if f.decl.is_none()
+                || f.decl != field_data.decl
+                || !f.flags.contains(Modifiers::SYNTHETIC)
+                || f.flags.is_static()
+            {
+                continue;
+            }
+            if let Some(suffix) = f.name.strip_prefix(field_data.name.as_str()) {
+                let id = FieldId {
+                    class,
+                    idx: idx as u32,
+                };
+                res.push((id, suffix.to_owned()));
             }
         }
     }
@@ -737,6 +788,8 @@ pub(crate) fn rename(
     };
 
     let mut file_renames = Vec::new();
+    // 改名后简单名会指向别的声明的引用，换成带限定的写法
+    let mut qualified = Vec::new();
     match &def {
         Definition::Method(method) => {
             check_overridden_renameable(db, *method)?;
@@ -814,6 +867,7 @@ pub(crate) fn rename(
         Definition::Field(field) => {
             add_declaration(&def, &mut items);
             add_references(&def, &mut items);
+            qualified = capture::field_rename(db, *field, &old_name, new_name)?;
             // Lombok 生成的访问器：调用点换成按新字段名生成的访问器名
             if let Some(field_data) =
                 class_data(db, field.class).and_then(|d| d.fields.get(field.idx as usize).cloned())
@@ -825,6 +879,13 @@ pub(crate) fn rename(
                 for (accessor, kind) in field_accessors(db, *field) {
                     let accessor_name = kind.name_for(&renamed);
                     add_references_as(&Definition::Method(accessor), &accessor_name, &mut items);
+                }
+                for (builder_field, suffix) in builder_fields(db, *field) {
+                    add_references_as(
+                        &Definition::Field(builder_field),
+                        &format!("{new_name}{suffix}"),
+                        &mut items,
+                    );
                 }
             }
             // 记录组件的访问器与组件同名
@@ -855,6 +916,9 @@ pub(crate) fn rename(
         Definition::Local(_) | Definition::TypeParam(_) => {
             add_declaration(&def, &mut items);
             add_references(&def, &mut items);
+            if let Definition::Local(local) = &def {
+                qualified = capture::local_rename(db, *local, new_name)?;
+            }
         }
         Definition::Package(_) => {
             return Err(base_db::tr!(
@@ -864,6 +928,14 @@ pub(crate) fn rename(
         }
     }
 
+    items.retain(|(file, range, _)| !qualified.iter().any(|(f, r, _)| f == file && r == range));
+    items.extend(qualified);
+    let mut label_enums = capture::LabelEnums::default();
+    for (file_id, range, text) in &items {
+        if let Some(file) = base_db::source_file(db, *file_id) {
+            capture::check_label(db, file, *range, text, &mut label_enums)?;
+        }
+    }
     let mut change = SourceChange::from_replacements(items);
     change.file_renames = file_renames;
     Ok(change)

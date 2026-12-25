@@ -12,22 +12,27 @@
 
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     cmp::Ordering,
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    process::Command,
     sync::{Arc, LazyLock, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use base_db::{
-    Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ModuleId, Scope, SourceRoot,
-    SourceRootKind,
+    Compilation, CompiledDir, Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData,
+    ModuleId, PathFilter, Scope, SourceRoot, SourceRootKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     jdk::parse_feature_version,
-    maven_settings::{active_profiles, maven_command, resolved_setup, run_maven, ResolvedSetup},
+    maven_settings::{
+        maven_command, maven_wrapper, resolved_setup, run_maven, run_maven_for_output,
+        settings_profiles, ResolvedSetup, SettingsProfiles,
+    },
     xml::{self, XmlNode},
 };
 
@@ -40,6 +45,30 @@ pub struct MavenImport {
     pub unresolved: Vec<crate::UnresolvedDep>,
     /// maven-toolchains-plugin 要求的 JDK 版本（`<toolchains><jdk><version>`），多个模块取最高的
     pub toolchain_jdk: Option<u32>,
+    /// 模块目录 → 模块自己的版本
+    pub versions: FxHashMap<PathBuf, String>,
+    facts: CombineFacts,
+}
+
+/// 判断一个工程能不能和别的工程合并运行 `dependency:list` 要用的事实（见 [`can_share_run`]）。
+#[derive(Default)]
+struct CombineFacts {
+    /// 有缺件的模块
+    incomplete_modules: Vec<IncompleteModule>,
+    /// 从本地仓库读的依赖，和要到那里找的父 POM、BOM
+    repository_modules: FxHashSet<Coord>,
+    /// 有找不到的父 POM 或 BOM
+    unreadable: bool,
+    /// 各模块的 POM 和它们继承的父 POM
+    files: FxHashSet<PathBuf>,
+}
+
+struct IncompleteModule {
+    dir: PathBuf,
+    /// `group:artifact`
+    name: String,
+    /// 缺件里它直接声明的那些
+    direct: Vec<MissingArtifact>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +90,8 @@ struct RawDep {
     exclusions: Vec<Coord>,
     /// `system` scope 的 `<systemPath>`
     system_path: Option<String>,
+    /// 有一项的值和 Maven 读到的不一样，见 [`XmlNode::odd_space`]
+    odd_space: bool,
 }
 
 impl RawDep {
@@ -107,6 +138,36 @@ struct RawRelocation {
     version: Option<String>,
 }
 
+/// build-helper-maven-plugin 的一个 execution，或者插件级的配置（`id` 为 `None`，对全部 execution
+/// 生效）。
+#[derive(Clone, Debug)]
+struct AddedSources {
+    id: Option<String>,
+    /// 编译 main、test 之前一定会加进去的目录（未插值）；写法不能确定时为 `None`
+    dirs: Option<[Vec<String>; 2]>,
+}
+
+/// maven-compiler-plugin 编译源码目录里的哪些文件。
+#[derive(Clone, Debug, Default, PartialEq)]
+enum CompileFilter {
+    #[default]
+    All,
+    /// 未插值
+    Matching(PathFilter),
+    /// 有多处配置要合并，或者写法不能确定
+    Unclear,
+}
+
+impl CompileFilter {
+    fn merge(&mut self, other: &CompileFilter) {
+        if *self == CompileFilter::All {
+            *self = other.clone();
+        } else if *other != CompileFilter::All && self != other {
+            *self = CompileFilter::Unclear;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RawPom {
     parent: Option<RawParent>,
@@ -118,12 +179,18 @@ struct RawPom {
     /// Maven 4 的 `<subprojects>`：读完 profile 后非空就取代 `modules`
     subprojects: Vec<String>,
     deps: Vec<RawDep>,
+    /// 激活的 profile 里也声明了依赖，已经并进 `deps`
+    profile_deps: bool,
     managed: Vec<RawDep>,
     source_dir: Option<String>,
     test_source_dir: Option<String>,
     /// build-helper-maven-plugin 的 add-source / add-test-source 额外源码目录（未插值）
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
+    /// 上面两项里能确定生效的，见 [`added_sources`]
+    added_sources: Vec<AddedSources>,
+    /// main 和 test 各编译哪些文件
+    compile_filters: [CompileFilter; 2],
     /// `<build>` 里的 `directory`、`outputDirectory`、`testOutputDirectory`
     build_dir: Option<String>,
     output_dir: Option<String>,
@@ -173,6 +240,7 @@ fn read_dep(node: &XmlNode) -> Option<RawDep> {
         classifier: node.child("classifier").map(|n| n.text.clone()),
         optional: text(node, "optional"),
         system_path: text(node, "systemPath"),
+        odd_space: node.children.iter().any(|n| n.odd_space),
         exclusions: node
             .child("exclusions")
             .map(|e| {
@@ -247,14 +315,24 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         == Some("groovy-eclipse-compiler")
             });
         }
+        // Maven 4 的 `<sources>` 取代 `<sourceDirectory>`
+        if build.child("sources").is_some() {
+            pom.compile_filters = [CompileFilter::Unclear, CompileFilter::Unclear];
+        }
         let plugin_lists = [
-            build.child("plugins"),
-            build.path(&["pluginManagement", "plugins"]),
+            (build.child("plugins"), false),
+            (build.path(&["pluginManagement", "plugins"]), true),
         ];
-        for plugins in plugin_lists.into_iter().flatten() {
-            for plugin in plugins.children_named("plugin") {
+        for (plugins, managed) in plugin_lists {
+            for plugin in plugins.into_iter().flat_map(|p| p.children_named("plugin")) {
                 match plugin.child_text("artifactId") {
-                    Some("maven-compiler-plugin") => {}
+                    Some("maven-compiler-plugin") => {
+                        for (all, own) in
+                            pom.compile_filters.iter_mut().zip(compile_filters(plugin))
+                        {
+                            all.merge(&own);
+                        }
+                    }
                     Some("maven-toolchains-plugin") => {
                         if let Some(version) = toolchain_jdk_version(plugin) {
                             pom.toolchain_jdk = Some(version);
@@ -265,6 +343,7 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         let (extra, extra_test) = build_helper_sources(plugin);
                         pom.extra_sources.extend(extra);
                         pom.extra_test_sources.extend(extra_test);
+                        pom.added_sources.extend(added_sources(plugin, managed));
                         continue;
                     }
                     _ => continue,
@@ -347,6 +426,105 @@ fn build_helper_sources(plugin: &XmlNode) -> (Vec<String>, Vec<String>) {
         }
     }
     (main, test)
+}
+
+/// 和 [`build_helper_sources`] 读的是同一个插件，但只认一定在编译之前生效的写法；`managed`：写在
+/// `<pluginManagement>` 里，不一定运行。
+fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
+    const BEFORE_COMPILE: &[&str] = &[
+        "validate",
+        "initialize",
+        "generate-sources",
+        "process-sources",
+        "generate-resources",
+        "process-resources",
+    ];
+    const BEFORE_TEST_COMPILE: &[&str] = &[
+        "compile",
+        "process-classes",
+        "generate-test-sources",
+        "process-test-sources",
+        "generate-test-resources",
+        "process-test-resources",
+    ];
+    let inherited = |node: &XmlNode| !node.child("inherited").is_some_and(|n| n.text != "true");
+    let read = |execution: &XmlNode| {
+        let config = execution.child("configuration")?;
+        let only_sources = config.children.iter().all(|c| c.name == "sources");
+        if managed || !inherited(plugin) || !inherited(execution) || !only_sources {
+            return None;
+        }
+        let goals = execution.child("goals")?;
+        let has_goal = |name: &str| goals.children_named("goal").any(|goal| goal.text == name);
+        // 空的 `<phase/>` 和 `none` 一样不运行
+        let phase = execution.child("phase").map(|phase| phase.text.as_str());
+        let dirs = |goal: &str, phases: &[&[&str]]| -> Option<Vec<String>> {
+            if !has_goal(goal) {
+                return Some(Vec::new());
+            }
+            if !phase.is_none_or(|phase| phases.iter().any(|p| p.contains(&phase))) {
+                return None;
+            }
+            let sources = config.child("sources")?.children_named("source");
+            let sources = sources.map(|source| source.text.clone());
+            Some(sources.filter(|source| !source.is_empty()).collect())
+        };
+        Some([
+            dirs("add-source", &[BEFORE_COMPILE])?,
+            dirs("add-test-source", &[BEFORE_COMPILE, BEFORE_TEST_COMPILE])?,
+        ])
+    };
+    let config = plugin.child("configuration").map(|_| AddedSources {
+        id: None,
+        dirs: None,
+    });
+    let executions = plugin.child("executions").into_iter();
+    let executions = executions.flat_map(|e| e.children_named("execution"));
+    config
+        .into_iter()
+        .chain(executions.map(|execution| AddedSources {
+            id: Some(text(execution, "id").unwrap_or_else(|| "default".to_owned())),
+            dirs: read(execution),
+        }))
+        .collect()
+}
+
+/// maven-compiler-plugin 的 main、test 编译各用哪些 `<includes>` / `<excludes>`。
+fn compile_filters(plugin: &XmlNode) -> [CompileFilter; 2] {
+    let executions = plugin.child("executions").into_iter();
+    let mut executions = executions.flat_map(|e| e.children_named("execution"));
+    let names = [["includes", "excludes"], ["testIncludes", "testExcludes"]];
+    let configures = |config: &XmlNode, name: &str| config.child(name).is_some();
+    let unclear = executions.any(|execution| {
+        let phase = execution.child("phase");
+        phase.is_some_and(|phase| matches!(phase.text.as_str(), "" | "none"))
+            || execution.child("configuration").is_some_and(|config| {
+                let mut names = names.iter().flatten().chain(&["compileSourceRoots"]);
+                names.any(|name| configures(config, name))
+            })
+    });
+    let config = plugin.child("configuration");
+    if unclear || config.is_some_and(|config| configures(config, "compileSourceRoots")) {
+        return [CompileFilter::Unclear, CompileFilter::Unclear];
+    }
+    names.map(|[includes, excludes]| {
+        let patterns = |name: &str| -> Option<Vec<String>> {
+            let Some(list) = config.and_then(|config| config.child(name)) else {
+                return Some(Vec::new());
+            };
+            let patterns: Vec<String> = list.children.iter().map(|p| p.text.clone()).collect();
+            (!patterns.is_empty() && patterns.iter().all(|p| !p.is_empty())).then_some(patterns)
+        };
+        match (patterns(includes), patterns(excludes)) {
+            (Some(includes), Some(excludes)) if includes.is_empty() && excludes.is_empty() => {
+                CompileFilter::All
+            }
+            (Some(includes), Some(excludes)) => {
+                CompileFilter::Matching(PathFilter { includes, excludes })
+            }
+            _ => CompileFilter::Unclear,
+        }
+    })
 }
 
 /// maven-toolchains-plugin 配置里的 JDK 版本：插件级的 `<configuration>` 或某个 execution 的。
@@ -703,7 +881,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
         // `-P` 只作用于工程自己的 POM；`!id` 停用的 profile 不管激活条件和 `activeByDefault` 都不生效。
         // 每个 profile 带上是否被 `-P` 激活
         let profiles: Vec<(&XmlNode, bool)> = match role {
-            PomRole::Project => EXPLICIT_PROFILES.with(|explicit| {
+            PomRole::Project | PomRole::Module => EXPLICIT_PROFILES.with(|explicit| {
                 let explicit = explicit.borrow();
                 profiles
                     .iter()
@@ -722,7 +900,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
                 *explicit
                     || profile
                         .child("activation")
-                        .is_some_and(|activation| activation_matches(activation, dir))
+                        .is_some_and(|activation| activation_matches(activation, dir, role))
             })
             .map(|(profile, _)| *profile)
             .collect();
@@ -744,6 +922,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
         for profile in active {
             read_common(profile, &mut pom);
         }
+        pom.profile_deps = pom.deps.len() > deps;
         merge_profile_deps(&mut pom.deps, deps);
         merge_profile_deps(&mut pom.managed, managed);
     }
@@ -784,19 +963,77 @@ fn merge_profile_deps(deps: &mut Vec<RawDep>, start: usize) {
     }
 }
 
+/// `deps[..own]` 是依赖库自己的 POM 里的声明，后面是继承来的，`raw` 是它们没插值的原文。同一个依赖
+/// 声明了几次时和 Maven 一样只留最后一次，放在第一次的位置。继承来的重复 Maven 3 和 Maven 4
+/// 取的不同，照旧取第一个；可能还有别的声明是同一个依赖时（见 [`merge_profile_deps`]）、
+/// 或者有一次声明的值和 Maven 读到的不一样时也是。
+fn keep_last_declarations(deps: &mut Vec<RawDep>, raw: &[RawDep], own: usize) {
+    let keys: Vec<ManagedKey> = raw.iter().map(RawDep::raw_key).collect();
+    let mut first = FxHashMap::default();
+    let mut repeated: Vec<(usize, usize)> = Vec::new();
+    for (position, key) in keys[..own].iter().enumerate() {
+        let first = *first.entry(key).or_insert(position);
+        if first != position {
+            repeated.push((first, position));
+        }
+    }
+    if repeated.is_empty() {
+        return;
+    }
+    // 看不清的坐标按哪几项看不清分组，只比其余几项：逐个调用 `may_be_same_dependency` 在很大的 POM 里太慢
+    let known_parts = |key, unclear: [bool; 4]| {
+        let parts = key_parts(key);
+        std::array::from_fn::<_, 4, _>(|i| parts[i].filter(|_| !unclear[i]))
+    };
+    let mut unclear: FxHashMap<[bool; 4], FxHashSet<[Option<&str>; 4]>> = FxHashMap::default();
+    for key in &keys {
+        let parts = key_parts(key).map(|part| part.is_some_and(is_unclear));
+        if parts.contains(&true) {
+            unclear
+                .entry(parts)
+                .or_default()
+                .insert(known_parts(key, parts));
+        }
+    }
+    let odd: FxHashSet<&ManagedKey> = raw
+        .iter()
+        .zip(&keys)
+        .filter_map(|(dep, key)| dep.odd_space.then_some(key))
+        .collect();
+    repeated.retain(|(first, _)| {
+        let key = &keys[*first];
+        !odd.contains(key)
+            && !unclear
+                .iter()
+                .any(|(parts, known)| known.contains(&known_parts(key, *parts)))
+    });
+    for &(first, position) in &repeated {
+        deps.swap(first, position);
+    }
+    let dropped: FxHashSet<usize> = repeated.into_iter().map(|(_, position)| position).collect();
+    let mut position = 0;
+    deps.retain(|_| {
+        position += 1;
+        !dropped.contains(&(position - 1))
+    });
+}
+
 /// `other` 里有属性或者写了空的 type、classifier，因此看不出和 `key` 是不是同一个依赖。
 fn may_be_same_dependency(other: &ManagedKey, key: &ManagedKey) -> bool {
-    let unclear = |part: &str| part.is_empty() || part.contains("${");
-    let parts = [
-        (Some(other.0.as_str()), Some(key.0.as_str())),
-        (Some(other.1.as_str()), Some(key.1.as_str())),
-        (Some(other.2.as_str()), Some(key.2.as_str())),
-        (other.3.as_deref(), key.3.as_deref()),
-    ];
-    parts.iter().any(|(part, _)| part.is_some_and(unclear))
+    let parts = key_parts(other);
+    parts.iter().any(|part| part.is_some_and(is_unclear))
         && parts
             .iter()
-            .all(|(part, of)| part == of || part.is_some_and(unclear))
+            .zip(key_parts(key))
+            .all(|(part, of)| *part == of || part.is_some_and(is_unclear))
+}
+
+fn key_parts(key: &ManagedKey) -> [Option<&str>; 4] {
+    [Some(&key.0), Some(&key.1), Some(&key.2), key.3.as_deref()]
+}
+
+fn is_unclear(part: &str) -> bool {
+    part.is_empty() || part.contains("${")
 }
 
 thread_local! {
@@ -811,6 +1048,10 @@ thread_local! {
     /// 的 `<activeProfiles>`，和 `USER_PROPERTIES` 一起设好
     static EXPLICIT_PROFILES: std::cell::RefCell<ExplicitProfiles> =
         std::cell::RefCell::default();
+    /// Properties of the active profiles that `settings.xml` itself defines. They override those of
+    /// the project's POMs, but not `USER_PROPERTIES`
+    static SETTINGS_PROPERTIES: std::cell::RefCell<FxHashMap<String, String>> =
+        std::cell::RefCell::default();
 }
 
 /// 读 `root_pom` 所在工程的 POM 之前调用：profile 激活和插值要用它的用户属性、`-P` 和
@@ -822,9 +1063,9 @@ fn set_user_properties(
 ) -> (Vec<(String, String)>, Option<String>) {
     let mut args = maven_config_args(root_pom);
     let root = root_pom.parent().unwrap_or(Path::new("."));
-    let (active, skipped) = match active_profiles(root, &args, maven_config_dir(root_pom)) {
-        Ok(active) => (active, None),
-        Err(reason) => (Vec::new(), Some(reason)),
+    let (settings, skipped) = match settings_profiles(root, &args, maven_config_dir(root_pom)) {
+        Ok(settings) => (settings, None),
+        Err(reason) => (SettingsProfiles::default(), Some(reason)),
     };
     let configured = maven_config_profiles(&args).active;
     if !selected.is_empty() {
@@ -845,12 +1086,27 @@ fn set_user_properties(
         })
         .collect();
     sources.sort();
-    for (id, file) in active {
+    for (id, file) in settings.active {
         // `-P !id` 优先于 `<activeProfiles>`
         if !profiles.inactive.contains(&id) && profiles.active.insert(id.clone()) {
             sources.push((id, file.display().to_string()));
         }
     }
+    // Unlike in a POM, an `activeByDefault` profile stays active next to other active profiles
+    let properties = settings
+        .defined
+        .into_iter()
+        .filter(|profile| !profiles.inactive.contains(&profile.id))
+        .filter(|profile| {
+            profiles.active.contains(&profile.id)
+                || profile.activation.as_ref().is_some_and(|activation| {
+                    text(activation, "activeByDefault").as_deref() == Some("true")
+                        || activation_matches(activation, root, PomRole::Descriptor)
+                })
+        })
+        .flat_map(|profile| profile.properties)
+        .collect();
+    SETTINGS_PROPERTIES.with(|p| *p.borrow_mut() = properties);
     EXPLICIT_PROFILES.with(|p| *p.borrow_mut() = profiles);
     (sources, skipped)
 }
@@ -860,6 +1116,10 @@ fn set_user_properties(
 enum PomRole {
     /// reactor 模块和它们的父 POM：用户属性覆盖 POM 里的同名属性，`-P` 生效
     Project,
+    /// A reactor module (and its parents) that another module depends on: Maven uses the model of the
+    /// module itself, so it is read like `Project`, but cached separately to count missing artifacts
+    /// for each dependent module
+    Module,
     /// 工程导入的 BOM 和它的父 POM：用户属性覆盖，`-P` 不生效（Maven 构建导入的 POM 时不传 profile id）
     Import,
     /// 依赖的描述 POM：用户属性只补上没定义的属性，`-P` 不生效
@@ -975,9 +1235,10 @@ fn maven_config_properties(args: &[String]) -> FxHashMap<String, String> {
 /// profile 的激活条件是否满足：写了的条件都得满足（`jdk`、`os`、`property`、`file`）。
 /// 只有 `activeByDefault` 时不算条件激活。
 ///
-/// `<property>` 只看 `.mvn/maven.config` 定义的用户属性，不看系统属性：和 Maven 一样，没有 `<value>`
+/// `<property>` 只看 `.mvn/maven.config` 定义的用户属性和环境变量（`env.NAME`），不看系统属性：和 Maven 一样，没有 `<value>`
 /// 时按属性是否非空判断，`<value>` 按是否相等判断，`!` 取反。
-fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
+/// In the project's own POMs (`role`) the properties of active settings profiles count too.
+fn activation_matches(activation: &XmlNode, dir: &Path, role: PomRole) -> bool {
     let mut any = false;
     if let Some(jdk) = text(activation, "jdk") {
         any = true;
@@ -993,22 +1254,8 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
     }
     if let Some(os) = activation.child("os") {
         any = true;
-        let family = text(os, "family").or_else(|| text(os, "name"));
-        if let Some(family) = family {
-            let (negated, family) = match family.strip_prefix('!') {
-                Some(rest) => (true, rest.to_ascii_lowercase()),
-                None => (false, family.to_ascii_lowercase()),
-            };
-            let matches = match family.as_str() {
-                "windows" => cfg!(windows),
-                "mac" | "mac os x" => cfg!(target_os = "macos"),
-                "unix" => cfg!(unix),
-                "linux" => cfg!(target_os = "linux"),
-                _ => false,
-            };
-            if matches == negated {
-                return false;
-            }
+        if !os_matches(os, OS_NAME, OS_ARCH) {
+            return false;
         }
     }
     if let Some(property) = activation.child("property") {
@@ -1018,7 +1265,13 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
             Some(rest) => (true, rest),
             None => (false, name.as_str()),
         };
-        let defined = USER_PROPERTIES.with(|p| p.borrow().get(name).cloned());
+        let defined = USER_PROPERTIES
+            .with(|p| p.borrow().get(name).cloned())
+            .or_else(|| {
+                matches!(role, PomRole::Project | PomRole::Module)
+                    .then(|| SETTINGS_PROPERTIES.with(|p| p.borrow().get(name).cloned()))?
+            })
+            .or_else(|| std::env::var(name.strip_prefix("env.")?).ok());
         let matches = match text(property, "value").filter(|v| !v.is_empty()) {
             Some(value) => match value.strip_prefix('!') {
                 Some(value) => defined.as_deref() != Some(value),
@@ -1051,6 +1304,48 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
         }
     }
     any
+}
+
+/// 小写的 `os.name`。Windows 的 `os.name` 带版本（`windows 11`），这里只写 `windows`。
+const OS_NAME: &str = if cfg!(target_os = "macos") {
+    "mac os x"
+} else {
+    std::env::consts::OS
+};
+
+/// `os.arch`，按本进程的架构，不是 JDK 的。JVM 对 x86 的叫法随系统不同。
+const OS_ARCH: &str = if cfg!(all(target_arch = "x86_64", not(target_os = "macos"))) {
+    "amd64"
+} else if cfg!(all(target_arch = "x86", target_os = "linux")) {
+    "i386"
+} else {
+    std::env::consts::ARCH
+};
+
+/// `<os>` 是否满足，规则和 Maven 的 `OperatingSystemProfileActivator` 一样：写了的 `<family>`、
+/// `<name>`、`<arch>` 都得满足，不分大小写，`!` 取反。不看 `<version>`。
+/// 判断不了的 `<name>`、`<arch>`（带属性的，Windows 上带版本的名字）在写了 `<family>` 时不看。
+fn os_matches(os: &XmlNode, os_name: &str, os_arch: &str) -> bool {
+    let has_family = text(os, "family").is_some();
+    let undecidable =
+        |value: &str| value.contains("${") || (os_name == "windows" && value.contains("windows "));
+    let holds = |tag: &str, test: &dyn Fn(&str) -> bool| {
+        text(os, tag).is_none_or(|value| {
+            let value = value.to_ascii_lowercase();
+            if tag != "family" && has_family && undecidable(&value) {
+                return true;
+            }
+            match value.strip_prefix('!') {
+                Some(value) => !test(value),
+                None => test(&value),
+            }
+        })
+    };
+    holds("family", &|family| match family {
+        "unix" => !os_name.contains("windows"),
+        _ => os_name.contains(family),
+    }) && holds("name", &|name| name == os_name)
+        && holds("arch", &|arch| arch == os_arch)
 }
 
 /// 一个 JDK 的 `java.version`，区间要比较的数字先拆好。
@@ -1220,6 +1515,10 @@ struct Effective {
     /// build-helper-maven-plugin 额外加的源码目录（未插值，和 build 目录一样先继承再按模块插值）
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
+    added_sources: Vec<AddedSources>,
+    compile_filters: [CompileFilter; 2],
+    /// 模块自己的 `<packaging>`，不继承
+    packaging: Option<String>,
     build_dir: Option<String>,
     output_dir: Option<String>,
     test_output_dir: Option<String>,
@@ -1250,6 +1549,8 @@ struct Effective {
     incomplete: bool,
     /// 本地仓库里的这个 POM 会被 Maven 判为无效（见 [`invalid_reason`]）
     invalid: bool,
+    /// 这个 POM 和它继承的父 POM
+    files: Vec<PathBuf>,
 }
 
 /// `value` 里 Maven 也肯定插值不出来的 `${..}`。系统属性、环境变量和这里没写进属性表的
@@ -1359,6 +1660,7 @@ fn interpolate_dep(dep: &RawDep, properties: &FxHashMap<String, String>) -> RawD
         // 和 Maven 一样把空的 classifier（常见于默认值为空的属性）当作没有 classifier
         classifier: dep.classifier.as_ref().map(i).filter(|c| !c.is_empty()),
         optional: dep.optional.as_ref().map(i),
+        odd_space: dep.odd_space,
         exclusions: dep
             .exclusions
             .iter()
@@ -1578,12 +1880,18 @@ struct Resolver {
     missing: FxHashSet<MissingArtifact>,
     /// 遇到缺件的次数（同一个构件重复算）：判断某个模块有没有缺件用
     missing_hits: usize,
+    /// 见 [`CombineFacts::repository_modules`]
+    repository_modules: FxHashSet<Coord>,
+    /// 正在解析的模块直接声明的依赖里缺的
+    missing_direct: Vec<MissingArtifact>,
+    /// 工程自己的 POM 导入的 BOM 有找不到的
+    missing_bom: bool,
     /// [`Resolver::relocate`] 的结果：(坐标, 版本) → relocation 之后的 (坐标, 版本)
     relocations: FxHashMap<(Coord, String), (Coord, String)>,
 }
 
 /// 时间戳快照版本（`1.0-20240101.120000-3`）的基础版本 `1.0-SNAPSHOT`；别的版本返回 `None`。
-fn snapshot_base_version(version: &str) -> Option<String> {
+pub(crate) fn snapshot_base_version(version: &str) -> Option<String> {
     let (rest, build) = version.rsplit_once('-')?;
     let (base, stamp) = rest.rsplit_once('-')?;
     let (date, time) = stamp.split_once('.')?;
@@ -1883,9 +2191,12 @@ impl Resolver {
         depth: u32,
         role: PomRole,
     ) -> Option<Arc<Effective>> {
-        // 没有 `-P` 时导入的 BOM 和工程自己的 POM 读出来一样，共用缓存
+        // 没有 `-P` 和 `settings.xml` 的属性时导入的 BOM 和工程自己的 POM 读出来一样，共用缓存
         let role = match role {
-            PomRole::Import if EXPLICIT_PROFILES.with(|p| p.borrow().is_empty()) => {
+            PomRole::Import
+                if EXPLICIT_PROFILES.with(|p| p.borrow().is_empty())
+                    && SETTINGS_PROPERTIES.with(|p| p.borrow().is_empty()) =>
+            {
                 PomRole::Project
             }
             role => role,
@@ -1929,6 +2240,10 @@ impl Resolver {
             let path = if local_matches {
                 local
             } else {
+                self.repository_modules.insert(Coord {
+                    group: p.group.clone(),
+                    artifact: p.artifact.clone(),
+                });
                 let (coord, version) = self.relocate(
                     &Coord {
                         group: p.group.clone(),
@@ -1964,13 +2279,16 @@ impl Resolver {
         let mut eff = Effective {
             dir,
             artifact: raw.artifact.clone(),
+            packaging: raw.packaging.clone(),
             incomplete: match &parent {
                 Some(parent) => parent.incomplete,
                 None => raw.parent.is_some(),
             },
             ..Effective::default()
         };
+        eff.files.push(pom_path.to_path_buf());
         if let Some(parent) = &parent {
+            eff.files.extend(parent.files.iter().cloned());
             eff.properties = parent.properties.clone();
             eff.raw_deps = parent.raw_deps.clone();
             eff.raw_managed = parent.raw_managed.clone();
@@ -1978,6 +2296,8 @@ impl Resolver {
             eff.test_source_dir = parent.test_source_dir.clone();
             eff.extra_sources = parent.extra_sources.clone();
             eff.extra_test_sources = parent.extra_test_sources.clone();
+            eff.added_sources = parent.added_sources.clone();
+            eff.compile_filters = parent.compile_filters.clone();
             eff.build_dir = parent.build_dir.clone();
             eff.output_dir = parent.output_dir.clone();
             eff.test_output_dir = parent.test_output_dir.clone();
@@ -2008,6 +2328,9 @@ impl Resolver {
 
         for (key, value) in &raw.properties {
             eff.properties.insert(key.clone(), value.clone());
+        }
+        if matches!(role, PomRole::Project | PomRole::Module) {
+            SETTINGS_PROPERTIES.with(|settings| eff.properties.extend(settings.borrow().clone()));
         }
         // 用户属性：工程的 POM 和命令行一样，优先于 POM 里的同名属性（`project.*` 除外，
         // 它们在下面才写入）；依赖的描述 POM 里只补上没定义的，Maven 把它们并进系统属性（MNG-7563）
@@ -2074,10 +2397,11 @@ impl Resolver {
             else {
                 continue;
             };
+            self.repository_modules.insert(bom.coord());
             let (bom_coord, version) = self.relocate(&bom.coord(), &version);
             let path = self.pom_for(&bom_coord, &version);
             let bom_role = match role {
-                PomRole::Project | PomRole::Import => PomRole::Import,
+                PomRole::Project | PomRole::Module | PomRole::Import => PomRole::Import,
                 PomRole::Descriptor => PomRole::Descriptor,
             };
             match self.effective_as(&path, depth + 1, bom_role) {
@@ -2095,13 +2419,16 @@ impl Resolver {
                 // 依赖库自己（或它的父 POM）导入的 BOM 只影响它没写版本号的那些传递依赖，
                 // Maven 遇到这种缺件也只是跳过：不算缺件，免得为此去跑 `mvn`
                 None if pom_path.starts_with(&self.repo) => eff.incomplete = true,
-                None => self.note_missing(MissingArtifact {
-                    group: bom.group.clone(),
-                    artifact: bom.artifact.clone(),
-                    version,
-                    kind: "pom".to_owned(),
-                    classifier: None,
-                }),
+                None => {
+                    self.missing_bom = true;
+                    self.note_missing(MissingArtifact {
+                        group: bom.group.clone(),
+                        artifact: bom.artifact.clone(),
+                        version,
+                        kind: "pom".to_owned(),
+                        classifier: None,
+                    });
+                }
             }
         }
 
@@ -2119,6 +2446,10 @@ impl Resolver {
             .iter()
             .map(|dep| interpolate_dep(dep, &eff.properties))
             .collect();
+        // Maven 也是先去掉重复的声明，再检查 POM 是否有效
+        if role == PomRole::Descriptor && !raw.profile_deps {
+            keep_last_declarations(&mut eff.deps, &eff.raw_deps, raw.deps.len());
+        }
         // 工程自己的 POM 无效时 Maven 直接失败，这里照常尽量解析；只看本地仓库里的
         if pom_path.starts_with(&self.repo) {
             if let Some(reason) = invalid_bom.or_else(|| invalid_reason(&eff)) {
@@ -2140,6 +2471,10 @@ impl Resolver {
         eff.extra_sources.extend(raw.extra_sources.iter().cloned());
         eff.extra_test_sources
             .extend(raw.extra_test_sources.iter().cloned());
+        eff.added_sources.extend(raw.added_sources.iter().cloned());
+        for (all, own) in eff.compile_filters.iter_mut().zip(&raw.compile_filters) {
+            all.merge(own);
+        }
         let mut seen = FxHashSet::default();
         eff.extra_sources
             .retain(|source| seen.insert(source.clone()));
@@ -2261,7 +2596,12 @@ impl Resolver {
         queue: &mut VecDeque<Pending>,
     ) {
         let pom_path = self.pom_for(coord, version);
-        let Some(dep_pom) = self.effective_as(&pom_path, 0, PomRole::Descriptor) else {
+        let role = if self.reactor.contains_key(coord) {
+            PomRole::Module
+        } else {
+            PomRole::Descriptor
+        };
+        let Some(dep_pom) = self.effective_as(&pom_path, 0, role) else {
             return;
         };
         if dep_pom.invalid {
@@ -2480,6 +2820,8 @@ impl Resolver {
                 let suffix = artifact_suffix(&pending.dep);
                 let file = dir.join(format!("{stem}{suffix}"));
                 if file.is_file() {
+                    self.repository_modules
+                        .extend([pending.dep.coord(), coord.clone()]);
                     if suffix.ends_with(".jar") {
                         let sources = dir.join(format!("{stem}-sources.jar"));
                         result.push(ResolvedDep::Library {
@@ -2491,13 +2833,17 @@ impl Resolver {
                         });
                     }
                 } else {
-                    self.note_missing(MissingArtifact {
+                    let missing = MissingArtifact {
                         group: coord.group.clone(),
                         artifact: coord.artifact.clone(),
                         version: version.clone(),
                         kind: kind.to_owned(),
                         classifier: pending.dep.classifier.clone(),
-                    });
+                    };
+                    if pending.direct {
+                        self.missing_direct.push(missing.clone());
+                    }
+                    self.note_missing(missing);
                     result.push(ResolvedDep::Missing {
                         group: coord.group.clone(),
                         artifact: coord.artifact.clone(),
@@ -2516,6 +2862,9 @@ impl Resolver {
                     kind: kind.to_owned(),
                     classifier: None,
                 });
+            } else {
+                self.repository_modules
+                    .extend([pending.dep.coord(), coord.clone()]);
             }
 
             seen.insert(
@@ -2664,18 +3013,29 @@ fn maven_scope_rank(scope: Scope) -> u8 {
 /// 工作区根目录自己是个 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
 /// 没列进来的子目录要当成独立的工程去导入（见 `discover_build_roots`）。
 pub(crate) fn reactor_module_dirs(root: &Path) -> Vec<PathBuf> {
-    set_user_properties(&root.join("pom.xml"), &resolved_setup().profiles);
-    let _memo = LocalParentsMemo::start();
-    let mut poms = Vec::new();
-    collect_reactor(&root.join("pom.xml"), &mut poms);
-    let mut dirs: Vec<PathBuf> = poms
-        .iter()
-        .filter_map(|pom| pom.parent())
-        .map(|dir| crate::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+    let mut dirs: Vec<PathBuf> = reactor_modules(root)
+        .into_iter()
+        .map(|dir| crate::canonicalize(&dir).unwrap_or(dir))
         .collect();
     dirs.sort();
     dirs.dedup();
     dirs
+}
+
+/// `root` 的 reactor 里各模块的目录。
+pub(crate) fn reactor_modules(root: &Path) -> Vec<PathBuf> {
+    set_user_properties(&root.join("pom.xml"), &resolved_setup().profiles);
+    let _memo = LocalParentsMemo::start();
+    let mut poms = Vec::new();
+    collect_reactor(&root.join("pom.xml"), &mut poms);
+    poms.iter()
+        .filter_map(|pom| Some(pom.parent()?.to_path_buf()))
+        .collect()
+}
+
+/// 之后读 POM 时按这个 JDK 版本激活 `<jdk>` profile。
+pub(crate) fn set_activation_jdk(jdk_version: Option<&str>) {
+    ACTIVATION_JDK.with(|v| *v.borrow_mut() = jdk_version.map(JavaVersion::new));
 }
 
 /// 收集 reactor 里所有模块的 pom.xml（根在前）。
@@ -2699,64 +3059,133 @@ fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// `<sourceDirectory>` 这类配置写的源码目录。
+fn source_path(eff: &Effective, dir: &str) -> PathBuf {
+    eff.dir.join(interpolate(dir, &eff.properties))
+}
+
+fn without_parent_dirs(path: PathBuf) -> PathBuf {
+    if path.components().any(|part| part == Component::ParentDir) {
+        crate::canonicalize(&path).unwrap_or(path)
+    } else {
+        path
+    }
+}
+
 fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
-    let resolve = |dir: &str| {
-        let path = PathBuf::from(interpolate(dir, &eff.properties));
-        if path.is_absolute() {
-            path
-        } else {
-            eff.dir.join(path)
+    let resolve = |dir: &str| source_path(eff, dir);
+    let mut roots = Vec::new();
+    let mut add = |path: PathBuf, kind, configured| {
+        let path = without_parent_dirs(path);
+        // 显式配置的目录可能稍后才创建。
+        let keep = match path.metadata() {
+            Ok(metadata) => metadata.is_dir(),
+            Err(err) => configured && err.kind() == std::io::ErrorKind::NotFound,
+        };
+        if keep {
+            roots.push(SourceRoot { path, kind });
         }
     };
-    let mut roots = vec![
-        SourceRoot {
-            path: resolve(eff.source_dir.as_deref().unwrap_or("src/main/java")),
-            kind: SourceRootKind::Main,
-        },
-        SourceRoot {
-            path: resolve(eff.test_source_dir.as_deref().unwrap_or("src/test/java")),
-            kind: SourceRootKind::Test,
-        },
-    ];
+    add(
+        resolve(eff.source_dir.as_deref().unwrap_or("src/main/java")),
+        SourceRootKind::Main,
+        eff.source_dir.is_some(),
+    );
+    add(
+        resolve(eff.test_source_dir.as_deref().unwrap_or("src/test/java")),
+        SourceRootKind::Test,
+        eff.test_source_dir.is_some(),
+    );
     for source in &eff.extra_sources {
-        roots.push(SourceRoot {
-            path: resolve(source),
-            kind: SourceRootKind::Main,
-        });
+        add(resolve(source), SourceRootKind::Main, true);
     }
     for source in &eff.extra_test_sources {
-        roots.push(SourceRoot {
-            path: resolve(source),
-            kind: SourceRootKind::Test,
-        });
+        add(resolve(source), SourceRootKind::Test, true);
     }
     // GMavenPlus / groovy-eclipse-compiler 联合编译 `src/main/groovy` 里的 Java 文件
     if eff.groovy_sources {
-        roots.push(SourceRoot {
-            path: eff.dir.join("src/main/groovy"),
-            kind: SourceRootKind::Main,
-        });
-        roots.push(SourceRoot {
-            path: eff.dir.join("src/test/groovy"),
-            kind: SourceRootKind::Test,
-        });
+        add(eff.dir.join("src/main/groovy"), SourceRootKind::Main, false);
+        add(eff.dir.join("src/test/groovy"), SourceRootKind::Test, false);
     }
     // 注解处理器等生成的源码
     for generated in ["target/generated-sources", "target/generated-test-sources"] {
         if let Ok(entries) = std::fs::read_dir(eff.dir.join(generated)) {
             for entry in entries.flatten() {
-                if entry.path().is_dir() {
-                    roots.push(SourceRoot {
-                        path: entry.path(),
-                        kind: SourceRootKind::Generated,
-                    });
-                }
+                add(entry.path(), SourceRootKind::Generated, false);
             }
         }
     }
     let mut seen = FxHashSet::default();
-    roots.retain(|root| root.path.is_dir() && seen.insert((root.path.clone(), root.kind)));
+    roots.retain(|root| seen.insert((root.path.clone(), root.kind)));
     roots
+}
+
+/// main 和 test 编译哪些目录。只收能确定的写法，其余的不列：那里的类照常报不存在。
+fn compilations(eff: &Effective) -> [Compilation; 2] {
+    let compiles_java = matches!(
+        eff.packaging.as_deref(),
+        None | Some("jar" | "war" | "ejb" | "maven-plugin" | "bundle")
+    );
+    if !compiles_java || eff.incomplete {
+        return Default::default();
+    }
+    // `skipAddSource` / `skipAddTestSource` 也可以用属性设置
+    let mut properties = eff.properties.keys();
+    let added_unclear = eff.added_sources.iter().any(|added| added.id.is_none())
+        || properties.any(|name| name.starts_with("buildhelper."));
+    // 同一个 id 的 execution 写了几处时 Maven 会合并
+    let written_once = |added: &&AddedSources| {
+        let mut others = eff
+            .added_sources
+            .iter()
+            .filter(|other| other.id == added.id);
+        others.nth(1).is_none()
+    };
+    let added: Vec<&[Vec<String>; 2]> = eff
+        .added_sources
+        .iter()
+        .filter(|_| !added_unclear)
+        .filter(written_once)
+        .filter_map(|added| added.dirs.as_ref())
+        .collect();
+    let own = [
+        eff.source_dir.as_deref().unwrap_or("src/main/java"),
+        eff.test_source_dir.as_deref().unwrap_or("src/test/java"),
+    ];
+    [0, 1].map(|set| {
+        let filters = match &eff.compile_filters[set] {
+            CompileFilter::All => Vec::new(),
+            CompileFilter::Matching(filter) => {
+                let patterns = |list: &[String]| -> Vec<String> {
+                    list.iter()
+                        .map(|p| interpolate(p, &eff.properties))
+                        .collect()
+                };
+                let (includes, excludes) = (patterns(&filter.includes), patterns(&filter.excludes));
+                // `%regex[..]`、`glob:..` 和没有定义的属性
+                if includes
+                    .iter()
+                    .chain(&excludes)
+                    .any(|p| p.contains(['%', ':', '$']))
+                {
+                    return Compilation::default();
+                }
+                vec![Arc::new(PathFilter { includes, excludes })]
+            }
+            CompileFilter::Unclear => return Compilation::default(),
+        };
+        let added = added.iter().flat_map(|dirs| &dirs[set]).map(String::as_str);
+        Compilation {
+            sources: std::iter::once(own[set])
+                .chain(added)
+                .map(|dir| CompiledDir {
+                    path: without_parent_dirs(source_path(eff, dir)),
+                    filters: filters.clone(),
+                })
+                .collect(),
+            class_dirs: Vec::new(),
+        }
+    })
 }
 
 /// 编译输出目录：默认 `target/classes` 和 `target/test-classes`，可被 `<build>` 里的配置覆盖。
@@ -2873,27 +3302,46 @@ fn reactor_dependency_lists(
     root_pom: &Path,
     module_dirs: &[PathBuf],
     setup: &ResolvedSetup,
-) -> FxHashMap<PathBuf, Vec<ListedDependency>> {
+) -> DependencyLists {
+    let root_dir = root_pom.parent().unwrap_or(Path::new("."));
+    remove_dependency_lists(module_dirs);
+    // `-fae`：一个模块失败了也接着算其他模块
+    run_maven(
+        &mut dependency_list_command(root_dir, root_pom, "-fae", setup),
+        "本地仓库里还缺构件，让 Maven 解析各模块的依赖",
+    );
+    read_dependency_lists(module_dirs)
+}
+
+fn remove_dependency_lists(module_dirs: &[PathBuf]) {
     for dir in module_dirs {
         let _ = std::fs::remove_file(dir.join(DEPENDENCY_LIST_FILE));
     }
-    let root_dir = root_pom.parent().unwrap_or(Path::new("."));
-    // 相对路径的输出文件按各模块的目录解析：一次调用给出每个模块的结果；
-    // `-fae`：一个模块失败了也接着算其他模块
-    run_maven(
-        maven_command(root_dir, setup)
-            .arg("-q")
-            .arg("-B")
-            .arg("-fae")
-            .arg("-f")
-            .arg(root_pom)
-            .args(setup.profile_args())
-            .arg("dependency:list")
-            .arg("-DoutputAbsoluteArtifactFilename=true")
-            .arg("-DappendOutput=false")
-            .arg(format!("-DoutputFile={DEPENDENCY_LIST_FILE}")),
-        "本地仓库里还缺构件，让 Maven 解析各模块的依赖",
-    );
+}
+
+/// 相对路径的输出文件按各模块的目录解析：一次调用给出每个模块的结果。
+fn dependency_list_command(
+    dir: &Path,
+    pom: &Path,
+    failure_mode: &str,
+    setup: &ResolvedSetup,
+) -> Command {
+    let mut command = maven_command(dir, setup);
+    command
+        .arg("-q")
+        .arg("-B")
+        .arg(failure_mode)
+        .arg("-f")
+        .arg(pom)
+        .args(setup.profile_args())
+        .arg("dependency:list")
+        .arg("-DoutputAbsoluteArtifactFilename=true")
+        .arg("-DappendOutput=false")
+        .arg(format!("-DoutputFile={DEPENDENCY_LIST_FILE}"));
+    command
+}
+
+fn read_dependency_lists(module_dirs: &[PathBuf]) -> DependencyLists {
     let mut result = FxHashMap::default();
     for dir in module_dirs {
         let file = dir.join(DEPENDENCY_LIST_FILE);
@@ -2915,10 +3363,11 @@ const MAX_FETCH_ROUNDS: usize = 12;
 static FAILED_FETCHES: LazyLock<Mutex<FxHashSet<(String, MissingArtifact)>>> =
     LazyLock::new(Default::default);
 
-/// 本进程里 reactor 级 `mvn` 解析出的依赖：键是（根 POM，设置），值是当时缺的构件和结果。
-/// 缺的构件没变时直接复用，不再运行 Maven。
+/// 本进程里 reactor 级 `mvn` 解析出的依赖：键是（根 POM，设置），值是当时缺的构件、结果和
+/// [`Listing::confirmed`]。缺的构件没变时直接复用，不再运行 Maven。
 type DependencyLists = FxHashMap<PathBuf, Vec<ListedDependency>>;
-type DependencyListCache = FxHashMap<(PathBuf, String), (Vec<MissingArtifact>, DependencyLists)>;
+type DependencyListCache =
+    FxHashMap<(PathBuf, String), (Vec<MissingArtifact>, DependencyLists, Vec<PathBuf>)>;
 static DEPENDENCY_LIST_CACHE: LazyLock<Mutex<DependencyListCache>> =
     LazyLock::new(Default::default);
 
@@ -2936,22 +3385,131 @@ fn sorted_missing(missing: &FxHashSet<MissingArtifact>) -> Vec<MissingArtifact> 
     list
 }
 
-/// 导入以 `root_pom` 为根的 Maven 工程。
+/// 导入 Maven 工程。
 ///
-/// 本地仓库里构件齐全时不运行 Maven。`use_cli` 为真时，本地仓库缺的构件交给 `mvn` 下载后重新解析；
+/// 本地仓库里构件齐全时不运行 Maven。[`MavenRoot::use_cli`] 为真时，本地仓库缺的构件交给 `mvn` 下载后重新解析；
 /// 还缺的话再在整个 reactor 上运行一次 `mvn` 解析依赖。
-/// `jdk_version` 是导入时用的 JDK 的 `java.version`，按 `<activation><jdk>` 激活 profile 时用。
-pub fn import(root_pom: &Path, use_cli: bool, jdk_version: Option<&str>) -> Option<MavenImport> {
-    import_with(root_pom, use_cli, jdk_version, &resolved_setup())
+/// [`MavenRoot::jdk_version`] 是导入时用的 JDK 的 `java.version`，按 `<activation><jdk>` 激活 profile 时用。
+///
+/// 几个工程只是在等彼此没有安装的模块时，合成一次运行来确认（见 [`can_share_run`]）。结果和 `roots` 一一对应，
+/// 读不了的工程是 `None`。
+pub fn import(roots: &[MavenRoot]) -> Vec<Option<MavenImport>> {
+    import_with(roots, &resolved_setup())
 }
 
-fn import_with(
-    root_pom: &Path,
-    use_cli: bool,
-    jdk_version: Option<&str>,
-    setup: &ResolvedSetup,
-) -> Option<MavenImport> {
-    ACTIVATION_JDK.with(|v| *v.borrow_mut() = jdk_version.map(JavaVersion::new));
+/// 要导入的一个 Maven 工程。
+pub struct MavenRoot {
+    pub pom: PathBuf,
+    pub jdk_version: Option<String>,
+    /// 本地仓库里缺构件时运行 Maven
+    pub use_cli: bool,
+}
+
+fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenImport>> {
+    let coordinates = OnceCell::new();
+    let coordinates =
+        || coordinates.get_or_init(|| roots.iter().map(|root| module_names(root, setup)).collect());
+    let mut imports: Vec<Option<MavenImport>> = Vec::new();
+    let mut waiting: Vec<(usize, ResolvedRoot)> = Vec::new();
+    for (i, root) in roots.iter().enumerate() {
+        let resolved = resolve_root(root, setup);
+        imports.push(match resolved {
+            Some(resolved)
+                if roots.len() > 1 && can_share_run(i, &resolved, setup, coordinates) =>
+            {
+                waiting.push((i, resolved));
+                None
+            }
+            resolved => resolved.map(|resolved| resolved.finish(setup)),
+        });
+    }
+    if waiting.len() > 1 {
+        confirm_failures(&mut waiting, coordinates(), setup);
+    }
+    for (i, resolved) in waiting {
+        imports[i] = Some(resolved.finish(setup));
+    }
+    imports
+}
+
+/// 静态解析、下载过缺件的工程。
+struct ResolvedRoot<'a> {
+    root: &'a MavenRoot,
+    poms: Vec<PathBuf>,
+    import: MavenImport,
+    elapsed: Duration,
+    /// 还缺构件，要用 Maven 解析出的依赖
+    listing: Option<Listing>,
+}
+
+struct Listing {
+    cache_key: (PathBuf, String),
+    /// 缺的构件
+    snapshot: Vec<MissingArtifact>,
+    /// 已经有的结果：上次导入留下的；合并运行确认了缺件的模块都解析不出来时是空的
+    lists: Option<DependencyLists>,
+    /// 结果来自合并运行时，确认了解析不出来的那些模块的目录；单独运行时是空的
+    confirmed: Vec<PathBuf>,
+}
+
+/// 没有为 `import` 里缺件的哪个模块问过 Maven 时，合并运行的结果不能用。
+fn covers(confirmed: &[PathBuf], import: &MavenImport) -> bool {
+    let modules = &import.facts.incomplete_modules;
+    confirmed.is_empty() || modules.iter().all(|m| confirmed.contains(&m.dir))
+}
+
+impl Listing {
+    fn set(&mut self, lists: DependencyLists, confirmed: Vec<PathBuf>) {
+        if let Ok(mut cache) = DEPENDENCY_LIST_CACHE.lock() {
+            let entry = (self.snapshot.clone(), lists.clone(), confirmed.clone());
+            cache.insert(self.cache_key.clone(), entry);
+        }
+        self.lists = Some(lists);
+        self.confirmed = confirmed;
+    }
+}
+
+impl ResolvedRoot<'_> {
+    /// 没有 Maven 的结果时在这个工程上运行一次，再用它重新解析。
+    fn finish(mut self, setup: &ResolvedSetup) -> MavenImport {
+        let start = Instant::now();
+        if let Some(listing) = &mut self.listing {
+            let module_dirs = module_dirs(&self.poms);
+            let run_alone = || reactor_dependency_lists(&self.root.pom, &module_dirs, setup);
+            let import = |lists: &DependencyLists| {
+                set_activation_jdk(self.root.jdk_version.as_deref());
+                set_user_properties(&self.root.pom, &setup.profiles);
+                let _memo = LocalParentsMemo::start();
+                import_once(&self.poms, &setup.repo, Some(lists)).0
+            };
+            if listing.lists.is_none() {
+                listing.set(run_alone(), Vec::new());
+            }
+            self.import = import(listing.lists.get_or_insert_default());
+            // 后面的工程下载了东西之后，缺件的模块可能变多
+            if !covers(&listing.confirmed, &self.import) {
+                listing.set(run_alone(), Vec::new());
+                self.import = import(listing.lists.get_or_insert_default());
+            }
+        }
+        tracing::info!(
+            "Maven 工程 {} 导入完成，用时 {} ms",
+            self.root.pom.display(),
+            (self.elapsed + start.elapsed()).as_millis()
+        );
+        self.import
+    }
+}
+
+fn module_dirs(poms: &[PathBuf]) -> Vec<PathBuf> {
+    let dir = |pom: &PathBuf| pom.parent().unwrap_or(Path::new(".")).to_path_buf();
+    poms.iter().map(dir).collect()
+}
+
+/// 静态解析 `root`，本地仓库里缺的构件让 Maven 下载。
+fn resolve_root<'a>(root: &'a MavenRoot, setup: &ResolvedSetup) -> Option<ResolvedRoot<'a>> {
+    let root_pom = root.pom.as_path();
+    set_activation_jdk(root.jdk_version.as_deref());
     let (profiles, skipped) = set_user_properties(root_pom, &setup.profiles);
     if let Some(reason) = skipped {
         tracing::info!(
@@ -2978,7 +3536,7 @@ fn import_with(
         return None;
     }
     let repo = &setup.repo;
-    let (import, mut missing) = import_once(&poms, repo, None);
+    let (mut import, mut missing) = import_once(&poms, repo, None);
     tracing::info!(
         "Maven 工程 {}：{} 个模块，本地仓库 {}，静态解析用时 {} ms，缺 {} 个构件",
         root_pom.display(),
@@ -2987,12 +3545,21 @@ fn import_with(
         start.elapsed().as_millis(),
         missing.len()
     );
+    let done = |poms, import, listing| {
+        Some(ResolvedRoot {
+            root,
+            poms,
+            import,
+            elapsed: start.elapsed(),
+            listing,
+        })
+    };
     if missing.is_empty() {
-        return Some(import);
+        return done(poms, import, None);
     }
-    if !use_cli {
+    if !root.use_cli {
         tracing::info!("maven.useCli 已关闭，不运行 Maven 下载缺件");
-        return Some(import);
+        return done(poms, import, None);
     }
     // 不能直接在模块目录里让 Maven 解析依赖：兄弟模块没有 install 到本地仓库时整个解析都会失败。
     // 这里的解析结果已经是 Maven 会选的那些版本，把缺的构件逐个交给 Maven 下载就行
@@ -3030,16 +3597,10 @@ fn import_with(
         fetch_artifacts(root_pom, &batch, &repositories, setup);
         fetched_any = true;
         requested.extend(batch);
-        let (import, now_missing) = import_once(&poms, repo, None);
-        if now_missing.is_empty() {
-            tracing::info!(
-                "Maven 工程 {} 导入完成，用时 {} ms",
-                root_pom.display(),
-                start.elapsed().as_millis()
-            );
-            return Some(import);
+        (import, missing) = import_once(&poms, repo, None);
+        if missing.is_empty() {
+            return done(poms, import, None);
         }
-        missing = now_missing;
     }
     if let Ok(mut set) = FAILED_FETCHES.lock() {
         for artifact in missing.iter().filter(|m| requested.contains(*m)) {
@@ -3055,9 +3616,13 @@ fn import_with(
 
     let snapshot = sorted_missing(&missing);
     // `mvn` 解析出的依赖取决于 `.mvn/maven.config` 的属性和 `-P`，改了它们要重新解析
-    let mut user_properties: Vec<(String, String)> =
-        USER_PROPERTIES.with(|p| p.borrow().clone().into_iter().collect());
-    user_properties.sort();
+    let sorted = |properties: &FxHashMap<String, String>| {
+        let mut properties: Vec<_> = properties.clone().into_iter().collect();
+        properties.sort();
+        properties
+    };
+    let user_properties = USER_PROPERTIES.with(|p| sorted(&p.borrow()));
+    let settings_properties = SETTINGS_PROPERTIES.with(|p| sorted(&p.borrow()));
     let mut profiles: Vec<(bool, String)> = EXPLICIT_PROFILES.with(|p| {
         let p = p.borrow();
         let active = p.active.iter().map(|id| (true, id.clone()));
@@ -3068,38 +3633,308 @@ fn import_with(
     profiles.sort();
     let cache_key = (
         root_pom.to_path_buf(),
-        format!("{key}\n{user_properties:?}\n{profiles:?}"),
+        format!("{key}\n{user_properties:?}\n{settings_properties:?}\n{profiles:?}"),
     );
     let cached = DEPENDENCY_LIST_CACHE.lock().ok().and_then(|cache| {
         cache
             .get(&cache_key)
-            .filter(|(was_missing, _)| *was_missing == snapshot)
-            .map(|(_, lists)| lists.clone())
+            .filter(|(was_missing, _, confirmed)| {
+                *was_missing == snapshot && covers(confirmed, &import)
+            })
+            .map(|(_, lists, confirmed)| (lists.clone(), confirmed.clone()))
     });
-    let lists = match cached {
-        Some(lists) => {
-            tracing::info!("缺的构件和上次导入时一样，沿用上次 Maven 解析出的依赖");
-            lists
-        }
-        None => {
-            let module_dirs: Vec<PathBuf> = poms
-                .iter()
-                .map(|p| p.parent().unwrap_or(Path::new(".")).to_path_buf())
-                .collect();
-            let lists = reactor_dependency_lists(root_pom, &module_dirs, setup);
-            if let Ok(mut cache) = DEPENDENCY_LIST_CACHE.lock() {
-                cache.insert(cache_key, (snapshot, lists.clone()));
-            }
-            lists
-        }
+    if cached.is_some() {
+        tracing::info!("缺的构件和上次导入时一样，沿用上次 Maven 解析出的依赖");
+    }
+    let (lists, confirmed) = cached.unzip();
+    let listing = Listing {
+        cache_key,
+        snapshot,
+        lists,
+        confirmed: confirmed.unwrap_or_default(),
     };
-    let (import, _) = import_once(&poms, repo, Some(&lists));
-    tracing::info!(
-        "Maven 工程 {} 导入完成，用时 {} ms",
-        root_pom.display(),
-        start.elapsed().as_millis()
+    done(poms, import, Some(listing))
+}
+
+/// 一个工程各模块的 (groupId, artifactId)。
+type ModuleNames = FxHashSet<(String, String)>;
+
+fn module_names(root: &MavenRoot, setup: &ResolvedSetup) -> ModuleNames {
+    set_activation_jdk(root.jdk_version.as_deref());
+    set_user_properties(&root.pom, &setup.profiles);
+    let _memo = LocalParentsMemo::start();
+    let mut poms = Vec::new();
+    collect_reactor(&root.pom, &mut poms);
+    poms.iter().filter_map(|pom| pom_coordinates(pom)).collect()
+}
+
+/// `group:artifact` 是别的工程的模块。
+fn of_another_root(root: usize, coordinates: &[ModuleNames], group: &str, artifact: &str) -> bool {
+    let key = (group.to_owned(), artifact.to_owned());
+    !coordinates[root].contains(&key) && coordinates.iter().any(|c| c.contains(&key))
+}
+
+/// 缺的、模块直接声明的、别的工程的模块，写成 Maven 报错里的坐标。类型不是 jar 的不算：它在报错里的
+/// 扩展名和 classifier 由 Maven 的插件决定。
+fn missing_siblings(
+    root: usize,
+    module: &IncompleteModule,
+    coordinates: &[ModuleNames],
+) -> Vec<String> {
+    let siblings = module.direct.iter();
+    siblings
+        .filter(|m| of_another_root(root, coordinates, &m.group, &m.artifact))
+        .filter_map(|m| {
+            let classifier = match (m.kind.as_str(), &m.classifier) {
+                ("jar", None) => String::new(),
+                ("jar" | "test-jar", Some(classifier)) => format!(":{classifier}"),
+                ("test-jar", None) => ":tests".to_owned(),
+                _ => return None,
+            };
+            Some(format!(
+                "{}:{}:jar{classifier}:{}",
+                m.group, m.artifact, m.version
+            ))
+        })
+        .collect()
+}
+
+/// POM 里有这些的工程单独运行：Maven 会从 [`fetch_artifacts`] 没有用到的仓库下载，或者值随运行 Maven
+/// 的目录变。
+const RUN_ALONE: [&str; 7] = [
+    "<repositories",
+    "user.dir",
+    "env.PWD",
+    "env.MAVEN_",
+    "rootDirectory",
+    "topDirectory",
+    "multiModuleProjectDirectory",
+];
+
+/// [`fetch_artifacts`] 的临时 POM 读不到 `.mvn`：里面的设置肯定不影响 Maven 能下载到什么、运行哪些模块。
+fn same_downloads(mvn_dir: &Path) -> bool {
+    let read = |name: &str| std::fs::read_to_string(mvn_dir.join(name)).unwrap_or_default();
+    let (maven, jvm) = (read("maven.config"), read("jvm.config"));
+    let harmless = |arg: &str| {
+        let thread_count = arg
+            .strip_prefix("-T")
+            .is_some_and(|count| !count.is_empty());
+        thread_count
+            || arg.starts_with("-D")
+            || ["-B", "-ntp", "--no-transfer-progress"].contains(&arg)
+    };
+    let network = ["http", "proxy", "ssl", "repo"];
+    let both = format!("{maven}{jvm}").to_lowercase();
+    !mvn_dir.join("extensions.xml").exists()
+        && maven.split_whitespace().all(harmless)
+        && !network.iter().any(|word| both.contains(word))
+}
+
+/// 这个工程要运行的 `dependency:list` 能不能和别的工程合成一次。
+///
+/// 兄弟工程没有安装到本地仓库时，每个工程的运行都以同一种失败告终，而且每次打开都要重来；合并运行
+/// （见 [`confirm_failures`]）只用来确认这种失败。合并之后 Maven 读得到别的工程的 POM，所以只有肯定和
+/// 单独运行一样的才合并：
+/// - 每个有缺件的模块都直接依赖一个缺的、别的工程的模块；
+/// - 单独运行时 Maven 能用的仓库，下载缺件时都用过了：别的工程的模块如果发布过，已经在本地仓库里；
+/// - 依赖、父 POM、BOM 里没有别的工程发布过的模块：合并之后读到的会是工作区里的 POM；
+/// - 父 POM 和 BOM 都找得到，没有坐标相同的模块：否则 Maven 拒绝整次运行。
+fn can_share_run<'a>(
+    index: usize,
+    root: &ResolvedRoot,
+    setup: &ResolvedSetup,
+    coordinates: impl Fn() -> &'a Vec<ModuleNames>,
+) -> bool {
+    let facts = &root.import.facts;
+    if root.listing.as_ref().is_none_or(|l| l.lists.is_some())
+        || facts.unreadable
+        || facts.incomplete_modules.is_empty()
+        || facts.incomplete_modules.iter().any(|m| m.direct.is_empty())
+        || !setup.profiles.is_empty()
+    {
+        return false;
+    }
+    if maven_config_dir(&root.root.pom).is_some_and(|dir| !same_downloads(&dir.join(".mvn"))) {
+        return false;
+    }
+    let coordinates = coordinates();
+    let has_sibling = |m: &IncompleteModule| !missing_siblings(index, m, coordinates).is_empty();
+    coordinates[index].len() == root.poms.len()
+        && facts.incomplete_modules.iter().all(has_sibling)
+        && !facts
+            .repository_modules
+            .iter()
+            .any(|module| of_another_root(index, coordinates, &module.group, &module.artifact))
+        && !facts.files.iter().any(|file| {
+            let text = std::fs::read(file).unwrap_or_default();
+            let text = String::from_utf8_lossy(&text);
+            RUN_ALONE.iter().any(|word| text.contains(word))
+        })
+}
+
+/// 用一个聚合 `roots` 的临时 POM 只运行一次 Maven，确认它们的模块确实因为缺兄弟工程解析不出来。
+///
+/// 只采信这种失败：Maven 说找不到的，正是模块直接声明的、别的工程的那个构件。列出的依赖可能和单独
+/// 运行的不同，所以不用。没有确认的工程由 [`ResolvedRoot::finish`] 单独运行。
+fn confirm_failures(
+    roots: &mut [(usize, ResolvedRoot)],
+    coordinates: &[ModuleNames],
+    setup: &ResolvedSetup,
+) {
+    // Maven 的设置（`.mvn`、wrapper）和 JDK 相同的工程才放在一起
+    type Settings = (Option<PathBuf>, Option<PathBuf>, Option<String>);
+    let mut groups: Vec<(Settings, Vec<&mut (usize, ResolvedRoot)>)> = Vec::new();
+    for entry in roots {
+        let root = entry.1.root;
+        let settings = (
+            maven_config_dir(&root.pom).map(Path::to_path_buf),
+            maven_wrapper(root.pom.parent().unwrap_or(Path::new("."))),
+            root.jdk_version.clone(),
+        );
+        match groups.iter_mut().find(|(s, _)| *s == settings) {
+            Some((_, group)) => group.push(entry),
+            None => groups.push((settings, vec![entry])),
+        }
+    }
+    for ((mvn_dir, ..), mut group) in groups {
+        // 一个模块只能列一次：包含别的工程的排在前面，被包含的跟着它；只有一部分模块相同的、
+        // 坐标相同的会让 Maven 拒绝整次运行，单独运行
+        group.sort_by_key(|(_, root)| std::cmp::Reverse(root.poms.len()));
+        let mut listed: Vec<PathBuf> = Vec::new();
+        let mut included: FxHashSet<PathBuf> = FxHashSet::default();
+        let mut taken: ModuleNames = FxHashSet::default();
+        group.retain(|(index, root)| {
+            if root.poms.iter().all(|pom| included.contains(pom)) {
+                return true;
+            }
+            if !taken.is_disjoint(&coordinates[*index]) {
+                return false;
+            }
+            listed.push(root.root.pom.clone());
+            included.extend(root.poms.iter().cloned());
+            taken.extend(coordinates[*index].iter().cloned());
+            true
+        });
+        if group.len() < 2 {
+            continue;
+        }
+        let dirs: Vec<PathBuf> = group
+            .iter()
+            .flat_map(|(_, root)| module_dirs(&root.poms))
+            .collect();
+        let Some(output) = combined_run(&listed, &dirs, mvn_dir.as_deref(), setup) else {
+            continue;
+        };
+        let missing = missing_in_output(&output);
+        for (index, root) in group {
+            let confirmed = root.import.facts.incomplete_modules.iter().all(|module| {
+                let siblings = missing_siblings(*index, module, coordinates);
+                let reported = missing.get(&module.name);
+                reported.is_some_and(|r| siblings.iter().any(|s| r.contains(s)))
+            });
+            if let Some(listing) = root.listing.as_mut().filter(|_| confirmed) {
+                let modules = &root.import.facts.incomplete_modules;
+                let modules = modules.iter().map(|m| m.dir.clone()).collect();
+                listing.set(DependencyLists::default(), modules);
+            }
+        }
+    }
+}
+
+/// 在聚合 `poms` 的临时 POM 上运行一次 `dependency:list`，返回 Maven 的输出。`mvn_dir` 是这些工程放
+/// `.mvn` 的目录。
+fn combined_run(
+    poms: &[PathBuf],
+    module_dirs: &[PathBuf],
+    mvn_dir: Option<&Path>,
+    setup: &ResolvedSetup,
+) -> Option<String> {
+    let first = poms.first()?.parent()?;
+    let created = temporary_dir("list");
+    std::fs::create_dir(&created).ok()?;
+    // Maven 把 `<module>` 当成相对路径，按字面化简其中的 `..`
+    let dir = crate::canonicalize(&created).unwrap_or_else(|_| created.clone());
+    let modules: Option<String> = poms
+        .iter()
+        .map(|pom| {
+            let path = relative_path(&dir, pom)?;
+            Some(format!("<module>{}</module>\n", xml_escape(&path)))
+        })
+        .collect();
+    let pom = dir.join("pom.xml");
+    let text = format!(
+        "{POM_HEADER}<artifactId>list</artifactId><version>1</version>\
+         <packaging>pom</packaging><modules>{}</modules></project>\n",
+        modules.as_deref().unwrap_or_default()
     );
-    Some(import)
+    let output = (modules.is_some() && write_file(&pom, &text)).then(|| {
+        // `-fn`：`-fae` 会跳过依赖了失败模块的模块，单独运行时它们在不同的工程里、不会跳过
+        let mut command = dependency_list_command(first, &pom, "-fn", setup);
+        if let Some(mvn_dir) = mvn_dir {
+            // Maven 从 POM 的位置往上找 `.mvn`，临时 POM 上面没有
+            command.env("MAVEN_BASEDIR", mvn_dir);
+        }
+        run_maven_for_output(
+            &mut command,
+            &format!(
+                "本地仓库里还缺构件，确认 {} 个工程的兄弟工程都没有安装",
+                poms.len()
+            ),
+        )
+    });
+    remove_dependency_lists(module_dirs);
+    let _ = std::fs::remove_dir_all(&created);
+    output
+}
+
+/// 从 `dir` 到 `path` 的相对路径，两个都是绝对路径；在 Windows 的不同盘上时是 `None`。
+fn relative_path(dir: &Path, path: &Path) -> Option<String> {
+    let mut dir = dir.components().peekable();
+    let mut path = path.components().peekable();
+    if dir.peek()? != path.peek()? {
+        return None;
+    }
+    while dir.peek().is_some() && dir.peek() == path.peek() {
+        dir.next();
+        path.next();
+    }
+    let up = dir.map(|_| "..".to_owned());
+    let down = path.map(|part| part.as_os_str().to_string_lossy().into_owned());
+    Some(up.chain(down).collect::<Vec<_>>().join("/"))
+}
+
+/// Maven 的输出里，解析依赖失败的模块（`group:artifact`）和它在仓库里找不到的构件。
+/// 读不到依赖的描述 POM 之类别的失败不算。
+fn missing_in_output(output: &str) -> FxHashMap<String, FxHashSet<String>> {
+    let mut result: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+    // Maven 3.9 每个构件占一行，更早的版本全写在一行里
+    for failure in output.split("Failed to execute goal").skip(1) {
+        let failure = failure.split("[Help").next().unwrap_or(failure);
+        let Some((_, failure)) = failure.split_once("Could not resolve dependencies for project ")
+        else {
+            continue;
+        };
+        let mut module = failure.splitn(3, ':');
+        let (Some(group), Some(artifact)) = (module.next(), module.next()) else {
+            continue;
+        };
+        if failure.contains("artifact descriptor") || failure.contains("Failed to collect") {
+            continue;
+        }
+        let missing = result.entry(format!("{group}:{artifact}")).or_default();
+        for reason in ["Could not find artifact ", "Failure to find "] {
+            let found = failure.split(reason).skip(1);
+            missing
+                .extend(found.filter_map(|text| Some(text.split_whitespace().next()?.to_owned())));
+        }
+        let mut before: Vec<&str> = failure.split(" was not found in ").collect();
+        before.pop();
+        let cached = before
+            .iter()
+            .filter_map(|text| text.split_whitespace().next_back());
+        missing.extend(cached.map(str::to_owned));
+    }
+    result
 }
 
 /// reactor 里各个 POM 声明的远程仓库（去重）。
@@ -3198,11 +4033,7 @@ fn fetch_artifacts(
     setup: &ResolvedSetup,
 ) {
     let root_dir = root_pom.parent().unwrap_or(Path::new("."));
-    let dir = std::env::temp_dir().join(format!(
-        "java-analyzer-fetch-{}-{}",
-        std::process::id(),
-        FETCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let dir = temporary_dir("fetch");
     let pom = dir.join("pom.xml");
     let groups = fetch_groups(artifacts);
     let written = if let [group] = groups.as_slice() {
@@ -3252,7 +4083,16 @@ fn write_file(path: &Path, text: &str) -> bool {
         && std::fs::write(path, text).is_ok()
 }
 
-static FETCH_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TEMPORARY_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 给临时 POM 用的目录，还没有创建。
+fn temporary_dir(purpose: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "java-analyzer-{purpose}-{}-{}",
+        std::process::id(),
+        TEMPORARY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
 
 /// 静态解析一遍：本地仓库里有什么就用什么。`cli_lists` 是 Maven 解析出的各模块依赖
 /// （模块目录 → 依赖列表），有缺件的模块改用它。
@@ -3268,6 +4108,9 @@ fn import_once(
         messages: Vec::new(),
         missing: FxHashSet::default(),
         missing_hits: 0,
+        repository_modules: FxHashSet::default(),
+        missing_direct: Vec::new(),
+        missing_bom: false,
         relocations: FxHashMap::default(),
     };
     resolver.index_reactor(poms);
@@ -3308,6 +4151,7 @@ fn import_once(
                 name: pom.display().to_string(),
                 root: pom.parent().unwrap_or(Path::new(".")).to_path_buf(),
                 source_roots: Vec::new(),
+                compilations: Default::default(),
                 language_level: None,
                 test_language_level: None,
                 api_release: None,
@@ -3315,13 +4159,25 @@ fn import_once(
                 dependencies: Vec::new(),
                 output_dirs: Vec::new(),
                 encoding: None,
+                replaced_jars: Vec::new(),
                 transitive_dependencies: false,
             });
             continue;
         };
+        import.versions.insert(eff.dir.clone(), eff.version.clone());
         let mut dependencies = Vec::new();
         let resolved = resolver.resolve_dependencies(&eff);
         let module_missing = resolver.missing_hits > missing_before;
+        import.facts.unreadable |= eff.incomplete;
+        import.facts.files.extend(eff.files.iter().cloned());
+        let direct = std::mem::take(&mut resolver.missing_direct);
+        if module_missing {
+            import.facts.incomplete_modules.push(IncompleteModule {
+                dir: eff.dir.clone(),
+                name: format!("{}:{}", eff.group, eff.artifact),
+                direct,
+            });
+        }
         let listed = cli_lists
             .filter(|_| module_missing)
             .map(|lists| lists.get(&eff.dir));
@@ -3483,6 +4339,7 @@ fn import_once(
             name: eff.artifact.clone(),
             root: eff.dir.clone(),
             source_roots: roots,
+            compilations: compilations(&eff),
             language_level: eff.level,
             test_language_level: eff.test_level,
             // JDK 的 API 整个工作区共用一份：测试代码用更高的 `--release` 编译时放宽到它
@@ -3494,6 +4351,7 @@ fn import_once(
             dependencies,
             output_dirs: output_dirs(&eff),
             encoding: eff.encoding.clone(),
+            replaced_jars: Vec::new(),
             transitive_dependencies: true,
         });
     }
@@ -3502,12 +4360,155 @@ fn import_once(
     bundle_users.dedup();
     crate::inherit_module_dependencies(&mut import.modules, &bundle_users);
     import.messages = resolver.messages;
+    import.facts.repository_modules = resolver.repository_modules;
+    import.facts.unreadable |= resolver.missing_bom;
     (import, resolver.missing)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Maven keeps such a dependency off the main class path too, so it must not become `compile`
+    #[test]
+    fn test_scope_followed_by_no_break_space() {
+        let dir = temp_dir("scope-space");
+        let jar = dir.join("repo/g/a/1/a-1.jar");
+        write(&jar, "");
+        write(
+            &jar.with_extension("pom"),
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>",
+        );
+        let pom = dir.join("app/pom.xml");
+        write(
+            &pom,
+            "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>\
+             <version>1</version><scope>test&#160;</scope></dependency></dependencies></project>",
+        );
+        let setup = ResolvedSetup {
+            repo: dir.join("repo"),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let import = import_with(&pom, false, None, &setup).unwrap();
+        let scopes: Vec<Scope> = import.modules[0]
+            .dependencies
+            .iter()
+            .map(|dep| dep.scope)
+            .collect();
+        assert_eq!(scopes, [Scope::Test]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Class paths of small projects compared with what Maven resolved for them. The table explains
+    /// its format; the script next to it fills in the answers.
+    #[test]
+    fn class_paths_match_maven() {
+        let dir = temp_dir("class-paths");
+        let repo = dir.join("repo");
+        // Maven options found above the projects would apply to them
+        std::fs::create_dir_all(dir.join(".mvn")).unwrap();
+        let project = |artifact: &str, version: &str, body: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+                 <artifactId>{artifact}</artifactId><version>{version}</version>{body}</project>"
+            )
+        };
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let class_path = |app: &Path| {
+            let import = import_with(app, false, None, &setup).unwrap();
+            let entries: Vec<String> = import.modules[0]
+                .dependencies
+                .iter()
+                .filter_map(|dep| {
+                    let DependencyTarget::Library(id) = dep.target else {
+                        return None;
+                    };
+                    let jar = &import.libraries[id.0 as usize].jar;
+                    let name = jar.file_stem()?.to_str()?;
+                    Some(match dep.scope {
+                        Scope::Compile => name.to_owned(),
+                        Scope::Provided => format!("{name}:provided"),
+                        Scope::Runtime => format!("{name}:runtime"),
+                        Scope::Test => format!("{name}:test"),
+                    })
+                })
+                .collect();
+            entries.join(" ")
+        };
+
+        let table = include_str!("../test_data/maven_class_paths.txt").replace('\r', "");
+        let mut cases = 0;
+        let mut wrong = Vec::new();
+        for entry in table.split("\n\n") {
+            let Some((header, rest)) = entry.trim().split_once('\n').or(Some((entry.trim(), "")))
+            else {
+                continue;
+            };
+            if let Some(library) = header.strip_prefix("library ") {
+                let (artifact, version) = library.rsplit_once('-').unwrap();
+                let base = repo.join("g").join(artifact).join(version);
+                write(
+                    &base.join(format!("{library}.pom")),
+                    &project(artifact, version, rest),
+                );
+                write(&base.join(format!("{library}.jar")), "");
+                continue;
+            }
+            let Some(name) = header.strip_prefix("case ") else {
+                continue;
+            };
+            cases += 1;
+            let (mut parent, mut app, mut in_app) = (None, String::new(), false);
+            let (mut known, mut expected) = (false, None);
+            for line in rest.lines() {
+                if line == "parent" {
+                    parent = Some(String::new());
+                } else if line == "app" {
+                    in_app = true;
+                } else if line.starts_with("known ") {
+                    known = true;
+                } else if let Some(answer) = line.strip_prefix("maven3: ") {
+                    expected = Some(answer);
+                } else if line.starts_with("maven4: ") {
+                    continue;
+                } else if in_app {
+                    app.push_str(line);
+                } else {
+                    parent.as_mut().unwrap().push_str(line);
+                }
+            }
+            let root = dir.join(name);
+            if let Some(parent) = parent {
+                let body = format!("<packaging>pom</packaging>{parent}");
+                write(&root.join("pom.xml"), &project("parent", "1", &body));
+                app.insert_str(
+                    0,
+                    "<parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>1</version></parent>",
+                );
+            }
+            let app_pom = root.join("app/pom.xml");
+            write(&app_pom, &project("app", "1", &app));
+            let expected = expected.unwrap();
+            let actual = class_path(&app_pom);
+            if known {
+                assert_ne!(actual, expected, "{name} is fixed: remove its `known` line");
+            } else if actual != expected {
+                wrong.push(format!(
+                    "{name}\n  expected {expected:?}\n  actual   {actual:?}"
+                ));
+            }
+        }
+        assert!(cases > 30, "{cases}");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn interpolation() {
@@ -3571,6 +4572,9 @@ mod tests {
             messages: Vec::new(),
             missing: FxHashSet::default(),
             missing_hits: 0,
+            repository_modules: FxHashSet::default(),
+            missing_direct: Vec::new(),
+            missing_bom: false,
             relocations: FxHashMap::default(),
         }
     }
@@ -3620,6 +4624,76 @@ mod tests {
             ("(11\u{a0},)", [false, false, true, true]),
         ] {
             let actual = [0, 1, 2, 3].map(|idx| jdk_matches(spec, &versions[idx]));
+            assert_eq!(actual, expected, "{spec}");
+        }
+    }
+
+    /// 期望值取自 Maven 的 `help:active-profiles -Dos.name=… -Dos.arch=…`，最后三行除外。
+    #[test]
+    fn os_activation_specs() {
+        let systems = [
+            ("windows", "amd64"),
+            ("linux", "amd64"),
+            ("linux", "aarch64"),
+            ("mac os x", "x86_64"),
+            ("mac os x", "aarch64"),
+        ];
+        for (spec, expected) in [
+            // org.openjfx:javafx 的 profile
+            (
+                "<family>windows</family><arch>amd64</arch>",
+                [true, false, false, false, false],
+            ),
+            (
+                "<family>windows</family><arch>x86</arch>",
+                [false, false, false, false, false],
+            ),
+            (
+                "<name>linux</name><arch>amd64</arch>",
+                [false, true, false, false, false],
+            ),
+            (
+                "<name>linux</name><arch>aarch64</arch>",
+                [false, false, true, false, false],
+            ),
+            (
+                "<name>mac os x</name><arch>x86_64</arch>",
+                [false, false, false, true, false],
+            ),
+            (
+                "<name>mac os x</name><arch>aarch64</arch>",
+                [false, false, false, false, true],
+            ),
+            // 只写 `<arch>`，取反，不分大小写
+            ("<arch>amd64</arch>", [true, true, false, false, false]),
+            ("<arch>!AArch64</arch>", [true, true, false, true, false]),
+            // `<family>` 和 `<name>` 都要满足
+            ("<family>unix</family>", [false, true, true, true, true]),
+            ("<family>mac</family>", [false, false, false, true, true]),
+            ("<family>Linux</family>", [false, true, true, false, false]),
+            ("<family>!windows</family>", [false, true, true, true, true]),
+            (
+                "<family>unix</family><name>Linux</name>",
+                [false, true, true, false, false],
+            ),
+            (
+                "<family>unix</family><name>!Mac OS X</name>",
+                [false, true, true, false, false],
+            ),
+            ("<name>mac</name>", [false, false, false, false, false]),
+            // 判断不了的，和 Maven 可能不同
+            (
+                "<family>windows</family><name>Windows 11</name>",
+                [true, false, false, false, false],
+            ),
+            ("<name>Windows 11</name>", [false; 5]),
+            (
+                "<family>unix</family><arch>${target.arch}</arch>",
+                [false, true, true, true, true],
+            ),
+        ] {
+            let os = xml::parse(&format!("<os>{spec}</os>")).unwrap();
+            let actual = systems.map(|(name, arch)| os_matches(&os, name, arch));
             assert_eq!(actual, expected, "{spec}");
         }
     }
@@ -3686,6 +4760,20 @@ mod tests {
             ),
         );
         assert_eq!(value().as_deref(), Some("neg"));
+
+        // 按架构分的 profile 只激活本机架构的，不是最后一个
+        write_pom(
+            profile(
+                "this-arch",
+                &format!("<os><arch>{OS_ARCH}</arch></os>"),
+                "this-arch",
+            ) + &profile(
+                "other-arch",
+                &format!("<os><name>{OS_NAME}</name><arch>sparc</arch></os>"),
+                "other-arch",
+            ),
+        );
+        assert_eq!(value().as_deref(), Some("this-arch"));
 
         write(&dir.join("marker.txt"), "");
         write_pom(profile(
@@ -5127,6 +6215,300 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 只有确定会参与编译的目录才列进 [`ModuleData::compilations`]。
+    #[test]
+    fn compilations_list_only_certain_directories() {
+        let dir = temp_dir("compilations");
+        std::fs::create_dir_all(dir.join("shared/java")).unwrap();
+        let dir = crate::canonicalize(&dir).unwrap();
+        let plugin = |artifact: &str, body: &str| {
+            format!("<plugin><artifactId>{artifact}</artifactId>{body}</plugin>")
+        };
+        let compiler = |body: &str| plugin("maven-compiler-plugin", body);
+        let config = |body: &str| compiler(&format!("<configuration>{body}</configuration>"));
+        let execution = |id: &str, head: &str, goal: &str, config: &str| {
+            format!(
+                "<execution><id>{id}</id>{head}<goals><goal>{goal}</goal></goals><configuration>\
+                 <sources><source>${{project.basedir}}/../shared/java</source></sources>{config}\
+                 </configuration></execution>"
+            )
+        };
+        let helper = |executions: &str| {
+            plugin(
+                "build-helper-maven-plugin",
+                &format!("<executions>{executions}</executions>"),
+            )
+        };
+        let phase = |phase: &str| format!("<phase>{phase}</phase>");
+        let borrow_main = helper(&execution("x", "", "add-source", ""));
+        let import = |parent: &str, managed: &str, head: &str, plugins: &str| {
+            let build = |managed: &str, plugins: &str| {
+                format!(
+                    "<build><pluginManagement><plugins>{managed}</plugins></pluginManagement>\
+                     <plugins>{plugins}</plugins></build>"
+                )
+            };
+            write(
+                &dir.join("pom.xml"),
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>1</version><packaging>pom</packaging>{}</project>",
+                    build(managed, parent)
+                ),
+            );
+            write(
+                &dir.join("app/pom.xml"),
+                &format!(
+                    "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>1</version></parent><artifactId>app</artifactId>{head}{}</project>",
+                    build("", plugins)
+                ),
+            );
+            let mut resolver = resolver(dir.join("repo"));
+            let eff = resolver.effective(&dir.join("app/pom.xml"), 0).unwrap();
+            compilations(&eff).map(|compilation| {
+                let sources = compilation.sources.iter().map(|source| {
+                    let path = source.path.strip_prefix(&dir).unwrap();
+                    let mut text = path.to_string_lossy().replace('\\', "/");
+                    for filter in &source.filters {
+                        text += &format!(" +{:?} -{:?}", filter.includes, filter.excludes);
+                    }
+                    text
+                });
+                sources.collect::<Vec<_>>().join(", ")
+            })
+        };
+        let (main, test) = ("app/src/main/java", "app/src/test/java");
+        let borrowed = format!("{main}, shared/java");
+        let test_borrowed = format!("{test}, shared/java");
+
+        // 目录从哪里来
+        assert_eq!(import("", "", "", ""), [main, test]);
+        assert_eq!(import("", "", "", &borrow_main), [&*borrowed, test]);
+        assert_eq!(import(&borrow_main, "", "", ""), [&*borrowed, test]);
+        let borrow_test = |head: &str| helper(&execution("x", head, "add-test-source", ""));
+        for head in ["", &phase("process-classes")] {
+            let plugins = borrow_test(head);
+            assert_eq!(import("", "", "", &plugins), [main, &*test_borrowed]);
+        }
+        let not_certain = [
+            borrow_test(&phase("package")),
+            helper(&execution("x", &phase("process-classes"), "add-source", "")),
+            helper(&execution("x", &phase("none"), "add-source", "")),
+            helper(&execution("x", "<phase/>", "add-source", "")),
+            helper(&execution(
+                "x",
+                "",
+                "add-source",
+                "<skipAddSource>true</skipAddSource>",
+            )),
+            helper(&execution(
+                "x",
+                "<inherited>false</inherited>",
+                "add-source",
+                "",
+            )),
+            borrow_main.replace(
+                "</plugin>",
+                "<configuration><skip>true</skip></configuration></plugin>",
+            ),
+        ];
+        for plugins in &not_certain {
+            assert_eq!(import("", "", "", plugins), [main, test], "{plugins}");
+        }
+        let unbind = helper("<execution><id>x</id><phase>none</phase></execution>");
+        assert_eq!(import(&borrow_main, "", "", &unbind), [main, test]);
+        assert_eq!(import("", &borrow_main, "", ""), [main, test]);
+        let skip = "<properties><buildhelper.addsource.skip>true</buildhelper.addsource.skip></properties>";
+        assert_eq!(import("", "", skip, &borrow_main), [main, test]);
+        assert_eq!(import("", "", "<packaging>pom</packaging>", ""), ["", ""]);
+
+        // 编译其中的哪些文件
+        let head = "<properties><skipped>demo/skip/**</skipped></properties>";
+        let excludes = config("<excludes><exclude>${skipped}</exclude></excludes>");
+        let filtered = format!("{main} +[] -[\"demo/skip/**\"]");
+        assert_eq!(import("", "", head, &excludes), [&*filtered, test]);
+        assert_eq!(import("", &excludes, head, &config("")), [&*filtered, test]);
+        assert_eq!(import(&excludes, "", head, &excludes), [&*filtered, test]);
+        let includes = config("<testIncludes><include>**/*Test.java</include></testIncludes>");
+        let filtered = format!("{test} +[\"**/*Test.java\"] -[]");
+        assert_eq!(import("", "", "", &includes), [main, &*filtered]);
+        let other = config("<excludes><exclude>other/**</exclude></excludes>");
+        assert_eq!(import(&other, "", head, &excludes), ["", test]);
+        for exclude in ["${undefined}/**", "%regex[demo.*]", ""] {
+            let excludes = format!("<excludes><exclude>{exclude}</exclude></excludes>");
+            assert_eq!(
+                import("", "", "", &config(&excludes)),
+                ["", test],
+                "{exclude}"
+            );
+        }
+        for execution in [
+            "<phase>none</phase>",
+            "<phase/>",
+            "<configuration><excludes><exclude>demo/**</exclude></excludes></configuration>",
+        ] {
+            let execution = format!("<execution><id>default-compile</id>{execution}</execution>");
+            let plugins = compiler(&format!("<executions>{execution}</executions>"));
+            assert_eq!(import("", "", "", &plugins), ["", ""], "{plugins}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maven_source_root_aliases_are_canonical_before_scanning() {
+        for tools in ["a-tools", "z-tools"] {
+            let dir = temp_dir(tools);
+            let runner = dir.join(tools).join("runner");
+            let app = dir.join("app/src/main/java");
+            let item = app.join("example/client/Item.java");
+            write(&item, "package example.client; class Item {}\n");
+            std::fs::create_dir_all(&runner).unwrap();
+            std::fs::create_dir_all(dir.join("app/src/test/java")).unwrap();
+            std::fs::create_dir_all(dir.join("app/src/generated")).unwrap();
+            let dir = crate::canonicalize(&dir).unwrap();
+            let runner = dir.join(tools).join("runner");
+            let eff = Effective {
+                dir: runner.clone(),
+                properties: [("project.basedir".to_owned(), runner.display().to_string())]
+                    .into_iter()
+                    .collect(),
+                source_dir: Some(
+                    "${project.basedir}/../../app/src/main/java/example/client".into(),
+                ),
+                test_source_dir: Some("../../app/src/test/java".into()),
+                extra_sources: vec![
+                    "../../app/src/main/java/example/client".into(),
+                    "../../app/src/generated".into(),
+                ],
+                extra_test_sources: vec!["../../app/src/late-test".into()],
+                ..Effective::default()
+            };
+            let roots = source_roots(&eff);
+            assert_eq!(
+                roots
+                    .iter()
+                    .map(|r| (r.path.clone(), r.kind))
+                    .collect::<Vec<_>>(),
+                [
+                    (
+                        dir.join("app/src/main/java/example/client"),
+                        SourceRootKind::Main
+                    ),
+                    (dir.join("app/src/test/java"), SourceRootKind::Test),
+                    (dir.join("app/src/generated"), SourceRootKind::Main),
+                    (runner.join("../../app/src/late-test"), SourceRootKind::Test),
+                ],
+                "{tools}"
+            );
+            let mut scan_roots = vec![dir.join("app/src/main/java"), roots[0].path.clone()];
+            scan_roots.sort();
+            let files = vfs::load_java_files(&scan_roots, &vfs::SourceEncodings::default());
+            assert_eq!(files.len(), 1, "{tools}");
+            assert_eq!(
+                files[0].path,
+                crate::canonicalize(&item).unwrap(),
+                "{tools}"
+            );
+            std::fs::create_dir_all(dir.join("app/src/late-test")).unwrap();
+            assert_eq!(source_roots(&eff)[3].path, dir.join("app/src/late-test"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn source_ownership_and_encoding_agree_on_overlapping_roots() {
+        use base_db::{
+            ModuleId, ProjectGraph,
+            SourceRootKind::{Generated, Main, Test},
+        };
+
+        let module = |dir: &str, encoding: &str, roots: &[(&str, SourceRootKind)]| {
+            let mut module = crate::plain_graph(Path::new(dir)).modules.remove(0);
+            module.encoding = Some(encoding.to_owned());
+            module.source_roots = roots
+                .iter()
+                .map(|&(path, kind)| SourceRoot {
+                    path: path.into(),
+                    kind,
+                })
+                .collect();
+            module
+        };
+        let graph = ProjectGraph {
+            modules: vec![
+                module(
+                    "/workspace/runner",
+                    "GBK",
+                    &[
+                        ("/workspace/app/src/example/client", Main),
+                        ("/workspace/shared/java", Main),
+                        ("/workspace/runner-only/java", Test),
+                    ],
+                ),
+                module(
+                    "/workspace/app",
+                    "UTF-8",
+                    &[
+                        ("/workspace/app/src", Main),
+                        ("/workspace/app/src/test", Test),
+                        ("/workspace/app/src/generated", Generated),
+                        ("/workspace/app/src/generated", Test),
+                    ],
+                ),
+                module(
+                    "/workspace/app/src/nested",
+                    "UTF-16LE",
+                    &[("/workspace/app/src/nested/java", Main)],
+                ),
+                module(
+                    "/workspace/other",
+                    "Shift_JIS",
+                    &[("/workspace/shared/java", Test)],
+                ),
+            ],
+            ..ProjectGraph::default()
+        };
+        let encodings = vfs::SourceEncodings::new(graph.source_root_encodings());
+        for (path, owner, kind) in [
+            (
+                "/workspace/app/src/example/client/Item.java",
+                ModuleId(1),
+                Main,
+            ),
+            ("/workspace/app/src/test/ItemTest.java", ModuleId(1), Test),
+            (
+                "/workspace/app/src/generated/Generated.java",
+                ModuleId(1),
+                Generated,
+            ),
+            (
+                "/workspace/app/src/nested/java/Nested.java",
+                ModuleId(2),
+                Main,
+            ),
+            ("/workspace/shared/java/Shared.java", ModuleId(0), Main),
+            (
+                "/workspace/runner-only/java/External.java",
+                ModuleId(0),
+                Test,
+            ),
+        ] {
+            let path = Path::new(path);
+            let (module, root) = graph.source_root_of(path).unwrap();
+            assert_eq!((module, root.kind), (owner, kind), "{}", path.display());
+            assert_eq!(
+                encodings.for_path(path),
+                graph
+                    .module(owner)
+                    .encoding
+                    .as_deref()
+                    .and_then(vfs::encoding_for_label),
+                "{}",
+                path.display()
+            );
+        }
+    }
     #[test]
     fn missing_artifacts_are_downloadable() {
         let dir = temp_dir("fetch");
@@ -5278,8 +6660,438 @@ mod tests {
         root
     }
 
+    /// 单独导入一个工程。
+    fn import_with(
+        root_pom: &Path,
+        use_cli: bool,
+        jdk_version: Option<&str>,
+        setup: &ResolvedSetup,
+    ) -> Option<MavenImport> {
+        let root = MavenRoot {
+            pom: root_pom.to_path_buf(),
+            jdk_version: jdk_version.map(str::to_owned),
+            use_cli,
+        };
+        super::import_with(&[root], setup).pop()?
+    }
+
     fn maven_runs() -> usize {
         crate::maven_settings::MAVEN_RUNS.with(|runs| runs.get())
+    }
+
+    /// 代替 Maven：按 POM 所在的目录名答复单独运行；合并运行（临时 POM）时用 `combined`。
+    /// 列表里的每一项是（模块目录，`dependency:list` 的内容），返回的是运行过的 POM 所在的目录名和标准输出。
+    struct FakeMaven {
+        runs: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    type Answer = (Vec<(PathBuf, String)>, String);
+
+    impl FakeMaven {
+        fn new(alone: Vec<(&'static str, Answer)>, combined: Answer) -> FakeMaven {
+            let runs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = runs.clone();
+            let stub = move |command: &std::process::Command| {
+                let args: Vec<String> = command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                if !args.contains(&"dependency:list".to_owned()) {
+                    return String::new();
+                }
+                let pom = args.iter().skip_while(|arg| *arg != "-f").nth(1).unwrap();
+                let text = std::fs::read_to_string(pom).unwrap();
+                let name = Path::new(pom).parent().unwrap().file_name().unwrap();
+                let name = name.to_string_lossy().into_owned();
+                let (name, (lists, output)) = if text.contains("<artifactId>list</artifactId>") {
+                    assert!(args.contains(&"-fn".to_owned()));
+                    let modules = text.matches("<module>").count();
+                    for module in text.split("<module>").skip(1) {
+                        let module = module.split("</module>").next().unwrap();
+                        assert!(Path::new(pom).parent().unwrap().join(module).is_file());
+                    }
+                    let in_mvn = command.get_envs().any(|(name, _)| name == "MAVEN_BASEDIR");
+                    let at = if in_mvn { " in .mvn" } else { "" };
+                    (format!("combined {modules}{at}"), combined.clone())
+                } else {
+                    let answer = alone.iter().find(|(root, _)| *root == name);
+                    let answer = answer.map(|(_, answer)| answer.clone());
+                    (name, answer.unwrap_or_default())
+                };
+                log.borrow_mut().push(name);
+                for (dir, list) in lists {
+                    write(&dir.join(DEPENDENCY_LIST_FILE), &list);
+                }
+                output
+            };
+            crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+            FakeMaven { runs }
+        }
+
+        /// 上次调用之后为解析依赖运行过的 POM。
+        fn runs(&self) -> Vec<String> {
+            self.runs.take()
+        }
+    }
+
+    impl Drop for FakeMaven {
+        fn drop(&mut self) {
+            crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+        }
+    }
+
+    /// Maven 3.9.16 在 `module` 找不到 `missing` 时的输出。
+    fn not_found(module: &str, missing: &[&str]) -> String {
+        let mut text = format!(
+            "[ERROR] Failed to execute goal on project {module}: Could not resolve dependencies for project g:{module}:jar:1\n"
+        );
+        for artifact in missing {
+            text += &format!(
+                "[ERROR] dependency: g:{artifact}:jar:1 (compile)\n\
+                 [ERROR] \tCould not find artifact g:{artifact}:jar:1 in central (https://repo.maven.apache.org/maven2)\n"
+            );
+        }
+        text + "[ERROR] -> [Help 1]\n"
+    }
+
+    fn listed(repo: &Path, artifacts: &[&str]) -> String {
+        let line = |artifact: &&str| {
+            let (name, version) = artifact.split_once(':').unwrap();
+            install_version(repo, name, version, "");
+            let jar = repo.join(format!("g/{name}/{version}/{name}-{version}.jar"));
+            format!("   g:{name}:jar:{version}:compile:{}\n", jar.display())
+        };
+        artifacts.iter().map(line).collect()
+    }
+
+    fn import_roots(dir: &Path, repo: &Path, roots: &[&str]) -> Vec<(String, Vec<String>)> {
+        let roots: Vec<MavenRoot> = roots
+            .iter()
+            .map(|root| MavenRoot {
+                pom: dir.join(root).join("pom.xml"),
+                jdk_version: None,
+                use_cli: true,
+            })
+            .collect();
+        let setup = ResolvedSetup {
+            repo: repo.to_path_buf(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        super::import_with(&roots, &setup)
+            .into_iter()
+            .flatten()
+            .flat_map(|import| {
+                let libraries = import.libraries;
+                import.modules.into_iter().map(move |module| {
+                    let names = module.dependencies.iter().map(|d| match d.target {
+                        DependencyTarget::Library(id) => libraries[id.0 as usize].name.clone(),
+                        other => format!("{other:?}"),
+                    });
+                    (module.name.clone(), names.collect())
+                })
+            })
+            .collect()
+    }
+
+    fn root(dir: &Path, artifact: &str, body: &str) {
+        let text = format!(
+            "<project><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>{body}</project>"
+        );
+        write(&dir.join(artifact).join("pom.xml"), &text);
+    }
+
+    fn needs(list: &str) -> String {
+        format!("<dependencies>{list}</dependencies>")
+    }
+
+    /// issue #821：没有安装的兄弟工程让几个工程都解析不出依赖时，只运行一次 Maven 来确认；重新导入时
+    /// 沿用结果。
+    #[test]
+    fn roots_that_miss_each_other_share_one_run() {
+        let dir = temp_dir("together");
+        let repo = dir.join("repo");
+        root(&dir, "base", "");
+        root(&dir, "core", &needs(&(dep("base", "") + &dep("extra", ""))));
+        root(&dir, "app", &needs(&dep("core", "")));
+        root(&dir, "web", &needs(&(dep("app", "") + &dep("core", ""))));
+        listed(&repo, &["extra:1"]);
+        // Maven 列出的依赖不用：它读得到别的工程的 POM
+        let list = listed(&repo, &["unrelated:1"]);
+        let output = not_found("core", &["base"])
+            + &not_found("app", &["core"])
+            + &not_found("web", &["app", "core"]);
+        let maven = FakeMaven::new(Vec::new(), (vec![(dir.join("core"), list)], output));
+        let roots = ["app", "core", "web", "base"];
+        let imports = import_roots(&dir, &repo, &roots);
+        assert_eq!(maven.runs(), ["combined 3"]);
+        assert_eq!(imports[1].1, ["g:extra:1"]);
+        assert_eq!(import_roots(&dir, &repo, &roots), imports);
+        assert!(maven.runs().is_empty());
+        // 缺的构件一样，但缺件的模块多了一个：没有为它问过 Maven
+        let two =
+            "<packaging>pom</packaging><modules><module>one</module><module>two</module></modules>";
+        root(&dir, "agg", two);
+        root(&dir.join("agg"), "one", &needs(&dep("core", "")));
+        root(&dir.join("agg"), "two", "");
+        let output = not_found("one", &["core"]) + &not_found("app", &["core"]);
+        drop(maven);
+        let maven = FakeMaven::new(Vec::new(), (Vec::new(), output));
+        root(&dir, "app2", &needs(&dep("core", "")));
+        import_roots(&dir, &repo, &["agg", "app2", "core"]);
+        assert_eq!(maven.runs(), ["combined 2", "app2"]);
+        root(&dir.join("agg"), "two", &needs(&dep("core", "")));
+        import_roots(&dir, &repo, &["agg", "app2", "core"]);
+        assert_eq!(maven.runs(), ["agg"]);
+        // 只有一个工程时照旧在它自己的 POM 上运行
+        root(&dir, "solo", &needs(&dep("core", "")));
+        import_roots(&dir, &repo, &["solo"]);
+        assert_eq!(maven.runs(), ["solo"]);
+        // 都有 `.mvn` 时合并运行也用它；`.mvn` 不同的不放在一起，选项随目录变的单独运行
+        for artifact in ["m1", "m2", "m3", "s1", "s2"] {
+            let parent = if artifact < "s" { "mvn" } else { "settings" };
+            root(&dir.join(parent), artifact, &needs(&dep("core", "")));
+        }
+        write(&dir.join("mvn/m3/.mvn/maven.config"), "");
+        write(&dir.join("mvn/.mvn/maven.config"), "-Da=b\n-T4\n");
+        write(&dir.join("settings/.mvn/maven.config"), "-ssettings.xml\n");
+        import_roots(&dir, &repo, &["core", "mvn/m1", "mvn/m2", "mvn/m3"]);
+        assert_eq!(maven.runs(), ["combined 2 in .mvn", "m1", "m2", "m3"]);
+        import_roots(&dir, &repo, &["core", "settings/s1", "settings/s2"]);
+        assert_eq!(maven.runs(), ["s1", "s2"]);
+        // 下载缺件时用不到的代理
+        root(&dir.join("proxy"), "p1", &needs(&dep("core", "")));
+        root(&dir.join("proxy"), "p2", &needs(&dep("core", "")));
+        write(
+            &dir.join("proxy/.mvn/jvm.config"),
+            "-Xmx1g -Dhttps.proxyHost=proxy",
+        );
+        import_roots(&dir, &repo, &["core", "proxy/p1", "proxy/p2"]);
+        assert_eq!(maven.runs(), ["p1", "p2"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `other` 要 `lib:[2]`，工作区里只有 `lib:1`：Maven 选发布过的 2，没有失败，单独运行得到清单。
+    #[test]
+    fn root_with_a_range_that_picks_a_published_module_runs_alone() {
+        let dir = temp_dir("together-range");
+        let repo = dir.join("repo");
+        root(&dir, "base", "");
+        root(&dir, "lib", &needs(&dep("base", "")));
+        root(&dir, "app", &needs(&(dep("lib", "") + &dep("other", ""))));
+        let list = vec![(dir.join("app"), listed(&repo, &["lib:2", "other:1", "x:1"]))];
+        let maven = FakeMaven::new(
+            vec![("app", (list.clone(), String::new()))],
+            (list, not_found("lib", &["base"])),
+        );
+        let imports = import_roots(&dir, &repo, &["app", "base", "lib"]);
+        assert_eq!(maven.runs(), ["combined 2", "app"]);
+        assert_eq!(imports[0].1, ["g:lib:2", "g:other:1", "g:x:1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 有 `lib` 的仓库写在还没下载的父 POM 里：合并运行读的是工作区里 `lib` 的 POM，漏掉发布的 POM
+    /// 带进来的 `x`。没有失败的不采信，单独重新运行。
+    #[test]
+    fn list_of_the_combined_run_is_not_used() {
+        let dir = temp_dir("together-published");
+        let repo = dir.join("repo");
+        root(&dir, "base", "");
+        root(&dir, "lib", &needs(&dep("base", "")));
+        root(&dir, "app", &needs(&dep("lib", "")));
+        root(&dir, "web", &needs(&dep("base", "")));
+        let jar = |name: &str| {
+            let jar = repo.join(format!("g/{name}/1/{name}-1.jar"));
+            format!("   g:{name}:jar:1:compile:{}\n", jar.display())
+        };
+        let alone = vec![(dir.join("app"), jar("lib") + &jar("x"))];
+        let maven = FakeMaven::new(
+            vec![("app", (alone, String::new()))],
+            (
+                vec![(dir.join("app"), jar("lib"))],
+                not_found("lib", &["base"]) + &not_found("web", &["base"]),
+            ),
+        );
+        // 第一次单独运行时才下载
+        let imports = import_roots(&dir, &repo, &["app", "lib", "web", "base"]);
+        assert_eq!(maven.runs(), ["combined 3", "app"]);
+        assert_eq!(imports[1].1.len() + imports[2].1.len(), 0);
+        listed(&repo, &["x:1"]);
+        write(&repo.join("g/lib/1/lib-1.jar"), "");
+        let lists = DEPENDENCY_LIST_CACHE.lock().unwrap();
+        let app = lists
+            .iter()
+            .find(|((pom, _), _)| *pom == dir.join("app/pom.xml"));
+        let names: Vec<&str> = app.unwrap().1 .1[&dir.join("app")]
+            .iter()
+            .map(|dep| dep.artifact.as_str())
+            .collect();
+        assert_eq!(names, ["lib", "x"]);
+        drop(lists);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 合并运行被拒绝（有 POM 读不了），或者失败的原因不是缺直接声明的、别的工程的模块：单独运行。
+    #[test]
+    fn roots_run_alone_when_the_combined_run_does_not_answer() {
+        let rejected =
+            "[ERROR] [ERROR] Some problems were encountered while processing the POMs:\n\
+                        [ERROR] Non-resolvable import POM: Could not find artifact g:b:pom:1\n";
+        let network = "[ERROR] Failed to execute goal on project a: Could not resolve dependencies for project g:a:jar:1\n\
+                       [ERROR] dependency: g:b:jar:1 (compile)\n\
+                       [ERROR] \tCould not transfer artifact g:b:jar:1 from/to central: timed out\n";
+        let descriptor = "[ERROR] Failed to execute goal on project a: Could not resolve dependencies for project g:a:jar:1: \
+                          Failed to collect dependencies at g:b:jar:1: Failed to read artifact descriptor for g:b:jar:1: \
+                          Could not find artifact g:b:jar:1 -> [Help 1]\n";
+        let tests_jar = not_found("a", &["b"]).replace("g:b:jar:1", "g:b:jar:tests:1");
+        for (i, (output, runs)) in [
+            (
+                tests_jar + &not_found("b", &["base"]),
+                vec!["combined 2", "a"],
+            ),
+            (rejected.to_owned(), vec!["combined 2", "a", "b"]),
+            (
+                network.to_owned() + &not_found("b", &["base"]),
+                vec!["combined 2", "a"],
+            ),
+            (
+                descriptor.to_owned() + &not_found("b", &["base"]),
+                vec!["combined 2", "a"],
+            ),
+            // `far` 不是工作区的模块，`c` 不是 `a` 直接声明的
+            (
+                not_found("a", &["far", "c"]) + &not_found("b", &["base"]),
+                vec!["combined 2", "a"],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = temp_dir(&format!("together-rejected-{i}"));
+            let repo = dir.join("repo");
+            root(&dir, "a", &needs(&(dep("b", "") + &dep("far", ""))));
+            root(&dir, "base", "");
+            root(&dir, "b", &needs(&dep("base", "")));
+            root(&dir, "c", "");
+            let answer = (
+                vec![(dir.join("a"), listed(&repo, &["found:1"]))],
+                String::new(),
+            );
+            let maven = FakeMaven::new(vec![("a", answer)], (Vec::new(), output));
+            let imports = import_roots(&dir, &repo, &["a", "b", "c", "base"]);
+            assert_eq!(maven.runs(), runs);
+            assert_eq!(imports[0].1, ["g:found:1"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 不是在等别的工程的模块、合并之后会被拒绝、或者结果会不同的工程，不放进合并运行。
+    #[test]
+    fn roots_that_need_other_roots_to_be_read_run_alone() {
+        let bom = |artifact: &str| {
+            format!(
+                "<dependencyManagement><dependencies>{}</dependencies></dependencyManagement>",
+                dep(artifact, "<type>pom</type><scope>import</scope>")
+            )
+        };
+        let parent = "<parent><groupId>g</groupId><artifactId>shared</artifactId><version>1</version><relativePath/></parent>";
+        let b = needs(&dep("b", ""));
+        for (i, body) in [
+            // 别的工程的父 POM、BOM，仓库里有没有都一样；哪里都没有的 BOM
+            format!("{parent}{b}"),
+            bom("shared") + &b,
+            bom("nowhere") + &b,
+            // 随运行 Maven 的 POM 变的目录
+            format!(
+                "<properties><top>${{maven.multiModuleProjectDirectory}}</top></properties>{b}"
+            ),
+            format!("<properties><top>${{session.topDirectory}}</top></properties>{b}"),
+            format!("<properties><top>${{user.dir}}</top></properties>{b}"),
+            // 单独运行时 Maven 还会去别的仓库找，写在 profile、父 POM 里的也一样
+            format!("<repositories/>{b}"),
+            format!("{}{b}", parent.replace("shared", "far-parent")),
+            // 依赖别的工程发布过的模块；同一个工程里有两个坐标相同的模块；不是 jar
+            needs(&(dep("b", "") + &dep("published", ""))),
+            format!("<packaging>pom</packaging><modules><module>twin</module></modules>{b}"),
+            needs(&dep("b", "<type>java-source</type>")),
+            // 缺的不是别的工程的模块，单独运行时 Maven 也许能下载到
+            needs(&dep("far", "")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = temp_dir(&format!("together-excluded-{i}"));
+            let repo = dir.join("repo");
+            root(&dir, "a", &body);
+            root(&dir, "base", "");
+            root(&dir, "b", &needs(&dep("base", "")));
+            root(&dir, "c", &needs(&dep("base", "")));
+            root(&dir, "shared", "<packaging>pom</packaging>");
+            root(&dir, "published", "");
+            install_version(&repo, "published", "1", "");
+            write(
+                &repo.join("g/far-parent/1/far-parent-1.pom"),
+                "<project><groupId>g</groupId><artifactId>far-parent</artifactId><version>1</version>\
+                 <packaging>pom</packaging><repositories/></project>",
+            );
+            write(
+                &dir.join("a/twin/pom.xml"),
+                "<project><groupId>g</groupId><artifactId>a</artifactId><version>2</version></project>",
+            );
+            let output = not_found("b", &["base"]) + &not_found("c", &["base"]);
+            let maven = FakeMaven::new(Vec::new(), (Vec::new(), output));
+            import_roots(&dir, &repo, &["a", "b", "c", "base", "shared", "published"]);
+            assert_eq!(maven.runs(), ["a", "combined 2"], "{body}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 一个工程在另一个的 `<modules>`（也可以是 profile 里的）里：只列一次，结果两个都用。
+    /// 只有一部分模块相同的单独运行。
+    #[test]
+    fn nested_roots_are_listed_once() {
+        let dir = temp_dir("together-nested");
+        let repo = dir.join("repo");
+        root(
+            &dir,
+            "agg",
+            "<packaging>pom</packaging><modules><module>one</module></modules><profiles><profile><id>p</id>\
+             <activation><activeByDefault>true</activeByDefault></activation>\
+             <modules><module>two</module></modules></profile></profiles>",
+        );
+        for module in ["one", "two"] {
+            root(&dir.join("agg"), module, &needs(&dep("b", "")));
+        }
+        root(
+            &dir,
+            "part",
+            "<packaging>pom</packaging><modules><module>../agg/one</module></modules>",
+        );
+        root(&dir, "base", "");
+        root(&dir, "b", &needs(&dep("base", "")));
+        let output =
+            not_found("one", &["b"]) + &not_found("two", &["b"]) + &not_found("b", &["base"]);
+        let maven = FakeMaven::new(Vec::new(), (Vec::new(), output));
+        import_roots(&dir, &repo, &["agg/two", "agg", "part", "b", "base"]);
+        assert_eq!(maven.runs(), ["combined 2", "part"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_artifacts_in_the_output_of_older_maven() {
+        let output = "[ERROR] Failed to execute goal on project a: Could not resolve dependencies for project g:a:jar:1: \
+                      The following artifacts could not be resolved: g:b:jar:1, g:c:jar:1: \
+                      Could not find artifact g:b:jar:1 in central (https://repo.maven.apache.org/maven2) -> [Help 1]\n\
+                      [ERROR] Failed to execute goal on project b: Could not resolve dependencies for project g:b:jar:1: \
+                      Failure to find g:c:jar:1 in https://repo.maven.apache.org/maven2 was cached in the local repository -> [Help 1]\n\
+                      [ERROR] Failed to execute goal on project c: Could not resolve dependencies for project g:c:jar:1: \
+                      g:d:jar:1 was not found in https://repo.maven.apache.org/maven2 during a previous attempt. -> [Help 1]\n\
+                      [ERROR] Failed to execute goal org.apache.maven.plugins:maven-dependency-plugin:3.7.0:list on project d: broken\n";
+        let missing = missing_in_output(output);
+        assert_eq!(missing.len(), 3);
+        assert!(missing["g:a"].contains("g:b:jar:1"));
+        assert!(missing["g:b"].contains("g:c:jar:1"));
+        assert!(missing["g:c"].contains("g:d:jar:1"));
     }
 
     /// 依赖模块的 optional 依赖和依赖模块时排除掉的依赖不在运行时类路径上
@@ -5674,6 +7486,195 @@ mod tests {
         );
         let beside = import_with(&dir.join("v/pom.xml"), false, None, &setup).unwrap();
         assert_eq!(beside.libraries.len(), 1);
+        crate::maven_settings::PROFILE_DIRS.with(|dirs| *dirs.borrow_mut() = Default::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Properties of the profiles defined in `settings.xml`. The versions are those that
+    /// `mvn dependency:tree` of Maven 3.10.3 lists for the same files and options.
+    #[test]
+    fn settings_profile_properties() {
+        let dir = temp_dir("settings-properties");
+        let repo = dir.join("repo");
+        for artifact in [
+            "own",
+            "inherited",
+            "over",
+            "by-default",
+            "managed",
+            "flagged",
+        ] {
+            for version in ["1", "2", "3", "4", "5"] {
+                install_version(&repo, artifact, version, "");
+            }
+        }
+        // An imported BOM doesn't see the settings
+        install_version(
+            &repo,
+            "bom",
+            "1",
+            &format!(
+                "<properties><own.v>4</own.v></properties><dependencyManagement><dependencies>{}\
+                 </dependencies></dependencyManagement>",
+                with_version(dep("managed", ""), "${own.v}")
+            ),
+        );
+        let root = dir.join("w/pom.xml");
+        write(
+            &root,
+            &format!(
+                "<project><groupId>g</groupId><artifactId>top</artifactId><version>1</version>\
+                 <packaging>pom</packaging><properties><own.v>1</own.v><inherited.v>1</inherited.v>\
+                 <over.v>1</over.v><default.v>1</default.v></properties>\
+                 <modules><module>app</module><module>user</module></modules>\
+                 <dependencyManagement><dependencies>{}</dependencies></dependencyManagement></project>",
+                dep("bom", "<type>pom</type><scope>import</scope>")
+            ),
+        );
+        let parent = "<parent><groupId>g</groupId><artifactId>top</artifactId>\
+                      <version>1</version></parent>";
+        write(
+            &dir.join("w/app/pom.xml"),
+            &format!(
+                "<project>{parent}<artifactId>app</artifactId><properties><own.v>3</own.v></properties>\
+                 <dependencies>{}{}{}{}{}</dependencies><profiles><profile><id>f</id><activation>\
+                 <property><name>flag</name><value>on</value></property></activation>\
+                 <dependencies>{}</dependencies></profile></profiles></project>",
+                with_version(dep("own", ""), "${own.v}"),
+                with_version(dep("inherited", ""), "${inherited.v}"),
+                with_version(dep("over", ""), "${over.v}"),
+                with_version(dep("by-default", ""), "${default.v}"),
+                "<dependency><groupId>g</groupId><artifactId>managed</artifactId></dependency>",
+                dep("flagged", ""),
+            ),
+        );
+        write(
+            &dir.join("w/user/pom.xml"),
+            &format!(
+                "<project>{parent}<artifactId>user</artifactId><dependencies>{}</dependencies></project>",
+                dep("app", "")
+            ),
+        );
+
+        let profile = |id: &str, activation: &str, properties: &str| {
+            format!(
+                "<profile><id>{id}</id><activation>{activation}</activation>\
+                 <properties>{properties}</properties></profile>"
+            )
+        };
+        let settings = |profiles: &[String], active: &[&str]| {
+            let active: String = active
+                .iter()
+                .map(|id| format!("<activeProfile>{id}</activeProfile>"))
+                .collect();
+            format!(
+                "<settings><profiles>{}</profiles><activeProfiles>{active}</activeProfiles></settings>",
+                profiles.concat()
+            )
+        };
+        let by_default = profile(
+            "d",
+            "<activeByDefault>true</activeByDefault>",
+            "<default.v>2</default.v>",
+        );
+        let corp = "<own.v>2</own.v><inherited.v>2</inherited.v><over.v>2</over.v><flag>on</flag>";
+        let listed = settings(
+            &[
+                profile("corp", "", corp),
+                profile("second", "", "<inherited.v>4</inherited.v>"),
+                by_default.clone(),
+            ],
+            &["second", "corp"],
+        );
+        let only_default = settings(std::slice::from_ref(&by_default), &[]);
+        let jdk = settings(
+            &[
+                by_default,
+                profile("j", "<jdk>[1.8,)</jdk>", "<own.v>5</own.v>"),
+            ],
+            &[],
+        );
+        let inactive = settings(
+            &[profile(
+                "corp",
+                "",
+                "<own.v>5</own.v><inherited.v>5</inherited.v>",
+            )],
+            &[],
+        );
+        let global = settings(
+            &[
+                profile("corp", "", "<own.v>5</own.v><default.v>5</default.v>"),
+                profile("second", "", "<inherited.v>5</inherited.v>"),
+                profile("gl", "", "<over.v>4</over.v><inherited.v>3</inherited.v>"),
+            ],
+            &["gl"],
+        );
+        let env = settings(
+            &[
+                profile(
+                    "e",
+                    "<property><name>env.PATH</name></property>",
+                    "<own.v>5</own.v>",
+                ),
+                profile(
+                    "n",
+                    "<property><name>!env.PATH</name></property>",
+                    "<over.v>5</over.v>",
+                ),
+            ],
+            &[],
+        );
+        let none = "<settings/>".to_owned();
+
+        crate::maven_settings::PROFILE_DIRS.with(|dirs| {
+            *dirs.borrow_mut() = (dir.join("home"), Some(dir.join("maven")));
+        });
+        // The versions of own, inherited, over, by-default and managed, and whether `flagged` is there
+        for (user, installation, option, expected) in [
+            (&none, &none, "", "3 1 1 1 4"),
+            (&listed, &none, "", "2 4 2 2 4 1"),
+            (&listed, &none, "-Dover.v=3", "2 4 3 2 4 1"),
+            (&only_default, &none, "", "3 1 1 2 4"),
+            (&jdk, &none, "", "5 1 1 2 4"),
+            (&env, &none, "", "5 1 1 1 4"),
+            (&listed, &global, "", "2 3 4 2 4 1"),
+            (&only_default, &none, "-P!d", "3 1 1 1 4"),
+            (&only_default, &inactive, "-Pcorp", "5 5 1 2 4"),
+            (&listed, &none, "-P!corp", "3 4 1 2 4"),
+            (&only_default, &none, "-Pf", "3 1 1 2 4 1"),
+        ] {
+            write(&dir.join("home/.m2/settings.xml"), user);
+            write(&dir.join("maven/conf/settings.xml"), installation);
+            write(&dir.join("w/.mvn/maven.config"), option);
+            let setup = ResolvedSetup {
+                repo: repo.clone(),
+                settings: None,
+                profiles: Vec::new(),
+            };
+            let import = import_with(&root, false, Some("21.0.2"), &setup).unwrap();
+            assert!(
+                import.unresolved.is_empty(),
+                "{option}: {:?}",
+                import.unresolved
+            );
+            let versions = |module: usize| {
+                let versions: Vec<&str> = import.modules[module]
+                    .dependencies
+                    .iter()
+                    .filter_map(|dep| match dep.target {
+                        DependencyTarget::Library(id) => {
+                            import.libraries[id.0 as usize].name.rsplit(':').next()
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                versions.join(" ")
+            };
+            assert_eq!(versions(1), expected, "{option} {user} {installation}");
+            // Another module that depends on it gets the same ones
+            assert_eq!(versions(2), expected, "{option} {user} {installation}");
+        }
         crate::maven_settings::PROFILE_DIRS.with(|dirs| *dirs.borrow_mut() = Default::default());
         let _ = std::fs::remove_dir_all(&dir);
     }

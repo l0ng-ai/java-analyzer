@@ -1098,6 +1098,227 @@ fn closed_utf16_maven_entity_resolves_in_mapper() {
     }
 }
 
+/// `app` 的测试代码用 build-helper-maven-plugin 编译 `old` 的一个测试目录。
+#[test]
+fn classes_borrowed_by_a_maven_module_are_not_reported_missing() {
+    let pom = |artifact: &str, body: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+             <artifactId>{artifact}</artifactId><version>1</version>{body}</project>"
+        )
+    };
+    let root = pom(
+        "root",
+        "<packaging>pom</packaging><modules><module>old</module><module>tools/app</module></modules>",
+    );
+    let app = pom(
+        "app",
+        "<build><plugins><plugin><groupId>org.codehaus.mojo</groupId>\
+         <artifactId>build-helper-maven-plugin</artifactId><executions><execution>\
+         <goals><goal>add-test-source</goal></goals><configuration><sources>\
+         <source>${project.basedir}/../../old/src/test/java/demo/shared</source>\
+         </sources></configuration></execution></executions></plugin>\
+         <plugin><artifactId>maven-compiler-plugin</artifactId><configuration><testExcludes>\
+         <testExclude>skip/**</testExclude></testExcludes></configuration></plugin></plugins></build>",
+    );
+    let use_path = "tools/app/src/test/java/demo/app/UseShared.java";
+    let use_shared = "package demo.app;\nimport demo.shared.Shared;\nimport demo.shared.Gone;\n\
+        import demo.shared.skip.Skipped;\nimport demo.other.Other;\n\
+        class UseShared { Object made = Shared.make(); }\n";
+    let main_path = "tools/app/src/main/java/demo/app/InMain.java";
+    let in_main = "package demo.app;\nimport demo.shared.Shared;\nclass InMain {}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", &root),
+        ("old/pom.xml", &pom("old", "")),
+        ("tools/app/pom.xml", &app),
+        (
+            "old/src/test/java/demo/shared/Shared.java",
+            "package demo.shared;\npublic class Shared { public static Object make() { return null; } }\n",
+        ),
+        (
+            "old/src/test/java/demo/shared/skip/Skipped.java",
+            "package demo.shared.skip;\npublic class Skipped {}\n",
+        ),
+        (
+            "old/src/test/java/demo/other/Other.java",
+            "package demo.other;\npublic class Other {}\n",
+        ),
+        (use_path, use_shared),
+        (main_path, in_main),
+        ("jdk/release", "JAVA_VERSION=\"1.8.0_402\"\n"),
+    ]);
+    // 语义诊断需要标准库；夹具不依赖机器上安装的 JDK。
+    let mut object = class_bytes("java/lang/Object");
+    let superclass = object.len() - 10;
+    object[superclass..superclass + 2].fill(0);
+    write_jar(
+        &project.path("jdk/jre/lib/rt.jar"),
+        &[("java/lang/Object.class", object)],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "window": { "workDoneProgress": true },
+            "textDocument": { "diagnostic": {} },
+        }),
+        json!({ "jdkHome": project.path("jdk"), "maven": { "useCli": false } }),
+    );
+    client.wait_notification("$/progress", |p| {
+        p["token"] == "java-analyzer/load" && p["value"]["kind"] == "end"
+    });
+    for (path, text, missing) in [
+        (use_path, use_shared, &[2, 3, 4][..]),
+        (main_path, in_main, &[1][..]),
+    ] {
+        let uri = project.url(path);
+        client.open(&uri, text);
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+        let unresolved: Vec<_> = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"].as_str().unwrap().starts_with("unresolved-"))
+            .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(unresolved, missing, "{path}: {report}");
+    }
+    client.shutdown();
+}
+
+#[test]
+fn maven_runner_alias_does_not_hide_same_package_type() {
+    let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\
+        <artifactId>workspace</artifactId><version>1</version><packaging>pom</packaging>\
+        <modules><module>app</module></modules></project>";
+    let app = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\
+        <artifactId>app</artifactId><version>1</version></project>";
+    let runner = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\
+        <artifactId>runner</artifactId><version>1</version><build>\
+        <sourceDirectory>${project.basedir}/../../app/src/main/java/example/client</sourceDirectory>\
+        </build></project>";
+    let caller = "package example.client;\nclass Client { Item item; }\n";
+    let item = "package example.client;\npublic class Item {}\n";
+    let caller_path = "app/src/main/java/example/client/Client.java";
+    let item_path = "app/src/main/java/example/client/Item.java";
+    for tools in ["a-tools", "z-tools"] {
+        let project = TempProject::new(&[
+            ("pom.xml", parent),
+            ("app/pom.xml", app),
+            (&format!("{tools}/runner/pom.xml"), runner),
+            (caller_path, caller),
+            (item_path, item),
+            ("jdk/release", "JAVA_VERSION=\"1.8.0_402\"\n"),
+        ]);
+        // 语义诊断需要标准库；夹具不依赖机器上安装的 JDK。
+        let mut object = class_bytes("java/lang/Object");
+        let superclass = object.len() - 10;
+        object[superclass..superclass + 2].fill(0);
+        write_jar(
+            &project.path("jdk/jre/lib/rt.jar"),
+            &[("java/lang/Object.class", object)],
+        );
+        let mut client = Client::start_with_options(
+            &project.root,
+            json!({
+                "window": { "workDoneProgress": true },
+                "textDocument": { "diagnostic": {} },
+                "workspace": {
+                    "diagnostics": { "refreshSupport": true },
+                    "didChangeWatchedFiles": { "dynamicRegistration": true },
+                },
+            }),
+            json!({ "jdkHome": project.path("jdk"), "maven": { "useCli": false } }),
+        );
+        let wait_for_import = |client: &mut Client| {
+            client.wait_notification("$/progress", |p| {
+                p["token"] == "java-analyzer/load" && p["value"]["kind"] == "end"
+            });
+        };
+        wait_for_import(&mut client);
+        let caller_url = project.url(caller_path);
+        let item_url = project.url(item_path);
+        client.open(&caller_url, caller);
+        let definition = |client: &mut Client| {
+            client.request_raw(
+                "textDocument/definition",
+                json!({ "textDocument": { "uri": caller_url },
+                        "position": position_of(caller, "Item", 0, 1) }),
+            )
+        };
+        let diagnostics = |client: &mut Client, uri: &Url| {
+            client.request_raw(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+        };
+        let assert_resolved = |client: &mut Client, stage: &str| {
+            let expected = json!([{
+                "uri": item_url,
+                "range": { "start": position_of(item, "Item", 0, 0),
+                           "end": position_of(item, "Item", 0, 4) },
+            }]);
+            assert_eq!(definition(client), expected, "{tools}: {stage}");
+            for uri in [&caller_url, &item_url] {
+                let report = diagnostics(client, uri);
+                assert!(
+                    report["items"].as_array().unwrap().iter().all(|d| {
+                        d["code"] != "unresolved-type" && d["code"] != "package-mismatch"
+                    }),
+                    "{tools}: {stage}: {uri}: {report}"
+                );
+            }
+            let symbols = client.request_raw("workspace/symbol", json!({ "query": "Item" }));
+            let uris: Vec<_> = symbols
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|symbol| symbol["name"] == "Item")
+                .map(|symbol| &symbol["location"]["uri"])
+                .collect();
+            assert_eq!(uris, [&json!(item_url)], "{tools}: {stage}");
+        };
+        assert_resolved(&mut client, "unopened");
+        client.open(&item_url, item);
+        assert_resolved(&mut client, "didOpen");
+
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": item_url, "version": 2 },
+                "contentChanges": [{ "text": item.replace("Item", "Renamed") }],
+            }),
+        );
+        assert!(definition(&mut client).is_null(), "{tools}: unsaved rename");
+        let report = diagnostics(&mut client, &caller_url);
+        assert!(
+            report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "unresolved-type"),
+            "{tools}: unsaved rename: {report}"
+        );
+
+        client.notify_raw(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": item_url } }),
+        );
+        assert_resolved(&mut client, "didClose");
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({
+                "changes": [{ "uri": project.url("pom.xml"), "type": 2 }],
+            }),
+        );
+        wait_for_import(&mut client);
+        assert_resolved(&mut client, "reimport");
+        client.shutdown();
+    }
+}
+
 /// `java-analyzer/projectClasspath`：Maven 多模块工程的运行 / 测试类路径，和调试器算的一致。
 /// 请求在导入完成前就发出：服务器等导入完再回复，不返回空结果。
 #[test]
@@ -1575,6 +1796,107 @@ fn wait_for_code_action(
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("代码操作 `{title}` 一直没有出现");
+}
+
+/// 8 个以后接着列的导入只关联没解析的那个名字的诊断；没有这种诊断时不关联。
+#[test]
+fn extra_import_actions_carry_only_the_unresolved_name() {
+    let text = "package app;\r\n\r\nclass Main {\r\n    /* 测𝄞 */ Thing thing;\r\n}\r\n";
+    let packages: Vec<(String, String)> = (1..=9)
+        .map(|i| {
+            let class = format!("package p{i};\n\npublic class Thing {{}}\n");
+            (format!("src/p{i}/Thing.java"), class)
+        })
+        .collect();
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Main.java", text),
+    ];
+    files.extend(
+        packages
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str())),
+    );
+    for (encoding, column) in [("utf-8", 18), ("utf-16", 14)] {
+        let project = TempProject::new(&files);
+        let capabilities = json!({
+            "general": { "positionEncodings": [encoding] },
+            "textDocument": { "diagnostic": {} },
+        });
+        let mut client = Client::start(&project.root, capabilities);
+        let main = project.url("src/app/Main.java");
+        client.open(&main, text);
+        let range = |from: u32, to: u32| {
+            json!({
+                "start": { "line": 3, "character": column + from },
+                "end": { "line": 3, "character": column + to },
+            })
+        };
+        let mut imports = |cursor: u32, diagnostics: &[Value]| {
+            let actions = client.request_raw(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": main },
+                    "range": range(cursor, cursor),
+                    "context": { "diagnostics": diagnostics },
+                }),
+            );
+            let actions = actions.as_array().cloned().unwrap_or_default();
+            let carried = |title: &str| {
+                let titled = |a: &&Value| a["title"].as_str().is_some_and(|t| t.contains(title));
+                actions
+                    .iter()
+                    .find(titled)
+                    .map(|a| a["diagnostics"].clone())
+            };
+            carried("p8.Thing").zip(carried("p9.Thing"))
+        };
+        assert!(polling().any(|()| {
+            std::thread::sleep(Duration::from_millis(50));
+            imports(1, &[]).is_some()
+        }));
+        assert_eq!(imports(1, &[]), Some((Value::Null, Value::Null)));
+
+        let diagnostic =
+            |range: Value, code: &str| json!({ "range": range, "message": code, "code": code });
+        let mut other_tool = diagnostic(range(0, 5), "unresolved-type");
+        other_tool["source"] = json!("other");
+        let mut without_code = diagnostic(range(0, 5), "");
+        without_code.as_object_mut().unwrap().remove("code");
+        let unrelated = vec![
+            // 名字还没打完时的诊断
+            diagnostic(range(0, 3), "unresolved-type"),
+            diagnostic(range(1, 1), "unresolved-type"),
+            // 整个字段
+            diagnostic(range(0, 11), "unresolved-type"),
+            diagnostic(range(0, 5), "unhandled-exception"),
+            other_tool,
+            without_code,
+        ];
+        let sent = json!(unrelated);
+        assert_eq!(imports(1, &unrelated), Some((sent, Value::Null)));
+        for code in ["unresolved-type", "unresolved-name"] {
+            let own = diagnostic(range(0, 5), code);
+            let mut all = unrelated.clone();
+            all.push(own.clone());
+            for cursor in [0, 1, 5] {
+                let expected = Some((json!(all), json!([own])));
+                assert_eq!(imports(cursor, &all), expected, "{encoding} {cursor}");
+            }
+        }
+
+        // 服务器自己发的诊断
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": main } }),
+        );
+        let own = report["items"].as_array().unwrap().iter();
+        let own: Vec<&Value> = own.filter(|d| d["code"] == "unresolved-type").collect();
+        assert_eq!(own.len(), 1, "{report}");
+        assert_eq!(own[0]["range"], range(0, 5));
+        assert_eq!(own[0]["source"], "java-analyzer");
+        client.shutdown();
+    }
 }
 
 const PACKAGE_MISMATCH_CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
@@ -3596,6 +3918,251 @@ fn jdk_classes_win_over_copies_in_dependency_jars() {
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
     client.shutdown();
+}
+
+/// 依赖的 jar 换成工作区里另一个版本的工程后，单类型 import 指向 jar 里才有的顶层类时不报；
+/// 别的写法和 javac 拒绝的写法照常报。
+#[test]
+fn imports_of_classes_only_the_replaced_jar_has() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        eprintln!("skipped: JAVA_HOME is not set");
+        return;
+    };
+    // 本地仓库的位置整个进程共用，同时运行的别的测试载入工程时会改掉它：在单独的进程里跑
+    const CHILD: &str = "JAVA_ANALYZER_TEST_REPLACED_JARS";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::imports_of_classes_only_the_replaced_jar_has",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    let dependency = |artifact: &str, version: &str, rest: &str| {
+        format!("<dependency><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>{version}</version>{rest}</dependency>")
+    };
+    let pom = |artifact: &str, version: &str, dependencies: &[String]| {
+        format!("<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>{version}</version><properties><maven.compiler.release>17</maven.compiler.release></properties><dependencies>{}</dependencies></project>", dependencies.concat())
+    };
+    // （jar 的路径，源码）：安装在本地仓库里的版本
+    let installed = [
+        ("common/1.0/common-1.0", "p/Outer", "package p; public class Outer { public class Inner {} public static class Valid {} private static class Secret {} }"),
+        ("common/1.0/common-1.0", "p/Lib", "package p; public class Lib { private static final int KEY = 1; static final int NUMBER = 2; protected static final int PROT = 3; private static void hidden() {} static void func() {} protected static void run() {} private static class Secret {} static class Local {} protected static class Protected {} }"),
+        ("common/1.0/common-1.0", "q/Base", "package q; public class Base { public static class Kid {} }"),
+        ("common/1.0/common-1.0", "q/Both", "package q; public class Both extends Base { public class Inner {} }"),
+        ("common/1.0/common-1.0", "t/Old", "package t; public class Old { public static final int N = 1; public static void run() {} public class Inner {} }"),
+        ("common/1.0/common-1.0-tests", "x/TestOnly", "package x; public class TestOnly {}"),
+        ("common/1.0/common-1.0-tests", "p/Outer", "package p; public class Outer { public static class OnlyInTests {} }"),
+        ("common/1.1/common-1.1", "y/NewerOnly", "package y; public class NewerOnly {}"),
+        ("common/1.1/common-1.1", "p/Outer", "package p; public class Outer { public static class OnlyInNewer {} }"),
+        ("same/1.0/same-1.0", "z/Deleted", "package z; public class Deleted {}"),
+        ("foo/1.0/foo-1.0", "r/Twice", "package r; public class Twice {}"),
+        ("bar/1.0/bar-1.0", "r/Twice", "package r; class Twice {}"),
+        ("named/1.0/named-1.0", "module-info", "module named { exports n; exports n.friends to java.base; }"),
+        ("named/1.0/named-1.0", "n/Open", "package n; public class Open { public static final int N = 1; }"),
+        ("named/1.0/named-1.0", "n/friends/Friend", "package n.friends; public class Friend {}"),
+    ];
+    // （文件，源码，应该报的错误）
+    let cases: &[(&str, &str, &[&str])] = &[
+        // javac 接受，不报
+        ("app/src/main/java/a/Uses.java", "package a; import t.Old; class Uses { Old f; int n = Old.N; Class<?> c = Old.class; Runnable r = Old::run; Object o() { Old.run(); return new Old(); } }", &[]),
+        ("app/src/main/java/r/SamePackage.java", "package r; import r.Twice; class SamePackage { Twice f; }", &[]),
+        ("app/src/test/java/a/InTests.java", "package a; import x.TestOnly; class InTests { TestOnly f; }", &[]),
+        ("aaa/src/main/java/k/PublicFirst.java", "package k; import r.Twice; class PublicFirst { Twice f; }", &[]),
+        // javac 接受，但这些写法不处理，照常报
+        ("app/src/main/java/a/Star.java", "package a; import t.*; class Star { Old f; }", &["Cannot resolve import `t`", "Cannot resolve type `Old`"]),
+        ("app/src/main/java/a/FullName.java", "package a; class FullName { t.Old f; Object o = t.Old.class; }", &["Cannot resolve symbol `t.Old`"]),
+        ("app/src/main/java/a/Nested.java", "package a; import p.Outer.Valid; class Nested { Valid f; }", &["Cannot resolve import `p.Outer.Valid`"]),
+        ("app/src/main/java/a/Static.java", "package a; import static t.Old.N; class Static { int n = N; }", &["Cannot resolve import `t.Old.N`"]),
+        ("app/src/main/java/a/StaticNested.java", "package a; import static p.Outer.*; class StaticNested { Valid f; }", &["Cannot resolve import `p.Outer`", "Cannot resolve type `Valid`"]),
+        // 版本相同：工作区的源码比装好的 jar 新，类已经删掉了
+        ("app/src/main/java/a/SameVersion.java", "package a; import z.Deleted; class SameVersion { Deleted f; }", &["Cannot resolve import `z.Deleted`"]),
+        // javac 拒绝
+        ("app/src/main/java/a/Value.java", "package a; import t.Old; class Value { Object f = Old; Object g() { return Old.new Inner(); } }", &["Cannot resolve symbol `Old`", "Cannot resolve symbol `Old`"]),
+        ("app/src/main/java/a/OtherProject.java", "package a; import y.NewerOnly; class OtherProject { NewerOnly f; }", &["Cannot resolve import `y.NewerOnly`"]),
+        ("app/src/main/java/a/TestScope.java", "package a; import x.TestOnly; class TestScope { TestOnly f; }", &["Cannot resolve import `x.TestOnly`"]),
+        ("unread/src/test/java/u/UnreadTest.java", "package u; import n.Open; class UnreadTest { Open f; }", &["Cannot resolve import `n.Open`"]),
+        ("twin/src/main/java/w/Twin.java", "package w; import n.Open; class Twin { Open f; }", &["Cannot resolve import `n.Open`"]),
+        ("app/src/main/java/a/Typo.java", "package a; import p.*; class Typo { Outer.Missing f; }", &["Cannot resolve type `Outer.Missing`"]),
+        ("app/src/main/java/a/Secret.java", "package a; import p.*; class Secret { Outer.Secret f; }", &["Cannot resolve type `Outer.Secret`"]),
+        ("app/src/main/java/a/OtherVersion.java", "package a; import p.Outer.OnlyInNewer; class OtherVersion { OnlyInNewer f; }", &["Cannot resolve import `p.Outer.OnlyInNewer`"]),
+        ("app/src/main/java/a/TestJar.java", "package a; import p.Outer.OnlyInTests; class TestJar { OnlyInTests f; }", &["Cannot resolve import `p.Outer.OnlyInTests`"]),
+        ("app/src/main/java/a/StaticAccess.java", "package a; import static p.Lib.KEY; import static p.Lib.NUMBER; import static p.Lib.PROT; import static p.Lib.hidden; import static p.Lib.func; import static p.Lib.run; import static p.Lib.Secret; import static p.Lib.Local; import static p.Lib.Protected; class StaticAccess {}", &["Cannot resolve import `p.Lib.KEY`", "Cannot resolve import `p.Lib.NUMBER`", "Cannot resolve import `p.Lib.PROT`", "Cannot resolve import `p.Lib.hidden`", "Cannot resolve import `p.Lib.func`", "Cannot resolve import `p.Lib.run`", "Cannot resolve import `p.Lib.Secret`", "Cannot resolve import `p.Lib.Local`", "Cannot resolve import `p.Lib.Protected`"]),
+        ("app/src/main/java/a/InnerStaticStar.java", "package a; import static q.Both.*; class InnerStaticStar { Inner f; }", &["Cannot resolve type `Inner`"]),
+        ("app/src/main/java/a/InheritedStar.java", "package a; import q.Both.*; class InheritedStar { Kid f; }", &["Cannot resolve type `Kid`"]),
+        ("app/src/main/java/a/FirstJar.java", "package a; import r.Twice; class FirstJar { Twice f; }", &["Cannot resolve import `r.Twice`"]),
+        ("app/src/main/java/a/NoInstance.java", "package a; import p.*; class NoInstance { Object f() { return Outer.new Inner(); } }", &["Cannot resolve symbol `Outer`"]),
+        ("unread/src/main/java/u/Unread.java", "package u; import n.Open; import static n.Open.N; class Unread { Open f; int n = N; }", &["Cannot resolve import `n.Open`", "Cannot resolve import `n.Open.N`"]),
+        ("reads/src/main/java/s/Unexported.java", "package s; import n.friends.Friend; class Unexported { Friend f; }", &["Cannot resolve import `n.friends.Friend`"]),
+    ];
+    let mut files: Vec<(String, String)> = vec![];
+    let common = dependency("common", "1.0", "");
+    let tests_jar = dependency(
+        "common",
+        "1.0",
+        "<classifier>tests</classifier><scope>test</scope>",
+    );
+    let foo = dependency("foo", "1.0", "");
+    let bar = dependency("bar", "1.0", "");
+    let named = dependency("named", "1.0", "");
+    for (artifact, version, dependencies) in [
+        // 先载入、依赖顺序和 app 相反
+        ("aaa", "1.0", vec![foo.clone(), bar.clone()]),
+        (
+            "app",
+            "1.0",
+            vec![common, tests_jar, bar, foo, dependency("same", "1.0", "")],
+        ),
+        ("client", "1.0", vec![dependency("common", "1.1", "")]),
+        ("unread", "1.0", vec![named.clone()]),
+        ("twin", "1.0", vec![named.clone()]),
+        ("same", "1.0", vec![]),
+        ("reads", "1.0", vec![named]),
+        ("common", "2.0", vec![]),
+        ("foo", "2.0", vec![]),
+        ("bar", "2.0", vec![]),
+        ("named", "2.0", vec![]),
+    ] {
+        files.push((
+            format!("{artifact}/java-analyzer.toml"),
+            "[maven]\nlocal_repository = \"../m2\"\n".to_owned(),
+        ));
+        files.push((
+            format!("{artifact}/pom.xml"),
+            pom(artifact, version, &dependencies),
+        ));
+        files.push((
+            format!("{artifact}/src/main/java/kept/{artifact}/Kept.java"),
+            format!("package kept.{artifact};\n\npublic class Kept {{}}\n"),
+        ));
+    }
+    for (path, text) in [
+        (
+            "common/src/main/java/p/Kept.java",
+            "package p; public class Kept {}",
+        ),
+        (
+            "common/src/main/java/q/Both.java",
+            "package q; public class Both {}",
+        ),
+        ("unread/src/main/java/module-info.java", "module unread {}"),
+        // 和 unread 声明同名的模块
+        ("twin/src/main/java/module-info.java", "module unread {}"),
+        (
+            "reads/src/main/java/module-info.java",
+            "module reads { requires named; }",
+        ),
+    ] {
+        files.push((path.to_owned(), text.to_owned()));
+    }
+    for (artifact, version) in [
+        ("common", "1.0"),
+        ("common", "1.1"),
+        ("same", "1.0"),
+        ("foo", "1.0"),
+        ("bar", "1.0"),
+        ("named", "1.0"),
+    ] {
+        files.push((
+            format!("m2/com/example/{artifact}/{version}/{artifact}-{version}.pom"),
+            pom(artifact, version, &[]),
+        ));
+    }
+    files.extend(
+        cases
+            .iter()
+            .map(|(path, text, _)| (path.to_string(), text.to_string())),
+    );
+    files.extend(
+        installed
+            .iter()
+            .map(|(jar, class, text)| (format!("build/{jar}/{class}.java"), text.to_string())),
+    );
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let project = TempProject::new(&files);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let mut jars: Vec<&str> = installed.iter().map(|(jar, ..)| *jar).collect();
+    jars.dedup();
+    for jar in jars {
+        let build = project.path(&format!("build/{jar}"));
+        let sources = installed.iter().filter(|(of, ..)| *of == jar);
+        let status = std::process::Command::new(&javac)
+            .current_dir(&build)
+            .args(["-d", "classes"])
+            .args(sources.map(|(_, class, _)| format!("{class}.java")))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut entries = vec![];
+        let mut dirs = vec![build.join("classes")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let name = path.strip_prefix(build.join("classes")).unwrap();
+                    let name = name.to_str().unwrap().replace('\\', "/");
+                    entries.push((name, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let entries: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        write_jar(
+            &project.path(&format!("m2/com/example/{jar}.jar")),
+            &entries,
+        );
+    }
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "semanticTokens": { "refreshSupport": true } },
+        }),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url(cases[0].0), cases[0].1);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let mut wrong = vec![];
+    for (path, text, expected) in cases {
+        let url = project.url(path);
+        if *path != cases[0].0 {
+            client.open(&url, text);
+        }
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        let errors: Vec<&str> = report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["severity"] == 1)
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        if errors != *expected {
+            wrong.push(format!("{path}: {errors:?}"));
+        }
+    }
+    client.shutdown();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -6682,6 +7249,53 @@ fn move_static_member_to_another_class() {
     client.shutdown();
 }
 
+/// 一个文件只改一次 package 声明：同一批里的改名和目录移动不能再改被删掉的那段。
+#[test]
+fn a_batch_edits_a_removed_package_declaration_once() {
+    const CAT: &str = "package /** @see Bee */ app;\nclass Cat { Dog dog; }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Cat.java", CAT),
+        ("src/app/Dog.java", "package app;\npublic class Dog {}\n"),
+        ("src/app/Bee.java", "package app;\npublic class Bee {}\n"),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let file =
+        |old: &str, new: &str| json!({ "oldUri": project.url(old), "newUri": project.url(new) });
+    let cat = file("src/app/Cat.java", "src/Cat.java");
+    for (other, import) in [
+        (
+            file("src/app/Bee.java", "src/app/Be.java"),
+            "import app.Dog;",
+        ),
+        (file("src/app", "src/lib"), "import lib.Dog;"),
+    ] {
+        for files in [[&cat, &other], [&other, &cat]] {
+            let edit = client.request_raw("workspace/willRenameFiles", json!({ "files": files }));
+            let edits = edit["changes"][project.url("src/app/Cat.java").as_str()]
+                .as_array()
+                .unwrap();
+            assert_eq!(edits.len(), 1, "{edit}");
+            assert_eq!(
+                edits[0]["range"],
+                json!({
+                    "start": { "line": 0, "character": 0 },
+                    "end": position_of(CAT, "app;", 0, 4),
+                })
+            );
+            assert!(
+                edits[0]["newText"].as_str().unwrap().contains(import),
+                "{edit}"
+            );
+        }
+    }
+    client.shutdown();
+}
+
 #[test]
 fn move_file_to_another_package_renames_it() {
     let project = TempProject::new(&[
@@ -7628,6 +8242,110 @@ fn files_changed_on_disk_refresh_pulled_diagnostics() {
     );
     client.wait_server_request("workspace/diagnostic/refresh");
     wait_pulled_unresolved(&mut client, &caller, 0);
+    client.shutdown();
+}
+
+/// 包目录只改了大小写，编辑器里旧路径的文档还开着。不区分大小写的文件系统上两个路径是同一个文件，
+/// 只能索引一次，关掉旧文档后也不能留下它；区分大小写时是两个文件，照常报重复的类。
+#[test]
+fn a_file_open_under_two_spellings_is_indexed_once() {
+    let old_text = "package app.Tools;\n\npublic class Widget {}\n";
+    let new_text = "package app.tools;\n\npublic class Widget {}\n";
+    let user = "package app;\n\nimport app.tools.Widget;\n\nclass Use {\n    Widget w;\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Tools/Widget.java", old_text),
+        ("src/app/Use.java", user),
+    ]);
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let old_url = project.url("src/app/Tools/Widget.java");
+    let new_url = project.url("src/app/tools/Widget.java");
+    let user_url = project.url("src/app/Use.java");
+    client.open(&old_url, old_text);
+    client.open(&user_url, user);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+
+    let ignores_case = project.path("src/app/tools").exists();
+    if ignores_case {
+        std::fs::rename(project.path("src/app/Tools"), project.path("src/app/tools")).unwrap();
+    } else {
+        std::fs::create_dir(project.path("src/app/tools")).unwrap();
+    }
+    std::fs::write(project.path("src/app/tools/Widget.java"), new_text).unwrap();
+    // 旧文档也换成了新的文本
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": old_url, "version": 2 },
+            "contentChanges": [{ "text": new_text }],
+        }),
+    );
+    client.open(&new_url, new_text);
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [
+            { "uri": old_url, "type": 1 },
+            { "uri": new_url, "type": 1 },
+        ] }),
+    );
+
+    let widgets = |client: &mut Client| -> Vec<Url> {
+        let result = client.request_raw("workspace/symbol", json!({ "query": "Widget" }));
+        let mut urls: Vec<Url> = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| Url::parse(symbol["location"]["uri"].as_str().unwrap()).unwrap())
+            // 模糊搜索也会找到 JDK 里的类
+            .filter(|url| *url == old_url || *url == new_url)
+            .collect();
+        urls.sort();
+        urls
+    };
+    // 只报在靠后的那个文件上；没有 JDK 时不报语义诊断
+    let duplicates = |client: &mut Client| -> usize {
+        [&old_url, &new_url]
+            .map(|url| {
+                let report = client.request_raw(
+                    "textDocument/diagnostic",
+                    json!({ "textDocument": { "uri": url } }),
+                );
+                let items = report["items"].as_array().unwrap();
+                items
+                    .iter()
+                    .filter(|d| d["code"] == "duplicate-class")
+                    .count()
+            })
+            .iter()
+            .sum()
+    };
+    let expected = usize::from(!ignores_case && std::env::var_os("JAVA_HOME").is_some());
+    assert_eq!(duplicates(&mut client), expected);
+    if ignores_case {
+        assert_eq!(widgets(&mut client), std::slice::from_ref(&new_url));
+        wait_pulled(&mut client, &old_url, "package-mismatch", 0);
+    } else {
+        assert_eq!(widgets(&mut client), [old_url.clone(), new_url.clone()]);
+    }
+
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": old_url } }),
+    );
+    if ignores_case {
+        assert_eq!(widgets(&mut client), std::slice::from_ref(&new_url));
+        assert_eq!(
+            definition_target(&mut client, &user_url, user, "Widget w"),
+            new_url
+        );
+    }
     client.shutdown();
 }
 

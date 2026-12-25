@@ -4,7 +4,8 @@
 //! 上层（补全、跳转、类型推断）就能像对待手写成员一样对待它们。合成成员带 `SYNTHETIC`
 //! 标志，声明位置指向触发它的字段（或类），所以"跳转到定义"会落在字段上。
 //!
-//! 只按注解的简单名识别（`@Getter` 和 `@lombok.Getter` 等价）。会解读参数的注解（见
+//! 这里只按注解的简单名识别（`@Getter` 和 `@lombok.Getter` 等价），不是 Lombok 的同名注解由
+//! [`LombokInput::retain`] 事先去掉。会解读参数的注解（见
 //! [`WITH_OPTIONS`]）在降级时把每个参数记成一条伪注解 `@Getter(value=NONE)` 跟在注解名后面：
 //! `AccessLevel` 取最后一段，字符串去掉引号，数组用逗号连起来。据此支持的定制有
 //! `AccessLevel`（字段级覆盖类级，`NONE` 不生成）、构造器的 `staticName` / `access`、
@@ -24,8 +25,8 @@ use syntax::{
 };
 
 use crate::data::{
-    ClassData, ClassKind, FieldConstant, FieldData, MethodData, Modifiers, Name, ParamData,
-    PrimitiveType, TypeParamData, TypeRef, Visibility, WildcardBound,
+    ClassData, ClassKind, DelegateFilter, FieldConstant, FieldData, MethodData, Modifiers, Name,
+    ParamData, PathSegment, PrimitiveType, TypeParamData, TypeRef, Visibility, WildcardBound,
 };
 
 /// Lombok 的 `onX` / `onX_` 参数名映射到字节码里实际的注解元素名（去掉 Java 8+ 的尾随 `_`）。
@@ -97,6 +98,7 @@ pub(crate) const WITH_OPTIONS: &[&str] = &[
     "StandardException",
     "FieldDefaults",
     "Singular",
+    "Delegate",
 ];
 
 /// 注解参数记成的伪注解：`@简单名(参数名=值)`。不认识的注解、取不出值的参数不记。
@@ -135,6 +137,24 @@ fn option_value(arg: &syntax::SyntaxNode, named: bool) -> Option<String> {
         let eq = tokens.iter().position(|t| t.kind() == SyntaxKind::EQ)?;
         tokens.drain(..=eq);
     }
+    // `@Delegate` 的 `types = {A.class, b.C.class}` → `A,b.C`
+    let classes: Vec<String> = arg
+        .descendants()
+        .filter_map(ast::ClassLiteral::cast)
+        .map(|class| {
+            let names: Vec<String> = class
+                .syntax()
+                .descendants_with_tokens()
+                .filter_map(|e| e.into_token())
+                .filter(|t| t.kind() == SyntaxKind::IDENT)
+                .map(|t| t.text().to_owned())
+                .collect();
+            names.join(".")
+        })
+        .collect();
+    if !classes.is_empty() {
+        return Some(classes.join(","));
+    }
     let strings: Vec<&str> = tokens
         .iter()
         .filter(|t| t.kind() == SyntaxKind::STRING_LITERAL)
@@ -170,6 +190,18 @@ fn option<'a>(annotations: &'a [SmolStr], name: &str, key: &str) -> Option<&'a s
     annotations
         .iter()
         .find_map(|a| a.strip_prefix(prefix.as_str())?.strip_suffix(')'))
+}
+
+/// `a.B` 这样写的类名。
+fn class_path(text: &str) -> TypeRef {
+    TypeRef::Path(
+        text.split('.')
+            .map(|name| PathSegment {
+                name: Name::new(name),
+                args: Vec::new(),
+            })
+            .collect(),
+    )
 }
 
 fn flag(annotations: &[SmolStr], name: &str, key: &str) -> bool {
@@ -439,6 +471,16 @@ pub struct LombokConfig {
     pub log_field_name: Option<String>,
     /// `lombok.log.custom.declaration`（`@CustomLog` 的日志器）：`[日志器类型 ]工厂类型.方法(参数)`
     pub log_custom_declaration: Option<String>,
+    /// `lombok.builder.className`：构建器类名的模板，`*` 换成被构建的类型名
+    pub builder_class_name: Option<String>,
+    /// `lombok.fieldNameConstants.innerTypeName`
+    pub constants_type_name: Option<String>,
+    /// `lombok.fieldNameConstants.uppercase`：`firstName` 的常量叫 `FIRST_NAME`
+    pub uppercase_constants: bool,
+    /// `lombok.fieldDefaults.defaultFinal`：没写 `@FieldDefaults(makeFinal = ...)` 时实例字段也是 final
+    pub default_final: bool,
+    /// `lombok.fieldDefaults.defaultPrivate`：没写 `@FieldDefaults(level = ...)` 时包级访问的实例字段是私有的
+    pub default_private: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
 }
@@ -461,7 +503,8 @@ impl LombokConfig {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(key) = line.strip_prefix("clear ") {
+            let cleared = line.strip_prefix("clear");
+            if let Some(key) = cleared.filter(|key| key.starts_with(char::is_whitespace)) {
                 match config_key(key).as_str() {
                     "lombok.accessors.chain" => self.chain = None,
                     "lombok.accessors.fluent" => self.fluent = None,
@@ -469,6 +512,11 @@ impl LombokConfig {
                     "lombok.getter.noisprefix" => self.no_is_prefix = false,
                     "lombok.log.fieldname" => self.log_field_name = None,
                     "lombok.log.custom.declaration" => self.log_custom_declaration = None,
+                    "lombok.builder.classname" => self.builder_class_name = None,
+                    "lombok.fieldnameconstants.innertypename" => self.constants_type_name = None,
+                    "lombok.fieldnameconstants.uppercase" => self.uppercase_constants = false,
+                    "lombok.fielddefaults.defaultfinal" => self.default_final = false,
+                    "lombok.fielddefaults.defaultprivate" => self.default_private = false,
                     _ => {}
                 }
                 continue;
@@ -482,6 +530,7 @@ impl LombokConfig {
             } else {
                 continue;
             };
+            let raw = value;
             let value = value.trim_matches('"');
             let flag = value.eq_ignore_ascii_case("true");
             match (config_key(key).as_str(), op) {
@@ -501,10 +550,39 @@ impl LombokConfig {
                 ("lombok.log.custom.declaration", '=') if !value.is_empty() => {
                     self.log_custom_declaration = Some(value.to_owned())
                 }
+                // 空值等于没有配置；不是标识符的 `innerTypeName`（带引号的也是）Lombok 忽略这一行
+                ("lombok.builder.classname", '=') => {
+                    self.builder_class_name = (!value.is_empty()).then(|| value.to_owned())
+                }
+                ("lombok.fieldnameconstants.innertypename", '=')
+                    if raw.is_empty() || is_identifier(raw) =>
+                {
+                    self.constants_type_name = (!raw.is_empty()).then(|| raw.to_owned())
+                }
+                ("lombok.fieldnameconstants.uppercase", '=') => self.uppercase_constants = flag,
+                // 带引号的 `"true"` Lombok 不当作 true
+                ("lombok.fielddefaults.defaultfinal", '=') => {
+                    self.default_final = raw.eq_ignore_ascii_case("true")
+                }
+                ("lombok.fielddefaults.defaultprivate", '=') => {
+                    self.default_private = raw.eq_ignore_ascii_case("true")
+                }
                 _ => {}
             }
         }
     }
+
+    fn builder_template(&self) -> &str {
+        self.builder_class_name.as_deref().unwrap_or("*Builder")
+    }
+}
+
+fn is_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        && syntax::SyntaxKind::from_keyword(name).is_none()
 }
 
 /// 把配置键转成小写再比较，和 Lombok 查键用的 `String.CASE_INSENSITIVE_ORDER` 一致：键都是 ASCII，
@@ -524,6 +602,7 @@ pub(crate) fn config_key(key: &str) -> String {
 /// 降级时收集的、`ClassData` 里没有而 Lombok 需要的信息。
 #[derive(Default)]
 pub(crate) struct LombokInput {
+    pub(crate) class: Vec<SmolStr>,
     pub(crate) fields: Vec<FieldExtra>,
     pub(crate) builder_methods: Vec<BuilderMethod>,
 }
@@ -547,6 +626,29 @@ pub(crate) fn is_builder_annotation(name: &str) -> bool {
 }
 
 impl LombokInput {
+    /// 只留下 `keep` 认可的注解，参数的伪注解跟着它前面的注解走。
+    pub(crate) fn retain(&mut self, keep: impl Fn(&SmolStr) -> bool) {
+        let retain = |annotations: &mut Vec<SmolStr>| {
+            let mut kept = true;
+            annotations.retain(|annotation| {
+                if !annotation.starts_with('@') {
+                    kept = keep(annotation);
+                }
+                kept
+            });
+        };
+        retain(&mut self.class);
+        for field in &mut self.fields {
+            retain(&mut field.annotations);
+        }
+        for method in &mut self.builder_methods {
+            retain(&mut method.annotations);
+            method.params.iter_mut().for_each(retain);
+        }
+        self.builder_methods
+            .retain(|method| has(&method.annotations, "Builder"));
+    }
+
     fn annotations(&self, idx: usize) -> &[SmolStr] {
         self.fields
             .iter()
@@ -883,10 +985,13 @@ fn singular_of(annotations: &[SmolStr], plural: &str) -> Option<Option<String>> 
     Some(explicit.or_else(|| singularize(plural)))
 }
 
-/// 构建器在哪个注解上、默认叫什么、`build()` 返回什么。
+/// 构建器在哪个注解上、类名怎么来、`build()` 返回什么。
 struct BuilderSpec<'a> {
     annotations: &'a [SmolStr],
-    default_name: String,
+    /// 类名模板，注解上没写 `builderClassName` 时用
+    template: &'a str,
+    /// 模板里的 `*` 换成的类型名
+    type_name: String,
     /// 构建器类的类型参数：类上的 `@Builder` 是类的类型参数，静态方法上的是方法的类型参数
     type_params: Vec<TypeParamData>,
     build_ret: TypeRef,
@@ -938,6 +1043,7 @@ fn member_class(
         nested: Vec::new(),
         outer: Some(outer.binary_name.clone()),
         annotations: Vec::new(),
+        delegate_filters: Vec::new(),
         targets: None,
         decl,
         is_source: true,
@@ -1067,8 +1173,8 @@ fn add_builder(
     const KIND: &str = "Builder";
     let ann = spec.annotations;
     let class_name = text_option(ann, KIND, "builderClassName")
-        .map(str::to_owned)
-        .unwrap_or(spec.default_name);
+        .unwrap_or(spec.template)
+        .replace('*', &spec.type_name);
     let access = level(ann, KIND, "access")
         .and_then(Level::bits)
         .unwrap_or(Modifiers::PUBLIC);
@@ -1130,7 +1236,13 @@ fn fresh_type_param(base: &str, taken: &[TypeParamData]) -> Name {
 /// `@SuperBuilder` 的子类构建器继承的父类构建器：`extends Parent<String>` 时是
 /// `Parent.ParentBuilder<String, C, B>`。和 Lombok 一样只看 `extends` 子句的写法，
 /// 不看父类有没有 `@SuperBuilder`（没有时 Lombok 生成的代码本身就编译不过）。
-fn parent_builder(superclass: Option<&TypeRef>, c: &Name, b: &Name) -> Option<TypeRef> {
+/// 父类构建器的类名也按子类看到的 `lombok.config` 算。
+fn parent_builder(
+    superclass: Option<&TypeRef>,
+    template: &str,
+    c: &Name,
+    b: &Name,
+) -> Option<TypeRef> {
     let TypeRef::Path(segments) = superclass? else {
         return None;
     };
@@ -1144,7 +1256,7 @@ fn parent_builder(superclass: Option<&TypeRef>, c: &Name, b: &Name) -> Option<Ty
     args.push(type_var(c));
     args.push(type_var(b));
     path.push(crate::data::PathSegment {
-        name: Name::new(format!("{}Builder", last.name)),
+        name: Name::new(template.replace('*', &last.name)),
         args,
     });
     Some(TypeRef::Path(path))
@@ -1165,15 +1277,18 @@ fn parent_builder(superclass: Option<&TypeRef>, c: &Name, b: &Name) -> Option<Ty
 /// ```
 ///
 /// 父类构建器的设置方法通过继承得到，在子类构建器上返回 `B`，所以先调父类的设置方法再调子类的
-/// 也能接着链下去。实际创建实例的私有类 `FooBuilderImpl` 外面看不到，不生成。
+/// 也能接着链下去。实际创建实例的私有类 `FooBuilderImpl` 外面看不到，不生成；用户自己写了的
+/// （在 `members` 里）由 [`complete_builder_impl`] 补上缺的方法。
 fn add_super_builder(
     data: &mut ClassData,
     ann: &[SmolStr],
+    template: &str,
     params: Vec<BuilderParam>,
+    members: &mut [Option<ClassData>],
     out: &mut Vec<ClassData>,
 ) {
     const KIND: &str = "SuperBuilder";
-    let class_name = format!("{}Builder", data.name);
+    let class_name = template.replace('*', &data.name);
     let own = data.type_params.clone();
     let c = fresh_type_param("C", &own);
     let b = fresh_type_param("B", &own);
@@ -1198,7 +1313,7 @@ fn add_super_builder(
         type_params,
         data.decl,
     );
-    if let Some(parent) = parent_builder(data.superclass.as_ref(), &c, &b) {
+    if let Some(parent) = parent_builder(data.superclass.as_ref(), template, &c, &b) {
         builder.superclass = Some(parent);
     }
     let prefix = option(ann, KIND, "setterPrefix").unwrap_or("");
@@ -1244,6 +1359,7 @@ fn add_super_builder(
     }
     // 抽象类没有 `builder()` / `toBuilder()`：没有可以实例化的构建器
     if !data.flags.is_abstract() {
+        complete_builder_impl(data, &class_name, build_name, members);
         let builder_method = option(ann, KIND, "builderMethodName").unwrap_or("builder");
         if !builder_method.is_empty() && !declared(data, builder_method, 0) {
             let mut factory = method(
@@ -1269,13 +1385,92 @@ fn add_super_builder(
     out.push(builder);
 }
 
+/// 用户自己写了 `@SuperBuilder` 的 `FooBuilderImpl`：Lombok 总是生成 `self()`，没有叫 `build` 的方法
+/// （不看形参）时生成 `build()`。不是静态的、抽象的 `FooBuilderImpl` Lombok 报错，不补。生成的
+/// 返回类型用外层泛型类的类型参数名，`FooBuilderImpl` 的类型参数不同名时编译不过，也不补。
+fn complete_builder_impl(
+    data: &ClassData,
+    builder_name: &str,
+    build_name: &str,
+    members: &mut [Option<ClassData>],
+) {
+    let binary = format!("{}${builder_name}Impl", data.binary_name);
+    let names =
+        |params: &[TypeParamData]| -> Vec<Name> { params.iter().map(|p| p.name.clone()).collect() };
+    let own = names(&data.type_params);
+    let Some(builder_impl) = members.iter_mut().flatten().find(|c| {
+        c.binary_name == binary
+            && c.kind == ClassKind::Class
+            && c.flags.is_static()
+            && !c.flags.is_abstract()
+            && (own.is_empty() || names(&c.type_params) == own)
+    }) else {
+        return;
+    };
+    if !declared(builder_impl, "self", 0) {
+        builder_impl.methods.push(method(
+            Name::new("self"),
+            Vec::new(),
+            applied(&binary, &data.type_params),
+            Modifiers(Modifiers::PROTECTED | Modifiers::SYNTHETIC),
+            data.decl,
+        ));
+    }
+    // 生成的 `build()` 返回 `Foo<T>`：外层类是泛型时，`FooBuilderImpl` 直接继承 `FooBuilder<T, ..>` 才
+    // 确定它能实现父类的，传别的类型实参、中间隔着自己写的类时保守地不补
+    let returns_own = own.is_empty()
+        || builder_impl
+            .superclass
+            .as_ref()
+            .and_then(type_parts)
+            .is_some_and(|(name, args)| {
+                name == builder_name
+                    && args.iter().zip(&own).all(|(arg, own)| {
+                        type_parts(arg)
+                            .is_some_and(|(name, args)| name == own.as_str() && args.is_empty())
+                    })
+            });
+    if returns_own && !builder_impl.methods.iter().any(|m| m.name == build_name) {
+        builder_impl.methods.push(method(
+            Name::new(build_name),
+            Vec::new(),
+            generic_self(data),
+            SYNTHETIC_PUBLIC,
+            data.decl,
+        ));
+    }
+}
+
+/// Lombok 的 `camelCaseToConstant`：第一个之后的每个大写字母前都加 `_`（`aURL` 是 `A_U_R_L`），
+/// 逐字符转大写（`ß` 这样会变成多个字符的保持原样）。
+fn constant_name(field: &str) -> String {
+    let mut res = String::with_capacity(field.len() + 4);
+    for (i, c) in field.chars().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            res.push('_');
+        }
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(single), None) => res.push(single),
+            _ => res.push(c),
+        }
+    }
+    res
+}
+
 /// `@FieldNameConstants`：内部类 `Fields`，每个符合条件的字段一个同名的字符串常量（`asEnum` 时是枚举）。
-fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassData> {
-    let ann = &data.annotations;
+fn field_name_constants(
+    data: &ClassData,
+    input: &LombokInput,
+    config: &LombokConfig,
+) -> Option<ClassData> {
+    let ann = &input.class;
     let bits = level(ann, "FieldNameConstants", "level")
         .unwrap_or(Level::Public)
         .bits()?;
-    let inner = text_option(ann, "FieldNameConstants", "innerTypeName").unwrap_or("Fields");
+    let inner = text_option(ann, "FieldNameConstants", "innerTypeName")
+        .or(config.constants_type_name.as_deref())
+        .unwrap_or("Fields");
     let as_enum = flag(ann, "FieldNameConstants", "asEnum");
     let only_included = flag(ann, "FieldNameConstants", "onlyExplicitlyIncluded");
     let binary: SmolStr = format!("{}${}", data.binary_name, inner).into();
@@ -1304,7 +1499,11 @@ fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassDa
     let fields = names
         .iter()
         .map(|f| FieldData {
-            name: f.name.clone(),
+            name: if config.uppercase_constants {
+                Name::new(constant_name(&f.name))
+            } else {
+                f.name.clone()
+            },
             ty: if as_enum {
                 self_ty.clone()
             } else {
@@ -1312,11 +1511,8 @@ fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassDa
             },
             flags: Modifiers(
                 constant_flags
-                    | if as_enum {
-                        Modifiers::ENUM_CONSTANT
-                    } else {
-                        Modifiers::SYNTHETIC
-                    },
+                    | Modifiers::SYNTHETIC
+                    | if as_enum { Modifiers::ENUM_CONSTANT } else { 0 },
             ),
             decl: f.decl,
             constant: (!as_enum).then(|| FieldConstant::Str(f.name.clone())),
@@ -1365,6 +1561,7 @@ fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassDa
         nested: Vec::new(),
         outer: Some(data.binary_name.clone()),
         annotations: Vec::new(),
+        delegate_filters: Vec::new(),
         targets: None,
         decl: data.decl,
         is_source: true,
@@ -1391,6 +1588,7 @@ pub(crate) fn apply(
     data: &mut ClassData,
     input: &LombokInput,
     config: &LombokConfig,
+    members: &mut [Option<ClassData>],
 ) -> Vec<ClassData> {
     let mut generated = Vec::new();
     // 构建器的类名可能算不准；旧版本（1.18.4 之前）的 `@FieldNameConstants` 可以写在字段上，
@@ -1406,7 +1604,7 @@ pub(crate) fn apply(
     // 实例方法（链式设置方法、`withX`）返回的本类类型，泛型类带上自己的类型参数
     let generic = generic_self(data);
     let self_ty = &generic;
-    let class_ann = data.annotations.clone();
+    let class_ann = input.class.clone();
     let any_field_annotation = input.fields.iter().any(|f| {
         ["Getter", "Setter", "With", "Delegate"]
             .iter()
@@ -1470,17 +1668,33 @@ pub(crate) fn apply(
         if has(&extra.annotations, "Delegate") {
             if let Some(field) = data.fields.get_mut(extra.idx) {
                 field.flags.insert(Modifiers::LOMBOK_DELEGATE);
+                let classes = |key| -> Vec<TypeRef> {
+                    text_option(&extra.annotations, "Delegate", key)
+                        .map(|list| list.split(',').map(class_path).collect())
+                        .unwrap_or_default()
+                };
+                let (types, excludes) = (classes("types"), classes("excludes"));
+                if !types.is_empty() || !excludes.is_empty() {
+                    data.delegate_filters.push(DelegateFilter {
+                        field: field.name.clone(),
+                        types,
+                        excludes,
+                    });
+                }
             }
         }
     }
 
     // `@FieldDefaults` / `@Value`：包级访问的实例字段改成指定的访问级别，实例字段变成 final。
-    // `@PackagePrivate` / `@NonFinal` 的字段除外；静态字段保守起见不动
+    // `@PackagePrivate` / `@NonFinal` 的字段除外；静态字段保守起见不动。没写的参数取 `lombok.config`
+    // 里的；写了 `@FieldDefaults` 时 `@Value` 不再管字段
+    let value_defaults = is_value && !has(&class_ann, "FieldDefaults");
     let default_level = level(&class_ann, "FieldDefaults", "level")
-        .or(is_value.then_some(Level::Private))
+        .or((value_defaults || config.default_private).then_some(Level::Private))
         .and_then(Level::bits)
         .filter(|bits| *bits != 0);
-    let make_final = flag(&class_ann, "FieldDefaults", "makeFinal") || is_value;
+    let make_final = option(&class_ann, "FieldDefaults", "makeFinal")
+        .map_or(value_defaults || config.default_final, |v| v == "true");
     if default_level.is_some() || make_final {
         for (idx, field) in data.fields.iter_mut().enumerate() {
             if field.flags.is_static() || field.is_enum_constant() || field.name.starts_with('$') {
@@ -1677,6 +1891,17 @@ pub(crate) fn apply(
             !(f.flags.is_final() && input.initialized(*idx) && !builder_default(*idx))
         })
         .collect();
+    // 构建器设置的字段：`@Value` 的类里有初值的字段除外，`@FieldDefaults` 让它不是 final 时也一样
+    let builder_args: Vec<&(usize, FieldData)> = all_args
+        .iter()
+        .copied()
+        .filter(|(idx, _)| {
+            !(is_value
+                && input.initialized(*idx)
+                && !builder_default(*idx)
+                && !has(input.annotations(*idx), "NonFinal"))
+        })
+        .collect();
     // 必需：没有初值的 final 字段和 `@NonNull` 字段
     let required: Vec<&(usize, FieldData)> = instance_fields
         .iter()
@@ -1725,7 +1950,7 @@ pub(crate) fn apply(
         }
         // `@SuperBuilder` 的构造器（接收构建器）和构建器一起生成
         if class_builder && implied {
-            add_constructor(data, to_params(&all_args), Level::Package, None);
+            add_constructor(data, to_params(&builder_args), Level::Package, None);
         }
 
         // `@StandardException`：异常的四个标准构造器
@@ -1755,12 +1980,12 @@ pub(crate) fn apply(
 
     // `@FieldNameConstants`
     if has(&class_ann, "FieldNameConstants") {
-        generated.extend(field_name_constants(data, input));
+        generated.extend(field_name_constants(data, input, config));
     }
 
     // 构建器
     let field_params = || -> Vec<BuilderParam> {
-        all_args
+        builder_args
             .iter()
             .map(|(idx, f)| BuilderParam {
                 name: f.name.clone(),
@@ -1776,7 +2001,8 @@ pub(crate) fn apply(
         if class_builder {
             let spec = BuilderSpec {
                 annotations: &class_ann,
-                default_name: format!("{}Builder", data.name),
+                template: config.builder_template(),
+                type_name: data.name.to_string(),
                 type_params: data.type_params.clone(),
                 build_ret: generic.clone(),
                 decl: data.decl,
@@ -1784,7 +2010,14 @@ pub(crate) fn apply(
             };
             add_builder(data, spec, field_params(), &mut generated);
         } else if super_builder && data.kind == ClassKind::Class {
-            add_super_builder(data, &class_ann, field_params(), &mut generated);
+            add_super_builder(
+                data,
+                &class_ann,
+                config.builder_template(),
+                field_params(),
+                members,
+                &mut generated,
+            );
         }
     }
     // 构造器 / 静态方法上的 `@Builder`
@@ -1792,9 +2025,9 @@ pub(crate) fn apply(
         let Some(m) = data.methods.get(info.idx).cloned() else {
             continue;
         };
-        let (default_name, build_ret, type_params) = if m.is_constructor {
+        let (type_name, build_ret, type_params) = if m.is_constructor {
             (
-                format!("{}Builder", data.name),
+                data.name.to_string(),
                 generic_self(data),
                 data.type_params.clone(),
             )
@@ -1806,11 +2039,7 @@ pub(crate) fn apply(
                     None => continue,
                 },
             };
-            (
-                format!("{}Builder", capitalize(name)),
-                m.ret.clone(),
-                m.type_params.clone(),
-            )
+            (capitalize(name), m.ret.clone(), m.type_params.clone())
         } else {
             continue;
         };
@@ -1833,7 +2062,8 @@ pub(crate) fn apply(
             .collect();
         let spec = BuilderSpec {
             annotations: &info.annotations,
-            default_name,
+            template: config.builder_template(),
+            type_name,
             type_params,
             build_ret,
             decl: m.decl,
@@ -1885,6 +2115,62 @@ mod tests {
         );
         config.apply_file("clear lombok.log.custom.declaration\n");
         assert_eq!(config.log_custom_declaration, None);
+    }
+
+    #[test]
+    fn lombok_config_names_of_generated_types() {
+        let mut config = super::LombokConfig::default();
+        assert_eq!(config.builder_template(), "*Builder");
+        config.apply_file(
+            "lombok.builder.className = Make*\n\
+             lombok.fieldNameConstants.innerTypeName = Columns\n\
+             lombok.fieldNameConstants.uppercase = TRUE\n",
+        );
+        assert_eq!(config.builder_template(), "Make*");
+        assert_eq!(config.constants_type_name.as_deref(), Some("Columns"));
+        assert!(config.uppercase_constants);
+        // Lombok 不认的值（不是标识符）不改变已有的配置
+        for value in ["my-Fields", "\"Cols\"", "class", "1st"] {
+            let before = config.clone();
+            config.apply_file(&format!(
+                "lombok.fieldNameConstants.innerTypeName = {value}\n"
+            ));
+            assert_eq!(config, before, "{value}");
+        }
+        // 空值和 `clear` 都回到默认的名字
+        let mut cleared = config.clone();
+        cleared.apply_file(
+            "lombok.builder.className =\n\
+             lombok.fieldNameConstants.innerTypeName =\n\
+             lombok.fieldNameConstants.uppercase = false\n",
+        );
+        assert_eq!(cleared, super::LombokConfig::default());
+        config.apply_file(
+            "clear lombok.builder.className\n\
+             clear lombok.fieldNameConstants.innerTypeName\n\
+             clear lombok.fieldNameConstants.uppercase\n",
+        );
+        assert_eq!(config, super::LombokConfig::default());
+    }
+
+    #[test]
+    fn upper_case_constant_names() {
+        use super::constant_name;
+        let cases = [
+            ("firstName", "FIRST_NAME"),
+            ("x1", "X1"),
+            ("aURLValue", "A_U_R_L_VALUE"),
+            ("URL", "U_R_L"),
+            ("snake_case", "SNAKE_CASE"),
+            ("a_B", "A__B"),
+            ("_lead", "_LEAD"),
+            ("a1B2", "A1_B2"),
+            ("éCole", "É_COLE"),
+            ("straße", "STRAßE"),
+        ];
+        for (field, constant) in cases {
+            assert_eq!(constant_name(field), constant, "{field}");
+        }
     }
 
     /// Lombok 按不分大小写的方式查配置键（`ConfigurationKey` 的 `CASE_INSENSITIVE_ORDER`）；
@@ -2170,6 +2456,55 @@ mod tests {
     }
 
     #[test]
+    fn super_builder_completes_a_declared_impl() {
+        let methods = |modifiers: &str, attrs: &str, body: &str| {
+            let text = format!(
+                "@lombok.experimental.SuperBuilder{attrs} {modifiers} P {{ int a; \
+                 static class PBuilderImpl extends PBuilder<P, PBuilderImpl> {{ {body} }} }}"
+            );
+            methods_of(&text, "PBuilderImpl")
+        };
+        assert_eq!(methods("class", "", ""), ["<init>/0", "build/0", "self/0"]);
+        assert_eq!(
+            methods("class", "", "public P build() { return null; }"),
+            ["<init>/0", "build/0", "self/0"]
+        );
+        // 叫 `build` 的方法（`@Tolerate` 的除外，这里不区分）让 Lombok 不再生成 `build()`
+        assert_eq!(
+            methods("class", "", "public P build(int x) { return null; }"),
+            ["<init>/0", "build/1", "self/0"]
+        );
+        assert_eq!(
+            methods("class", "(buildMethodName = \"make\")", ""),
+            ["<init>/0", "make/0", "self/0"]
+        );
+        // 抽象类没有可以实例化的构建器，Lombok 不管这个类
+        assert_eq!(methods("abstract class", "", ""), ["<init>/0"]);
+
+        let declared = |outer: &str, builder_impl: &str| {
+            let text = format!(
+                "@lombok.experimental.SuperBuilder class {outer} {{ int a; {builder_impl} {{}} }}"
+            );
+            methods_of(&text, "PBuilderImpl")
+        };
+        let both = ["<init>/0", "build/0", "self/0"];
+        let same = "static class PBuilderImpl<T> extends PBuilder<T, P<T>, PBuilderImpl<T>>";
+        assert_eq!(declared("P<T>", same), both);
+        let generic = "static class PBuilderImpl<Z> extends PBuilder<P, PBuilderImpl<Z>>";
+        assert_eq!(declared("P", generic), both);
+        // Lombok 报错，或者生成的方法编译不过
+        let inner = "class PBuilderImpl extends PBuilder<P, PBuilderImpl>";
+        assert_eq!(declared("P", inner), ["<init>/0"]);
+        let renamed = "static class PBuilderImpl<X> extends PBuilder<X, P<X>, PBuilderImpl<X>>";
+        assert_eq!(declared("P<T>", renamed), ["<init>/0"]);
+        let other_argument =
+            "static class PBuilderImpl<T> extends PBuilder<T[], P<T[]>, PBuilderImpl<T>>";
+        assert_eq!(declared("P<T>", other_argument), ["<init>/0", "self/0"]);
+        let indirect = "static class PBuilderImpl<T> extends Mid<T, PBuilderImpl<T>>";
+        assert_eq!(declared("P<T>", indirect), ["<init>/0", "self/0"]);
+    }
+
+    #[test]
     fn builder_options_singular_and_default() {
         let text = "@lombok.Builder(builderMethodName = \"make\", buildMethodName = \"create\", toBuilder = true, setterPrefix = \"with\") class C { private String name; @lombok.Singular private java.util.List<String> items; @lombok.Singular(\"entry\") java.util.Map<String, Integer> entries; @lombok.Builder.Default private final int size = 3; private final int fixed = 1; }";
         assert_eq!(methods_of(text, "C"), ["<init>/4", "make/0", "toBuilder/0"]);
@@ -2404,9 +2739,141 @@ mod tests {
         assert_eq!(methods_of(text, "G"), ["<init>/2"]);
     }
 
+    /// 期望的修饰符和构造器是 Lombok 1.18.48 对同样的类生成的。
+    #[test]
+    fn field_defaults_from_config() {
+        let mut both = super::LombokConfig::default();
+        both.apply_file(
+            "lombok.fieldDefaults.defaultFinal = true\nLOMBOK.fieldDefaults.defaultPrivate = TRUE\n",
+        );
+        let class = |text: &str, config: &super::LombokConfig| {
+            let tree = CompilationUnit::parse(text).tree();
+            let (tree, _) = crate::lower::lower_file_with(&tree, || "A.java".into(), config);
+            ClassData::clone(&tree.classes[0])
+        };
+        let field = |data: &ClassData, name: &str| {
+            let flags = data.field_named(name).unwrap().1.flags;
+            (flags.visibility(), flags.is_final())
+        };
+        let constructor = |data: &ClassData| {
+            let found = data.methods.iter().find(|m| m.is_constructor);
+            found.map(|m| m.params.len())
+        };
+        use Visibility::{Package, Private, Protected, Public};
+
+        let text = "@lombok.RequiredArgsConstructor @lombok.Setter class A { String a; @lombok.experimental.NonFinal int b; int init = 1; static int s = 2; @lombok.experimental.PackagePrivate String pp; protected String prot; public String pub; int $d; }";
+        let data = class(text, &both);
+        for (name, expected) in [
+            ("a", (Private, true)),
+            ("b", (Private, false)),
+            ("init", (Private, true)),
+            ("s", (Package, false)),
+            ("pp", (Package, true)),
+            ("prot", (Protected, true)),
+            ("pub", (Public, true)),
+            ("$d", (Package, false)),
+        ] {
+            assert_eq!(field(&data, name), expected, "{name}");
+        }
+        assert_eq!(constructor(&data), Some(4));
+        let setters: Vec<_> = data.methods.iter().filter(|m| !m.is_constructor).collect();
+        assert_eq!(setters.len(), 1);
+        assert_eq!(setters[0].name, "setB");
+
+        // 注解上写了的参数优先，没写的那个仍然取配置
+        let make_final = "@lombok.experimental.FieldDefaults(makeFinal = false) @lombok.RequiredArgsConstructor class A { String a; }";
+        let level = "@lombok.experimental.FieldDefaults(level = lombok.AccessLevel.PROTECTED) @lombok.RequiredArgsConstructor class A { String a; }";
+        let data = class(make_final, &both);
+        assert_eq!(field(&data, "a"), (Private, false));
+        assert_eq!(constructor(&data), Some(0));
+        let data = class(level, &both);
+        assert_eq!(field(&data, "a"), (Protected, true));
+        assert_eq!(constructor(&data), Some(1));
+
+        // 里层的 `lombok.config` 可以关掉或清掉
+        for text in [
+            "lombok.fieldDefaults.defaultFinal = false",
+            "clear lombok.fieldDefaults.defaultFinal",
+        ] {
+            let mut config = both.clone();
+            config.apply_file(text);
+            assert_eq!(field(&class(make_final, &config), "a"), (Private, false));
+            assert_eq!(field(&class(level, &config), "a"), (Protected, false));
+        }
+        both.apply_file("clear lombok.fieldDefaults.defaultPrivate");
+        assert_eq!(field(&class(make_final, &both), "a"), (Package, false));
+    }
+
+    /// 写了 `@FieldDefaults` 时 `@Value` 不再让字段变成 private final（Lombok 1.18.48）。
+    #[test]
+    fn field_defaults_replace_those_of_value() {
+        for (options, expected) in [
+            ("", (Visibility::Private, true)),
+            (
+                "level = lombok.AccessLevel.PROTECTED",
+                (Visibility::Protected, false),
+            ),
+            ("makeFinal = false", (Visibility::Package, false)),
+            ("makeFinal = true", (Visibility::Package, true)),
+        ] {
+            let defaults = match options {
+                "" => String::new(),
+                _ => format!("@lombok.experimental.FieldDefaults({options})"),
+            };
+            let data = class_of(
+                &format!("@lombok.Value {defaults} class V {{ String s; }}"),
+                "V",
+            );
+            let flags = data.fields[0].flags;
+            assert_eq!(
+                (flags.visibility(), flags.is_final()),
+                expected,
+                "{options}"
+            );
+            assert!(data.flags.is_final());
+            assert_eq!(visibility(&data, "<init>", 1), Visibility::Public);
+        }
+
+        // 字段不是 final，`@Value` 的构造器带上有初值的；构建器和它的构造器仍然不带，除非写了 `@NonFinal`
+        let constructor = |annotations: &str| {
+            let text = format!("@lombok.Value {annotations} @lombok.experimental.FieldDefaults(level = lombok.AccessLevel.PRIVATE) class V {{ int a = 1; String b; @lombok.experimental.NonFinal int c = 2; }}");
+            methods_of(&text, "V")
+                .into_iter()
+                .find(|m| m.starts_with("<init>"))
+        };
+        assert_eq!(constructor("").as_deref(), Some("<init>/3"));
+        assert_eq!(constructor("@lombok.Builder").as_deref(), Some("<init>/2"));
+        for (annotation, methods) in [
+            ("Builder", ["b/1", "build/0", "c/1"].as_slice()),
+            (
+                "experimental.SuperBuilder",
+                &["b/1", "build/0", "c/1", "self/0"],
+            ),
+        ] {
+            let text = format!("@lombok.Value @lombok.{annotation} @lombok.experimental.FieldDefaults(level = lombok.AccessLevel.PRIVATE) class V {{ int a = 1; String b; @lombok.experimental.NonFinal int c = 2; }}");
+            assert_eq!(methods_of(&text, "VBuilder"), methods, "{annotation}");
+        }
+    }
+
+    #[test]
+    fn field_default_config_values() {
+        for (text, expected) in [
+            ("lombok.fieldDefaults.defaultFinal = True", true),
+            ("lombok.fieldDefaults.defaultFinal = \"true\"", false),
+            ("lombok.fieldDefaults.defaultFinal = true\nclear\tlombok.fieldDefaults.defaultFinal", false),
+            ("lombok.fieldDefaults.defaultFinal = true\nclearlombok.fieldDefaults.defaultFinal", true),
+        ] {
+            let mut config = super::LombokConfig::default();
+            config.apply_file(text);
+            assert_eq!(config.default_final, expected, "{text}");
+            config.apply_file(&text.replace("defaultFinal", "defaultPrivate"));
+            assert_eq!(config.default_private, expected, "{text}");
+        }
+    }
+
     #[test]
     fn field_name_constants_and_standard_exception() {
-        let text = "@lombok.experimental.FieldNameConstants class H { String name; int age; @FieldNameConstants.Exclude int x; static int s; }";
+        let text = "@lombok.experimental.FieldNameConstants class H { String name; int age; @lombok.experimental.FieldNameConstants.Exclude int x; static int s; }";
         let fields = class_of(text, "Fields");
         assert_eq!(fields.binary_name, "H$Fields");
         let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
@@ -2429,7 +2896,7 @@ mod tests {
     #[test]
     fn field_name_constants_includes_explicit_static_fields() {
         // 静态字段默认跳过，`@Include` 显式加入；`@Exclude` 优先于 `@Include`
-        let text = "@lombok.experimental.FieldNameConstants class A { String name; static int plain; @FieldNameConstants.Include static int key; @FieldNameConstants.Include @FieldNameConstants.Exclude int both; }";
+        let text = "@lombok.experimental.FieldNameConstants class A { String name; static int plain; @lombok.experimental.FieldNameConstants.Include static int key; @lombok.experimental.FieldNameConstants.Include @lombok.experimental.FieldNameConstants.Exclude int both; }";
         let fields = class_of(text, "Fields");
         let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["name", "key"]);
@@ -2439,7 +2906,7 @@ mod tests {
         );
 
         // `onlyExplicitlyIncluded`：只有 `@Include` 的字段，静态和实例都一样
-        let text = "@lombok.experimental.FieldNameConstants(onlyExplicitlyIncluded = true) class B { String plain; @FieldNameConstants.Include static String key; @FieldNameConstants.Include int instance; }";
+        let text = "@lombok.experimental.FieldNameConstants(onlyExplicitlyIncluded = true) class B { String plain; @lombok.experimental.FieldNameConstants.Include static String key; @lombok.experimental.FieldNameConstants.Include int instance; }";
         let fields = class_of(text, "Fields");
         let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["key", "instance"]);

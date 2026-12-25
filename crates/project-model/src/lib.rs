@@ -20,7 +20,7 @@ use base_db::{
     PlatformPlan, ProjectGraph, Scope, SourceRoot, SourceRootKind,
 };
 use classfile::{ClassContainer, ClassPath, DirContainer, JarContainer};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 
 pub use crate::{
@@ -44,6 +44,8 @@ pub const CONFIG_FILE_NAME: &str = "java-analyzer.toml";
 ///
 /// # Maven 的设置文件（相当于 `mvn -s`）和本地仓库；相对路径相对工作区根目录
 /// [maven]
+/// # Maven 的安装目录，运行其中的 bin/mvn
+/// home = "/opt/maven"
 /// settings = "/opt/maven/conf/settings.xml"
 /// local_repository = "/data/m2/repository"
 ///
@@ -135,6 +137,8 @@ pub struct LoadedProject {
     unresolved: Vec<UnresolvedDep>,
     /// 导入器报告的模块坐标（Gradle 的 `group` 和 `name`）；Maven 模块的坐标合并时从 pom 读
     coordinates: Vec<(base_db::ModuleId, String, String)>,
+    /// Maven 模块的目录 → 版本
+    versions: FxHashMap<PathBuf, String>,
     /// 没有显式配置 JDK 时工程要求的 JDK 版本（见 [`requested_jdk_version`]）；显式配置了时为 `None`
     requested_jdk: Option<u32>,
     /// 各组工作区根用的 JDK（见 [`assign_platforms`]）
@@ -378,6 +382,7 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
                 .unwrap_or_else(|| format!("module{idx}")),
             root: module_root,
             source_roots,
+            compilations: Default::default(),
             language_level: module.language_level,
             api_release: module.language_level,
             test_language_level: None,
@@ -385,6 +390,7 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
             dependencies,
             output_dirs,
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         });
     }
@@ -488,6 +494,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
                 .unwrap_or_else(|| "root".to_owned()),
             root: root.to_path_buf(),
             source_roots,
+            compilations: Default::default(),
             language_level: None,
             api_release: None,
             test_language_level: None,
@@ -495,6 +502,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             dependencies: Vec::new(),
             output_dirs: conventional_output_dirs(root),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         libraries: Vec::new(),
@@ -517,6 +525,7 @@ fn configured_maven_setup(root: &Path) -> Option<MavenSetup> {
         })
     };
     Some(MavenSetup {
+        home: absolute(setup.home),
         settings: absolute(setup.settings),
         local_repository: absolute(setup.local_repository),
         profiles: setup.profiles,
@@ -561,26 +570,68 @@ pub fn load_project(root: &Path, options: &LoadOptions) -> LoadedProject {
     load_projects(&[root.to_path_buf()], options)
 }
 
-fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
-    let mut messages = Vec::new();
-    let config = read_manual_config(root, &mut messages);
-    let mut build_files = vec![root.join(CONFIG_FILE_NAME)];
+/// 一个工作区根自己的配置和导入时用的 JDK。
+struct RootSetup {
+    config: ManualConfig,
+    messages: Vec<String>,
+    jdk: Option<JdkInfo>,
+    /// `jdk` 是显式配置的
+    configured: bool,
+}
 
-    let jdk_home = config
-        .jdk
-        .as_ref()
-        .map(|j| j.home.clone())
-        .or_else(|| options.jdk_home.clone());
-    // 导入时先用默认的 JDK（显式配置 → `JAVA_HOME` 或 `PATH` → 最高版本）：Maven 按运行它的 JDK
-    // 激活 `<activation><jdk>`，而运行 Maven 的通常就是 `JAVA_HOME`
-    let jdk = discover_jdk(jdk_home.as_deref());
-    let configured = jdk_home
-        .as_deref()
-        .is_some_and(|home| jdk.as_ref().is_some_and(|jdk| jdk.home == home));
+impl RootSetup {
+    fn read(root: &Path, options: &LoadOptions) -> RootSetup {
+        let mut messages = Vec::new();
+        let config = read_manual_config(root, &mut messages);
+        let jdk_home = config
+            .jdk
+            .as_ref()
+            .map(|j| j.home.clone())
+            .or_else(|| options.jdk_home.clone());
+        // 导入时先用默认的 JDK（显式配置 → `JAVA_HOME` 或 `PATH` → 最高版本）：Maven 按运行它的 JDK
+        // 激活 `<activation><jdk>`，而运行 Maven 的通常就是 `JAVA_HOME`
+        let jdk = discover_jdk(jdk_home.as_deref());
+        let configured = jdk_home
+            .as_deref()
+            .is_some_and(|home| jdk.as_ref().is_some_and(|jdk| jdk.home == home));
+        RootSetup {
+            config,
+            messages,
+            jdk,
+            configured,
+        }
+    }
+
+    /// 由 Maven 导入器导入时是它的 POM。
+    fn maven_root(&self, root: &Path, options: &LoadOptions) -> Option<maven::MavenRoot> {
+        let pom = root.join("pom.xml");
+        (self.config.modules.is_empty() && pom.is_file()).then(|| maven::MavenRoot {
+            pom,
+            jdk_version: self.jdk.as_ref().map(|jdk| jdk.java_version.clone()),
+            use_cli: options.maven_use_cli,
+        })
+    }
+}
+
+/// `maven` 是 Maven 工程的导入结果，读不了它的 POM 时是 `None`。
+fn load_root(
+    root: &Path,
+    options: &LoadOptions,
+    setup: RootSetup,
+    maven: Option<maven::MavenImport>,
+) -> LoadedProject {
+    let RootSetup {
+        config,
+        mut messages,
+        jdk,
+        configured,
+    } = setup;
+    let mut build_files = vec![root.join(CONFIG_FILE_NAME)];
 
     let pom = root.join("pom.xml");
     let mut unresolved = Vec::new();
     let mut coordinates = Vec::new();
+    let mut versions = FxHashMap::default();
     let mut toolchain_jdk = None;
     let (kind, mut graph) = if !config.modules.is_empty() {
         (
@@ -588,11 +639,7 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
             manual_graph(root, &config, &mut messages),
         )
     } else if pom.is_file() {
-        match maven::import(
-            &pom,
-            options.maven_use_cli,
-            jdk.as_ref().map(|j| j.java_version.as_str()),
-        ) {
+        match maven {
             Some(import) => {
                 messages.extend(import.messages);
                 for module in &import.modules {
@@ -600,6 +647,7 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
                 }
                 unresolved = import.unresolved;
                 toolchain_jdk = import.toolchain_jdk;
+                versions = import.versions;
                 let graph = ProjectGraph {
                     modules: import.modules,
                     libraries: import.libraries,
@@ -671,6 +719,7 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
         build_files,
         unresolved,
         coordinates,
+        versions,
         requested_jdk,
         platforms: PlatformPlan::default(),
     }
@@ -843,7 +892,12 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             })
             .collect();
         coordinates.extend(merged.coordinates.iter().cloned());
-        link_modules_by_coordinates(&mut merged.graph, &coordinates, &merged.unresolved);
+        link_modules_by_coordinates(
+            &mut merged.graph,
+            &coordinates,
+            &merged.unresolved,
+            &merged.versions,
+        );
         // 补进来的兄弟模块是打开的那个工程的一部分，不分组
         if !configured && opened > 1 {
             merged.platforms = assign_platforms(&merged.graph, &imports);
@@ -1057,10 +1111,13 @@ fn real_path(path: &Path) -> PathBuf {
 /// 把"依赖名为 `group:artifact:version` 的库"改成依赖坐标相同的工作区模块；
 /// 本地仓库里没有、但坐标和另一个根里的模块相同的依赖，补上对那个模块的依赖。
 /// 被链接的模块自己的依赖跟着传递过来（它的 jar 可能没装进本地仓库，传递依赖没有展开）。
+/// 工作区里的是另一个版本时（`versions`：模块目录 → 版本），换掉的 jar 记在 [`ModuleData::replaced_jars`]。
+/// 版本相同时源码才是新的，jar 里多出来的类是已经删掉的，不记。
 fn link_modules_by_coordinates(
     graph: &mut ProjectGraph,
     coordinates: &[(base_db::ModuleId, String, String)],
     unresolved: &[UnresolvedDep],
+    versions: &FxHashMap<PathBuf, String>,
 ) {
     if coordinates.is_empty() {
         return;
@@ -1078,6 +1135,20 @@ fn link_modules_by_coordinates(
                 .map(|(id, _, _)| *id)
         })
         .collect();
+    let base =
+        |version: &str| maven::snapshot_base_version(version).unwrap_or_else(|| version.to_owned());
+    let library_differs: Vec<bool> = graph
+        .libraries
+        .iter()
+        .zip(&library_module)
+        .map(|(lib, target)| {
+            target
+                .and_then(|target| versions.get(&graph.module(target).root))
+                .filter(|version| !version.is_empty() && !version.contains("${"))
+                .zip(lib.name.split(':').nth(2))
+                .is_some_and(|(own, wanted)| base(own) != base(wanted))
+        })
+        .collect();
     // `xxx-tests.jar`：依赖的是那个模块的测试代码
     let library_is_tests: Vec<bool> = graph
         .libraries
@@ -1089,6 +1160,9 @@ fn link_modules_by_coordinates(
             if let DependencyTarget::Library(lib) = dependency.target {
                 if let Some(Some(target)) = library_module.get(lib.0 as usize) {
                     if target.0 as usize != i {
+                        if library_differs[lib.0 as usize] {
+                            module.replaced_jars.push(*dependency);
+                        }
                         dependency.target = if library_is_tests[lib.0 as usize] {
                             DependencyTarget::ModuleTests(*target)
                         } else {
@@ -1128,7 +1202,23 @@ fn link_modules_by_coordinates(
 }
 
 fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, Vec<RootImport>) {
-    let mut loaded = roots.iter().map(|root| load_root(root, options));
+    let mut modules = FxHashSet::default();
+    let mut maven_roots = Vec::new();
+    let mut setups = Vec::new();
+    for root in roots {
+        let setup = RootSetup::read(root, options);
+        let mut maven_root = setup.maven_root(root, options);
+        if let Some(maven_root) = maven_root.as_mut().filter(|_| roots.len() > 1) {
+            maven_root.use_cli &= !is_imported(root, maven_root, &mut modules);
+        }
+        setups.push((root, setup, maven_root.is_some()));
+        maven_roots.extend(maven_root);
+    }
+    let mut imports = maven::import(&maven_roots).into_iter();
+    let mut loaded = setups.into_iter().map(|(root, setup, is_maven)| {
+        let maven = is_maven.then(|| imports.next().flatten()).flatten();
+        load_root(root, options, setup, maven)
+    });
     let Some(mut merged) = loaded.next() else {
         let empty = LoadedProject {
             kind: ProjectKind::Plain,
@@ -1137,6 +1227,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
             build_files: Vec::new(),
             unresolved: Vec::new(),
             coordinates: Vec::new(),
+            versions: FxHashMap::default(),
             requested_jdk: None,
             platforms: PlatformPlan::default(),
         };
@@ -1179,12 +1270,30 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
                 merged.messages.push(message);
             }
         }
+        merged.versions.extend(project.versions);
         merged.build_files.extend(project.build_files);
         merged.requested_jdk = merged.requested_jdk.max(project.requested_jdk);
     }
     merged.build_files.sort();
     merged.build_files.dedup();
     (merged, imports)
+}
+
+/// 前面的根已经导入了 `root` 这个 Maven 工程的所有模块，不用再为它运行 Maven：合并时重复的模块只留
+/// 先导入的。找工程根时不激活 `<jdk>` profile（见 [`discover_build_roots`]），这种 profile 里的模块会
+/// 再当成一个根。
+///
+/// `modules` 是前面的根的模块，把 `root` 的加进去。
+fn is_imported(
+    root: &Path,
+    maven_root: &maven::MavenRoot,
+    modules: &mut FxHashSet<PathBuf>,
+) -> bool {
+    maven::set_activation_jdk(maven_root.jdk_version.as_deref());
+    let own = maven::reactor_modules(root);
+    let imported = !own.is_empty() && own.iter().all(|dir| modules.contains(dir));
+    modules.extend(own);
+    imported
 }
 
 fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
@@ -1376,6 +1485,7 @@ mod tests {
             name: String::new(),
             root: PathBuf::new(),
             source_roots: Vec::new(),
+            compilations: Default::default(),
             language_level: None,
             api_release: None,
             test_language_level: None,
@@ -1386,6 +1496,7 @@ mod tests {
             }],
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let jar = |name: &str| LibraryData {
@@ -1543,6 +1654,7 @@ mod tests {
             name: "m".into(),
             root: PathBuf::from("/m"),
             source_roots: Vec::new(),
+            compilations: Default::default(),
             language_level: level,
             test_language_level: test_level,
             api_release: None,
@@ -1550,6 +1662,7 @@ mod tests {
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let graph = |modules| ProjectGraph {
@@ -1588,6 +1701,7 @@ mod tests {
             dir.join(CONFIG_FILE_NAME),
             r#"
             [maven]
+            home = "tools/maven"
             settings = "build/settings.xml"
             local_repository = "${user.home}/m2"
             profiles = ["dev", "!ci"]
@@ -1597,6 +1711,7 @@ mod tests {
         assert_eq!(
             configured_maven_setup(&dir),
             Some(MavenSetup {
+                home: Some(dir.join("tools/maven")),
                 settings: Some(dir.join("build/settings.xml")),
                 local_repository: Some(PathBuf::from("${user.home}/m2")),
                 profiles: vec!["dev".to_owned(), "!ci".to_owned()],
@@ -1615,6 +1730,7 @@ mod tests {
         assert_eq!(
             configured_maven_setup(&dir),
             Some(MavenSetup {
+                home: None,
                 settings: None,
                 local_repository: Some(PathBuf::from(absolute)),
                 profiles: Vec::new(),
@@ -1634,6 +1750,7 @@ mod tests {
             name: root.to_owned(),
             root: PathBuf::from(root),
             source_roots: Vec::new(),
+            compilations: Default::default(),
             language_level: None,
             api_release: None,
             test_language_level: None,
@@ -1641,6 +1758,7 @@ mod tests {
             dependencies,
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -1726,6 +1844,7 @@ mod tests {
             name: root.to_owned(),
             root: PathBuf::from(root),
             source_roots: Vec::new(),
+            compilations: Default::default(),
             language_level: None,
             api_release: None,
             test_language_level: None,
@@ -1733,6 +1852,7 @@ mod tests {
             dependencies,
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -1769,7 +1889,23 @@ mod tests {
             "com.acme".to_owned(),
             "lib".to_owned(),
         )];
-        link_modules_by_coordinates(&mut graph, &coordinates, &[]);
+        // 只有确定工作区里是另一个版本时才记下换掉的 jar
+        for (version, replaced) in [
+            (None, false),
+            (Some("${revision}"), false),
+            (Some("1.0-SNAPSHOT"), false),
+            (Some("1.0-20240101.120000-3"), false),
+            (Some("1.1-SNAPSHOT"), true),
+        ] {
+            let mut graph = graph.clone();
+            let versions = version.map(|version| (PathBuf::from("/lib"), version.to_owned()));
+            let versions = versions.into_iter().collect();
+            link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions);
+            let jar = dep(DependencyTarget::Library(LibraryId(0)));
+            let expected = if replaced { vec![jar] } else { Vec::new() };
+            assert_eq!(graph.modules[1].replaced_jars, expected, "{version:?}");
+        }
+        link_modules_by_coordinates(&mut graph, &coordinates, &[], &FxHashMap::default());
         assert_eq!(
             graph.modules[1].dependencies[0].target,
             DependencyTarget::Module(base_db::ModuleId(0))
@@ -2546,5 +2682,66 @@ mod tests {
         discover_build_roots(&dir, 4, &mut roots);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(roots, [dir.join("server")]);
+    }
+
+    /// `<jdk>` profile 里的模块已经跟着根工程导入，不再为它们运行 Maven；还带着没导入的模块时照旧
+    #[test]
+    fn maven_runs_once_for_modules_of_jdk_profiles() {
+        let dir = std::env::temp_dir().join(format!("ja-jdk-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("jdk/lib/modules", "");
+        write("jdk/release", "JAVA_VERSION=\"25.0.1\"\n");
+        write(
+            "w/pom.xml",
+            "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>\
+             <packaging>pom</packaging><profiles><profile><id>new</id>\
+             <activation><jdk>[25,)</jdk></activation><modules><module>server</module></modules>\
+             </profile></profiles></project>",
+        );
+        let server = |missing: &str, more: &str| {
+            let text = format!(
+                "<project><groupId>g</groupId><artifactId>server</artifactId><version>1</version>\
+                 <packaging>pom</packaging><dependencies><dependency><groupId>ja.missing</groupId>\
+                 <artifactId>{missing}</artifactId><version>1</version></dependency></dependencies>\
+                 {more}</project>"
+            );
+            write("w/server/pom.xml", &text);
+        };
+        let options = LoadOptions {
+            jdk_home: Some(dir.join("jdk")),
+            maven_use_cli: true,
+            gradle_allow_run: false,
+        };
+        // 和语言服务器一样每次在新的线程里导入
+        let import = || {
+            let import = || {
+                let graph = load_projects(&[dir.join("w")], &options).graph;
+                let runs = maven_settings::MAVEN_RUNS.with(|runs| runs.get());
+                (graph.modules.len(), runs)
+            };
+            std::thread::scope(|scope| scope.spawn(import).join().unwrap())
+        };
+        server("first", "");
+        // 下载缺件一次，解析依赖一次
+        assert_eq!(import(), (2, 2));
+        // 根工程按自己 `.mvn` 里的 profile 选 `server` 的模块，`server` 自己的 `.mvn` 多选了一个
+        server(
+            "second",
+            "<profiles><profile><id>more</id><modules><module>more</module></modules></profile></profiles>",
+        );
+        write("w/.mvn/maven.config", "");
+        write("w/server/.mvn/maven.config", "-Pmore");
+        write(
+            "w/server/more/pom.xml",
+            "<project><groupId>g</groupId><artifactId>more</artifactId><version>1</version></project>",
+        );
+        let (modules, runs) = import();
+        assert!(modules == 3 && runs > 2, "{modules} {runs}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,10 +2,11 @@
 
 use base_db::Db;
 use hir_def::{
-    all_supers, class_data, class_header, class_source_file, direct_supers, lookup_class,
-    lower_type, member_type, nested_class, package_exists, permitted_subclasses,
-    resolve_qualified_class_from, resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId,
-    Modifiers, Name, PrimitiveType, TypeNs, TypeParamId, Visibility,
+    all_supers, borrowed_member_type, borrowed_qualified_type, borrowed_simple_type, class_data,
+    class_header, class_source_file, direct_supers, lookup_class, lower_type, member_type,
+    nested_class, package_exists, permitted_subclasses, resolve_qualified_class_from,
+    resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name,
+    PrimitiveType, TypeNs, TypeParamId, Visibility,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -137,7 +138,8 @@ fn method_ref_target<'a>(
     let fits_search = |second_search: bool,
                        fits: &dyn Fn(&Ty, &Ty) -> bool,
                        candidate: &MethodCandidate,
-                       formals: &[Ty]| {
+                       formals: &[Ty],
+                       search_params: &[Ty]| {
         takes_receiver(candidate) == second_search
             && (!second_search
                 || receiver.is_some_and(|receiver| {
@@ -145,7 +147,7 @@ fn method_ref_target<'a>(
                         .first()
                         .is_some_and(|first| receiver_fits(first, receiver))
                 }))
-            && params[params.len() - formals.len()..]
+            && search_params[search_params.len() - formals.len()..]
                 .iter()
                 .zip(formals)
                 .all(|(actual, formal)| fits(actual, formal))
@@ -155,7 +157,9 @@ fn method_ref_target<'a>(
      -> Vec<&(&MethodCandidate, Vec<Ty>)> {
         shaped
             .iter()
-            .filter(|(candidate, formals)| fits_search(second_search, fits, candidate, formals))
+            .filter(|(candidate, formals)| {
+                fits_search(second_search, fits, candidate, formals, params)
+            })
             .collect()
     };
     // `Type::m` 有两次独立的搜索（JLS 15.13.1）：函数类型的形参全当实参（静态方法），以及第一个
@@ -170,6 +174,10 @@ fn method_ref_target<'a>(
             phase1
         }
     };
+    // Substituted parameter lists for candidates that pin the target's own inference
+    // variables (see the constraint search below); the entries back references stored
+    // in `applicable`
+    let mut constraint_refit: Vec<(&MethodCandidate, Vec<Ty>)> = Vec::new();
     let mut applicable = phased(false);
     applicable.extend(phased(true));
     // 候选自己的类型参数（原始的 `Foo::new` 还有类的）由函数类型推断（JLS 15.13.1）。按声明的
@@ -189,7 +197,7 @@ fn method_ref_target<'a>(
             inferred
                 .iter()
                 .filter(|((candidate, _), formals)| {
-                    fits_search(takes_receiver(candidate), fits, candidate, formals)
+                    fits_search(takes_receiver(candidate), fits, candidate, formals, params)
                 })
                 .map(|(entry, _)| *entry)
                 .collect()
@@ -198,6 +206,84 @@ fn method_ref_target<'a>(
         if applicable.is_empty() {
             applicable = fitting(&loose);
         }
+    }
+    // The reference itself constrains the target's own inference variables: with a
+    // diamond constructor argument (`new Flat<>(Blank::new)` against a formal
+    // `Fn<X, Sc<Y>>`) the candidate's concrete formals bind the target's unfixed type
+    // parameters exactly the way a value argument would (javac 15.13.1). Bind them,
+    // substitute the function type's parameter list, and search again; every binding
+    // must satisfy the declared bounds, and a target variable the reference does not
+    // pin leaves the parameters alone (the comparison stays conservative).
+    if applicable.is_empty() {
+        let constrained: Vec<(&MethodCandidate, Vec<Ty>, Vec<Ty>)> = shaped
+            .iter()
+            .filter_map(|(candidate, formals)| {
+                let actuals = &params[params.len() - formals.len()..];
+                let own = variable_arity
+                    .explicit_type_args
+                    .is_empty()
+                    .then_some(GenericOwner::Method(candidate.id));
+                let enclosing = variable_arity
+                    .target_owners
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .chain(variable_arity.diamond_class.map(GenericOwner::Class));
+                let owners: Vec<GenericOwner> = own
+                    .into_iter()
+                    .chain(enclosing)
+                    .filter(|owner| params.iter().any(|p| p.mentions_params_of(*owner)))
+                    .collect();
+                if owners.is_empty() {
+                    return None;
+                }
+                let mut inference = Inference::new(owners.clone());
+                for (actual, formal) in actuals.iter().zip(formals) {
+                    inference.unify(db, platform, actual, formal);
+                }
+                let bindings = &inference.bindings;
+                let substituted: Vec<Ty> = params.iter().map(|p| p.subst(bindings)).collect();
+                let mentions_owners =
+                    |ty: &Ty| owners.iter().any(|owner| ty.mentions_params_of(*owner));
+                if substituted.iter().any(mentions_owners) {
+                    return None;
+                }
+                let within_bounds = bindings.iter().all(|(param, binding)| {
+                    inference.approximate.contains(&param)
+                        || type_param_bounds(db, param).iter().all(|bound| {
+                            let bound = bound.subst(&candidate.subst).subst(bindings);
+                            bound.contains_unknown()
+                                || mentions_type_param(&bound)
+                                || is_subtype(db, platform, binding, &bound)
+                        })
+                });
+                if !within_bounds {
+                    return None;
+                }
+                Some((*candidate, (*formals).to_vec(), substituted))
+            })
+            .collect();
+
+        for fits in [&strict as &dyn Fn(&Ty, &Ty) -> bool, &loose] {
+            for (candidate, formals, substituted) in &constrained {
+                if fits_search(
+                    takes_receiver(candidate),
+                    fits,
+                    candidate,
+                    formals,
+                    substituted,
+                ) && !constraint_refit
+                    .iter()
+                    .any(|(chosen, _)| chosen.id == candidate.id)
+                {
+                    constraint_refit.push((candidate, (*formals).to_vec()));
+                }
+            }
+            if !constraint_refit.is_empty() {
+                break;
+            }
+        }
+        applicable.extend(constraint_refit.iter());
     }
     if applicable.is_empty() {
         if let Some(chosen) = variable_arity_target(
@@ -208,7 +294,9 @@ fn method_ref_target<'a>(
             receiver,
             variable_arity,
             &shaped,
-            |c, f| fits_search(false, &loose, c, f) || fits_search(true, &loose, c, f),
+            |c, f| {
+                fits_search(false, &loose, c, f, params) || fits_search(true, &loose, c, f, params)
+            },
             takes_receiver,
             &strict,
         ) {
@@ -360,6 +448,10 @@ struct VariableArity<'a> {
     explicit_type_args: &'a [Ty],
     /// 原始类名的构造器引用（`Foo::new`）：类的类型参数和菱形一样由函数类型推断
     diamond_class: Option<ClassId>,
+    /// Inference owners of the enclosing call whose formal is this reference's target
+    /// (from `retarget_owners`): the reference pins the ones its candidates' formals
+    /// constrain
+    target_owners: Option<&'a [GenericOwner]>,
     /// 目标函数类型带通配符（`Sam<?, R>`）或者是原始类型（包括经过原始父接口）：函数类型的
     /// 形参是近似出来的，不可靠
     approximate_target: bool,
@@ -622,15 +714,16 @@ fn lower_bounds_only(ty: &Ty) -> Ty {
 }
 
 /// What a value of type `ty` is at minimum: values of `? extends X` and `? super X` are at
-/// least `X`, a captured wildcard takes its lower bound; unknown and unbounded wildcards
-/// (any value possible) are uncertain, so `None`.
+/// least `X`, a captured wildcard takes its lower bound (without one, its upper
+/// bound: a method reference takes the capture if it takes that); unknown and
+/// unbounded wildcards (any value possible) are uncertain, so `None`.
 fn receiver_value_type(ty: &Ty) -> Option<Ty> {
     match ty {
         Ty::Wildcard(crate::ty::Wildcard::Extends(bound) | crate::ty::Wildcard::Super(bound)) => {
             Some((**bound).clone())
         }
-        Ty::Wildcard(crate::ty::Wildcard::Capture { lower, .. }) => {
-            lower.as_ref().map(|lower| (**lower).clone())
+        Ty::Wildcard(crate::ty::Wildcard::Capture { lower, upper, .. }) => {
+            Some((**lower.as_ref().unwrap_or(upper)).clone())
         }
         Ty::Wildcard(_) | Ty::Unknown => None,
         other => Some(other.clone()),
@@ -1013,10 +1106,43 @@ const LOMBOK_WITHOUT_STATIC_MEMBERS: &[&str] = &[
     "UtilityClass",
 ];
 
+/// 日志注解只加一个静态字段，不加方法。
+const LOMBOK_LOGS: &[&str] = &[
+    "CommonsLog",
+    "CustomLog",
+    "Flogger",
+    "JBossLog",
+    "Log",
+    "Log4j",
+    "Log4j2",
+    "Slf4j",
+    "XSlf4j",
+];
+
+/// 类或外层类的成员上有 Lombok 注解，它生成的方法没有合成，或者不一定全。
+fn has_unmodeled_lombok_members(db: &dyn base_db::Db, class: ClassId) -> bool {
+    std::iter::successors(Some(class), |class| hir_def::outer_class(db, *class)).any(|class| {
+        class_header(db, class).is_none_or(|data| {
+            data.flags.contains(Modifiers::LOMBOK_UNMODELED_METHODS)
+                || data.flags.contains(Modifiers::LOMBOK_MEMBER_GENERATES)
+                || data
+                    .fields
+                    .iter()
+                    .any(|field| field.flags.contains(Modifiers::LOMBOK_DELEGATE))
+        })
+    })
+}
+
 /// Lombok 是否可能给类加了源码里看不见的静态字段或成员类型（方法不算）。
 /// 外层类也看：`@FieldNameConstants` 会往手写的 `Fields` 里补常量，成员上的 `@Builder` 会往手写的
 /// 构建器里补字段。
 fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) -> bool {
+    has_other_lombok_annotation(db, class, false)
+}
+
+/// 类或外层类上有没有 [`LOMBOK_WITHOUT_STATIC_MEMBERS`] 以外的 Lombok 注解（或者看不出来有没有）。
+/// `only_methods`：只关心方法，日志注解不算，单个导入的别的库的注解也不算。
+fn has_other_lombok_annotation(db: &dyn base_db::Db, class: ClassId, only_methods: bool) -> bool {
     if class_header(db, class).is_none_or(|data| data.flags.contains(Modifiers::SYNTHETIC)) {
         return true;
     }
@@ -1037,11 +1163,113 @@ fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) ->
         }
         data.annotations.iter().any(|annotation| {
             let name = annotation_path(annotation).rsplit(['.', '/', '$']).next();
-            scope
-                .as_ref()
-                .is_some_and(|scope| scope.is_lombok_annotation(annotation))
-                && !name.is_some_and(|name| LOMBOK_WITHOUT_STATIC_MEMBERS.contains(&name))
+            scope.as_ref().is_some_and(|scope| {
+                scope.is_lombok_annotation(annotation)
+                    && !(only_methods && scope.imports_annotation_from_elsewhere(annotation))
+            }) && !name.is_some_and(|name| {
+                LOMBOK_WITHOUT_STATIC_MEMBERS.contains(&name)
+                    || only_methods && LOMBOK_LOGS.contains(&name)
+            })
         })
+    })
+}
+
+/// 生成构造器（以及 `staticName` 这样的静态工厂方法）的 Lombok 注解。
+const LOMBOK_CONSTRUCTORS: &[&str] = &[
+    "Data",
+    "Value",
+    "NoArgsConstructor",
+    "AllArgsConstructor",
+    "RequiredArgsConstructor",
+];
+
+/// `getName` / `setName` / `isName` / `withName` 里的 `Name`；不是访问器的写法返回 `None`。
+fn accessor_property(name: &str) -> Option<&str> {
+    ["get", "set", "is", "with"].iter().find_map(|prefix| {
+        name.strip_prefix(prefix)
+            .filter(|rest| rest.starts_with(|c: char| !c.is_lowercase()))
+    })
+}
+
+/// 类带 Lombok 注解，但能确定它没有生成名为 `name` 的方法：注解都认得，也没有哪个字段的访问器
+/// 可能叫这个名字（前缀、大小写、`is` 的处理受 `lombok.config` 影响，名字接近的都不算确定）。
+fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
+    let Some(data) = class_data(db, class) else {
+        return false;
+    };
+    if data.flags.contains(Modifiers::SYNTHETIC)
+        || data
+            .fields
+            .iter()
+            .any(|field| field.flags.contains(Modifiers::LOMBOK_DELEGATE))
+    {
+        return false;
+    }
+    let property = accessor_property(name);
+    let known = data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+    if class_may_have_lombok_static_members(db, class) {
+        // `@Builder`、日志注解等加的成员只有在整个类都认得时才算得准
+        let outer_is_plain = hir_def::outer_class(db, class)
+            .is_none_or(|outer| !class_may_have_lombok_static_members(db, outer));
+        if !known || !outer_is_plain {
+            return false;
+        }
+    }
+    // 静态工厂方法的名字可能取不出来（写成了常量）
+    if property.is_none()
+        && !known
+        && LOMBOK_CONSTRUCTORS
+            .iter()
+            .any(|annotation| has_lombok_annotation(db, class, Some(annotation)))
+    {
+        return false;
+    }
+    let property = property.unwrap_or(name).to_lowercase();
+    !data.fields.iter().any(|field| {
+        field
+            .name
+            .to_lowercase()
+            .strip_suffix(property.as_str())
+            .is_some_and(|prefix| prefix.chars().count() <= 2)
+    })
+}
+
+/// 比 [`lombok_surely_lacks_method`] 多认日志注解和别的库的注解，名字则比得更宽：前缀可以来自外层类的
+/// `@Accessors`、`lombok.config` 或者算不出来的常量，所以某个字段的名字以它结尾就不算确定。
+fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
+    let Some(data) = class_data(db, class) else {
+        return false;
+    };
+    // class 文件里的方法是全的
+    if class_source_file(db, class).is_none() {
+        return true;
+    }
+    if has_unmodeled_lombok_members(db, class)
+        || has_other_lombok_annotation(db, class, true)
+        // 静态工厂方法的名字可能取不出来
+        || !data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS)
+            && LOMBOK_CONSTRUCTORS
+                .iter()
+                .any(|annotation| has_lombok_annotation(db, class, Some(annotation)))
+    {
+        return false;
+    }
+    // Lombok 把首字母转成大写：`ıd` → `getId`
+    let fold = |text: &str| -> String {
+        text.chars()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let mut names = vec![fold(name)];
+    names.extend(["get", "set", "is", "with"].iter().filter_map(|prefix| {
+        name.strip_prefix(prefix)
+            .filter(|rest| !rest.is_empty())
+            .map(fold)
+    }));
+    !data.fields.iter().any(|field| {
+        let field = fold(&field.name);
+        names.iter().any(|name| field.ends_with(name.as_str()))
     })
 }
 
@@ -1074,6 +1302,17 @@ fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: Clas
             let declared = data.superclass.iter().count() + data.interfaces.len();
             class_supertypes(db, c).len() == declared && !class_may_have_lombok_members(db, c)
         })
+}
+
+/// 类及其所有祖先的父类型是否都确定。Lombok 不加父类型，所以别的 Lombok 注解都不影响；
+/// `@SuperBuilder` 除外：它的构建器 `KidBuilder<?, ?>` 上连着调用两个继承来的方法之后，`build()` 的类型
+/// 会退回父类（返回的捕获变量只剩父类构建器的上界），拿它下结论会误报。
+#[salsa::tracked]
+fn supertypes_certain(db: &dyn base_db::Db, ws: base_db::Workspace, class: ClassId) -> bool {
+    hierarchy_resolved(db, ws, class)
+        && std::iter::once(class)
+            .chain(all_supers(db, class).iter().copied())
+            .all(|c| !class_or_outer_has_lombok_annotation(db, c, Some("SuperBuilder")))
 }
 
 /// class 文件里的非静态成员类：它的构造器在字节码里带着合成的外层实例形参（源码里看不到），
@@ -1965,7 +2204,7 @@ impl InferCtx<'_> {
                         // `Object o; o instanceof List<String>` 在运行时检查不了类型实参
                         None => {
                             if let Some(range) = it.ty().map(|t| t.syntax().text_range()) {
-                                self.check_instanceof_reifiable(range, &matched, tested);
+                                self.check_instanceof_reifiable(range, operand, &matched, tested);
                             }
                         }
                         _ => {}
@@ -2288,7 +2527,16 @@ impl InferCtx<'_> {
         {
             return Value::Ty(Ty::Unknown);
         }
-        if self.can_report_unqualified(false) {
+        if self.can_report_unqualified(false)
+            && !(is_qualifier(name_ref)
+                && scope.file.is_some_and(|file| {
+                    borrowed_simple_type(db, file, &name)
+                        .and_then(|class| {
+                            borrowed_member_type(db, file, class, &type_members(name_ref))
+                        })
+                        .is_some()
+                }))
+        {
             self.diagnostic(range, InferDiagnosticKind::UnresolvedName { name });
         }
         Value::Ty(Ty::Unknown)
@@ -2400,7 +2648,14 @@ impl InferCtx<'_> {
                     Value::Package(qualified)
                 } else {
                     // 包存在、里面却没有这个类或子包：`java.util.Objects` 在 JDK 6 上就是这样
-                    if !self.suppress_unresolved {
+                    let borrowed = || {
+                        let mut segments: Vec<Name> = qualified.split('/').map(Name::new).collect();
+                        segments.extend(type_members(name_ref));
+                        self.scope.file.is_some_and(|file| {
+                            borrowed_qualified_type(db, file, &segments).is_some()
+                        })
+                    };
+                    if !self.suppress_unresolved && !(is_qualifier(name_ref) && borrowed()) {
                         let name = format!("{}.{name}", package.replace('/', ".")).into();
                         self.diagnostic(range, InferDiagnosticKind::UnresolvedName { name });
                     }
@@ -2421,6 +2676,13 @@ impl InferCtx<'_> {
     /// 只有这样，"找不到成员"才是确定的。
     pub(super) fn hierarchy_is_reliable(&self, class: ClassId) -> bool {
         hierarchy_reliable(self.db, base_db::workspace(self.db), class)
+    }
+
+    /// 能不能赋值、转换只看父类型，不看成员齐不齐（见 [`supertypes_certain`]）。
+    /// `@ExtensionMethod` 的方法会盖掉同名的方法，类里调用的类型不一定对，照旧要求成员也齐。
+    pub(super) fn supertypes_are_certain(&self, class: ClassId) -> bool {
+        supertypes_certain(self.db, base_db::workspace(self.db), class)
+            && (!self.extension_methods || self.hierarchy_is_reliable(class))
     }
 
     /// 类型里出现的每个类（数组逐层看元素、类型实参）的继承关系都可靠。
@@ -2457,6 +2719,30 @@ impl InferCtx<'_> {
             Ty::TypeParam(param) => self.type_param_bounds_are_certain(*param),
             _ => false,
         }
+    }
+
+    /// 找不到名为 `name` 的方法时能否报错。比 [`Self::can_report_missing_member`] 宽松：带 Lombok
+    /// 注解的类，能确定没有生成这个方法时也报。
+    fn can_report_missing_method(&self, receiver: &Ty, name: &str) -> bool {
+        if self.can_report_missing_member(receiver) {
+            return true;
+        }
+        let Ty::Class(class, _) = receiver else {
+            return false;
+        };
+        let db = self.db;
+        if self.suppress_unresolved
+            || self.extension_methods
+            || receiver.contains_unknown()
+            || !self.hierarchy_is_resolved(*class)
+        {
+            return false;
+        }
+        let supers = all_supers(db, *class);
+        let mut classes = std::iter::once(*class).chain(supers.iter().copied());
+        classes.clone().all(|class| {
+            !class_may_have_lombok_members(db, class) || lombok_surely_lacks_method(db, class, name)
+        }) || classes.all(|class| lombok_adds_no_method_like(db, class, name))
     }
 
     /// `Type.name`、`value.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`]
@@ -2795,7 +3081,7 @@ impl InferCtx<'_> {
             self.infer_args_untargeted(&args);
             let can_report = match &receiver_ty {
                 Some(ty) if self.in_local_class_with_this(ty) => false,
-                Some(ty) => self.can_report_missing_member(ty),
+                Some(ty) => self.can_report_missing_method(ty, &name),
                 None => self.can_report_unqualified(true),
             };
             if can_report {
@@ -2993,7 +3279,7 @@ impl InferCtx<'_> {
         let mut parts: Vec<Ty> = Vec::new();
         if let Ty::TypeParam(param) = &call.sig.ret {
             if param.owner == GenericOwner::Class(call.method.class)
-                && self.hierarchy_is_reliable(call.method.class)
+                && self.supertypes_are_certain(call.method.class)
                 && matches!(
                     call.receiver_subst.get(*param),
                     Some(Ty::Wildcard(Wildcard::Super(_)))
@@ -3399,8 +3685,8 @@ impl InferCtx<'_> {
             || b.contains_unknown()
             || class_header(db, *a_class).is_none()
             || class_header(db, *b_class).is_none()
-            || !self.hierarchy_is_reliable(*a_class)
-            || !self.hierarchy_is_reliable(*b_class)
+            || !self.supertypes_are_certain(*a_class)
+            || !self.supertypes_are_certain(*b_class)
         {
             return false;
         }
@@ -3892,6 +4178,142 @@ impl InferCtx<'_> {
                 }
             }
         }
+        // When this call is inapplicable, a generic method invocation argument still gets
+        // one more try: it is a poly expression, javac infers it together with this call
+        // (JLS 18.5.1), and its own type arguments are not pinned by the standalone result.
+        // When the formal is one of this call's type parameters, the other type parameters
+        // are already pinned by other arguments, and the formal's declared bound substituted
+        // with those is a concrete type, the argument adapts its own type arguments to that
+        // bound (`FastList<Integer>` adapts to `Collection<Object>` as `FastList<Object>`)
+        // and the call is resolved again with the adapted arguments; the adaptation is
+        // adopted only when the re-resolution makes this call applicable, otherwise the
+        // first-pass report stands.
+        let mut repair: Option<Vec<Arg>> = None;
+        if let Some(call) = &resolved {
+            if !call.applicable && call.sig.n_type_params > 0 {
+                let mut refined = args.clone();
+                let mut changed = false;
+                for (idx, arg) in arg_exprs.iter().enumerate() {
+                    // Only adapt generic method invocations without written type arguments:
+                    // a call with explicit type arguments and a `new` expression have their
+                    // types fixed, adapting them to the bound would rewrite types javac
+                    // also accepts
+                    let ast::Expr::MethodCall(inner) = arg else {
+                        continue;
+                    };
+                    if inner.type_arg_list().is_some() || !is_retargetable(arg) {
+                        continue;
+                    }
+                    let formal = call.formal_param_ty(idx);
+                    let Ty::TypeParam(param) = &formal else {
+                        continue;
+                    };
+                    if param.owner != GenericOwner::Method(call.method)
+                        || call.inference.fixed.contains(param)
+                    {
+                        continue;
+                    }
+                    // The formal's declared bound is the adaptation target; back off when it
+                    // still mentions a type parameter of this call that nothing pins
+                    let bounds = type_param_bounds(db, *param);
+                    let [bound] = bounds.as_slice() else {
+                        continue;
+                    };
+                    let target = bound
+                        .subst(&call.receiver_subst)
+                        .subst(&call.inference.bindings);
+                    if target.contains_unknown()
+                        || target.mentions_params_of(GenericOwner::Method(call.method))
+                    {
+                        continue;
+                    }
+                    let Arg::Ty(first) = &args[idx] else {
+                        continue;
+                    };
+                    if first.contains_unknown() || is_subtype(db, self.platform, first, &target) {
+                        continue;
+                    }
+                    let Some(subst) = self.poly_call_adapt(arg, first, &target, 0) else {
+                        continue;
+                    };
+                    // The adapted argument type is its own return type substituted with the
+                    // re-aim: unsatisfied positions take the value the target requires, the
+                    // other positions keep their first-pass values (they are not in the
+                    // substitution). Back off when the result still has a type parameter
+                    // left (javac could not infer it either)
+                    let Some(Resolution::Method(method)) = inner
+                        .name_ref()
+                        .and_then(|name| self.result.resolution(name.syntax().text_range()))
+                    else {
+                        continue;
+                    };
+                    let method = *method;
+                    let sig = method_sig(db, method);
+                    let mut subst = subst;
+                    if let Ty::Class(ret_class, ret_args) = &sig.ret {
+                        if let Some(Ty::Class(_, first_args)) =
+                            crate::subtype::find_super(db, self.platform, first, *ret_class)
+                        {
+                            if ret_args.len() == first_args.len() {
+                                for (arg, first_arg) in ret_args.iter().zip(first_args.iter()) {
+                                    if let Ty::TypeParam(param) = arg {
+                                        if !subst.contains(*param) {
+                                            subst.insert(*param, (*first_arg).clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let refined_ty = sig.ret.subst(&subst);
+                    if refined_ty == *first
+                        || refined_ty.contains_unknown()
+                        || refined_ty.mentions_params_where(&|_| true)
+                    {
+                        continue;
+                    }
+                    refined[idx] = Arg::Ty(refined_ty);
+                    changed = true;
+                }
+                if changed {
+                    repair = Some(refined);
+                }
+            }
+        }
+        if let Some(refined) = repair {
+            if let Some(mut new_call) = resolve_call(
+                db,
+                self.platform,
+                &candidates,
+                &refined,
+                explicit_type_args,
+                extra_owners,
+            ) {
+                if new_call.applicable && new_call.ambiguous.is_none() {
+                    // The adapted return type must still be deliverable to the expected type
+                    // at the call site: when it cannot be, javac rejects the call too (other
+                    // arguments pin `T`, the expected type pins `R`, and `R extends
+                    // Collection<T>` has no solution) — keep the first-pass report
+                    let refined_ret = new_call.return_ty(db, self.platform, None);
+                    let expected_ok = expected.is_none_or(|exp| {
+                        exp.contains_unknown() || is_subtype(db, self.platform, &refined_ret, exp)
+                    });
+                    if expected_ok {
+                        // The adaptation is adopted: these arguments record their adapted types
+                        for (idx, arg) in arg_exprs.iter().enumerate() {
+                            let Arg::Ty(ty) = &refined[idx] else {
+                                continue;
+                            };
+                            if matches!(&args[idx], Arg::Ty(first) if first != ty) {
+                                self.record_arg_ty(arg, ty.clone());
+                            }
+                        }
+                        args = refined;
+                        resolved = Some(new_call);
+                    }
+                }
+            }
+        }
         // 候选完整、参数个数合得上的只有选中的这一个（选择不可能取决于 lambda 的形状）：
         // 实参 lambda 的函数式接口是确定的
         let lambda_shapes_certain = report_inapplicable.is_some()
@@ -4029,12 +4451,19 @@ impl InferCtx<'_> {
                 })
             })
             .collect();
+        // A guessed callee (nothing applied, or a declaration-order tie-break) stays
+        // recorded for navigation, but a diagnostic that needs a definite callee must
+        // not treat it as resolved
+        let resolution_certain = resolved
+            .as_ref()
+            .is_some_and(|call| call.applicable && call.ambiguous.is_none() && !call.tentative);
         self.result.calls.insert(
             arg_list.syntax().text_range(),
             CallInfo {
                 chosen: resolved.as_ref().map(|c| c.method),
                 candidates,
                 throws,
+                choice_certain: resolution_certain,
             },
         );
 
@@ -4157,7 +4586,16 @@ impl InferCtx<'_> {
                 }
                 ast::Expr::MethodRef(method_ref) => {
                     let target = method_ref_arg_target(&call, idx, lower_bounded);
+                    // The reference may pin this call's own inference variables from its
+                    // candidates (`new Flat<>(Blank::new)` pins the diamond's `X` from the
+                    // `Blank(String)` constructor); make the owners visible to the check
+                    let saved_owners = self.retarget_owners.take();
+                    self.retarget_owners = Some(vec![
+                        GenericOwner::Method(call.method),
+                        GenericOwner::Class(call.method.class),
+                    ]);
                     let mut produced = self.infer_method_ref(method_ref, Some(&target));
+                    self.retarget_owners = saved_owners;
                     if method_ref.is_constructor() {
                         produced =
                             self.parameterize_constructor_ref(&call, idx, produced, method_ref);
@@ -4599,32 +5037,56 @@ impl InferCtx<'_> {
                 // or the type parameter to re-aim sits in a nested position of the
                 // argument's own result). javac infers the poly argument together with the
                 // call (JLS 18.5.2): re-infer the whole argument against the formal, the
-                // same way the not-yet-typed branch below does. Only accept a clean
-                // result that differs from the first pass, so real errors stay reported
-                // and correct types are not rewritten for nothing.
+                // same way the not-yet-typed branch below does. Only a clean
+                // and complete result counts. It replaces the first one: merged as two lower
+                // bounds they can only leave `Object`.
                 let with_lambda = contains_lambda(arg);
                 if with_lambda && self.retarget_depth >= MAX_LAMBDA_RETARGET_DEPTH {
                     continue;
                 }
-                let target = call.finish_ty(db, self.platform, &call.param_ty(idx), None);
-                if target.is_unknown() {
-                    continue;
-                }
-                let n_diagnostics = self.result.diagnostics.len();
-                self.retarget_depth += u32::from(with_lambda);
-                let refined = self.infer_expr(arg, Some(&target));
-                self.retarget_depth -= u32::from(with_lambda);
-                let clean = self.result.diagnostics.len() == n_diagnostics;
-                self.result.diagnostics.truncate(n_diagnostics);
-                if clean
-                    && self.method_ref_receivers_still_fit(arg, &refined)
-                    && !refined.is_unknown()
-                    && !refined.contains_unknown()
-                    && refined != first
-                {
-                    call.refine_arg(db, self.platform, idx, &refined);
-                    arg_tys[idx] = Some(refined);
-                }
+                let mut fresh = call.clone();
+                fresh.forget_arg(idx);
+                let target = fresh.finish_ty(db, self.platform, &fresh.param_ty(idx), None);
+                let refined = if target.is_unknown() {
+                    None
+                } else {
+                    self.reinfer_arg(arg, &target).filter(|ty| *ty != first)
+                };
+                let fits = refined.clone().and_then(|refined| {
+                    let next = self.refined_call(&fresh, idx, &refined, expected)?;
+                    Some((next, refined))
+                });
+                let (next, refined) = if let Some(fits) = fits {
+                    fits
+                } else {
+                    // The second result misses the target type. The first one, the target type
+                    // itself or both results together can still fit it.
+                    let Some(expected) = expected else {
+                        continue;
+                    };
+                    if self
+                        .refined_call(&fresh, idx, &first, Some(expected))
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(wider) = self.reinfer_arg_wider(&fresh, idx, arg, expected) {
+                        wider
+                    } else {
+                        let Some(refined) = refined else {
+                            continue;
+                        };
+                        let next = self
+                            .refined_call(call, idx, &refined, Some(expected))
+                            .unwrap_or_else(|| {
+                                fresh.refine_arg(db, self.platform, idx, &refined);
+                                fresh
+                            });
+                        (next, refined)
+                    }
+                };
+                *call = next;
+                arg_tys[idx] = Some(refined);
                 continue;
             }
             let with_lambda = contains_lambda(arg);
@@ -4647,17 +5109,87 @@ impl InferCtx<'_> {
         }
     }
 
-    /// javac 15.13.1: the receiver of a method reference (the written type, or the receiver
-    /// expression's type) must be able to take the values the target function's first
-    /// parameter can take (for `? super X` the lowest value is `X`): `String::length` as
-    /// `Function<? super Integer, ..>` does not work, because `length` cannot be called on
-    /// an `Integer`. A method reference re-inferred against the target type must pass the
-    /// same check: the written receiver lets resolution always succeed, and looking only at
-    /// whether the result type matches would let through an argument javac rejects.
-    /// Uncertain parameter types (unknown, unbounded wildcards) do not block.
+    /// Infers `arg` again against `target`. Only a clean and complete result counts.
+    fn reinfer_arg(&mut self, arg: &ast::Expr, target: &Ty) -> Option<Ty> {
+        let with_lambda = u32::from(contains_lambda(arg));
+        let n_diagnostics = self.result.diagnostics.len();
+        self.retarget_depth += with_lambda;
+        let refined = self.infer_expr(arg, Some(target));
+        self.retarget_depth -= with_lambda;
+        let clean = self.result.diagnostics.len() == n_diagnostics;
+        self.result.diagnostics.truncate(n_diagnostics);
+        (clean
+            && self.method_ref_receivers_still_fit(arg, &refined)
+            && !refined.is_unknown()
+            && !refined.contains_unknown())
+        .then_some(refined)
+    }
+
+    /// `call` with the argument's type `refined`, unless the result misses the target type.
+    fn refined_call(
+        &self,
+        call: &Call,
+        idx: usize,
+        refined: &Ty,
+        expected: Option<&Ty>,
+    ) -> Option<Call> {
+        let mut next = call.clone();
+        next.refine_arg(self.db, self.platform, idx, refined);
+        expected
+            .is_none_or(|expected| {
+                let ret = next.clone().return_ty(self.db, self.platform, None);
+                crate::subtype::is_assignable(self.db, self.platform, &ret, expected)
+            })
+            .then_some(next)
+    }
+
+    /// The target type can want a wider element type than the stream has:
+    /// `Map<String, List<Item>> m = books.collect(groupingBy(Item::name))`. Infer the argument from
+    /// the target type first, then check that it takes the elements.
+    fn reinfer_arg_wider(
+        &mut self,
+        fresh: &Call,
+        idx: usize,
+        arg: &ast::Expr,
+        expected: &Ty,
+    ) -> Option<(Call, Ty)> {
+        let mut targeted = self.with_target_bindings(fresh, Some(expected));
+        let formal = targeted.finish_ty(self.db, self.platform, &targeted.param_ty(idx), None);
+        let Ty::Class(class, args) = &formal else {
+            return None;
+        };
+        let open = args.iter().map(|arg| match arg {
+            Ty::Wildcard(Wildcard::Super(_)) => Ty::Unknown,
+            Ty::Wildcard(Wildcard::Extends(bound)) => (**bound).clone(),
+            other => other.clone(),
+        });
+        let refined = self.reinfer_arg(arg, &Ty::Class(*class, open.collect()))?;
+        if !crate::subtype::is_assignable(self.db, self.platform, &refined, &formal) {
+            return None;
+        }
+        let next = self.refined_call(fresh, idx, &refined, Some(expected))?;
+        Some((next, refined))
+    }
+
+    /// javac 15.13.1: the type written in `Type::instanceMethod` must be able to take the
+    /// values the target function's first parameter can take (for `? super X` the lowest value
+    /// is `X`): `String::length` as `Function<? super Integer, ..>` does not work, because
+    /// `length` cannot be called on an `Integer`. A method reference re-inferred against the
+    /// target type must pass the same check: the written receiver lets resolution always
+    /// succeed, and looking only at whether the result type matches would let through an
+    /// argument javac rejects. `Foo::new` needs a constructor that takes those values. Uncertain
+    /// parameter types (unknown, unbounded wildcards) do not block.
     fn method_ref_receivers_still_fit(&mut self, arg: &ast::Expr, refined: &Ty) -> bool {
         let db = self.db;
         for method_ref in arg.syntax().descendants().filter_map(ast::MethodRef::cast) {
+            // Static methods do not take their receiver from the first parameter
+            let resolved = method_ref
+                .name_ref()
+                .and_then(|name| self.result.resolution(name.syntax().text_range()));
+            if matches!(resolved, Some(Resolution::Method(m)) if method_flags(self, *m).is_static())
+            {
+                continue;
+            }
             let receiver_ty = if let Some(t) = method_ref.receiver_type() {
                 self.lower_ty(&t)
             } else if let Some(e) = method_ref.receiver_expr() {
@@ -4667,16 +5199,22 @@ impl InferCtx<'_> {
                 let value = self.infer_value(&e, None);
                 self.result.diagnostics.truncate(n_diagnostics);
                 match value {
-                    Value::Ty(ty) => ty,
                     Value::Type(class) => Ty::class(class),
-                    Value::Package(_) => continue,
+                    Value::Ty(_) | Value::Package(_) => continue,
                 }
             } else {
                 continue;
             };
-            let Some((fn_params, _)) = self.method_ref_target_formals(&method_ref, refined) else {
+            let Some((fn_params, _)) = self.method_ref_target_formals(&method_ref, arg, refined)
+            else {
                 continue;
             };
+            if method_ref.is_constructor() {
+                if !self.constructor_ref_takes(&receiver_ty, &fn_params) {
+                    return false;
+                }
+                continue;
+            }
             let Some(first) = fn_params.first() else {
                 continue;
             };
@@ -4690,6 +5228,29 @@ impl InferCtx<'_> {
         true
     }
 
+    /// Whether `Foo::new` has a constructor for the values of `fn_params`. Uncertain parameter types
+    /// and constructors whose parameters are still to be inferred count as yes.
+    fn constructor_ref_takes(&self, receiver: &Ty, fn_params: &[Ty]) -> bool {
+        let Ty::Class(class, _) = receiver else {
+            return true;
+        };
+        let Some(values) = fn_params
+            .iter()
+            .map(|param| receiver_value_type(param).filter(|ty| !ty.contains_unknown()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return true;
+        };
+        let generic = constructors(self.db, *class, &Subst::empty())
+            .iter()
+            .flat_map(|constructor| constructor.param_tys(self.db, self.platform))
+            .any(|formal| crate::method_resolution::mentions_type_param(&formal));
+        generic
+            || !self
+                .constructor_ref_target(receiver, *class, Some(&values), &[], false)
+                .1
+    }
+
     /// The formal of the call a method reference belongs to, substituted with the type
     /// parameters' values under the re-inference: walk up from the method reference to its
     /// owning method call, align the call's return type with the re-inferred `refined` to
@@ -4699,6 +5260,7 @@ impl InferCtx<'_> {
     fn method_ref_target_formals(
         &self,
         method_ref: &ast::MethodRef,
+        arg: &ast::Expr,
         refined: &Ty,
     ) -> Option<(Vec<Ty>, Ty)> {
         let db = self.db;
@@ -4732,7 +5294,13 @@ impl InferCtx<'_> {
         // `Collector<Integer, ?, Map<Integer, List<Integer>>>` gives `T = Integer`,
         // `K = Integer`)
         let mut probe = Inference::new(vec![GenericOwner::Method(method)]);
-        probe.unify(db, self.platform, &sig.ret, refined);
+        // A call nested in the re-inferred one has its own type:
+        // `Map.copyOf(items.collect(groupingBy(Item::name)))`
+        let ty = match self.result.expr_types.get(&call_expr.syntax().text_range()) {
+            Some(own) if call_expr.syntax() != arg.syntax() => own,
+            _ => refined,
+        };
+        probe.unify(db, self.platform, &sig.ret, ty);
         let formal = formal_param.subst(&probe.bindings);
         self.functional_sig(&formal)
     }
@@ -4876,45 +5444,55 @@ impl InferCtx<'_> {
         Some(target)
     }
 
-    /// 泛型方法调用 `expr`（类型 `ty`）能否按目标类型 `target` 调整类型实参：`ty` 投影到
-    /// `target` 的类上之后，每一位不满足的类型实参在返回类型里都是这个方法自己的类型参数 `T`，
-    /// `T` 声明的上界接受目标那一位，以每个 `T`（或可变参数 `T...`）为形参的实参也都能传给
-    /// 目标那一位（装箱之后是子类型，或者本身又是能这样调整的泛型调用）。拿不准时返回 `false`。
-    fn poly_call_adapts(&self, expr: &ast::Expr, ty: &Ty, target: &Ty, depth: u32) -> bool {
+    /// Whether the generic method invocation `expr` (typed `ty`) can adapt its type arguments
+    /// to the target type `target`: after projecting `ty` onto `target`'s class, every
+    /// unsatisfied type argument is, in the return type, one of the method's own type
+    /// parameters `T`, the declared bounds of `T` accept the target's value at that
+    /// position, and every argument whose declared parameter is `T` (or varargs `T...`)
+    /// can also be passed to that value (boxed it is a subtype, or it is itself a generic
+    /// invocation that adapts the same way). When it can adapt, returns the substitution
+    /// `T → the target's value at that position` (only the unsatisfied positions are
+    /// recorded); `None` when it cannot.
+    fn poly_call_adapt(&self, expr: &ast::Expr, ty: &Ty, target: &Ty, depth: u32) -> Option<Subst> {
         let db = self.db;
         if is_subtype(db, self.platform, &ty.boxed(db, self.platform), target) {
-            return true;
+            return Some(Subst::empty());
         }
         if depth >= MAX_POLY_ADAPT_DEPTH {
-            return false;
+            return None;
         }
         let ast::Expr::MethodCall(call) = expr else {
-            return false;
+            return None;
         };
+        // JLS 15.12: with written type arguments (`List.<Book>of(b)`) it is not a poly expression
+        if call.type_arg_list().is_some() {
+            return None;
+        }
         let (Some(name), Some(args)) = (call.name_ref(), call.arg_list()) else {
-            return false;
+            return None;
         };
         let Some(Resolution::Method(method)) = self.result.resolution(name.syntax().text_range())
         else {
-            return false;
+            return None;
         };
         let method = *method;
         let sig = method_sig(db, method);
         let owner = GenericOwner::Method(method);
         let Ty::Class(target_class, target_args) = target else {
-            return false;
+            return None;
         };
         let (Some(Ty::Class(_, actual)), Some(Ty::Class(_, formal))) = (
             crate::subtype::find_super(db, self.platform, ty, *target_class),
             crate::subtype::find_super(db, self.platform, &sig.ret, *target_class),
         ) else {
-            return false;
+            return None;
         };
         if actual.len() != target_args.len() || formal.len() != target_args.len() {
-            return false;
+            return None;
         }
         let args: Vec<ast::Expr> = args.args().collect();
         let n_params = sig.params.len();
+        let mut subst = Subst::empty();
         for ((actual, formal), wanted) in actual.iter().zip(formal.iter()).zip(target_args.iter()) {
             let wanted = match wanted {
                 Ty::Wildcard(Wildcard::Extends(bound)) => {
@@ -4929,10 +5507,10 @@ impl InferCtx<'_> {
                 exact => exact,
             };
             let Ty::TypeParam(param) = formal else {
-                return false;
+                return None;
             };
             if param.owner != owner || wanted.contains_unknown() {
-                return false;
+                return None;
             }
             let param = *param;
             let within_bounds = type_param_bounds(db, param).iter().all(|bound| {
@@ -4940,34 +5518,42 @@ impl InferCtx<'_> {
                     && is_subtype(db, self.platform, wanted, bound)
             });
             if !within_bounds {
-                return false;
+                return None;
             }
             for (idx, arg) in args.iter().enumerate() {
-                let Some(arg_ty) = self.result.type_of(arg.syntax().text_range()) else {
-                    return false;
-                };
+                let arg_ty = self.result.type_of(arg.syntax().text_range())?;
                 let declared =
                     if sig.varargs && idx + 1 >= n_params && !matches!(arg_ty, Ty::Array(_)) {
-                        match sig.params.last() {
-                            Some(Ty::Array(element)) => (**element).clone(),
-                            _ => return false,
-                        }
+                        let Some(Ty::Array(element)) = sig.params.last() else {
+                            return None;
+                        };
+                        (**element).clone()
                     } else {
-                        match sig.params.get(idx) {
-                            Some(declared) => declared.clone(),
-                            None => return false,
-                        }
+                        sig.params.get(idx)?.clone()
                     };
                 if declared == Ty::TypeParam(param) {
-                    if !self.poly_call_adapts(arg, arg_ty, wanted, depth + 1) {
-                        return false;
-                    }
+                    self.poly_call_adapt(arg, arg_ty, wanted, depth + 1)?;
                 } else if declared.mentions_params_where(&|p| p == param) {
-                    return false;
+                    return None;
                 }
             }
+            // When the same type parameter is unsatisfied at several positions, the values
+            // the target requires must agree
+            if let Some(existing) = subst.get(param) {
+                if existing != wanted {
+                    return None;
+                }
+            } else {
+                subst.insert(param, wanted.clone());
+            }
         }
-        true
+        Some(subst)
+    }
+
+    /// Whether the generic method invocation `expr` (typed `ty`) can adapt its type
+    /// arguments to the target type `target` (see [`Self::poly_call_adapt`]).
+    fn poly_call_adapts(&self, expr: &ast::Expr, ty: &Ty, target: &Ty, depth: u32) -> bool {
+        self.poly_call_adapt(expr, ty, target, depth).is_some()
     }
 
     /// 在推断 lambda / 方法引用之前，先确定它们的函数类型的形参里还没推出来的类型参数。
@@ -5518,7 +6104,10 @@ impl InferCtx<'_> {
             // 泛型调用的结果（`List.of(x)`）在实参位置还会按形参调整类型实参，只有调整也救不
             // 回来时才算传不进
             let certain = self.type_is_certain(&arg_exprs[idx]);
-            let poly = !certain && self.call_result_is_certain(&arg_exprs[idx]);
+            // 下游收集器这类嵌套的泛型调用能不能调整判断不全，碰到 Lombok 类时不下结论
+            let poly = !certain
+                && self.ty_hierarchy_reliable(arg)
+                && self.call_result_is_certain(&arg_exprs[idx]);
             let generic = !self.suppress_unresolved
                 && !self.inference_overlaps_scope(&[owner])
                 && self.candidate_subst_certain(call_receiver, candidate.id)
@@ -5550,7 +6139,7 @@ impl InferCtx<'_> {
             }
             let param = match param {
                 Ty::Primitive(_) => param.clone(),
-                Ty::Class(class, _) if self.hierarchy_is_reliable(*class) => Ty::class(*class),
+                Ty::Class(class, _) if self.supertypes_are_certain(*class) => Ty::class(*class),
                 _ => return false,
             };
             !crate::subtype::is_assignable(db, self.platform, &arg, &param)
@@ -5670,7 +6259,7 @@ impl InferCtx<'_> {
                         && !crate::subtype::involves_raw(db, arg)
                         && arg
                             .as_class()
-                            .is_none_or(|class| self.hierarchy_is_reliable(class))
+                            .is_none_or(|class| self.supertypes_are_certain(class))
                 }
                 _ => false,
             };
@@ -5799,7 +6388,7 @@ impl InferCtx<'_> {
                 if !ty.contains_unknown()
                     && class.binary_name(self.db) != "java/lang/Object"
                     && self.has_target_free_type(expr)
-                    && self.hierarchy_is_reliable(*class) =>
+                    && self.supertypes_are_certain(*class) =>
             {
                 Some(Ty::class(*class))
             }
@@ -5878,7 +6467,7 @@ impl InferCtx<'_> {
             return false;
         };
         !ty.contains_unknown()
-            && self.hierarchy_is_reliable(*class)
+            && self.supertypes_are_certain(*class)
             && expr.is_some_and(|e| self.type_is_certain(&e))
     }
 
@@ -6375,7 +6964,7 @@ impl InferCtx<'_> {
     fn capture_upper_is_certain(&self, upper: &Ty) -> bool {
         match upper {
             Ty::Class(class, args) => {
-                self.hierarchy_is_reliable(*class)
+                self.supertypes_are_certain(*class)
                     && args.iter().all(|arg| self.capture_upper_is_certain(arg))
             }
             Ty::Intersection(parts) => parts.iter().all(|part| self.capture_upper_is_certain(part)),
@@ -6656,7 +7245,7 @@ impl InferCtx<'_> {
             Ty::Class(class, _)
                 if !ty.contains_unknown()
                     && !mentions_type_param(ty)
-                    && self.hierarchy_is_reliable(*class) =>
+                    && self.supertypes_are_certain(*class) =>
             {
                 Some(*class)
             }
@@ -6717,7 +7306,8 @@ impl InferCtx<'_> {
         visited: &mut FxHashSet<ClassId>,
     ) -> bool {
         let db = self.db;
-        if depth > 8 || !self.hierarchy_is_reliable(iface) || !self.hierarchy_is_reliable(target) {
+        if depth > 8 || !self.supertypes_are_certain(iface) || !self.supertypes_are_certain(target)
+        {
             return false;
         }
         // 不是 sealed 或者允许的子类型解析不全：后代无法穷举
@@ -6729,7 +7319,7 @@ impl InferCtx<'_> {
             if !visited.insert(sub) {
                 continue;
             }
-            if !self.hierarchy_is_reliable(sub) {
+            if !self.supertypes_are_certain(sub) {
                 return false;
             }
             let Some(data) = class_header(db, sub) else {
@@ -6831,7 +7421,7 @@ impl InferCtx<'_> {
             },
             // 数组的类层次只有 Object、Cloneable、Serializable，别的类/接口都不可能是数组
             (Ty::Array(_), Ty::Class(class, _)) | (Ty::Class(class, _), Ty::Array(_)) => {
-                if !self.hierarchy_is_reliable(*class) {
+                if !self.supertypes_are_certain(*class) {
                     return false;
                 }
                 !matches!(
@@ -6843,7 +7433,7 @@ impl InferCtx<'_> {
                 let (Ty::Class(a, _), Ty::Class(b, _)) = (from, to) else {
                     return false;
                 };
-                if !self.hierarchy_is_reliable(*a) || !self.hierarchy_is_reliable(*b) {
+                if !self.supertypes_are_certain(*a) || !self.supertypes_are_certain(*b) {
                     return false;
                 }
                 let (raw_a, raw_b) = (Ty::class(*a), Ty::class(*b));
@@ -6954,8 +7544,10 @@ impl InferCtx<'_> {
     fn check_pattern_castable(&mut self, operand: &ast::Expr, from: &Ty, to: &Ty) {
         if !self.cast_check_applies(operand)
             || self.cast_is_impossible(from, to)
-            || self.reliable_class(from).is_none()
-            || self.reliable_class(to).is_none()
+            || [from, to].into_iter().any(|ty| {
+                self.reliable_class(ty)
+                    .is_none_or(|class| !self.hierarchy_is_reliable(class))
+            })
         {
             return;
         }
@@ -6994,11 +7586,27 @@ impl InferCtx<'_> {
     /// 没有类型模式的 `instanceof`：测试类型必须可具体化（JLS §4.7、§15.20.2）。参数化
     /// 类型只有在类型实参全是不带界的通配符（原始类型没有实参）时才可具体化；选择子的静态
     /// 类型已经是测试类型的子类型时（Java 16 起）总是成立，不需要运行时检查类型实参。
-    fn check_instanceof_reifiable(&mut self, range: TextRange, from: &Ty, tested: &Ty) {
+    fn check_instanceof_reifiable(
+        &mut self,
+        range: TextRange,
+        operand: &ast::Expr,
+        from: &Ty,
+        tested: &Ty,
+    ) {
+        // 转换不可能时由 `check_castable` 报，但它不看类型可能依赖目标类型的操作数。
+        // 普通的类这时不下结论，Lombok 类在这里报
+        let is_plain = |mut ty: &Ty| {
+            while let Ty::Array(element) = ty {
+                ty = element;
+            }
+            ty.as_class()
+                .is_none_or(|class| self.hierarchy_is_reliable(class))
+        };
         if self.suppress_unresolved
             || self.is_reifiable(tested)
             || is_subtype(self.db, self.platform, from, tested)
             || self.cast_is_impossible(from, tested)
+                && (self.cast_check_applies(operand) || is_plain(from) && is_plain(tested))
             || !self.cast_needs_unchecked(from, tested)
         {
             return;
@@ -7605,7 +8213,7 @@ impl InferCtx<'_> {
         let mut segments = Vec::new();
         is_type
             && path(&receiver_expr, &mut segments).is_some()
-            && matches!((receiver, self.lower_ref(&hir_def::TypeRef::Path(segments))),
+            && matches!((receiver, self.lower_ref(&hir_def::TypeRef::Path(segments), receiver_expr.syntax())),
                 (Ty::Class(class, _), Ty::Class(looked_up, _)) if *class == looked_up)
     }
 
@@ -7957,6 +8565,62 @@ impl InferCtx<'_> {
         })
     }
 
+    /// `Foo::new` 按函数类型的形参选中的构造器，以及是否确定没有构造器适用。
+    fn constructor_ref_target(
+        &self,
+        receiver: &Ty,
+        class: ClassId,
+        fn_params: Option<&[Ty]>,
+        explicit_type_args: &[Ty],
+        approximate_target: bool,
+    ) -> (Option<MethodId>, bool) {
+        let db = self.db;
+        // `Foo<String>::new` 代换写出的类型实参，原始的 `Foo::new` 留给推断
+        let subst = if receiver.type_args().is_empty() {
+            Subst::empty()
+        } else {
+            Subst::for_receiver(db, self.platform, receiver)
+        };
+        let candidates = constructors(db, class, &subst);
+        // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
+        // 包外的 protected 构造器在匿名类里 javac 也会选，说不准
+        let from_classes = self.access_sites();
+        let access = |candidate: &MethodCandidate| {
+            let flags = method_flags(self, candidate.id);
+            let accessible = from_classes.iter().any(|from| {
+                crate::members::is_constructor_accessible(
+                    db,
+                    flags,
+                    candidate.id.class,
+                    *from,
+                    false,
+                )
+            });
+            (accessible || flags.visibility() != hir_def::Visibility::Protected)
+                .then_some(accessible)
+        };
+        let choice = method_ref_target(
+            db,
+            self.platform,
+            &candidates,
+            fn_params,
+            &|_| false,
+            None,
+            VariableArity {
+                explicit_type_args,
+                diamond_class: receiver.type_args().is_empty().then_some(class),
+                target_owners: self.retarget_owners.as_deref(),
+                approximate_target,
+                uncertain_members: false,
+                access: &access,
+            },
+        );
+        (
+            choice.chosen.map(|chosen| chosen.id),
+            choice.inapplicable && choice.ambiguous.is_none(),
+        )
+    }
+
     /// 解析方法引用，返回被引用方法的返回类型（构造器引用返回被构造的类型）。
     fn infer_method_ref(&mut self, method_ref: &ast::MethodRef, target: Option<&Ty>) -> Ty {
         let db = self.db;
@@ -8030,7 +8694,7 @@ impl InferCtx<'_> {
                 return receiver;
             }
             // `Foo::new`：按函数类型的形参选构造器，记在整个方法引用上（跳转、悬停用）
-            if let Ty::Class(class, args) = &receiver {
+            if let Ty::Class(class, _) = &receiver {
                 // 抽象类 / 接口不能实例化
                 let abstract_class = class_header(db, *class).is_some_and(|data| {
                     data.flags.contains(Modifiers::ABSTRACT) || data.is_interface()
@@ -8078,52 +8742,20 @@ impl InferCtx<'_> {
                         return receiver;
                     }
                 }
-                // `Foo<String>::new` 代换写出的类型实参，原始的 `Foo::new` 留给推断
-                let subst = if args.is_empty() {
-                    Subst::empty()
-                } else {
-                    Subst::for_receiver(db, self.platform, &receiver)
-                };
-                let candidates = constructors(db, *class, &subst);
-                // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
-                // 包外的 protected 构造器在匿名类里 javac 也会选，说不准
-                let from_classes = self.access_sites();
-                let access = |candidate: &MethodCandidate| {
-                    let flags = method_flags(self, candidate.id);
-                    let accessible = from_classes.iter().any(|from| {
-                        crate::members::is_constructor_accessible(
-                            db,
-                            flags,
-                            candidate.id.class,
-                            *from,
-                            false,
-                        )
-                    });
-                    (accessible || flags.visibility() != hir_def::Visibility::Protected)
-                        .then_some(accessible)
-                };
-                let choice = method_ref_target(
-                    db,
-                    self.platform,
-                    &candidates,
+                let (chosen, inapplicable) = self.constructor_ref_target(
+                    &receiver,
+                    *class,
                     fn_params.as_deref(),
-                    &|_| false,
-                    None,
-                    VariableArity {
-                        explicit_type_args: &explicit_type_args,
-                        diamond_class: args.is_empty().then_some(*class),
-                        approximate_target,
-                        uncertain_members: false,
-                        access: &access,
-                    },
+                    &explicit_type_args,
+                    approximate_target,
                 );
-                if let Some(chosen) = choice.chosen {
+                if let Some(chosen) = chosen {
                     self.result
                         .resolutions
-                        .insert(range, Resolution::Method(chosen.id));
+                        .insert(range, Resolution::Method(chosen));
                 }
                 if target_certain {
-                    if choice.inapplicable && choice.ambiguous.is_none() {
+                    if inapplicable {
                         self.diagnostic(
                             range,
                             InferDiagnosticKind::InvalidMethodRef {
@@ -8186,7 +8818,7 @@ impl InferCtx<'_> {
                             .receiver_expr()
                             .is_some_and(|e| self.type_is_certain(&e) && !is_anonymous_new(&e)))
                 && !self.in_local_class_with_this(&receiver)
-                && self.can_report_missing_member(&receiver)
+                && self.can_report_missing_method(&receiver, &name_ref.text())
                 && !self.result.diagnostics.iter().any(|d| d.range == range)
             {
                 self.diagnostic(
@@ -8289,6 +8921,7 @@ impl InferCtx<'_> {
             VariableArity {
                 explicit_type_args: &explicit_type_args,
                 diamond_class: None,
+                target_owners: self.retarget_owners.as_deref(),
                 approximate_target,
                 uncertain_members,
                 access: &|_| Some(true),
@@ -8823,6 +9456,44 @@ impl InferCtx<'_> {
             lub(db, self.platform, &[a.clone(), b.clone()])
         }
     }
+}
+
+/// 名字是 `X.y`、`X.m()`、`X::m`、`X.class` 里点号前面的那部分：只有在这里它才可以是类型名。
+fn is_qualifier(name_ref: &ast::NameRef) -> bool {
+    let Some(expr) = name_ref.syntax().parent() else {
+        return false;
+    };
+    let Some(parent) = expr.parent() else {
+        return false;
+    };
+    let receiver = match ast::Expr::cast(parent) {
+        Some(ast::Expr::FieldAccess(it)) => it.receiver(),
+        Some(ast::Expr::MethodCall(it)) => it.receiver(),
+        Some(ast::Expr::MethodRef(it)) => it.receiver_expr(),
+        Some(ast::Expr::ClassLiteral(it)) => it.expr(),
+        _ => None,
+    };
+    receiver.is_some_and(|receiver| *receiver.syntax() == expr)
+}
+
+/// `X.A.B.class`、`X.A.B::new`、`X.A.B.this`、`X.A.B.super` 里 `X` 后面的 `A`、`B`：它们只能是成员类型。其他写法返回空。
+fn type_members(name_ref: &ast::NameRef) -> Vec<Name> {
+    let mut members = Vec::new();
+    let mut node = name_ref.syntax().parent();
+    while let Some(parent) = node.and_then(|node| node.parent()) {
+        match ast::Expr::cast(parent.clone()) {
+            Some(ast::Expr::FieldAccess(it)) => {
+                members.extend(it.name_ref().map(|name| name.text()));
+            }
+            Some(ast::Expr::ClassLiteral(_) | ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_)) => {
+                return members
+            }
+            Some(ast::Expr::MethodRef(it)) if it.is_constructor() => return members,
+            _ => break,
+        }
+        node = Some(parent);
+    }
+    Vec::new()
 }
 
 /// `B.this` 的限定符的简单名（javac 的 "not an enclosing class: In" 用最后一段）。

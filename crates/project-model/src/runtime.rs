@@ -241,11 +241,13 @@ pub(crate) mod tests {
             name: root.file_name().unwrap().to_string_lossy().into_owned(),
             root: root.to_path_buf(),
             source_roots: Vec::new(),
+            compilations: Default::default(),
             language_level: None,
             api_release: None,
             test_language_level: None,
             preview: false,
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
             dependencies: dependencies
                 .into_iter()

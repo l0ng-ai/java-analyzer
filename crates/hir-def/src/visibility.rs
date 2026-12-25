@@ -24,8 +24,8 @@ use base_db::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    class_in_origin, has_copies, lookup_class, package_classes, package_exists, source_class_index,
-    ClassId, ClassOrigin, Platform,
+    class_header, class_in_origin, file_scope, has_copies, lookup_class, package_classes,
+    package_exists, source_class_index, ClassId, ClassOrigin, Name, Platform, Visibility,
 };
 
 /// 定长位集，下标是模块号或类路径容器号。
@@ -76,6 +76,8 @@ struct Sight {
     module_ranks: FxHashMap<(u32, bool), u32>,
     /// 依赖库的类路径容器 → 它在依赖列表里的位置
     container_ranks: FxHashMap<u32, u32>,
+    /// [`base_db::ModuleData::replaced_jars`] 的类路径容器，按依赖列表的顺序
+    replaced: Vec<u32>,
 }
 
 /// 同名类各副本的先后：本模块的测试代码、本模块的主代码、JDK、依赖（按列表顺序）、散落文件、
@@ -165,7 +167,26 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                 containers: shared.clone(),
                 module_ranks: FxHashMap::default(),
                 container_ranks: FxHashMap::default(),
+                replaced: Vec::new(),
             };
+            let library_containers = |id: base_db::LibraryId| {
+                let jar = project.libraries.get(id.0 as usize).map(|lib| &lib.jar);
+                jar.and_then(|jar| jar_containers.get(jar.as_path()))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|container| all_containers.contains(*container))
+            };
+            for dep in &module.replaced_jars {
+                if !test && matches!(dep.scope, Scope::Test | Scope::Runtime) {
+                    continue;
+                }
+                if let DependencyTarget::Library(id) = dep.target {
+                    sight
+                        .replaced
+                        .extend(library_containers(id).map(|c| c as u32));
+                }
+            }
             sight.main.insert(idx);
             if test {
                 sight.tests.insert(idx);
@@ -186,13 +207,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                         sight.module_ranks.entry((id.0, true)).or_insert(pos);
                     }
                     DependencyTarget::Library(id) => {
-                        let jar = project.libraries.get(id.0 as usize).map(|lib| &lib.jar);
-                        for &container in jar
-                            .and_then(|jar| jar_containers.get(jar.as_path()))
-                            .into_iter()
-                            .flatten()
-                            .filter(|container| all_containers.contains(**container))
-                        {
+                        for container in library_containers(id) {
                             sight.containers.insert(container);
                             sight.container_ranks.entry(container as u32).or_insert(pos);
                         }
@@ -356,6 +371,180 @@ pub fn lookup_class_from(
         .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
         .min_by_key(|(rank, _)| *rank)?;
     class_in_origin(db, binary_name, best)
+}
+
+/// 二进制名为 `binary_name` 的顶层类和 `from` 一起编译，或者由它依赖的模块编译（见
+/// [`base_db::Compilation`]），却归一个 `from` 看不到的模块：返回归属模块的那一份。`from` 已经看得到
+/// 同名的类、同一处有不止一份、或者 `from` 不由 main / test 编译时返回 `None`。
+///
+/// 编译时名字存在，但那一份是按归属模块的依赖解析的，不能拿来推断类型，只能用来不报"不存在"。
+pub fn borrowed_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> Option<ClassId> {
+    if !borrows_sources(db, workspace(db)) {
+        return None;
+    }
+    let index = source_class_index(db, Platform::of_file(db, from));
+    let declared: Vec<SourceFile> = index.declarations(binary_name).map(|(f, _)| f).collect();
+    if declared.is_empty() {
+        return None;
+    }
+    let (module, test) = file_place(db, from)?;
+    let modules = &workspace(db).project(db).modules;
+    let data = modules.get(module.0 as usize)?;
+    let compiled = |compilation: &base_db::Compilation, file: SourceFile| {
+        let name = format!("{}.java", file.name(db));
+        let mut dirs = compilation.sources.iter();
+        dirs.any(|dir| dir.compiles(file.dir(db), &name))
+    };
+    if !compiled(&data.compilations[test as usize], from) {
+        return None;
+    }
+    // 和 javac 一样：先看一起编译的源码，再看类路径上第一个有它的地方
+    let own = data.compilations[..=test as usize].iter().rev();
+    let mut places = own.chain(
+        dependencies(data, test).filter_map(|target| dependency_compilation(modules, target)),
+    );
+    let file = places.find_map(|compilation| {
+        let mut here = declared.iter().filter(|file| compiled(compilation, **file));
+        let first = here.next()?;
+        Some(here.next().is_none().then_some(*first))
+    })??;
+    let class = crate::class_in_file(db, file, binary_name);
+    // `A$B` 是 `A.B` 的二进制名，源码里不能这样写
+    let top_level =
+        crate::signatures::class_header(db, class)?.name == *binary_name.rsplit('/').next()?;
+    // 最后才查：要读 jar 和文件系统
+    (top_level && !is_named_module(db, module) && !sees_class(db, from, binary_name))
+        .then_some(class)
+}
+
+/// 编译 `from` 时，除了 [`borrowed_class`] 以外有没有二进制名为 `binary_name` 的类。比
+/// [`lookup_class_from`] 多看索引里没有的地方：类路径上的目录、[`classfile::unlisted_classes`]。
+pub(crate) fn sees_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> bool {
+    if lookup_class_from(db, Some(from), binary_name).is_some() {
+        return true;
+    }
+    let Some((module, test)) = file_place(db, from) else {
+        return false;
+    };
+    let ws = workspace(db);
+    let modules = &ws.project(db).modules;
+    let Some(data) = modules.get(module.0 as usize) else {
+        return false;
+    };
+    let entry = format!("{binary_name}.class");
+    let in_dirs = |dirs: &[std::path::PathBuf]| dirs.iter().any(|dir| dir.join(&entry).is_file());
+    in_dirs(&data.compilations[test as usize].class_dirs)
+        || dependencies(data, test).any(|target| {
+            let DependencyTarget::Library(library) = target else {
+                return false;
+            };
+            let (classes, dirs) = &*unlisted_library_classes(db, ws, library.0);
+            classes.contains(binary_name) || in_dirs(dirs)
+        })
+}
+
+/// 有没有模块编译别的模块的目录。大多数工程没有，不必为解析不了的名字再找一遍。
+#[salsa::tracked]
+pub fn borrows_sources(db: &dyn Db, ws: Workspace) -> bool {
+    let modules = &ws.project(db).modules;
+    let mut roots: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    let mut compiled: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    for (idx, module) in modules.iter().enumerate() {
+        for root in &module.source_roots {
+            roots.entry(&root.path).or_default().push(idx);
+        }
+        for dir in module.compilations.iter().flat_map(|c| &c.sources) {
+            compiled.entry(&dir.path).or_default().push(idx);
+        }
+    }
+    let shared = |a: &FxHashMap<&Path, Vec<usize>>, b: &FxHashMap<&Path, Vec<usize>>| {
+        a.iter().any(|(path, users)| {
+            path.ancestors().filter_map(|dir| b.get(dir)).any(|others| {
+                others
+                    .iter()
+                    .any(|other| users.iter().any(|user| user != other))
+            })
+        })
+    };
+    shared(&compiled, &roots) || shared(&roots, &compiled)
+}
+
+type UnlistedClasses = (FxHashSet<String>, Vec<std::path::PathBuf>);
+
+#[salsa::tracked]
+fn unlisted_library_classes(db: &dyn Db, ws: Workspace, library: u32) -> Arc<UnlistedClasses> {
+    let libraries = &ws.project(db).libraries;
+    let library = libraries.get(library as usize);
+    Arc::new(library.map_or_else(Default::default, |library| {
+        classfile::unlisted_classes(&library.jar)
+    }))
+}
+
+/// 模块的主代码（`test`：测试代码）编译时类路径上的依赖，按顺序。
+fn dependencies(
+    module: &base_db::ModuleData,
+    test: bool,
+) -> impl Iterator<Item = DependencyTarget> + '_ {
+    let deps = module.dependencies.iter();
+    deps.filter(move |dep| test || !matches!(dep.scope, Scope::Test | Scope::Runtime))
+        .map(|dep| dep.target)
+}
+
+fn dependency_compilation(
+    modules: &[base_db::ModuleData],
+    target: DependencyTarget,
+) -> Option<&base_db::Compilation> {
+    let (module, set) = match target {
+        DependencyTarget::Module(module) => (module, 0),
+        DependencyTarget::ModuleTests(module) => (module, 1),
+        DependencyTarget::Library(_) => return None,
+    };
+    Some(&modules.get(module.0 as usize)?.compilations[set])
+}
+
+/// 模块里有 `module-info.java`：类还要可读、所在的包要导出才看得到。
+fn is_named_module(db: &dyn Db, module: ModuleId) -> bool {
+    let chunks = crate::index::workspace_class_names(db);
+    let mut files = chunks.iter().flat_map(|chunk| chunk.files.iter());
+    files.any(|(_, kind, names)| {
+        names.module.is_some()
+            && matches!(kind, FileKind::Workspace { module: Some(owner), .. } if *owner == module)
+    })
+}
+
+/// 单类型 import `segments` 在编译 `from` 时能不能指向 [`base_db::ModuleData::replaced_jars`] 里的
+/// 一个顶层类。嵌套类、所在工程模块有 `module-info.java` 的文件说不准，返回 `false`。
+///
+/// 只能用来不报"不存在"，不能拿来推断类型：它的签名里的类在工作区里是另一个版本。
+pub fn class_in_replaced_jar(db: &dyn Db, from: SourceFile, segments: &[Name]) -> bool {
+    let Some((module, test)) = file_place(db, from) else {
+        return false;
+    };
+    let visibility = visibility_index(db, workspace(db));
+    let Some(sights) = visibility.modules.get(module.0 as usize) else {
+        return false;
+    };
+    let replaced = &sights[test as usize].replaced;
+    if replaced.is_empty() || is_named_module(db, module) {
+        return false;
+    }
+    let name = segments.join("/");
+    let platform = Platform::of_file(db, from).index();
+    let class_paths = workspace(db).class_paths(db);
+    let containers: Vec<u32> = class_paths.containers_of(platform, &name).collect();
+    // 和 javac 一样只看类路径上的第一份，它不能访问时不往后找
+    replaced
+        .iter()
+        .find(|container| containers.contains(container))
+        .and_then(|&container| class_in_origin(db, &name, ClassOrigin::Binary { container }))
+        .and_then(|class| class_header(db, class))
+        .is_some_and(|data| {
+            // `A$B` 是 `A.B` 的二进制名，源码里不能这样写
+            data.outer.is_none()
+                && segments.last() == Some(&data.name)
+                && (data.flags.visibility() == Visibility::Public
+                    || data.package() == file_scope(db, from).package())
+        })
 }
 
 impl Sight {

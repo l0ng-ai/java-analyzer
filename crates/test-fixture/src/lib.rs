@@ -72,6 +72,7 @@ impl Fixture {
                 name: "fixture".to_owned(),
                 root: std::path::PathBuf::from("/"),
                 source_roots: Vec::new(),
+                compilations: Default::default(),
                 language_level: Some(level),
                 test_language_level: None,
                 api_release: None,
@@ -79,6 +80,7 @@ impl Fixture {
                 dependencies: Vec::new(),
                 output_dirs: Vec::new(),
                 encoding: None,
+                replaced_jars: Vec::new(),
                 transitive_dependencies: false,
             }],
             ..ProjectGraph::default()

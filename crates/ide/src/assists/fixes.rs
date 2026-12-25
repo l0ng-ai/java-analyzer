@@ -106,7 +106,13 @@ pub(super) fn expected_type_text(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Opti
                 }
                 ast::MethodDecl::cast(a).map(Some)
             })??;
-            Some(method.return_type()?.syntax().text().to_string())
+            let ty = method.return_type()?;
+            // `<T> @A void m()` 的注解也在类型节点里
+            Some(if ty.is_void() {
+                "void".to_owned()
+            } else {
+                ty.syntax().text().to_string()
+            })
         }
         SyntaxKind::IF_STMT | SyntaxKind::WHILE_STMT | SyntaxKind::DO_WHILE_STMT => {
             Some("boolean".to_owned())
@@ -207,6 +213,14 @@ pub(super) fn create_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     else {
         return;
     };
+    // 多半是枚举常量，也看不出该建什么类型的常量
+    if ctx
+        .sema
+        .unknown_selector_label(ctx.file, &name_ref)
+        .is_some()
+    {
+        return;
+    }
     let name = name_ref.text();
     // 大写开头的多半是没导入的类型，交给 add_import
     if name.starts_with(|c: char| c.is_uppercase()) && name.chars().any(|c| c.is_lowercase()) {

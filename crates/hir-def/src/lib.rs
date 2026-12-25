@@ -51,11 +51,12 @@ pub use crate::{
         lower_type, param_null_annotation, SourceMap,
     },
     modules::{
-        has_source_modules, module_graph, module_import_candidates, module_imports, ModuleGraph,
-        ModuleInfo,
+        has_module_info_file, has_source_modules, module_graph, module_import_candidates,
+        module_imports, ModuleGraph, ModuleInfo,
     },
     platform::{classes_on, is_on_earlier_platform, library_identity, Platform},
     resolver::{
+        borrowed_member_type, borrowed_qualified_type, borrowed_simple_type,
         local_class_declared_later, local_class_owner, lookup_class_in_scope, member_type,
         on_demand_import_candidates, resolve_qualified_class, resolve_qualified_class_from,
         resolve_qualified_class_visible, resolve_simple_type, resolve_type_param,
@@ -65,5 +66,8 @@ pub use crate::{
         class_at_decl, class_decls, class_header, constructor_indices, field_named, file_scope,
         method_type_param, methods_named, ClassHeader, FieldRef, FileScope, MethodRef,
     },
-    visibility::{is_preferred_from, is_visible_from, lookup_class_from, package_visible_from},
+    visibility::{
+        borrows_sources, class_in_replaced_jar, is_preferred_from, is_visible_from,
+        lookup_class_from, package_visible_from,
+    },
 };

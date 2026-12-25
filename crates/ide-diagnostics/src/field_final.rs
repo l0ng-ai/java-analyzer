@@ -102,7 +102,12 @@ fn has_lombok_setters(class: &SyntaxNode) -> bool {
                     let simple = text.rsplit('.').next().unwrap_or(&text).to_owned();
                     matches!(
                         simple.as_str(),
-                        "Setter" | "Data" | "AllArgsConstructor" | "Builder" | "SuperBuilder"
+                        "Setter"
+                            | "Data"
+                            | "Value"
+                            | "AllArgsConstructor"
+                            | "Builder"
+                            | "SuperBuilder"
                     )
                 })
             })

@@ -448,6 +448,15 @@ impl<'db> Semantics<'db> {
         if let Some(limit) = limit {
             scope.decl_limit = Some(limit);
         }
+        scope.annotation_name = node
+            .ancestors()
+            .take_while(|n| {
+                matches!(
+                    n.kind(),
+                    SyntaxKind::NAME_REF | SyntaxKind::QUALIFIED_NAME | SyntaxKind::ANNOTATION
+                )
+            })
+            .any(|n| n.kind() == SyntaxKind::ANNOTATION);
         scope
     }
 
@@ -530,6 +539,28 @@ impl<'db> Semantics<'db> {
         self.infer(body)
             .type_of(expr.syntax().text_range())
             .cloned()
+    }
+
+    /// `name` 单独作 `case` 标签，而且 switch 选择器的类型未知时，返回这个 switch 的块：标签可能是
+    /// 某个枚举的常量，也可能是常量变量。
+    pub fn unknown_selector_label(
+        &self,
+        file: SourceFile,
+        name: &ast::NameRef,
+    ) -> Option<ast::SwitchBlock> {
+        let label = name.syntax().parent()?.parent()?;
+        if label.kind() != SyntaxKind::SWITCH_LABEL {
+            return None;
+        }
+        let block = label.ancestors().find_map(ast::SwitchBlock::cast)?;
+        let selector = block
+            .syntax()
+            .parent()?
+            .children()
+            .find_map(ast::Expr::cast)?;
+        self.type_of_expr(file, &selector)?
+            .is_unknown()
+            .then_some(block)
     }
 
     fn resolution_to_def(&self, body: BodyId, resolution: &Resolution) -> Option<Definition> {

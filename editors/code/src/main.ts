@@ -90,6 +90,7 @@ function serverSettings(): Record<string, unknown> {
 /** Debug configuration attributes filled from settings when the configuration leaves them out. */
 const DEBUG_SETTINGS: [attribute: string, setting: string][] = [
   ["jdkHome", "jdkHome"],
+  ["mavenHome", "maven.home"],
   ["mavenSettings", "maven.settings"],
   ["mavenProfiles", "maven.profiles"],
   ["mavenLocalRepository", "maven.localRepository"],

@@ -1057,6 +1057,7 @@ pub fn code_action(
             actions.push(lsp::CodeActionOrCommand::CodeAction(action));
         }
     }
+    let mut name_diagnostics = None;
     for assist in assists {
         let kind = proto::assist_code_action_kind(&assist);
         let accepted = wanted.is_none_or(|only| {
@@ -1076,6 +1077,21 @@ pub fn code_action(
             continue;
         }
         let is_fix = assist.kind == ide::AssistKind::QuickFix;
+        // 多出来的导入可以有几十个，光标处又可能有很多别的诊断：只给它们关联没解析的名字的那一条
+        let extra_import = assist.id == ide::ADD_IMPORT_MORE;
+        if extra_import && name_diagnostics.is_none() {
+            let offset = range.start();
+            name_diagnostics = Some(unresolved_name_diagnostics(
+                &snap,
+                &doc,
+                FilePosition { file_id, offset },
+                &params.context.diagnostics,
+            )?);
+        }
+        let diagnostics = match &name_diagnostics {
+            Some(found) if extra_import => found,
+            _ => &params.context.diagnostics,
+        };
         // 客户端支持 resolve 时列表里只给标题，选中之后再算 `edit`（`code_action_resolve`）
         let (edit, data) = if snap.config.code_action_resolve {
             let data = serde_json::json!({
@@ -1092,14 +1108,37 @@ pub fn code_action(
             title: assist.label,
             kind: Some(kind),
             // 快速修复关联到光标处的诊断，编辑器在诊断的悬停里直接列出它们
-            diagnostics: (is_fix && !params.context.diagnostics.is_empty())
-                .then(|| params.context.diagnostics.clone()),
+            diagnostics: (is_fix && !diagnostics.is_empty()).then(|| diagnostics.clone()),
             edit,
             data,
             ..Default::default()
         }));
     }
     Ok(Some(actions))
+}
+
+/// 没解析的名字（`add_import` 取的那个标识符）上的诊断。别的工具报的不算。
+fn unresolved_name_diagnostics(
+    snap: &Snapshot,
+    doc: &Doc,
+    position: FilePosition,
+    diagnostics: &[lsp::Diagnostic],
+) -> anyhow::Result<Vec<lsp::Diagnostic>> {
+    // 最里层的选区就是光标处的标识符
+    let selections = snap.analysis.selection_ranges(position)?;
+    let Some(&name) = selections.first() else {
+        return Ok(Vec::new());
+    };
+    let name = doc.range(name);
+    let on_name = |d: &&lsp::Diagnostic| {
+        d.range == name
+            && matches!(&d.code, Some(lsp::NumberOrString::String(code))
+                if code == "unresolved-type" || code == "unresolved-name")
+            && d.source
+                .as_deref()
+                .is_none_or(|source| source == "java-analyzer")
+    };
+    Ok(diagnostics.iter().filter(on_name).cloned().collect())
 }
 
 /// 补上代码操作的 `edit`：按 `data` 里记下的位置重新算一遍代码操作，取标识和标题都相同的那个。
@@ -1878,15 +1917,27 @@ pub fn will_rename_files(
         let change = snap.analysis.move_files(&moves)?;
         changes_list.push(change);
     }
+    // 移到默认包的文件里，package 声明整个被删掉或换掉，改名不能再改它里面的引用
+    let mut removed_packages: std::collections::HashMap<FileId, _> = Default::default();
+    for (file_id, _) in moves.iter().filter(|(_, package)| package.is_empty()) {
+        if let Some(range) = snap.analysis.package_declaration(*file_id)? {
+            removed_packages.insert(*file_id, range);
+        }
+    }
     // 同目录改名：文件名对应的顶层类跟着改
     for (file_id, old_stem, new_stem) in renames {
         let Some(offset) = snap.analysis.top_level_class_offset(file_id, &old_stem)? else {
             continue;
         };
-        if let Ok(change) = snap
+        if let Ok(mut change) = snap
             .analysis
             .rename(FilePosition { file_id, offset }, &new_stem)?
         {
+            for (edited, edits) in &mut change.edits {
+                if let Some(removed) = removed_packages.get(edited) {
+                    edits.retain(|edit| !removed.contains_range(edit.range));
+                }
+            }
             changes_list.push(change);
         }
     }

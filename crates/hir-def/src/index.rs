@@ -273,7 +273,7 @@ const CHUNK_SIZE: usize = 128;
 
 /// 工作区源码文件（按文件号排序）和它们的角色。
 #[salsa::tracked]
-fn sorted_workspace_files(
+pub(crate) fn sorted_workspace_files(
     db: &dyn Db,
     _ws: base_db::Workspace,
 ) -> Arc<Vec<(SourceFile, FileKind)>> {
@@ -843,6 +843,22 @@ pub fn package_exists(db: &dyn Db, platform: Platform, package: &str) -> bool {
             .has_package(package)
 }
 
+/// 工作区源码里带 `@Delegate` 的类，还没有加上转发来的方法。
+pub(crate) fn delegating_class(db: &dyn Db, id: ClassId) -> Option<Arc<ClassData>> {
+    let ClassOrigin::Source { file, idx } = class_origin(db, id)? else {
+        return None;
+    };
+    let tree = item_tree(db, file);
+    let data = tree.classes.get(idx as usize)?;
+    let is_library = || {
+        workspace(db)
+            .files(db)
+            .get(file.file_id(db))
+            .is_some_and(|entry| matches!(entry.kind, base_db::FileKind::Library { .. }))
+    };
+    (crate::lombok_expand::needs_expansion(data) && !is_library()).then(|| data.clone())
+}
+
 /// 包下的顶层类简单名（源码与二进制合并、去重、排序）。
 pub fn package_classes(db: &dyn Db, platform: Platform, package: &str) -> Vec<Name> {
     let index = source_class_index(db, platform);
@@ -911,7 +927,7 @@ fn direct_supers_query_tracked(
     _ws: base_db::Workspace,
     id: ClassId,
 ) -> Arc<Vec<ClassId>> {
-    let Some(data) = class_data(db, id) else {
+    let Some(data) = crate::signatures::class_header(db, id) else {
         return Arc::default();
     };
     let scope = TypeScope::class_header(db, id);

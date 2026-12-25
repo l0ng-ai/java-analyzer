@@ -267,6 +267,8 @@ impl Modifiers {
     pub const LOMBOK_KNOWN_CONSTRUCTORS: u32 = 1 << 25;
     /// 类：自己或者它的方法、构造器带 `@Builder` / `@SuperBuilder`。生成的成员类型叫什么不一定建模对了
     pub const LOMBOK_BUILDER: u32 = 1 << 26;
+    /// 类：成员上有 Lombok 注解，它生成的方法没有合成（`@WithBy`、方法和记录组件上的 `@Delegate` 等）
+    pub const LOMBOK_UNMODELED_METHODS: u32 = 1 << 27;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {
@@ -603,8 +605,18 @@ pub struct ClassData {
     pub annotations: Vec<SmolStr>,
     /// 注解类型上 `@Target` 写明的适用位置；没写 `@Target`（或不是注解类型）时为 `None`
     pub targets: Option<AnnotationTargets>,
+    /// 写了 `types` / `excludes` 的 `@Delegate` 字段
+    pub delegate_filters: Vec<DelegateFilter>,
     pub decl: Option<DeclIdx>,
     pub is_source: bool,
+}
+
+/// `@Delegate(types = .., excludes = ..)` 里写的类。
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct DelegateFilter {
+    pub field: Name,
+    pub types: Vec<TypeRef>,
+    pub excludes: Vec<TypeRef>,
 }
 
 impl ClassData {

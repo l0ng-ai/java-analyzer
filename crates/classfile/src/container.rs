@@ -323,6 +323,81 @@ impl JarContainer {
     }
 }
 
+/// `Class-Path` 的条目是 URL。
+fn percent_decode(url: &str) -> String {
+    let mut parts = url.split('%');
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        match part
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            Some(byte) => {
+                bytes.push(byte);
+                bytes.extend(&part.as_bytes()[2..]);
+            }
+            None => {
+                bytes.push(b'%');
+                bytes.extend(part.as_bytes());
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// 类路径上的 `jar` 让 javac 看得到、[`JarContainer`] 却不列出的类：`META-INF/versions/N/` 下的，和清单的
+/// `Class-Path` 指向的 jar 里的。`Class-Path` 里的目录可能很大，只返回路径。
+pub fn unlisted_classes(jar: &Path) -> (FxHashSet<String>, Vec<PathBuf>) {
+    let (mut classes, mut dirs) = (FxHashSet::default(), Vec::new());
+    let mut jars = vec![jar.to_path_buf()];
+    // `x/../a.jar` 这样的条目每次展开都是新路径
+    let mut visited = FxHashSet::from_iter(jar.canonicalize());
+    let mut next = 0;
+    while let Some(path) = jars.get(next).cloned() {
+        next += 1;
+        let container = JarContainer::new(path.clone());
+        if next > 1 {
+            classes.extend(container.class_names());
+        }
+        container.with_archive(|archive| {
+            classes.extend(archive.file_names().filter_map(|name| {
+                let (_, class) = name.strip_prefix("META-INF/versions/")?.split_once('/')?;
+                Some(class.strip_suffix(".class")?.to_owned())
+            }))
+        });
+        let is_manifest = |name: &&str| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF");
+        let name = container.with_archive(|a| a.file_names().find(is_manifest).map(str::to_owned));
+        let Some(manifest) = name.flatten().and_then(|name| container.read_entry(&name)) else {
+            continue;
+        };
+        // 一行最多 72 字节，续行以空格开头
+        let manifest = String::from_utf8_lossy(&manifest)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let manifest = manifest.replace("\n ", "");
+        let class_path = manifest.lines().filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("Class-Path").then_some(value)
+        });
+        for entry in class_path.flat_map(str::split_whitespace) {
+            let is_file_url = entry
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+            let entry = percent_decode(if is_file_url { &entry[5..] } else { entry });
+            let entry = path.with_file_name(entry);
+            if !entry.canonicalize().is_ok_and(|real| visited.insert(real)) {
+                continue;
+            }
+            if entry.is_dir() {
+                dirs.push(entry);
+            } else {
+                jars.push(entry);
+            }
+        }
+    }
+    (classes, dirs)
+}
+
 // ---------------------------------------------------------------------------
 // class 文件目录
 // ---------------------------------------------------------------------------

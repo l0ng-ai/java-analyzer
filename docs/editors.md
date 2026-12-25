@@ -112,6 +112,9 @@ Register the server in a Zed extension's `extension.toml` and have
 `language_server_command` return the `java-analyzer` executable. Then enable it in
 `settings.json`. See the [Zed language extension guide](https://zed.dev/docs/extensions/languages#language-servers).
 
+The [zed-java-analyzer](https://github.com/mystery4f/zed-java-analyzer) extension does
+this and also registers the debug adapter.
+
 ```json
 {
   "languages": {
@@ -1301,6 +1304,7 @@ like `a.b().`.
 | `stepFilters` | Array of additional JDWP class exclusion patterns for stepping, beyond `java.*`, `javax.*`, `jdk.*`, `sun.*` and `com.sun.*`. Each pattern is nonempty and permits at most one `*` at the start or end. Invalid patterns fail the launch. |
 | `skipSynthetics` | Defaults to `false`. When enabled, stepping skips synthetic methods such as bridge methods unless the step started in one. |
 | `jdkHome` | JDK used for project import and, without `javaExec`, launch. Corresponds to the server's `jdkHome`. |
+| `mavenHome` | Maven installation directory, equivalent to server option `maven.home`. |
 | `mavenSettings` | Maven settings file override, equivalent to server option `maven.settings`. |
 | `mavenLocalRepository` | Local Maven repository override, equivalent to server option `maven.localRepository`. |
 | `mavenProfiles` | Array of Maven profiles, equivalent to server option `maven.profiles`. |
@@ -1314,7 +1318,7 @@ root (`ClassLoader.getResources("")`) don't see the jars it lists.
 The adapter runs in its own process. It reads `java-analyzer.toml` and accepts editor
 settings through the launch or attach arguments. Project `[jdk]` and `[maven]` settings
 take precedence over the corresponding arguments. VS Code fills missing `jdkHome`,
-`mavenSettings`, `mavenLocalRepository` and `mavenProfiles` from the extension's settings.
+`mavenHome`, `mavenSettings`, `mavenLocalRepository` and `mavenProfiles` from the extension's settings.
 
 Disconnecting from a launched JVM terminates it by default. Use
 `terminateDebuggee: false` to request detachment instead.
@@ -1387,7 +1391,7 @@ java -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:500
 | `sourcePaths` | Additional source directories. |
 | `stepFilters`, `skipSynthetics` | Same as launch. Invalid patterns fail the attach request. |
 | `timeout` | Connection timeout in milliseconds. Defaults to 10,000. |
-| `jdkHome`, `mavenSettings`, `mavenLocalRepository`, `mavenProfiles` | Same as launch, used for project and source lookup. |
+| `jdkHome`, `mavenHome`, `mavenSettings`, `mavenLocalRepository`, `mavenProfiles` | Same as launch, used for project and source lookup. |
 
 Disconnecting leaves an attached JVM running by default. Send
 `terminateDebuggee: true` to terminate it.
@@ -1462,7 +1466,9 @@ See [Helix commands](https://docs.helix-editor.com/commands.html#debug-start).
 Register a debug adapter in a Zed extension. Have its `get_dap_binary` launch
 `java-analyzer` with the `dap` argument, then add a configuration under
 `.zed/debug.json`. See the [Zed debugger extension guide](https://zed.dev/docs/extensions/debugger-extensions)
-and [debug task configuration](https://zed.dev/docs/debugger#configuration).
+and [debug task configuration](https://zed.dev/docs/debugger#configuration). The
+[zed-java-analyzer](https://github.com/mystery4f/zed-java-analyzer) extension implements
+this adapter and maps Java main class runnables to launch configurations.
 
 ```json
 [

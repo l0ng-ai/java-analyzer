@@ -1159,6 +1159,14 @@ fn javadoc_block_tags_follow_the_declaration() {
         "{shown:?}"
     );
     assert!(!shown.contains(&"return"), "{shown:?}");
+    let items = complete(
+        "class Main {\n    /**\n     * @$0\n     */\n    <T> @Deprecated void f(T a) {}\n}\n",
+    );
+    let shown = labels(&items);
+    assert!(
+        shown.contains(&"param") && !shown.contains(&"return"),
+        "{shown:?}"
+    );
 
     let items =
         complete("class Main {\n    /**\n     * @$0\n     */\n    int f() { return 0; }\n}\n");
@@ -1306,6 +1314,30 @@ class Main {
     let alpha = items.iter().position(|i| i.label == "alpha").unwrap();
     let alpine = items.iter().position(|i| i.label == "alpine").unwrap();
     assert!(alpine < alpha);
+}
+
+/// 生成的构建器也叫 `Builder` 时，`@Builder.` 后面补的仍然是注解的成员类型。
+#[test]
+fn annotation_qualifier_ignores_generated_builder() {
+    let items = complete(
+        r#"
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {
+    String builderClassName() default "";
+    @interface Default {}
+}
+//- /app/Team.java
+package app;
+import lombok.Builder;
+@lombok.Builder(builderClassName = "Builder")
+class Team {
+    @Builder.$0
+    int size = 1;
+}
+"#,
+    );
+    assert!(labels(&items).contains(&"Default"), "{:?}", labels(&items));
 }
 
 /// 注解参数位置补元素名（`@Transactional(|` 要给 `rollbackFor`，不是类里的方法）。
@@ -1638,6 +1670,7 @@ class Main {}
             name: "app".to_owned(),
             root: PathBuf::from("/app"),
             source_roots: roots.to_vec(),
+            compilations: Default::default(),
             language_level: None,
             test_language_level: None,
             api_release: None,
@@ -1645,6 +1678,7 @@ class Main {}
             dependencies: Vec::new(),
             output_dirs: Vec::new(),
             encoding: None,
+            replaced_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()

@@ -247,6 +247,7 @@ pub fn lower_class_file(class: &ClassFile) -> ClassData {
                 )
             })
             .collect(),
+        delegate_filters: Vec::new(),
         targets: class
             .annotation_targets
             .as_ref()
