@@ -27,6 +27,14 @@ impl SyntaxNodePtr {
         }
     }
 
+    /// `node` 结束的位置。不指向任何节点，只用来和别的位置比较先后。
+    pub fn end_of(node: &SyntaxNode) -> SyntaxNodePtr {
+        SyntaxNodePtr {
+            kind: node.kind(),
+            range: TextRange::empty(node.text_range().end()),
+        }
+    }
+
     pub fn kind(&self) -> SyntaxKind {
         self.kind
     }

@@ -1186,13 +1186,16 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let resolved = *resolved_names
             .entry((scope, name.clone()))
             .or_insert_with(|| hir::resolve_simple_type(db, &scope, &name).is_some());
+        if resolved || hir::borrowed_simple_type(db, file, &name).is_some() {
+            continue;
+        }
         // 文件里声明的名字：解析不到时一般当作"拿不准"放过。但同名局部类声明在引用之后时，
         // 这个名字此刻确实不可见（javac: cannot find symbol），要照常报。
         let known_here = known
             .get_or_insert_with(|| known_type_names(db, file))
             .contains(name.as_str())
             && !hir::local_class_declared_later(db, &scope, &name);
-        if resolved || known_here || hir::borrowed_simple_type(db, file, &name).is_some() {
+        if known_here {
             continue;
         }
         // 记录头部的组件类型可以用记录自己继承来的成员类型

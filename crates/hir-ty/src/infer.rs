@@ -1165,12 +1165,7 @@ impl<'a> InferCtx<'a> {
     // ---- 类型 ----
 
     fn lower_ty(&self, ty: &ast::Type) -> Ty {
-        // 子树里的位置换成声明下标界限，才能和局部类的声明下标比较
-        self.lower_ref_at(
-            &lower_type(ty),
-            ty.syntax(),
-            Some(self.source.decl_limit(ty.syntax().text_range().start())),
-        )
+        self.lower_ref(&lower_type(ty), ty.syntax())
     }
 
     /// 局部变量的类型要从初值推断：`var`，或者 Lombok 的 `val` / `var`（`lombok.val` 相当于 `final var`）。
@@ -1192,21 +1187,11 @@ impl<'a> InferCtx<'a> {
             if matches!(class.binary_name(self.db).as_str(), "lombok/val" | "lombok/var"))
     }
 
-    fn lower_ref(&self, type_ref: &hir_def::TypeRef, at: &SyntaxNode) -> Ty {
-        self.lower_ref_at(type_ref, at, None)
-    }
-
     /// `at` 是写着这个类型的节点。
-    fn lower_ref_at(
-        &self,
-        type_ref: &hir_def::TypeRef,
-        at: &SyntaxNode,
-        limit: Option<DeclIdx>,
-    ) -> Ty {
+    fn lower_ref(&self, type_ref: &hir_def::TypeRef, at: &SyntaxNode) -> Ty {
         let mut scope = self.scope;
-        if limit.is_some() {
-            scope.decl_limit = limit;
-        }
+        // 子树里的位置换成声明下标界限，才能和局部类的声明下标比较
+        scope.decl_limit = Some(self.source.decl_limit(at.text_range().start()));
         // 匿名类 / 局部类的类体里，简单名可以指向从父类型继承来的成员类型
         if self.frames.len() > 1 {
             if let hir_def::TypeRef::Path(segments) = type_ref {
@@ -1226,12 +1211,8 @@ impl<'a> InferCtx<'a> {
                             });
                     if let (Some((class, site, depth)), true) = (inherited, segment.args.is_empty())
                     {
-                        // 更内层的局部类在前。作用域不知道块在哪里结束，要再核对一次
-                        let inner = TypeScope {
-                            decl_limit: Some(self.source.decl_limit(at.text_range().start())),
-                            ..scope
-                        };
-                        let ty = lower_type_ref(self.db, &inner, type_ref);
+                        // 更内层的局部类在前：核对声明它的块在不在这一层类体之内
+                        let ty = lower_type_ref(self.db, &scope, type_ref);
                         if ty
                             .as_class()
                             .is_some_and(|local| self.is_local_class_inside(local, at, depth))
@@ -1255,42 +1236,27 @@ impl<'a> InferCtx<'a> {
         lower_type_ref(self.db, &scope, type_ref)
     }
 
-    /// `class` 是不是局部类，声明它的块或 `case` 分支包着 `at`（JLS §6.3），而且在从内往外第 `depth` 层
-    /// （从 0 数）类体之内：这样的局部类先于这一层继承来的成员类型。
+    /// 局部类 `class` 声明在从内往外第 `depth` 层（从 0 数）类体之内：它先于这一层继承来的成员类型。
     fn is_local_class_inside(&self, class: ClassId, at: &SyntaxNode, depth: usize) -> bool {
-        let Some(data) = class_header(self.db, class) else {
+        // 声明下标只在一个文件里有意义
+        if hir_def::class_decl_file(self.db, class) != Some(self.source.file) {
             return false;
-        };
+        }
+        let decl = class_header(self.db, class).and_then(|data| data.decl);
         let decl = self
             .source
             .decls
             .iter()
-            .find(|(_, _, idx)| data.decl == Some(*idx));
+            .find(|(_, _, idx)| decl == Some(*idx));
         let Some(&(_, range, _)) = decl else {
             return false;
         };
-        let mut bodies = 0;
-        for node in at.ancestors() {
-            match node.kind() {
-                SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE
-                    if node.text_range().contains_range(range) =>
-                {
-                    let child = node
-                        .child_or_token_at_range(range)
-                        .and_then(|c| c.into_node());
-                    if let Some(child) = child.filter(|c| c.text_range() == range) {
-                        // 没有登记成类的匿名类不在作用域里，隔着它时作用域的答案不可靠
-                        let crossed = &self.frames[self.frames.len().saturating_sub(bodies)..];
-                        return bodies <= depth
-                            && !crossed.iter().any(|frame| frame.anonymous)
-                            && self.declared_class(&child) == Some(class);
-                    }
-                }
-                kind if ast::ClassBody::can_cast(kind) => bodies += 1,
-                _ => {}
-            }
-        }
-        false
+        let crossed = at
+            .ancestors()
+            .take_while(|node| !node.text_range().contains_range(range))
+            .filter(|node| ast::ClassBody::can_cast(node.kind()))
+            .count();
+        crossed <= depth
     }
 
     fn this_ty(&self) -> Ty {

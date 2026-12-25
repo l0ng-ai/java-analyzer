@@ -814,6 +814,8 @@ pub struct LocalClass {
     pub owner: Option<u32>,
     /// 类型声明节点；匿名类是它的 `CLASS_BODY`
     pub decl: DeclIdx,
+    /// 声明它的块（或 `case` 分支）结束处的声明下标：声明下标界限大于它的位置已经在块外
+    pub scope_end: DeclIdx,
 }
 
 impl ItemTree {

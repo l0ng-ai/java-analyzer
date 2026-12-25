@@ -20,7 +20,7 @@ use crate::data::{
 };
 use crate::lombok_constructors::Known;
 
-/// 声明下标 → 语法节点。
+/// 声明下标 → 语法节点。块的结尾也占一个下标（[`crate::data::LocalClass::scope_end`]），它不对应节点。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct SourceMap {
     decls: Vec<SyntaxNodePtr>,
@@ -258,6 +258,7 @@ impl Ctx<'_> {
                 outer: SmolStr::new(*outer_binary),
                 owner: *owner,
                 decl: decl_idx,
+                scope_end: DeclIdx::MAX,
             });
         }
         if let Some(outer) = outer {
@@ -565,8 +566,12 @@ impl Ctx<'_> {
     fn lower_local_types(&mut self, member: &SyntaxNode, outer: &str, owner: Option<u32>) {
         let mut walk = member.preorder();
         while let Some(event) = walk.next() {
-            let syntax::WalkEvent::Enter(node) = event else {
-                continue;
+            let node = match event {
+                syntax::WalkEvent::Enter(node) => node,
+                syntax::WalkEvent::Leave(node) => {
+                    self.close_local_scope(&node);
+                    continue;
+                }
             };
             if node == *member {
                 continue;
@@ -607,6 +612,35 @@ impl Ctx<'_> {
         }
     }
 
+    /// 走出一个块或 `case` 分支：里面直接声明的局部类到这里为止（JLS §6.3）。在块的结尾登记一个
+    /// 声明下标，块后面的位置的界限就大于它。
+    fn close_local_scope(&mut self, block: &SyntaxNode) {
+        if !matches!(block.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE) {
+            return;
+        }
+        let declared: Vec<SyntaxNodePtr> = block
+            .children()
+            .filter(|child| ast::TypeDecl::can_cast(child.kind()))
+            .map(|child| SyntaxNodePtr::new(&child))
+            .collect();
+        if declared.is_empty() {
+            return;
+        }
+        let end = self.decls.len() as DeclIdx;
+        self.decls.push(SyntaxNodePtr::end_of(block));
+        // 块里的局部类都在末尾
+        let start = block.text_range().start();
+        for local in self.local_classes.iter_mut().rev() {
+            let decl = self.decls[local.decl as usize];
+            if decl.text_range().start() < start {
+                break;
+            }
+            if declared.contains(&decl) {
+                local.scope_end = end;
+            }
+        }
+    }
+
     /// 匿名类：二进制名是 `Outer$1`，父类型是 `new` 后面的类型（是接口时也放在 `superclass` 里，
     /// 签名层不知道它是不是接口）。没有构造器，也没有合成成员。
     fn lower_anonymous(
@@ -634,6 +668,7 @@ impl Ctx<'_> {
             outer: SmolStr::new(outer),
             owner,
             decl: decl_idx,
+            scope_end: DeclIdx::MAX,
         });
         let mut data = ClassData {
             name: Name::default(),
