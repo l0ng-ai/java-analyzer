@@ -136,7 +136,7 @@ fn config_file_associations(db: &dyn Db, resource: &ResourceFile) -> SpringConfi
             .push(site);
     }
     let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource));
-    // 和配置键的引用一样：Java 文件所在的模块能看到这个配置文件才算（测试模块也看得到主源码的配置）
+    // 和配置键的引用一样，按模块缓存导航范围，包括依赖当前模块的应用提供的配置。
     let mut sees_resource: HashMap<Option<ModuleId>, bool> = HashMap::new();
     let mut keys = Vec::with_capacity(properties.len());
     for property in properties {
@@ -148,7 +148,7 @@ fn config_file_associations(db: &dyn Db, resource: &ResourceFile) -> SpringConfi
             .filter(|site| {
                 let module = workspace_module(db, site.file_id);
                 *sees_resource.entry(module).or_insert_with(|| {
-                    spring::visible_resources(db, module)
+                    spring::navigation_resources(db, module)
                         .iter()
                         .any(|candidate| candidate.file_id == resource.file_id)
                 })

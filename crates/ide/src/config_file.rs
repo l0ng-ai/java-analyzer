@@ -228,7 +228,7 @@ pub(crate) fn find_all_refs(
             _ => continue,
         };
         let visible = *sees_resource.entry(module).or_insert_with(|| {
-            spring::visible_resources(db, module)
+            spring::navigation_resources(db, module)
                 .iter()
                 .any(|r| r.file_id == resource.file_id)
         });

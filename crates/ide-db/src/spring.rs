@@ -3,7 +3,7 @@
 //!
 //! 配置项按 Spring 的宽松绑定比较：忽略大小写、`-` 和 `_`（`app.max-size` 等同于 `app.maxSize`）。
 
-use base_db::{workspace, Db, FileId, ModuleId, ResourceFile};
+use base_db::{workspace, Db, DependencyTarget, FileId, ModuleId, ResourceFile, Scope};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxToken, TextRange, TextSize,
@@ -54,6 +54,20 @@ pub fn workspace_has_spring_config(db: &dyn Db) -> bool {
 /// 一个模块能看到的配置文件：它自己的、它依赖的模块的，以及不属于任何模块的。
 /// `module` 为 `None` 时全部可见。
 pub fn visible_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceFile> {
+    config_resources(db, module, false)
+}
+
+/// 导航时，共享模块里的 Java 代码还可以读到依赖它的应用提供的 Spring Boot 配置。
+/// 这种关联不改变编译类路径，也不影响补全和诊断。
+pub fn navigation_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceFile> {
+    config_resources(db, module, true)
+}
+
+fn config_resources(
+    db: &dyn Db,
+    module: Option<ModuleId>,
+    include_consumers: bool,
+) -> Vec<ResourceFile> {
     let ws = workspace(db);
     // 资源文件里还有 `lombok.config` 等，只要 Spring 的配置文件
     let resources: Vec<&ResourceFile> = ws
@@ -69,23 +83,44 @@ pub fn visible_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceF
     if let Some(data) = project.modules.get(module.0 as usize) {
         for dependency in &data.dependencies {
             match dependency.target {
-                base_db::DependencyTarget::Module(id)
-                | base_db::DependencyTarget::ModuleTests(id) => visible.push(id),
-                base_db::DependencyTarget::Library(_) => {}
+                DependencyTarget::Module(id) | DependencyTarget::ModuleTests(id) => {
+                    visible.push(id)
+                }
+                DependencyTarget::Library(_) => {}
             }
         }
     }
+    // 使用导入后的模块依赖，避免把同一工作区中无关应用的同名配置也关联进来。
+    let consumes_module = |owner: ModuleId| {
+        project.modules.get(owner.0 as usize).is_some_and(|app| {
+            app.dependencies.iter().any(|dep| {
+                dep.target == DependencyTarget::Module(module)
+                    && matches!(dep.scope, Scope::Compile | Scope::Runtime)
+            })
+        })
+    };
     resources
         .into_iter()
-        .filter(|r| r.module.is_none_or(|m| visible.contains(&m)))
+        .filter(|r| {
+            r.module.is_none_or(|owner| {
+                visible.contains(&owner)
+                    || (include_consumers
+                        && is_spring_config_name(&r.name)
+                        && consumes_module(owner))
+            })
+        })
         .cloned()
         .collect()
 }
 
 /// 模块能看到的全部配置项。
 pub fn config_properties(db: &dyn Db, module: Option<ModuleId>) -> Vec<ConfigProperty> {
+    properties_in(visible_resources(db, module))
+}
+
+fn properties_in(resources: Vec<ResourceFile>) -> Vec<ConfigProperty> {
     let mut out = Vec::new();
-    for resource in visible_resources(db, module) {
+    for resource in resources {
         parse_resource(&resource, &mut out);
     }
     out
@@ -682,7 +717,7 @@ pub fn matching_properties(
     key: &str,
 ) -> Vec<ConfigProperty> {
     let wanted = canonical(key);
-    config_properties(db, module)
+    properties_in(navigation_resources(db, module))
         .into_iter()
         .filter(|p| canonical(&p.key) == wanted)
         .collect()
