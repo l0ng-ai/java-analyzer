@@ -1,106 +1,145 @@
-# 多窗口共享 java-analyzer（独立 daemon，传输层）
+# Shared multi-window java-analyzer (standalone daemon, transport layer)
 
-## 范围
-本 PR 只做**传输层和进程生命周期**：`--shared` stdio↔Unix socket 代理、独立 `--daemon`
-的启动与脱离进程组、实例锁与残留 socket 清理、最后一个客户端断开后的空闲退出。
-每个窗口独立的 capabilities / `initializationOptions` / locale、根目录引用计数卸载、
-共享引擎配置交接留给后续 PR。
+## Scope
+This PR implements only the **transport layer and process lifecycle**: the `--shared`
+stdio-to-Unix-socket proxy, starting and detaching the standalone `--daemon`, the instance
+lock and stale-socket cleanup, and idle exit after the last client disconnects. Per-window
+capabilities / `initializationOptions` / locale, reference-counted root unloading, and
+shared engine configuration handoff are left to the follow-up session-routing PR.
 
-平台相关部分集中在 `crates/java-analyzer/src/platform/`：`Stream` / `Listener` trait
-（平台无关的双向连接和监听），以及 `endpoint`、`connect_once`、`connect_retry`、
-`bind_daemon`、`spawn_detached_daemon`、`prepare_daemon_process` 等函数；Unix 实现在
-`platform/unix.rs`，`transport` / `global_state` / `main` 不直接依赖 Unix 类型。Windows
-实现按同一组类型/函数补齐即可，接口不要求 Unix socket。
+Platform-specific code is confined to `crates/java-analyzer/src/platform/`: the `Stream` /
+`Listener` traits (platform-independent bidirectional connections and listeners), plus
+`endpoint`, `connect_once`, `connect_retry`, `bind_daemon`, `spawn_detached_daemon`, and
+`prepare_daemon_process`. The Unix implementation lives in `platform/unix.rs`; `transport`,
+`global_state`, and `main` do not depend on Unix types directly. A Windows implementation
+only needs to provide the same types and functions; the interface does not require Unix
+sockets.
 
-不带 `--shared`（包括 `lsp`、`--daemon` 以外的现有子命令）时仍走原来的 stdio 路径，
-行为不变；本 PR 的所有现有测试（149 条）保持通过。
+Without `--shared` (including `lsp` and existing subcommands other than `--daemon`), the
+original stdio path is used and behavior is unchanged; all pre-existing tests continue to
+pass.
 
-## 使用
-每个窗口让编辑器启动 `java-analyzer --shared`（`--shared` 只能配合 stdio LSP 使用）：
+## Usage
+The editor starts `java-analyzer --shared` for each window (`--shared` is only valid with
+stdio LSP):
 
-- 已有 daemon 时，该进程只是 stdio 与 Unix socket 之间的字节代理，不创建 `AnalysisHost`；
-- 没有 daemon 时，先 `setsid` 并 `fork` 拉起脱离当前窗口进程组/会话的
-  `java-analyzer --daemon`（stdio 全部指向 `/dev/null`），然后把自身变成代理；
-- 所有窗口（包括第一个窗口）都通过 socket 接入 daemon，没有独占 stdio 的主客户端。
+- If a daemon is already running, the process is only a byte proxy between stdio and the
+  Unix socket; it does not create an `AnalysisHost`.
+- If no daemon is running, the process first starts `java-analyzer --daemon` with `setsid`
+  and `fork`, so the daemon leaves the window's process group and session (its stdio is
+  connected to `/dev/null`), and then turns itself into a proxy.
+- All windows (including the first) connect to the daemon over the socket; there is no
+  primary client owning stdio.
 
-环境变量：
+Environment variables:
 
-- `JAVA_ANALYZER_SOCKET`：daemon 的 Unix socket 路径（测试或多实例隔离使用）。默认放在
-  当前用户私有目录：`$XDG_RUNTIME_DIR/java-analyzer/daemon.sock`（仅当该目录属于当前用户
-  且权限为 0700），否则 `~/Library/Caches/java-analyzer/daemon.sock`（macOS）或
-  `$XDG_CACHE_HOME/java-analyzer/daemon.sock`（Linux）。
-- `JAVA_ANALYZER_IDLE_TIMEOUT_MS`：最后一个客户端断开后 daemon 保留已导入工程的
-  空闲时长，默认 `30000` 毫秒；`0` 或非法值回退默认值。
+- `JAVA_ANALYZER_SOCKET`: path of the daemon's Unix socket (for tests or isolating
+  multiple instances). By default it lives in a private per-user directory:
+  `$XDG_RUNTIME_DIR/java-analyzer/daemon.sock` when that directory belongs to the current
+  user and has mode 0700, otherwise `~/Library/Caches/java-analyzer/daemon.sock` on macOS or
+  `$XDG_CACHE_HOME/java-analyzer/daemon.sock` on Linux.
+- `JAVA_ANALYZER_IDLE_TIMEOUT_MS`: how long the daemon keeps loaded projects after the last
+  client disconnects, in milliseconds; default `30000`; `0` or invalid values fall back to
+  the default.
 
-## 安全边界
-- socket 所在目录必须是当前用户独占的 0700 目录（拒绝符号链接、非本人所有、组/其他用户有
-  权限的目录）；默认目录不存在时会以 0700 创建并复核。`JAVA_ANALYZER_SOCKET` 覆盖的路径
-  同样校验其父目录，因此不能直接放到 `/tmp` 等共享目录，但可以放在自己 0700 的子目录。
-- socket 与同目录的 `.lock` 文件都以 0600 创建；锁文件用 `O_NOFOLLOW` 打开，拒绝符号链接、
-  非普通文件、非本人所有或组/其他用户可访问的锁文件。
-- 重新绑定前只清理**当前用户拥有的 socket 文件**；同名普通文件、符号链接或他人文件一律
-  拒绝替换并报错。daemon 退出时也只删除当前用户自己的 socket。
-- 实例仍通过 `.lock` 的 `flock` 选主，输家在已有 daemon 时直接退出，不会删掉对方的 socket。
+## Security boundary
+- The socket directory must be a 0700 directory owned exclusively by the current user;
+  symlinks, directories not owned by the user, and group/world-accessible directories are
+  rejected. A missing default directory is created with 0700 and re-validated. Paths set
+  through `JAVA_ANALYZER_SOCKET` have their parent directory validated as well, so the
+  socket cannot be placed directly in a shared directory such as `/tmp`, but can live in a
+  private 0700 subdirectory.
+- The socket and the `.lock` file in the same directory are created with mode 0600. The
+  lock file is opened with `O_NOFOLLOW`; symlinks, non-regular files, files not owned by
+  the user, and group/world-accessible lock files are rejected.
+- Before rebinding, only a **socket file owned by the current user** is removed. A regular
+  file, symlink, or another user's file at the same path is refused with an error. On
+  exit, the daemon likewise removes only its own socket.
+- Instances are still elected with `flock` on the `.lock` file. When a daemon already
+  exists, the losing process exits immediately and does not delete the winner's socket.
 
-## 进程与清理
-- daemon 在 `.lock` 文件上使用非阻塞 `flock` 选主；抢不到锁时若已有可连 socket
-  就直接退出，不会阻塞等待锁，也不会删掉对方 socket。
-- 拿到锁后先清理残留 socket 再 `bind`；退出时先由 `SocketGuard` 删除 socket，再释放
-  实例锁，避免误删新 daemon 的 socket。
-- 最后一个客户端断开后 daemon 不立即退出：主循环在空闲超时到点后退出并清理 socket；
-  期间新窗口可重新接入同一个 daemon。
-- 单个客户端的 `shutdown`/`exit` 只影响它自己：请求/响应按客户端路由，一个窗口
-  退出不会拒绝或中断其他窗口正在处理的请求。根目录列表在共享会话中合并；窗口退出
-  不会触发按根卸载。
+## Process and cleanup
+- The daemon takes a non-blocking `flock` on the `.lock` file to elect a leader. If it
+  cannot take the lock and an existing socket accepts connections, the losing process
+  exits immediately without waiting for the lock, and does not delete the other daemon's
+  socket.
+- After acquiring the lock, stale socket files are removed before `bind`. On exit,
+  `SocketGuard` removes the socket before the instance lock is released, so a new daemon's
+  socket cannot be removed by mistake.
+- After the last client disconnects, the daemon does not exit immediately: the main loop
+  exits and removes the socket once the idle timeout expires. New windows can reconnect to
+  the same daemon during that period.
+- A client's `shutdown`/`exit` only affects that client: requests and responses are routed
+  per client, and closing one window neither rejects nor cancels requests in flight in
+  other windows. Workspace roots are shared across the session; closing a window does not
+  trigger per-root unloading in this PR.
 
-## 平台接口与 Windows 待补部分
-- 共享代码只依赖 `platform::Stream`（`Read + Write + Send`、`try_clone`、`shutdown`）
-  和 `platform::Listener`（`accept`）；`transport::run_proxy` 只搬字节，LSP 帧解析在
-  `transport::socket_reader`，`GlobalState` 不感知平台。
-- 平台实现需提供：
-  - `endpoint()`：当前用户私有的 IPC 端点且校验权限；`connect_once` / `connect_retry`。
-  - `bind_daemon(&Endpoint)`：返回 `None` 表示已有 daemon；否则返回
-    `(Box<dyn Listener>, InstanceLock)`，后者持有实例锁直到 daemon 退出。
-  - `spawn_detached_daemon()`：从窗口进程拉起不共享窗口 stdio 的 daemon。
-  - `prepare_daemon_process()`：`--daemon` 进程自身脱离编辑器进程树。
-- Windows 实现需用仅允许当前用户的命名管道，独占文件锁或命名互斥量做实例锁，并用
-  立即退出的中间进程拉起 daemon（使编辑器 `taskkill /T /F` 不会按父子进程树杀掉
-  daemon）；目前**没有** Windows 实现和 Windows CI 验证，`--shared` / `--daemon` 在
-  非 Unix 平台会打一条警告日志并退回普通 stdio 模式，不会直接报错退出。
-- 本地只验证了 macOS 上的 Unix 实现（`cargo test -p java-analyzer` 全部通过）。
+## Platform interface and Windows work
+- Shared code only depends on `platform::Stream` (`Read + Write + Send`, `try_clone`,
+  `shutdown`) and `platform::Listener` (`accept`). `transport::run_proxy` only moves bytes;
+  LSP framing lives in `transport::socket_reader`, and `GlobalState` is platform-agnostic.
+- Platform implementations provide:
+  - `endpoint()`: a current-user-private IPC endpoint with permission checks;
+    `connect_once` / `connect_retry`.
+  - `bind_daemon(&Endpoint)`: returns `None` when a daemon already exists; otherwise
+    returns `(Box<dyn Listener>, InstanceLock)`, where `InstanceLock` holds the instance
+    lock until the daemon exits.
+  - `spawn_detached_daemon()`: starts a daemon from a window process without sharing the
+    window's stdio.
+  - `prepare_daemon_process()`: detaches the `--daemon` process itself from the editor's
+    process tree.
+- A Windows implementation will need a named pipe restricted to the current user, an
+  exclusive file lock or named mutex for the instance lock, and an intermediate process
+  that exits immediately to launch the daemon so that the editor's `taskkill /T /F` does
+  not kill the daemon through the process tree. There is currently **no** Windows
+  implementation or Windows CI coverage; on non-Unix platforms, `--shared` / `--daemon`
+  log a warning and fall back to plain stdio instead of failing.
+- Local verification currently covers the Unix implementation on macOS only
+  (`cargo test -p java-analyzer` passes).
 
-## 已知限制
-- Unix 之外尚无共享 daemon 实现（见上节）；需要 Windows 的命名管道、实例锁、进程脱离
-  实现及对应测试（包括 `taskkill /T /F`、断开/重连场景）。
-- 本 PR 的 daemon 使用默认 `Config`，来自每个窗口 `initialize` 的 `capabilities`、
-  `initializationOptions` 和 `locale` 尚未按窗口保存/应用；后续会话路由 PR 再补。
-  分享模式下所有窗口共享一个工作区根目录集合，暂不做根目录引用计数卸载与引擎配置交接。
-- 空闲保留期内 daemon 仍占用已加载工程的内存，调小超时或等待超时即可释放。
-- 同一用户默认共享同一个 daemon：不同项目/工作区的 `--shared` 窗口会连到同一个 daemon
-  （测试或多实例可用 `JAVA_ANALYZER_SOCKET` 指向另一个私有目录隔离）；不同用户各自使用
-  自己的私有目录与 socket。
+## Known limitations
+- No shared-daemon implementation outside Unix (see above); Windows named pipes, instance
+  locking, process detach, and corresponding tests (including `taskkill /T /F`,
+  disconnect/reconnect scenarios) are still needed.
+- The daemon in this PR uses the default `Config`: `capabilities`,
+  `initializationOptions`, and `locale` from each window's `initialize` are not stored or
+  applied per window yet. All windows also share one set of workspace roots, with no
+  reference-counted root unloading or engine configuration handoff; the follow-up
+  session-routing PR adds these.
+- During the idle timeout the daemon still holds memory for loaded projects; lower the
+  timeout or wait for it to expire to release that memory.
+- By default, all `--shared` windows of the same user share one daemon: windows for
+  different projects/workspaces connect to the same daemon (use `JAVA_ANALYZER_SOCKET` to
+  point tests or extra instances at another private directory). Different users have
+  separate private directories and sockets.
 
-## 验证
-- 单元/协议测试（`cargo test -p java-analyzer`，181 条全部通过：bind 157 条含 149 条既有
-  测试和 8 条 `transport::tests` 安全/绑定单测，另有 `per_root_jdk` 20 条与下列集成测试）：
-  - 两个客户端共用一个 daemon、共享工作区；
-  - 一个客户端 `shutdown`/`exit` 后另一个客户端继续正常请求
-    （`secondary_shutdown_does_not_affect_other_windows`、
-    `primary_exit_keeps_shared_window_working`）；
-  - 单客户端 `shutdown` 仍拒绝后续请求
-    （`single_client_shutdown_still_rejects_later_requests`）；
-  - 最后一个客户端断开后保留到空闲超时才退出
-    （`daemon_stays_alive_until_idle_timeout_after_last_window_leaves`）；
-  - 不带 `--shared` 的 stdio 模式既有测试全部通过。
-- 真实进程集成测试（`cargo test -p java-analyzer --test detached_daemon`，1 passed）：
-  第一个 `--shared` 窗口拉起独立 `--daemon`，daemon 脱离窗口进程组；对窗口进程组发
-  `SIGKILL` 后 daemon 仍存活并服务新窗口；最后一个客户端断开后空闲超时退出并删除 socket。
-- 安全回归（`cargo test -p java-analyzer --test transport_security`，3 passed）：
-  默认 socket 落在用户私有目录且目录/文件权限为 0700/0600、空闲退出后清理 socket；
-  `--shared` 拒绝 0755 目录和符号链接目录且不创建文件；覆盖路径同样校验父目录。
+## Validation
+- Unit/protocol tests (`cargo test -p java-analyzer`, 181 passed in total: 157 in the
+  `java-analyzer` binary, including 8 platform socket/lock security tests, plus 20
+  `per_root_jdk` tests and the integration tests below):
+  - two clients share one daemon and workspace;
+  - after one client sends `shutdown`/`exit`, another client keeps serving requests
+    (`secondary_shutdown_does_not_affect_other_windows`,
+    `primary_exit_keeps_shared_window_working`);
+  - a single client's `shutdown` still rejects later requests
+    (`single_client_shutdown_still_rejects_later_requests`);
+  - after the last client disconnects, the daemon stays alive until the idle timeout
+    (`daemon_stays_alive_until_idle_timeout_after_last_window_leaves`);
+  - all pre-existing stdio tests pass unchanged.
+- Real-process integration test (`cargo test -p java-analyzer --test detached_daemon`, 1
+  passed): the first `--shared` window starts a standalone `--daemon` in a different
+  process group; after `SIGKILL` to the window's process group, the daemon remains alive
+  and serves a new window; after the last client disconnects, the daemon exits on the idle
+  timeout and removes the socket.
+- Security regression (`cargo test -p java-analyzer --test transport_security`, 3 passed):
+  the default socket is placed in a private per-user directory with 0700/0600 modes and is
+  removed after idle exit; `--shared` rejects a 0755 directory and a symlinked directory
+  without creating files; an overridden socket path has its parent directory validated
+  too.
 
-## 回滚
-`--shared` 是显式参数；去掉窗口启动参数即可回到原来的每窗口 stdio 进程模式。若升级安装，
-按部署流程恢复原有的 `java-analyzer-real` 二进制，并删除无运行 daemon 时残留的
-`$XDG_RUNTIME_DIR/java-analyzer/` 或用户缓存目录下 `java-analyzer/` 中的 `daemon.sock`
-与 `daemon.lock` 文件。
+## Rollback
+`--shared` is explicit: remove it from the window launch arguments to return to the
+original per-window stdio process model. For an upgraded installation, restore the
+original `java-analyzer-real` binary according to the deployment procedure, and remove any
+`daemon.sock` and `daemon.lock` left in `$XDG_RUNTIME_DIR/java-analyzer/` or the
+`java-analyzer/` directory under the user cache directory when no daemon is running.
