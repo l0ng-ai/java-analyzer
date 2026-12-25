@@ -1695,8 +1695,18 @@ fn external_jar_frames_use_breakpoint_source_and_sibling_sources_jar() {
 /// `-sources.jar` 之后改用它。
 #[test]
 fn library_frames_without_sources_are_decompiled() {
+    check_library_frames_without_sources("decompiled-frames", false);
+}
+
+/// 类路径太长时客户端只传一个清单里列着类路径的 jar。
+#[test]
+fn library_frames_are_decompiled_with_a_class_path_jar() {
+    check_library_frames_without_sources("class-path-jar-frames", true);
+}
+
+fn check_library_frames_without_sources(name: &str, class_path_jar: bool) {
     let jdk = require_jdk!();
-    let dir = temp_dir("decompiled-frames");
+    let dir = temp_dir(name);
     let app_source = dir.join("app/com/example/App.java");
     write(&app_source, EXTERNAL_APP_JAVA);
     let lib_src = dir.join("orders-src");
@@ -1720,13 +1730,30 @@ fn library_frames_without_sources_are_decompiled() {
         .expect("无法运行 javac");
     assert!(status.success(), "javac 失败");
 
+    let class_paths = if class_path_jar {
+        let manifest = dir.join("manifest.txt");
+        write(&manifest, "Class-Path: ../app-classes/ ../lib/orders.jar\n");
+        let jar = dir.join("temp/classpath.jar");
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        let status = Command::new(tool(&jdk, "jar"))
+            .arg("cfm")
+            .arg(&jar)
+            .arg(&manifest)
+            .status()
+            .expect("无法运行 jar");
+        assert!(status.success(), "jar 失败");
+        vec![jar]
+    } else {
+        vec![app_out, lib.join("orders.jar")]
+    };
+
     let mut client = Client::start();
     client.request(
         "launch",
         json!({
             "mainClass": "com.example.App",
             "projectRoot": dir.join("app"),
-            "classPaths": [app_out, lib.join("orders.jar")],
+            "classPaths": class_paths,
             "sourcePaths": [dir.join("app")],
             "javaExec": java(&jdk),
         }),

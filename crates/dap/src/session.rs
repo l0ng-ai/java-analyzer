@@ -510,14 +510,15 @@ impl Session {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
         };
+        let entries = expand_class_path_jar(&class_path);
         self.configure_sources(
             &project.graph,
             &args.source_paths,
-            &class_path,
+            &entries,
             args.module_paths.as_deref().unwrap_or(&[]),
         );
         // 类路径和模块路径里的目录：热替换时在这里找重新编译过的类
-        let mut output_dirs: Vec<PathBuf> = class_path.iter().map(PathBuf::from).collect();
+        let mut output_dirs: Vec<PathBuf> = entries.iter().map(PathBuf::from).collect();
         output_dirs.extend(args.module_paths.iter().flatten().map(PathBuf::from));
         output_dirs.retain(|dir| dir.is_dir());
         output_dirs.dedup();
@@ -1703,6 +1704,20 @@ impl Session {
             },
         }))
     }
+}
+
+/// 客户端把太长的类路径写进一个 jar 的清单、只传这一个 jar 时，展开成清单里列出的条目（jar 自己
+/// 在最前面）：源码、反编译和热替换要用到里面的每一个 jar 和目录。
+fn expand_class_path_jar(class_path: &[String]) -> Vec<String> {
+    let mut entries = class_path.to_vec();
+    if let [jar] = class_path {
+        let path = Path::new(jar);
+        if path.is_file() {
+            let listed = classfile::manifest_class_path(&classfile::JarContainer::new(path.into()));
+            entries.extend(listed.iter().map(|p| p.to_string_lossy().into_owned()));
+        }
+    }
+    entries
 }
 
 /// 构造 `SINGLE_STEP` 事件请求的修饰条件：`Step`、`ClassExclude`（内置 + 客户端）、最后 `Count(1)`。

@@ -24,8 +24,8 @@ use smol_str::SmolStr;
 pub use crate::sources::read_source;
 pub use crate::{
     container::{
-        unlisted_classes, ClassContainer, CtSymContainer, DirContainer, JImageContainer,
-        JarContainer,
+        manifest_class_path, unlisted_classes, ClassContainer, CtSymContainer, DirContainer,
+        JImageContainer, JarContainer,
     },
     reader::{
         access, parse_class, parse_header, parse_module_info, AnnotationArgs, ClassFile,
@@ -799,6 +799,21 @@ mod tests {
         assert_eq!(classes, ["demo/B", "demo/C"]);
         assert_eq!(dirs, [dir.join("classes")]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drive_paths_of_file_urls() {
+        use crate::container::without_slash_before_drive;
+        for (path, expected) in [
+            ("/C:/lib/a.jar", "C:/lib/a.jar"),
+            ("///d:/lib/a.jar", "d:/lib/a.jar"),
+            ("C:/lib/a.jar", "C:/lib/a.jar"),
+            ("//server/share/a.jar", "//server/share/a.jar"),
+            ("/home/me/a.jar", "/home/me/a.jar"),
+            ("lib/a.jar", "lib/a.jar"),
+        ] {
+            assert_eq!(without_slash_before_drive(path), expected);
+        }
     }
 
     #[test]

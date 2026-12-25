@@ -345,6 +345,50 @@ fn percent_decode(url: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// jar 的清单里 `Class-Path` 列出的路径，按清单里的顺序；相对路径相对 jar 所在的目录。
+/// 不检查路径是否存在。
+pub fn manifest_class_path(container: &JarContainer) -> Vec<PathBuf> {
+    let is_manifest = |name: &&str| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF");
+    let name = container.with_archive(|a| a.file_names().find(is_manifest).map(str::to_owned));
+    let Some(manifest) = name.flatten().and_then(|name| container.read_entry(&name)) else {
+        return Vec::new();
+    };
+    // 一行最多 72 字节，续行以空格开头
+    let manifest = String::from_utf8_lossy(&manifest)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let manifest = manifest.replace("\n ", "");
+    let class_path = manifest.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("Class-Path").then_some(value)
+    });
+    class_path
+        .flat_map(str::split_whitespace)
+        .map(|entry| {
+            let is_file_url = entry
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+            let entry = percent_decode(if is_file_url { &entry[5..] } else { entry });
+            container
+                .path()
+                .with_file_name(without_slash_before_drive(&entry))
+        })
+        .collect()
+}
+
+/// `file:/C:/lib/a.jar`、`file:///C:/lib/a.jar` 去掉 `file:` 后，盘符前面还有斜杠，不是合法的
+/// Windows 路径。
+pub(crate) fn without_slash_before_drive(path: &str) -> &str {
+    let rest = path.trim_start_matches('/');
+    let has_drive = rest.len() < path.len()
+        && matches!(rest.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic());
+    if has_drive {
+        rest
+    } else {
+        path
+    }
+}
+
 /// 类路径上的 `jar` 让 javac 看得到、[`JarContainer`] 却不列出的类：`META-INF/versions/N/` 下的，和清单的
 /// `Class-Path` 指向的 jar 里的。`Class-Path` 里的目录可能很大，只返回路径。
 pub fn unlisted_classes(jar: &Path) -> (FxHashSet<String>, Vec<PathBuf>) {
@@ -365,26 +409,7 @@ pub fn unlisted_classes(jar: &Path) -> (FxHashSet<String>, Vec<PathBuf>) {
                 Some(class.strip_suffix(".class")?.to_owned())
             }))
         });
-        let is_manifest = |name: &&str| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF");
-        let name = container.with_archive(|a| a.file_names().find(is_manifest).map(str::to_owned));
-        let Some(manifest) = name.flatten().and_then(|name| container.read_entry(&name)) else {
-            continue;
-        };
-        // 一行最多 72 字节，续行以空格开头
-        let manifest = String::from_utf8_lossy(&manifest)
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
-        let manifest = manifest.replace("\n ", "");
-        let class_path = manifest.lines().filter_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case("Class-Path").then_some(value)
-        });
-        for entry in class_path.flat_map(str::split_whitespace) {
-            let is_file_url = entry
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
-            let entry = percent_decode(if is_file_url { &entry[5..] } else { entry });
-            let entry = path.with_file_name(entry);
+        for entry in manifest_class_path(&container) {
             if !entry.canonicalize().is_ok_and(|real| visited.insert(real)) {
                 continue;
             }
