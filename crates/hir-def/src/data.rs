@@ -269,6 +269,8 @@ impl Modifiers {
     pub const LOMBOK_BUILDER: u32 = 1 << 26;
     /// 类：成员上有 Lombok 注解，它生成的方法没有合成（`@WithBy`、方法和记录组件上的 `@Delegate` 等）
     pub const LOMBOK_UNMODELED_METHODS: u32 = 1 << 27;
+    /// 类：Lombok 往类里加哪些成员都是确定的，方法的名字也是；同时带 `LOMBOK_KNOWN_CONSTRUCTORS`
+    pub const LOMBOK_KNOWN_MEMBERS: u32 = 1 << 28;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {

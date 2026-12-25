@@ -15572,7 +15572,6 @@ import lombok.Data;
             r#"import lombok.*; @Builder @RequiredArgsConstructor class A { @Builder.Default final String s = ""; }"#,
             r#"import lombok.*; import lombok.experimental.*; @Data @SuperBuilder class A { String s; }"#,
             r#"import lombok.*; @Data class A { String s; @Builder static A of(String s) { return null; } }"#,
-            r#"import lombok.*; @Data class A { String s; @Builder A(String s, int a) {} }"#,
             r#"import lombok.*; import lombok.experimental.*; @Builder(builderClassName = "B", builderMethodName = "b") @SuperBuilder class A { String s; }"#,
             r#"import lombok.*; @Builder(builderMethodName = "a" + "b") class A { String s; }"#,
             r#"import lombok.*; @Builder(builderClassName = "*B") class A { String s; }"#,
@@ -15584,12 +15583,15 @@ import lombok.Data;
             r#"import lombok.*; import lombok.experimental.*; @FieldDefaults(makeFinal = true) @RequiredArgsConstructor class A { String s; }"#,
             r#"import lombok.*; import lombok.experimental.*; @Value class A { @NonFinal String s = ""; }"#,
             r#"import lombok.*; import lombok.experimental.*; @UtilityClass @AllArgsConstructor class A { String s; }"#,
-            r#"import lombok.*; import lombok.experimental.*; @Data class A { String s; @Tolerate A(int a) {} }"#,
             r#"import lombok.*; @Data(staticConstructor = "of") @Value class A { String s; }"#,
             // 别的库里同名的注解
             r#"import lombok.*; import other.AllArgsConstructor; @Getter @AllArgsConstructor class A { String s; }"#,
             r#"import lombok.Getter; @Getter @AllArgsConstructor class A { String s; }"#,
-            r#"import lombok.Data; import org.springframework.beans.factory.annotation.Value; @Data class A { @Value("x") String s; }"#,
+            r#"import lombok.*; import org.jetbrains.annotations.*; @Data class A { @NotNull String s; }"#,
+            r#"import lombok.*; import jakarta.validation.constraints.*; import org.jetbrains.annotations.*; @Data class A { @NotNull String s; }"#,
+            r#"import lombok.*; import static jakarta.validation.constraints.*; @Data class A { @NotNull String s; }"#,
+            r#"import lombok.*; import jakarta.validation.constraints.*; @Data class A { @NotNull String s; @interface NotNull {} }"#,
+            r#"import lombok.Getter; import org.springframework.beans.factory.annotation.*; @Getter @Value class A { String s; }"#,
             // 正在输入的字段
             "import lombok.*; @AllArgsConstructor class A { String s; String t; int }",
             "import lombok.*; @AllArgsConstructor class A { String s; String t; int; }",
@@ -15604,11 +15606,11 @@ import lombok.Data;
         ] {
             let text = format!(
                 r#"
-//- /app/A.java
-package app; {class}
 //- /app/Main.java
 package app;
 class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
+//- /app/A.java
+package app; {class}
 "#
             );
             let mismatches = check(&text)
@@ -15616,6 +15618,104 @@ class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
                 .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
                 .count();
             assert_eq!(mismatches, 0, "{class}");
+        }
+    }
+
+    /// Lombok 当作没有带 `@Tolerate` 的构造器，照样生成自己的。
+    #[test]
+    fn lombok_constructors_next_to_a_tolerated_one() {
+        for class in [
+            "import lombok.*; import lombok.experimental.*; @Data class A { String s; @Tolerate A(int i) {} }",
+            "import lombok.*; import lombok.experimental.*; @Data @Accessors(chain = true) class A { String s; @Tolerate A(int i) {} }",
+            "import lombok.Data; import lombok.experimental.Tolerate; import jakarta.validation.constraints.*; @Data class A { @NotNull String s; @Tolerate A(int i) {} }",
+            r#"import org.springframework.beans.factory.annotation.Value; @lombok.Data class A { @Value("x") String s; @lombok.experimental.Tolerate A(int i) {} }"#,
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{
+    Object none = new A();
+    Object one = new A(1);
+    Object two = new A(1, 2);
+}}
+//- /app/A.java
+package app; {class}
+"#
+            );
+            let mismatches = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+                .count();
+            assert_eq!(mismatches, 1, "{class}");
+        }
+    }
+
+    /// 不影响构造器的注解；没有生成构造器的注解时是默认的无参构造器。
+    #[test]
+    fn lombok_constructor_count_with_other_annotations() {
+        for (class, accepted) in [
+            ("import lombok.*; @Getter @Setter class A { String s; }", 0),
+            ("import lombok.*; class A { @Getter @Setter String s; }", 0),
+            ("import lombok.*; @lombok.extern.slf4j.Slf4j class A { String s; }", 0),
+            ("import lombok.*; @Getter class A { final String s; A(String s) { this.s = s; } }", 1),
+            ("import lombok.*; import lombok.experimental.*; @Data @Accessors(chain = true) class A { String s; }", 0),
+            ("import lombok.Data; import lombok.experimental.Accessors; @Data class A { @Accessors(fluent = true, chain = false) final String s; }", 1),
+            (r#"import lombok.*; import lombok.experimental.*; @Data @Accessors(prefix = "f") class A { String s; }"#, 0),
+            ("import lombok.*; import java.util.*; import jakarta.validation.constraints.*; @Data class A { @NotNull String s; }", 0),
+            ("import lombok.*; import javax.validation.constraints.*; @AllArgsConstructor class A { @NotNull String s; }", 1),
+            (r#"import lombok.Data; import org.springframework.beans.factory.annotation.Value; @Data class A { @Value("x") String s; }"#, 0),
+            (r#"import lombok.Value; @Value class A { @org.springframework.beans.factory.annotation.Value("x") String s; }"#, 1),
+            ("import lombok.*; @Data class A { String s; @SneakyThrows void run() {} @Synchronized void stop() {} }", 0),
+            ("import lombok.*; import org.jetbrains.annotations.NotNull; @Data class A { String s; @NotNull String name() { return s; } }", 0),
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
+//- /app/A.java
+package app; {class}
+"#
+            );
+            let mismatches = |text: &str| {
+                check(text)
+                    .into_iter()
+                    .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+                    .count()
+            };
+            assert_eq!(mismatches(&text), 2, "{class}");
+            // 参数个数对的那一个不报
+            let accepted = ["new A();", r#"new A("a");"#][accepted];
+            let only = text.replace(r#"new A(); new A("a"); new A("a", 1);"#, accepted);
+            assert_eq!(mismatches(&only), 0, "{class}");
+        }
+    }
+
+    /// 构造器的个数确定时，方法叫什么不一定确定：不能因此报方法不存在。
+    #[test]
+    fn lombok_constructor_count_does_not_imply_method_names() {
+        for (class, call) in [
+            (
+                r#"@lombok.experimental.Accessors(prefix = "long") class Outer { @lombok.Getter @lombok.extern.java.Log static class A { int longName; } }"#,
+                "getName",
+            ),
+            (
+                r#"class Outer { @lombok.Data(staticConstructor = "of") @lombok.experimental.Accessors(chain = true) static class A { int n; A(int n) {} } }"#,
+                "of",
+            ),
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{ void run(Outer.A a) {{ a.{call}(); new Outer.A("", ""); }} }}
+//- /app/Outer.java
+package app; {class}
+"#
+            );
+            let codes: Vec<_> = check(&text).into_iter().map(|(code, _)| code).collect();
+            assert_eq!(codes, [DiagnosticCode::ArgumentMismatch], "{class}");
         }
     }
 

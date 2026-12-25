@@ -7,6 +7,18 @@ public @interface NonNull {}
 //- /lombok/Builder.java
 package lombok;
 public @interface Builder {}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/Setter.java
+package lombok;
+public @interface Setter {}
+//- /lombok/experimental/Accessors.java
+package lombok.experimental;
+public @interface Accessors { boolean chain() default false; }
+//- /jakarta/validation/constraints/NotNull.java
+package jakarta.validation.constraints;
+public @interface NotNull {}
 //- /jakarta/annotation/Nonnull.java
 package jakarta.annotation;
 public @interface Nonnull {}
@@ -53,6 +65,30 @@ import lombok.Data;
 public class Jakarta {
     @Nonnull private String name;
 }
+//- /app/Bean.java
+package app;
+
+import lombok.Getter;
+import lombok.Setter;
+
+// No annotation generates a constructor: only the default one exists
+@Getter
+@Setter
+public class Bean {
+    private String name;
+}
+//- /app/Chained.java
+package app;
+
+import jakarta.validation.constraints.*;
+import lombok.Data;
+import lombok.experimental.Accessors;
+
+@Data
+@Accessors(chain = true)
+public class Chained {
+    @NotNull private String name;
+}
 //- /app/Main.java
 package app;
 
@@ -65,9 +101,15 @@ class Main {
         new Parcel("address", 1);
         new /*@parcel*/Parcel("address");
         new Jakarta("name");
+        new Bean().setName("name");
+        new /*@bean*/Bean("name");
+        new Chained().setName("name").getName();
+        new /*@chained*/Chained("name");
     }
 }
 //? diag argument-mismatch message
 //? diag argument-mismatch order
 //? diag argument-mismatch parcel
+//? diag argument-mismatch bean
+//? diag argument-mismatch chained
 //? diag exact

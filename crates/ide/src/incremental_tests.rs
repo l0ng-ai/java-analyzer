@@ -483,9 +483,9 @@ fn outer_lombok_configs_only_affect_known_constructors() {
         let known = class
             .flags
             .contains(hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
-        class
-            .flags
-            .remove(hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+        class.flags.remove(
+            hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | hir::Modifiers::LOMBOK_KNOWN_MEMBERS,
+        );
         (class, known)
     };
     let (before, known) = class(&fx.db);

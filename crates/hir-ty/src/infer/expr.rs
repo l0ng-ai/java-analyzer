@@ -1206,7 +1206,7 @@ fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) 
         return false;
     }
     let property = accessor_property(name);
-    let known = data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+    let known = data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS);
     if class_may_have_lombok_static_members(db, class) {
         // `@Builder`、日志注解等加的成员只有在整个类都认得时才算得准
         let outer_is_plain = hir_def::outer_class(db, class)
@@ -1247,7 +1247,7 @@ fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) 
     if has_unmodeled_lombok_members(db, class)
         || has_other_lombok_annotation(db, class, true)
         // 静态工厂方法的名字可能取不出来
-        || !data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS)
+        || !data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS)
             && LOMBOK_CONSTRUCTORS
                 .iter()
                 .any(|annotation| has_lombok_annotation(db, class, Some(annotation)))

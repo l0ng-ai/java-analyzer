@@ -18,6 +18,7 @@ use crate::data::{
     MethodData, Modifiers, ModuleDeclData, Name, NullAnnotation, ParamData, PathSegment,
     PrimitiveType, TypeParamData, TypeRef, WildcardBound,
 };
+use crate::lombok_constructors::Known;
 
 /// 声明下标 → 语法节点。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -144,7 +145,7 @@ pub fn lower_file_with(
 
     let mut ctx = Ctx {
         lombok_config: lombok,
-        imports: crate::lombok_constructors::Imports::new(&imports),
+        imports: crate::lombok_constructors::Imports::new(&imports, &package),
         package: package.clone(),
         classes: Vec::new(),
         decls: Vec::new(),
@@ -174,7 +175,9 @@ pub fn lower_file_with(
     let known = |class: &ClassData| class.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
     if classes.iter().any(known) && !crate::lombok_constructors::file_is_plain(cu) {
         for class in &mut classes {
-            class.flags.remove(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+            class
+                .flags
+                .remove(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | Modifiers::LOMBOK_KNOWN_MEMBERS);
         }
     }
     let classes = classes.into_iter().map(Arc::new).collect();
@@ -405,6 +408,18 @@ impl Ctx<'_> {
             crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
                 && !crate::lombok_constructors::has_no_effect(annotation, decl, &self.imports)
         });
+        let known = |what| {
+            kind == ClassKind::Class
+                && !self.lombok_config.unknown_constructors
+                && crate::lombok_constructors::is_known(decl, &self.imports, what)
+        };
+        if known(Known::Constructors) {
+            data.flags.insert(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+            lombok.only_tolerated = crate::lombok_constructors::only_tolerated_constructors(decl);
+            if known(Known::Members) {
+                data.flags.insert(Modifiers::LOMBOK_KNOWN_MEMBERS);
+            }
+        }
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         let members = &mut self.classes[slot + 1..];
         for generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config, members) {
@@ -420,12 +435,6 @@ impl Ctx<'_> {
                     self.classes.push(Some(generated));
                 }
             }
-        }
-        if kind == ClassKind::Class
-            && !self.lombok_config.unknown_constructors
-            && crate::lombok_constructors::is_known(decl, &self.imports)
-        {
-            data.flags.insert(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
         }
         if crate::lombok_constructors::has_builder(decl.modifier_list()) {
             data.flags.insert(Modifiers::LOMBOK_BUILDER);

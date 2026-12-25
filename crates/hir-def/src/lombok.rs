@@ -605,6 +605,8 @@ pub(crate) struct LombokInput {
     pub(crate) class: Vec<SmolStr>,
     pub(crate) fields: Vec<FieldExtra>,
     pub(crate) builder_methods: Vec<BuilderMethod>,
+    /// 手写的构造器都带 `@Tolerate`：Lombok 当作没有。类里的构造器不确定时总是 `false`
+    pub(crate) only_tolerated: bool,
 }
 
 /// 一个字段的注解和它有没有初值（`@RequiredArgsConstructor` 等不管有初值的 final 字段）。
@@ -1646,7 +1648,7 @@ pub(crate) fn apply(
 
     let is_data = has(&class_ann, "Data");
     let is_value = has(&class_ann, "Value") && data.kind == ClassKind::Class;
-    let explicit_ctor = data.methods.iter().any(|m| m.is_constructor);
+    let explicit_ctor = !input.only_tolerated && data.methods.iter().any(|m| m.is_constructor);
 
     // `@UtilityClass`：类变成 final，所有成员变成静态的，构造器私有
     if has(&class_ann, "UtilityClass") && data.kind == ClassKind::Class {
