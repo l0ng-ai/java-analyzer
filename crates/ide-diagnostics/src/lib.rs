@@ -15225,6 +15225,88 @@ public class Custom {
         );
     }
 
+    #[test]
+    fn logging_only_lombok_reports_missing_unqualified_methods() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/extern/slf4j/Slf4j.java
+package lombok.extern.slf4j;
+public @interface Slf4j {}
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /org/slf4j/Logger.java
+package org.slf4j;
+public interface Logger { void info(String msg); }
+//- /app/Logged.java
+package app;
+import lombok.extern.slf4j.Slf4j;
+@Slf4j
+class Logged {
+    void existing() {}
+    void test() {
+        log.info("ok");
+        existing();
+        missingImplicit();
+        this.missingExplicit();
+    }
+    class Inner {
+        void test() { existing(); missingOuter(); }
+    }
+}
+//- /app/Child.java
+package app;
+class Child extends Logged {
+    void testChild() { missingInherited(); }
+}
+//- /app/DataLogged.java
+package app;
+import lombok.Data;
+import lombok.extern.slf4j.Slf4j;
+@Data @Slf4j
+class DataLogged {
+    int value;
+    void test() { getValue(); unmodelledLombokMember(); }
+}
+//- /app/Delegating.java
+package app;
+import lombok.extern.slf4j.Slf4j;
+import lombok.experimental.Delegate;
+@Slf4j
+class Delegating {
+    @Delegate Runnable target;
+    void test() { run(); }
+}
+//- /app/Uncertain.java
+package app;
+import lombok.extern.slf4j.Slf4j;
+import static missing.Utilities.*;
+@Slf4j
+class Uncertain {
+    void test() { missingStaticImport(); }
+}
+"#,
+        );
+        let methods: Vec<_> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "missingImplicit",
+                "missingExplicit",
+                "missingOuter",
+                "missingInherited"
+            ],
+            "{errors:?}"
+        );
+    }
+
     /// 只 import 了 Lombok、没有 Lombok 注解的文件照常报无法解析的成员和实参不匹配（#106）。
     #[test]
     fn lombok_import_only_does_not_suppress_unrelated_checks() {
