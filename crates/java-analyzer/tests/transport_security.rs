@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -15,15 +16,16 @@ fn binary() -> &'static str {
 }
 
 /// 名字要短：macOS 的 socket 路径最多 103 字节，默认路径还要加上缓存目录。
+/// 测试并行执行，用计数区分；时钟的精度不够，两个测试可能取到同一个时间。
 fn test_dir() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = PathBuf::from(format!(
         "/tmp/ja-sec-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos()
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
+    // 失败的测试会留下目录，进程号可能重复
+    let _ = fs::remove_dir_all(&path);
     fs::create_dir(&path).expect("创建测试目录");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("设置测试目录权限");
     path
