@@ -3091,12 +3091,8 @@ fn abstract_enum_constants(
     }
 }
 
-/// 类声明层面的检查：名字是 `name`，类上的诊断报在 `range` 上。
-///
-/// - 擦除之后形参相同的两个方法互不覆写（javac 的 name clash）；
-/// - 具体类没有实现某个抽象方法（返回类型不兼容的同签名方法不算实现）；
-/// - 从父类继承来、用来实现抽象方法的方法不合格：静态方法、访问级别更窄、返回类型不兼容
-///   （javac 报在类上："`A.m()` 不能实现 `I.m()`"）。
+/// 类声明层面的检查：名字是 `name`，类上的诊断报在 `range` 上。除了 [`inherited_method_checks`]，
+/// 具体类没有实现某个抽象方法时也报（返回类型不兼容的同签名方法不算实现）。
 fn missing_implementation(
     db: &dyn Db,
     platform: hir::Platform,
@@ -3105,27 +3101,10 @@ fn missing_implementation(
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
-    let Some(data) = class_data(db, class) else {
+    let Some(methods) = inherited_method_checks(db, platform, class, range, out) else {
         return;
     };
-    if uses_lombok(db, class) || !hierarchy_is_resolved(db, class) {
-        return;
-    }
-    let Some(methods) = inherited_methods(db, platform, class) else {
-        return;
-    };
-    method_clashes(db, class, &methods, range, out);
-    default_method_conflicts(db, platform, class, &methods, range, out);
-    if !matches!(
-        data.kind,
-        ClassKind::Class | ClassKind::Record | ClassKind::Enum
-    ) {
-        return;
-    }
-    if let Some(message) = inherited_implementation_problem(db, platform, class, &methods) {
-        out.push(error(range, DiagnosticCode::InvalidOverride, message));
-    }
-    if data.flags.is_abstract() {
+    if class_data(db, class).is_none_or(|data| data.flags.is_abstract()) {
         return;
     }
     let missing = unimplemented_abstract_methods(db, platform, class, &methods);
@@ -3145,6 +3124,40 @@ fn missing_implementation(
             }
         ),
     ));
+}
+
+/// 继承来的方法之间、以及它们和类自己的方法之间的检查，类上的诊断报在 `range` 上：
+///
+/// - 擦除之后形参相同的两个方法互不覆写（javac 的 name clash）；
+/// - 互不相关的接口的默认方法冲突；
+/// - 从父类继承来、用来实现抽象方法的方法不合格：静态方法、访问级别更窄、返回类型不兼容
+///   （javac 报在类上："`A.m()` 不能实现 `I.m()`"）。
+///
+/// 返回类、枚举、记录的继承方法；接口和判断不了的类返回 `None`。
+fn inherited_method_checks(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+    range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) -> Option<Vec<InheritedMethod>> {
+    let data = class_data(db, class)?;
+    if uses_lombok(db, class) || !hierarchy_is_resolved(db, class) {
+        return None;
+    }
+    let methods = inherited_methods(db, platform, class)?;
+    method_clashes(db, class, &methods, range, out);
+    default_method_conflicts(db, platform, class, &methods, range, out);
+    if !matches!(
+        data.kind,
+        ClassKind::Class | ClassKind::Record | ClassKind::Enum
+    ) {
+        return None;
+    }
+    if let Some(message) = inherited_implementation_problem(db, platform, class, &methods) {
+        out.push(error(range, DiagnosticCode::InvalidOverride, message));
+    }
+    Some(methods)
 }
 
 /// 类自己和父类型里声明的一个方法，父类型的类型实参已经代换进去。
@@ -3178,9 +3191,9 @@ impl InheritedMethod {
                 .all(|(a, b)| same_ty(db, platform, a, b))
     }
 
-    /// 访问级别；接口的方法隐含 public。
+    /// 访问级别；接口的方法除了写明 private 的都隐含 public。
     fn rank(&self) -> u8 {
-        if self.owner_is_interface {
+        if self.owner_is_interface && self.flags.visibility() != Visibility::Private {
             3
         } else {
             visibility_rank(self.flags.visibility())
@@ -3800,6 +3813,12 @@ fn method_clashes(
             if a.name != b.name || a.keys.len() != b.keys.len() {
                 continue;
             }
+            // 静态方法只隐藏父类的方法，和父接口的方法没有关系（javac Check.checkHideClashes）
+            if (a.flags.is_static() && !declared_b && b.owner_is_interface)
+                || (b.flags.is_static() && !declared_a && a.owner_is_interface)
+            {
+                continue;
+            }
             // 两边都要完全确定，并且擦除之后相同。声明处擦除后的签名相同也算：`A<T>.f(T)`
             // 在 `A<String>` 里是 `f(String)`，子类声明的 `f(Object)` 和它擦除后相同
             if !keys_clash(&a.keys, &b.keys) && !keys_clash(&a.declared_keys, &b.declared_keys) {
@@ -4032,7 +4051,6 @@ fn overridden_by_inherited(
             && other.name == method.name
             && other.keys.len() == method.keys.len()
             && !other.flags.is_static()
-            && !(other.owner_is_interface && other.flags.visibility() == Visibility::Private)
             && is_inherited(db, class, other)
             && overrides(db, other.id, method.id)
             && inherited_implements(db, platform, other, method)
@@ -4195,7 +4213,7 @@ fn same_named_methods(
 ///
 /// 类自己声明了同签名的方法时冲突已经由显式覆写解决；父类声明了同签名的方法时接口方法
 /// 不参与继承（抽象方法由缺少实现的检查负责）。具体类的“默认方法 + 抽象方法”只报缺少
-/// 实现，不报冲突（javac 也是如此）。
+/// 实现，不报冲突（javac 也是如此）；有常量带类体的枚举两样都不报（javac 报冲突）。
 fn default_method_conflicts(
     db: &dyn Db,
     platform: hir::Platform,
@@ -4226,11 +4244,7 @@ fn default_method_conflicts(
                 uncertain_own.insert((method.name.to_string(), method.params.len()));
                 continue;
             }
-        } else if uncertain
-            || method.flags.is_static()
-            || (method.owner_is_interface && method.flags.visibility() == Visibility::Private)
-            || !is_inherited(db, class, method)
-        {
+        } else if uncertain || method.flags.is_static() || !is_inherited(db, class, method) {
             continue;
         }
         for group in &mut groups {
@@ -4242,6 +4256,15 @@ fn default_method_conflicts(
         groups.push(vec![method]);
     }
     let copies = std::cell::LazyCell::new(|| visible_copies(db, platform, class));
+    // 返回类型不兼容是另一种冲突，不能去掉。有原始类型、类型实参不一致或几份副本不同（copies 是
+    // None）时，这里看到的签名和继承关系不可靠
+    let more_specific = |n: &InheritedMethod, m: &InheritedMethod| {
+        n.owner != m.owner
+            && hir::is_subclass_of(db, n.owner, m.owner)
+            && (return_type_compatible(db, platform, &n.ret, &m.ret, true)
+                || return_type_compatible(db, platform, &m.ret, &n.ret, true))
+            && copies.is_some()
+    };
     let mut same_in_copies = FxHashMap::default();
     for group in groups {
         if !group.iter().any(|m| is_default_method(m))
@@ -4260,14 +4283,19 @@ fn default_method_conflicts(
         {
             continue;
         }
-        // 互相覆写的声明只留最具体的那个
+        // 只留最具体的声明。和 javac（Types.prune）一样看接口的继承关系，不只看声明处是否覆写：
+        // `Q<T> extends P` 的 `f(T)` 在 `Q<String>` 里压过 `P.f(String)`
+        // 有泛型方法时还要比类型参数，不这样算
+        let no_generic = group
+            .iter()
+            .all(|m| hir::method_data(db, m.id).is_some_and(|d| d.type_params.is_empty()));
         let mut effective: Vec<&InheritedMethod> = group
             .iter()
             .copied()
             .filter(|m| {
-                !group
-                    .iter()
-                    .any(|n| n.id != m.id && overrides(db, n.id, m.id))
+                !group.iter().any(|n| {
+                    n.id != m.id && (overrides(db, n.id, m.id) || no_generic && more_specific(n, m))
+                })
             })
             .collect();
         // 几份副本按名字当成同一个类型：同一个方法被覆写了其中一份的去掉，否则只留一份。只会去掉
@@ -4387,9 +4415,13 @@ fn inherited_implementation_problem(
         let Some(mut implementation) = candidates.next() else {
             continue;
         };
-        // 类自己的重载挡不住父类里真正的实现
-        if implementation.owner == class
-            && is_unrelated_overload(db, class, implementation, abstract_method)
+        // 类自己的重载、没有继承到的方法都挡不住父类里真正的实现；没有继承到、但所在的类自己就
+        // 实现了那个接口的，仍然是（不合格的）实现
+        if (implementation.owner == class
+            && is_unrelated_overload(db, class, implementation, abstract_method))
+            || (!implementation.is_abstract()
+                && !is_inherited(db, class, implementation)
+                && !hir::is_subclass_of(db, implementation.owner, abstract_method.owner))
         {
             let Some(inherited) = candidates.find(|m| {
                 is_inherited(db, class, m) && m.same_params(db, platform, abstract_method)
@@ -7525,6 +7557,17 @@ fn call_resolution_is_certain(
                 .type_of(arg.syntax().text_range())
                 .is_some_and(|ty| !ty.contains_unknown())
         })
+        // Known argument types are not enough when the overload choice itself was a
+        // guess: with lambda / diamond arguments several constructors can pass
+        // applicability (a value-compatible block lambda fits any non-void function
+        // type while its own result type is unknown) or none does, and the pick then
+        // falls back to declaration order — javac resolves a different constructor
+        // there, or rejects the call. An edge like that invents cycles that do not
+        // exist, so only a resolution-backed choice may be followed.
+        && call
+            .arg_list()
+            .and_then(|list| result.call_info(list.syntax().text_range()))
+            .is_some_and(|info| info.choice_certain)
 }
 
 /// JEP 513（JDK 25）：构造器序言（`super(...)` / `this(...)` 之前的语句，以及显式调用的
@@ -8165,7 +8208,13 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     let range = name.syntax().text_range();
                     functional_interface_annotation(db, sema, file, &decl, class, out);
                     cyclic_inheritance(db, sema, file, &decl, class, out);
-                    missing_implementation(db, view.platform, class, &name.text(), range, out);
+                    // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
+                    if enum_has_constant_bodies(&node) {
+                        inherited_method_checks(db, view.platform, class, range, out);
+                        abstract_enum_constants(db, view.platform, class, &node, &name, out);
+                    } else {
+                        missing_implementation(db, view.platform, class, &name.text(), range, out);
+                    }
                 }
                 continue;
             }

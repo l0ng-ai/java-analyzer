@@ -1244,6 +1244,11 @@ impl Analysis {
         })
     }
 
+    /// 文件的 package 声明（连同它的注解；声明前面的文档注释不算）的范围。
+    pub fn package_declaration(&self, file_id: FileId) -> Cancellable<Option<TextRange>> {
+        self.with_db(|db| move_class::package_declaration(db, file_id))
+    }
+
     /// 名为 `name` 的顶层类的名字在文件里的位置。
     pub fn top_level_class_offset(
         &self,

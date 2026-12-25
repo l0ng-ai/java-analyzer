@@ -343,6 +343,73 @@ fn has_plain_arguments(annotation: &ast::Annotation) -> bool {
     })
 }
 
+/// `class`（或它的成员）上的注解 `annotation` 在这个位置不起作用，按没写处理。规则用 Lombok 1.18.48 对照过。
+pub(crate) fn has_no_effect(
+    annotation: &str,
+    class: &ast::TypeDecl,
+    imports: &Imports<'_>,
+) -> bool {
+    // `try (new Object() { .. }.field)`：Lombok 只看声明变量的资源
+    let unseen = |n| ast::Resource::cast(n).is_some_and(|resource| resource.expr().is_some());
+    match annotation.rsplit(['.', '$']).next() {
+        _ if class.syntax().ancestors().any(unseen) => true,
+        // 方法体、匿名类、枚举常量体和 switch 里的类：Lombok 不转发，也不改成工具类
+        Some("Delegate" | "UtilityClass")
+            if class.syntax().ancestors().skip(1).any(|n| {
+                matches!(
+                    n.kind(),
+                    SyntaxKind::BLOCK
+                        | SyntaxKind::SWITCH_BLOCK
+                        | SyntaxKind::NEW_EXPR
+                        | SyntaxKind::ENUM_CONSTANT
+                )
+            }) =>
+        {
+            true
+        }
+        // 工具类是静态的，外层也都要是静态的
+        Some("UtilityClass") => {
+            !enclosing_types(class).all(|outer| is_static_for_lombok(&outer, imports))
+        }
+        _ => false,
+    }
+}
+
+fn enclosing_types(class: &ast::TypeDecl) -> impl Iterator<Item = ast::TypeDecl> {
+    let ancestors = class.syntax().ancestors().skip(1);
+    ancestors.filter_map(ast::TypeDecl::cast)
+}
+
+/// 顶层类也算。没写 `static` 的记录 Lombok 不当作静态的；工具类和它的成员类由 Lombok 变成静态的
+/// （前提是更外层也都是静态的，由调用处检查）。
+fn is_static_for_lombok(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {
+    use ast::TypeDecl::{AnnotationTypeDecl, ClassDecl, InterfaceDecl, RecordDecl};
+    let is_utility = |class: &ast::TypeDecl| {
+        let annotations = class.modifier_list().into_iter();
+        matches!(class, ClassDecl(_))
+            && annotations.flat_map(|m| m.annotations()).any(|a| {
+                let name = segments(&a);
+                name.last().is_some_and(|n| n == "UtilityClass")
+                    && may_be_lombok(&name.join("."), class, imports)
+            })
+    };
+    let modifiers = class.modifier_list();
+    !matches!(class, ClassDecl(_) | RecordDecl(_))
+        || modifiers.is_some_and(|m| m.has(SyntaxKind::STATIC_KW))
+        || is_utility(class)
+        || match enclosing_types(class).next() {
+            Some(outer) => {
+                matches!(outer, InterfaceDecl(_) | AnnotationTypeDecl(_)) || is_utility(&outer)
+            }
+            // 紧凑源文件顶层的类是隐式类的成员
+            None => !class
+                .syntax()
+                .ancestors()
+                .find_map(ast::CompilationUnit::cast)
+                .is_some_and(|cu| crate::lower::is_compact_source(&cu)),
+        }
+}
+
 /// `class` 有哪些构造器、各有几个形参是确定的。还要看整个文件（[`file_is_plain`]）和
 /// `lombok.config`（[`config_is_harmless`]）。
 pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {

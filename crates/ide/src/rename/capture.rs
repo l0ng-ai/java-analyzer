@@ -3,15 +3,21 @@
 //! `Foo(int n) { count = n; }` 里把字段 `count` 改成 `n`，不加限定就成了 `n = n`；把形参改成
 //! 某个字段的名字时，方法体里对这个字段的简单名引用也会变成对形参的引用。这些引用写成
 //! `this.n`、`Outer.this.n` 或 `Foo.n`；写不出限定的（匿名类的外层实例、局部变量）拒绝改名。
+//!
+//! 选择器类型未知的 `case` 标签分不清是常量变量还是枚举常量时也拒绝，见 [`check_label`]。
 
 use base_db::Db;
 use hir::{
-    class_data, field_flags, inherited_field, is_subclass_of, resolve_simple_type, ClassId,
-    ClassKind, Definition, FieldId, InheritedField, LocalDef, Modifiers, Platform, Semantics,
-    SourceFile, Ty, TypeNs, Visibility,
+    class_data, field_flags, inherited_field, is_subclass_of, is_subtype, resolve_simple_type,
+    ClassId, ClassKind, Definition, FieldId, InheritedField, LocalDef, Modifiers, Name, Platform,
+    Semantics, SourceFile, Ty, TypeNs, Visibility,
 };
-use ide_db::{diamond::find_diamond_anonymous, search::find_references};
-use rustc_hash::FxHashMap;
+use ide_db::{
+    diamond::find_diamond_anonymous,
+    search::find_references,
+    symbol_index::{library_enums, source_enums_with_constant},
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange, TextSize,
@@ -458,6 +464,169 @@ fn is_enum_label(db: &dyn Db, node: &SyntaxNode, field: FieldId) -> bool {
             .ancestors()
             .nth(2)
             .is_some_and(|n| n.kind() == SyntaxKind::SWITCH_LABEL)
+}
+
+/// 限定的标签（`K.A`）里常量属于哪个类；限定名解析不出来时只有写出来的类名。
+enum LabelOwner {
+    Class(ClassId),
+    Named(Name),
+}
+
+/// 一个 switch 的标签：常量的名字（限定的还有所属的类），以及模式的类型。
+struct SwitchLabels {
+    constants: Vec<(Name, Option<LabelOwner>)>,
+    patterns: Vec<Ty>,
+}
+
+impl SwitchLabels {
+    /// 全部标签都可能属于枚举 `class`。
+    fn fit(
+        &self,
+        db: &dyn Db,
+        platform: Platform,
+        class: ClassId,
+        constants: &FxHashSet<Name>,
+    ) -> bool {
+        self.constants.iter().all(|(name, owner)| {
+            constants.contains(name)
+                && match owner {
+                    None => true,
+                    Some(LabelOwner::Class(owner)) => *owner == class,
+                    Some(LabelOwner::Named(owner)) => {
+                        class_data(db, class).is_some_and(|data| data.name == *owner)
+                    }
+                }
+        }) && self
+            .patterns
+            .iter()
+            .all(|ty| is_subtype(db, platform, &Ty::class(class), ty))
+    }
+}
+
+type EnumConstants = (ClassId, FxHashSet<Name>);
+
+/// 一次改名里，按（平台，旧名字，新名字）记住同时有这两个常量的枚举。没有新名字的枚举不用管：标签
+/// 真是它的常量时，改完编译不过，不会不声不响。
+#[derive(Default)]
+pub(super) struct LabelEnums(FxHashMap<(Platform, Name, String), Vec<EnumConstants>>);
+
+impl LabelEnums {
+    fn get(
+        &mut self,
+        db: &dyn Db,
+        platform: Platform,
+        name: &Name,
+        new_text: &str,
+    ) -> &[EnumConstants] {
+        self.0
+            .entry((platform, name.clone(), new_text.to_string()))
+            .or_insert_with(|| {
+                source_enums_with_constant(db, name)
+                    .into_iter()
+                    .chain(library_enums(db, platform))
+                    .filter_map(|class| {
+                        let constants: FxHashSet<Name> = class_data(db, class)?
+                            .fields
+                            .iter()
+                            .filter(|field| field.is_enum_constant())
+                            .map(|field| field.name.clone())
+                            .collect();
+                        (constants.contains(name) && constants.contains(new_text))
+                            .then_some((class, constants))
+                    })
+                    .collect()
+            })
+    }
+}
+
+/// `block` 里的标签；有不可能属于枚举的标签（字面量等）时为空。
+fn switch_labels(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    block: &ast::SwitchBlock,
+) -> Option<SwitchLabels> {
+    let mut labels = SwitchLabels {
+        constants: Vec::new(),
+        patterns: Vec::new(),
+    };
+    for label in block.cases().filter_map(|case| case.label()) {
+        for expr in label.exprs() {
+            match &expr {
+                ast::Expr::NameExpr(it) => labels
+                    .constants
+                    .extend(it.name_ref().map(|name| (name.text(), None))),
+                ast::Expr::FieldAccess(it) => {
+                    let Some(name) = it.name_ref() else {
+                        continue;
+                    };
+                    let owner = match sema.classify_name_ref(file, &name) {
+                        Some(Definition::Field(field)) => Some(LabelOwner::Class(field.class)),
+                        _ => match it.receiver() {
+                            Some(ast::Expr::NameExpr(it)) => it.name_ref(),
+                            Some(ast::Expr::FieldAccess(it)) => it.name_ref(),
+                            _ => None,
+                        }
+                        .map(|name| LabelOwner::Named(name.text())),
+                    };
+                    labels.constants.push((name.text(), owner));
+                }
+                _ if expr.syntax().text() == "null" => {}
+                _ => return None,
+            }
+        }
+        for pattern in label.patterns() {
+            let ty = match &pattern {
+                ast::Pattern::TypePattern(it) => it.ty(),
+                ast::Pattern::RecordPattern(it) => it.ty(),
+                ast::Pattern::UnnamedPattern(_) => None,
+            };
+            labels
+                .patterns
+                .extend(ty.map(|ty| sema.resolve_type(file, &ty)));
+        }
+    }
+    Some(labels)
+}
+
+/// 要改的这处引用是 `case` 里的简单名，选择器的类型未知，而且有枚举包含这个 switch 的全部标签和
+/// 新名字时返回错误信息：标签可能是那个枚举的常量，跟着改会悄悄换成另一个常量。
+pub(super) fn check_label(
+    db: &dyn Db,
+    file: SourceFile,
+    range: TextRange,
+    new_text: &str,
+    enums: &mut LabelEnums,
+) -> Result<(), String> {
+    let Some(name_ref) = simple_name_at(db, file, range) else {
+        return Ok(());
+    };
+    let sema = Semantics::new(db);
+    let Some(block) = sema.unknown_selector_label(file, &name_ref) else {
+        return Ok(());
+    };
+    let platform = Platform::of_file(db, file);
+    let name = name_ref.text();
+    let enums = enums.get(db, platform, &name, new_text);
+    if enums.is_empty() {
+        return Ok(());
+    }
+    let Some(labels) = switch_labels(&sema, file, &block) else {
+        return Ok(());
+    };
+    let Some(data) = enums
+        .iter()
+        .find(|(class, constants)| labels.fit(db, platform, *class, constants))
+        .and_then(|(class, _)| class_data(db, *class))
+    else {
+        return Ok(());
+    };
+    let line = base_db::line_index(db, file).line_col(range.start()).line + 1;
+    Err(base_db::tr!(
+        "`{}.java` 第 {line} 行的 `case {name}` 可能是枚举 `{}` 的常量：switch 选择器的类型未知",
+        "`case {name}` at `{}.java` line {line} may be a constant of the enum `{}`: the type of the switch selector is unknown",
+        file.name(db),
+        data.name
+    ))
 }
 
 fn simple_names<'a>(

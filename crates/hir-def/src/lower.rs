@@ -290,6 +290,7 @@ impl Ctx<'_> {
             nested: Vec::new(),
             outer: outer.map(|o| SmolStr::new(o.binary_name)),
             annotations,
+            delegate_filters: Vec::new(),
             targets: if kind == ClassKind::Annotation {
                 declared_targets(decl.modifier_list())
             } else {
@@ -402,9 +403,11 @@ impl Ctx<'_> {
         lombok.class = data.annotations.clone();
         lombok.retain(|annotation| {
             crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
+                && !crate::lombok_constructors::has_no_effect(annotation, decl, &self.imports)
         });
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
-        for generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config) {
+        let members = &mut self.classes[slot + 1..];
+        for generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config, members) {
             // 用户自己写了一部分的同名成员类型（定制的构建器）：只补缺的成员
             let existing = self.classes[slot + 1..]
                 .iter_mut()
@@ -529,6 +532,7 @@ impl Ctx<'_> {
             nested: Vec::new(),
             outer: None,
             annotations: Vec::new(),
+            delegate_filters: Vec::new(),
             targets: None,
             decl: Some(decl_idx),
             is_source: true,
@@ -636,6 +640,7 @@ impl Ctx<'_> {
             nested: Vec::new(),
             outer: Some(SmolStr::new(outer)),
             annotations: Vec::new(),
+            delegate_filters: Vec::new(),
             targets: None,
             decl: Some(decl_idx),
             is_source: true,

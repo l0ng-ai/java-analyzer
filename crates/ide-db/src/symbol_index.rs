@@ -10,7 +10,7 @@ use std::sync::Arc;
 use base_db::{workspace, Db, SourceFile};
 use classfile::access;
 use hir::{item_tree, ClassId, Definition, FieldId, MethodId, Modifiers};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
 use crate::{fuzzy::fuzzy_score, SymbolKind};
@@ -882,6 +882,52 @@ pub fn static_member_owners(db: &dyn Db, platform: hir::Platform, name: &str) ->
     classes.sort_unstable();
     classes.dedup();
     classes
+}
+
+/// 工作区源码里声明了枚举常量 `name` 的枚举。
+pub fn source_enums_with_constant(db: &dyn Db, name: &str) -> Vec<ClassId> {
+    source_symbol_index(db)
+        .exact(name)
+        .into_iter()
+        .filter(|entry| entry.kind == SymbolKind::EnumConstant)
+        .filter_map(|entry| match entry.def {
+            Definition::Field(field) => Some(field.class),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 依赖库和 JDK 里的公开枚举。JDK 内部包里没有无条件导出的不算：工作区的代码用不到。
+pub fn library_enums(db: &dyn Db, platform: hir::Platform) -> Vec<ClassId> {
+    let index = binary_class_index(db, platform);
+    let summaries = index.class_path.summaries();
+    let graph = hir::module_graph(db, platform);
+    let exported: Option<FxHashSet<String>> = graph.get("java.base").map(|_| {
+        graph
+            .iter()
+            .flat_map(|module| module.exports.iter())
+            .filter(|(_, targets)| targets.is_empty())
+            .map(|(package, _)| package.replace('.', "/"))
+            .collect()
+    });
+    let usable = |name: &str| {
+        !["sun/", "com/sun/", "jdk/"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || exported.as_ref().is_none_or(|exported| {
+                name.rsplit_once('/')
+                    .is_none_or(|(package, _)| exported.contains(package))
+            })
+    };
+    index
+        .index
+        .entries()
+        .iter()
+        .filter(|(_, (_, kind))| *kind == SymbolKind::Enum)
+        .map(|(_, (idx, _))| &summaries[*idx as usize].name)
+        .filter(|name| usable(name))
+        .map(|name| ClassId::primary(db, platform, name))
+        .collect()
 }
 
 /// 按名字模糊检索可以静态导入的成员，至多 `limit` 条，同一个类里的同名成员只算一条。

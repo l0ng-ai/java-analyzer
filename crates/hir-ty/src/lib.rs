@@ -1,6 +1,7 @@
 //! 类型层：类型表示、子类型、成员查找、重载决议、方法体推断。
 
 mod body_tree;
+mod constness;
 mod infer;
 mod lower;
 mod members;
@@ -10,6 +11,7 @@ mod ty;
 
 pub use crate::{
     body_tree::{body_member, body_tree, BodyTree},
+    constness::never_in_constant,
     infer::{
         body_syntax, infer, infer_annotation_value, BodyId, CallInfo, InferDiagnostic,
         InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind, Resolution,

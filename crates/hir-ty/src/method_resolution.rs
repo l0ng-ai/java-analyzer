@@ -481,6 +481,11 @@ pub struct Call {
     pub applicable: bool,
     /// 能确定调用有歧义时，另一个同样适用、又不比选中者更不具体的候选
     pub ambiguous: Option<MethodId>,
+    /// This candidate was picked by guessing: no candidate applies and this is the
+    /// first one with a fitting arity, or several apply and none is more specific
+    /// (picking by declaration order is not resolution). Diagnostics that need a
+    /// definite callee (a constructor-call cycle, for example) must not trust it.
+    pub tentative: bool,
 }
 
 impl Call {
@@ -920,6 +925,7 @@ pub fn resolve_call(
                 varargs_expanded,
                 applicable: true,
                 ambiguous: None,
+                tentative: false,
             };
             for (idx, arg) in args.iter().enumerate() {
                 if let Arg::Ty(arg_ty) = arg {
@@ -1009,6 +1015,9 @@ pub fn resolve_call(
                         sig.ret = Ty::Unknown;
                         call.sig = Arc::new(sig);
                     }
+                    // Nobody is more specific and the ambiguity cannot be proven: the
+                    // declaration-order pick above is a guess, not resolution
+                    call.tentative = true;
                 }
                 call
             }
@@ -1018,6 +1027,7 @@ pub fn resolve_call(
     // 没有适用的候选：返回参数个数最接近的一个，让跳转、悬停等功能仍然可用
     fallback.map(|call| Call {
         applicable: false,
+        tentative: true,
         ..call
     })
 }
@@ -1105,6 +1115,7 @@ pub fn certainly_violates_bounds(
         varargs_expanded: false,
         applicable: true,
         ambiguous: None,
+        tentative: false,
     };
     for (idx, arg) in args.iter().enumerate() {
         match arg {

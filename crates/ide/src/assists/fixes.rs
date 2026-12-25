@@ -213,6 +213,14 @@ pub(super) fn create_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     else {
         return;
     };
+    // 多半是枚举常量，也看不出该建什么类型的常量
+    if ctx
+        .sema
+        .unknown_selector_label(ctx.file, &name_ref)
+        .is_some()
+    {
+        return;
+    }
     let name = name_ref.text();
     // 大写开头的多半是没导入的类型，交给 add_import
     if name.starts_with(|c: char| c.is_uppercase()) && name.chars().any(|c| c.is_lowercase()) {
