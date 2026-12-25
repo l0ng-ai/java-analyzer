@@ -188,9 +188,10 @@ plain stdio instead of exiting with an error.
   validation (involving the importer, `ProjectGraph`/`ModuleData`, and the linking layer).
 
 ## Validation
-- `cargo test -p java-analyzer --bin java-analyzer`: 175 passed (after merging upstream
-  `01e283f`; 173 come from this branch, including upstream's
-  `closing_a_file_falls_back_to_its_current_disk_contents`). Coverage:
+- `cargo test -p java-analyzer --bin java-analyzer`: 182 passed (after merging upstream
+  `9a6667b`; 173 come from this branch, including upstream's
+  `closing_a_file_falls_back_to_its_current_disk_contents` and
+  `maven_home_triggers_reload`). Coverage:
   - two clients share one daemon and workspace, with responses routed to the right
     client;
   - one client's `shutdown`/`exit` does not affect other windows; a single-client
@@ -224,8 +225,8 @@ plain stdio instead of exiting with an error.
   the window's process group; after `SIGKILL` to the window's process group the daemon
   stays alive and serves a new window; after the last client disconnects it exits on the
   idle timeout and removes the socket.
-- `cargo test -p base-db` (7 passed) and `cargo test -p ide-diagnostics` (469 passed);
-  `cargo test -p java-analyzer --test per_root_jdk` (20 passed),
+- `cargo test -p base-db` (8 passed) and `cargo test -p ide-diagnostics` (482 passed);
+  `cargo test -p java-analyzer --test per_root_jdk` (21 passed),
   `cargo test -p java-analyzer --test detached_daemon` (1 passed),
   `cargo test -p java-analyzer --test transport_security` (3 passed);
   `cargo check --workspace --all-targets` passes; `cargo test --workspace` passes.
