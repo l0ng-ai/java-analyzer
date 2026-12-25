@@ -95,6 +95,7 @@ fn lombok_config_tracked(
     }
     let mut config = crate::lombok::LombokConfig {
         unknown_constructors: !lombok_configs_are_harmless(db, workspace(db)),
+        sets_accessors: lombok_configs_set_accessors(db, workspace(db)),
         ..Default::default()
     };
     for (_, text) in chain.iter().rev() {
@@ -111,6 +112,16 @@ fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace) -> bool {
         .map(|(_, text)| text)
         .chain(ws.lombok_configs(db).iter())
         .all(|text| crate::lombok_constructors::config_is_harmless(text))
+}
+
+/// 找得到的 `lombok.config` 里有 `lombok.accessors.*`。和上面一样不按目录分。
+#[salsa::tracked]
+fn lombok_configs_set_accessors(db: &dyn Db, ws: base_db::Workspace) -> bool {
+    lombok_config_files(db, ws)
+        .iter()
+        .map(|(_, text)| text)
+        .chain(ws.lombok_configs(db).iter())
+        .any(|text| crate::lombok::config_key(text).contains("lombok.accessors."))
 }
 
 /// 文件的签名级摘要。方法体内的编辑不会改变返回值，salsa 因此不会让下游失效。

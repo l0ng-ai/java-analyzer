@@ -473,6 +473,51 @@ fn lombok_config_applies_per_directory() {
     );
 }
 
+/// 从带构建器的类里删掉一个字段，别的文件里的用法都要报，改回来又都不报（l0ng-ai/java-analyzer#890）。
+#[test]
+fn deleted_field_of_a_builder_class_reaches_other_files() {
+    for annotations in [
+        "@lombok.Data",
+        "@lombok.Data @lombok.Builder",
+        "@lombok.Data @lombok.experimental.SuperBuilder",
+    ] {
+        let mut fx = fixture(&format!(
+            "{MINICORE}//- /a/Dto.java\npackage a; {annotations} class Dto {{ public String name; private int age; }}\n\
+             //- /a/Impl.java\npackage a; class Impl {{ void run(Dto x) {{ Object o = x.name; x.getName(); x.setName(null);{} }} }}\n",
+            if annotations == "@lombok.Data" {
+                ""
+            } else {
+                " Dto.builder().age(1).name(null).build();"
+            },
+        ));
+        let (dto, user) = (source(&fx, "/a/Dto.java"), source(&fx, "/a/Impl.java"));
+        let unresolved = |db: &RootDatabase| {
+            let mut found = diagnostics_of(db, user).0;
+            found.retain(|d| d.starts_with("Unresolved"));
+            found
+        };
+        let none: Vec<String> = Vec::new();
+        assert_eq!(unresolved(&fx.db), none, "{annotations}");
+        replace(&mut fx.db, dto, "public String name; ", "");
+        let mut expected = vec![
+            "UnresolvedField name",
+            "UnresolvedMethod getName",
+            "UnresolvedMethod setName",
+        ];
+        if annotations != "@lombok.Data" {
+            expected.push("UnresolvedMethod name");
+        }
+        assert_eq!(unresolved(&fx.db), expected, "{annotations}");
+        replace(
+            &mut fx.db,
+            dto,
+            "private int age;",
+            "public String name; private int age;",
+        );
+        assert_eq!(unresolved(&fx.db), none, "{annotations}");
+    }
+}
+
 /// 工程外面的 `lombok.config` 只决定构造器是否确定，不改变生成的成员。
 #[test]
 fn outer_lombok_configs_only_affect_known_constructors() {

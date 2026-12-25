@@ -483,6 +483,8 @@ pub struct LombokConfig {
     pub default_private: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
+    /// 同样的范围里有 `lombok.config` 写了 `lombok.accessors.*`：构建器的设置方法叫什么受它影响，没有建模
+    pub sets_accessors: bool,
 }
 
 impl LombokConfig {
@@ -1572,6 +1574,9 @@ fn field_name_constants(
 
 /// 把生成的成员类型合并进用户自己写了一部分的同名类（常见的定制构建器的方式）：只补没写的成员。
 pub(crate) fn merge_into(existing: &mut ClassData, generated: ClassData) {
+    if generated.flags.contains(Modifiers::LOMBOK_KNOWN_BUILDER) {
+        existing.flags.insert(Modifiers::LOMBOK_KNOWN_BUILDER);
+    }
     for m in generated.methods {
         if m.is_constructor || declared(existing, &m.name, m.params.len()) {
             continue;

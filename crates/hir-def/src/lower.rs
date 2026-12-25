@@ -172,12 +172,19 @@ pub fn lower_file_with(
         ..
     } = ctx;
     let mut classes: Vec<ClassData> = classes.into_iter().flatten().collect();
-    let known = |class: &ClassData| class.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
-    if classes.iter().any(known) && !crate::lombok_constructors::file_is_plain(cu) {
-        for class in &mut classes {
-            class
-                .flags
-                .remove(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | Modifiers::LOMBOK_KNOWN_MEMBERS);
+    for (what, flags) in [
+        (Known::Constructors, Modifiers::LOMBOK_KNOWN_CONSTRUCTORS),
+        (
+            Known::Members,
+            Modifiers::LOMBOK_KNOWN_MEMBERS | Modifiers::LOMBOK_KNOWN_BUILDER,
+        ),
+    ] {
+        if classes.iter().any(|class| class.flags.0 & flags != 0)
+            && !crate::lombok_constructors::file_is_plain(cu, what)
+        {
+            for class in &mut classes {
+                class.flags.remove(flags);
+            }
         }
     }
     let classes = classes.into_iter().map(Arc::new).collect();
@@ -417,13 +424,27 @@ impl Ctx<'_> {
         if known(Known::Constructors) {
             data.flags.insert(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
             lombok.only_tolerated = crate::lombok_constructors::only_tolerated_constructors(decl);
-            if known(Known::Members) {
-                data.flags.insert(Modifiers::LOMBOK_KNOWN_MEMBERS);
-            }
         }
+        let known_members = known(Known::Members);
+        if known_members {
+            data.flags.insert(Modifiers::LOMBOK_KNOWN_MEMBERS);
+        }
+        // 首字母转大写时，ASCII 以外的字母有的和 Lombok 转得不一样（`ß`）
+        let plain_names = !data.fields.iter().any(|f| {
+            f.name
+                .starts_with(|c: char| !c.is_ascii() && c.is_lowercase())
+        });
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         let members = &mut self.classes[slot + 1..];
-        for generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config, members) {
+        for mut generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config, members) {
+            // 成员都确定的类只会生成构建器这一个成员类型
+            if known_members
+                && plain_names
+                && !self.lombok_config.sets_accessors
+                && crate::lombok_constructors::declares_plain_builder(decl, &generated.name)
+            {
+                generated.flags.insert(Modifiers::LOMBOK_KNOWN_BUILDER);
+            }
             // 用户自己写了一部分的同名成员类型（定制的构建器）：只补缺的成员
             let existing = self.classes[slot + 1..]
                 .iter_mut()

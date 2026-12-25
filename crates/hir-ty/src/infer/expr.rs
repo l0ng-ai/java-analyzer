@@ -1143,17 +1143,27 @@ fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) ->
 /// 类或外层类上有没有 [`LOMBOK_WITHOUT_STATIC_MEMBERS`] 以外的 Lombok 注解（或者看不出来有没有）。
 /// `only_methods`：只关心方法，日志注解不算，单个导入的别的库的注解也不算。
 fn has_other_lombok_annotation(db: &dyn base_db::Db, class: ClassId, only_methods: bool) -> bool {
+    lombok_annotation_adds(db, class, only_methods, false)
+}
+
+/// 同 [`has_other_lombok_annotation`]；`ignore_own_builder`：`class` 自己（不含外层类）的构建器注解不算。
+fn lombok_annotation_adds(
+    db: &dyn base_db::Db,
+    class: ClassId,
+    only_methods: bool,
+    ignore_own_builder: bool,
+) -> bool {
     if class_header(db, class).is_none_or(|data| data.flags.contains(Modifiers::SYNTHETIC)) {
         return true;
     }
-    std::iter::successors(Some(class), |class| hir_def::outer_class(db, *class)).any(|class| {
-        let Some(data) = class_header(db, class) else {
+    std::iter::successors(Some(class), |class| hir_def::outer_class(db, *class)).any(|current| {
+        let Some(data) = class_header(db, current) else {
             return true;
         };
         if data.flags.contains(Modifiers::LOMBOK_MEMBER_GENERATES) {
             return true;
         }
-        let scope = class_source_file(db, class).map(|file| hir_def::file_scope(db, file));
+        let scope = class_source_file(db, current).map(|file| hir_def::file_scope(db, file));
         // 在 Lombok 自己的包里，注解不用 import，认不出来
         if scope
             .as_ref()
@@ -1169,6 +1179,9 @@ fn has_other_lombok_annotation(db: &dyn base_db::Db, class: ClassId, only_method
             }) && !name.is_some_and(|name| {
                 LOMBOK_WITHOUT_STATIC_MEMBERS.contains(&name)
                     || only_methods && LOMBOK_LOGS.contains(&name)
+                    || ignore_own_builder
+                        && current == class
+                        && matches!(name, "Builder" | "SuperBuilder")
             })
         })
     })
@@ -1184,10 +1197,11 @@ const LOMBOK_CONSTRUCTORS: &[&str] = &[
 ];
 
 /// `getName` / `setName` / `isName` / `withName` 里的 `Name`；不是访问器的写法返回 `None`。
-fn accessor_property(name: &str) -> Option<&str> {
+/// `any_case`：`getaField` 也算，beanspec 的规则和 ASCII 以外的字母会这样。
+fn accessor_property(name: &str, any_case: bool) -> Option<&str> {
     ["get", "set", "is", "with"].iter().find_map(|prefix| {
         name.strip_prefix(prefix)
-            .filter(|rest| rest.starts_with(|c: char| !c.is_lowercase()))
+            .filter(|rest| any_case || rest.starts_with(|c: char| !c.is_lowercase()))
     })
 }
 
@@ -1197,6 +1211,19 @@ fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) 
     let Some(data) = class_data(db, class) else {
         return false;
     };
+    let known = data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS);
+    // 构造器也确定的类早就在报
+    let already_reported = known && data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+    // 构建器还带来 `$default$x`、`$fillValuesFrom` 这样的方法，没有建模
+    if name.starts_with('$')
+        && (data.flags.contains(Modifiers::LOMBOK_KNOWN_BUILDER)
+            || data.flags.contains(Modifiers::LOMBOK_BUILDER) && !already_reported)
+    {
+        return false;
+    }
+    if data.flags.contains(Modifiers::LOMBOK_KNOWN_BUILDER) {
+        return true;
+    }
     if data.flags.contains(Modifiers::SYNTHETIC)
         || data
             .fields
@@ -1205,8 +1232,8 @@ fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) 
     {
         return false;
     }
-    let property = accessor_property(name);
-    let known = data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS);
+    // 早就在报的类名字照旧比；新报的比得更宽
+    let property = accessor_property(name, known && !already_reported);
     if class_may_have_lombok_static_members(db, class) {
         // `@Builder`、日志注解等加的成员只有在整个类都认得时才算得准
         let outer_is_plain = hir_def::outer_class(db, class)
@@ -1247,7 +1274,7 @@ fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) 
     if has_unmodeled_lombok_members(db, class)
         || has_other_lombok_annotation(db, class, true)
         // 静态工厂方法的名字可能取不出来
-        || !data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS)
+        || !data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | Modifiers::LOMBOK_KNOWN_MEMBERS)
             && LOMBOK_CONSTRUCTORS
                 .iter()
                 .any(|annotation| has_lombok_annotation(db, class, Some(annotation)))
@@ -1297,6 +1324,15 @@ fn only_logging_lombok(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool
                 })
             },
         )
+}
+
+/// 类上的 `@Builder` / `@SuperBuilder` 以外，Lombok 没有给类加看不见的静态字段或成员类型。这两个注解不加字段，只加
+/// 一个成员类型（构建器）：从值上访问（`by_value`）时名字不会指它，所以类里别的写法认不认得都行；从类型上访问时要
+/// 知道它叫什么。
+fn only_builder_adds_static_members(db: &dyn base_db::Db, class: ClassId, by_value: bool) -> bool {
+    class_header(db, class)
+        .is_some_and(|data| by_value || data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS))
+        && !lombok_annotation_adds(db, class, false, true)
 }
 
 /// 类及其所有祖先的声明父类型是否都解析成功。
@@ -1763,11 +1799,11 @@ impl InferCtx<'_> {
                 let Some(receiver) = it.receiver() else {
                     return Value::Ty(Ty::Unknown);
                 };
-                let receiver = self.infer_value(&receiver, None);
+                let value = self.infer_value(&receiver, None);
                 let Some(name_ref) = it.name_ref() else {
                     return Value::Ty(Ty::Unknown);
                 };
-                return self.resolve_member(receiver, &name_ref);
+                return self.resolve_member(&receiver, value, &name_ref);
             }
             ast::Expr::MethodCall(it) => self.infer_method_call(it, expected, declared_target),
             ast::Expr::ExplicitConstructorCall(it) => {
@@ -2572,7 +2608,12 @@ impl InferCtx<'_> {
         Value::Ty(Ty::Unknown)
     }
 
-    fn resolve_member(&mut self, receiver: Value, name_ref: &ast::NameRef) -> Value {
+    fn resolve_member(
+        &mut self,
+        receiver_expr: &ast::Expr,
+        receiver: Value,
+        name_ref: &ast::NameRef,
+    ) -> Value {
         let db = self.db;
         let name = name_ref.text();
         let range = name_ref.syntax().text_range();
@@ -2617,7 +2658,12 @@ impl InferCtx<'_> {
                 }
                 let can_report = self.can_report_missing_member(&ty)
                     || matches!(&ty, Ty::Class(class, _)
-                        if !ty.contains_unknown() && self.can_report_missing_field(*class, &name));
+                    if !ty.contains_unknown()
+                        && self.can_report_missing_field(
+                            *class,
+                            &name,
+                            Some(self.type_is_certain(receiver_expr)),
+                        ));
                 if can_report {
                     let receiver = ty.display(db);
                     self.diagnostic(
@@ -2654,7 +2700,7 @@ impl InferCtx<'_> {
                         .insert(range, Resolution::Class(nested));
                     return Value::Type(nested);
                 }
-                if self.can_report_missing_field(class, &name) {
+                if self.can_report_missing_field(class, &name, None) {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -2753,7 +2799,9 @@ impl InferCtx<'_> {
 
     /// 找不到名为 `name` 的方法时能否报错。比 [`Self::can_report_missing_member`] 宽松：带 Lombok
     /// 注解的类，能确定没有生成这个方法时也报。
-    fn can_report_missing_method(&self, receiver: &Ty, name: &str) -> bool {
+    ///
+    /// `certain`：接收者的类型是确定的。`@SuperBuilder` 的构建器带通配符的类型参数，链式调用的结果可能推成父类。
+    fn can_report_missing_method(&self, receiver: &Ty, name: &str, certain: bool) -> bool {
         if self.can_report_missing_member(receiver) {
             return true;
         }
@@ -2770,6 +2818,9 @@ impl InferCtx<'_> {
         }
         let supers = all_supers(db, *class);
         let mut classes = std::iter::once(*class).chain(supers.iter().copied());
+        if !certain && self.has_super_builder(*class) {
+            return false;
+        }
         classes.clone().all(|class| {
             !class_may_have_lombok_members(db, class) || lombok_surely_lacks_method(db, class, name)
         }) || classes.all(|class| lombok_adds_no_method_like(db, class, name))
@@ -2777,7 +2828,8 @@ impl InferCtx<'_> {
 
     /// `Type.name`、`value.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`]
     /// 宽松：只生成方法的 Lombok 注解（`@Getter`、`@Data`）不影响字段和枚举常量的查找。
-    fn can_report_missing_field(&self, class: ClassId, name: &str) -> bool {
+    /// `value`：从值上访问时是 `Some`，里面是值的类型是否确定（见 [`Self::can_report_missing_method`]）。
+    fn can_report_missing_field(&self, class: ClassId, name: &str, value: Option<bool>) -> bool {
         let db = self.db;
         if self.can_report_missing_member(&Ty::class(class)) {
             return true;
@@ -2789,7 +2841,71 @@ impl InferCtx<'_> {
             && self.hierarchy_is_resolved(class)
             && std::iter::once(class)
                 .chain(all_supers(db, class).iter().copied())
-                .all(|class| !class_may_have_lombok_static_members(db, class))
+                .all(|class| {
+                    !class_may_have_lombok_static_members(db, class)
+                        || only_builder_adds_static_members(db, class, value.is_some())
+                })
+            && match value {
+                Some(certain) => certain || !self.has_super_builder(class),
+                // `@SuperBuilder` 还生成 `XBuilderImpl`，没有建模
+                None => !name.ends_with("Impl") || !self.has_super_builder(class),
+            }
+    }
+
+    /// `Foo.builder().a(..).b(..)` 这样在 `@SuperBuilder` 的构建器上连着调用设置方法时，开头的构建器的类型。
+    /// 设置方法都返回构建器自己的类型变量 `B`，所以整条链的成员和开头的一样；中途推断出的类型可能退成
+    /// 父类的构建器，不拿来下结论。
+    fn super_builder_chain_start(&self, receiver: &ast::Expr) -> Option<Ty> {
+        let db = self.db;
+        let is_generated = |class: ClassId| {
+            class_header(db, class).is_some_and(|data| {
+                data.flags
+                    .contains(Modifiers::LOMBOK_KNOWN_BUILDER | Modifiers::SYNTHETIC)
+            })
+        };
+        let mut start = receiver.clone();
+        while let ast::Expr::MethodCall(call) = &start {
+            let range = call.name_ref()?.syntax().text_range();
+            let Some(Resolution::Method(method)) = self.result.resolution(range) else {
+                return None;
+            };
+            // 类型变量里最后一个是 `B`；`build()` 返回的是它前面的 `C`
+            let Ty::TypeParam(ret) = method_sig(db, *method).ret else {
+                break;
+            };
+            let last = class_header(db, method.class).map_or(0, |data| data.type_params.len());
+            if ret.idx as usize + 1 != last {
+                return None;
+            }
+            if !is_generated(method.class)
+                || !method_flags(self, *method).contains(Modifiers::SYNTHETIC)
+            {
+                return None;
+            }
+            start = call.receiver()?;
+        }
+        if start.syntax() == receiver.syntax() || !self.type_is_certain(&start) {
+            return None;
+        }
+        let ty = self.result.type_of(start.syntax().text_range())?.clone();
+        let Ty::Class(class, args) = &ty else {
+            return None;
+        };
+        // 设置方法返回的是最后一个实参：它写成了子类的构建器时，后面的成员比起点的多
+        (matches!(args.last(), Some(Ty::Wildcard(Wildcard::Unbounded)))
+            && is_generated(*class)
+            && all_supers(db, *class).iter().all(|class| {
+                is_generated(*class) || class.binary_name(db).as_str() == "java/lang/Object"
+            }))
+        .then_some(ty)
+    }
+
+    /// 类、外层类或者它们的祖先带 `@SuperBuilder`。
+    fn has_super_builder(&self, class: ClassId) -> bool {
+        let db = self.db;
+        std::iter::once(class)
+            .chain(all_supers(db, class).iter().copied())
+            .any(|class| class_or_outer_has_lombok_annotation(db, class, Some("SuperBuilder")))
     }
 
     /// 报"实参不匹配"时候选是否完整：继承关系都解析成功即可，Lombok 注解不阻止
@@ -3174,9 +3290,23 @@ impl InferCtx<'_> {
         }
         if candidates.is_empty() {
             self.infer_args_untargeted(&args);
+            // `@SuperBuilder` 的设置方法返回类型变量，按链条开头的构建器判断
+            let chain_start = receiver_expr
+                .as_ref()
+                .and_then(|receiver| self.super_builder_chain_start(receiver))
+                .filter(|ty| lookup_methods(db, self.platform, ty, &name).is_empty());
+            let is_builder_chain = chain_start.is_some();
+            let receiver_ty = chain_start.or(receiver_ty);
             let can_report = match &receiver_ty {
                 Some(ty) if self.in_local_class_with_this(ty) => false,
-                Some(ty) => self.can_report_missing_method(ty, &name),
+                Some(ty) => {
+                    let certain = receiver_is_type
+                        || is_builder_chain
+                        || receiver_expr
+                            .as_ref()
+                            .is_some_and(|e| self.type_is_certain(e));
+                    self.can_report_missing_method(ty, &name, certain)
+                }
                 None => self.can_report_missing_unqualified_method(&name),
             };
             if can_report {
@@ -8913,7 +9043,7 @@ impl InferCtx<'_> {
                             .receiver_expr()
                             .is_some_and(|e| self.type_is_certain(&e) && !is_anonymous_new(&e)))
                 && !self.in_local_class_with_this(&receiver)
-                && self.can_report_missing_method(&receiver, &name_ref.text())
+                && self.can_report_missing_method(&receiver, &name_ref.text(), true)
                 && !self.result.diagnostics.iter().any(|d| d.range == range)
             {
                 self.diagnostic(

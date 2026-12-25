@@ -366,7 +366,11 @@ pub(super) fn create_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let generated = chosen
         .and_then(|method| data.methods.get(method.idx as usize))
         .is_some_and(|m| m.flags.contains(Modifiers::SYNTHETIC));
-    if generated && data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS) {
+    if generated
+        && data
+            .flags
+            .contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | Modifiers::LOMBOK_KNOWN_MEMBERS)
+    {
         return;
     }
     let Some((file, decl)) = target_decl(ctx, class) else {
