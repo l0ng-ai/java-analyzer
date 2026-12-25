@@ -2939,21 +2939,42 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 去掉从这里访问不到的私有方法（别的顶层类的私有方法不被继承，也不参与重载决议）。
-    fn without_inaccessible_private(&self, found: Vec<MethodCandidate>) -> Vec<MethodCandidate> {
-        found
-            .into_iter()
-            .filter(|candidate| {
-                let flags = method_flags(self, candidate.id);
-                flags.visibility() != hir_def::Visibility::Private
-                    || crate::members::is_accessible(
-                        self.db,
-                        flags,
-                        candidate.id.class,
-                        Some(self.class),
-                    )
-            })
-            .collect()
+    /// 类型 `ty` 的成员里名为 `name` 的方法（JLS §8.4.8）：父类型的私有方法、别的包里的包私有方法
+    /// 不被继承，不挡外层类和静态导入的同名方法。`ty` 是匿名类的父类型时它自己的私有方法也不算。
+    /// 略过了没有继承到的包私有方法时把 `skipped` 设成 `true`。
+    fn member_methods(
+        &self,
+        ty: &Ty,
+        anonymous: bool,
+        name: &str,
+        skipped: &std::cell::Cell<bool>,
+    ) -> Vec<MethodCandidate> {
+        let Ty::Class(class, _) = ty else {
+            return lookup_methods(self.db, self.platform, ty, name);
+        };
+        // 包私有方法只在同一个包里一层一层继承下来，中间隔了别的包的类就断了
+        let inherits_package = |declaring: ClassId| {
+            let same_package = |c| crate::members::same_package(self.db, c, declaring);
+            (!anonymous || same_package(self.class))
+                && same_package(*class)
+                && hir_def::all_supers(self.db, *class)
+                    .iter()
+                    .all(|c| !hir_def::is_subclass_of(self.db, *c, declaring) || same_package(*c))
+        };
+        crate::members::lookup_methods_where(self.db, self.platform, ty, name, |id| {
+            if id.class == *class && !anonymous {
+                return true;
+            }
+            match method_flags(self, id).visibility() {
+                hir_def::Visibility::Private => false,
+                hir_def::Visibility::Package => {
+                    let inherited = inherits_package(id.class);
+                    skipped.set(skipped.get() || !inherited);
+                    inherited
+                }
+                _ => true,
+            }
+        })
     }
 
     /// 去掉经由类型为 `receiver` 的表达式访问不到的方法。`receiver` 为 `None`（`super.m()`）时
@@ -2994,31 +3015,35 @@ impl InferCtx<'_> {
             .collect()
     }
 
-    fn unqualified_methods(&self, name: &str) -> Vec<MethodCandidate> {
-        let db = self.db;
+    /// 从内往外第一个 `methods_of` 找得到方法的类（参数：类型、它是不是匿名类的父类型）。
+    fn enclosing_methods(
+        &self,
+        methods_of: impl Fn(&Ty, bool) -> Vec<MethodCandidate>,
+    ) -> Vec<MethodCandidate> {
         for frame in self.frames.iter().rev() {
-            let found = self.without_inaccessible_private(lookup_methods(
-                db,
-                self.platform,
-                &frame.this_ty,
-                name,
-            ));
+            let found = methods_of(&frame.this_ty, frame.anonymous);
             if !found.is_empty() {
                 return found;
             }
         }
         let mut outer = self.outer_class(self.class);
         while let Some(class) = outer {
-            let found = self.without_inaccessible_private(lookup_methods(
-                db,
-                self.platform,
-                &this_ty(db, class),
-                name,
-            ));
+            let found = methods_of(&this_ty(self.db, class), false);
             if !found.is_empty() {
                 return found;
             }
             outer = self.outer_class(class);
+        }
+        Vec::new()
+    }
+
+    fn unqualified_methods(&self, name: &str) -> Vec<MethodCandidate> {
+        let db = self.db;
+        let skipped = std::cell::Cell::new(false);
+        let found = self
+            .enclosing_methods(|ty, anonymous| self.member_methods(ty, anonymous, name, &skipped));
+        if !found.is_empty() {
+            return found;
         }
         // 单个静态导入带进来的同名方法合在一起参与重载决议（来自不同的类也一样）；
         // 都没有时才看按需导入
@@ -3038,7 +3063,15 @@ impl InferCtx<'_> {
                 return found;
             }
         }
-        Vec::new()
+        if !skipped.get() || self.can_report_unqualified(true) {
+            return Vec::new();
+        }
+        // 报不了"没有这个方法"时，没有继承到的包私有方法仍然可以报"不能访问"
+        self.enclosing_methods(|ty, _| {
+            crate::members::lookup_methods_where(db, self.platform, ty, name, |id| {
+                method_flags(self, id).visibility() != hir_def::Visibility::Private
+            })
+        })
     }
 
     /// `declared_target`：期望类型是声明出来的目标类型（变量、字段、方法返回类型），

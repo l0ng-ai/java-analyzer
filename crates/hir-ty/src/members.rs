@@ -204,6 +204,17 @@ pub fn lookup_methods(
     receiver: &Ty,
     name: &str,
 ) -> Vec<MethodCandidate> {
+    lookup_methods_where(db, platform, receiver, name, |_| true)
+}
+
+/// 同 [`lookup_methods`]，`accept` 不要的方法当作不存在：它们也不会盖住签名相同的其他方法。
+pub(crate) fn lookup_methods_where(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    name: &str,
+    accept: impl Fn(MethodId) -> bool,
+) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
     // 已经收下的签名 → 在 `res` 里的下标
     let mut seen: Vec<(Vec<Ty>, usize)> = Vec::new();
@@ -225,6 +236,9 @@ pub fn lookup_methods(
         let raw_receiver_class = raw_receiver(db, *class, args);
         for &idx in indices.iter() {
             let id = MethodId { class: *class, idx };
+            if !accept(id) {
+                continue;
+            }
             let Some(method) = method_data(db, id) else {
                 continue;
             };
