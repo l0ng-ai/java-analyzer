@@ -310,18 +310,33 @@ pub enum Lang {
     En,
 }
 
+/// 进程的界面语言：线程没有自己设过时用它。
+static DEFAULT_LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 thread_local! {
-    static LANG: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::Zh) };
+    static LANG: std::cell::Cell<Option<Lang>> = const { std::cell::Cell::new(None) };
 }
 
 /// 当前线程的界面语言。共享 daemon 里不同窗口可能用不同 `locale`，请求和后台任务
-/// 各自在处理线程上设置自己的语言，不能共用一个进程级全局值。
+/// 各自在处理线程上设置自己的语言；没有设置的线程用 [`set_default_lang`] 定下的。
 pub fn lang() -> Lang {
-    LANG.with(|lang| lang.get())
+    LANG.with(|lang| lang.get()).unwrap_or_else(|| {
+        match DEFAULT_LANG.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => Lang::Zh,
+            _ => Lang::En,
+        }
+    })
 }
 
+/// 设置当前线程的界面语言。
 pub fn set_lang(lang: Lang) {
-    LANG.with(|current| current.set(lang));
+    LANG.with(|current| current.set(Some(lang)));
+}
+
+/// 设置整个进程的界面语言。命令行、调试适配器和标准输入输出上的语言服务器只有一个客户端，
+/// 它们的工作线程（rayon 等）不必逐个设置。
+pub fn set_default_lang(lang: Lang) {
+    DEFAULT_LANG.store(lang as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 客户端在 `initialize` 里声明的 `locale` 对应的界面语言：`zh` 开头的用中文，其余（包括没有声明的）

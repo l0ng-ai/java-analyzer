@@ -10668,3 +10668,32 @@ fn daemon_non_engine_root_removal_reloads_with_engine_config() {
     primary.shutdown();
     daemon.join();
 }
+
+/// 一个窗口可以打开另一个窗口的工程里的文件：那个工程随它的窗口卸载后，文件还开着，
+/// 编辑器里的文本不能丢。
+#[test]
+fn file_open_in_another_window_survives_unloading_its_project() {
+    let owner_project = manual_project();
+    let other_project = manual_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let owner = daemon.connect(&owner_project.root);
+    let mut other = daemon.connect(&other_project.root);
+    other.open(&other_project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut other, &other_project);
+    let url = owner_project.url("src/app/Main.java");
+    other.open(&url, "package app;\n\nclass Unsaved {}\n");
+
+    drop(owner);
+    wait_for_client_count(&daemon, 1);
+    // 卸载引起的重新导入期间请求可能被取消或推迟，多看几次，每次都要是未保存的文本
+    for _ in 0..20 {
+        let symbols = other.request_raw(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        assert_eq!(symbols[0]["name"], "Unsaved", "{symbols}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(other);
+    daemon.join();
+}

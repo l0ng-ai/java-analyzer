@@ -428,7 +428,7 @@ impl Session {
     fn initialize(&mut self, args: &Value) -> anyhow::Result<Value> {
         // 文案的语言跟随客户端；语言是进程级的设置，一个适配器进程只服务一个会话
         let locale = args.get("locale").and_then(Value::as_str);
-        base_db::set_lang(base_db::lang_of_locale(locale));
+        base_db::set_default_lang(base_db::lang_of_locale(locale));
         self.lines_start_at1 = args
             .get("linesStartAt1")
             .and_then(Value::as_bool)

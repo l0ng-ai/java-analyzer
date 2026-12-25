@@ -818,6 +818,11 @@ fn subdirs_to_scan(dir: &Path) -> Vec<PathBuf> {
 /// 改成直接依赖那个模块的源码。模块的坐标：Maven 取 pom 里的 groupId:artifactId，
 /// Gradle 取工程的 group 和 name。
 pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject {
+    load_window_projects(std::slice::from_ref(&roots.to_vec()), options)
+}
+
+/// 一个窗口打开的目录里的各个工程。
+fn discover_window_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut expanded = Vec::new();
     for root in roots {
         let mut discovered = Vec::new();
@@ -833,18 +838,69 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             }
         }
     }
-    // 单根打开一个 Maven 模块时，把本地父 POM 聚合的其他模块、或同一父目录下共享同一 parent 坐标的
-    // 兄弟模块也补成根：
-    // 工程没有根 pom（模块平铺）时兄弟模块全成了依赖库，单根又不会触发坐标链接，
-    // 跨模块跳转就落不到源码上。多根打开时各自已经链接，不需要再扫。
-    let opened = expanded.len();
-    if expanded.len() == 1 {
-        for sibling in maven::sibling_reactor_roots(&expanded[0]) {
-            if !expanded.contains(&sibling) {
-                expanded.push(sibling);
-            }
+    expanded
+}
+
+/// 各个窗口打开的工程根，用来判断两个目录是不是在同一个窗口里打开的。
+struct WindowRoots(Vec<Vec<PathBuf>>);
+
+impl WindowRoots {
+    /// 打开了 `dir` 的窗口。目录不在任何一个根下面时（聚合模块可以在工程根之外）算作每个窗口都有。
+    fn windows_of(&self, dir: &Path) -> Vec<usize> {
+        let owners: Vec<usize> = (0..self.0.len())
+            .filter(|&window| self.0[window].iter().any(|root| dir.starts_with(root)))
+            .collect();
+        if owners.is_empty() {
+            (0..self.0.len()).collect()
+        } else {
+            owners
         }
     }
+}
+
+fn share_window(a: &[usize], b: &[usize]) -> bool {
+    a.iter().any(|window| b.contains(window))
+}
+
+/// 同 [`load_projects`]，但根来自几个互不相关的编辑器窗口（`windows` 的每一项是一个窗口打开的根）。
+///
+/// 只有同一个窗口打开的工程才按坐标链接：另一个窗口里的可能是别的版本，链接过去会对正确的代码
+/// 报错。每个窗口的工程和它单独打开时一样。
+pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> LoadedProject {
+    let mut expanded: Vec<PathBuf> = Vec::new();
+    let mut siblings: Vec<PathBuf> = Vec::new();
+    let mut windows: Vec<Vec<PathBuf>> = windows.to_vec();
+    for window in &mut windows {
+        let mut own = discover_window_roots(window);
+        for root in &own {
+            if !expanded.contains(root) {
+                expanded.push(root.clone());
+            }
+        }
+        // 单根打开一个 Maven 模块时，把本地父 POM 聚合的其他模块、或同一父目录下共享同一 parent 坐标的
+        // 兄弟模块也补成根：
+        // 工程没有根 pom（模块平铺）时兄弟模块全成了依赖库，单根又不会触发坐标链接，
+        // 跨模块跳转就落不到源码上。多根打开时各自已经链接，不需要再扫。
+        if own.len() == 1 {
+            for sibling in maven::sibling_reactor_roots(&own[0]) {
+                if !own.contains(&sibling) {
+                    siblings.push(sibling.clone());
+                    own.push(sibling);
+                }
+            }
+        }
+        // 模块的目录是规范化过的，按目录判断属于哪个窗口时两种写法都认
+        let real: Vec<PathBuf> = own.iter().map(|root| real_path(root)).collect();
+        own.extend(real);
+        *window = own;
+    }
+    let opened = expanded.len();
+    for sibling in siblings {
+        if !expanded.contains(&sibling) {
+            expanded.push(sibling);
+        }
+    }
+    let windows = WindowRoots(windows);
     let roots = &expanded;
     // Maven 的设置和 JDK 一样整个工作区共用：取第一个在 `java-analyzer.toml` 里写了 `[maven]` 的根
     maven_settings::set_project_setup(
@@ -892,15 +948,26 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             })
             .collect();
         coordinates.extend(merged.coordinates.iter().cloned());
+        let module_windows: Vec<Vec<usize>> = merged
+            .graph
+            .modules
+            .iter()
+            .map(|module| windows.windows_of(&module.root))
+            .collect();
         link_modules_by_coordinates(
             &mut merged.graph,
             &coordinates,
             &merged.unresolved,
             &merged.versions,
+            &module_windows,
         );
         // 补进来的兄弟模块是打开的那个工程的一部分，不分组
         if !configured && opened > 1 {
-            merged.platforms = assign_platforms(&merged.graph, &imports);
+            merged.platforms = {
+                let root_windows: Vec<Vec<usize>> =
+                    roots.iter().map(|root| windows.windows_of(root)).collect();
+                assign_platforms(&merged.graph, &imports, &root_windows)
+            };
         }
     }
     warn_if_jdk_too_old(&merged.graph, &merged.platforms);
@@ -984,7 +1051,13 @@ impl RootImport {
 /// 只留第一个根的那份，依赖连不连得上、连到哪个模块都随根的顺序变。
 /// 只有一个根的组用这个根单独打开时的 JDK；几个根的组和整个工作区以前一样，取组里要求的最高版本。
 /// 用工作区的 JDK（`ProjectGraph::jdk`）的组是平台 0，其余每个不同的 JDK 一个平台。
-fn assign_platforms(graph: &ProjectGraph, imports: &[RootImport]) -> PlatformPlan {
+///
+/// `root_windows` 是打开各个根的窗口：不在同一个窗口里的根不会链接，也就不因为依赖归为一组。
+fn assign_platforms(
+    graph: &ProjectGraph,
+    imports: &[RootImport],
+    root_windows: &[Vec<usize>],
+) -> PlatformPlan {
     let home = |jdk: &Option<JdkInfo>| jdk.as_ref().map(|jdk| jdk.home.clone());
     if imports
         .windows(2)
@@ -1040,7 +1113,9 @@ fn assign_platforms(graph: &ProjectGraph, imports: &[RootImport]) -> PlatformPla
             .copied();
         for dependency in libraries.chain(&import.unresolved) {
             for &owner in coordinate_owners.get(dependency).into_iter().flatten() {
-                union(root, owner);
+                if share_window(&root_windows[root], &root_windows[owner]) {
+                    union(root, owner);
+                }
             }
         }
     }
@@ -1113,40 +1188,52 @@ fn real_path(path: &Path) -> PathBuf {
 /// 被链接的模块自己的依赖跟着传递过来（它的 jar 可能没装进本地仓库，传递依赖没有展开）。
 /// 工作区里的是另一个版本时（`versions`：模块目录 → 版本），换掉的 jar 记在 [`ModuleData::replaced_jars`]。
 /// 版本相同时源码才是新的，jar 里多出来的类是已经删掉的，不记。
+/// 只链接同一个窗口里的模块（`module_windows`：打开各个模块的窗口）。
 fn link_modules_by_coordinates(
     graph: &mut ProjectGraph,
     coordinates: &[(base_db::ModuleId, String, String)],
     unresolved: &[UnresolvedDep],
     versions: &FxHashMap<PathBuf, String>,
+    module_windows: &[Vec<usize>],
 ) {
     if coordinates.is_empty() {
         return;
     }
     let mut linked: Vec<base_db::ModuleId> = Vec::new();
-    let library_module: Vec<Option<base_db::ModuleId>> = graph
+    // 不同窗口可以各打开一个坐标相同的模块，所以每个库对应的可能不止一个
+    let library_modules: Vec<Vec<base_db::ModuleId>> = graph
         .libraries
         .iter()
         .map(|lib| {
             let mut parts = lib.name.split(':');
-            let (group, artifact) = (parts.next()?, parts.next()?);
+            let Some((group, artifact)) = parts.next().zip(parts.next()) else {
+                return Vec::new();
+            };
             coordinates
                 .iter()
-                .find(|(_, g, a)| g == group && a == artifact)
+                .filter(|(_, g, a)| g == group && a == artifact)
                 .map(|(id, _, _)| *id)
+                .collect()
         })
         .collect();
+    let in_same_window = |a: base_db::ModuleId, b: base_db::ModuleId| {
+        share_window(&module_windows[a.0 as usize], &module_windows[b.0 as usize])
+    };
     let base =
         |version: &str| maven::snapshot_base_version(version).unwrap_or_else(|| version.to_owned());
-    let library_differs: Vec<bool> = graph
+    let library_versions: Vec<Option<String>> = graph
         .libraries
         .iter()
-        .zip(&library_module)
-        .map(|(lib, target)| {
-            target
-                .and_then(|target| versions.get(&graph.module(target).root))
+        .map(|lib| lib.name.split(':').nth(2).map(base))
+        .collect();
+    let module_versions: Vec<Option<String>> = graph
+        .modules
+        .iter()
+        .map(|module| {
+            versions
+                .get(&module.root)
                 .filter(|version| !version.is_empty() && !version.contains("${"))
-                .zip(lib.name.split(':').nth(2))
-                .is_some_and(|(own, wanted)| base(own) != base(wanted))
+                .map(|version| base(version))
         })
         .collect();
     // `xxx-tests.jar`：依赖的是那个模块的测试代码
@@ -1158,9 +1245,15 @@ fn link_modules_by_coordinates(
     for (i, module) in graph.modules.iter_mut().enumerate() {
         for dependency in &mut module.dependencies {
             if let DependencyTarget::Library(lib) = dependency.target {
-                if let Some(Some(target)) = library_module.get(lib.0 as usize) {
-                    if target.0 as usize != i {
-                        if library_differs[lib.0 as usize] {
+                let module_id = base_db::ModuleId(i as u32);
+                let target = library_modules
+                    .get(lib.0 as usize)
+                    .and_then(|targets| targets.iter().find(|t| in_same_window(module_id, **t)));
+                if let Some(target) = target {
+                    if *target != module_id {
+                        let own = &module_versions[target.0 as usize];
+                        let wanted = &library_versions[lib.0 as usize];
+                        if own.is_some() && wanted.is_some() && own != wanted {
                             module.replaced_jars.push(*dependency);
                         }
                         dependency.target = if library_is_tests[lib.0 as usize] {
@@ -1168,17 +1261,16 @@ fn link_modules_by_coordinates(
                         } else {
                             DependencyTarget::Module(*target)
                         };
-                        linked.push(base_db::ModuleId(i as u32));
+                        linked.push(module_id);
                     }
                 }
             }
         }
     }
     for dep in unresolved {
-        let Some((target, _, _)) = coordinates
-            .iter()
-            .find(|(_, g, a)| *g == dep.group && *a == dep.artifact)
-        else {
+        let Some((target, _, _)) = coordinates.iter().find(|(id, g, a)| {
+            *g == dep.group && *a == dep.artifact && in_same_window(dep.module, *id)
+        }) else {
             continue;
         };
         if *target == dep.module {
@@ -1519,7 +1611,11 @@ mod tests {
         for (first, second) in [(8, 17), (17, 8)] {
             let [a, mut b] = shared(first, second);
             b.libraries = vec![(PathBuf::from("/nonexistent/unused.jar"), None)];
-            let plan = assign_platforms(&graph, &[import(0, "/app", 21, 21), a, b]);
+            let plan = assign_platforms(
+                &graph,
+                &[import(0, "/app", 21, 21), a, b],
+                &vec![vec![0]; 3],
+            );
             assert_eq!(plan.jdks.len(), 1);
             assert_eq!(plan.jdks[0].version, 17);
             assert_eq!(plan.module_platforms, [0, 1]);
@@ -1539,7 +1635,11 @@ mod tests {
             assert_eq!(class_paths.locate(on(1, "old.jar").unwrap()), Some((1, 1)));
         }
         // 都用同一个 JDK 时只有一个平台
-        let one = assign_platforms(&graph, &[app, import(1, "/other", 21, 8)]);
+        let one = assign_platforms(
+            &graph,
+            &[app, import(1, "/other", 21, 8)],
+            &vec![vec![0]; 2],
+        );
         assert_eq!(one, PlatformPlan::default());
     }
 
@@ -1889,6 +1989,7 @@ mod tests {
             "com.acme".to_owned(),
             "lib".to_owned(),
         )];
+        let windows = vec![vec![0], vec![0]];
         // 只有确定工作区里是另一个版本时才记下换掉的 jar
         for (version, replaced) in [
             (None, false),
@@ -1900,12 +2001,18 @@ mod tests {
             let mut graph = graph.clone();
             let versions = version.map(|version| (PathBuf::from("/lib"), version.to_owned()));
             let versions = versions.into_iter().collect();
-            link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions);
+            link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
             let jar = dep(DependencyTarget::Library(LibraryId(0)));
             let expected = if replaced { vec![jar] } else { Vec::new() };
             assert_eq!(graph.modules[1].replaced_jars, expected, "{version:?}");
         }
-        link_modules_by_coordinates(&mut graph, &coordinates, &[], &FxHashMap::default());
+        link_modules_by_coordinates(
+            &mut graph,
+            &coordinates,
+            &[],
+            &FxHashMap::default(),
+            &windows,
+        );
         assert_eq!(
             graph.modules[1].dependencies[0].target,
             DependencyTarget::Module(base_db::ModuleId(0))
@@ -2022,6 +2129,13 @@ mod tests {
         assert_eq!(module_deps(graph, "app"), ["lib", "util"]);
         assert_eq!(module_deps(graph, "lib"), ["util"]);
         assert!(module_deps(graph, "unrelated").is_empty());
+        // 两个窗口分别打开 a 和 b：和各开一个进程一样，不链接；其中一个窗口两个都打开了才链接
+        let [a, b] = ["a", "b"].map(|root| dir.join(root));
+        let separate = load_window_projects(&[vec![a.clone()], vec![b.clone()]], &options);
+        assert!(module_deps(&separate.graph, "app").is_empty());
+        assert_eq!(module_deps(&separate.graph, "lib"), ["util"]);
+        let both = load_window_projects(&[vec![b.clone()], vec![a, b]], &options);
+        assert_eq!(module_deps(&both.graph, "app"), ["lib", "util"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

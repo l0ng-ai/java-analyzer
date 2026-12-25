@@ -22,14 +22,13 @@ use vfs::{ChangeKind, ChangedFile, LoadedFile, Vfs};
 
 use crate::{
     config::Config,
-    handlers,
+    declared_roots, handlers,
     library_files::LibraryFiles,
     library_snapshot, library_usages, lsp_ext, project_classpath,
     proto::{self, Doc},
     server_capabilities,
     task_pool::{TaskPool, Tier},
     transport::{ClientId, ClientMap, Inbound},
-    workspace_roots,
 };
 
 /// 工作线程送回主线程的结果。
@@ -882,7 +881,8 @@ impl GlobalState {
             config.apply_project_model_settings();
         }
         let engine_reload = was_engine && config.project_model_differs_from(&previous_engine);
-        self.client_roots.insert(client, workspace_roots(&params));
+        // 没有声明根的窗口不带来工程：daemon 的当前目录是最早那个窗口的，和它无关
+        self.client_roots.insert(client, declared_roots(&params));
         let (added, removed) = self.sync_roots();
         let changed = added || !removed.is_empty();
         if !removed.is_empty() {
@@ -2358,7 +2358,17 @@ impl GlobalState {
         self.loading = true;
         self.begin_progress(LOAD_TOKEN, base_db::trs!("导入工程", "Importing project"));
 
-        let roots = self.roots.clone();
+        // 每个窗口的根单独一组；没有窗口在线时（空闲期间的重新导入）留着的根算一组
+        let mut windows: Vec<(ClientId, Vec<PathBuf>)> = self
+            .client_roots
+            .iter()
+            .map(|(client, roots)| (*client, roots.clone()))
+            .collect();
+        windows.sort_by_key(|(client, _)| *client);
+        let mut windows: Vec<Vec<PathBuf>> = windows.into_iter().map(|(_, roots)| roots).collect();
+        if windows.iter().all(|roots| roots.is_empty()) {
+            windows = vec![self.roots.clone()];
+        }
         // 工程导入始终以引擎客户端的配置/语言为准；其他窗口改根或断开只触发重载，
         // 不能把自己的 JDK/Maven/编码等选项带进共享工程。
         let load_config = self
@@ -2377,7 +2387,7 @@ impl GlobalState {
             .name("ja-project-load".to_owned())
             .spawn(move || {
                 base_db::set_lang(load_lang);
-                let project = project_model::load_projects(&roots, &options);
+                let project = project_model::load_window_projects(&windows, &options);
                 let class_path =
                     project_model::build_class_paths(&project.graph, &project.platforms);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
@@ -2627,14 +2637,15 @@ impl GlobalState {
         // 每次重新导入都从新的 AnalysisHost 开始：只换 project 不会释放 salsa 里已经算过的
         // 数据和各线程堆里被取代的旧页，逐步加入根时会越积越多。
         let removed_roots = std::mem::take(&mut self.unload_roots);
-        let reset = true;
-        if reset {
+        {
             let pruned: Vec<(FileId, PathBuf)> = {
                 let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
                 vfs.iter()
                     .filter(|(_, path)| {
                         removed_roots.iter().any(|root| path.starts_with(root))
                             && !self.roots.iter().any(|root| path.starts_with(root))
+                            // 别的窗口可以打开自己的根之外的文件：它还开着，编辑器里的文本不能丢
+                            && !self.open_by.contains_key(*path)
                     })
                     .map(|(id, path)| (id, path.to_path_buf()))
                     .collect()
@@ -2690,9 +2701,9 @@ impl GlobalState {
                 .map(|(id, path)| (id, self.file_kind(path)))
                 .collect()
         };
-        let (files, opened, resources) = if reset {
+        let (files, opened) = {
             // 分析库重建后保留的文件都要重新进库；打开的文件带上编辑器的当前内容
-            let (files, opened) = {
+            let (files, opened): (Vec<_>, Vec<_>) = {
                 let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
                 let files = vfs
                     .iter()
@@ -2714,10 +2725,7 @@ impl GlobalState {
             };
             self.vfs_mut().take_changes();
             self.pending_opens.clear();
-            (files, opened, Some(self.all_resources()))
-        } else {
-            let (files, opened, resources, _) = self.take_file_changes();
-            (files, opened, resources)
+            (files, opened)
         };
         let change = Change {
             files,
@@ -2726,7 +2734,7 @@ impl GlobalState {
             project: Some(self.project.clone()),
             class_paths: Some(self.class_path.clone()),
             // 模块编号可能变了：资源文件总是整体重建
-            resources: Some(resources.unwrap_or_else(|| self.all_resources())),
+            resources: Some(self.all_resources()),
             lombok_configs: Some(Arc::new(
                 lombok_configs.into_iter().map(Arc::from).collect(),
             )),
@@ -2735,7 +2743,13 @@ impl GlobalState {
         self.end_progress(LOAD_TOKEN, None);
         // 导入期间存起来的请求；客户端已经取消、关闭或发起过 shutdown 的不再处理，
         // 按发起请求的客户端逐个派发（响应要回到对应的窗口）
-        for (client, request) in std::mem::take(&mut self.deferred_requests) {
+        // 马上还要再导入一次时（例如导入期间又有窗口接入）留到那次之后：现在的工程里还没有它的根
+        let deferred = if self.reload_requested && !self.roots.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.deferred_requests)
+        };
+        for (client, request) in deferred {
             if self.shutting_down.contains(&client)
                 || !self.clients.lock().unwrap().contains_key(&client)
             {
