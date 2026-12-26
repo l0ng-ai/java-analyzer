@@ -526,23 +526,38 @@ fn binary(op: SyntaxKind, lhs: Constant, rhs: Constant) -> Option<Constant> {
                 _ => return None,
             })
         }
-        Numeric::Float | Numeric::Double => {
-            let (a, b) = (lhs.as_f64()?, rhs.as_f64()?);
-            let (a, b) = if kind == Numeric::Float {
-                (f64::from(a as f32), f64::from(b as f32))
-            } else {
-                (a, b)
+        Numeric::Float => {
+            // Java promotes integral operands directly to binary32. An
+            // intermediate f64 can erase which side of a midpoint a long
+            // occupies. Keep both the conversion and operation in f32.
+            let as_float = |value: &Constant| match value {
+                Constant::Float(v) => Some(*v),
+                other => other.as_i64().map(|v| v as f32),
             };
-            let wrap = |v: f64| match kind {
-                Numeric::Float => Constant::Float(v as f32),
-                _ => Constant::Double(v),
-            };
+            let (a, b) = (as_float(&lhs)?, as_float(&rhs)?);
             Some(match op {
-                PLUS => wrap(a + b),
-                MINUS => wrap(a - b),
-                STAR => wrap(a * b),
-                SLASH => wrap(a / b),
-                PERCENT => wrap(a % b),
+                PLUS => Constant::Float(a + b),
+                MINUS => Constant::Float(a - b),
+                STAR => Constant::Float(a * b),
+                SLASH => Constant::Float(a / b),
+                PERCENT => Constant::Float(a % b),
+                LT => Constant::Bool(a < b),
+                GT => Constant::Bool(a > b),
+                LT_EQ => Constant::Bool(a <= b),
+                GT_EQ => Constant::Bool(a >= b),
+                EQ_EQ => Constant::Bool(a == b),
+                NEQ => Constant::Bool(a != b),
+                _ => return None,
+            })
+        }
+        Numeric::Double => {
+            let (a, b) = (lhs.as_f64()?, rhs.as_f64()?);
+            Some(match op {
+                PLUS => Constant::Double(a + b),
+                MINUS => Constant::Double(a - b),
+                STAR => Constant::Double(a * b),
+                SLASH => Constant::Double(a / b),
+                PERCENT => Constant::Double(a % b),
                 LT => Constant::Bool(a < b),
                 GT => Constant::Bool(a > b),
                 LT_EQ => Constant::Bool(a <= b),
