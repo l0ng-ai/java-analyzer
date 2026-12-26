@@ -324,6 +324,32 @@ class User {
 }
 
 #[test]
+fn unicode_escaped_identifiers_are_semantic_references() {
+    let fx = fixture(
+        r#"
+class Counter {
+    private int va$0lue;
+    int read() { return \u0076alue + \u0076\u0061lue; }
+    String text() { return "\u0076alue"; }
+    // \u0076alue is a comment, not a reference.
+}
+"#,
+    );
+    let pos = position(&fx);
+    let file = fx.file().source;
+    let text = file.text(&fx.db);
+    let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
+    let refs = ide_db::search::find_references(&fx.db, &def);
+    let raw: Vec<_> = refs.iter().map(|r| &text[r.range]).collect();
+    assert_eq!(raw, [r"\u0076alue", r"\u0076\u0061lue"]);
+    assert!(ide_db::search::has_reference_in_file(
+        &fx.db, file, &def, "value"
+    ));
+    let all = references::find_all_refs(&fx.db, pos, false).unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
+}
+
+#[test]
 fn references_keep_repeated_doc_links_separate_from_code() {
     let fx = fixture(
         r#"
