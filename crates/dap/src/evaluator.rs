@@ -945,8 +945,9 @@ impl Session {
         ))
     }
 
-    /// `==` / `!=` 两边不都是数值时：字符串比较内容，别的比较引用。两边有一个是基本类型时返回 `None`
-    /// （按数值比较，包装类型拆箱）。
+    /// Live JVM references compare object identity, including strings.
+    /// Synthetic debugger string values have no VM identity yet and retain
+    /// content comparison. A primitive operand uses primitive comparison.
     fn reference_equality(
         &mut self,
         cx: &mut Cx,
@@ -962,13 +963,13 @@ impl Session {
         if is_null(left) || is_null(right) {
             return Ok(Some(is_null(left) && is_null(right)));
         }
-        if self.is_string(left) && self.is_string(right) {
-            let a = self.string_of(cx, left)?;
-            let b = self.string_of(cx, right)?;
-            return Ok(Some(a == b));
-        }
         match (left, right) {
             (Val::Jdwp(a, _), Val::Jdwp(b, _)) => Ok(Some(a.object_id() == b.object_id())),
+            _ if self.is_string(left) && self.is_string(right) => {
+                let a = self.string_of(cx, left)?;
+                let b = self.string_of(cx, right)?;
+                Ok(Some(a == b))
+            }
             _ => Ok(Some(false)),
         }
     }
