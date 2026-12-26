@@ -17822,7 +17822,16 @@ class C {
             .iter()
             .filter(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch)
             .count();
-        assert_eq!(found, 14, "{diags:?}");
+        // The constant-true guarded pattern covers E; javac reports the following E.A as dominated, not non-exhaustiveness.
+        assert_eq!(found, 13, "{diags:?}");
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+                .count(),
+            1,
+            "{diags:?}"
+        );
         let duplicates = diags
             .iter()
             .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
