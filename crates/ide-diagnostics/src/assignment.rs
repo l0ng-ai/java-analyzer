@@ -4,14 +4,15 @@
 //! 读取时不在前一个集合里就是“可能尚未初始化”，赋值时不在后一个集合里就是“可能已经赋值”。走不到的地方
 //! 两个集合都是全集，所以既不报错，合并时也不影响别的路径。
 //!
-//! 要跟踪哪些变量只由 [`Vars`] 决定：没有初值的局部变量，和没有初值的 `final` 字段。走访从两处开始：
+//! 要跟踪哪些变量只由 [`Vars`] 决定：没有初值的局部变量，没有初值的 `final` 字段，
+//! 以及被赋值又被捕获的局部变量和形参（判断是不是 effectively final）。走访从两处开始：
 //! - [`check_body`]：一个体。跟踪体里的局部变量，以及体里声明的类（局部类、匿名类和它们的成员类）的字段；
 //! - [`check_classes`]：一个成员类的初始化器和构造器。跟踪这个类自己的字段。
 
 use std::sync::Arc;
 
 use hir::{ClassId, FieldId, InferenceResult, LocalId, Resolution};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     SmolStr, SyntaxKind, SyntaxNode, TextRange, TextSize,
@@ -50,7 +51,7 @@ struct Vars {
 const MAX_VARS: usize = u64::BITS as usize;
 
 /// 走到某处时的状态：两个集合，以及这里能不能走到（JLS §14.22，只用来判断 `finally` 能否正常结束）。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct State {
     assigned: u64,
     unassigned: u64,
@@ -117,6 +118,7 @@ enum Jump {
 }
 
 /// 还没走到目标的跳转。
+#[derive(Clone)]
 struct Exit {
     jump: Jump,
     state: Branches,
@@ -145,6 +147,8 @@ enum Missing {
 struct Found {
     missing: Vec<(usize, TextRange, Missing)>,
     again: Vec<(usize, TextRange)>,
+    /// 可能重复赋值的非 `final` 局部变量
+    reassigned: u64,
 }
 
 impl Found {
@@ -152,6 +156,9 @@ impl Found {
         self.missing.len() + self.again.len()
     }
 }
+
+/// 影响一个循环走访结果的状态：循环的范围、[`Walk`] 的 `state`、`unassigned_in_try`、`scope` 和 `dead`。
+type LoopEntry = (TextRange, State, u64, u64, u64);
 
 struct Walk<'a, 'db> {
     view: &'a View<'db>,
@@ -175,6 +182,9 @@ struct Walk<'a, 'db> {
     /// 在紧凑构造器里：组件的简单名是形参
     in_compact: bool,
     found: Found,
+    /// 走过而没有新错误的循环：走完的 `state`、`unassigned_in_try` 和留给外面的跳转。
+    /// 外层循环走第二轮时不再重走，否则嵌套多深就要走 2 的多少次方遍
+    loops: FxHashMap<LoopEntry, (State, u64, Vec<Exit>)>,
 }
 
 fn has_modifier(node: &SyntaxNode, kind: SyntaxKind) -> bool {
@@ -199,25 +209,32 @@ fn is_unqualified_this(expr: &ast::Expr) -> bool {
 }
 
 impl Vars {
-    /// 没有初值的局部变量。
-    fn add_local(&mut self, declarator: &ast::VariableDeclarator, result: &InferenceResult) {
-        let blank = declarator.initializer().is_none();
-        let decl = declarator.syntax().parent();
+    /// `declaration` 是声明符或者形参。有初值的只在 `captured` 里（用来判断它是不是 effectively final）
+    /// 或者直接写在 `switch` 的语句组里时才跟踪。
+    fn add_local(
+        &mut self,
+        declaration: &SyntaxNode,
+        result: &InferenceResult,
+        captured: &FxHashSet<LocalId>,
+    ) {
+        let blank = ast::VariableDeclarator::cast(declaration.clone())
+            .is_some_and(|d| d.initializer().is_none());
+        let decl = declaration.parent();
         // 直接跳到后面的语句组时没有执行初值
         let in_group = decl
             .as_ref()
             .and_then(|decl| decl.parent())
             .is_some_and(|p| p.kind() == SyntaxKind::SWITCH_CASE);
-        if !blank && !in_group {
-            return;
-        }
-        let Some(name) = declarator.name() else {
+        let Some(name) = declaration.children().find_map(ast::Name::cast) else {
             return;
         };
         let range = name.syntax().text_range();
         let Some(id) = result.local_at_decl(range) else {
             return;
         };
+        if !blank && !in_group && !captured.contains(&id) {
+            return;
+        }
         self.vars.push(Var {
             component: false,
             keys: vec![Key::Local(id)],
@@ -317,7 +334,8 @@ impl Vars {
         bodies: &[&FileBody],
         run: impl Fn(&mut Walk<'_, '_>),
         out: &mut Vec<Diagnostic>,
-    ) {
+    ) -> FxHashSet<LocalId> {
+        let mut locals = FxHashSet::default();
         let mut rest = self.vars;
         rest.sort_by_key(|v| v.range.start());
         while !rest.is_empty() {
@@ -351,9 +369,22 @@ impl Vars {
                 in_constructor: false,
                 in_compact: false,
                 found: Found::default(),
+                loops: FxHashMap::default(),
             };
             run(&mut walk);
-            let Found { missing, again } = walk.found;
+            let Found {
+                missing,
+                again,
+                reassigned,
+            } = walk.found;
+            locals.extend(
+                rest.iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| match v.keys[..] {
+                        [Key::Local(id)] if reassigned & (1 << i) != 0 => Some(id),
+                        _ => None,
+                    }),
+            );
             out.extend(
                 missing
                     .iter()
@@ -366,6 +397,7 @@ impl Vars {
             );
             rest = tail;
         }
+        locals
     }
 }
 
@@ -475,7 +507,8 @@ impl Walk<'_, '_> {
         let bit = 1 << i;
         if self.scope & bit == 0 {
             // 在方法、局部类里给外面的变量赋值：字段由“能不能在这里赋值”的检查报
-            if self.locals & bit != 0 {
+            // 非 `final` 的由捕获检查在赋值的地方报，变量仍然是 effectively final
+            if self.locals & bit != 0 && self.vars[i].is_final {
                 self.report_again(i, range);
             }
             return;
@@ -494,7 +527,11 @@ impl Walk<'_, '_> {
 
     fn report_again(&mut self, i: usize, range: TextRange) {
         // `x++`：读取已经报过
-        if !self.vars[i].is_final || self.found.missing.iter().any(|m| m.0 == i && m.1 == range) {
+        if !self.vars[i].is_final {
+            self.found.reassigned |= 1 << i;
+            return;
+        }
+        if self.found.missing.iter().any(|m| m.0 == i && m.1 == range) {
             return;
         }
         if !self.found.again.contains(&(i, range)) {
@@ -812,6 +849,19 @@ impl Walk<'_, '_> {
         start: TextSize,
         round: impl Fn(&mut Self) -> Option<State>,
     ) {
+        let key = (
+            node.text_range(),
+            self.state,
+            self.unassigned_in_try,
+            self.scope,
+            self.dead,
+        );
+        if let Some((state, in_try, exits)) = self.loops.get(&key) {
+            self.state = *state;
+            self.unassigned_in_try = *in_try;
+            self.exits.extend(exits.iter().cloned());
+            return;
+        }
         let outer = std::mem::take(&mut self.exits);
         let errors = self.found.len();
         let before = !(self.declared_after(start) & self.locals);
@@ -844,6 +894,10 @@ impl Walk<'_, '_> {
         });
         self.resolve(node, false);
         let inner = std::mem::replace(&mut self.exits, outer);
+        if self.found.len() == errors {
+            let after = (self.state, self.unassigned_in_try, inner.clone());
+            self.loops.insert(key, after);
+        }
         self.exits.extend(inner);
     }
 
@@ -1525,17 +1579,82 @@ fn assigned_again(var: &Var, range: TextRange) -> Diagnostic {
     }
 }
 
-/// 检查一个体里的局部变量，和体里声明的类的字段。
-pub(crate) fn check_body(view: &View<'_>, body: &FileBody, out: &mut Vec<Diagnostic>) {
+/// 作为 try 的资源引用的变量名。
+pub(crate) fn is_resource_name(name: &SyntaxNode) -> bool {
+    name.parent()
+        .filter(|p| p.kind() == SyntaxKind::NAME_EXPR)
+        .and_then(|p| p.parent())
+        .is_some_and(|p| p.kind() == SyntaxKind::RESOURCE)
+}
+
+/// 体里被赋值，又在声明外面的 lambda、内部类、guard 里或者作为 try 的资源引用的局部变量。
+fn captured_and_assigned(body: &SyntaxNode, result: &InferenceResult) -> FxHashSet<LocalId> {
+    let local = |name: &SyntaxNode| match result.resolution(name.text_range()) {
+        Some(Resolution::Local(id)) => Some(*id),
+        _ => None,
+    };
+    let mut captured = FxHashSet::default();
+    // 所在的各层 lambda、类体、guard。声明在最里面一层之外就是捕获
+    let mut regions: Vec<TextRange> = Vec::new();
+    for node in body.descendants().skip(1) {
+        let range = node.text_range();
+        while regions.last().is_some_and(|r| r.end() <= range.start()) {
+            regions.pop();
+        }
+        if matches!(
+            node.kind(),
+            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY | SyntaxKind::GUARD
+        ) {
+            regions.push(range);
+        } else if node.kind() == SyntaxKind::NAME_REF {
+            let resource = is_resource_name(&node);
+            if regions.is_empty() && !resource {
+                continue;
+            }
+            captured.extend(local(&node).filter(|&id| {
+                let decl = result.local(id).decl_range;
+                resource || regions.last().is_some_and(|r| !r.contains_range(decl))
+            }));
+        }
+    }
+    if captured.is_empty() {
+        return captured;
+    }
+    let assigned: FxHashSet<LocalId> = crate::typeck::assignment_targets(body)
+        .iter()
+        .filter_map(|target| {
+            local(
+                &target
+                    .children()
+                    .find(|c| c.kind() == SyntaxKind::NAME_REF)?,
+            )
+        })
+        .collect();
+    captured.retain(|id| assigned.contains(id));
+    captured
+}
+
+/// 检查一个体里的局部变量，和体里声明的类的字段。返回可能重复赋值、因此不是 effectively final 的局部变量
+/// （只看被赋值又被捕获的）。
+pub(crate) fn check_body(
+    view: &View<'_>,
+    body: &FileBody,
+    out: &mut Vec<Diagnostic>,
+) -> FxHashSet<LocalId> {
     let result = body.result(view);
+    let captured = captured_and_assigned(&body.node, &result);
     let mut vars = Vars::default();
     for node in body.node.descendants().skip(1) {
         match node.kind() {
             SyntaxKind::LOCAL_VAR_DECL => {
-                for declarator in node.children().filter_map(ast::VariableDeclarator::cast) {
-                    vars.add_local(&declarator, &result);
+                for declarator in node
+                    .children()
+                    .filter(|c| c.kind() == SyntaxKind::VARIABLE_DECLARATOR)
+                {
+                    vars.add_local(&declarator, &result, &captured);
                 }
             }
+            SyntaxKind::PARAM if !captured.is_empty() => vars.add_local(&node, &result, &captured),
             SyntaxKind::CLASS_BODY => {
                 let owner = match node.parent().and_then(ast::TypeDecl::cast) {
                     Some(decl) => view.sema.local_class_of_decl(view.file, &decl),
@@ -1546,7 +1665,7 @@ pub(crate) fn check_body(view: &View<'_>, body: &FileBody, out: &mut Vec<Diagnos
             _ => {}
         }
     }
-    vars.walk(view, &result, &[], |walk| walk.children(&body.node), out);
+    vars.walk(view, &result, &[], |walk| walk.children(&body.node), out)
 }
 
 /// 检查各个成员类的字段。`view` 是整个文件。

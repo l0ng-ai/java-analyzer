@@ -29,7 +29,6 @@ mod annotation_targets;
 mod annotation_use;
 mod arrays;
 mod assignment;
-mod blank_final;
 mod boxing;
 mod bug_patterns;
 mod collections;
@@ -14628,6 +14627,19 @@ public @interface Repeatable { Class<?> value(); }
         assert_eq!(count(DiagnosticCode::AssignToFinal), 1);
         assert_eq!(count(DiagnosticCode::InvalidDeclaration), 1);
         assert_eq!(count(DiagnosticCode::UninitializedFinalField), 0);
+    }
+
+    /// 走不到的循环每层都要走两轮，不记住结果就要走 2 的 40 次方遍。
+    #[test]
+    fn nested_loops_are_not_walked_exponentially() {
+        let depth = 40;
+        let text = format!(
+            "class X {{ void f(boolean b) {{ int x = 0; {} {} Runnable r = () -> System.out.println(x); }} }}",
+            "if (false) while (b) { x++; ".repeat(depth),
+            "}".repeat(depth),
+        );
+        let codes: Vec<_> = check(&text).into_iter().map(|d| d.0).collect();
+        assert!(codes.contains(&DiagnosticCode::NotEffectivelyFinal));
     }
 
     /// 注解类型的声明占满整个文件时，它和编译单元的范围相同。
