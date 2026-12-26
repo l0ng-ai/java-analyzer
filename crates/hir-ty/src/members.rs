@@ -759,28 +759,17 @@ fn functional_candidate(
     ty: &Ty,
     id: MethodId,
 ) -> MethodCandidate {
-    let class = match ty {
-        Ty::Class(class, _) => *class,
-        _ => {
-            return MethodCandidate {
-                id,
-                subst: Subst::empty(),
-                raw: false,
-                throws: None,
-            }
-        }
-    };
+    if !matches!(ty, Ty::Class(..)) {
+        return MethodCandidate {
+            id,
+            subst: Subst::empty(),
+            raw: false,
+            throws: None,
+        };
+    }
     // 声明它的接口在 `ty` 的父类型里的样子给出类型实参
-    let args: Option<std::sync::Arc<[Ty]>> = match ty {
-        Ty::Class(_, args) if id.class == class => Some(args.clone()),
-        _ => all_super_tys(db, platform, ty)
-            .into_iter()
-            .find_map(|sup| match sup {
-                Ty::Class(c, args) if c == id.class => Some(args),
-                _ => None,
-            }),
-    };
-    let args = args.as_deref().unwrap_or(&[]);
+    let declaring = crate::subtype::find_super_keeping_raw(db, platform, ty, id.class);
+    let args = declaring.as_ref().map_or(&[][..], Ty::type_args);
     MethodCandidate {
         id,
         subst: Subst::for_class(db, platform, id.class, args),

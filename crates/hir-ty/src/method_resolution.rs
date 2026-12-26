@@ -27,7 +27,8 @@ pub enum Arg {
     Ty(Ty),
     /// lambda：只知道形参个数和体的形状，类型要等选定方法之后才能推
     Lambda {
-        arity: usize,
+        /// 各个形参写出的类型；没写类型或者写的是 `var` 的为 `Unknown`
+        params: Vec<Ty>,
         /// 形参都没写类型（`x -> ...`）。零个形参的 lambda 按显式类型算
         implicit: bool,
         /// 体可能与 void 的函数类型兼容（语句表达式，或没有 `return 值;` 的块）
@@ -998,6 +999,13 @@ pub fn resolve_call(
         }
     }
 
+    // 函数类型对不上写了类型的 lambda 或者方法引用的候选不适用。全都对不上时照旧挑一个，
+    // 跳转等功能仍然可用
+    let fits = |s: &Scored| functional_args_fit(db, platform, &s.call, args);
+    let any_fits = scored.iter().any(fits);
+    if any_fits {
+        scored.retain(fits);
+    }
     let best_phase = scored.iter().map(|s| s.phase).min();
     if let Some(best_phase) = best_phase {
         let in_phase: Vec<&Scored> = scored.iter().filter(|s| s.phase == best_phase).collect();
@@ -1008,7 +1016,7 @@ pub fn resolve_call(
                     || more_specific(db, platform, candidate, other, args)
             })
         });
-        return Some(match most_specific {
+        let mut call = match most_specific {
             Some(best) => best.call.clone(),
             None => {
                 let mut call = in_phase[0].call.clone();
@@ -1024,7 +1032,7 @@ pub fn resolve_call(
                     }
                 } else {
                     // 实参类型不知道、选不出来时，返回类型不一样的候选之间没法定：结果当作未知，
-                    // 免得按随便挑的那个往下报类型不匹配
+                    // 免得按随便挑的那个往下报类型不匹配。抛出的异常也一样
                     let candidates = maximal(db, platform, &in_phase, args);
                     let rets_differ = candidates.first().is_some_and(|first| {
                         candidates
@@ -1036,13 +1044,27 @@ pub fn resolve_call(
                         sig.ret = Ty::Unknown;
                         call.sig = Arc::new(sig);
                     }
+                    let throws_differ = candidates
+                        .iter()
+                        .any(|s| s.call.sig.throws != candidates[0].call.sig.throws);
+                    if throws_differ {
+                        let mut sig = (*call.sig).clone();
+                        sig.throws = vec![Ty::Unknown];
+                        call.sig = Arc::new(sig);
+                    }
                     // Nobody is more specific and the ambiguity cannot be proven: the
                     // declaration-order pick above is a guess, not resolution
                     call.tentative = true;
                 }
                 call
             }
-        });
+        };
+        // 只有一个候选时由后面按目标类型检查 lambda 的地方报错，说得更清楚
+        if !any_fits && candidates.len() > 1 {
+            call.applicable = false;
+            call.tentative = true;
+        }
+        return Some(call);
     }
 
     // 没有适用的候选：返回参数个数最接近的一个，让跳转、悬停等功能仍然可用
@@ -1266,7 +1288,7 @@ fn args_applicable(
             // 潜在兼容（JLS 15.12.2.1）：形参个数相同，体的形状与函数类型的返回值相符；
             // 体的结果类型已知时还要能赋给函数类型的返回类型（JLS 15.12.2.2）
             Arg::Lambda {
-                arity,
+                params,
                 void_compatible,
                 value_compatible,
                 ret,
@@ -1274,7 +1296,7 @@ fn args_applicable(
             } => match &param {
                 Ty::Class(..) => functional_method(db, platform, &param).is_some_and(|method| {
                     let sig = method_sig(db, method.id);
-                    sig.params.len() == *arity
+                    sig.params.len() == params.len()
                         && if sig.ret == Ty::Void {
                             *void_compatible
                         } else {
@@ -1301,6 +1323,67 @@ fn args_applicable(
                 Ty::TypeParam(_) | Ty::Unknown => true,
                 _ => false,
             },
+        }
+    })
+}
+
+/// 写了形参类型的 lambda 和方法引用能不能实现形参的函数类型（JLS 15.27.3、15.13.2）：lambda 写出的
+/// 类型和函数类型的一致，而且函数类型不是泛型的；方法引用的方法收得下泛型函数类型的类型变量。
+/// 判断不了时算能。
+fn functional_args_fit(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    call: &Call,
+    args: &[Arg],
+) -> bool {
+    args.iter().enumerate().all(|(idx, arg)| {
+        if matches!(arg, Arg::Ty(_) | Arg::Lambda { implicit: true, .. }) {
+            return true;
+        }
+        let Some(method) = functional_method(db, platform, &call.param_ty(idx)) else {
+            return true;
+        };
+        let sig = method_sig(db, method.id);
+        match arg {
+            Arg::Lambda { params, .. } => lambda_params_fit(db, platform, params, &method),
+            Arg::MethodRef {
+                candidates: Some(candidates),
+            } if sig.n_type_params != 0 => {
+                let owner = GenericOwner::Method(method.id);
+                let unclear = |ty: &Ty| ty.contains_unknown() || mentions_type_param(ty);
+                let accepts = |(formal, given): (&Ty, &Ty)| match given {
+                    // 类型变量传给具体类型的形参要靠它的上界；没写上界的只传得进 `Object`
+                    Ty::TypeParam(p) if p.owner == owner && !unclear(formal) => {
+                        let bounds = type_param_bounds(db, *p);
+                        let mut bounds = bounds.iter().map(|bound| bound.subst(&method.subst));
+                        formal
+                            .as_class()
+                            .is_some_and(|c| c.binary_name(db) == "java/lang/Object")
+                            || bounds.any(|bound| {
+                                unclear(&bound) || is_subtype(db, platform, &bound, formal)
+                            })
+                    }
+                    _ => {
+                        let given = given.subst(&method.subst);
+                        unclear(&given)
+                            || unclear(formal)
+                            || is_assignable(db, platform, &given, formal)
+                    }
+                };
+                let ret_ok = |ret: &Ty| {
+                    sig.ret == Ty::Void
+                        || unclear(ret)
+                        || unclear(&sig.ret)
+                        || is_assignable(db, platform, ret, &sig.ret)
+                };
+                candidates.iter().any(|(params, ret, varargs, _)| {
+                    ret_ok(ret)
+                        && (*varargs
+                            || params.len() == sig.params.len()
+                                && params.iter().zip(&sig.params).all(accepts))
+                })
+            }
+            _ => true,
         }
     })
 }
@@ -1374,7 +1457,8 @@ fn method_ref_applicable(
             params_ok
                 && (fn_ret == Ty::Void
                     || lower_bounded_ret && *ret != Ty::Void
-                    || fits(ret, &fn_ret, allow_boxing))
+                    // 返回值总是按赋值转换，不分阶段（JLS 15.13.2）
+                    || fits(ret, &fn_ret, true))
         })
 }
 
@@ -1398,6 +1482,58 @@ fn lambda_return_fits(
         return true;
     }
     is_assignable(db, platform, ret, &expected)
+}
+
+/// 写了形参类型的 lambda 能不能实现 `method`：它不是泛型方法，形参也合得上。判断不了时算能。
+pub(crate) fn lambda_params_fit(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    params: &[Ty],
+    method: &MethodCandidate,
+) -> bool {
+    let formals = method.param_tys(db, platform);
+    method_sig(db, method.id).n_type_params == 0
+        && params.len() == formals.len()
+        && (params.iter().zip(&formals)).all(|(declared, formal)| {
+            lambda_param_fits(db, platform, declared, formal) != Some(false)
+        })
+}
+
+/// 显式写出的 lambda 形参类型能否用作函数类型形参 `formal`：不是通配符时两者必须相同
+/// （不装箱、不拓宽）；通配符按包含关系（JLS §4.5.1）比较。判断不了时返回 `None`。
+pub(crate) fn lambda_param_fits(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    declared: &Ty,
+    formal: &Ty,
+) -> Option<bool> {
+    if declared.contains_unknown() || formal.contains_unknown() {
+        return None;
+    }
+    if matches!(declared, Ty::Wildcard(_)) {
+        return None;
+    }
+    match formal {
+        Ty::Wildcard(crate::ty::Wildcard::Unbounded) => Some(true),
+        Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => (!mentions_type_param(bound)
+            && !bound.contains_unknown())
+        .then(|| is_subtype(db, platform, declared, bound)),
+        Ty::Wildcard(crate::ty::Wildcard::Super(bound)) => (!mentions_type_param(bound)
+            && !bound.contains_unknown())
+        .then(|| is_subtype(db, platform, bound, declared)),
+        _ if mentions_type_param(formal) => None,
+        // 原始类型和参数化类型互相能赋值，但不是同一个类型
+        Ty::Class(class, args)
+            if matches!(declared, Ty::Class(other, others)
+                if other == class && others.is_empty() != args.is_empty()) =>
+        {
+            Some(false)
+        }
+        _ => Some(
+            is_subtype(db, platform, declared, formal)
+                && is_subtype(db, platform, formal, declared),
+        ),
+    }
 }
 
 /// 固定的类型变量（不是本次调用正在推断的那个）能接受哪些实参：只有类型变量本身、
@@ -1520,7 +1656,13 @@ fn more_specific(
         .params
         .iter()
         .zip(&b.params)
-        .all(|(pa, pb)| is_subtype(db, platform, pa, pb))
+        .enumerate()
+        .all(|(idx, (pa, pb))| {
+            is_subtype(db, platform, pa, pb)
+                || args
+                    .get(idx)
+                    .is_some_and(|arg| functional_more_specific(db, platform, arg, pa, pb))
+        })
     {
         return false;
     }
@@ -1536,6 +1678,53 @@ fn more_specific(
                 && !declared_more_specific(db, platform, b, a)
         }
         (true, false) => false,
+    }
+}
+
+/// 对写了形参类型的 lambda 或者只指向一个方法的方法引用，函数式接口 `a` 比 `b` 更具体
+/// （JLS 15.12.2.5）：两者互不继承，函数类型的形参相同，再按返回类型比较。
+fn functional_more_specific(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    arg: &Arg,
+    a: &Ty,
+    b: &Ty,
+) -> bool {
+    let result = match arg {
+        // 结果类型不知道时，说不准它是不是对两个函数类型都适用
+        Arg::Lambda {
+            implicit: false,
+            ret: Some(ret),
+            ..
+        } => ret,
+        Arg::MethodRef {
+            candidates: Some(candidates),
+        } => match candidates.as_slice() {
+            [(_, ret, false, _)] => ret,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let (Some((a_params, a_ret)), Some((b_params, b_ret))) = (
+        functional_sig(db, platform, a),
+        functional_sig(db, platform, b),
+    ) else {
+        return false;
+    };
+    let unclear = |ty: &Ty| ty.contains_unknown() || mentions_type_param(ty);
+    if a_params != b_params
+        || a_params.iter().chain([&a_ret, &b_ret]).any(unclear)
+        || is_subtype(db, platform, b, a)
+    {
+        return false;
+    }
+    if a_ret == Ty::Void || b_ret == Ty::Void {
+        return b_ret == Ty::Void;
+    }
+    match (a_ret.is_primitive(), b_ret.is_primitive()) {
+        (true, false) => result.is_primitive(),
+        (false, true) => !result.is_primitive() && !unclear(result),
+        _ => is_subtype(db, platform, &a_ret, &b_ret),
     }
 }
 

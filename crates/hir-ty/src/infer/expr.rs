@@ -26,7 +26,8 @@ use crate::{
     },
     method_resolution::{
         certainly_violates_bounds, effective_sig, explicit_type_args_within_bounds,
-        mentions_type_param, resolve_call, Arg, Call, Inference,
+        lambda_param_fits, lambda_params_fit, mentions_type_param, resolve_call, Arg, Call,
+        Inference,
     },
     subtype::{binary_numeric_promotion, is_subtype, lub, primitive_widens},
     ty::{Subst, Ty, Wildcard},
@@ -1067,36 +1068,6 @@ fn lambda_shape_fits(lambda: &ast::LambdaExpr, returns_value: bool) -> Option<bo
     } else {
         // void 兼容：只要没有带值的 return（不能正常结束的块也行：`throw`、死循环）
         Some(!with_value)
-    }
-}
-
-/// 显式写出的 lambda 形参类型能否用作函数类型形参 `formal`：不是通配符时两者必须相同
-/// （不装箱、不拓宽）；通配符按包含关系（JLS §4.5.1）比较。判断不了时返回 `None`。
-fn lambda_param_fits(
-    db: &dyn base_db::Db,
-    platform: hir_def::Platform,
-    declared: &Ty,
-    formal: &Ty,
-) -> Option<bool> {
-    if declared.contains_unknown() || formal.contains_unknown() {
-        return None;
-    }
-    if matches!(declared, Ty::Wildcard(_)) {
-        return None;
-    }
-    match formal {
-        Ty::Wildcard(crate::ty::Wildcard::Unbounded) => Some(true),
-        Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => (!mentions_type_param(bound)
-            && !bound.contains_unknown())
-        .then(|| is_subtype(db, platform, declared, bound)),
-        Ty::Wildcard(crate::ty::Wildcard::Super(bound)) => (!mentions_type_param(bound)
-            && !bound.contains_unknown())
-        .then(|| is_subtype(db, platform, bound, declared)),
-        _ if mentions_type_param(formal) => None,
-        _ => Some(
-            is_subtype(db, platform, declared, formal)
-                && is_subtype(db, platform, formal, declared),
-        ),
     }
 }
 
@@ -4532,7 +4503,7 @@ impl InferCtx<'_> {
             .iter()
             .map(|arg| match arg {
                 ast::Expr::LambdaExpr(lambda) => Arg::Lambda {
-                    arity: lambda.param_list().map_or(0, |p| p.params().count()),
+                    params: self.lambda_param_tys(lambda),
                     implicit: lambda.param_list().is_some_and(|p| {
                         p.params().next().is_some() && p.params().all(|param| param.ty().is_none())
                     }),
@@ -6718,16 +6689,17 @@ impl InferCtx<'_> {
         };
         (0..args.len()).any(|idx| match &args[idx] {
             Arg::Lambda {
-                arity,
+                implicit,
+                params,
                 void_compatible,
                 value_compatible,
                 ret,
-                ..
             } => {
                 idx < fixed
                     && self.lambda_candidate_rejects(
                         &formals[idx],
-                        *arity,
+                        params,
+                        *implicit,
                         *void_compatible,
                         *value_compatible,
                         ret.as_ref(),
@@ -6747,7 +6719,8 @@ impl InferCtx<'_> {
     fn lambda_candidate_rejects(
         &self,
         formal: &Ty,
-        arity: usize,
+        params: &[Ty],
+        implicit: bool,
         void_compatible: bool,
         value_compatible: bool,
         ret: Option<&Ty>,
@@ -6767,11 +6740,11 @@ impl InferCtx<'_> {
             return true;
         };
         let sig = method_sig(db, method.id);
-        // 泛型的函数式方法不能用 lambda 实现，但那是另一种错误，不在这里下结论
-        if sig.n_type_params != 0 {
+        // 没写形参类型的 lambda 对泛型的函数式方法仍然算适用，选中之后才报错
+        if implicit && sig.n_type_params != 0 {
             return false;
         }
-        if sig.params.len() != arity {
+        if !lambda_params_fit(db, self.platform, params, &method) {
             return true;
         }
         let subst = method
@@ -8740,36 +8713,18 @@ impl InferCtx<'_> {
         }
         // 显式写出的形参类型必须和函数式方法的形参类型一致（不装箱、不拓宽）：
         // 函数类型形参是通配符时，声明的类型要落在通配符的范围里。
-        if let Some(list) = lambda.param_list() {
-            let params: Vec<Ty> = sig.params.iter().map(|p| p.subst(&method.subst)).collect();
-            for (param, formal) in list.params().zip(&params) {
-                let Some(ty) = param.ty() else {
-                    continue;
-                };
-                if lower_type(&ty).is_var() {
-                    continue;
-                }
-                let mut declared = self.lower_ty(&ty);
-                for _ in 0..param.extra_dims() {
-                    declared = Ty::array(declared);
-                }
-                if param.is_varargs() {
-                    declared = Ty::array(declared);
-                }
-                let Some(fits) = lambda_param_fits(db, self.platform, &declared, formal) else {
-                    continue;
-                };
-                if !fits {
-                    self.diagnostic(
-                        lambda.syntax().text_range(),
-                        InferDiagnosticKind::LambdaParameterMismatch {
-                            target: target.display(db),
-                            expected: formal.display(db),
-                            found: declared.display(db),
-                        },
-                    );
-                    break;
-                }
+        let formals = method.param_tys(db, self.platform);
+        for (declared, formal) in self.lambda_param_tys(lambda).iter().zip(&formals) {
+            if lambda_param_fits(db, self.platform, declared, formal) == Some(false) {
+                self.diagnostic(
+                    lambda.syntax().text_range(),
+                    InferDiagnosticKind::LambdaParameterMismatch {
+                        target: target.display(db),
+                        expected: formal.display(db),
+                        found: declared.display(db),
+                    },
+                );
+                break;
             }
         }
         let ret = if shape_only {
@@ -8811,6 +8766,20 @@ impl InferCtx<'_> {
                 self.check_assignable(range, &ty, &ret, &value);
             }
         }
+    }
+
+    /// lambda 各个形参写出的类型；没写类型或者写的是 `var` 的为 `Unknown`。
+    fn lambda_param_tys(&mut self, lambda: &ast::LambdaExpr) -> Vec<Ty> {
+        let params = lambda.param_list().into_iter().flat_map(|p| p.params());
+        params
+            .map(|param| {
+                let Some(ty) = param.ty().filter(|ty| !lower_type(ty).is_var()) else {
+                    return Ty::Unknown;
+                };
+                let dims = param.extra_dims() + usize::from(param.is_varargs());
+                (0..dims).fold(self.lower_ty(&ty), |ty, _| Ty::array(ty))
+            })
+            .collect()
     }
 
     /// 推断 lambda，返回函数体的结果类型（块体没有 `return 值` 时为 `Void`）。
@@ -8872,17 +8841,21 @@ impl InferCtx<'_> {
         result
     }
 
-    /// lambda 体的结果类型：只在它不依赖目标类型、并且能确定时给出。要求是表达式体、
-    /// 不引用 lambda 形参、没有嵌套的 lambda / 方法引用 / 类体 / 语句块，推断之后类型确定。
-    /// 推断时产生的诊断丢弃（真正的推断还会再做一遍）。
+    /// lambda 体的结果类型：只在它不依赖目标类型、并且能确定时给出。要求是表达式体（或者只有一条
+    /// `return 值;` 的块）、不引用没写类型的 lambda 形参、没有嵌套的 lambda / 方法引用 / 类体 / 语句块，
+    /// 推断之后类型确定。
+    /// 推断时产生的诊断丢弃（真正的推断还会再做一遍）。加了括号的体 javac 不用来比较返回类型。
     fn lambda_result_ty(&mut self, lambda: &ast::LambdaExpr) -> Option<Ty> {
-        let body = lambda.body_expr()?;
-        let params: Vec<String> = lambda
-            .param_list()
-            .into_iter()
-            .flat_map(|list| list.params())
-            .filter_map(|param| param.name())
-            .map(|name| name.text().to_string())
+        let body = lambda.body_expr().or_else(|| {
+            let mut stmts = lambda.body_block()?.syntax().children();
+            let only = stmts.next().filter(|_| stmts.next().is_none())?;
+            ast::ReturnStmt::cast(only)?.expr()
+        })?;
+        let names = lambda.param_list().into_iter().flat_map(|p| p.params());
+        let params: Vec<(ast::Name, Ty)> = names
+            .map(|param| param.name())
+            .zip(self.lambda_param_tys(lambda))
+            .filter_map(|(name, ty)| Some((name?, ty)))
             .collect();
         // 这些会压作用域、声明局部名字或者改变返回类型的状态，探测后收不干净
         let bails = |kind: SyntaxKind| {
@@ -8896,13 +8869,15 @@ impl InferCtx<'_> {
                     | SyntaxKind::INSTANCEOF_EXPR
             )
         };
-        if bails(body.syntax().kind()) {
+        if bails(body.syntax().kind()) || matches!(body, ast::Expr::ParenExpr(_)) {
             return None;
         }
         for node in body.syntax().descendants() {
             match node.kind() {
                 SyntaxKind::NAME | SyntaxKind::NAME_REF
-                    if params.iter().any(|name| name.as_str() == node.text()) =>
+                    if params
+                        .iter()
+                        .any(|(name, ty)| ty.contains_unknown() && *name.text() == node.text()) =>
                 {
                     return None;
                 }
@@ -8910,16 +8885,46 @@ impl InferCtx<'_> {
                 _ => {}
             }
         }
+        self.push_scope();
+        for (name, ty) in params {
+            self.declare(&name, ty, LocalKind::LambdaParam);
+        }
+        // 重名只在第一次声明时检查，这里报的要留下
         let n_diagnostics = self.result.diagnostics.len();
         let ty = self.infer_expr(&body, None);
+        let certain = !ty.contains_unknown()
+            && (self.has_target_free_type(&body) && self.type_is_certain(&body)
+                || self.result_is_same_for_overloads(&body));
+        self.pop_scope();
         self.result.diagnostics.truncate(n_diagnostics);
-        if ty.contains_unknown()
-            || !self.has_target_free_type(&body)
-            || !self.type_is_certain(&body)
-        {
-            return None;
-        }
-        Some(ty)
+        certain.then_some(ty)
+    }
+
+    /// 方法调用，参数个数合得上的候选都不是泛型方法、返回类型都一样（`Integer.valueOf(1)`）：
+    /// 选中哪个都不影响结果类型。
+    fn result_is_same_for_overloads(&self, expr: &ast::Expr) -> bool {
+        let Some(args) = (match expr {
+            ast::Expr::MethodCall(call) => call.arg_list(),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(info) = self.result.calls.get(&args.syntax().text_range()) else {
+            return false;
+        };
+        let n = args.args().count();
+        let mut fitting = info
+            .candidates
+            .iter()
+            .map(|candidate| method_sig(self.db, candidate.id))
+            .filter(|sig| sig.params.len() == n || sig.varargs && n + 1 >= sig.params.len())
+            .peekable();
+        let Some(ret) = fitting.peek().map(|sig| sig.ret.clone()) else {
+            return false;
+        };
+        info.choice_certain
+            && !mentions_type_param(&ret)
+            && fitting.all(|sig| sig.n_type_params == 0 && sig.ret == ret)
     }
 
     /// 方法引用在重载决议时提供的候选形状：`Type::m` 的静态方法直接取 m 的形参，
