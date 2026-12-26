@@ -879,6 +879,40 @@ mod tests {
     }
 
     #[test]
+    fn parameterized_member_references_preserve_top_level_arity_and_type_segments() {
+        let got = names("/** {@link #take(java.util.Map<java.lang.String, java.util.List<Thing>>[] items, int count)} */");
+        assert_eq!(
+            got.last().unwrap().1,
+            DocTarget::Member {
+                ty: vec![],
+                name: "take".into(),
+                params: Some(vec!["Map[]".into(), "int".into()]),
+            },
+        );
+        assert!(got.contains(&("Thing".into(), DocTarget::Type(vec!["Thing".into()]))));
+        assert!(got.contains(&(
+            "Map".into(),
+            DocTarget::Type(vec!["java".into(), "util".into(), "Map".into()])
+        )));
+        let malformed = names(
+            "/** {@link #take(Map<String, 汉
+ * more} */",
+        );
+        assert!(!malformed
+            .iter()
+            .any(|(_, target)| matches!(target, DocTarget::Member { .. })));
+        let varargs = names("/** {@link #take(List<String>... rest)} */");
+        assert_eq!(
+            varargs.last().unwrap().1,
+            DocTarget::Member {
+                ty: vec![],
+                name: "take".into(),
+                params: Some(vec!["List[]".into()])
+            }
+        );
+    }
+
+    #[test]
     fn varargs_and_spaces_in_params() {
         let got = names("/** {@link #m(String[], java.lang.Object... rest)} */");
         let member = got.last().unwrap();
