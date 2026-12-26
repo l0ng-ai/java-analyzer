@@ -4284,6 +4284,59 @@ fn assist_invert_if() {
 /// Relational comparisons cannot be complemented for floating-point values:
 /// either operand may be NaN, even if the other operand is integral.
 #[test]
+fn assist_concat_to_text_block_preserves_octal_literal_boundaries() {
+    for (source, needle, expected) in [
+        (
+            r#"class Main { String f(){return "\1" + "2\nX";} }"#,
+            "\"\\1\"",
+            r#"\0012"#,
+        ),
+        (
+            r#"class Main { String f(){return "\4" + "7\nY";} }"#,
+            "\"\\4\"",
+            r#"\0047"#,
+        ),
+        (
+            r#"class Main { String f(){return "\17" + "3\nZ";} }"#,
+            "\"\\17\"",
+            r#"\0173"#,
+        ),
+    ] {
+        let text = assist_on_selection(source, needle, "concat_to_text_block").unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+    let ordinary = r#"class Main { String f(){return "a\nb";} }"#;
+    assert!(assist_on_selection(ordinary, "\"a\\nb\"", "concat_to_text_block").is_some());
+    for (source, needle, escaped) in [
+        (
+            r#"class Main { String f(){return "a\u0020\nb";} }"#,
+            "\"a\\u0020",
+            r#"a\s"#,
+        ),
+        (
+            r#"class Main { String f(){return "a\u0009\nb";} }"#,
+            "\"a\\u0009",
+            r#"a\t"#,
+        ),
+        (
+            r#"class Main { String f(){return "a\uu000c\nb";} }"#,
+            "\"a\\uu000c",
+            r#"a\f"#,
+        ),
+        (
+            r#"class Main { String f(){return "a\\u0020\nb";} }"#,
+            "\"a\\\\u0020",
+            r#"a\\u0020"#,
+        ),
+    ] {
+        let text = assist_on_selection(source, needle, "concat_to_text_block").unwrap();
+        assert!(text.contains(escaped), "{text}");
+    }
+    let unicode_backslash = r#"class Main { String f(){return "a\u005cn\nb";} }"#;
+    assert!(assist_on_selection(unicode_backslash, "\"a\\u005c", "concat_to_text_block").is_none());
+}
+
+#[test]
 fn assist_invert_if_preserves_nan_comparisons() {
     for (lhs, rhs, operator, expected) in [
         ("double", "double", "<", "!(a < b)"),

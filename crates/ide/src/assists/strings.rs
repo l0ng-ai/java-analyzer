@@ -123,25 +123,64 @@ pub(super) fn concat_to_format(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 }
 
 /// 字面量原文里的转义：`\n` 变成真正的换行，`\"` 变成引号，其它转义原样保留。
-fn text_block_content(raw: &str) -> String {
+fn text_block_content(raw: &str) -> Option<String> {
     let mut out = String::new();
-    let mut chars = raw.chars();
+    let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
             continue;
         }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('"') => out.push('"'),
-            Some(other) => {
+        match chars.next()? {
+            'n' => out.push('\n'),
+            '"' => out.push('"'),
+            digit @ '0'..='7' => {
+                // Preserve the end of an octal escape when literal segments
+                // are joined, so the following digit cannot extend it.
+                let mut value = digit.to_digit(8)?;
+                for _ in 0..if value <= 3 { 2 } else { 1 } {
+                    let Some(next) = chars.peek().and_then(|ch| ch.to_digit(8)) else {
+                        break;
+                    };
+                    chars.next();
+                    value = value * 8 + next;
+                }
+                out.push_str(&format!("\\{value:03o}"));
+            }
+            'u' => {
+                // Unicode escapes are translated *before* text-block
+                // indentation and trailing whitespace are stripped. Turn
+                // whitespace into escapes interpreted after that stage.
+                let mut u_count = 1;
+                while chars.peek() == Some(&'u') {
+                    chars.next();
+                    u_count += 1;
+                }
+                let digits: String = chars.by_ref().take(4).collect();
+                if digits.len() != 4 {
+                    return None;
+                }
+                match u16::from_str_radix(&digits, 16).ok()? {
+                    0x20 => out.push_str("\\s"),
+                    0x09 => out.push_str("\\t"),
+                    0x0c => out.push_str("\\f"),
+                    // These code points can change Java tokenization or
+                    // escape parity: do not guess when relocating them.
+                    0x22 | 0x5c | 0x0a | 0x0d => return None,
+                    _ => {
+                        out.push('\\');
+                        out.extend(std::iter::repeat_n('u', u_count));
+                        out.push_str(&digits);
+                    }
+                }
+            }
+            other => {
                 out.push('\\');
                 out.push(other);
             }
-            None => out.push('\\'),
         }
     }
-    out
+    Some(out)
 }
 
 pub(super) fn concat_to_text_block(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -176,7 +215,10 @@ pub(super) fn concat_to_text_block(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let Some(raw) = string_literal(part) else {
             return;
         };
-        content.push_str(&text_block_content(&raw));
+        let Some(segment) = text_block_content(&raw) else {
+            return;
+        };
+        content.push_str(&segment);
     }
     let lines: Vec<&str> = content.split('\n').collect();
     // 只有一行（或只有末尾一个换行）时文本块没有好处
