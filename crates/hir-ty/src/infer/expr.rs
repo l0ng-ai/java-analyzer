@@ -5055,6 +5055,19 @@ impl InferCtx<'_> {
                     ]);
                     let mut produced = self.infer_method_ref(method_ref, Some(&target));
                     self.retarget_owners = saved_owners;
+                    if lambda_shapes_certain
+                        && call.sig.n_type_params != 0
+                        && !call.varargs_expanded
+                        && !raw_receiver
+                        && self.candidate_subst_certain(&call_receiver, call.method)
+                    {
+                        self.check_fixed_method_ref_receiver(
+                            method_ref,
+                            &call.formal_param_ty(idx),
+                            &call_receiver,
+                            &args[idx],
+                        );
+                    }
                     if method_ref.is_constructor() {
                         produced =
                             self.parameterize_constructor_ref(&call, idx, produced, method_ref);
@@ -8920,6 +8933,112 @@ impl InferCtx<'_> {
             return None;
         }
         Some(ty)
+    }
+
+    // A generic invocation can leave the functional result type unknown while
+    // fixing its first input through the declaring receiver, e.g.
+    // Optional<Integer>.map(Function<? super Integer, ? extends U>).
+    // A type-name reference to an instance method cannot accept Integer as its
+    // String receiver regardless of how U is inferred. Do not use inferred
+    // method type arguments or a selected overload as this proof.
+    fn check_fixed_method_ref_receiver(
+        &mut self,
+        method_ref: &ast::MethodRef,
+        formal: &Ty,
+        outer_receiver: &super::CallReceiver,
+        arg: &Arg,
+    ) {
+        let db = self.db;
+        let super::CallReceiver::Certain(outer) = outer_receiver else {
+            return;
+        };
+        if method_ref.is_constructor()
+            || self.suppress_unresolved
+            || self.target_uncertain
+            || super::contains_wildcard(outer)
+            || mentions_type_param(outer)
+            || outer.contains_unknown()
+            || !self.ty_hierarchy_reliable(outer)
+            || method_ref_types_versioned(db, self.platform, outer, Some(formal))
+        {
+            return;
+        }
+        // Retain the original SAM substitution, not functional_sig's
+        // wildcard approximation. Only a concrete input or a concrete lower
+        // bound proves incompatibility for every permissible receiver.
+        let Some(sam) = functional_method(db, self.platform, formal) else {
+            return;
+        };
+        let sig = method_sig(db, sam.id);
+        if sam.raw
+            || sig.n_type_params != 0
+            || !self.hierarchy_is_reliable(sam.id.class)
+            || formal.as_class() != Some(sam.id.class)
+        {
+            return;
+        }
+        let Some(input) = sig.params.first().map(|ty| ty.subst(&sam.subst)) else {
+            return;
+        };
+        let input = match &input {
+            Ty::Wildcard(Wildcard::Super(bound)) => bound.as_ref(),
+            other => other,
+        };
+        // For this diagnostic, limit both types to definite, non-generic,
+        // top-level classes. Captures, type parameters and incomplete
+        // hierarchies retain the existing conservative handling.
+        let fixed_class = |ty: &Ty| {
+            matches!(ty, Ty::Class(class, args) if args.is_empty()
+                && hir_def::outer_class(db, *class).is_none()
+                && !is_local_class(db, *class)
+                && class_header(db, *class).is_some_and(|h| h.type_params.is_empty())
+                && self.hierarchy_is_reliable(*class)
+                && !method_ref_types_versioned(db, self.platform, ty, None))
+        };
+        if !fixed_class(input) {
+            return;
+        }
+        let Arg::MethodRef {
+            candidates: Some(candidates),
+        } = arg
+        else {
+            return;
+        };
+        let Some((params, _, _, true)) = candidates.first() else {
+            return;
+        };
+        let Some(receiver) = params.first() else {
+            return;
+        };
+        // A static alternative does not consume an unbound receiver.
+        if !fixed_class(receiver)
+            || !candidates
+                .iter()
+                .all(|(params, _, _, unbound)| *unbound && params.first() == Some(receiver))
+            || !self.method_ref_receiver_is_certain(method_ref, receiver, true)
+            || self.in_local_class_with_this(receiver)
+            || !self.certainly_incompatible(input, receiver)
+        {
+            return;
+        }
+        let range = method_ref.syntax().text_range();
+        if self
+            .result
+            .diagnostics
+            .iter()
+            .any(|diag| diag.range == range)
+        {
+            return;
+        }
+        self.diagnostic(
+            range,
+            InferDiagnosticKind::InvalidMethodRef {
+                reason: base_db::tr_both!(
+                    "函数类型的第一个形参不能作为被引用方法的接收者",
+                    "the first functional interface parameter cannot be the referenced method's receiver"
+                ),
+            },
+        );
     }
 
     /// 方法引用在重载决议时提供的候选形状：`Type::m` 的静态方法直接取 m 的形参，

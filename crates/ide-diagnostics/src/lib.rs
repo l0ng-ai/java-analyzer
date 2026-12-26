@@ -19271,6 +19271,58 @@ class Main {
     }
 
     #[test]
+    fn generic_method_reference_receiver_uses_fixed_input() {
+        let diags = check(
+            r#"
+import java.util.Optional;
+import java.util.stream.Stream;
+import java.util.function.Function;
+class Mixed {
+    int value() { return 1; }
+    static int value(Integer x) { return 2; }
+    int bound(String x) { return 3; }
+}
+interface IntString { int apply(String x); }
+class Input<T> {
+    <R> R use(Function<? super T, ? extends R> f) { return null; }
+    <R> R exact(Function<T, R> f) { return null; }
+    <R> R upper(Function<? extends T, R> f) { return null; }
+    <R> R overloaded(Function<T, R> f) { return null; }
+    <R> R overloaded(IntString f) { return null; }
+}
+class Main {
+    int bad1(Optional<Integer> x) { return x.map(String::length).orElse(0); }
+    Stream<Integer> bad2(Stream<Integer> x) { return x.map(String::length); }
+    Integer bad3(Input<Integer> x) { return x.use(CharSequence::length); }
+    Integer bad4(Input<Integer> x) { return x.exact(String::length); }
+    int good1(Optional<String> x) { return x.map(String::length).orElse(0); }
+    Stream<Integer> good2(Stream<String> x) { return x.map(CharSequence::length); }
+    int good3(Optional<Integer> x) { return x.map(Mixed::value).orElse(0); }
+    int good4(Input<String> x) { return x.upper(String::length); }
+    int good5(Input<Integer> x) { return x.overloaded(String::length); }
+    int good6(Input<Integer> x) { return x.use(Object::hashCode); }
+    int good7(Optional<String> x, Mixed m) { return x.map(m::bound).orElse(0); }
+    static <T,R> R generic(Function<T,R> f) { return null; }
+    int good8() { return generic(String::length); }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::TypeMismatch, "String::length".to_owned()),
+                (DiagnosticCode::TypeMismatch, "String::length".to_owned()),
+                (
+                    DiagnosticCode::TypeMismatch,
+                    "CharSequence::length".to_owned()
+                ),
+                (DiagnosticCode::TypeMismatch, "String::length".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn explicit_method_ref_witnesses_constrain_selection_and_return() {
         let diags = check(
             r#"
