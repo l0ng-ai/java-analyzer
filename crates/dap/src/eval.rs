@@ -807,6 +807,64 @@ mod tests {
     }
 
     #[test]
+    fn long_float_promotion_matches_java_midpoint_matrix() {
+        use SyntaxKind::*;
+        // Formula checked against 280 real JVM cases: the two adjacent
+        // floats for each tested exponent and low significand bit. Values
+        // immediately around their midpoint round toward the nearest value,
+        // with ties to even. Both signs expose asymmetric double rounding.
+        let mut cases = Vec::new();
+        for exponent in 53..=62 {
+            let base = 1i64 << exponent;
+            let ulp = 1i64 << (exponent - 23);
+            for bin in 0..2 {
+                let midpoint = base + i64::from(bin) * ulp + ulp / 2;
+                for offset in -3..=3 {
+                    let upper = offset > 0 || (offset == 0 && bin == 1);
+                    let bits = ((exponent + 127) as u32) << 23;
+                    let expected = bits + bin as u32 + u32::from(upper);
+                    cases.push((midpoint + offset, expected));
+                    cases.push((-(midpoint + offset), expected | 0x8000_0000));
+                }
+            }
+        }
+        // Ordinary and boundary controls also checked by javac / Java 21.
+        cases.extend([
+            (0, 0x0000_0000),
+            (1, 0x3f80_0000),
+            (-1, 0xbf80_0000),
+            (16_777_215, 0x4b7f_ffff),
+            (16_777_216, 0x4b80_0000),
+            (16_777_217, 0x4b80_0000),
+            (i64::MIN, 0xdf00_0000),
+            (i64::MAX, 0x5f00_0000),
+        ]);
+        let mut bit_misses = 0;
+        let mut comparison_misses = 0;
+        let mut subtraction_misses = 0;
+        for (n, bits) in cases {
+            let value = Value::Long(n);
+            let expected = Value::Float(f32::from_bits(bits));
+            let Value::Float(actual) = binary(PLUS, value, Value::Float(0.0)).unwrap() else {
+                panic!("expected float");
+            };
+            bit_misses += usize::from(actual.to_bits() != bits);
+            comparison_misses +=
+                usize::from(binary(EQ_EQ, value, expected).unwrap() != Value::Boolean(true));
+            comparison_misses +=
+                usize::from(binary(GT, value, expected).unwrap() != Value::Boolean(false));
+            let Value::Float(diff) = binary(MINUS, value, expected).unwrap() else {
+                panic!("expected float");
+            };
+            subtraction_misses += usize::from(diff.to_bits() != 0);
+        }
+        assert_eq!(
+            (bit_misses, comparison_misses, subtraction_misses),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
     fn arithmetic() {
         use SyntaxKind::*;
         assert_eq!(
