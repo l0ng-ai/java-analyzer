@@ -30,7 +30,7 @@ use syntax::{
 
 use crate::{
     eval::{self, Lit},
-    fragment::{fragment_timeout, is_constant, Fragment},
+    fragment::{fragment_timeout, is_constant, narrows_to, Fragment},
     jdwp::{
         self, event_kind, reply_result, signature_to_type_name, suspend_policy, tag, FieldInfo,
         Invoke, JdwpEvent, MethodInfo, Modifier, Value, Vm,
@@ -261,10 +261,23 @@ impl Session {
         let val = self.eval_text(cx, text)?;
         if is_primitive_signature(signature) {
             let to = signature.as_bytes()[0];
-            let fits = self
-                .primitive(cx, &val)?
-                .and_then(|value| eval::primitive_tag(&value))
+            let primitive = self.primitive(cx, &val)?;
+            let fits = primitive
+                .as_ref()
+                .and_then(eval::primitive_tag)
                 .is_some_and(|from| from == to || eval::widens_to(from, to));
+            // Java assignment conversion also permits a representable
+            // integral constant expression to narrow to byte/short/char.
+            // Reuse the fragment assignment proof; parsing here does not
+            // evaluate the expression a second time or invoke any methods.
+            if !fits {
+                if let Some(value) = primitive
+                    .and_then(|value| narrows_to(value, to))
+                    .filter(|_| eval::parse(text).is_ok_and(|expr| is_constant(cx, &expr)))
+                {
+                    return Ok(value);
+                }
+            }
             anyhow::ensure!(
                 fits,
                 tr!(
