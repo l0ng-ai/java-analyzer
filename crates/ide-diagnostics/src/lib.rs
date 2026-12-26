@@ -15576,6 +15576,62 @@ class Uncertain {
         );
     }
 
+    #[test]
+    fn lombok_reports_definitely_missing_unqualified_accessor_names() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data { String staticConstructor() default ""; }
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /app/Calls.java
+package app;
+@lombok.Data class Calls {
+    private int present;
+    void call() { getPresent(); getRemoved(); missingOrdinary(); }
+    class Inner { void call() { getPresent(); getGone(); } }
+}
+class Child extends Calls { void call() { getPresent(); getAbsent(); } }
+@lombok.Getter class Prefix {
+    private int arbitraryPrefixPresent;
+    void call() { getPresent(); getMissing(); }
+}
+class Delegating {
+    interface Target { int getDelegated(); }
+    @lombok.experimental.Delegate Target target;
+    void call() { getDelegated(); }
+}
+@lombok.Data(staticConstructor = "getFactory") class Factory {
+    private final int present;
+    void call() { getFactory(1); getPresent(); }
+}
+//- /app/Unknown.java
+package app;
+import static missing.Utilities.*;
+@lombok.Getter class Unknown {
+    int present;
+    void call() { getUnknown(); }
+}
+"#,
+        );
+        let mut names: Vec<_> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["getAbsent", "getGone", "getMissing", "getRemoved"],
+            "{errors:?}"
+        );
+    }
+
     /// 只 import 了 Lombok、没有 Lombok 注解的文件照常报无法解析的成员和实参不匹配（#106）。
     #[test]
     fn lombok_import_only_does_not_suppress_unrelated_checks() {
