@@ -5762,7 +5762,7 @@ fn switch_exhaustiveness(
             {
                 has_default = true;
             }
-            let guarded = label.guard().is_some();
+            let guarded = crate::case_labels::is_guarded(db, result, &label);
             any_guard |= guarded;
             for pattern in label.patterns() {
                 has_pattern = true;
@@ -5973,7 +5973,7 @@ fn switch_dominance(
             let Some(label) = case.label() else {
                 break;
             };
-            let guarded = label.guard().is_some();
+            let guarded = crate::case_labels::is_guarded(db, result, &label);
             // 这个标签之前已经有 `default`：后面的模式 / null 标签永远匹配不到（javac: pattern.dominated）。
             // `default` 自己的标签不算，同一条 `case null, default` 里的 null 也不算。
             let after_default = default_label.is_some();
@@ -11460,7 +11460,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         switch_exhaustiveness(db, sema, file, &node, &result, out);
         switch_dominance(db, sema, file, &node, &result, out);
         switch_selector(db, file, &node, &result, out);
-        crate::case_labels::case_labels(db, file, &node, out);
+        crate::case_labels::case_labels(db, file, &node, &result, out);
         primitive_pattern_applicability(db, sema, file, &node, &result, out);
         crate::pattern_rules::pattern_rules(db, file, &node, out);
     }

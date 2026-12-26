@@ -8,6 +8,7 @@
 //! 这些写法从 Java 21 起才有，之前的语言级别不检查。
 
 use base_db::{Db, SourceFile};
+use hir::{BodyId, Constant, InferenceResult, Resolution};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
@@ -105,6 +106,7 @@ pub(crate) fn case_labels(
     db: &dyn Db,
     file: SourceFile,
     node: &SyntaxNode,
+    result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
     if crate::language_level::language_level(db, file).is_some_and(|level| level < 21)
@@ -130,7 +132,7 @@ pub(crate) fn case_labels(
             };
             let items = items(&label);
             label_items(&items, out);
-            guard(&label, items.last(), out);
+            guard(db, result, &label, items.last(), out);
             if !statement_groups {
                 continue;
             }
@@ -224,7 +226,13 @@ fn label_items(items: &[Item], out: &mut Vec<Diagnostic>) {
 }
 
 /// 守卫只能跟在模式后面，并且不能是常量 `false`。
-fn guard(label: &ast::SwitchLabel, last: Option<&Item>, out: &mut Vec<Diagnostic>) {
+fn guard(
+    db: &dyn Db,
+    result: &InferenceResult,
+    label: &ast::SwitchLabel,
+    last: Option<&Item>,
+    out: &mut Vec<Diagnostic>,
+) {
     let Some(guard) = label.guard() else { return };
     if !matches!(last, Some(Item::Pattern(_))) {
         out.push(error(
@@ -237,7 +245,7 @@ fn guard(label: &ast::SwitchLabel, last: Option<&Item>, out: &mut Vec<Diagnostic
         return;
     }
     let Some(expr) = guard.expr() else { return };
-    if is_false(&expr) {
+    if guard_constant(db, result, &expr) == Some(false) {
         out.push(error(
             expr.syntax().text_range(),
             base_db::trs!(
@@ -248,24 +256,145 @@ fn guard(label: &ast::SwitchLabel, last: Option<&Item>, out: &mut Vec<Diagnostic
     }
 }
 
-/// 字面量 `false`、`!true`（可以带括号）。
-fn is_false(expr: &ast::Expr) -> bool {
-    literal_bool(expr) == Some(false)
+/// A deliberately conservative subset of JLS constant expressions. In particular,
+/// do not treat `obj.FLAG`, `get().FLAG` or a short-circuited nonconstant operand
+/// as a constant guard just because the selected field/value is known.
+fn literal_guard_tree(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(literal) => matches!(
+            literal.kind(),
+            Some(
+                SyntaxKind::TRUE_KW
+                    | SyntaxKind::FALSE_KW
+                    | SyntaxKind::INT_LITERAL
+                    | SyntaxKind::LONG_LITERAL
+            )
+        ),
+        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|inner| literal_guard_tree(&inner)),
+        ast::Expr::UnaryExpr(unary) => unary
+            .operand()
+            .is_some_and(|inner| literal_guard_tree(&inner)),
+        ast::Expr::BinaryExpr(binary) => {
+            binary.lhs().is_some_and(|lhs| literal_guard_tree(&lhs))
+                && binary.rhs().is_some_and(|rhs| literal_guard_tree(&rhs))
+        }
+        _ => false,
+    }
 }
 
-fn literal_bool(expr: &ast::Expr) -> Option<bool> {
+fn literal_initialized_field(db: &dyn Db, field: hir::FieldId) -> bool {
+    let Some(data) = hir::field_data(db, field) else {
+        return false;
+    };
+    if !data.flags.is_final()
+        || !matches!(
+            data.ty,
+            hir::TypeRef::Primitive(
+                hir::PrimitiveType::Boolean
+                    | hir::PrimitiveType::Byte
+                    | hir::PrimitiveType::Short
+                    | hir::PrimitiveType::Char
+                    | hir::PrimitiveType::Int
+                    | hir::PrimitiveType::Long
+            )
+        )
+    {
+        return false;
+    }
+    if data.constant.is_some() {
+        return true;
+    }
+    hir::body_syntax(db, BodyId::Field(field))
+        .and_then(|(_, node)| ast::VariableDeclarator::cast(node))
+        .and_then(|decl| decl.initializer())
+        .is_some_and(|expr| literal_guard_tree(&expr))
+}
+
+fn type_name(result: &InferenceResult, expr: &ast::Expr) -> bool {
     match expr {
-        ast::Expr::ParenExpr(paren) => literal_bool(&paren.expr()?),
-        ast::Expr::Literal(literal) => match literal.kind()? {
-            SyntaxKind::TRUE_KW => Some(true),
-            SyntaxKind::FALSE_KW => Some(false),
-            _ => None,
-        },
-        ast::Expr::UnaryExpr(prefix)
-            if prefix.op_token().map(|t| t.kind()) == Some(SyntaxKind::BANG) =>
-        {
-            literal_bool(&prefix.operand()?).map(|b| !b)
+        ast::Expr::NameExpr(name) => name.name_ref().is_some_and(|name| {
+            matches!(
+                result.resolution(name.syntax().text_range()),
+                Some(Resolution::Class(_) | Resolution::Package(_))
+            )
+        }),
+        ast::Expr::FieldAccess(access) => {
+            access.name_ref().is_some_and(|name| {
+                matches!(
+                    result.resolution(name.syntax().text_range()),
+                    Some(Resolution::Class(_) | Resolution::Package(_))
+                )
+            }) && access
+                .receiver()
+                .is_some_and(|receiver| type_name(result, &receiver))
         }
+        _ => false,
+    }
+}
+
+fn supported_guard_expr(db: &dyn Db, result: &InferenceResult, expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(_) => literal_guard_tree(expr),
+        ast::Expr::ParenExpr(paren) => paren
+            .expr()
+            .is_some_and(|inner| supported_guard_expr(db, result, &inner)),
+        ast::Expr::UnaryExpr(unary) => unary
+            .operand()
+            .is_some_and(|inner| supported_guard_expr(db, result, &inner)),
+        ast::Expr::BinaryExpr(binary) => {
+            binary
+                .lhs()
+                .is_some_and(|lhs| supported_guard_expr(db, result, &lhs))
+                && binary
+                    .rhs()
+                    .is_some_and(|rhs| supported_guard_expr(db, result, &rhs))
+        }
+        ast::Expr::NameExpr(name) => name.name_ref().is_some_and(|name| {
+            match result.resolution(name.syntax().text_range()) {
+                Some(Resolution::Field(field)) => literal_initialized_field(db, *field),
+                _ => false,
+            }
+        }),
+        ast::Expr::FieldAccess(access) => {
+            access
+                .receiver()
+                .is_some_and(|receiver| type_name(result, &receiver))
+                && access.name_ref().is_some_and(|name| {
+                    match result.resolution(name.syntax().text_range()) {
+                        Some(Resolution::Field(field)) => {
+                            hir::field_flags(db, *field).is_some_and(|flags| flags.is_static())
+                                && literal_initialized_field(db, *field)
+                        }
+                        _ => false,
+                    }
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Determine a guard's constant boolean value without guessing values of local
+/// variables, object-qualified fields, compound constant-variable initializers,
+/// or expressions outside the supported integral/boolean subset.
+pub(crate) fn guard_constant(
+    db: &dyn Db,
+    result: &InferenceResult,
+    expr: &ast::Expr,
+) -> Option<bool> {
+    if !supported_guard_expr(db, result, expr) {
+        return None;
+    }
+    match hir::expr_constant(db, result, expr.syntax())? {
+        Constant::Bool(value) => Some(value),
         _ => None,
     }
+}
+
+pub(crate) fn is_guarded(db: &dyn Db, result: &InferenceResult, label: &ast::SwitchLabel) -> bool {
+    label.guard().is_some_and(|guard| {
+        guard
+            .expr()
+            .and_then(|expr| guard_constant(db, result, &expr))
+            != Some(true)
+    })
 }
