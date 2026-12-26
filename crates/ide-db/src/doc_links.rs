@@ -886,7 +886,7 @@ mod tests {
             DocTarget::Member {
                 ty: vec![],
                 name: "take".into(),
-                params: Some(vec!["Map[]".into(), "int".into()]),
+                params: Some(vec!["java.util.Map<java.lang.String, java.util.List<Thing>>[] items".into(), "int count".into()]),
             },
         );
         assert!(got.contains(&("Thing".into(), DocTarget::Type(vec!["Thing".into()]))));
@@ -907,7 +907,7 @@ mod tests {
             DocTarget::Member {
                 ty: vec![],
                 name: "take".into(),
-                params: Some(vec!["List[]".into()])
+                params: Some(vec!["List<String>... rest".into()])
             }
         );
     }
