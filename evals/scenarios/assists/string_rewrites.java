@@ -29,8 +29,8 @@ class Main {
         return /*@mixed*/"SELECT *\n" + "FROM " + table;
     }
 }
-//? assist concat_to_format fmt ; has "return String.format(\"Name: %s, count %d (%s%%)\", name, count, ratio);"
-//? assist concat_to_format sum ; has "String.format(\"%d total\", a + b)"
+//? assist concat_to_format fmt ; has "return String.format(java.util.Locale.ROOT, \"Name: %s, count %d (%s%%)\", name, count, ratio);"
+//? assist concat_to_format sum ; has "String.format(java.util.Locale.ROOT, \"%d total\", a + b)"
 //? noassist concat_to_format plain
 //? assist concat_to_text_block sql ; has "return \"\"\"\n            SELECT id\n            FROM users\n            WHERE name = \"x\"\\s\n            \"\"\";"
 //? assist concat_to_text_block tail ; has "return \"\"\"\n            first\n            second\"\"\";"

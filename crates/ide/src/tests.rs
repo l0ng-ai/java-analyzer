@@ -3902,6 +3902,87 @@ fn assist_extract_constant_avoids_shadowed_name() {
 }
 
 #[test]
+fn assist_concat_to_format_preserves_string_conversion_semantics() {
+    let source = r#"class Main {
+        String f(int n, Object value, Object[] array) {
+            return "n=" + n + ":" + value + ":" + array;
+        }
+    }"#;
+    let text = assist_on_selection(source, "\"n=\"", "concat_to_format").unwrap();
+    assert!(text.contains("java.util.Locale.ROOT"), "{text}");
+    assert!(
+        text.contains("String.valueOf((java.lang.Object) (value))"),
+        "{text}"
+    );
+    assert!(
+        text.contains("String.valueOf((java.lang.Object) (array))"),
+        "{text}"
+    );
+
+    let escaped = r#"class Main { String f(String value) { return "\045 " + value; } }"#;
+    let text = assist_on_selection(escaped, "\"\\045 \"", "concat_to_format").unwrap();
+    assert!(text.contains("String.format(\"%% %s\", value)"), "{text}");
+
+    let constant = r#"class Main { static final int N = 2; String f() { return "n=" + N; } }"#;
+    assert!(assist_on_selection(constant, "\"n=\"", "concat_to_format").is_none());
+
+    let shadowed = r#"class String {} class Main {
+        java.lang.String f(int n) { return "n=" + n; }
+    }"#;
+    let text = assist_on_selection(shadowed, "\"n=\"", "concat_to_format").unwrap();
+    assert!(
+        text.contains("java.lang.String.format(java.util.Locale.ROOT"),
+        "{text}"
+    );
+    let package_shadowed = r#"class Main {
+        String f(int n, Object java) { return "n=" + n; }
+    }"#;
+    assert!(assist_on_selection(package_shadowed, "\"n=\"", "concat_to_format").is_none());
+
+    let local_constant = r#"class Main { String f() { final int N = 2; return "n=" + N; } }"#;
+    assert!(assist_on_selection(local_constant, "\"n=\"", "concat_to_format").is_none());
+    let runtime_local =
+        r#"class Main { String f(int count) { final int n=count; return "n=" + n; } }"#;
+    let text = assist_on_selection(runtime_local, "\"n=\"", "concat_to_format").unwrap();
+    assert!(text.contains("java.util.Locale.ROOT"), "{text}");
+
+    let octal_boundary = r#"class Main { String f(String value) { return "\1" + "2" + value; } }"#;
+    let text = assist_on_selection(octal_boundary, "\"\\1\"", "concat_to_format").unwrap();
+    assert!(
+        text.contains(r#"String.format("\0012%s", value)"#),
+        "{text}"
+    );
+
+    let inherited_string = r#"class Parent { Object String; } class Main extends Parent {
+        java.lang.String f(int n) { return "n=" + n; }
+    }"#;
+    let text = assist_on_selection(inherited_string, "\"n=\"", "concat_to_format").unwrap();
+    assert!(
+        text.contains("java.lang.String.format(java.util.Locale.ROOT"),
+        "{text}"
+    );
+    let inherited_java = r#"class Parent { Object java; } class Main extends Parent {
+        String f(int n) { return "n=" + n; }
+    }"#;
+    assert!(assist_on_selection(inherited_java, "\"n=\"", "concat_to_format").is_none());
+    let mut chain = String::from("class Main { String f() { final double d0=0x1p0;");
+    for i in 1..=28 {
+        chain.push_str(&format!("final double d{i}=d{}+d{};", i - 1, i - 1));
+    }
+    chain.push_str(r#"return "n=" + d28; } }"#);
+    assert!(assist_on_selection(&chain, "\"n=\"", "concat_to_format").is_none());
+
+    let unrelated = r#"class Other { Object java; Object String; } class Main {
+        String f(int n) { return "n=" + n; }
+    }"#;
+    let text = assist_on_selection(unrelated, "\"n=\"", "concat_to_format").unwrap();
+    assert!(
+        text.contains("return String.format(java.util.Locale.ROOT"),
+        "{text}"
+    );
+}
+
+#[test]
 fn assist_extract_constant_does_not_hide_inherited_fields() {
     let source = "class Base { public static int EXTRACTED = 7; }\nclass Main extends Base {\n    static int f() { return 1 + 2; }\n}\nclass Other { int v = Main.EXTRACTED; }\n";
     let text = assist_on_selection(source, "1 + 2", "extract_constant").unwrap();

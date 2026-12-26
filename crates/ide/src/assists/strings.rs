@@ -7,7 +7,7 @@ use hir::{PrimitiveType, Ty};
 use ide_db::TextEdit;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, TextRange,
+    SyntaxKind, SyntaxNode, TextRange,
 };
 
 use super::{surround::is_string_typed, Assist, AssistCtx, AssistKind};
@@ -67,6 +67,132 @@ fn string_literal(expr: &ast::Expr) -> Option<String> {
     Some(text.strip_prefix('"')?.strip_suffix('"')?.to_owned())
 }
 
+/// Escape percent signs in the actual string value, not just in the source.
+/// Normalize octal escapes so adjacent literal segments cannot absorb digits.
+/// Unicode escapes are processed before Java tokenization; leave those alone.
+fn format_literal(raw: &str) -> Option<String> {
+    let mut escaped = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '%' => escaped.push_str("%%"),
+            '\\' => {
+                let next = chars.next()?;
+                match next {
+                    'u' => return None,
+                    '0'..='7' => {
+                        let mut value = next.to_digit(8)?;
+                        for _ in 0..if value <= 3 { 2 } else { 1 } {
+                            let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else {
+                                break;
+                            };
+                            chars.next();
+                            value = value * 8 + digit;
+                        }
+                        if value == u32::from('%') {
+                            escaped.push_str("%%");
+                        } else {
+                            escaped.push_str(&format!("\\{value:03o}"));
+                        }
+                    }
+                    'b' | 't' | 'n' | 'f' | 'r' | 's' | '"' | '\'' | '\\' => {
+                        escaped.push('\\');
+                        escaped.push(next);
+                    }
+                    _ => return None,
+                }
+            }
+            other => escaped.push(other),
+        }
+    }
+    Some(escaped)
+}
+
+// The constant evaluator may fail on valid constant-variable expressions
+// (for example a local reference or a text block). Require positive evidence
+// of a runtime operand rather than treating every evaluation failure as such.
+// Bound recursion when following final local initializers.
+fn definitely_runtime(
+    ctx: &AssistCtx<'_>,
+    expr: &SyntaxNode,
+    depth: u8,
+    budget: &mut usize,
+) -> bool {
+    if depth == 0 || *budget == 0 {
+        return false;
+    }
+    expr.descendants().any(|node| {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match node.kind() {
+            SyntaxKind::METHOD_CALL
+            | SyntaxKind::NEW_EXPR
+            | SyntaxKind::ARRAY_ACCESS
+            | SyntaxKind::ARRAY_CREATION_EXPR
+            | SyntaxKind::ASSIGN_EXPR
+            | SyntaxKind::POSTFIX_EXPR
+            | SyntaxKind::THIS_EXPR
+            | SyntaxKind::SWITCH_EXPR => return true,
+            _ => {}
+        }
+        let Some(reference) = ast::NameRef::cast(node) else {
+            return false;
+        };
+        match ctx.sema.classify_name_ref(ctx.file, &reference) {
+            Some(hir::Definition::Field(field)) => hir::field_certainly_not_constant(ctx.db, field),
+            Some(hir::Definition::Local(local)) => {
+                let inference = hir::infer(ctx.db, local.body);
+                let data = inference.local(local.id);
+                match data.kind {
+                    hir::LocalKind::Param
+                    | hir::LocalKind::LambdaParam
+                    | hir::LocalKind::CatchParam
+                    | hir::LocalKind::Pattern
+                    | hir::LocalKind::Resource
+                    | hir::LocalKind::ForeachVar => true,
+                    hir::LocalKind::Local => {
+                        let Some((file, body)) = hir::body_syntax(ctx.db, local.body) else {
+                            return false;
+                        };
+                        if file != ctx.file {
+                            return false;
+                        }
+                        let Some(declarator) = body
+                            .covering_element(data.decl_range)
+                            .parent()
+                            .and_then(|node| {
+                                node.ancestors().find_map(ast::VariableDeclarator::cast)
+                            })
+                        else {
+                            return false;
+                        };
+                        let Some(decl) = declarator
+                            .syntax()
+                            .parent()
+                            .and_then(ast::LocalVarDecl::cast)
+                        else {
+                            return false;
+                        };
+                        if !decl
+                            .modifier_list()
+                            .is_some_and(|m| m.keywords().any(|k| k.kind() == SyntaxKind::FINAL_KW))
+                        {
+                            return true;
+                        }
+                        declarator.initializer().is_some_and(|init| {
+                            definitely_runtime(ctx, init.syntax(), depth - 1, budget)
+                        })
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    })
+}
+
 pub(super) fn concat_to_format(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(concat) = concatenation_at(ctx) else {
         return;
@@ -74,28 +200,90 @@ pub(super) fn concat_to_format(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(parts) = operands(ctx, &concat) else {
         return;
     };
+    let expression = ast::Expr::BinaryExpr(concat.clone());
+    let Some(body) = ctx.sema.body_of(ctx.file, expression.syntax()) else {
+        return;
+    };
+    // Formatting is not a constant expression and does not intern its result.
+    let mut budget = 4096;
+    if !parts.iter().any(|part| {
+        let runtime_type = ctx.sema.type_of_expr(ctx.file, part).is_some_and(|ty| {
+            !matches!(ty, Ty::Primitive(_) | Ty::Unknown) && !is_string_typed(ctx, part)
+        });
+        runtime_type || definitely_runtime(ctx, part.syntax(), 12, &mut budget)
+    }) || hir::expr_constant(ctx.db, &ctx.sema.infer(body), expression.syntax()).is_some()
+    {
+        return;
+    }
+    let scope = ctx.sema.type_scope(ctx.file, expression.syntax());
+    // Only the expression's body and accessible class/outer fields can
+    // shadow generated names; unrelated top-level types in the same file
+    // must not suppress the assist.
+    let inference = ctx.sema.infer(body);
+    let mut names_java = inference.locals().iter().any(|local| local.name == "java");
+    let mut names_string = inference
+        .locals()
+        .iter()
+        .any(|local| local.name == "String");
+    let mut containing = ctx.sema.enclosing_class(ctx.file, expression.syntax());
+    while let Some(class) = containing {
+        let fields = hir::all_fields_matching(
+            ctx.db,
+            ctx.platform(),
+            &hir::this_ty(ctx.db, class),
+            |name| name == "java" || name == "String",
+        );
+        names_java |= fields
+            .iter()
+            .any(|field| hir::field_data(ctx.db, field.id).is_some_and(|data| data.name == "java"));
+        names_string |= fields.iter().any(|field| {
+            hir::field_data(ctx.db, field.id).is_some_and(|data| data.name == "String")
+        });
+        containing = hir::outer_class(ctx.db, class);
+    }
+    // Qualified Java names must not resolve through a local or inherited "java".
+    if names_java || hir::resolve_simple_type(ctx.db, &scope, "java").is_some() {
+        return;
+    }
+    let string = if !names_string
+        && matches!(hir::resolve_simple_type(ctx.db, &scope, "String"), Some(hir::TypeNs::Class(found)) if found.binary_name(ctx.db) == "java/lang/String")
+    {
+        "String"
+    } else {
+        "java.lang.String"
+    };
+
     let mut format = String::new();
     let mut args: Vec<String> = Vec::new();
+    let mut needs_locale = false;
     for part in &parts {
         if let Some(raw) = string_literal(part) {
-            format.push_str(&raw.replace('%', "%%"));
+            let Some(raw) = format_literal(&raw) else {
+                return;
+            };
+            format.push_str(&raw);
             continue;
         }
-        let integral = ctx.sema.type_of_expr(ctx.file, part).is_some_and(|ty| {
-            let primitive = match &ty {
-                Ty::Primitive(p) => Some(*p),
-                other => other.unboxed(ctx.db),
-            };
-            matches!(
-                primitive,
-                Some(
-                    PrimitiveType::Byte
-                        | PrimitiveType::Short
-                        | PrimitiveType::Int
-                        | PrimitiveType::Long
-                )
+        let Some(ty) = ctx.sema.type_of_expr(ctx.file, part) else {
+            return;
+        };
+        if ty.is_unknown() {
+            return;
+        }
+        let primitive = match &ty {
+            Ty::Primitive(p) => Some(*p),
+            other => other.unboxed(ctx.db),
+        };
+        let integral = matches!(
+            primitive,
+            Some(
+                PrimitiveType::Byte
+                    | PrimitiveType::Short
+                    | PrimitiveType::Int
+                    | PrimitiveType::Long
             )
-        });
+        );
+        needs_locale |= integral;
         format.push_str(if integral { "%d" } else { "%s" });
         let text = match part {
             ast::Expr::ParenExpr(p) => p
@@ -104,13 +292,26 @@ pub(super) fn concat_to_format(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 .unwrap_or_else(|| part.syntax().text().to_string()),
             _ => part.syntax().text().to_string(),
         };
-        args.push(text);
+        // Formatter calls Formattable.formatTo and treats Object[] as the
+        // vararg array. Eager object conversion also preserves the ordering
+        // of side-effecting toString() calls relative to subsequent operands.
+        if primitive.is_none() && !is_string_typed(ctx, part) {
+            args.push(format!("{string}.valueOf((java.lang.Object) ({text}))"));
+        } else {
+            args.push(text);
+        }
     }
     // 至少要有一个字面量和一个别的操作数才有意义
     if args.is_empty() || args.len() == parts.len() {
         return;
     }
-    let replacement = format!("String.format(\"{format}\", {})", args.join(", "));
+    // Decimal formatting in the default locale can use non-ASCII digits.
+    let locale = if needs_locale {
+        "java.util.Locale.ROOT, "
+    } else {
+        ""
+    };
+    let replacement = format!("{string}.format({locale}\"{format}\", {})", args.join(", "));
     out.push(ctx.assist(
         "concat_to_format",
         base_db::trs!(
