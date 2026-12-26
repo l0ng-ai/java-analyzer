@@ -61,6 +61,11 @@ pub enum Task {
         jar: PathBuf,
         sources: Option<PathBuf>,
     },
+    /// `gradleReload` 在后台跑完：响应请求，刷新成功的根触发重新导入
+    GradleReloaded {
+        id: RequestId,
+        outcomes: Vec<lsp_ext::GradleReloadOutcome>,
+    },
     /// `replaceLibraries` 的新类路径在后台建好了
     LibrariesBuilt {
         client: ClientId,
@@ -1484,6 +1489,11 @@ impl GlobalState {
             self.answer_replace_libraries(request);
             return;
         }
+        // 后台跑 Gradle 刷新模型缓存，跑完再响应（Task::GradleReloaded）
+        if request.method == lsp_ext::GradleReload::METHOD {
+            self.answer_gradle_reload(request);
+            return;
+        }
         use lsp_types::request as req;
         let mut dispatcher = Dispatcher {
             state: self,
@@ -1630,6 +1640,47 @@ impl GlobalState {
             }
         };
         self.respond(response);
+    }
+
+    /// 显式刷新 Gradle 工程（`java-analyzer/gradleReload`）：Gradle 在后台跑（可能几十秒），
+    /// 跑完响应请求并让刷新成功的根重新导入。失败的根保留上次的模型，错误放在结果里。
+    fn answer_gradle_reload(&mut self, request: Request) {
+        let params: lsp_ext::GradleReloadParams =
+            match serde_json::from_value(request.params.clone()) {
+                Ok(params) => params,
+                Err(err) => {
+                    self.respond(Response::new_err(
+                        request.id,
+                        ErrorCode::InvalidParams as i32,
+                        err.to_string(),
+                    ));
+                    return;
+                }
+            };
+        let id = request.id.clone();
+        let tx = self.task_tx.clone();
+        let lang = base_db::lang();
+        let spawned = std::thread::Builder::new()
+            .name("gradle-reload".to_owned())
+            .spawn(move || {
+                base_db::set_lang(lang);
+                let outcomes = params
+                    .roots
+                    .iter()
+                    .map(|root| lsp_ext::GradleReloadOutcome {
+                        root: root.clone(),
+                        message: project_model::gradle_reload(root).err(),
+                    })
+                    .collect();
+                let _ = tx.send(Task::GradleReloaded { id, outcomes });
+            });
+        if spawned.is_err() {
+            self.respond(Response::new_err(
+                request.id,
+                ErrorCode::InternalError as i32,
+                "failed to spawn the gradle-reload thread".to_owned(),
+            ));
+        }
     }
 
     fn answer_replace_libraries(&mut self, request: Request) {
@@ -2928,6 +2979,13 @@ impl GlobalState {
                 }
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
+            Task::GradleReloaded { id, outcomes } => {
+                let refreshed = outcomes.iter().any(|o| o.message.is_none());
+                self.respond(Response::new_ok(id.clone(), outcomes));
+                if refreshed {
+                    self.start_project_load();
+                }
+            }
             Task::SourcesDownloaded { jar, sources } => {
                 self.downloading_sources = false;
                 if let Some(sources) = sources {

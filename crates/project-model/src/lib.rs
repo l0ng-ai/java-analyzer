@@ -36,6 +36,18 @@ pub use crate::{
 
 pub const CONFIG_FILE_NAME: &str = "java-analyzer.toml";
 
+/// 客户端显式要求刷新 `root` 的 Gradle 模型：按导入时的规则发现 JDK，重新运行 Gradle 并用
+/// 新结果覆盖磁盘缓存。Gradle 失败或输出无法解析时保留原模型，返回错误消息。
+pub fn gradle_reload(root: &Path) -> Result<(), String> {
+    let config = read_manual_config(root, &mut Vec::new());
+    let jdk_home = config.jdk.as_ref().map(|j| j.home.clone());
+    let jdk = discover_jdk(jdk_home.as_deref());
+    let configured = jdk_home
+        .as_deref()
+        .is_some_and(|home| jdk.as_ref().is_some_and(|jdk| jdk.home == home));
+    gradle::reload(root, jdk.as_ref(), configured)
+}
+
 /// 工作区根目录下 `java-analyzer.toml` 的内容。
 ///
 /// ```toml

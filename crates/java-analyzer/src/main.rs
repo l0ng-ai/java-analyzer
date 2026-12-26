@@ -445,6 +445,7 @@ pub(crate) fn server_capabilities(config: &Config) -> anyhow::Result<serde_json:
                 <lsp_ext::FindUsages as lsp::request::Request>::METHOD,
                 // `findUsages` 的 `scope: "all"` 搜索全部依赖库，不只是打开的库源码
                 lsp_ext::FIND_USAGES_IN_LIBRARIES,
+                <lsp_ext::GradleReload as lsp::request::Request>::METHOD,
                 project_classpath::METHOD,
             ]
             .into_iter()

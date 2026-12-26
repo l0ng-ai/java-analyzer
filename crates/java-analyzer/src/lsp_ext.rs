@@ -1,5 +1,7 @@
 //! LSP 之外的扩展请求。
 
+use std::path::PathBuf;
+
 use lsp_types::{Location, Position, TextDocumentIdentifier, Url, WorkspaceEdit};
 use serde::{Deserialize, Serialize};
 
@@ -1091,4 +1093,32 @@ pub enum SpringConfigAssociationsChanged {}
 impl lsp_types::notification::Notification for SpringConfigAssociationsChanged {
     type Params = serde_json::Value;
     const METHOD: &'static str = "java-analyzer/springConfigAssociationsChanged";
+}
+
+/// `java-analyzer/gradleReload`：客户端显式要求刷新 Gradle 工程（如 "Reload All Gradle
+/// Projects"）。服务器重新运行 Gradle，用新结果覆盖这些根的磁盘缓存，然后重新导入。
+/// 普通的构建文件变更事件不走这条路：它们通常来自分支切换和编辑，逐个跑 Gradle 会拖慢
+/// 大工程。Gradle 失败的根保留上次的模型，错误消息放在结果的 `message` 里。
+pub enum GradleReload {}
+
+impl lsp_types::request::Request for GradleReload {
+    type Params = GradleReloadParams;
+    type Result = Vec<GradleReloadOutcome>;
+    const METHOD: &'static str = "java-analyzer/gradleReload";
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleReloadParams {
+    /// 要刷新的 Gradle 工程根
+    pub roots: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleReloadOutcome {
+    pub root: PathBuf,
+    /// Gradle 失败时的错误消息；`None` 表示刷新成功
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }

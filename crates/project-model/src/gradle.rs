@@ -718,9 +718,23 @@ fn own_build_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// 运行 Gradle 用的用户主目录：`GRADLE_USER_HOME`，默认 `~/.gradle`。
+fn gradle_user_home() -> Option<PathBuf> {
+    std::env::var_os("GRADLE_USER_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".gradle")))
+}
+
+/// 缓存键除了构建文件内容，还要包含 Gradle 用户主目录：`GRADLE_USER_HOME` 变了，Gradle
+/// 会在另一个位置重新解析依赖（`-SNAPSHOT` 等更新依赖的结果只在新目录出现），旧缓存不再有效。
 fn cache_key(root: &Path) -> u64 {
+    cache_key_with(root, gradle_user_home().as_deref())
+}
+
+fn cache_key_with(root: &Path, user_home: Option<&Path>) -> u64 {
     let mut hasher = DefaultHasher::new();
     root.hash(&mut hasher);
+    user_home.hash(&mut hasher);
     INIT_SCRIPT.hash(&mut hasher);
     EXPORT_ARGS.hash(&mut hasher);
     CONFIGURE_ALL.hash(&mut hasher);
@@ -1124,9 +1138,7 @@ fn pick_java_home(
 
 /// 工程或用户的 `gradle.properties` 用 `org.gradle.java.home` 指定了运行 Gradle 的 JDK。
 fn java_home_pinned(root: &Path) -> bool {
-    let user_home = std::env::var_os("GRADLE_USER_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".gradle")));
+    let user_home = gradle_user_home();
     [Some(root.to_path_buf()), user_home]
         .into_iter()
         .flatten()
@@ -1717,6 +1729,27 @@ pub fn import(
         }
     }
     Some(convert(projects))
+}
+
+/// 显式刷新 `root` 的 Gradle 模型（客户端发来的 reload 请求）：重新运行 Gradle，成功时用
+/// 新结果覆盖磁盘缓存。Gradle 失败或输出无法解析时不动缓存，保留上次的模型，返回错误消息。
+pub fn reload(root: &Path, jdk: Option<&JdkInfo>, configured: bool) -> Result<(), String> {
+    let json = run_gradle(root, jdk, configured)?;
+    // 先确认输出能解析，再覆盖缓存；坏输出留在缓存里会让后续导入直接失败
+    serde_json::from_str::<Vec<GradleProject>>(&json).map_err(|err| {
+        base_db::tr!(
+            "无法解析 Gradle 导出的模型: {err}",
+            "Cannot parse the model exported by Gradle: {err}"
+        )
+    })?;
+    if let Some(path) = cache_file(root) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(path, json)
+            .map_err(|e| format!("failed to write the Gradle model cache: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3033,5 +3066,15 @@ fi
             merged[0].source_sets[0].classpath,
             [PathBuf::from("/cache/good.jar")]
         );
+    }
+
+    /// 缓存键包含 Gradle 用户主目录：主目录不同的工程互不命中缓存。
+    #[test]
+    fn cache_key_includes_gradle_user_home() {
+        let root = Path::new("/w/app");
+        let a = cache_key_with(root, Some(Path::new("/home/a/.gradle")));
+        let b = cache_key_with(root, Some(Path::new("/home/b/.gradle")));
+        assert_ne!(a, b);
+        assert_ne!(a, cache_key_with(root, None));
     }
 }
