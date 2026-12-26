@@ -3245,6 +3245,175 @@ fn assist_extract_variable() {
 }
 
 #[test]
+fn split_join_declaration_keep_dimensions_and_constant_status() {
+    let fx = fixture("class C { int f(){int a$0[]=new int[]{1};return a[0];} }");
+    let text = assist(&fx, "split_declaration").unwrap();
+    assert!(
+        text.contains("int a[];") && text.contains("a = new int[]{1};"),
+        "{text}"
+    );
+    let fx = fixture("class C { int f(){int a$0[];a=new int[]{2};return a[0];} }");
+    let text = assist(&fx, "join_declaration").unwrap();
+    assert!(text.contains("int a[] = new int[]{2};"), "{text}");
+    for (id, source) in [
+        ("split_declaration", r#"class C { boolean f(){final String s$0="a";return (s+"b")=="ab";} }"#),
+        ("join_declaration", r#"class C { boolean f(){final String s$0;s="a";return (s+"b")=="ab";} }"#),
+        ("split_declaration", "class C { int f(int n){final int x$0=1;switch(n){case x:return 1;default:return 0;}} }"),
+        ("split_declaration", "class C { static final int K=1;int f(){final int x$0=K+1;return x;} }"),
+        ("join_declaration", "class C { static final int K=1;int f(){final int x$0;x=K+1;return x;} }"),
+        ("join_declaration", "class C { int f(){int x$0; /* retain this */ x=1;return x;} }"),
+    ] {
+        assert!(assist(&fixture(source), id).is_none(), "{id}: {source}");
+    }
+    for (id, source) in [
+        (
+            "split_declaration",
+            "class C { int compute(){return 1;}int f(){final int x$0=compute();return x;} }",
+        ),
+        (
+            "join_declaration",
+            "class C { int compute(){return 1;}int f(){final int x$0;x=compute();return x;} }",
+        ),
+    ] {
+        assert!(assist(&fixture(source), id).is_some(), "{id}: {source}");
+    }
+}
+
+#[test]
+fn split_join_declaration_distinguish_constant_and_runtime_reads() {
+    let runtime_cases = [
+        ("int", "count", ""),
+        ("String", "user.name", ""),
+        ("int", "mutable + 1", "int mutable=2;"),
+        ("int", "runtime + 1", "final int runtime=count;"),
+        ("int", "user.constant", ""),
+        ("int", "this.constant", ""),
+        ("int", "READ", ""),
+        ("int", "1/0", ""),
+        ("int", "ZERO", ""),
+    ];
+    for (ty, rhs, prelude) in runtime_cases {
+        for (id, separator) in [("split_declaration", "="), ("join_declaration", ";x=")] {
+            let source = format!(
+                "class C {{ String name; final int constant=1; static final C USER=new C(); static final int READ=USER.constant; static final int ZERO=1/0; {ty} f(C user,int count){{{prelude}final {ty} x$0{separator}{rhs};return x;}} }}"
+            );
+            let text = assist(&fixture(&source), id).unwrap_or_else(|| panic!("{id}: {source}"));
+            if id == "split_declaration" {
+                assert!(text.contains(&format!("final {ty} x;")), "{text}");
+                assert!(text.contains(&format!("x = {rhs};")), "{text}");
+            } else {
+                assert!(text.contains(&format!("final {ty} x = {rhs};")), "{text}");
+            }
+        }
+    }
+    let constant_cases = [
+        ("int", "K+1", ""),
+        ("int", "C.K+1", ""),
+        ("int", "local+1", "final int local=2;"),
+        (
+            "int",
+            "local2+1",
+            "final int local=2;final int local2=local+1;",
+        ),
+        ("String", "local+\"b\"", "final String local=\"a\";"),
+        ("String", "\"\"\"\nhello\n\"\"\"", ""),
+        (
+            "String",
+            "local+\"!\"",
+            "final String local=\"\"\"\nhello\n\"\"\";",
+        ),
+        ("double", "0x1.0p0", ""),
+        ("double", "local+1", "final double local=0x1.0p0;"),
+        ("String", r#""\uD800""#, ""),
+    ];
+    for (ty, rhs, prelude) in constant_cases {
+        for (id, separator) in [("split_declaration", "="), ("join_declaration", ";x=")] {
+            let source = format!(
+                "class C {{ static final int K=1; {ty} f(){{{prelude}final {ty} x$0{separator}{rhs};return x;}} }}"
+            );
+            assert!(assist(&fixture(&source), id).is_none(), "{id}: {source}");
+        }
+    }
+    let declarations = (1..=24)
+        .map(|i| format!("final int v{i}=v{}+1;", i - 1))
+        .collect::<String>();
+    for (id, separator) in [("split_declaration", "="), ("join_declaration", ";x=")] {
+        let source = format!(
+            "class C {{ int f(){{final int v0=1;{declarations}final int x$0{separator}v24;return x;}} }}"
+        );
+        assert!(assist(&fixture(&source), id).is_none(), "{id}: {source}");
+    }
+}
+
+#[test]
+fn split_join_declaration_constant_evaluator_matches_local_and_field_values() {
+    use syntax::ast::{self, AstNode};
+    let fx = fixture(
+        r#"class C {
+            static final int K=2;
+            static final C USER=new C();
+            final int constant=1;
+            static final int READ=USER.constant;
+            void f(C user, int count) {
+                final byte a=1;
+                final int b=a+K;
+                final int local=b+1;
+                final int qualified=C.K+1;
+                final int parameter=count;
+                final int instance=user.constant;
+                final int indirect=READ;
+                final int runtime=parameter+1;
+                final String prefix="a";
+                final String string=prefix+"b";
+            }
+        }"#,
+    );
+    let file = fx.file().source;
+    let sema = hir::Semantics::new(&fx.db);
+    let root = sema.parse(file);
+    for (name, expected) in [
+        ("local", Some(hir::Constant::Int(4))),
+        ("qualified", Some(hir::Constant::Int(3))),
+        ("parameter", None),
+        ("instance", None),
+        ("indirect", None),
+        ("runtime", None),
+        ("string", Some(hir::Constant::Str("ab".into()))),
+    ] {
+        let expr = root
+            .syntax()
+            .descendants()
+            .filter_map(ast::VariableDeclarator::cast)
+            .find(|decl| decl.name().is_some_and(|n| n.text() == name))
+            .unwrap()
+            .initializer()
+            .unwrap();
+        let body = sema.body_of(file, expr.syntax()).unwrap();
+        assert_eq!(
+            hir::expr_constant_with_locals(&fx.db, &sema.infer(body), expr.syntax()),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn split_join_declaration_repeated_constants_have_bounded_work() {
+    // The value evaluator does not decode hex floating-point literals, so
+    // the structural proof must not visit 2^30 occurrences of d0.
+    let declarations = (1..=30)
+        .map(|i| format!("final double d{i}=d{}+d{};", i - 1, i - 1))
+        .collect::<String>();
+    for (id, separator) in [("split_declaration", "="), ("join_declaration", ";x=")] {
+        let prefix = format!("class C {{ double f(int count){{final double d0=0x1.0p0;{declarations}final double x$0{separator}");
+        let constant = format!("{prefix}d30;return x;}} }}");
+        assert!(assist(&fixture(&constant), id).is_none(), "{id}");
+        let runtime = format!("{prefix}d30+count;return x;}} }}");
+        assert!(assist(&fixture(&runtime), id).is_some(), "{id}");
+    }
+}
+
+#[test]
 fn assist_flip_binary_requires_operands_that_can_swap() {
     let wrap = |body: &str| {
         format!(

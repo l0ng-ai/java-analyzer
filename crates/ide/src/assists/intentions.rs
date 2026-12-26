@@ -141,6 +141,49 @@ pub(super) fn add_braces(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ));
 }
 
+/// A final primitive/String initialized with a constant expression is a
+/// constant variable; splitting/joining the assignment changes that status.
+fn changes_constant_variable(
+    ctx: &AssistCtx<'_>,
+    decl: &ast::LocalVarDecl,
+    declarator: &ast::VariableDeclarator,
+    value: &ast::Expr,
+) -> bool {
+    if declarator.extra_dims() != 0
+        || !decl
+            .modifier_list()
+            .is_some_and(|mods| mods.has(SyntaxKind::FINAL_KW))
+    {
+        return false;
+    }
+    let Some(ty) = decl.ty() else {
+        return false;
+    };
+    let ty = ctx.sema.resolve_type(ctx.file, &ty);
+    if !(ty.contains_unknown()
+        || ty.is_primitive()
+        || ty
+            .as_class()
+            .is_some_and(|class| class.binary_name(ctx.db) == "java/lang/String"))
+    {
+        return false;
+    }
+    let Some(body) = ctx.sema.body_of(ctx.file, value.syntax()) else {
+        return false;
+    };
+    hir::expr_may_be_constant_with_locals(ctx.db, &ctx.sema.infer(body), value.syntax())
+}
+
+fn declaration_edit_start(ctx: &AssistCtx<'_>, start: TextSize, delimiter: TextSize) -> TextSize {
+    let text = &ctx.text[usize::from(start)..usize::from(delimiter)];
+    start + TextSize::of(text.trim_end_matches([' ', '\t']))
+}
+
+fn declaration_edit_loses_comment(ctx: &AssistCtx<'_>, start: TextSize, end: TextSize) -> bool {
+    let text = &ctx.text[usize::from(start)..usize::from(end)];
+    text.contains("//") || text.contains("/*")
+}
+
 /// `T x = e;` 拆成 `T x;` 和 `x = e;`。
 pub(super) fn split_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = cursor_token(ctx) else {
@@ -164,11 +207,31 @@ pub(super) fn split_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     let ty_text = ty.syntax().text().to_string();
     if ty_text == "var"
+        || changes_constant_variable(ctx, &decl, &declarator, &init)
         || decl
             .syntax()
             .parent()
             .is_some_and(|p| p.kind() != SyntaxKind::BLOCK)
     {
+        return;
+    }
+    let Some(eq) = declarator
+        .syntax()
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::EQ)
+    else {
+        return;
+    };
+    if declaration_edit_loses_comment(
+        ctx,
+        eq.text_range().end(),
+        init.syntax().text_range().start(),
+    ) || declaration_edit_loses_comment(
+        ctx,
+        init.syntax().text_range().end(),
+        decl.syntax().text_range().end(),
+    ) {
         return;
     }
     let rhs = if init.syntax().kind() == SyntaxKind::ARRAY_INITIALIZER {
@@ -182,7 +245,11 @@ pub(super) fn split_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let indent = ctx.indent_at(decl.syntax().text_range().start());
     let edit = TextEdit::replace(
         TextRange::new(
-            name.syntax().text_range().end(),
+            declaration_edit_start(
+                ctx,
+                name.syntax().text_range().end(),
+                eq.text_range().start(),
+            ),
             decl.syntax().text_range().end(),
         ),
         format!(";\n{indent}{} = {rhs};", name.text()),
@@ -222,15 +289,60 @@ pub(super) fn join_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let ast::Expr::AssignExpr(assign) = assign else {
         return;
     };
-    let is_plain_assign = assign.op_token().is_some_and(|t| t.text() == "=");
+    let Some(op) = assign.op_token() else {
+        return;
+    };
+    let is_plain_assign = op.kind() == SyntaxKind::EQ;
     let (Some(ast::Expr::NameExpr(lhs)), Some(rhs)) = (assign.lhs(), assign.rhs()) else {
         return;
     };
-    if !is_plain_assign || lhs.syntax().text() != name.text().as_str() {
+    if !is_plain_assign
+        || lhs.syntax().text() != name.text().as_str()
+        || changes_constant_variable(ctx, &decl, &declarator, &rhs)
+    {
+        return;
+    }
+    let Some(lhs_name) = lhs.name_ref() else {
+        return;
+    };
+    let Some(def) = ctx.sema.classify_name(ctx.file, &name) else {
+        return;
+    };
+    if ctx.sema.classify_name_ref(ctx.file, &lhs_name) != Some(def) {
+        return;
+    }
+    let Some(semi) = decl
+        .syntax()
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::SEMICOLON)
+    else {
+        return;
+    };
+    if declaration_edit_loses_comment(
+        ctx,
+        decl.syntax().text_range().end(),
+        next.text_range().start(),
+    ) || declaration_edit_loses_comment(
+        ctx,
+        lhs.syntax().text_range().end(),
+        rhs.syntax().text_range().start(),
+    ) || declaration_edit_loses_comment(
+        ctx,
+        rhs.syntax().text_range().end(),
+        next.text_range().end(),
+    ) {
         return;
     }
     let edit = TextEdit::replace(
-        TextRange::new(name.syntax().text_range().end(), next.text_range().end()),
+        TextRange::new(
+            declaration_edit_start(
+                ctx,
+                name.syntax().text_range().end(),
+                semi.text_range().start(),
+            ),
+            next.text_range().end(),
+        ),
         format!(" = {};", rhs.syntax().text()),
     );
     out.push(ctx.assist(

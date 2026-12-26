@@ -3,10 +3,12 @@
 //!
 //! 依赖库字段的常量值来自 class 文件的 `ConstantValue` 属性。
 
+use std::cell::Cell;
+
 use base_db::Db;
 use hir_def::{FieldConstant, FieldId, PrimitiveType, TypeRef};
 use hir_ty::{
-    body_syntax, field_data, infer, never_in_constant, BodyId, InferenceResult, LocalKind,
+    body_syntax, field_data, infer, never_in_constant, BodyId, InferenceResult, LocalId, LocalKind,
     Resolution, Ty,
 };
 
@@ -29,6 +31,8 @@ pub enum Constant {
 
 /// 常量变量互相引用的最大深度（防止循环定义）。
 const MAX_DEPTH: u32 = 16;
+/// Avoid exponential expansion of repeated final-variable references.
+const REFACTOR_CONST_BUDGET: usize = 4096;
 
 impl Constant {
     /// Java 源码写法：`42`、`42L`、`1.5f`、`'a'`、`"text"`。
@@ -302,6 +306,11 @@ struct Eval<'a> {
     depth: u32,
     /// 引用到的字段的常量值走缓存的查询（不在常量字段的查询内部时）
     cached_fields: bool,
+    /// Refactorings need exact constant-variable status, including local
+    /// references and the distinction between a type-qualified constant name
+    /// and an access through an expression (e.g. instance.CONSTANT).
+    local_constants: bool,
+    budget: Option<&'a Cell<usize>>,
 }
 
 impl Eval<'_> {
@@ -318,20 +327,43 @@ impl Eval<'_> {
             .find(|k| !k.is_trivia())
     }
 
+    fn consume_budget(&self) -> bool {
+        self.budget.is_none_or(|budget| {
+            if let Some(remaining) = budget.get().checked_sub(1) {
+                budget.set(remaining);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     fn expr(&self, node: &SyntaxNode) -> Option<Constant> {
+        if !self.consume_budget() {
+            return None;
+        }
         match node.kind() {
             SyntaxKind::LITERAL => literal(&ast::Literal::cast(node.clone())?.token()?),
             SyntaxKind::PAREN_EXPR => self.expr(Self::children(node).first()?),
             SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS => {
+                if self.local_constants && !self.constant_qualifier(node) {
+                    return None;
+                }
                 let name = node
                     .children()
                     .filter(|c| c.kind() == SyntaxKind::NAME_REF)
                     .last()?;
                 match self.result.resolution(name.text_range())? {
+                    Resolution::Local(local) if self.local_constants => self.local(*local, node),
+                    Resolution::Field(field) if self.local_constants => {
+                        constant_of_field(self.db, *field, self.depth + 1, true, self.budget)
+                    }
                     Resolution::Field(field) if self.cached_fields => {
                         field_constant(self.db, *field)
                     }
-                    Resolution::Field(field) => constant_of_field(self.db, *field, self.depth + 1),
+                    Resolution::Field(field) => {
+                        constant_of_field(self.db, *field, self.depth + 1, false, self.budget)
+                    }
                     _ => None,
                 }
             }
@@ -370,6 +402,212 @@ impl Eval<'_> {
                 }
             }
             _ => None,
+        }
+    }
+
+    fn constant_qualifier(&self, node: &SyntaxNode) -> bool {
+        if node.kind() != SyntaxKind::FIELD_ACCESS {
+            return true;
+        }
+        let Some(receiver) = ast::FieldAccess::cast(node.clone()).and_then(|f| f.receiver()) else {
+            return false;
+        };
+        receiver
+            .syntax()
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::NAME_REF)
+            .last()
+            .is_some_and(|name| {
+                matches!(
+                    self.result.resolution(name.text_range()),
+                    Some(Resolution::Class(_))
+                )
+            })
+    }
+
+    fn local_initializer(&self, id: LocalId, node: &SyntaxNode) -> Option<ast::Expr> {
+        let data = self.result.local(id);
+        if !matches!(data.ty, Ty::Primitive(_)) && !is_string(self.db, &data.ty) {
+            return None;
+        }
+        if !matches!(data.kind, LocalKind::Local | LocalKind::LocalClassField) {
+            return None;
+        }
+        let root = node.ancestors().last()?;
+        let declarator = root
+            .covering_element(data.decl_range)
+            .ancestors()
+            .find_map(ast::VariableDeclarator::cast)?;
+        let parent = declarator.syntax().parent()?;
+        let mods = if data.kind == LocalKind::Local {
+            ast::LocalVarDecl::cast(parent)?.modifier_list()
+        } else {
+            ast::FieldDecl::cast(parent)?.modifier_list()
+        };
+        if !mods.is_some_and(|mods| mods.has(SyntaxKind::FINAL_KW)) {
+            return None;
+        }
+        declarator.initializer()
+    }
+
+    fn local(&self, id: LocalId, node: &SyntaxNode) -> Option<Constant> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        let data = self.result.local(id);
+        let init = self.local_initializer(id, node)?;
+        let value = Eval {
+            depth: self.depth + 1,
+            ..*self
+        }
+        .expr(init.syntax())?;
+        match &data.ty {
+            Ty::Primitive(p) => value.cast_to(*p),
+            ty if is_string(self.db, ty) => matches!(value, Constant::Str(_)).then_some(value),
+            _ => None,
+        }
+    }
+
+    /// A structural proof after literal decoding/constant evaluation failed.
+    /// All leaves must be constant literals or semantically resolved final
+    /// primitive/String variables with constant-shaped initializers. This is
+    /// deliberately not a name-based heuristic: ordinary parameter, runtime
+    /// local and field reads are rejected.
+    fn constant_shape(&self, node: &SyntaxNode) -> bool {
+        use SyntaxKind::*;
+        let children = || Self::children(node);
+        let all = |expected| {
+            let parts = children();
+            parts.len() == expected && parts.iter().all(|n| self.constant_shape(n))
+        };
+        match node.kind() {
+            LITERAL => ast::Literal::cast(node.clone())
+                .and_then(|lit| lit.token())
+                .is_some_and(|t| {
+                    matches!(
+                        t.kind(),
+                        TRUE_KW
+                            | FALSE_KW
+                            | INT_LITERAL
+                            | LONG_LITERAL
+                            | FLOAT_LITERAL
+                            | DOUBLE_LITERAL
+                            | CHAR_LITERAL
+                            | STRING_LITERAL
+                            | TEXT_BLOCK
+                    )
+                }),
+            NAME_EXPR | FIELD_ACCESS => {
+                if !self.constant_qualifier(node) {
+                    return false;
+                }
+                let Some(name) = node.children().filter(|n| n.kind() == NAME_REF).last() else {
+                    return false;
+                };
+                match self.result.resolution(name.text_range()) {
+                    Some(Resolution::Local(id)) => {
+                        let Some(init) = self.local_initializer(*id, node) else {
+                            return false;
+                        };
+                        // At an unusually deep final-variable chain, retain
+                        // the safety guard rather than enabling an unsafe edit.
+                        self.depth >= 128
+                            || !self.consume_budget()
+                            || Eval {
+                                depth: self.depth + 1,
+                                ..*self
+                            }
+                            .constant_shape(init.syntax())
+                    }
+                    Some(Resolution::Field(id)) => {
+                        let Some(field) = field_data(self.db, *id) else {
+                            return false;
+                        };
+                        if !field.flags.is_final()
+                            || field.is_enum_constant()
+                            || !(matches!(field.ty, TypeRef::Primitive(_))
+                                || is_string_ref(&field.ty))
+                        {
+                            return false;
+                        }
+                        if field.constant.is_some() {
+                            return true;
+                        }
+                        let body = BodyId::Field(*id);
+                        let Some(init) = body_syntax(self.db, body)
+                            .and_then(|(_, n)| ast::VariableDeclarator::cast(n))
+                            .and_then(|decl| decl.initializer())
+                        else {
+                            return false;
+                        };
+                        self.depth >= 128
+                            || !self.consume_budget()
+                            || Eval {
+                                result: &infer(self.db, body),
+                                depth: self.depth + 1,
+                                ..*self
+                            }
+                            .constant_shape(init.syntax())
+                    }
+                    _ => false,
+                }
+            }
+            PAREN_EXPR => all(1),
+            UNARY_EXPR => {
+                matches!(Self::operator(node), Some(BANG | PLUS | MINUS | TILDE)) && all(1)
+            }
+            BINARY_EXPR => {
+                let Some(op) =
+                    ast::BinaryExpr::cast(node.clone()).and_then(|binary| binary.op_kind())
+                else {
+                    return false;
+                };
+                if !matches!(
+                    op,
+                    PLUS | MINUS
+                        | STAR
+                        | SLASH
+                        | PERCENT
+                        | SHL
+                        | SHR
+                        | USHR
+                        | LT
+                        | GT
+                        | LT_EQ
+                        | GT_EQ
+                        | EQ_EQ
+                        | NEQ
+                        | AMP
+                        | PIPE
+                        | CARET
+                        | AMP_AMP
+                        | PIPE_PIPE
+                ) || !all(2)
+                {
+                    return false;
+                }
+                // An integral divide/remainder by a known zero completes
+                // abruptly, so it is not a constant expression. Floating
+                // point division by zero is still a constant expression.
+                !(matches!(op, SLASH | PERCENT)
+                    && matches!(
+                        self.result.type_of(node.text_range()),
+                        Some(Ty::Primitive(PrimitiveType::Int | PrimitiveType::Long))
+                    )
+                    && children()
+                        .last()
+                        .and_then(|rhs| self.expr(rhs))
+                        .and_then(|value| value.as_i64())
+                        == Some(0))
+            }
+            CAST_EXPR => {
+                self.result
+                    .type_of(node.text_range())
+                    .is_some_and(|ty| matches!(ty, Ty::Primitive(_)) || is_string(self.db, ty))
+                    && all(1)
+            }
+            CONDITIONAL_EXPR => all(3),
+            _ => false,
         }
     }
 }
@@ -595,7 +833,13 @@ fn from_class_file(value: &FieldConstant, ty: &TypeRef) -> Option<Constant> {
     }
 }
 
-fn constant_of_field(db: &dyn Db, field: FieldId, depth: u32) -> Option<Constant> {
+fn constant_of_field(
+    db: &dyn Db,
+    field: FieldId,
+    depth: u32,
+    local_constants: bool,
+    budget: Option<&Cell<usize>>,
+) -> Option<Constant> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -618,6 +862,8 @@ fn constant_of_field(db: &dyn Db, field: FieldId, depth: u32) -> Option<Constant
         result: &result,
         depth,
         cached_fields: false,
+        local_constants,
+        budget,
     }
     .expr(initializer.syntax())?;
     coerce(value, &f.ty)
@@ -630,8 +876,52 @@ pub fn expr_constant(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode) -
         result,
         depth: 0,
         cached_fields: true,
+        local_constants: false,
+        budget: None,
     }
     .expr(expr)
+}
+
+/// The same constant evaluator as `expr_constant`, extended to final
+/// local-variable references for declaration refactorings. An expression
+/// qualifier such as `instance.CONSTANT` is not a constant name (JLS 15.29).
+/// Keep existing callers' behavior unchanged while checking the stronger
+/// constant-variable requirement here.
+pub fn expr_constant_with_locals(
+    db: &dyn Db,
+    result: &InferenceResult,
+    expr: &SyntaxNode,
+) -> Option<Constant> {
+    Eval {
+        db,
+        result,
+        depth: 0,
+        cached_fields: true,
+        local_constants: true,
+        budget: Some(&Cell::new(REFACTOR_CONST_BUDGET)),
+    }
+    .expr(expr)
+}
+
+/// Constant status used for declaration edits. The value evaluator is
+/// preferred; its failure is not proof that an expression is nonconstant
+/// (e.g. hex floating literals, text blocks, surrogate escapes or deep chains).
+/// Preserve constant semantics when all the expression's leaves are constants.
+pub fn expr_may_be_constant_with_locals(
+    db: &dyn Db,
+    result: &InferenceResult,
+    expr: &SyntaxNode,
+) -> bool {
+    expr_constant_with_locals(db, result, expr).is_some()
+        || Eval {
+            db,
+            result,
+            depth: 0,
+            cached_fields: true,
+            local_constants: true,
+            budget: Some(&Cell::new(REFACTOR_CONST_BUDGET)),
+        }
+        .constant_shape(expr)
 }
 
 /// 字段确定不是常量变量（JLS §4.12.4）：不是 `final`、类型不是基本类型或 `String`、
@@ -683,7 +973,7 @@ fn field_constant_tracked(
     _ws: base_db::Workspace,
     field: FieldId,
 ) -> Option<Constant> {
-    constant_of_field(db, field, 0)
+    constant_of_field(db, field, 0, false, None)
 }
 
 /// `final` 局部变量的常量值。
@@ -711,6 +1001,8 @@ pub fn local_constant(db: &dyn Db, local: &LocalDef) -> Option<Constant> {
         result: &result,
         depth: 0,
         cached_fields: true,
+        local_constants: false,
+        budget: None,
     }
     .expr(declarator.initializer()?.syntax())?;
     match &data.ty {
