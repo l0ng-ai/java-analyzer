@@ -6655,6 +6655,27 @@ fn references_to_varargs_overload_include_method_reference() {
 /// #595：class 文件字段只有带 `ConstantValue` 属性时才是常量；`static final int X = 初始化方法()`
 /// 不能当 switch 标签或注解值。字段来自 jar，注解类型和用法来自源码。
 #[test]
+fn hover_long_float_constant_promotion_matches_java() {
+    let fx = fixture(
+        r#"
+class LongFloatHover {
+    static final boolean EQUAL = 1152921573326323713L == 1152921642045800448.0f;
+    static final boolean SECOND = 1152921710765277183L == 1152921642045800448.0f;
+    static final float DELTA = 1152921573326323713L - 1152921642045800448.0f;
+}
+"#,
+    );
+    for (name, expected) in [
+        ("EQUAL", "static final boolean EQUAL = true"),
+        ("SECOND", "static final boolean SECOND = true"),
+        ("DELTA", "static final float DELTA = 0.0f"),
+    ] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert_eq!(result.info.signature, expected);
+    }
+}
+
+#[test]
 fn binary_fields_without_constant_value_are_not_constant_expressions() {
     use std::{path::Path, sync::Arc};
 

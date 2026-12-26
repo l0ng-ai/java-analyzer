@@ -769,6 +769,92 @@ mod tests {
         assert_eq!(parse_integer("017", false), Some(15));
     }
 
+    #[test]
+    fn long_float_binary_promotion_rounds_directly() {
+        // Real javac/JVM verified all 24 expected binary32 values.
+        let cases = [
+            (18014399583223809i64, 1518338049u32),
+            (18014401730707455i64, 1518338049u32),
+            (18014489777537025i64, 1518338091u32),
+            (18014491925020671i64, 1518338091u32),
+            (72057598332895233i64, 1535115265u32),
+            (72057606922829823i64, 1535115265u32),
+            (72057959110148097i64, 1535115307u32),
+            (72057967700082687i64, 1535115307u32),
+            (288230393331580929i64, 1551892481u32),
+            (288230427691319295i64, 1551892481u32),
+            (288231836440592385i64, 1551892523u32),
+            (288231870800330751i64, 1551892523u32),
+            (1152921573326323713i64, 1568669697u32),
+            (1152921710765277183i64, 1568669697u32),
+            (1152927345762369537i64, 1568669739u32),
+            (1152927483201323007i64, 1568669739u32),
+            (4611686293305294849i64, 1585446913u32),
+            (4611686843061108735i64, 1585446913u32),
+            (4611709383049478145i64, 1585446955u32),
+            (4611709932805292031i64, 1585446955u32),
+            (-18014399583223809i64, 3665821697u32),
+            (-18014401730707455i64, 3665821697u32),
+            (-18014489777537025i64, 3665821739u32),
+            (-18014491925020671i64, 3665821739u32),
+        ];
+        let mut failures = Vec::new();
+        for (integer, bits) in cases {
+            let left = Constant::Long(integer);
+            let right = Constant::Float(f32::from_bits(bits));
+            let equal = binary(SyntaxKind::EQ_EQ, left.clone(), right.clone());
+            let reverse_equal = binary(SyntaxKind::EQ_EQ, right.clone(), left.clone());
+            let delta = binary(SyntaxKind::MINUS, left, right);
+            if equal != Some(Constant::Bool(true))
+                || reverse_equal != Some(Constant::Bool(true))
+                || delta != Some(Constant::Float(0.0))
+            {
+                failures.push((integer, bits, equal, reverse_equal, delta));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches: {failures:?}",
+            failures.len()
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Int(16_777_217),
+                Constant::Float(16_777_216.0)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Long(16_777_217),
+                Constant::Double(16_777_216.0)
+            ),
+            Some(Constant::Bool(false))
+        );
+        assert_eq!(
+            binary(SyntaxKind::STAR, Constant::Float(1.5), Constant::Float(2.5)),
+            Some(Constant::Float(3.75))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::NEQ,
+                Constant::Float(f32::NAN),
+                Constant::Float(f32::NAN)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::SLASH,
+                Constant::Float(1.0),
+                Constant::Float(0.0)
+            ),
+            Some(Constant::Float(f32::INFINITY))
+        );
+    }
+
     fn literal_int(text: &str) -> Option<Constant> {
         parse_integer(text, false).map(|v| Constant::Int(v as i32))
     }
