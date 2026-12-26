@@ -3768,6 +3768,86 @@ impl InferCtx<'_> {
         (!target.is_empty()).then_some(target)
     }
 
+    /// In a self diamond, constructor inference variables share IDs with the
+    /// enclosing class's lexical type parameters. Do not substitute a caller
+    /// type through the constructor's inference bindings. For a direct formal
+    /// of a unique, fixed-arity constructor, an exact target class fixes that
+    /// parameter independently, so we can compare the original argument type
+    /// directly against the corresponding target argument.
+    fn check_self_diamond_target(
+        &mut self,
+        call: &Call,
+        args: &ast::ArgList,
+        expected: &Ty,
+        range: TextRange,
+        class: ClassId,
+    ) {
+        let db = self.db;
+        let Ty::Class(target_class, target_args) = expected else {
+            return;
+        };
+        if *target_class != class
+            || self.suppress_unresolved
+            || self.target_uncertain
+            || self.extension_methods
+            || !call.applicable
+            || call.ambiguous.is_some()
+            || call.sig.varargs
+            || call.sig.n_type_params != 0
+            || args.args().count() != call.sig.params.len()
+            || hir_def::constructor_indices(db, class).len() != 1
+            || crate::lower::has_generic_outer(db, class)
+            || !self.hierarchy_is_reliable(class)
+            || hir_def::has_versioned_copy(db, class)
+        {
+            return;
+        }
+        let Some(new) = args.syntax().parent().and_then(ast::NewExpr::cast) else {
+            return;
+        };
+        if new.body().is_some() || new.qualifier().is_some() {
+            return;
+        }
+        let owner = GenericOwner::Class(class);
+        for (arg, formal) in args.args().zip(&call.sig.params) {
+            let Ty::TypeParam(param) = formal else {
+                continue;
+            };
+            if param.owner != owner {
+                continue;
+            }
+            let Some(required) = target_args.get(param.idx as usize) else {
+                continue;
+            };
+            if !matches!(required, Ty::Class(..) | Ty::Array(_) | Ty::TypeParam(_))
+                || required.contains_unknown()
+                || super::contains_wildcard(required)
+                || self.mentions_raw(required)
+                || !self.type_is_certain(&arg)
+                || !self.has_target_free_type(&arg)
+            {
+                continue;
+            }
+            let Some(actual) = self.result.type_of(arg.syntax().text_range()) else {
+                continue;
+            };
+            if actual.contains_unknown() || self.mentions_raw(actual) {
+                continue;
+            }
+            let actual = actual.boxed(db, self.platform);
+            if self.certainly_incompatible(&actual, required) {
+                self.diagnostic(
+                    range,
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: required.display(db),
+                        actual: actual.display(db),
+                    },
+                );
+                return;
+            }
+        }
+    }
+
     /// 泛型方法调用的结果交给一个带类型实参的目标类型（`List<String> xs = List.of(1);`）：
     /// 目标类型把返回类型里的类型参数固定成某个类型，形参类型里的类型参数都被固定下来时，
     /// 对应的实参必须能赋给代换后的形参类型。只检查完全确定的情形：目标类型和实参类型都已知、
@@ -3793,10 +3873,13 @@ impl InferCtx<'_> {
                 call.sig.ret.subst(&call.receiver_subst),
             ),
         };
-        if !call.applicable
-            || diamond.is_none() && call.sig.n_type_params == 0
-            || self.inference_overlaps_scope(&[owner])
-        {
+        if !call.applicable || diamond.is_none() && call.sig.n_type_params == 0 {
+            return;
+        }
+        if self.inference_overlaps_scope(&[owner]) {
+            if let Some(class) = diamond {
+                self.check_self_diamond_target(call, arg_list, expected, range, class);
+            }
             return;
         }
         let in_scope = |param| self.type_param_in_scope(param);

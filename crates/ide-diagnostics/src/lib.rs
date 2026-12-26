@@ -22372,6 +22372,56 @@ class Main {
         );
     }
 
+    #[test]
+    fn diamond_self_construction_checks_fixed_target_without_rebinding_caller_params() {
+        let diags = without_unused(check(
+            r#"
+class Other {}
+class Pair<A, B> {
+    A first;
+    B second;
+    Pair(A a, B b) { first = a; second = b; }
+    Pair<Other,A> badOther(B b, A a) { return new Pair<>(b,a); }
+    Pair<Other,A> badField() { return new Pair<>(second,first); }
+    Pair<String,A> badString(B b, A a) { return new Pair<>(b,a); }
+    Pair<A,B> badSwap(A a,B b) { return new Pair<>(b,a); }
+    static Pair<String,Integer> badFixed() { return new Pair<>(1,2); }
+    Pair<B,A> good(B b,A a) { return new Pair<>(b,a); }
+    Pair<Object,A> goodWide(B b,A a) { return new Pair<>(b,a); }
+    Pair<? extends Object,A> wildcard(B b,A a) { return new Pair<>(b,a); }
+    Pair<Number,Object> boxed() { return new Pair<>(1,2); }
+    Pair<A,B> nulls() { return new Pair<>(null,null); }
+    static Pair<String,Integer> goodFixed() { return new Pair<>("x",2); }
+}
+class Bounded<A extends Number, B extends A> {
+    Bounded(A a,B b) {}
+    Bounded<A,B> good(B b) { return new Bounded<>(b,b); }
+}
+class Overloaded<T> {
+    Overloaded(T t) {}
+    Overloaded(int t) {}
+    Overloaded<String> good() { return new Overloaded<>(1); }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            errors,
+            ["(b,a)", "(second,first)", "(b,a)", "(b,a)", "(1,2)"],
+            "{diags:?}"
+        );
+        assert_eq!(diags.len(), errors.len(), "{diags:?}");
+    }
+
     /// #580：嵌套的菱形逐层和对应的目标类型一起推断；普通菱形赋值（含直接赋值和
     /// 写明类型实参的实参）保持原样。
     #[test]
