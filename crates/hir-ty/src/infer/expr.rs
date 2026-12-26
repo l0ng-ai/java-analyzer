@@ -1059,7 +1059,7 @@ fn lambda_shape_fits(lambda: &ast::LambdaExpr, returns_value: bool) -> Option<bo
         if without_value {
             return Some(false);
         }
-        match super::pattern_scope::can_complete_normally(&ast::Stmt::Block(block)) {
+        match super::pattern_scope::Completion::default().of(&ast::Stmt::Block(block)) {
             Some(false) => Some(true),
             Some(true) => Some(false),
             None => None,
