@@ -3190,6 +3190,57 @@ fn skip_synthetics_controls_stepping_into_bridge_methods() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const DECIMAL_FLOAT_JAVA: &str = r#"package demo;
+public class DecimalFloat {
+    public static void main(String[] args) {
+        System.out.println("stop");
+    }
+}
+"#;
+
+#[test]
+fn evaluate_decimal_float_literal_rounding_matches_java() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("decimal-float-literal-rounding");
+    let source = dir.join("src/demo/DecimalFloat.java");
+    write(&source, DECIMAL_FLOAT_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = DECIMAL_FLOAT_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.DecimalFloat", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (literal, expected) in [
+        ("0.0000000000000000000000000000007888609522407858383032497650065453138415190207967948966059580347397565718296432058257444171768827119559271132676059323785011656582355499267578125f", "226492417"),
+        ("0.00000095367448693650658242401936552085714637222682468591095084065045739407651126384735107421875f", "897581057"),
+        ("1.000000059604644775390651469779601696885595885078146238811314105987548828125f", "1065353217"),
+        ("1.000000178813934326171848530220398303114404114921853761188685894012451171875f", "1065353217"),
+        ("1267650675786093127411060178944.0f", "1904214017"),
+        ("0.0f", "0"),
+    ] {
+        let expression = format!("Float.floatToRawIntBits({literal})");
+        assert_eq!(client.evaluate(frame, &expression), expected, "{literal}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const LAMBDA_MAIN_JAVA: &str = r#"package demo;
 
 import java.util.function.IntUnaryOperator;
