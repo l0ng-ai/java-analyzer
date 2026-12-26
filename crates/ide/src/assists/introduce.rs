@@ -223,6 +223,84 @@ fn append_to_list(list: &SyntaxNode, has_items: bool, text: &str) -> Option<Text
     Some(TextEdit::insert(close.text_range().start(), insert))
 }
 
+// Introducing a parameter evaluates the selected expression at the call site,
+// before entering the method. Do not move conditional/repeated/caught work
+// there, or move a mutable-state read before a write in the original method.
+fn evaluated_at_entry(ctx: &AssistCtx<'_>, expr: &ast::Expr, method: &ast::MethodDecl) -> bool {
+    let Some(body_id) = ctx.sema.body_of(ctx.file, expr.syntax()) else {
+        return false;
+    };
+    if hir::expr_constant(ctx.db, &ctx.sema.infer(body_id), expr.syntax()).is_some() {
+        return true;
+    }
+    let Some(body) = method.body() else {
+        return false;
+    };
+    let selected = expr.syntax().text_range();
+    if !super::hoistable(expr.syntax(), body.syntax()) {
+        return false;
+    }
+    if expr
+        .syntax()
+        .ancestors()
+        .skip(1)
+        .take_while(|node| node != body.syntax())
+        .any(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::TRY_STMT
+                    | SyntaxKind::CATCH_CLAUSE
+                    | SyntaxKind::FINALLY_CLAUSE
+                    | SyntaxKind::SYNCHRONIZED_STMT
+            )
+        })
+    {
+        return false;
+    }
+    let reads_state = expr.syntax().descendants().any(|node| {
+        super::refactor::reads_mutable_state(ctx, &node)
+            || matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+    });
+    let changes_state = expr
+        .syntax()
+        .descendants()
+        .any(|node| super::refactor::may_change_state(ctx, &node));
+    let may_throw = expr.syntax().descendants().any(|node| {
+        matches!(
+            node.kind(),
+            SyntaxKind::METHOD_CALL
+                | SyntaxKind::NEW_EXPR
+                | SyntaxKind::ARRAY_ACCESS
+                | SyntaxKind::CAST_EXPR
+                | SyntaxKind::FIELD_ACCESS
+        ) || ast::BinaryExpr::cast(node).is_some_and(|binary| {
+            matches!(
+                binary.op_kind(),
+                Some(SyntaxKind::SLASH | SyntaxKind::PERCENT)
+            )
+        })
+    });
+    let before = body
+        .syntax()
+        .descendants()
+        .filter(|node| node.text_range().end() <= selected.start());
+    for node in before {
+        if matches!(
+            node.kind(),
+            SyntaxKind::RETURN_STMT | SyntaxKind::THROW_STMT
+        ) {
+            return false;
+        }
+        if (reads_state || may_throw) && super::refactor::may_change_state(ctx, &node) {
+            return false;
+        }
+        if changes_state && super::refactor::reads_mutable_state(ctx, &node) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
     let Some(selection) = trimmed_selection(ctx) else {
@@ -289,6 +367,21 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     let params: Vec<ast::Param> = param_list.params().collect();
     if params.iter().any(|p| p.is_varargs()) {
+        return;
+    }
+    // Changing the arity must not collide with an existing overload or redirect
+    // the newly rewritten call sites. Avoid guessing among overlapping arities.
+    let new_arity = params.len() + 1;
+    if data.methods.iter().enumerate().any(|(idx, other)| {
+        idx != method.idx as usize
+            && !other.is_constructor
+            && other.name == method_data.name
+            && (other.params.len() == new_arity
+                || (other.is_varargs() && other.params.len().saturating_sub(1) <= new_arity))
+    }) {
+        return;
+    }
+    if !evaluated_at_entry(ctx, &expr, &method_decl) {
         return;
     }
     let param_decls: Vec<TextRange> = params.iter().map(|p| p.syntax().text_range()).collect();
