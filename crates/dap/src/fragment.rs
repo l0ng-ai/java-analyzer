@@ -94,33 +94,6 @@ impl Fragment {
             ))),
         })
     }
-
-    /// 常量表达式（JLS 15.29）。栈帧和字段里的常量认不出来，按非常量处理。
-    pub fn is_constant(&self, expr: &ast::Expr) -> bool {
-        use ast::Expr as E;
-        let all = |exprs: &[Option<ast::Expr>]| {
-            exprs
-                .iter()
-                .all(|e| e.as_ref().is_some_and(|e| self.is_constant(e)))
-        };
-        match expr {
-            E::Literal(literal) => literal.kind() != Some(SyntaxKind::NULL_KW),
-            E::ParenExpr(e) => all(&[e.expr()]),
-            E::UnaryExpr(e) => assigned(expr).is_none() && all(&[e.operand()]),
-            E::BinaryExpr(e) => all(&[e.lhs(), e.rhs()]),
-            E::ConditionalExpr(e) => all(&[e.condition(), e.then_expr(), e.else_expr()]),
-            E::CastExpr(e) => {
-                e.ty().is_some_and(|ty| {
-                    matches!(ty, ast::Type::PrimitiveType(_)) || ty.syntax().text() == "String"
-                }) && all(&[e.expr()])
-            }
-            E::NameExpr(e) => e
-                .name_ref()
-                .and_then(|name| self.local(&name.text()))
-                .is_some_and(|local| local.constant),
-            _ => false,
-        }
-    }
 }
 
 /// 执行一条语句之后怎么继续。
@@ -1164,8 +1137,31 @@ impl Session {
     }
 }
 
+/// 常量表达式（JLS 15.29）。栈帧和字段里的常量认不出来，按非常量处理。
 pub(crate) fn is_constant(cx: &Cx, expr: &ast::Expr) -> bool {
-    cx.fragment.as_ref().is_some_and(|f| f.is_constant(expr))
+    use ast::Expr as E;
+    let all = |exprs: &[Option<ast::Expr>]| {
+        exprs
+            .iter()
+            .all(|e| e.as_ref().is_some_and(|e| is_constant(cx, e)))
+    };
+    match expr {
+        E::Literal(literal) => literal.kind() != Some(SyntaxKind::NULL_KW),
+        E::ParenExpr(e) => all(&[e.expr()]),
+        E::UnaryExpr(e) => assigned(expr).is_none() && all(&[e.operand()]),
+        E::BinaryExpr(e) => all(&[e.lhs(), e.rhs()]),
+        E::ConditionalExpr(e) => all(&[e.condition(), e.then_expr(), e.else_expr()]),
+        E::CastExpr(e) => {
+            e.ty().is_some_and(|ty| {
+                matches!(ty, ast::Type::PrimitiveType(_)) || ty.syntax().text() == "String"
+            }) && all(&[e.expr()])
+        }
+        E::NameExpr(e) => e
+            .name_ref()
+            .and_then(|name| cx.fragment.as_ref()?.local(&name.text()))
+            .is_some_and(|local| local.constant),
+        _ => false,
+    }
 }
 
 fn iterated(cx: &mut Cx) -> &mut Vec<u64> {

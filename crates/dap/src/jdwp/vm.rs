@@ -81,6 +81,7 @@ const INVOKE_NONVIRTUAL: i32 = 0x02;
 /// 类的状态位：已准备好（方法、字段可以查询）
 pub const CLASS_STATUS_PREPARED: i32 = 2;
 const ACC_STATIC: i32 = 0x0008;
+const ACC_FINAL: i32 = 0x0010;
 const ACC_BRIDGE: i32 = 0x0040;
 const ACC_VARARGS: i32 = 0x0080;
 const ACC_NATIVE: i32 = 0x0100;
@@ -161,6 +162,10 @@ pub struct FieldInfo {
 impl FieldInfo {
     pub fn is_static(&self) -> bool {
         self.modifiers & ACC_STATIC != 0
+    }
+
+    pub fn is_final(&self) -> bool {
+        self.modifiers & ACC_FINAL != 0
     }
 
     /// 编译器生成的字段（`this$0`、`val$x` 等）

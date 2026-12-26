@@ -4639,3 +4639,81 @@ fn logpoint_assignments_all_apply() {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// 日志断点里的赋值：目标只求值一次、先于右边求值，装箱和常量收窄与 Java 一样，
+/// 同名字段写的是代码里看得见的那个，final 字段不能写。
+#[test]
+fn logpoint_assignments_follow_java_rules() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logpoint-assign-rules");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+
+public class Main {
+    static int calls = 0;
+    static int[] row = {1, 2, 3};
+    static byte small = 1;
+    static final Object FIXED = new Object();
+    int own = 1;
+
+    static int next() { return calls++; }
+
+    void show() {
+        System.out.println("own is " + own); // field
+    }
+
+    public static void main(String[] args) {
+        Integer boxed = 1;
+        Object any = "text";
+        long wide = 1;
+        System.out.println("start"); // locals
+        System.out.println(boxed + " " + any + " " + wide + " " + small); // elements
+        System.out.println(row[0] + " " + row[1] + " " + row[2] + " calls " + calls);
+        Sub sub = new Sub();
+        sub.show();
+        System.out.println("sub is " + sub.own);
+    }
+}
+
+class Sub extends Main {
+    int own = 2;
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.Main", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": line_of(text, "// locals"), "logMessage":
+                "{boxed = 500} {any = 600} {(wide = 7)} {small = 5} {small = wide} {FIXED = null} {wide += 1}"},
+            {"line": line_of(text, "// elements"), "logMessage": "{row[next()] = next() + 10} {row[9] = 1}"},
+            {"line": line_of(text, "// field"), "logMessage": "{own = 9}"},
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    for expected in [
+        "500 600 7 5\n",
+        "11 2 3 calls 2\n",
+        "own is 9\n",
+        "sub is 2\n",
+        "Cannot assign a value to the final field `FIXED`",
+        "Assignment is not supported",
+        "ArrayIndexOutOfBoundsException",
+    ] {
+        assert!(
+            client.output.contains(expected),
+            "{expected}: {}",
+            client.output
+        );
+    }
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}

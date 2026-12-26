@@ -5,17 +5,11 @@ use std::rc::Rc;
 use anyhow::{bail, Context};
 use base_db::{tr, trs};
 use serde_json::{json, Value as Json};
-use syntax::{
-    ast::{self, AstNode},
-    SyntaxKind,
-};
+use syntax::{ast, SyntaxKind};
 
 use crate::{
     eval,
-    evaluator::{
-        enclosing_classes, incomplete, is_subtype, null_pointer, outer_instances, Cx, Val, OBJECT,
-    },
-    fragment::is_constant,
+    evaluator::{incomplete, is_subtype, Cx, Val, OBJECT},
     hibernate::{self, Lazy},
     jdwp::{self, signature_to_type_name, simple_name, tag, FieldInfo, Value, Vm},
     session::{FrameRef, Session, VarRef},
@@ -969,203 +963,22 @@ impl Session {
         self.truthy(&cx, &value)
     }
 
-    /// 日志断点消息里的一个 `{表达式}`：改值表达式（IDEA 的 Evaluate and log）写回程序，
-    /// 其余照常求值。代码片段刻意不能改程序变量，所以赋值在这里单独处理（openidea#14108）。
-    pub(crate) fn eval_log_expression(
-        &mut self,
-        cx: &mut Cx,
-        expression: &str,
-    ) -> anyhow::Result<Val> {
-        if let Ok(ast::Expr::AssignExpr(assignment)) = eval::parse(expression) {
-            if assignment
-                .op_token()
-                .is_some_and(|op| op.kind() == SyntaxKind::EQ)
+    /// 日志断点消息里的一个 `{表达式}`：`目标 = 值` 写回程序，其余照常求值。
+    fn eval_log_expression(&mut self, cx: &mut Cx, expression: &str) -> anyhow::Result<Val> {
+        let mut expr = eval::parse(expression).map_err(anyhow::Error::msg)?;
+        while let ast::Expr::ParenExpr(paren) = &expr {
+            expr = paren.expr().context(incomplete())?;
+        }
+        match &expr {
+            ast::Expr::AssignExpr(assignment)
+                if assignment
+                    .op_token()
+                    .is_some_and(|op| op.kind() == SyntaxKind::EQ) =>
             {
-                return self.eval_log_assignment(cx, assignment);
+                self.assign_in_program(cx, assignment)
             }
+            _ => self.eval_value(cx, &expr),
         }
-        self.eval_text(cx, expression)
-    }
-
-    /// `x = v`：目标是局部变量、实例/静态字段（`this.f`、外层实例、类名）或数组元素。
-    fn eval_log_assignment(
-        &mut self,
-        cx: &mut Cx,
-        assignment: ast::AssignExpr,
-    ) -> anyhow::Result<Val> {
-        use ast::Expr as E;
-
-        let lhs = assignment.lhs().context(incomplete())?;
-        let rhs = assignment.rhs().context(incomplete())?;
-        let value = self.eval_value(cx, &rhs)?;
-        let constant = is_constant(cx, &rhs);
-        let vm = cx.vm.clone();
-        let frame = cx.frame;
-        match &lhs {
-            E::NameExpr(name) => {
-                let name = name.name_ref().context(incomplete())?.text().to_owned();
-                self.log_assign_name(cx, &vm, frame, &name, value, constant)?;
-            }
-            E::FieldAccess(access) => {
-                let name = access.name_ref().context(incomplete())?.text().to_owned();
-                let receiver = self.eval(cx, &access.receiver().context(incomplete())?)?;
-                self.log_assign_field(cx, &vm, receiver, &name, value, constant)?;
-            }
-            E::ArrayAccess(access) => {
-                let array = self.eval(cx, &access.array().context(incomplete())?)?;
-                let index = self.eval(cx, &access.index().context(incomplete())?)?;
-                self.log_assign_element(cx, &vm, array, index, value, constant)?;
-            }
-            other => bail!(tr!(
-                "不支持给 `{}` 赋值：日志断点只能改变量、字段和数组元素",
-                "Assignment to `{}` is not supported: a logpoint can only assign variables, fields and array elements",
-                other.syntax().text()
-            )),
-        };
-        // 写回之后再读一遍，日志里显示赋值之后的值
-        self.eval_value(cx, &lhs)
-    }
-
-    /// 把求好的值按目标签名转换后写回；返回目标的签名。
-    fn log_assign(
-        &mut self,
-        cx: &mut Cx,
-        signature: &str,
-        value: Val,
-        constant: bool,
-        write: impl FnOnce(&Value) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let value = self.convert_for_assignment(cx, value, signature, constant)?;
-        write(&value)
-    }
-
-    fn log_assign_name(
-        &mut self,
-        cx: &mut Cx,
-        vm: &Rc<Vm>,
-        frame: FrameRef,
-        name: &str,
-        value: Val,
-        constant: bool,
-    ) -> anyhow::Result<()> {
-        // 局部变量
-        if let Some(vars) = self.visible_locals(vm, &frame)? {
-            if let Some(var) = vars.iter().rev().find(|v| v.name == name) {
-                return self.log_assign(cx, &var.signature, value, constant, |value| {
-                    vm.set_frame_value(frame.thread, frame.frame, var.slot, value)
-                });
-            }
-        }
-        // 当前类和外层类的静态字段
-        for &class in enclosing_classes(vm, frame.location.class).iter() {
-            if let Ok(Some((declaring, field))) = find_field(vm, class, name) {
-                if field.is_static() {
-                    return self.log_assign(cx, &field.signature, value, constant, |value| {
-                        vm.set_static_value(declaring, field.id, value)
-                    });
-                }
-            }
-        }
-        // `this`（和外层实例）的字段
-        let this = vm.this_object(frame.thread, frame.frame)?;
-        if let Some(this) = this.object_id() {
-            let objects = [this].into_iter().chain(outer_instances(vm, this));
-            for object in objects {
-                let lexical = enclosing_classes(vm, vm.object_type(object)?);
-                for &class in &lexical {
-                    if let Ok(Some((_, field))) = find_field(vm, class, name) {
-                        if !field.is_static() {
-                            return self.log_assign(
-                                cx,
-                                &field.signature,
-                                value,
-                                constant,
-                                |value| vm.set_object_value(object, field.id, value),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        bail!(tr!(
-            "找不到可以赋值的 `{name}`",
-            "Cannot find an assignable `{name}`"
-        ))
-    }
-
-    fn log_assign_field(
-        &mut self,
-        cx: &mut Cx,
-        vm: &Rc<Vm>,
-        receiver: Val,
-        name: &str,
-        value: Val,
-        constant: bool,
-    ) -> anyhow::Result<()> {
-        let (declaring, field) = match receiver {
-            Val::Type { class, .. } => find_field(vm, class, name)?.with_context(|| {
-                tr!(
-                    "类型没有静态字段 `{name}`",
-                    "The type has no static field `{name}`"
-                )
-            })?,
-            Val::Jdwp(Value::Object { id: 0, .. }, _) => bail!(null_pointer(name)),
-            Val::Jdwp(Value::Object { id, .. }, _) => {
-                let (declaring, field) =
-                    find_field(vm, vm.object_type(id)?, name)?.with_context(|| {
-                        tr!("对象没有字段 `{name}`", "The object has no field `{name}`")
-                    })?;
-                if field.is_static() {
-                    (declaring, field)
-                } else {
-                    return self.log_assign(cx, &field.signature, value, constant, |value| {
-                        vm.set_object_value(id, field.id, value)
-                    });
-                }
-            }
-            _ => bail!(tr!(
-                "`{name}` 不是可以写字段的对象",
-                "`{name}` is not an object with a writable field"
-            )),
-        };
-        self.log_assign(cx, &field.signature, value, constant, |value| {
-            vm.set_static_value(declaring, field.id, value)
-        })
-    }
-
-    fn log_assign_element(
-        &mut self,
-        cx: &mut Cx,
-        vm: &Rc<Vm>,
-        array: Val,
-        index: Val,
-        value: Val,
-        constant: bool,
-    ) -> anyhow::Result<()> {
-        let index = match self.primitive(cx, &index)? {
-            Some(v @ (Value::Byte(_) | Value::Short(_) | Value::Char(_) | Value::Int(_))) => {
-                match eval::convert_primitive(v, b'I') {
-                    Ok(Value::Int(i)) => i,
-                    _ => bail!(trs!("数组下标不是 int", "The array index is not an int")),
-                }
-            }
-            _ => bail!(trs!("数组下标不是 int", "The array index is not an int")),
-        };
-        let Val::Jdwp(Value::Object { id, .. }, _) = array else {
-            bail!(trs!("`{}` 不是数组", "`{}` is not an array"));
-        };
-        if id == 0 {
-            bail!(null_pointer("array"));
-        }
-        let runtime = vm.class_signature(vm.object_type(id)?)?;
-        anyhow::ensure!(
-            runtime.starts_with('['),
-            trs!("`{}` 不是数组", "`{}` is not an array")
-        );
-        let element = runtime[1..].to_owned();
-        self.log_assign(cx, &element, value, constant, |value| {
-            vm.set_array_value(id, index, value)
-        })
     }
 
     /// 日志断点的消息：`{表达式}` 换成求值结果。

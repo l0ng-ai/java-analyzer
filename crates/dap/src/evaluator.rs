@@ -30,7 +30,7 @@ use syntax::{
 
 use crate::{
     eval::{self, Lit},
-    fragment::{fragment_timeout, Fragment},
+    fragment::{fragment_timeout, is_constant, Fragment},
     jdwp::{
         self, event_kind, reply_result, signature_to_type_name, suspend_policy, tag, FieldInfo,
         Invoke, JdwpEvent, MethodInfo, Modifier, Value, Vm,
@@ -180,6 +180,33 @@ pub(crate) fn null_pointer(expr: impl std::fmt::Display) -> String {
         "java.lang.NullPointerException: `{expr}` 是 null",
         "java.lang.NullPointerException: `{expr}` is null"
     )
+}
+
+/// 程序里能读写的位置。
+enum Place {
+    Local {
+        slot: i32,
+        signature: String,
+    },
+    /// 静态字段在 `declaring` 类里，实例字段在 `object` 里
+    Field {
+        declaring: u64,
+        field: FieldInfo,
+        object: u64,
+    },
+    Element {
+        array: u64,
+        index: i32,
+        /// 数组的静态类型和运行时类型的元素类型
+        declared: String,
+        runtime: String,
+    },
+}
+
+/// 字段访问的结果：字段，或者不是字段的值、类型、包名。
+enum Access {
+    Place(Place),
+    Val(Val),
 }
 
 /// 方法调用的接收者。
@@ -371,20 +398,32 @@ impl Session {
         if let Some(value) = cx.fragment.as_ref().and_then(|f| f.read(name)) {
             return value;
         }
+        if let Some(place) = self.name_place(cx, name)? {
+            return self.read_place(cx, &place);
+        }
+        match self.resolve_simple_type(cx, name)? {
+            Some((class, signature)) => Ok(Val::Type { class, signature }),
+            None => Ok(Val::Package(name.to_owned())),
+        }
+    }
+
+    /// 名字指的局部变量或字段。
+    fn name_place(&mut self, cx: &Cx, name: &str) -> anyhow::Result<Option<Place>> {
         let vm = cx.vm.clone();
         let frame = cx.frame;
+        let place = |(declaring, field), object| {
+            Ok(Some(Place::Field {
+                declaring,
+                field,
+                object,
+            }))
+        };
         if let Some(vars) = self.visible_locals(&vm, &frame)? {
             if let Some(var) = vars.iter().rev().find(|v| v.name == name) {
-                let values = vm.frame_values(
-                    frame.thread,
-                    frame.frame,
-                    &[(var.slot, var.signature.as_bytes()[0])],
-                )?;
-                let value = *values.first().context(trs!(
-                    "JVM 没有返回变量值",
-                    "The JVM returned no variable value"
-                ))?;
-                return Ok(Val::Jdwp(value, Some(var.signature.clone())));
+                return Ok(Some(Place::Local {
+                    slot: var.slot,
+                    signature: var.signature.clone(),
+                }));
             }
         }
         let this = vm.this_object(frame.thread, frame.frame)?;
@@ -398,28 +437,129 @@ impl Session {
         for &object in &objects {
             let chain = vm.class_chain(vm.object_type(object)?)?;
             if let Some(&class) = lexical.iter().find(|c| chain.contains(c)) {
-                if let Some((declaring, field)) = find_field(&vm, class, name)? {
-                    return field_value(&vm, declaring, field, object);
+                if let Some(found) = find_field(&vm, class, name)? {
+                    return place(found, object);
                 }
             }
         }
         for &class in &lexical {
-            if let Some((declaring, field)) = find_field(&vm, class, name)? {
-                if field.is_static() {
-                    return field_value(&vm, declaring, field, 0);
+            if let Some(found) = find_field(&vm, class, name)? {
+                if found.1.is_static() {
+                    return place(found, 0);
                 }
             }
         }
         // 词法上都找不到，才退回对象的运行时类型：子类才有的字段在监视里仍然读得到
         for &object in &objects {
-            if let Some((declaring, field)) = find_field(&vm, vm.object_type(object)?, name)? {
-                return field_value(&vm, declaring, field, object);
+            if let Some(found) = find_field(&vm, vm.object_type(object)?, name)? {
+                return place(found, object);
             }
         }
-        match self.resolve_simple_type(cx, name)? {
-            Some((class, signature)) => Ok(Val::Type { class, signature }),
-            None => Ok(Val::Package(name.to_owned())),
+        Ok(None)
+    }
+
+    fn read_place(&self, cx: &Cx, place: &Place) -> anyhow::Result<Val> {
+        let vm = &cx.vm;
+        match place {
+            Place::Local { slot, signature } => {
+                let values = vm.frame_values(
+                    cx.frame.thread,
+                    cx.frame.frame,
+                    &[(*slot, signature.as_bytes()[0])],
+                )?;
+                let value = *values.first().context(trs!(
+                    "JVM 没有返回变量值",
+                    "The JVM returned no variable value"
+                ))?;
+                Ok(Val::Jdwp(value, Some(signature.clone())))
+            }
+            Place::Field {
+                declaring,
+                field,
+                object,
+            } => field_value(vm, *declaring, field.clone(), *object),
+            Place::Element {
+                array,
+                index,
+                declared,
+                ..
+            } => {
+                let value = *vm.array_values(*array, *index, 1)?.first().context(trs!(
+                    "JVM 没有返回数组元素",
+                    "The JVM returned no array element"
+                ))?;
+                Ok(Val::Jdwp(value, Some(declared.clone())))
+            }
         }
+    }
+
+    /// `目标 = 值`：写回程序的局部变量、字段或数组元素，结果是写入后的值。
+    /// 目标里的子表达式先求值，而且只求值一次（JLS 15.26.1）。
+    pub(crate) fn assign_in_program(
+        &mut self,
+        cx: &mut Cx,
+        assignment: &ast::AssignExpr,
+    ) -> anyhow::Result<Val> {
+        let mut target = operand(assignment.lhs())?;
+        while let ast::Expr::ParenExpr(paren) = &target {
+            target = operand(paren.expr())?;
+        }
+        let place = match &target {
+            ast::Expr::NameExpr(name) => {
+                let name = name.name_ref().context(incomplete())?.text();
+                Some(
+                    self.name_place(cx, &name)?
+                        .with_context(|| unknown_name(&name))?,
+                )
+            }
+            ast::Expr::FieldAccess(access) => match self.field_access(cx, access)? {
+                Access::Place(place) => Some(place),
+                Access::Val(_) => None,
+            },
+            ast::Expr::ArrayAccess(access) => Some(self.element_place(cx, access)?),
+            _ => None,
+        }
+        .with_context(|| {
+            tr!(
+                "不能给 `{}` 赋值",
+                "Cannot assign a value to `{}`",
+                target.syntax().text()
+            )
+        })?;
+        if let Place::Field { field, .. } = &place {
+            anyhow::ensure!(
+                !field.is_final(),
+                tr!(
+                    "不能给 final 字段 `{}` 赋值",
+                    "Cannot assign a value to the final field `{}`",
+                    field.name
+                )
+            );
+        }
+        let rhs = operand(assignment.rhs())?;
+        let value = self.eval_value(cx, &rhs)?;
+        let constant = is_constant(cx, &rhs);
+        let signature = match &place {
+            Place::Local { signature, .. } => signature,
+            Place::Field { field, .. } => &field.signature,
+            Place::Element { runtime, .. } => runtime,
+        };
+        let value = self.convert_for_assignment(cx, value, signature, constant)?;
+        // 求值和装箱会调用方法，栈帧 ID 随之更换：这里才取 `cx.frame`
+        match &place {
+            Place::Local { slot, .. } => {
+                cx.vm
+                    .set_frame_value(cx.frame.thread, cx.frame.frame, *slot, &value)?
+            }
+            Place::Field {
+                declaring, field, ..
+            } if field.is_static() => cx.vm.set_static_value(*declaring, field.id, &value)?,
+            Place::Field { field, object, .. } => {
+                cx.vm.set_object_value(*object, field.id, &value)?
+            }
+            Place::Element { array, index, .. } => cx.vm.set_array_value(*array, *index, &value)?,
+        }
+        self.read_place(cx, &place)
     }
 
     /// `this` 或 `Outer.this`。
@@ -502,6 +642,13 @@ impl Session {
     }
 
     fn eval_field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Val> {
+        match self.field_access(cx, access)? {
+            Access::Place(place) => self.read_place(cx, &place),
+            Access::Val(val) => Ok(val),
+        }
+    }
+
+    fn field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Access> {
         let name = access.name_ref().context(incomplete())?.text();
         let receiver_expr = operand(access.receiver())?;
         let receiver = self.eval(cx, &receiver_expr)?;
@@ -509,10 +656,10 @@ impl Session {
         match receiver {
             Val::Package(prefix) => {
                 let qualified = format!("{prefix}.{name}");
-                Ok(match self.class_by_name(cx, &qualified)? {
+                Ok(Access::Val(match self.class_by_name(cx, &qualified)? {
                     Some((class, signature)) => Val::Type { class, signature },
                     None => Val::Package(qualified),
-                })
+                }))
             }
             Val::Type { class, signature } => {
                 if let Some((declaring, field)) = find_field(&vm, class, &name)? {
@@ -521,11 +668,15 @@ impl Session {
                         tr!("`{name}` 不是静态字段", "`{name}` is not a static field")
                     );
                     self.ensure_initialized(cx, declaring)?;
-                    return field_value(&vm, declaring, field, 0);
+                    return Ok(Access::Place(Place::Field {
+                        declaring,
+                        field,
+                        object: 0,
+                    }));
                 }
                 let nested = format!("{}${name}", signature_to_type_name(&signature));
                 match self.class_by_name(cx, &nested)? {
-                    Some((class, signature)) => Ok(Val::Type { class, signature }),
+                    Some((class, signature)) => Ok(Access::Val(Val::Type { class, signature })),
                     None => bail!(tr!(
                         "类型 `{}` 没有静态字段 `{name}`",
                         "Type `{}` has no static field `{name}`",
@@ -549,10 +700,10 @@ impl Session {
                     && name == "length"
                     && vm.class_signature(vm.object_type(id)?)?.starts_with('[')
                 {
-                    return Ok(Val::Jdwp(
+                    return Ok(Access::Val(Val::Jdwp(
                         Value::Int(vm.array_length(id)?),
                         Some("I".to_owned()),
-                    ));
+                    )));
                 }
                 // 字段不按运行时类型分派：先在表达式的静态类型里找，找不到才退回运行时类型
                 let mut found = None;
@@ -581,12 +732,21 @@ impl Session {
                 if field.is_static() {
                     self.ensure_initialized(cx, declaring)?;
                 }
-                field_value(&vm, declaring, field, id)
+                Ok(Access::Place(Place::Field {
+                    declaring,
+                    field,
+                    object: id,
+                }))
             }
         }
     }
 
     fn eval_array_access(&mut self, cx: &mut Cx, access: &ast::ArrayAccess) -> anyhow::Result<Val> {
+        let place = self.element_place(cx, access)?;
+        self.read_place(cx, &place)
+    }
+
+    fn element_place(&mut self, cx: &mut Cx, access: &ast::ArrayAccess) -> anyhow::Result<Place> {
         let array_expr = operand(access.array())?;
         let array = self.eval(cx, &array_expr)?;
         let index = self.eval(cx, &operand(access.index())?)?;
@@ -625,16 +785,18 @@ impl Session {
             (0..len).contains(&index),
             "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {len}"
         );
-        let value = *vm.array_values(id, index, 1)?.first().context(trs!(
-            "JVM 没有返回数组元素",
-            "The JVM returned no array element"
-        ))?;
-        let element = declared
+        let runtime = runtime[1..].to_owned();
+        let declared = declared
             .as_deref()
             .and_then(|s| s.strip_prefix('['))
-            .unwrap_or(&runtime[1..])
+            .unwrap_or(&runtime)
             .to_owned();
-        Ok(Val::Jdwp(value, Some(element)))
+        Ok(Place::Element {
+            array: id,
+            index,
+            declared,
+            runtime,
+        })
     }
 
     fn eval_class_literal(
@@ -1613,7 +1775,7 @@ impl Session {
                 }
                 other => {
                     let val = self.eval(cx, other)?;
-                    match cx.fragment.as_ref().map(|f| f.is_constant(other)) {
+                    match cx.fragment.is_some().then(|| is_constant(cx, other)) {
                         Some(constant) => {
                             self.convert_for_assignment(cx, val, &component, constant)?
                         }
