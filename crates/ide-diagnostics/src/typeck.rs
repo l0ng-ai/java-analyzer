@@ -3589,7 +3589,7 @@ fn abstract_erasure_groups(db: &dyn Db, platform: hir::Platform, class: ClassId)
             if ty.contains_unknown() {
                 return None;
             }
-            erased.push(ty.display_qualified(db));
+            erased.push(erased_key(db, &ty));
         }
         let key = (name.clone(), erased.join(","));
         if !keys.contains(&key) {
@@ -3854,9 +3854,18 @@ fn declared_erased_param_keys(
                 return None;
             }
             let erased = param.erasure(db, platform);
-            (!erased.contains_unknown()).then(|| erased.display_qualified(db))
+            (!erased.contains_unknown()).then(|| erased_key(db, &erased))
         })
         .collect()
+}
+
+/// 擦除后的类型用来比较的键。类按二进制名：方法里的局部类和同名的成员类显示出来一样，但不是同一个。
+fn erased_key(db: &dyn Db, ty: &Ty) -> String {
+    match ty {
+        Ty::Class(class, _) => class.binary_name(db).to_string(),
+        Ty::Array(element) => erased_key(db, element) + "[]",
+        _ => ty.display_qualified(db),
+    }
 }
 
 /// 两组擦除后的形参是否完全相同（每项都已知）。
@@ -3877,7 +3886,7 @@ fn erased_param_key(
     if mentions_class_param || ty.contains_unknown() || erased.contains_unknown() {
         return None;
     }
-    Some(erased.display_qualified(db))
+    Some(erased_key(db, &erased))
 }
 
 /// 方法自己的类型参数擦除成第一个上界，上界先做父类型的代换：`<O extends T>` 在
@@ -4041,7 +4050,7 @@ fn same_declared_erasure(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
         method_sig(db, method)
             .params
             .iter()
-            .map(|param| param.erasure(db, platform).display_qualified(db))
+            .map(|param| erased_key(db, &param.erasure(db, platform)))
             .collect::<Vec<_>>()
     };
     erased(a) == erased(b)

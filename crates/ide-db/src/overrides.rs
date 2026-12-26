@@ -286,14 +286,11 @@ pub fn visibility_rank(visibility: Visibility) -> u8 {
     }
 }
 
-/// 两个类型相同：结构相同，或者不含类型参数时全限定名相同（同名类的两份副本）。
+/// 两个类型相同：结构相同，类按二进制名比（同名类的两份副本算同一个，方法里的局部类和
+/// 同名的成员类不是同一个）。
 /// 无界通配符 `?` 与 `? extends Object` 也等价。
 pub fn same_ty(db: &dyn Db, platform: hir::Platform, a: &Ty, b: &Ty) -> bool {
-    if a == b
-        || (!a.mentions_params_where(&|_| true)
-            && !b.mentions_params_where(&|_| true)
-            && a.display_qualified(db) == b.display_qualified(db))
-    {
+    if a == b {
         return true;
     }
     // 类型参数 T 代换成 Object 后，`? extends T` 与 `?` 等价。
@@ -315,7 +312,11 @@ pub fn same_ty(db: &dyn Db, platform: hir::Platform, a: &Ty, b: &Ty) -> bool {
         | (Ty::Wildcard(Wildcard::Super(a)), Ty::Wildcard(Wildcard::Super(b))) => {
             same_ty(db, platform, a, b)
         }
-        _ => false,
+        _ => {
+            !a.mentions_params_where(&|_| true)
+                && !b.mentions_params_where(&|_| true)
+                && a.display_qualified(db) == b.display_qualified(db)
+        }
     }
 }
 
