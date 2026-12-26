@@ -3673,6 +3673,56 @@ fn assist_extract_method_from_expression_in_static_method() {
 }
 
 #[test]
+fn assist_introduce_parameter_preserves_conditional_and_exception_boundaries() {
+    let cases = [
+        (
+            "class Main { static int count; private static int tick () { return ++count; } private static int f(boolean run) { if (run) return tick(); return 0; } int call() { return f(false); } }",
+            "tick()",
+        ),
+        (
+            "class Main { private static int f(int divisor) { try { return 1 / divisor; } catch (ArithmeticException ignored) { return 0; } } int call() { return f(0); } }",
+            "1 / divisor",
+        ),
+        (
+            "class Main { static int count; private static int tick () { return ++count; } private static int f(int n) { int sum = 0; for (int i = 0; i < n; i++) sum += tick(); return sum; } int call() { return f(3); } }",
+            "tick()",
+        ),
+        (
+            "class Main { private static boolean f(int n) { return n != 0 && 1 / n > 0; } boolean call() { return f(0); } }",
+            "1 / n",
+        ),
+    ];
+    for (source, selection) in cases {
+        assert!(
+            assist_on_selection(source, selection, "introduce_parameter").is_none(),
+            "{source}"
+        );
+    }
+    // A compile-time literal never throws or acquires side effects.
+    let source = "class Main { private static int f(boolean run) { if (run) return 42; return 0; } int call() { return f(false); } }";
+    assert!(assist_on_selection(source, "42", "introduce_parameter").is_some());
+}
+
+#[test]
+fn assist_introduce_parameter_does_not_move_field_reads_before_writes() {
+    let source = "class Main { static int count; private static int changed() { count++; return count * 2; } int call() { return changed(); } }";
+    assert!(assist_on_selection(source, "count * 2", "introduce_parameter").is_none());
+    // Moving a possible arithmetic exception before an observable side effect is unsafe.
+    let source = "class Main { static int count; private static int f(int n) { count++; return 1 / n; } int call() { return f(0); } }";
+    assert!(assist_on_selection(source, "1 / n", "introduce_parameter").is_none());
+    let source = "class Main { static int count; private static int f() { int local = 1; local++; return count + 1; } int call() { return f(); } }";
+    assert!(assist_on_selection(source, "count + 1", "introduce_parameter").is_some());
+}
+
+#[test]
+fn assist_introduce_parameter_does_not_create_duplicate_overload() {
+    let source = "class Main { private static int f(int a) { return a + 1; } private static int f(int a, int b) { return a + b; } int call() { return f(4); } }";
+    assert!(assist_on_selection(source, "a + 1", "introduce_parameter").is_none());
+    let source = "class Main { private static int f(int a) { return a + 1; } private static int f(int a, int b, int c) { return a + b + c; } int call() { return f(4); } }";
+    assert!(assist_on_selection(source, "a + 1", "introduce_parameter").is_some());
+}
+
+#[test]
 fn assist_extract_constant() {
     let source = "class Main {\n    int f(int a) {\n        return a * 1024;\n    }\n}\n";
     let text = assist_on_selection(source, "1024", "extract_constant").unwrap();
