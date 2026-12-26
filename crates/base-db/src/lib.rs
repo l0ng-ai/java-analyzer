@@ -25,7 +25,7 @@ pub use crate::{
     class_paths::{ClassPaths, ModulePlatforms, PlatformPlan},
     interner::Interner,
     line_idx::{LineCol, LineIndex},
-    parse_cache::ParseCache,
+    parse_cache::{IdentifierCounts, ParseCache},
     project::{
         Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
         ModuleData, ModuleId, PathFilter, ProjectGraph, Scope, SourceRoot, SourceRootKind,

@@ -20,6 +20,64 @@ use syntax::{
 
 use crate::CompletionConfig;
 
+pub(crate) enum UsageCounts<'a> {
+    Cached {
+        counts: std::sync::Arc<base_db::IdentifierCounts>,
+        prefix: &'a str,
+    },
+    Borrowed(FxHashMap<&'a str, i32>),
+}
+impl UsageCounts<'_> {
+    pub(crate) fn get(&self, name: &str) -> Option<i32> {
+        match self {
+            Self::Cached { counts, prefix } => counts
+                .get(name)
+                .map(|count| count - i32::from(name == *prefix)),
+            Self::Borrowed(counts) => counts.get(name).copied(),
+        }
+    }
+}
+
+fn raw_identifier_counts(text: &str) -> FxHashMap<&str, i32> {
+    let mut usage: FxHashMap<&str, i32> = FxHashMap::default();
+    let mut start = 0usize;
+    for token in parser::tokenize(text).0 {
+        let end = start + token.len as usize;
+        if token.kind == SyntaxKind::IDENT {
+            *usage.entry(&text[start..end]).or_insert(0) += 1;
+        }
+        start = end;
+    }
+    usage
+}
+
+fn full_identifier_counts(text: &str) -> base_db::IdentifierCounts {
+    raw_identifier_counts(text)
+        .into_iter()
+        .map(|(name, count)| (SmolStr::new(name), count))
+        .collect()
+}
+
+fn usage_anchor(root: &SyntaxNode, offset: TextSize) -> Option<TextRange> {
+    let tokens = root.token_at_offset(offset);
+    [tokens.clone().left_biased(), tokens.right_biased()]
+        .into_iter()
+        .flatten()
+        .find_map(|token| {
+            let raw = token.text();
+            if token.kind() != SyntaxKind::IDENT || !raw.is_ascii() {
+                return None;
+            }
+            // Contextual parser tokens are not necessarily IDENTs in the lexer.
+            let (lexed, _) = parser::tokenize(raw);
+            if lexed.len() == 1 && lexed[0].kind == SyntaxKind::IDENT {
+                Some(token.text_range())
+            } else {
+                None
+            }
+        })
+}
+
 const MARKER: &str = "__ja_completion_marker__";
 
 /// 跳过开头的空白和注释（`//` 到行尾、`/* */`，没写完的块注释吞掉剩下的全部），返回其后的文本。
@@ -269,7 +327,7 @@ pub(crate) struct CompletionContext<'a> {
     /// 假树里光标外层各个 lambda 的形参名（由内到外）
     pub(crate) lambda_params: Vec<SmolStr>,
     /// 当前文件里每个标识符出现的次数（不算注释和字符串）
-    pub(crate) usage: FxHashMap<&'a str, i32>,
+    pub(crate) usage: UsageCounts<'a>,
     /// 光标所在行的缩进
     pub(crate) indent: String,
     /// `prefix` 之前的那个非空白 token
@@ -438,20 +496,34 @@ impl<'a> CompletionContext<'a> {
             _ => false,
         };
 
-        // 直接用 lexer 切词：比遍历语法树快，注释和字符串里的词自然不算
-        let mut usage: FxHashMap<&'a str, i32> = FxHashMap::default();
-        let mut token_start = 0usize;
-        for token in parser::tokenize(text).0 {
-            let token_end = token_start + token.len as usize;
-            if token.kind == SyntaxKind::IDENT {
-                *usage.entry(&text[token_start..token_end]).or_insert(0) += 1;
+        // Large plain-code files benefit most when typing within an existing
+        // identifier. Small files and uncertain lexical contexts keep the old
+        // borrowed-frequency path, with no cache or owned key allocation.
+        const MIN_CACHE_BYTES: usize = 16 * 1024;
+        let typed_prefix = &text[pos - prefix_len..pos];
+        let anchor =
+            if (MIN_CACHE_BYTES..=2 * 1024 * 1024).contains(&text.len()) && !text.contains("\\u") {
+                usage_anchor(&original_root, offset)
+            } else {
+                None
+            };
+        let usage = if let Some(anchor) = anchor {
+            UsageCounts::Cached {
+                counts: db.parse_cache().identifier_counts(
+                    file.file_id(db),
+                    file.text(db).clone(),
+                    Some(anchor),
+                    full_identifier_counts,
+                ),
+                prefix: typed_prefix,
             }
-            token_start = token_end;
-        }
-        // 正在输入的这个词本身不算一次使用
-        if let Some(count) = usage.get_mut(&text[pos - prefix_len..pos]) {
-            *count -= 1;
-        }
+        } else {
+            let mut counts = raw_identifier_counts(text);
+            if let Some(count) = counts.get_mut(typed_prefix) {
+                *count -= 1;
+            }
+            UsageCounts::Borrowed(counts)
+        };
 
         let mut ctx = CompletionContext {
             db,
@@ -1887,6 +1959,57 @@ fn lone_member_annotation(annotation: &SyntaxNode) -> Option<TextSize> {
 mod tests {
     use super::*;
     use syntax::green_eq;
+
+    #[test]
+    fn incremental_usage_counts_match_full_lexer_across_edits() {
+        use std::{cell::Cell, sync::Arc};
+        let cache = base_db::ParseCache::default();
+        let file = base_db::FileId(12);
+        let full_calls = Cell::new(0);
+        let counts_at = |marked: &str| {
+            let offset = marked.find('$').unwrap();
+            let text = marked.replacen('$', "", 1);
+            let root = ast::CompilationUnit::parse(&text).syntax_node();
+            let anchor = usage_anchor(&root, TextSize::from(offset as u32));
+            let counts = cache.identifier_counts(file, Arc::from(text.as_str()), anchor, |text| {
+                full_calls.set(full_calls.get() + 1);
+                full_identifier_counts(text)
+            });
+            assert_eq!(*counts, full_identifier_counts(&text), "{marked}");
+            counts
+        };
+        let old = counts_at("class C { int value; int get() { return val$; } }");
+        assert_eq!(full_calls.get(), 1);
+        let new = counts_at("class C { int value; int get() { return value$; } }");
+        assert_eq!(
+            full_calls.get(),
+            1,
+            "ordinary typing should not lex the file again"
+        );
+        assert_eq!(
+            old.get("val"),
+            Some(&1),
+            "previous snapshot remains immutable"
+        );
+        assert_eq!(new.get("value"), Some(&2));
+        let usage = UsageCounts::Cached {
+            counts: new,
+            prefix: "value",
+        };
+        assert_eq!(usage.get("value"), Some(1));
+        counts_at("class C { int value; int get() { return va$; } }");
+        assert_eq!(full_calls.get(), 1);
+        counts_at("class C { int value; int get() { return va$; } }");
+        assert_eq!(full_calls.get(), 1);
+        counts_at("class C { int value; int get() { return va$; } } // changed comment");
+        assert_eq!(full_calls.get(), 2);
+        counts_at(r"class C { int \u0076alue; int get() { return va$; } }");
+        counts_at(r"class C { int \u0076alue; int get() { return val$; } }");
+        assert_eq!(full_calls.get(), 4, "escaped file edits use full lexing");
+        counts_at("class C { int value; int get() { return class$; } }");
+        counts_at("class C { int value; int get() { return value$; } }");
+        assert_eq!(full_calls.get(), 6, "keyword transitions use full lexing");
+    }
 
     /// 各种位置的样本：方法体、构造器体、初始化块，体里的 lambda、匿名类、数组初始化式，
     /// 以及含花括号的字符串和注释。
