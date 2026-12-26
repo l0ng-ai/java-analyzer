@@ -390,6 +390,8 @@ pub struct GlobalState {
     class_path_refresh_at: Option<Instant>,
     /// 什么时候再试着释放被取代的旧缓存（见 [`Self::release_replaced_results`]）
     release_replaced_at: Option<Instant>,
+    /// 什么时候空闲回收 salsa 的 LRU 缓存（关闭文件后 5 秒，请求结束后 30 秒）
+    lru_gc_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
     archive_watcher: Option<Sender<()>>,
@@ -469,6 +471,7 @@ impl GlobalState {
             diagnostic_refresh_at: None,
             class_path_refresh_at: None,
             release_replaced_at: None,
+            lru_gc_at: None,
             watcher: None,
             archive_watcher: None,
             pending_skeletons: Vec::new(),
@@ -596,6 +599,10 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let lru_gc_timer = match self.lru_gc_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             let idle_timer = match self.idle_deadline {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
@@ -684,6 +691,9 @@ impl GlobalState {
                     self.reload_class_path();
                 }
                 recv(release_replaced_timer) -> _ => self.release_replaced_results(),
+                recv(lru_gc_timer) -> _ => {
+                    self.run_lru_gc();
+                }
                 recv(idle_timer) -> _ => {
                     if self.clients.lock().unwrap().is_empty() {
                         tracing::info!(
@@ -1121,6 +1131,8 @@ impl GlobalState {
         if let Some((method, start)) = completed {
             tracing::debug!("{method} 耗时 {:?}", start.elapsed());
             self.send(Message::Response(response));
+            // 浏览、悬停、诊断之类的请求之后没有编辑也会一直占着缓存：空闲一段时间后回收
+            self.lru_gc_at = Some(Instant::now() + Duration::from_secs(30));
         }
     }
 
@@ -1135,7 +1147,34 @@ impl GlobalState {
         if let Some((method, start)) = completed {
             tracing::debug!("{method} 耗时 {:?}", start.elapsed());
             self.send_to(client, Message::Response(response));
+            // 浏览、悬停、诊断之类的请求之后没有编辑也会一直占着缓存：空闲一段时间后回收
+            self.lru_gc_at = Some(Instant::now() + Duration::from_secs(30));
         }
+    }
+
+    /// 安排较短延迟后回收 salsa 的 LRU 缓存（如关闭文件后 5 秒）；已有更早的截止时间就保留它。
+    fn schedule_lru_gc_soon(&mut self, delay: Duration) {
+        let target = Instant::now() + delay;
+        if self.lru_gc_at.is_none_or(|at| target < at) {
+            self.lru_gc_at = Some(target);
+        }
+    }
+
+    /// 定时器到点：没有活跃快照和后台导入/扫描时执行 LRU 淘汰，否则 5 秒后再试。
+    fn run_lru_gc(&mut self) {
+        self.lru_gc_at = None;
+        if self.priming
+            || self.loading
+            || !self.pending_opens.is_empty()
+            || !self.library_scans.is_empty()
+            || !self.host.trigger_lru_eviction()
+        {
+            self.lru_gc_at = Some(Instant::now() + Duration::from_secs(5));
+            return;
+        }
+        // 普通 LRU 淘汰只把值压到上限，不清空被取代的旧一代缓存；若已安排
+        // `release_replaced_results`，保留它，由那次完整淘汰释放。
+        crate::release_idle_worker_memory(&self.pool);
     }
 
     /// 向指定客户端发送消息。客户端断开后发送会失败，主循环随后因接收端关闭而退出。
@@ -1950,6 +1989,8 @@ impl GlobalState {
                         version: None,
                     });
                 }
+                // 关闭文件后稍等片刻（合并连续的关闭），空闲时回收不再需要的 LRU 缓存
+                self.schedule_lru_gc_soon(Duration::from_secs(5));
             }
             notif::DidSaveTextDocument::METHOD => {
                 let Some(p) = params::<notif::DidSaveTextDocument>(notification) else {

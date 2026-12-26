@@ -1396,3 +1396,76 @@ fn class_paths_of_removed_platforms_are_released() {
     assert!(host.release_replaced_results());
     assert!(removed.upgrade().is_none());
 }
+
+/// 主动触发 LRU 淘汰不推进 revision：没超过上限的推断 / 诊断缓存直接用，耐久度高的签名
+/// 查询也保持有效，不会因为一次空闲回收而额外重算。
+#[test]
+fn trigger_lru_eviction_keeps_cached_queries_valid() {
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    let files: Vec<(FileId, Option<FileChange>)> = split_fixture(MAIN)
+        .into_iter()
+        .chain(split_fixture(MINICORE))
+        .enumerate()
+        .map(|(i, (path, content))| {
+            (
+                FileId(i as u32),
+                Some(FileChange::at_path(
+                    &path,
+                    Arc::from(content.as_str()),
+                    kind,
+                )),
+            )
+        })
+        .collect();
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        ..Change::default()
+    });
+    let config = DiagnosticsConfig::default();
+    let main = FileId(0);
+    let before = { host.analysis().diagnostics(main, &config).unwrap() };
+    assert!(!before.is_empty(), "预置的测试代码应该有推断诊断");
+
+    let snapshot = host.analysis();
+    assert!(!host.trigger_lru_eviction());
+    drop(snapshot);
+
+    assert!(host.trigger_lru_eviction());
+
+    let (after, executed, validated) = host
+        .analysis()
+        .record_query_events(|a| a.diagnostics(main, &config).unwrap());
+    assert_eq!(after, before);
+    assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
+    assert_eq!(validated.0.values().sum::<usize>(), 0, "{validated:?}");
+
+    // 耐久度高的输入 / 和它直接相关的查询同样没有被作废：编辑后只重算受影响的那个体
+    let edited: Arc<str> = Arc::from(
+        host.analysis()
+            .file_text(main)
+            .unwrap()
+            .unwrap()
+            .replace("int x = a + 1;", "int y = 0; int x = a + 1;")
+            .as_str(),
+    );
+    host.apply_change(Change {
+        files: vec![(
+            main,
+            Some(FileChange::at_path("/p/Main.java", edited, kind)),
+        )],
+        ..Change::default()
+    });
+    let (_, executed, _) = host
+        .analysis()
+        .record_query_events(|a| a.diagnostics(main, &config));
+    assert_eq!(executed.count("infer_tracked"), 1, "{executed:?}");
+    assert_eq!(
+        executed.count("source_class_index_tracked"),
+        0,
+        "{executed:?}"
+    );
+}
