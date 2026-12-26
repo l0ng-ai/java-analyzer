@@ -2386,6 +2386,95 @@ fn messages_follow_chinese_locale() {
     assert_eq!(unsupported, "不支持的请求 `bogusRequest`");
 }
 
+const NARROWING_ASSIGNMENT_JAVA: &str = r#"package demo;
+public class NarrowingAssignment {
+    public static void main(String[] args) {
+        byte b = 0;
+        short s = 0;
+        char c = 'a';
+        int variable = 1;
+        System.out.println("stop");
+        System.out.println(b + ":" + s + ":" + c + ":" + variable);
+    }
+}
+"#;
+
+#[test]
+fn set_variable_allows_in_range_integral_constant_expressions() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("set-variable-constant-narrowing");
+    let source = dir.join("src/demo/NarrowingAssignment.java");
+    write(&source, NARROWING_ASSIGNMENT_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = NARROWING_ASSIGNMENT_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.NarrowingAssignment", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reference = &scopes["scopes"][0]["variablesReference"];
+    for (name, expression, expected) in [
+        ("b", "1 + 2", "3"),
+        ("s", "1000 + 2", "1002"),
+        ("c", "65 + 1", "66"),
+    ] {
+        let response = client.response(
+            "setVariable",
+            json!({
+                "variablesReference": reference, "name": name, "value": expression,
+            }),
+        );
+        assert_eq!(
+            response["success"],
+            json!(true),
+            "{name} = {expression}: {response}"
+        );
+        assert_eq!(client.evaluate(frame, &format!("(int) {name}")), expected);
+    }
+    for (name, expression) in [
+        ("b", "128 + 0"),
+        ("b", "variable + 1"),
+        ("s", "1L + 2L"),
+        ("c", "-1 + 0"),
+    ] {
+        let response = client.response(
+            "setVariable",
+            json!({
+                "variablesReference": reference, "name": name, "value": expression,
+            }),
+        );
+        assert_eq!(
+            response["success"],
+            json!(false),
+            "{name} = {expression}: {response}"
+        );
+    }
+    assert_eq!(client.evaluate(frame, "(int) b"), "3");
+    assert_eq!(client.evaluate(frame, "(int) s"), "1002");
+    assert_eq!(client.evaluate(frame, "(int) c"), "66");
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const COMPLETE_JAVA: &str = r#"package demo;
 
 import java.util.ArrayList;
