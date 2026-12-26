@@ -417,6 +417,7 @@ impl<'db> Semantics<'db> {
                 a.kind(),
                 SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::CLASS_BODY
             ) || ast::TypeDecl::can_cast(a.kind())
+                || is_record_header(a)
         });
         let scope = match anchor {
             Some(anchor) => {
@@ -472,6 +473,11 @@ impl<'db> Semantics<'db> {
                     if method_node.is_none() {
                         method_node = Some(ancestor.clone());
                     }
+                    continue;
+                }
+                // 组件是记录的成员，看得到类体里的成员类型
+                _ if is_record_header(&ancestor) => {
+                    inside_body = true;
                     continue;
                 }
                 SyntaxKind::CLASS_BODY => {
@@ -906,4 +912,12 @@ impl<'db> Semantics<'db> {
     ) -> Option<ClassId> {
         lookup_class(self.db, platform, binary_name)
     }
+}
+
+/// 记录的组件列表。
+fn is_record_header(node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::PARAM_LIST
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::RECORD_DECL)
 }

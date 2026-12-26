@@ -7441,7 +7441,8 @@ fn type_arg_shape(db: &dyn Db, ty: &Ty, class_ty: &ast::ClassType, out: &mut Vec
     }
 }
 
-/// 在静态上下文里用到了外层类的类型参数（`static T value;`、`static List<T> of()`）。
+/// 在静态上下文里用到了外层类的类型参数（`static T value;`、`static List<T> of()`），或者泛型外层类的
+/// 内部类：`Inner` 是 `Outer<T>.Inner` 的简写，同样带着 `T`。
 fn static_type_param(
     sema: &Semantics<'_>,
     file: SourceFile,
@@ -7452,11 +7453,40 @@ fn static_type_param(
     if class_ty.qualifier().is_some() || class_ty.type_arg_list().is_some() {
         return;
     }
-    let Ty::TypeParam(param) = ty else {
-        return;
-    };
-    let hir::GenericOwner::Class(owner) = param.owner else {
-        return;
+    let db = sema.db;
+    let (owner, inner) = match ty {
+        Ty::TypeParam(param) => match param.owner {
+            hir::GenericOwner::Class(owner) => (owner, None),
+            _ => return,
+        },
+        Ty::Class(class, _) => {
+            // `outer.new Inner()` 的外层实例是 `outer`
+            let has_outer = class_ty.syntax().parent().is_some_and(|parent| {
+                parent.kind() == SyntaxKind::NEW_EXPR
+                    && class_ty
+                        .syntax()
+                        .siblings(syntax::Direction::Prev)
+                        .any(|node| ast::Expr::can_cast(node.kind()))
+            });
+            if has_outer {
+                return;
+            }
+            let Some(owner) = hir::outer_class(db, *class) else {
+                return;
+            };
+            let is_generic =
+                hir::class_header(db, owner).is_some_and(|data| !data.type_params.is_empty());
+            let is_inner = hir::class_header(db, *class).is_some_and(|data| {
+                !data.flags.is_static()
+                    && !data.flags.contains(hir::Modifiers::SYNTHETIC)
+                    && !data.flags.contains(hir::Modifiers::LOCAL_CLASS)
+            });
+            if !is_generic || !is_inner {
+                return;
+            }
+            (owner, Some(*class))
+        }
+        _ => return,
     };
     let has_static = |node: &SyntaxNode| {
         node.children()
@@ -7474,7 +7504,9 @@ fn static_type_param(
             })
     };
     let mut static_seen = false;
+    let mut child = class_ty.syntax().clone();
     for ancestor in class_ty.syntax().ancestors().skip(1) {
+        let from = std::mem::replace(&mut child, ancestor.clone());
         if matches!(
             ancestor.kind(),
             SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
@@ -7505,23 +7537,41 @@ fn static_type_param(
                 if class != owner && declares_same(&ancestor) {
                     return;
                 }
+                // 中间的类也继承了这个内部类时，名字是从它那里找到的
+                if class != owner
+                    && inner.is_some_and(|inner| hir::member_type(db, class, &name) == Some(inner))
+                {
+                    return;
+                }
                 if class == owner {
                     if static_seen {
                         out.push(error(
                             class_ty.syntax().text_range(),
                             DiagnosticCode::StaticContext,
-                            base_db::tr!(
-                                "不能在静态上下文里引用类型参数 `{}`",
-                                "Non-static type variable `{}` cannot be referenced from a static context",
-                                class_ty.syntax().text()
-                            ),
+                            if inner.is_some() {
+                                base_db::tr!(
+                                    "不能在静态上下文里引用泛型类的内部类 `{}`",
+                                    "Non-static class `{}` of a generic class cannot be referenced from a static context",
+                                    class_ty.syntax().text()
+                                )
+                            } else {
+                                base_db::tr!(
+                                    "不能在静态上下文里引用类型参数 `{}`",
+                                    "Non-static type variable `{}` cannot be referenced from a static context",
+                                    class_ty.syntax().text()
+                                )
+                            },
                         ));
                     }
                     return;
                 }
                 // 静态成员类，以及隐含静态的成员接口 / 枚举 / 记录
-                static_seen |=
-                    has_static(&ancestor) || !matches!(ancestor.kind(), SyntaxKind::CLASS_DECL);
+                // 类头里的名字不在它的静态上下文里（记录的组件在）；类型参数照旧
+                let in_header = inner.is_some()
+                    && !matches!(from.kind(), SyntaxKind::CLASS_BODY | SyntaxKind::PARAM_LIST);
+                static_seen |= !in_header
+                    && (has_static(&ancestor)
+                        || !matches!(ancestor.kind(), SyntaxKind::CLASS_DECL));
             }
         }
     }

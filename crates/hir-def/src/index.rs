@@ -622,6 +622,11 @@ pub fn sibling_class(db: &dyn Db, of: ClassId, binary_name: &str) -> Option<Clas
 
 /// `class` 自己声明的成员类型 `name`（不看继承来的）。
 pub fn nested_class(db: &dyn Db, class: ClassId, name: &str) -> Option<ClassId> {
+    // 二进制名对得上的也可能是名字带 $ 的顶层类（`Box$T` 不是 `Box` 的成员）
+    let header = crate::signatures::class_header(db, class)?;
+    if !header.nested.iter().any(|nested| nested == name) {
+        return None;
+    }
     sibling_class(db, class, &format!("{}${name}", class.binary_name(db)))
 }
 
