@@ -7135,6 +7135,66 @@ class Main {
 }
 
 #[test]
+fn replace_var_rejects_diamond_with_trivia_and_preserves_explicit_types() {
+    for diamond in ["<>", "< >", "< /*type*/ >"] {
+        let fx = fixture(&format!("import java.util.ArrayList; class C {{ String f() {{ Array$0List<String> values = new ArrayList{diamond}(); values.add(\"x\");return values.get(0); }} }}"));
+        assert!(assist(&fx, "replace_type_with_var").is_none(), "{diamond}");
+    }
+    let fx = fixture("import java.util.ArrayList; class C { String f() { Array$0List<String> values = new ArrayList<String>(); values.add(\"x\");return values.get(0); } }");
+    let text = assist(&fx, "replace_type_with_var").unwrap();
+    assert!(
+        text.contains("var values = new ArrayList<String>()"),
+        "{text}"
+    );
+    let fx = fixture("import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface TypeMarker {} class C { void f(){@TypeMarker Str$0ing value=\"x\";} }");
+    assert!(assist(&fx, "replace_type_with_var").is_none());
+    let fx = fixture("import java.lang.annotation.*; @Target(ElementType.LOCAL_VARIABLE) @interface LocalMarker {} class C { void f(){@LocalMarker Str$0ing value=\"x\";} }");
+    let text = assist(&fx, "replace_type_with_var").unwrap();
+    assert!(text.contains("@LocalMarker var value"), "{text}");
+    let fx = fixture("import java.lang.annotation.*; import java.util.*; @Target(ElementType.TYPE_USE) @interface TypeMarker {} class C { void f(){Array$0List<@TypeMarker String> values=new ArrayList<String>();} }");
+    assert!(assist(&fx, "replace_type_with_var").is_none());
+}
+
+#[test]
+fn replace_var_preserves_resolved_suppress_warnings_annotation() {
+    // MINICORE includes java.lang.SuppressWarnings with the JDK declaration
+    // targets. The corresponding eval scenario uses actual JDK class data.
+    for annotation in ["SuppressWarnings", "java.lang.SuppressWarnings"] {
+        let fx = fixture(&format!(
+            r#"import java.util.ArrayList; class C {{
+                void f() {{
+                    @{annotation}("unchecked") Array$0List<String> xs = new ArrayList<String>();
+                }}
+            }}"#
+        ));
+        let text = assist(&fx, "replace_type_with_var").unwrap();
+        assert!(
+            text.contains(&format!(r#"@{annotation}("unchecked") var xs"#)),
+            "{text}"
+        );
+    }
+    // A declaration named SuppressWarnings is not necessarily the JDK one.
+    let fx = fixture(
+        r#"import java.lang.annotation.*;
+           @Target(ElementType.TYPE_USE) @interface SuppressWarnings { String value(); }
+           class C {
+               void f() {
+                   @SuppressWarnings("unchecked") Str$0ing xs = "x";
+               }
+           }"#,
+    );
+    assert!(assist(&fx, "replace_type_with_var").is_none());
+    let fx = fixture(
+        r#"class C {
+            void f() {
+                @UnknownAnnotation Str$0ing xs = "x";
+            }
+        }"#,
+    );
+    assert!(assist(&fx, "replace_type_with_var").is_none());
+}
+
+#[test]
 fn assist_import_static_member_skips_default_package_owners() {
     let fx = fixture(
         "//- /Util.java\npublic class Util {\n    public static final int LIMIT = 1;\n}\n//- /Main.java\nclass Main {\n    int f() {\n        return LIMIT$0;\n    }\n}\n",

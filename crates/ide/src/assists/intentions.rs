@@ -1864,9 +1864,14 @@ fn initializer_is_standalone(ctx: &AssistCtx<'_>, init: &ast::Expr) -> bool {
                 return false;
             };
             new.body().is_none()
-                && new
-                    .ty()
-                    .is_some_and(|t| !t.syntax().text().to_string().contains("<>"))
+                && new.ty().is_some_and(|t| {
+                    // The diamond is an empty type argument list, even
+                    // when its delimiters contain whitespace or comments.
+                    !t.syntax()
+                        .descendants()
+                        .filter_map(ast::TypeArgList::cast)
+                        .any(|args| args.args().next().is_none())
+                })
         }
         SyntaxKind::METHOD_CALL => {
             let Some(call) = ast::MethodCall::cast(init.syntax().clone()) else {
@@ -1929,6 +1934,32 @@ pub(super) fn replace_type_with_var(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         return;
     }
     if !initializer_is_standalone(ctx, &init) {
+        return;
+    }
+    // Replacing the explicit type would delete nested type annotations.
+    // A leading type-use annotation is also not necessarily a legal
+    // declaration annotation on var. Preserve known local-only annotations.
+    if ty
+        .syntax()
+        .descendants()
+        .any(|node| ast::Annotation::cast(node).is_some())
+        || decl.modifier_list().is_some_and(|mods| {
+            mods.annotations().any(|annotation| {
+                let Some(name) = annotation.name().and_then(|name| name.name_ref()) else {
+                    return true;
+                };
+                let Some(Definition::Class(class)) = ctx.sema.classify_name_ref(ctx.file, &name)
+                else {
+                    return true;
+                };
+                class_data(ctx.db, class).is_none_or(|data| {
+                    let targets = data.annotation_targets();
+                    targets.intersects(hir::AnnotationTargets::TYPE_USE)
+                        || !targets.intersects(hir::AnnotationTargets::LOCAL_VARIABLE)
+                })
+            })
+        })
+    {
         return;
     }
     let declared = ctx.sema.resolve_type(ctx.file, &ty);
