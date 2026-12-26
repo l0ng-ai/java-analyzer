@@ -58,6 +58,40 @@ fn replace(db: &mut RootDatabase, file: SourceFile, from: &str, to: &str) {
     file.set_text(db).to(new);
 }
 
+#[test]
+fn escaped_reference_index_tracks_file_edits() {
+    let mut fx = fixture(
+        r#"
+//- /p/Counter.java
+package p;
+class Counter { int value; int other; }
+//- /p/Use.java
+package p;
+class Use { int get(Counter c) { return c.value; } }
+"#,
+    );
+    let counter = source(&fx, "/p/Counter.java");
+    let use_file = source(&fx, "/p/Use.java");
+    let raw = |db: &RootDatabase| {
+        let offset = counter.text(db).find("value;").unwrap();
+        let (_, def) =
+            crate::navigation::definition_at(db, counter, syntax::TextSize::from(offset as u32))
+                .unwrap();
+        let text = use_file.text(db);
+        ide_db::search::find_references(db, &def)
+            .into_iter()
+            .map(|reference| text[reference.range].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(raw(&fx.db), ["value"]);
+    replace(&mut fx.db, use_file, "c.value", r"c.\u0076alue");
+    assert_eq!(raw(&fx.db), [r"\u0076alue"]);
+    replace(&mut fx.db, use_file, r"c.\u0076alue", r"c.\u006fther");
+    assert!(raw(&fx.db).is_empty());
+    replace(&mut fx.db, use_file, r"c.\u006fther", "c.value");
+    assert_eq!(raw(&fx.db), ["value"]);
+}
+
 fn diagnostics_of(db: &RootDatabase, file: SourceFile) -> (Vec<String>, QueryExecutions) {
     let (diags, executions) = record_executions(db, || {
         ide_diagnostics::diagnostics(db, file, &DiagnosticsConfig::default())
