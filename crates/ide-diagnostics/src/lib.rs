@@ -17135,6 +17135,48 @@ public final class Byte {}
         );
     }
 
+    #[test]
+    fn duplicate_default_labels_include_combined_null_default() {
+        let diags = check(
+            r#"
+class CA { int f(Object x) { return switch(x) { case null, default -> 1; default -> 2; }; } }
+class CB { int f(Object x) { return switch(x) { default -> 1; case null, default -> 2; }; } }
+class CC { int f(Object x) { return switch(x) { case null, default -> 1; case null, default -> 2; }; } }
+class CD { int f(Object x) { return switch(x) { case null -> 1; case null, default -> 2; }; } }
+class CE { int f(Object x) { return switch(x) { case null, default -> 1; case null -> 2; }; } }
+class CF { int f(Object x) { return switch(x) { case String s -> 1; case null, default -> 2; }; } }
+class CG { int f(Object x) { return switch(x) { case null -> 1; default -> 2; }; } }
+class CH { int f(Object x) { return switch(x) { default -> 1; default -> 2; }; } }
+class CI { int f(Object x) { return switch(x) { case null, default -> 1; }; } }
+class CJ { int f(Object x) { return switch(x) { case null, default -> 1; case String s -> 2; }; } }
+"#,
+        );
+        let count = |code, text: &str| {
+            diags
+                .iter()
+                .filter(|(actual, actual_text)| *actual == code && actual_text == text)
+                .count()
+        };
+        assert_eq!(
+            count(DiagnosticCode::DuplicateCaseLabel, "default"),
+            4,
+            "{diags:?}"
+        );
+        assert_eq!(
+            count(DiagnosticCode::DuplicateCaseLabel, "null"),
+            3,
+            "{diags:?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+                .count(),
+            2,
+            "{diags:?}"
+        );
+    }
+
     /// issue #318：记录模式的规则（JLS 14.30.3）。嵌套模式的个数、组件的类型、
     /// 选择器的类型和显式类型实参都要对得上。
     #[test]
