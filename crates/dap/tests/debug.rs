@@ -3082,6 +3082,100 @@ fn stepping_on_virtual_threads_stays_readable() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const NUMERIC_ASSIGNMENT_JAVA: &str = r#"package demo;
+public class NumericAssignments {
+    public static void main(String[] args) {
+        int i = 0; long l = 0L; byte b = 0; short s = 0;
+        float f = 0.0f; double d = 0.0;
+        System.out.println("stop");
+        System.out.println(i + ":" + l + ":" + b + ":" + s + ":" + f + ":" + d);
+    }
+}
+"#;
+
+#[test]
+fn set_variable_respects_explicit_numeric_literal_types_and_radix() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("numeric-assignment-literal-types");
+    let source = dir.join("src/demo/NumericAssignments.java");
+    write(&source, NUMERIC_ASSIGNMENT_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = NUMERIC_ASSIGNMENT_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.NumericAssignments", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reference = &scopes["scopes"][0]["variablesReference"];
+    let mut mismatches = Vec::new();
+    for (name, input, check, expected) in [
+        ("d", "16777217f", "(long) d", "16777216"),
+        ("l", "012L", "l", "10"),
+        ("i", "010", "i", "8"),
+        ("b", "017", "(int) b", "15"),
+        ("s", "-020", "(int) s", "-16"),
+        ("f", "16777217L", "(long) f", "16777216"),
+        ("d", "1.25D", "d == 1.25", "true"),
+        ("f", "1.5", "f == 1.5f", "true"),
+        ("l", "-42L", "l", "-42"),
+        ("i", "42", "i", "42"),
+    ] {
+        let response = client.response(
+            "setVariable",
+            json!({"variablesReference": reference, "name": name, "value": input}),
+        );
+        let accepted = response["success"] == json!(true);
+        let value = client.evaluate(frame, check);
+        if !accepted || value != expected {
+            mismatches.push(format!(
+                "{name} = {input}: accepted={accepted}, value={value}, expected={expected}"
+            ));
+        }
+    }
+    for (name, input) in [
+        ("i", "1L"),
+        ("i", "1f"),
+        ("b", "1L"),
+        ("f", "1d"),
+        ("l", "1f"),
+        ("l", "1LL"),
+        ("d", "1ff"),
+        ("i", "08"),
+    ] {
+        let before = client.evaluate(frame, name);
+        let response = client.response(
+            "setVariable",
+            json!({"variablesReference": reference, "name": name, "value": input}),
+        );
+        let after = client.evaluate(frame, name);
+        if response["success"] != json!(false) || before != after {
+            mismatches.push(format!("{name} = {input}: expected rejection and unchanged value, response={response}, {before} -> {after}"));
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 const BRIDGE_MAIN_JAVA: &str = r#"package demo;
 
 public class BridgeMain {
