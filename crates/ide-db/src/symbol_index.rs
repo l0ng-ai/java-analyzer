@@ -1053,6 +1053,89 @@ mod tests {
     }
 
     #[test]
+    fn unicode_symbol_prefilter_agrees_with_characterwise_scoring() {
+        // String::to_lowercase applies contextual final-sigma mapping,
+        // whereas fuzzy_score compares individual characters.
+        let names = [
+            "ΑΣ",
+            "ΑΣX",
+            "ΧΣName",
+            "ΟΣ",
+            "ος",
+            "οσ",
+            "getΑΣ",
+            "getΑΣValue",
+            "ASCIIName",
+            "Σ",
+            "σ",
+            "ς",
+            "AΣ",
+            "AΣB",
+            "İ",
+            "i",
+            "Key",
+            "Key",
+            "École",
+            "école",
+            "水Σ",
+            "Σ水",
+        ];
+        let items: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| (SmolStr::new(*name), id))
+            .collect();
+        let index = NameIndex::build(items);
+        for query in [
+            "σ",
+            "ς",
+            "Σ",
+            "ΑΣ",
+            "ασ",
+            "ας",
+            "ΟΣ",
+            "οσ",
+            "ος",
+            "getΑΣ",
+            "aσ",
+            "ASCIIName",
+            "i",
+            "İ",
+            "k",
+            "K",
+            "é",
+            "É",
+            "水σ",
+            "Σ水",
+            "XΣ",
+            "ΣX",
+        ] {
+            let mut expected: Vec<_> = names
+                .iter()
+                .enumerate()
+                .filter_map(|(id, name)| fuzzy_score(query, name).map(|score| (score, *name, id)))
+                .collect();
+            expected.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let got: Vec<_> = index
+                .search(query, names.len())
+                .into_iter()
+                .map(|(score, name, id)| (score, name.as_str(), *id))
+                .collect();
+            assert_eq!(got, expected, "query {query:?}");
+        }
+        for (id, name) in names.iter().enumerate() {
+            assert_eq!(
+                index.exact(name).map(|(_, id)| *id).collect::<Vec<_>>(),
+                [id]
+            );
+        }
+    }
+
+    #[test]
     fn chunked_search_keeps_ties_across_batches() {
         let items: Vec<_> = ["LargeList", "List", "list", "Listener", "L", "LinkedList"]
             .into_iter()
