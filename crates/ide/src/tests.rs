@@ -3225,6 +3225,76 @@ fn assist_implement_methods_and_add_override() {
 }
 
 #[test]
+fn field_from_parameter_requires_definite_initialization_and_visible_type() {
+    for source in [
+        "class C { <T> C(T va$0lue){} }",
+        "class P { int value=7; } class C extends P { C(int va$0lue){} int read(){return value;} }",
+        "class C { C(int va$0lue){ throw new IllegalStateException(); } }",
+        "class C { C(int va$0lue){ if(value<0) throw new IllegalStateException(); else throw new IllegalArgumentException(); } }",
+        "class C { C(int va$0lue){ while(true){} } }",
+        "class C { C(int va$0lue){ {throw new IllegalStateException();} } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "field_from_parameter").is_none(), "{source}");
+    }
+    // IntelliJ-style fallback: when definite assignment cannot be proven,
+    // create a mutable field rather than dropping an otherwise valid action.
+    for source in [
+        "class C { C(int va$0lue){} C(){} }",
+        "class C { C(int va$0lue){ if(value < 0) return; } }",
+        "class C { C(int va$0lue){ return; } }",
+        "class C { C(int va$0lue){ this(); return; } C(){} }",
+        "class C { C(int va$0lue){ try { return; } finally {} } }",
+        "class C { C(int va$0lue){ do { return; } while(false); } }",
+        "class C { C(int va$0lue){ while(1<2){ if(value<0) return; } } }",
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "field_from_parameter").unwrap_or_else(|| panic!("{source}"));
+        assert!(text.contains("private int value;"), "{text}");
+        assert!(text.contains("this.value = value;"), "{text}");
+        assert!(!text.contains("private final int value;"), "{text}");
+        if source.contains("this();") {
+            assert!(
+                text.find("this();") < text.find("this.value = value;"),
+                "{text}"
+            );
+        }
+        if source.contains("return;") {
+            assert!(
+                text.find("this.value = value;") < text.find("return;"),
+                "{text}"
+            );
+        }
+    }
+    // Unknown reachability (try/finally, do-while, etc.) must not append
+    // an unreachable assignment or remove a safe constructor action.
+    let fx = fixture(
+        "class C { C(int va$0lue){ try { throw new IllegalStateException(); } finally {} } }",
+    );
+    let text = assist(&fx, "field_from_parameter").unwrap();
+    assert!(text.contains("private final int value;"), "{text}");
+    assert!(
+        text.find("this.value = value;") < text.find("try {"),
+        "{text}"
+    );
+    let fx = fixture("class C { C(int va$0lue[]){} }");
+    let text = assist(&fx, "field_from_parameter").unwrap();
+    assert!(text.contains("private final int value[];"), "{text}");
+    assert!(text.contains("this.value = value;"), "{text}");
+    for source in [
+        "class C<T> { C(T va$0lue){} }",
+        "class C { <T> C(int va$0lue){} }",
+        "class C { C(int va$0lue){ Runnable r=()->{return;}; } }",
+        "class C { C(int va$0lue){ if(value<0) throw new IllegalStateException(); } }",
+        "class C { C(int va$0lue){ while(true){ if(value<0) break; value--; } } }",
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "field_from_parameter").unwrap_or_else(|| panic!("{source}"));
+        assert!(text.contains("private final "), "{text}");
+    }
+}
+
+#[test]
 fn assist_extract_variable() {
     let source = "class Main {\n    int f(int a, int b) {\n        return a * b + 1;\n    }\n}\n";
     let fx = fixture(source);

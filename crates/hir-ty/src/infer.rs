@@ -14,6 +14,7 @@ mod expr;
 mod pattern_scope;
 
 pub(crate) use expr::hierarchy_resolved;
+pub use pattern_scope::can_complete_normally;
 
 use std::sync::Arc;
 
