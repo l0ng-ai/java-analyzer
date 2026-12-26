@@ -1346,6 +1346,11 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// An operand whose type settles whether an operator takes it: no array unboxes or is a string.
+    pub(crate) fn is_known_operand(&self, ty: &Ty) -> bool {
+        self.is_simple_ty(ty) || matches!(ty, Ty::Array(_)) && !ty.contains_unknown()
+    }
+
     /// 赋值检查里能下结论的类型：在 [`Self::is_simple_ty`] 的基础上，元素也满足的类型数组
     /// 也算（`int[]`、`String[]`）。数组的赋值规则是确定的（JLS §5.2），只有元素类型也确定
     /// 时才拿它下结论。
@@ -1378,7 +1383,7 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::AssignExpr(_)
         );
         if definite
-            && self.is_simple_ty(&ty)
+            && self.is_known_operand(&ty)
             && ty.unboxed(self.db) != Some(hir_def::PrimitiveType::Boolean)
         {
             self.diagnostic(
@@ -2198,19 +2203,17 @@ impl<'a> InferCtx<'a> {
             return None;
         }
         let throwable = hir_def::lookup_class(self.db, self.platform, "java/lang/Throwable")?;
-        let wrong = match ty {
-            Ty::Primitive(_) => true,
-            Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
-                !is_assignable(
-                    self.db,
-                    self.platform,
-                    &Ty::class(class),
-                    &Ty::class(throwable),
-                )
-            }),
-            _ => false,
-        };
+        let wrong = ty.is_primitive() || self.certainly_not_subclass(ty, throwable);
         wrong.then_some(throwable)
+    }
+
+    /// 类型确定不是 `class` 的子类型（`class` 不是 `Object` / `Cloneable` / `Serializable`，数组
+    /// 一定不是）。未知类型、类型变量以及层次结构没解析全的类不下结论。
+    fn certainly_not_subclass(&self, ty: &Ty, class: hir_def::ClassId) -> bool {
+        matches!(ty, Ty::Array(_)) && !ty.contains_unknown()
+            || self.reliable_class(ty).is_some_and(|sub| {
+                !is_assignable(self.db, self.platform, &Ty::class(sub), &Ty::class(class))
+            })
     }
 
     /// `catch` 形参的类型确定不是 `Throwable` 的子类型时报错（`catch (String s)`）。
@@ -2257,14 +2260,7 @@ impl<'a> InferCtx<'a> {
             // `for (int i : null)`：null 既不是数组也不是 Iterable
             Ty::Null => true,
             Ty::Primitive(_) => true,
-            Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
-                !is_assignable(
-                    self.db,
-                    self.platform,
-                    &Ty::class(class),
-                    &Ty::class(iterable),
-                )
-            }),
+            Ty::Class(..) => self.certainly_not_subclass(ty, iterable),
             _ => false,
         };
         if wrong {
@@ -2293,7 +2289,7 @@ impl<'a> InferCtx<'a> {
     }
 
     /// `try` 的资源确定不是 `AutoCloseable`（JLS §14.20.3，`try (String s = "x")`）：
-    /// 只有类型完全已知、继承链可靠的类才下结论。未知类型、类型变量、数组、基本类型
+    /// 只有数组和类型完全已知、继承链可靠的类才下结论。未知类型、类型变量、基本类型
     /// 以及层次结构没解析全的类一律放过，宁可漏报也不误报。
     fn check_closeable(&mut self, range: TextRange, ty: &Ty) {
         if self.suppress_unresolved {
@@ -2304,15 +2300,7 @@ impl<'a> InferCtx<'a> {
         else {
             return;
         };
-        let Some(class) = self.reliable_class(ty) else {
-            return;
-        };
-        if !is_assignable(
-            self.db,
-            self.platform,
-            &Ty::class(class),
-            &Ty::class(auto_closeable),
-        ) {
+        if self.certainly_not_subclass(ty, auto_closeable) {
             self.diagnostic(
                 range,
                 InferDiagnosticKind::TypeMismatch {

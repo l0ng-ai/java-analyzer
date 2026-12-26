@@ -5648,7 +5648,7 @@ class Main {
     }
 
     /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；未知类型、
-    /// 类型变量、数组、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
+    /// 类型变量、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
     #[test]
     fn try_resource_accepts_closeable_and_uncertain_types() {
         let diags = check(
@@ -5676,8 +5676,6 @@ class Main {
     void uncertain() {
         try (Missing m = null) { }
         try (var v = missing()) { }
-        String[] arr = {};
-        try (arr) { }
         try (int i = 1) { }
     }
 }

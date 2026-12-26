@@ -2796,7 +2796,7 @@ fn case_label_type(
 }
 
 /// 常量标签的类型能否转换成 switch 选择器的类型（JLS 14.11），和 javac 的检查一致。
-/// `None` 表示拿不准（类型参数、数组、选择器类型未知等），不报。
+/// `None` 表示拿不准（类型参数、选择器类型未知等），不报。
 fn case_label_compatible(
     db: &dyn Db,
     platform: hir::Platform,
@@ -2840,6 +2840,7 @@ fn case_label_compatible(
                 Ty::Class(..) | Ty::Array(_) => Some(false),
                 _ => None,
             },
+            Ty::Array(_) if constant.is_primitive() || is_string(db, constant) => Some(false),
             _ => None,
         },
     }

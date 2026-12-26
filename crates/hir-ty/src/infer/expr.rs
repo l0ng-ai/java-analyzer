@@ -2072,7 +2072,7 @@ impl InferCtx<'_> {
                 });
                 if let Some(op) = op {
                     let numeric = operand.unboxed(self.db).is_some_and(|p| p.is_numeric());
-                    if !numeric && self.is_simple_ty(&operand) {
+                    if !numeric && self.is_known_operand(&operand) {
                         self.diagnostic(
                             it.syntax().text_range(),
                             InferDiagnosticKind::BadOperand {
@@ -2197,7 +2197,7 @@ impl InferCtx<'_> {
                 SyntaxKind::TILDE => self.is_integral(&operand),
                 _ => operand.unboxed(self.db).is_some_and(|p| p.is_numeric()),
             };
-            if !ok && self.is_simple_ty(&operand) {
+            if !ok && self.is_known_operand(&operand) {
                 self.diagnostic(
                     it.syntax().text_range(),
                     InferDiagnosticKind::BadOperand {
@@ -7130,8 +7130,7 @@ impl InferCtx<'_> {
         // `<null>` 不是"简单类型"，但 `null + null`、`1 <= null` 之类同样能确定地判错，
         // 而 `null + "a"`、`null == null` 由 `binary_operands_ok` 照常放过
         // `==` / `!=` 两边都是引用类型、至少有一个是数组：数组不是"简单类型"，单独按
-        // 引用类型的可比较性（JLS 15.21.3）判断。含基本类型的一侧仍走上面的 primitive_ref，
-        // 数组和基本类型的比较保持原来的行为（不在这里下结论）。
+        // 引用类型的可比较性（JLS 15.21.3）判断。
         let array_ref_eq = matches!(op.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
             && (matches!(lhs, Ty::Array(_)) || matches!(rhs, Ty::Array(_)))
             && !lhs.is_primitive()
@@ -7142,8 +7141,8 @@ impl InferCtx<'_> {
         } else if array_ref_eq {
             self.eq_array_operand_is_certain(lhs) && self.eq_array_operand_is_certain(rhs)
         } else {
-            (self.is_simple_ty(lhs) || matches!(lhs, Ty::Null))
-                && (self.is_simple_ty(rhs) || matches!(rhs, Ty::Null))
+            (self.is_known_operand(lhs) || matches!(lhs, Ty::Null))
+                && (self.is_known_operand(rhs) || matches!(rhs, Ty::Null))
         };
         let ok = if has_void || primitive_vs_null {
             false
@@ -7229,6 +7228,7 @@ impl InferCtx<'_> {
                             None => class_header(db, *class).is_none(),
                         }
                     }
+                    (Ty::Primitive(_), Ty::Array(..)) | (Ty::Array(..), Ty::Primitive(_)) => false,
                     // 数组参与的引用类型比较（`Integer == int[]`）：按 JLS 15.21.3 的可转换性判断
                     (Ty::Array(..), _) | (_, Ty::Array(..)) => self.eq_ref_comparable(lhs, rhs),
                     _ if is_concrete_class(lhs) && is_concrete_class(rhs) => {
@@ -7272,7 +7272,7 @@ impl InferCtx<'_> {
         }
         match (x, y) {
             (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
-            (Ty::Array(a), Ty::Array(b)) => self.eq_array_components_comparable(a, b),
+            (Ty::Array(..), _) | (_, Ty::Array(..)) => self.eq_ref_comparable(x, y),
             _ => true,
         }
     }
@@ -7288,7 +7288,7 @@ impl InferCtx<'_> {
         rhs: &Ty,
     ) {
         use SyntaxKind::*;
-        if !self.is_simple_ty(lhs) || !self.is_simple_ty(rhs) {
+        if !self.is_known_operand(lhs) || !self.is_known_operand(rhs) {
             return;
         }
         let binary = match op.kind() {
@@ -10120,7 +10120,7 @@ impl InferCtx<'_> {
             )
         );
         if !integral
-            && (self.is_simple_ty(ty) || matches!(ty, Ty::Null))
+            && (self.is_known_operand(ty) || matches!(ty, Ty::Null))
             && !ty.contains_unknown()
             && self.has_target_free_type(index)
         {
