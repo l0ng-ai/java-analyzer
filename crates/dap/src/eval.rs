@@ -387,27 +387,38 @@ pub fn binary(op: SyntaxKind, lhs: Value, rhs: Value) -> Result<Value, String> {
                 _ => return Err(bad()),
             })
         }
-        Numeric::Float | Numeric::Double => {
-            let (a, b) = (as_f64(&lhs).unwrap_or(0.0), as_f64(&rhs).unwrap_or(0.0));
-            let float = kind == Numeric::Float;
-            let (a, b) = if float {
-                (f64::from(a as f32), f64::from(b as f32))
-            } else {
-                (a, b)
+        Numeric::Float => {
+            // Java promotes integral operands directly to float before the
+            // operation. Passing a long through double can round twice at a
+            // float midpoint and change arithmetic and comparisons.
+            let to_float = |value: &Value| match value {
+                Value::Float(value) => *value,
+                _ => as_i64(value).unwrap_or(0) as f32,
             };
-            let wrap = |v: f64| {
-                if float {
-                    Value::Float(v as f32)
-                } else {
-                    Value::Double(v)
-                }
-            };
+            let (a, b) = (to_float(&lhs), to_float(&rhs));
             Ok(match op {
-                PLUS => wrap(a + b),
-                MINUS => wrap(a - b),
-                STAR => wrap(a * b),
-                SLASH => wrap(a / b),
-                PERCENT => wrap(a % b),
+                PLUS => Value::Float(a + b),
+                MINUS => Value::Float(a - b),
+                STAR => Value::Float(a * b),
+                SLASH => Value::Float(a / b),
+                PERCENT => Value::Float(a % b),
+                LT => Value::Boolean(a < b),
+                GT => Value::Boolean(a > b),
+                LT_EQ => Value::Boolean(a <= b),
+                GT_EQ => Value::Boolean(a >= b),
+                EQ_EQ => Value::Boolean(a == b),
+                NEQ => Value::Boolean(a != b),
+                _ => return Err(bad()),
+            })
+        }
+        Numeric::Double => {
+            let (a, b) = (as_f64(&lhs).unwrap_or(0.0), as_f64(&rhs).unwrap_or(0.0));
+            Ok(match op {
+                PLUS => Value::Double(a + b),
+                MINUS => Value::Double(a - b),
+                STAR => Value::Double(a * b),
+                SLASH => Value::Double(a / b),
+                PERCENT => Value::Double(a % b),
                 LT => Value::Boolean(a < b),
                 GT => Value::Boolean(a > b),
                 LT_EQ => Value::Boolean(a <= b),
