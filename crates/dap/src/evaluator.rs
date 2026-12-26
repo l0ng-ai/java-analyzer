@@ -345,8 +345,13 @@ impl Session {
                 } else {
                     &other
                 };
+                let promotion = eval::conditional_literal_promotion(&then, &other).or_else(|| {
+                    let a = self.conditional_numeric_tag(cx, &then)?;
+                    let b = self.conditional_numeric_tag(cx, &other)?;
+                    (a != b).then(|| if eval::widens_to(a, b) { b } else { a })
+                });
                 let value = self.eval(cx, chosen)?;
-                match (eval::conditional_literal_promotion(&then, &other), value) {
+                match (promotion, value) {
                     (Some(tag), Val::Jdwp(value, _)) => Ok(Val::Jdwp(
                         eval::convert_primitive(value, tag).map_err(anyhow::Error::msg)?,
                         None,
@@ -405,6 +410,53 @@ impl Session {
             Some((class, signature)) => Ok(Val::Type { class, signature }),
             None => Ok(Val::Package(name.to_owned())),
         }
+    }
+
+    /// For a conditional expression, obtain a definite primitive static
+    /// type without evaluating the branch. Restrict this to int/long/float/
+    /// double; narrow integral and boxed types have additional JLS rules.
+    /// Locals use their debug metadata; unknowns and fragment-local shadowing
+    /// stay conservative. No method or field value is read here.
+    fn conditional_numeric_tag(&self, cx: &Cx, expr: &ast::Expr) -> Option<u8> {
+        let tag = match expr {
+            ast::Expr::Literal(literal) => match literal.token()?.kind() {
+                SyntaxKind::INT_LITERAL => b'I',
+                SyntaxKind::LONG_LITERAL => b'J',
+                SyntaxKind::FLOAT_LITERAL => b'F',
+                SyntaxKind::DOUBLE_LITERAL => b'D',
+                _ => return None,
+            },
+            ast::Expr::ParenExpr(paren) => self.conditional_numeric_tag(cx, &paren.expr()?)?,
+            ast::Expr::UnaryExpr(unary)
+                if matches!(
+                    unary.op_token()?.kind(),
+                    SyntaxKind::PLUS | SyntaxKind::MINUS
+                ) =>
+            {
+                self.conditional_numeric_tag(cx, &unary.operand()?)?
+            }
+            ast::Expr::CastExpr(cast) => match cast.ty()?.syntax().text().to_string().as_str() {
+                "int" => b'I',
+                "long" => b'J',
+                "float" => b'F',
+                "double" => b'D',
+                _ => return None,
+            },
+            ast::Expr::NameExpr(name) if cx.fragment.is_none() => {
+                let name = name.name_ref()?.text();
+                let locals = self.visible_locals(&cx.vm, &cx.frame).ok().flatten()?;
+                let local = locals
+                    .iter()
+                    .rev()
+                    .find(|local| local.name == name.as_str())?;
+                let [tag] = local.signature.as_bytes() else {
+                    return None;
+                };
+                *tag
+            }
+            _ => return None,
+        };
+        matches!(tag, b'I' | b'J' | b'F' | b'D').then_some(tag)
     }
 
     /// 名字指的局部变量或字段。
