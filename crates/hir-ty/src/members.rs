@@ -6,7 +6,7 @@ use std::sync::Arc;
 use base_db::Db;
 use hir_def::{
     class_data, class_header, constructor_indices, field_named, methods_named, ClassId, ClassKind,
-    FieldId, GenericOwner, MethodId, Modifiers, Name, TypeParamId,
+    FieldId, GenericOwner, MethodId, Modifiers, Name, TypeParamId, Visibility,
 };
 
 use rustc_hash::FxHashSet;
@@ -727,7 +727,21 @@ pub fn all_methods_matching(
     res
 }
 
-const OBJECT_METHODS: &[(&str, usize)] = &[("equals", 1), ("hashCode", 0), ("toString", 0)];
+/// `Object` 的公有方法。`equals` 的重载（`equals(String)`）不是；形参解析不出来时算是。
+pub fn is_object_method(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    name: &str,
+    params: &[Ty],
+) -> bool {
+    match (name, params) {
+        ("hashCode" | "toString", []) => true,
+        ("equals", [param]) => {
+            param.contains_unknown() || param.erasure(db, platform) == Ty::object(db, platform)
+        }
+        _ => false,
+    }
+}
 
 /// 函数式接口的那个唯一的抽象方法（JLS §9.8）。
 pub fn functional_method(
@@ -866,16 +880,12 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
     let data = class_data(db, class)?;
     // 只看接口的声明：父类型里的 JDK 名字在声明它的平台里解析
     let platform = hir_def::Platform::of_class(db, class);
-    if data.kind != ClassKind::Interface {
+    if data.kind != ClassKind::Interface || data.flags.contains(Modifiers::SEALED) {
         return None;
     }
 
-    let mut found: Option<MethodId> = None;
     // 方法签名（名字 + 代换到 `class` 处的形参类型）
-    let mut found_key: Option<(Name, Vec<Ty>)> = None;
-    // 被 default 方法实现掉的抽象方法：只有签名相同（JLS §8.4.2）才算实现，
-    // 同名的重载不算（`default boolean m(Integer)` 不实现 `boolean m(String)`）
-    let mut implemented: Vec<(Name, Vec<Ty>)> = Vec::new();
+    let mut methods: Vec<InterfaceMethod> = Vec::new();
 
     // 各接口在 `class` 处的类型实参，用来把继承来的签名代换到同一个视角下
     let super_tys = all_super_tys(db, platform, &Ty::class(class));
@@ -907,36 +917,193 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
                 class: sup_class,
                 idx: idx as u32,
             };
-            let params = canonical_params(
-                &method_sig(db, id)
-                    .params
+            let params: Vec<Ty> = method_sig(db, id)
+                .params
+                .iter()
+                .map(|param| param.subst(&subst))
+                .collect();
+            let sig = method_sig(db, id);
+            let owner = GenericOwner::Method(id);
+            // 另一个方法里序号相同的类型参数对应 `own` 里的
+            let own = (0..sig.n_type_params)
+                .map(|idx| TypeParamId { owner, idx })
+                .collect();
+            let bounds: Vec<Vec<Ty>> = (0..sig.n_type_params)
+                .map(|idx| type_param_bounds(db, TypeParamId { owner, idx }))
+                .map(|bounds| bounds.iter().map(|bound| bound.subst(&subst)).collect())
+                .collect();
+            let ret = sig.ret.subst(&subst);
+            let erased = own_params_erased(db, platform, owner, &bounds);
+            let erase = |ty: &Ty| ty.subst(&erased).erasure(db, platform);
+            let (erased_params, erased_ret) = (params.iter().map(erase).collect(), erase(&ret));
+            let key = MethodKey {
+                name: method.name.clone(),
+                params: canonical_params(&params, id, class),
+                bounds: bounds
                     .iter()
-                    .map(|param| param.subst(&subst))
-                    .collect::<Vec<_>>(),
-                id,
-                class,
-            );
-            let key = (method.name.clone(), params);
-            if !method.flags.is_abstract() {
-                implemented.push(key);
-                continue;
-            }
-            if OBJECT_METHODS.contains(&(method.name.as_str(), method.params.len()))
-                || implemented.contains(&key)
-            {
-                continue;
-            }
-            match &found_key {
-                Some(existing) if *existing == key => {}
-                Some(_) => return None,
-                None => {
-                    found_key = Some(key);
-                    found = Some(id);
-                }
+                    .map(|bounds| {
+                        let mut bounds = canonical_params(bounds, id, class);
+                        // 不写上界和写 `extends Object` 一样
+                        if bounds == [Ty::object(db, platform)] {
+                            bounds.clear();
+                        }
+                        bounds
+                    })
+                    .collect(),
+            };
+            let is_abstract = method.flags.is_abstract();
+            // 前面的接口实现了它；它在那个接口的子接口里重新声明为抽象时不算
+            let implemented = |m: &InterfaceMethod| {
+                !m.is_abstract
+                    && m.key == key
+                    && !hir_def::is_subclass_of(db, sup_class, m.id.class)
+            };
+            let unimplemented = is_abstract
+                && !is_object_method(db, platform, &method.name, &params)
+                && !methods.iter().any(implemented);
+            if method.flags.visibility() != Visibility::Private {
+                methods.push(InterfaceMethod {
+                    id,
+                    key,
+                    erased_params,
+                    ret,
+                    own,
+                    erased_ret,
+                    is_abstract,
+                    unimplemented,
+                });
             }
         }
     }
-    found
+
+    // 父接口的顺序不影响覆写：子接口的声明排在后面时也算
+    let overridden = |m: &InterfaceMethod| {
+        methods.iter().any(|n| {
+            n.id.class != m.id.class
+                && (!n.is_abstract && n.key == m.key || is_raw_form(db, n, m))
+                && hir_def::is_subclass_of(db, n.id.class, m.id.class)
+        })
+    };
+    let left: Vec<&InterfaceMethod> = methods
+        .iter()
+        .filter(|m| m.unimplemented && !overridden(m))
+        .collect();
+    // 几个声明合成一个函数类型：其中一个的签名是其余各个的子签名，返回类型也能代替它们的（JLS §9.8）
+    let represents = |n: &InterfaceMethod| {
+        left.iter().all(|m| {
+            (n.key == m.key || is_raw_form(db, n, m) && method_sig(db, m.id).throws.is_empty())
+                && return_fits(db, platform, n, m)
+        })
+    };
+    left.iter().find(|n| represents(n)).map(|n| n.id)
+}
+
+/// 方法自己的各个类型参数 → 它在这里的擦除。`bounds` 是代换过接口类型实参的上界。
+fn own_params_erased(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    owner: GenericOwner,
+    bounds: &[Vec<Ty>],
+) -> Subst {
+    let object = Ty::object(db, platform);
+    let first = |idx: usize| bounds[idx].first().unwrap_or(&object);
+    let mut erased = Subst::empty();
+    for idx in 0..bounds.len() {
+        let mut bound = first(idx);
+        // `<T extends U, U extends Number>`
+        for _ in 0..bounds.len() {
+            match bound {
+                Ty::TypeParam(param) if param.owner == owner => bound = first(param.idx as usize),
+                _ => break,
+            }
+        }
+        let param = TypeParamId {
+            owner,
+            idx: idx as u32,
+        };
+        erased.insert(param, bound.erasure(db, platform));
+    }
+    erased
+}
+
+/// 相等就是签名相同（JLS §8.4.2）。
+struct MethodKey {
+    name: Name,
+    params: Vec<Ty>,
+    /// 方法的各个类型参数的上界
+    bounds: Vec<Vec<Ty>>,
+}
+
+impl PartialEq for MethodKey {
+    fn eq(&self, other: &Self) -> bool {
+        // 上界的先后不影响签名是否相同
+        let same_bounds = |a: &Vec<Ty>, b: &Vec<Ty>| {
+            a.len() == b.len() && a.iter().all(|bound| b.contains(bound))
+        };
+        self.name == other.name
+            && self.params == other.params
+            && self.bounds.len() == other.bounds.len()
+            && (self.bounds.iter().zip(&other.bounds)).all(|(a, b)| same_bounds(a, b))
+    }
+}
+
+struct InterfaceMethod {
+    id: MethodId,
+    key: MethodKey,
+    erased_params: Vec<Ty>,
+    ret: Ty,
+    erased_ret: Ty,
+    /// 方法自己的类型参数
+    own: Vec<TypeParamId>,
+    is_abstract: bool,
+    /// 抽象方法，而且前面的接口没有实现它
+    unimplemented: bool,
+}
+
+/// `n` 的返回类型可以代替 `m` 的（JLS §8.4.5）。说不准时返回 `true`。
+fn return_fits(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    n: &InterfaceMethod,
+    m: &InterfaceMethod,
+) -> bool {
+    // 签名相同时，按 `n` 的类型参数看 `m` 的返回类型
+    let mut renamed = Subst::empty();
+    if n.key == m.key {
+        for (from, to) in m.own.iter().zip(&n.own) {
+            renamed.insert(*from, Ty::TypeParam(*to));
+        }
+    }
+    let (ret, other) = (&n.ret, &m.ret.subst(&renamed));
+    if ret == other || ret.contains_unknown() || other.contains_unknown() {
+        return true;
+    }
+    let is_value = |ty: &Ty| ty.is_primitive() || *ty == Ty::Void;
+    !is_value(ret)
+        && !is_value(other)
+        && (*ret == m.erased_ret
+            || match other {
+                // 具体类型代替不了类型变量
+                Ty::TypeParam(_) => {
+                    matches!(ret, Ty::TypeParam(_))
+                        && crate::subtype::is_subtype(db, platform, ret, other)
+                }
+                _ if matches!(ret, Ty::TypeParam(param) if n.own.contains(param)) => {
+                    crate::is_assignable(db, platform, &n.erased_ret, other)
+                }
+                _ => crate::is_assignable(db, platform, ret, other),
+            })
+}
+
+/// `n` 的形参写出来就是 `m` 的形参擦除后的样子，它的签名是 `m` 的子签名（JLS §8.4.2）。
+/// 说不准时返回 `false`。
+fn is_raw_form(db: &dyn Db, n: &InterfaceMethod, m: &InterfaceMethod) -> bool {
+    let declared = method_sig(db, n.id);
+    n.key.name == m.key.name
+        && n.key != m.key
+        && declared.n_type_params == 0
+        && declared.params == m.erased_params
+        && !m.erased_params.iter().any(Ty::contains_unknown)
 }
 
 /// 成员是否可以从 `from_class`（及其所在的包）访问。`from_class` 为 `None` 时只看得见 public。

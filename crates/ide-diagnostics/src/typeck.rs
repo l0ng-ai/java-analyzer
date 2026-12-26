@@ -3267,14 +3267,6 @@ fn return_values(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// `Object` 的公有方法：接口里重新声明它们不算抽象方法。
-fn is_object_method(name: &str, arity: usize) -> bool {
-    matches!(
-        (name, arity),
-        ("equals", 1) | ("hashCode", 0) | ("toString", 0)
-    )
-}
-
 /// 枚举声明里有带类体的常量。
 fn enum_has_constant_bodies(decl: &SyntaxNode) -> bool {
     decl.kind() == SyntaxKind::ENUM_DECL
@@ -3679,8 +3671,6 @@ fn override_annotation_range(
 /// `default` / `static` 方法不算，继承来的抽象方法算，被 `default` 方法实现掉的不算。
 ///
 /// 注解必须真的是 `java.lang.FunctionalInterface`（不是同名自定义注解），继承关系要可靠。
-/// 判断用 [`hir::functional_method`]（唯一抽象方法的粗略判断）加上
-/// [`abstract_erasure_groups`]（同名重载的补充）。
 fn functional_interface_annotation(
     db: &dyn Db,
     sema: &Semantics<'_>,
@@ -3715,9 +3705,7 @@ fn functional_interface_annotation(
         {
             continue;
         }
-        let functional = hir::functional_method(db, platform, &Ty::class(class)).is_some()
-            && abstract_erasure_groups(db, platform, class).is_none_or(|groups| groups == 1);
-        if functional {
+        if hir::functional_method(db, platform, &Ty::class(class)).is_some() {
             continue;
         }
         out.push(error(
@@ -3729,73 +3717,6 @@ fn functional_interface_annotation(
             ),
         ));
     }
-}
-
-/// 接口（含继承来的）抽象方法按擦除后的签名分组后的组数：`None` 表示签名里有解析不出来的
-/// 部分，不下结论。被 `default` 方法覆写掉的抽象方法不算，`Object` 的公有方法、
-/// `static` 方法也不算。擦除不同的两个抽象方法一定不是同一个方法，这时可以确定不是函数式接口；
-/// 擦除相同的（`<T> f(List<T>)` 和 `f(List<String>)`）保守地算作一组。
-fn abstract_erasure_groups(db: &dyn Db, platform: hir::Platform, class: ClassId) -> Option<usize> {
-    let ty = hir::this_ty(db, class);
-    let mut abstracts: Vec<(MethodId, Name, Vec<Ty>)> = Vec::new();
-    let mut defaults: Vec<MethodId> = Vec::new();
-    for super_ty in all_super_tys(db, platform, &ty) {
-        let Ty::Class(owner, args) = &super_ty else {
-            continue;
-        };
-        let data = class_data(db, *owner)?;
-        if !data.is_interface() {
-            continue;
-        }
-        let subst = Subst::for_class(db, platform, *owner, args);
-        for (idx, method) in data.methods.iter().enumerate() {
-            let id = MethodId {
-                class: *owner,
-                idx: idx as u32,
-            };
-            if method.is_constructor || method.flags.is_static() {
-                continue;
-            }
-            let params: Vec<Ty> = method_sig(db, id)
-                .params
-                .iter()
-                .map(|p| p.subst(&subst))
-                .collect();
-            if is_object_method(&method.name, params.len()) {
-                continue;
-            }
-            if method.flags.is_abstract() {
-                abstracts.push((id, method.name.clone(), params));
-            } else if method.flags.visibility() != Visibility::Private {
-                // 私有的接口方法不覆写任何方法
-                defaults.push(id);
-            }
-        }
-    }
-    abstracts.retain(|(id, _, _)| {
-        !defaults.iter().any(|default| {
-            overridden_methods(db, *default)
-                .methods
-                .iter()
-                .any(|overridden| overridden.method == *id)
-        })
-    });
-    let mut keys: Vec<(Name, String)> = Vec::new();
-    for (_, name, params) in &abstracts {
-        let mut erased = Vec::with_capacity(params.len());
-        for param in params {
-            let ty = param.erasure(db, platform);
-            if ty.contains_unknown() {
-                return None;
-            }
-            erased.push(erased_key(db, &ty));
-        }
-        let key = (name.clone(), erased.join(","));
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
-    }
-    Some(keys.len())
 }
 
 /// `new T<>()`：类型实参列表是空的。
@@ -3970,7 +3891,7 @@ fn missing_implementation_in_anonymous(
         .iter()
         .filter(|m| m.is_abstract())
         .filter(|m| {
-            !is_object_method(&m.name, m.keys.len())
+            !hir::is_object_method(db, platform, &m.name, &m.params)
                 && is_accessible(db, m.flags, m.owner, Some(context))
                 && !methods
                     .iter()
@@ -4391,7 +4312,7 @@ fn unimplemented_abstract_methods(
         // 私有方法不被继承，也不要求子类实现（javac 只在方法上报修饰符错误）
         .filter(|m| m.flags.visibility() != Visibility::Private)
         .filter(|m| {
-            !is_object_method(&m.name, m.keys.len())
+            !hir::is_object_method(db, platform, &m.name, &m.params)
                 && is_accessible(db, m.flags, m.owner, Some(class))
                 // 接口的默认方法不算实现了另一个接口的抽象方法（JLS §8.4.8.4）：
                 // 真正覆写了它的话，抽象方法已经在上面被过滤掉了
@@ -4606,7 +4527,9 @@ fn default_method_conflicts(
     let mut uncertain_own: FxHashSet<(String, usize)> = FxHashSet::default();
     let mut groups: Vec<Vec<&InheritedMethod>> = Vec::new();
     'methods: for method in methods {
-        if !seen.insert(method.id) || is_object_method(&method.name, method.keys.len()) {
+        if !seen.insert(method.id)
+            || hir::is_object_method(db, platform, &method.name, &method.params)
+        {
             continue;
         }
         let uncertain = method.keys.iter().any(Option::is_none)

@@ -26,8 +26,8 @@ pub use crate::{
     members::{
         all_fields, all_fields_matching, all_methods, all_methods_matching, constructors,
         functional_method, inherited_field, is_accessible, is_accessible_via,
-        is_constructor_accessible, lookup_field, lookup_methods, FieldCandidate, InheritedField,
-        MethodCandidate,
+        is_constructor_accessible, is_object_method, lookup_field, lookup_methods, FieldCandidate,
+        InheritedField, MethodCandidate,
     },
     method_resolution::{resolve_call, Arg, Call, Inference},
     subtype::{
