@@ -17913,6 +17913,64 @@ class Main {
     /// converted to boolean）：int、String 守卫报 type-mismatch；boolean 守卫、比较、
     /// 短路运算和 Boolean 包装类（自动拆箱）都不报。
     #[test]
+    fn constant_true_switch_guards_cover_and_dominate() {
+        let good = check(
+            r#"
+class C {
+    static final boolean YES = 1 + 1 == 2;
+    static final Boolean BOXED = true;
+    C self() { return this; }
+    static C make() { return new C(); }
+    static final boolean FROM_CALL = make().YES;
+    int a(Object x) { return switch (x) { case Object o when true -> 1; }; }
+    int b(Object x) { return switch (x) { case Object o when !false -> 1; }; }
+    int c(Object x) { return switch (x) { case Object o when YES -> 1; }; }
+    int d(Object x, boolean flag) { return switch(x) { case String s when true || flag -> 1; case String s -> 2; default -> 3; }; }
+    int e(Object x, C other) { return switch(x) { case String s when other.YES -> 1; case String s -> 2; default -> 3; }; }
+    int f(Object x) { return switch(x) { case String s when self().YES -> 1; case String s -> 2; default -> 3; }; }
+    int g(Object x) { return switch(x) { case String s when BOXED -> 1; case String s -> 2; default -> 3; }; }
+    int h(Object x) { return switch(x) { case String s when FROM_CALL -> 1; case String s -> 2; default -> 3; }; }
+    int i(Object x) { return switch(x) { case Object o when C.YES -> 1; }; }
+}
+"#,
+        );
+        assert!(
+            !good.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::NonExhaustiveSwitch
+                    | DiagnosticCode::DominatedCase
+                    | DiagnosticCode::InvalidCaseLabel
+            )),
+            "{good:?}"
+        );
+        let bad = check(
+            r#"
+class C {
+    static final boolean YES = 1 + 1 == 2;
+    int a(Object x) { return switch (x) { case String s when true -> 1; case String s -> 2; default -> 3; }; }
+    int b(Object x) { return switch (x) { case Object o when true -> 1; default -> 3; }; }
+    int c(Object x) { return switch (x) { case String s when YES -> 1; case String s -> 2; default -> 3; }; }
+    int d(Object x) { return switch (x) { case String s when 1 == 2 -> 1; default -> 2; }; }
+}
+"#,
+        );
+        assert_eq!(
+            bad.iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+                .count(),
+            3,
+            "{bad:?}"
+        );
+        assert_eq!(
+            bad.iter()
+                .filter(|(code, _)| *code == DiagnosticCode::InvalidCaseLabel)
+                .count(),
+            1,
+            "{bad:?}"
+        );
+    }
+
+    #[test]
     fn non_boolean_guard() {
         let diags = check(
             r#"
