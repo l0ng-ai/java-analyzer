@@ -16,7 +16,9 @@ use syntax::{
 pub enum DocTarget {
     /// 类型路径的前若干段（`java.util.Map.Entry` 里的 `Map` 是 `["java", "util", "Map"]`）
     Type(Vec<String>),
-    /// `Type#name` / `#name(params)`
+    /// `Type#name` / `#name(params)`. Plain parameter lists retain
+    /// normalized simple names; generic lists retain their written types so
+    /// overload selection can resolve erased type identities exactly.
     Member {
         ty: Vec<String>,
         name: String,
@@ -179,6 +181,123 @@ fn path_segments(text: &str, start: usize, end: usize) -> Vec<(usize, usize, Vec
     res
 }
 
+/// Split only at parameter separators, not commas within type arguments.
+fn parameter_parts(text: &str) -> Option<Vec<(usize, &str)>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '<' => depth = depth.checked_add(1)?,
+            '>' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                parts.push((start, &text[start..i]));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    parts.push((start, &text[start..]));
+    Some(parts)
+}
+
+// Use the Java type parser for parameterized spellings rather than erasing
+// angle brackets with string splits. The synthetic name supports signatures
+// with no written parameter name, while the second parse supports those with
+// one. This only runs for generic parameters. Syntax offsets inside the
+// parameter are relative to this fixed prefix.
+const GENERIC_PARAM_PREFIX: &str = "class DocParam { void m(";
+
+fn generic_doc_param(parameter: &str) -> Option<ast::Param> {
+    if !parameter.chars().all(|c| {
+        is_ident_char(c)
+            || c.is_whitespace()
+            || matches!(c, '<' | '>' | ',' | '.' | '[' | ']' | '?')
+    }) {
+        return None;
+    }
+    for suffix in [" __doc_param", ""] {
+        let source = format!("{GENERIC_PARAM_PREFIX}{parameter}{suffix}) {{}} }}");
+        let parsed = ast::CompilationUnit::parse(&source);
+        if !parsed.errors().is_empty() {
+            continue;
+        }
+        let method = parsed
+            .syntax_node()
+            .descendants()
+            .find_map(ast::MethodDecl::cast)?;
+        let list = method.param_list()?;
+        let mut params = list.params();
+        let param = params.next()?;
+        if params.next().is_some() || param.ty().is_none() || param.name().is_none() {
+            continue;
+        }
+        // Empty type arguments and primitive type arguments are not Java
+        // parameterized types (primitive arrays remain legal arguments).
+        if param
+            .syntax()
+            .descendants()
+            .filter_map(ast::TypeArgList::cast)
+            .any(|list| {
+                list.args().next().is_none()
+                    || list.args().any(|arg| match arg {
+                        ast::Type::PrimitiveType(_) => true,
+                        ast::Type::WildcardType(wildcard) => {
+                            matches!(wildcard.bound(), Some(ast::Type::PrimitiveType(_)))
+                        }
+                        _ => false,
+                    })
+            })
+        {
+            continue;
+        }
+        return Some(param);
+    }
+    None
+}
+
+fn generic_param_segments(
+    param: &ast::Param,
+    start: usize,
+    out: &mut Vec<(usize, usize, DocTarget)>,
+) {
+    let Some(ty) = param.ty() else {
+        return;
+    };
+    let mut segments = Vec::new();
+    for class in ty.syntax().descendants().filter_map(ast::ClassType::cast) {
+        let Some(name) = class.name_ref() else {
+            continue;
+        };
+        let mut path = Vec::new();
+        let mut current = Some(class);
+        while let Some(segment) = current {
+            let Some(name) = segment.name_ref() else {
+                path.clear();
+                break;
+            };
+            path.push(name.text().to_string());
+            current = segment.qualifier();
+        }
+        if path.is_empty() {
+            continue;
+        }
+        path.reverse();
+        let range = name.syntax().text_range();
+        let offset = usize::from(range.start()) - GENERIC_PARAM_PREFIX.len();
+        segments.push((
+            start + offset,
+            usize::from(range.len()),
+            DocTarget::Type(path),
+        ));
+    }
+    segments.sort_by_key(|segment| segment.0);
+    out.extend(segments);
+}
+
 fn parse_reference(
     text: &str,
     start: usize,
@@ -217,7 +336,7 @@ fn parse_reference(
     if name.is_empty() || !name.chars().all(is_ident_char) {
         return;
     }
-    let params = (paren < reference.len()).then(|| {
+    let params = if paren < reference.len() {
         let inner_start = start + paren + 1;
         // 去掉结尾的 `)`。引用在换行处被截断时，结尾可能是一个多字节字符：它不是 `)`，
         // 不能从中间切开。
@@ -228,8 +347,21 @@ fn parse_reference(
         };
         let inner = &text[inner_start..inner_end];
         let mut params = Vec::new();
-        let mut offset = inner_start;
-        for part in inner.split(',') {
+        let Some(parts) = parameter_parts(inner) else {
+            return;
+        };
+        let generic_signature = inner.contains(['<', '>']);
+        for (offset, part) in parts {
+            let offset = inner_start + offset;
+            if part.contains(['<', '>']) {
+                let Some(param) = generic_doc_param(part) else {
+                    // An incomplete generic spelling cannot identify an overload.
+                    return;
+                };
+                generic_param_segments(&param, offset, out);
+                params.push(part.trim().to_owned());
+                continue;
+            }
             let leading = part.len() - part.trim_start().len();
             let word = part
                 .trim_start()
@@ -243,12 +375,17 @@ fn parse_reference(
                 for (s, len, path) in path_segments(text, ty_start, ty_start + ty.len()) {
                     out.push((s, len, DocTarget::Type(path)));
                 }
-                params.push(normalize_param(word));
+                params.push(if generic_signature {
+                    part.trim().to_owned()
+                } else {
+                    normalize_param(word)
+                });
             }
-            offset += part.len() + 1;
         }
-        params
-    });
+        Some(params)
+    } else {
+        None
+    };
     out.push((
         name_start,
         name.len(),
@@ -341,6 +478,18 @@ pub fn resolve_segment(
                     _ => return None,
                 }
             };
+            if let Some(params) = params
+                .as_ref()
+                .filter(|params| params.iter().any(|param| param.contains(['<', '>'])))
+            {
+                let resolved = params
+                    .iter()
+                    .map(|param| strict_doc_param(db, &scope, param))
+                    .collect::<Option<Vec<_>>>()?;
+                return classes.into_iter().find_map(|class| {
+                    find_exact_doc_member(db, platform, class, name, Some(&resolved))
+                });
+            }
             classes
                 .into_iter()
                 .find_map(|class| find_member(db, platform, class, name, params.as_deref()))
@@ -460,6 +609,11 @@ fn strict_doc_type(db: &dyn Db, scope: &hir::TypeScope, path: &str) -> Option<hi
 
 fn strict_doc_param(db: &dyn Db, scope: &hir::TypeScope, parameter: &str) -> Option<hir::Ty> {
     use hir::{PrimitiveType as P, Ty, TypeNs};
+    if parameter.contains(['<', '>']) {
+        let param = generic_doc_param(parameter)?;
+        let ty = hir::lower_type_ref(db, scope, &hir::lower_param_type(&param));
+        return (!ty.contains_unknown()).then_some(ty);
+    }
     let mut words = parameter.split_whitespace();
     let mut word = words.next()?;
     // Javadoc also permits a parameter name. Do not guess if the written
@@ -577,8 +731,9 @@ fn exact_doc_reference(
         let params = if rest.trim().is_empty() {
             Vec::new()
         } else {
-            rest.split(',')
-                .map(|param| strict_doc_param(db, &scope, param))
+            parameter_parts(rest)?
+                .into_iter()
+                .map(|(_, param)| strict_doc_param(db, &scope, param))
                 .collect::<Option<Vec<_>>>()?
         };
         (name, Some(params))
@@ -886,7 +1041,10 @@ mod tests {
             DocTarget::Member {
                 ty: vec![],
                 name: "take".into(),
-                params: Some(vec!["java.util.Map<java.lang.String, java.util.List<Thing>>[] items".into(), "int count".into()]),
+                params: Some(vec![
+                    "java.util.Map<java.lang.String, java.util.List<Thing>>[] items".into(),
+                    "int count".into()
+                ]),
             },
         );
         assert!(got.contains(&("Thing".into(), DocTarget::Type(vec!["Thing".into()]))));
