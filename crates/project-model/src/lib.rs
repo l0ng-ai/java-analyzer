@@ -2409,7 +2409,7 @@ mod tests {
             maven_use_cli: false,
             gradle_allow_run: false,
         };
-        let loaded = load_projects(&[dir.clone()], &options);
+        let loaded = load_projects(std::slice::from_ref(&dir), &options);
         assert!(loaded.messages.is_empty(), "{:?}", loaded.messages);
         let module = loaded
             .graph
