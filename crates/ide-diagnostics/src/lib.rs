@@ -546,7 +546,8 @@ pub(crate) fn file_bodies_syntax(db: &dyn Db, file: SourceFile) -> Vec<(BodyId, 
         .collect()
 }
 
-#[salsa::tracked]
+// 每个文件的体列表：按文件缓存，超过上限的旧文件按 LRU 淘汰，避免大工程所有文件的列表常驻。
+#[salsa::tracked(lru = 256)]
 fn bodies_tracked(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<BodyId>> {
     std::sync::Arc::new(compute_bodies_in_file(db, file))
 }
@@ -677,10 +678,10 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for body in &view.bodies {
         view.db.unwind_if_revision_cancelled();
         let result = body.result(view);
-        for diag in result.diagnostics() {
-            let (message, code) = match &diag.kind {
+        for (range, kind) in result.diagnostics() {
+            let (message, code) = match kind {
                 InferDiagnosticKind::UnresolvedName { name }
-                    if names_class_in_replaced_jar(view, name, diag.range) =>
+                    if names_class_in_replaced_jar(view, name, range) =>
                 {
                     continue
                 }
@@ -995,7 +996,7 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 ),
             };
             out.push(Diagnostic {
-                range: diag.range,
+                range,
                 message,
                 severity: Severity::Error,
                 code,
@@ -1044,8 +1045,9 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
-/// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。
-#[salsa::tracked]
+/// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。按文件 LRU 淘汰，避免
+/// 大工程所有文件的集合常驻。
+#[salsa::tracked(lru = 256)]
 fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let tree = hir::item_tree(db, file);
     let mut known: FxHashSet<String> = tree
@@ -1495,10 +1497,20 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     used
 }
 
-/// 暂停（`true`）或恢复 [`used_identifiers_in_file`] 的 LRU 上限（和它属性里的值一致），
+/// 暂停（`true`）或恢复本 crate 所有带 LRU 查询的上限（和各自属性里的值一致），
 /// 见 `ide::AnalysisHost::release_replaced_results`。
-pub fn suspend_used_identifiers_lru(db: &mut dyn Db, suspend: bool) {
-    used_identifiers_in_file::set_lru_capacity(db, if suspend { usize::MAX } else { 64 });
+pub fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    let cap_64 = if suspend { usize::MAX } else { 64 };
+    let cap_256 = if suspend { usize::MAX } else { 256 };
+    let cap_2048 = if suspend { usize::MAX } else { 2048 };
+    used_identifiers_in_file::set_lru_capacity(db, cap_64);
+    bodies_tracked::set_lru_capacity(db, cap_256);
+    known_type_names::set_lru_capacity(db, cap_256);
+    default_diagnostics::set_lru_capacity(db, cap_256);
+    body_basic::set_lru_capacity(db, cap_2048);
+    body_full::set_lru_capacity(db, cap_2048);
+    may_be_static::suspend_lru(db, suspend);
+    view::suspend_lru(db, suspend);
 }
 
 /// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
@@ -2016,7 +2028,7 @@ fn unused_locals(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
         }
-        for (local, used) in result.locals().iter().zip(used) {
+        for (id, (local, used)) in result.locals().iter().zip(used).enumerate() {
             // 形参、catch 参数、lambda 参数、模式变量没用到很常见，不提示；
             // `for (E e : xs) n++;` 这种只为计数的遍历也一样
             let reportable = local.kind == hir::LocalKind::Local;
@@ -2027,7 +2039,7 @@ fn unused_locals(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 continue;
             }
             out.push(Diagnostic {
-                range: local.decl_range,
+                range: result.local_decl_range(id as u32),
                 message: base_db::tr!(
                     "局部变量 `{}` 从未被使用",
                     "Local variable `{}` is never used",
@@ -2091,18 +2103,19 @@ fn unused_parameters(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
         }
-        for (local, used) in result.locals().iter().zip(used) {
+        for (id, (local, used)) in result.locals().iter().zip(used).enumerate() {
+            let decl_range = result.local_decl_range(id as u32);
             let intentionally_unused = local.name.starts_with('_')
                 || matches!(&*local.name, "ignored" | "ignore" | "unused");
             if used
                 || local.kind != hir::LocalKind::Param
-                || !params_range.contains_range(local.decl_range)
+                || !params_range.contains_range(decl_range)
                 || intentionally_unused
             {
                 continue;
             }
             out.push(Diagnostic {
-                range: local.decl_range,
+                range: decl_range,
                 message: base_db::tr!(
                     "形参 `{}` 从未被使用",
                     "Parameter `{}` is never used",
@@ -2326,8 +2339,8 @@ pub fn whole_file_diagnostics(
 }
 
 /// 默认配置下的诊断（缓存）。语言是缓存键的一部分：不同窗口的同一文件
-/// 不能互相复用已经按另一种界面语言缓存的文案。
-#[salsa::tracked]
+/// 不能互相复用已经按另一种界面语言缓存的文案。按文件 LRU 淘汰，避免全工程所有文件的诊断常驻。
+#[salsa::tracked(lru = 256)]
 fn default_diagnostics(
     db: &dyn Db,
     file: SourceFile,
@@ -2729,8 +2742,8 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 /// 的起点（见 [`hir::BodyTree`]）。
 ///
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
-/// 都不会让它重新执行。
-#[salsa::tracked]
+/// 都不会让它重新执行。按 LRU 淘汰，避免全工程所有体的检查结果常驻内存。
+#[salsa::tracked(lru = 2048)]
 fn body_basic(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -2740,8 +2753,8 @@ fn body_basic(
     with_lang(lang, || in_body_tree(db, body, basic_groups))
 }
 
-/// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
-#[salsa::tracked]
+/// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。同样按 LRU 淘汰。
+#[salsa::tracked(lru = 2048)]
 fn body_full(
     db: &dyn Db,
     _ws: base_db::Workspace,

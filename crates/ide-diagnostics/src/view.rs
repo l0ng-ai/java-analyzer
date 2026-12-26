@@ -278,9 +278,13 @@ impl<'db> View<'db> {
     }
 }
 
+pub(crate) fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    file_contains::set_lru_capacity(db, if suspend { usize::MAX } else { 2048 });
+}
+
 /// 文件的文本里有没有 `needle`。每次编辑后都重新计算，但结果通常不变，依赖它的查询
-/// 也就不会重新执行。
-#[salsa::tracked]
+/// 也就不会重新执行。按（文件, needle）缓存的条目会随检查累积，按 LRU 淘汰避免常驻。
+#[salsa::tracked(lru = 2048)]
 fn file_contains(db: &dyn Db, file: SourceFile, needle: String) -> bool {
     file.text(db).contains(needle.as_str())
 }

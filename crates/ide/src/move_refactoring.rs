@@ -3334,14 +3334,9 @@ fn instance_method_edit(
 
     let dest_local = dest_param_range.and_then(|range| {
         inferred
-            .locals()
-            .iter()
-            .enumerate()
-            .find(|(_, local)| local.decl_range == range)
-            .map(|(idx, _)| hir::LocalDef {
-                body: body_id,
-                id: idx as u32,
-            })
+            .locals_with_ranges()
+            .find(|(_, decl_range, _)| *decl_range == range)
+            .map(|(id, _, _)| hir::LocalDef { body: body_id, id })
     });
     // A use of the destination itself: the parameter, or the field the method moves to.
     let is_dest_ref = |found: &Definition| -> bool {

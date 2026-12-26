@@ -671,7 +671,7 @@ impl<'a> CompletionContext<'a> {
                 crate::completions::visible_locals(self)
                     .into_iter()
                     .filter(|local| !local.decl_range.contains_inclusive(self.offset))
-                    .map(|local| SmolStr::new(local.name.as_str())),
+                    .map(|local| SmolStr::new(local.local.name.as_str())),
             );
         }
         taken.retain(|name| !name.contains(MARKER));

@@ -330,9 +330,12 @@ pub(crate) fn complete_dot(
     // 推断没有覆盖到（代码残缺）时按名字路径兜底
     let path = receiver_path?;
     if let [name] = path {
-        if let Some(local) = visible_locals(ctx).into_iter().find(|l| l.name == *name) {
-            instance_members(acc, ctx, &local.ty, method_ref);
-            return Some(local.ty);
+        if let Some(local) = visible_locals(ctx)
+            .into_iter()
+            .find(|l| l.local.name == *name)
+        {
+            instance_members(acc, ctx, &local.local.ty, method_ref);
+            return Some(local.local.ty);
         }
         for &class in ctx.enclosing_classes() {
             if let Some(field) = lookup_field(db, ctx.platform, &this_ty(db, class), name) {
@@ -439,18 +442,23 @@ const SCOPE_KINDS: &[SyntaxKind] = &[
     SyntaxKind::INITIALIZER_BLOCK,
 ];
 
-fn local_in_scope(root: &SyntaxNode, local: &LocalData, offset: TextSize) -> bool {
+fn local_in_scope(
+    root: &SyntaxNode,
+    local: &LocalData,
+    decl_range: TextRange,
+    offset: TextSize,
+) -> bool {
     let is_member = matches!(
         local.kind,
         LocalKind::LocalClassField | LocalKind::LocalClassMethod
     );
-    if !is_member && local.decl_range.end() > offset {
+    if !is_member && decl_range.end() > offset {
         return false;
     }
-    if !root.text_range().contains_range(local.decl_range) {
+    if !root.text_range().contains_range(decl_range) {
         return false;
     }
-    let name_node = match root.covering_element(local.decl_range) {
+    let name_node = match root.covering_element(decl_range) {
         syntax::NodeOrToken::Node(node) => node,
         syntax::NodeOrToken::Token(token) => match token.parent() {
             Some(node) => node,
@@ -473,23 +481,31 @@ fn local_in_scope(root: &SyntaxNode, local: &LocalData, offset: TextSize) -> boo
     scope.text_range().contains_inclusive(offset)
 }
 
+/// 光标处可见的局部符号及其声明处的绝对范围。
+pub(crate) struct VisibleLocal {
+    pub(crate) local: LocalData,
+    pub(crate) decl_range: TextRange,
+}
+
 /// 光标处可见的局部符号；内层的同名声明遮蔽外层的。
-pub(crate) fn visible_locals(ctx: &CompletionContext<'_>) -> Vec<LocalData> {
+pub(crate) fn visible_locals(ctx: &CompletionContext<'_>) -> Vec<VisibleLocal> {
     let Some(body) = ctx.body else {
         return Vec::new();
     };
     let result = hir::infer(ctx.db, body);
-    let mut res: Vec<LocalData> = Vec::new();
+    let mut res: Vec<VisibleLocal> = Vec::new();
     // 靠后声明的先处理，这样同名时保留离光标最近的
-    let mut locals: Vec<&LocalData> = result
-        .locals()
-        .iter()
-        .filter(|local| local_in_scope(&ctx.original_root, local, ctx.offset))
+    let mut locals: Vec<_> = result
+        .locals_with_ranges()
+        .filter(|(_, decl_range, local)| {
+            local_in_scope(&ctx.original_root, local, *decl_range, ctx.offset)
+        })
         .collect();
-    locals.sort_by_key(|local| std::cmp::Reverse(local.decl_range.start()));
-    for local in locals {
-        if !res.iter().any(|seen| seen.name == local.name) {
-            res.push(local.clone());
+    locals.sort_by_key(|(_, decl_range, _)| std::cmp::Reverse(decl_range.start()));
+    for (id, decl_range, _) in locals {
+        let local = result.local_with_range(id);
+        if !res.iter().any(|seen| seen.local.name == local.name) {
+            res.push(VisibleLocal { local, decl_range });
         }
     }
     res
@@ -1081,7 +1097,7 @@ pub(crate) fn complete_package(
 /// `complete_expr` 之后链式候选要用的东西。
 pub(crate) struct ExprScope {
     /// 光标处可见的局部符号，离光标近的在前
-    pub(crate) locals: Vec<LocalData>,
+    pub(crate) locals: Vec<VisibleLocal>,
     /// `T x = |` 里正在声明的变量：它自己还不能用
     pub(crate) declaring: Option<TextRange>,
     /// 直接候选里最低的分数，链排在它后面
@@ -1139,21 +1155,21 @@ pub(crate) fn complete_expr(acc: &mut Completions, ctx: &CompletionContext<'_>) 
         if Some(local.decl_range) == declaring {
             continue;
         }
-        acc.add_local(ctx, local);
+        acc.add_local(ctx, &local.local);
     }
     // 推断里没有的 lambda 形参（lambda 写到一半，原树里解析不出来）
     for name in &ctx.lambda_params {
-        if locals.iter().any(|l| l.name == *name) {
+        if locals.iter().any(|l| l.local.name == *name) {
             continue;
         }
         acc.add_local(
             ctx,
-            &LocalData {
-                name: name.clone(),
-                ty: Ty::Unknown,
-                decl_range: Default::default(),
-                kind: LocalKind::LambdaParam,
-            },
+            &LocalData::new(
+                name.clone(),
+                Ty::Unknown,
+                Default::default(),
+                LocalKind::LambdaParam,
+            ),
         );
     }
 

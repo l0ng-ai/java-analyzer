@@ -1357,7 +1357,7 @@ fn uses_inner_local(ctx: &AssistCtx<'_>, expr: &ast::Expr, stmt: &SyntaxNode) ->
         .any(
             |name_ref| match ctx.sema.classify_name_ref(ctx.file, &name_ref) {
                 Some(Definition::Local(local)) => {
-                    let decl = hir::infer(ctx.db, local.body).local(local.id).decl_range;
+                    let decl = hir::infer(ctx.db, local.body).local_decl_range(local.id);
                     // 声明在提取的表达式内部的 lambda 里（形参、lambda 体的局部变量）：
                     // 作用域出不了这个 lambda，跟着表达式一起移动，不算未声明
                     let in_extracted_lambda = expr

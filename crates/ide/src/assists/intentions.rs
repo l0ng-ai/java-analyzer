@@ -822,7 +822,7 @@ fn capturable_receiver_local(ctx: &AssistCtx<'_>, local: hir::LocalDef) -> bool 
         // An explicitly final blank local may have an initialization assignment.
         let declared_final = ctx
             .root
-            .covering_element(data.decl_range)
+            .covering_element(infer.local_decl_range(local.id))
             .ancestors()
             .find_map(ast::VariableDeclarator::cast)
             .and_then(|declarator| declarator.syntax().parent())

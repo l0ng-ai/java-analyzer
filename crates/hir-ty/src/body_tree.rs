@@ -126,9 +126,13 @@ pub fn body_tree(db: &dyn Db, body: BodyId) -> Option<Arc<BodyTree>> {
     body_tree_tracked(db, base_db::workspace(db), body)
 }
 
+pub(crate) fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    body_tree_tracked::set_lru_capacity(db, if suspend { usize::MAX } else { 2048 });
+}
+
 // 每次编辑所在文件后都会重新计算（很便宜），只要成员和外层声明头没变，结果就和上次相等，
-// 依赖它的查询不会重新执行。
-#[salsa::tracked]
+// 依赖它的查询不会重新执行。大工程里按体的语法子树占用不低，按 LRU 淘汰避免全量常驻。
+#[salsa::tracked(lru = 2048)]
 fn body_tree_tracked(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> Option<Arc<BodyTree>> {
     let (file, node) = body_syntax(db, body)?;
     let anchor = body_anchor(&node);

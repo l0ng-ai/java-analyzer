@@ -34,3 +34,9 @@ pub use crate::{
     },
     ty::{type_param_name, Subst, Ty, Wildcard},
 };
+
+/// 暂停（`true`）或恢复本 crate 所有带 LRU 查询的上限，见 `ide::AnalysisHost::release_replaced_results`。
+pub fn suspend_lru(db: &mut dyn base_db::Db, suspend: bool) {
+    body_tree::suspend_lru(db, suspend);
+    infer::suspend_lru(db, suspend);
+}
