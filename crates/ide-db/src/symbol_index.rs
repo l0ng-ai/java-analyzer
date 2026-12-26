@@ -31,7 +31,7 @@ impl<T> NameIndex<T> {
     pub fn build(items: Vec<(SmolStr, T)>) -> NameIndex<T> {
         let mut keyed: Vec<(String, SmolStr, T)> = items
             .into_iter()
-            .map(|(name, item)| (name.to_lowercase(), name, item))
+            .map(|(name, item)| (fold_symbol_name(&name), name, item))
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -74,7 +74,7 @@ impl<T> NameIndex<T> {
 
     /// 名字恰好是 `name`（区分大小写）的全部条目，按索引里的顺序。不像 [`Self::search`] 那样截断。
     pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a SmolStr, &'a T)> + 'a {
-        let lower = name.to_lowercase();
+        let lower = fold_symbol_name(name);
         let (mut lo, mut hi) = (0, self.entries.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -108,7 +108,7 @@ impl<T> NameIndex<T> {
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let lower = query.to_lowercase().into_bytes();
+        let lower = fold_symbol_name(query).into_bytes();
         let required = byte_mask(&lower);
         // 同分同名时按原下标（先组号再组内位置）维持稳定顺序。
         let rank = |a: &(i32, &SmolStr, usize, &T), b: &(i32, &SmolStr, usize, &T)| {
@@ -147,6 +147,18 @@ impl<T> NameIndex<T> {
         res.into_iter()
             .map(|(score, name, _, item)| (score, name, item))
             .collect()
+    }
+}
+
+// The prefilter must use the same context-independent character mapping
+// as fuzzy_score. String::to_lowercase maps a word-final capital Σ to ς,
+// even though char::to_lowercase maps Σ to σ. Mixing them can discard
+// candidates before the true scorer is called.
+fn fold_symbol_name(name: &str) -> String {
+    if name.is_ascii() {
+        name.to_ascii_lowercase()
+    } else {
+        name.chars().flat_map(char::to_lowercase).collect()
     }
 }
 
