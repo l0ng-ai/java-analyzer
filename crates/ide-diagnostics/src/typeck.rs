@@ -2507,6 +2507,32 @@ fn is_statement_expression(expr: &ast::Expr) -> bool {
     }
 }
 
+/// The default token in a well-formed combined `case null, default` label.
+fn combined_default_range(label: &ast::SwitchLabel) -> Option<TextRange> {
+    let mut exprs = label.exprs();
+    let ast::Expr::Literal(null) = exprs.next()? else {
+        return None;
+    };
+    if null.kind() != Some(SyntaxKind::NULL_KW)
+        || exprs.next().is_some()
+        || label.patterns().next().is_some()
+        || label.guard().is_some()
+    {
+        return None;
+    }
+    let mut defaults = label
+        .syntax()
+        .children_with_tokens()
+        .filter(|element| element.kind() == SyntaxKind::DEFAULT_KW);
+    let range = defaults.next()?.text_range();
+    // Do not treat reordered or repeated tokens in a malformed label as
+    // another valid default; the structural check already handles those.
+    if defaults.next().is_some() || null.syntax().text_range().end() > range.start() {
+        return None;
+    }
+    Some(range)
+}
+
 /// 同一个 switch 里重复的常量标签（字面量、常量表达式、枚举常量、`default`）。
 fn duplicate_case_labels(
     db: &dyn Db,
@@ -2554,16 +2580,24 @@ fn duplicate_case_labels(
             .filter_map(ast::SwitchCase::cast)
             .filter_map(|c| c.label())
         {
-            if label.is_default() {
+            let standalone_default = label.is_default();
+            let default_range = if standalone_default {
+                Some(label.syntax().text_range())
+            } else {
+                combined_default_range(&label)
+            };
+            if let Some(range) = default_range {
                 if seen.iter().any(|(key, _)| *key == Key::Default) {
                     out.push(error(
-                        label.syntax().text_range(),
+                        range,
                         DiagnosticCode::DuplicateCaseLabel,
                         base_db::trs!("重复的 `default` 标签", "Duplicate `default` label")
                             .to_owned(),
                     ));
                 }
                 seen.push((Key::Default, None));
+            }
+            if standalone_default {
                 continue;
             }
             for expr in label.exprs() {
