@@ -127,6 +127,18 @@ impl ClassPaths {
         }
     }
 
+    /// 平台的划分和各平台的容器都一样，磁盘上的文件也都没有变过（见 [`ClassPath::same_files`]）。
+    pub fn same_files(&self, other: &ClassPaths) -> bool {
+        self.plan == other.plan
+            && self.same_file == other.same_file
+            && self.platforms.len() == other.platforms.len()
+            && self
+                .platforms
+                .iter()
+                .zip(&other.platforms)
+                .all(|(a, b)| a.tag == b.tag && a.class_path.same_files(&b.class_path))
+    }
+
     pub fn plan(&self) -> &PlatformPlan {
         &self.plan
     }

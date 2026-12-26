@@ -7,11 +7,12 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
 use base_db::{ProjectGraph, SourceRootKind};
+use classfile::FileStamp;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
@@ -86,14 +87,14 @@ pub enum Task {
 /// Only stat the archives already on the class path. Watching entire external
 /// Maven/Gradle repositories (or registering thousands of native watches) is
 /// unnecessary, and client watchers are usually limited to the workspace.
-type ArchiveStamps = FxHashMap<PathBuf, Option<(u64, SystemTime)>>;
+type ArchiveStamps = FxHashMap<PathBuf, Option<FileStamp>>;
 
-fn archive_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+fn archive_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
-    Some((meta.len(), meta.modified().ok()?))
+    FileStamp::new(&meta)
 }
 
 fn archive_stamps(graph: &ProjectGraph) -> ArchiveStamps {
@@ -105,9 +106,28 @@ fn archive_stamps(graph: &ProjectGraph) -> ArchiveStamps {
         .collect()
 }
 
-/// The sender is the lifetime of the polling thread. Polling uses full
-/// timestamp precision and length, like the classfile index cache, and opens
-/// no archive handles (important when Maven renames a SNAPSHOT on Windows).
+/// 依赖库和 JDK 的源码包的标记（见 [`classfile::file_key`]）：查询读它们的内容，类路径的比较
+/// （[`base_db::ClassPaths::same_files`]）不看。
+fn source_archive_keys(
+    graph: &ProjectGraph,
+    class_paths: &base_db::ClassPaths,
+) -> Vec<Option<u64>> {
+    let libraries = graph
+        .libraries
+        .iter()
+        .filter_map(|lib| lib.sources.as_ref());
+    let jdks = class_paths
+        .jdks(graph)
+        .filter_map(|jdk| jdk.src_zip.as_ref());
+    libraries
+        .chain(jdks)
+        .map(|archive| classfile::file_key(archive))
+        .collect()
+}
+
+/// The sender is the lifetime of the polling thread. Polling compares the same
+/// stamps as the classfile index cache and opens no archive handles (important
+/// when Maven renames a SNAPSHOT on Windows).
 fn watch_archives(mut stamps: ArchiveStamps, tx: Sender<Task>) -> Option<Sender<()>> {
     if stamps.is_empty() {
         return None;
@@ -362,6 +382,7 @@ pub struct GlobalState {
     /// `replaceLibraries` 类路径构建的代号：新请求或重新导入后，旧的后台构建结果作废
     library_build_generation: u64,
     class_path: Arc<base_db::ClassPaths>,
+    source_archive_keys: Vec<Option<u64>>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
     source_encodings: vfs::SourceEncodings,
     build_files: Vec<PathBuf>,
@@ -453,6 +474,7 @@ impl GlobalState {
             managed_fingerprint: None,
             library_build_generation: 0,
             class_path: Arc::new(base_db::ClassPaths::default()),
+            source_archive_keys: Vec::new(),
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
             open_files: FxHashMap::default(),
@@ -2112,7 +2134,7 @@ impl GlobalState {
             &self.project,
             self.class_path.plan(),
         ));
-        self.class_path = class_path.clone();
+        self.set_class_path(class_path.clone());
         self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
         // 物化过的库源码桩来自旧的类，重新打开时再生成
         self.libraries.clear();
@@ -2721,6 +2743,8 @@ impl GlobalState {
                 project: Some(self.project.clone()),
                 ..Default::default()
             });
+            // 查询从现在起可能读到新的源码包，上次导入时的标记不再作数，下次导入照旧重算
+            self.source_archive_keys.clear();
         }
         self.libraries.clear();
         let replaced = self.libraries.replace_stubs(
@@ -2738,6 +2762,27 @@ impl GlobalState {
         // 开着的桩文件：磁盘内容变了，按文件变更处理（客户端也会重新加载）
         if !replaced.is_empty() {
             self.on_paths_changed(replaced);
+        }
+    }
+
+    /// 换上新建的类路径，依赖它的结果都会重算。
+    fn set_class_path(&mut self, class_path: Arc<base_db::ClassPaths>) {
+        self.source_archive_keys = source_archive_keys(&self.project, &class_path);
+        self.class_path = class_path;
+    }
+
+    /// 重新导入后换上新建的类路径。依赖包和源码包都没变时沿用原来那份，依赖它的结果才不用重算。
+    fn replace_class_path(&mut self, class_path: base_db::ClassPaths) {
+        let sources = source_archive_keys(&self.project, &class_path);
+        if sources == self.source_archive_keys
+            && sources.iter().all(Option::is_some)
+            && self.class_path.same_files(&class_path)
+        {
+            // 十几万个类的索引释放起来要好几毫秒，不占用主循环
+            self.pool.spawn(Tier::Background, move || drop(class_path));
+        } else {
+            self.class_path = Arc::new(class_path);
+            self.source_archive_keys = sources;
         }
     }
 
@@ -2776,14 +2821,12 @@ impl GlobalState {
         self.project = Arc::new(graph);
         // 没有外部库时沿用导入线程已经建好的类路径，避免重新索引一遍依赖
         if self.library_snapshot.is_empty() {
-            self.class_path = Arc::new(class_path);
+            self.replace_class_path(class_path);
             self.managed_fingerprint = None;
         } else {
             archive_stamps = self::archive_stamps(&self.project);
-            self.class_path = Arc::new(project_model::build_class_paths(
-                &self.project,
-                class_path.plan(),
-            ));
+            let class_path = project_model::build_class_paths(&self.project, class_path.plan());
+            self.replace_class_path(class_path);
             let managed =
                 library_snapshot::managed_library_ids(&self.project, &self.library_snapshot);
             self.managed_fingerprint = Some(self.class_path.fingerprint_of(&managed));
@@ -3128,7 +3171,7 @@ impl GlobalState {
                 if path_changed > 0 || contents_changed {
                     self.managed_fingerprint = Some(fingerprint);
                     self.project = graph;
-                    self.class_path = class_path;
+                    self.set_class_path(class_path);
                     self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
                     self.libraries.clear();
                     let (kinds, files, opened, resources) = self.after_class_path_replaced();
@@ -3301,6 +3344,91 @@ mod tests {
             .take_changes()
             .iter()
             .any(|change| change.file_id == open_id && matches!(change.kind, ChangeKind::Delete)));
+    }
+
+    /// 依赖包和源码包都没变时重新导入沿用原来的类路径；任何一个文件变了就换。
+    #[test]
+    fn reimport_keeps_the_class_path_until_an_archive_changes() {
+        let dir = std::env::temp_dir().join(format!("ja-same-class-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (jar, sources) = (dir.join("a.jar"), dir.join("a-sources.jar"));
+        crate::tests::write_jar(&jar, &[]);
+        crate::tests::write_jar(&sources, &[]);
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let mut state = GlobalState::empty(config, Default::default());
+        state.project = Arc::new(ProjectGraph {
+            libraries: vec![base_db::LibraryData {
+                name: "a".to_owned(),
+                jar: jar.clone(),
+                sources: Some(sources.clone()),
+            }],
+            ..ProjectGraph::default()
+        });
+        let mut reimport = || {
+            let plan = base_db::PlatformPlan::default();
+            let class_path = project_model::build_class_paths(&state.project, &plan);
+            state.replace_class_path(class_path);
+            state.class_path.clone()
+        };
+        // 索引刚建好的那一份在下次导入时换掉，见 [`classfile::ClassPath::same_files`]
+        let indexed = reimport();
+        let mut kept = reimport();
+        assert!(!Arc::ptr_eq(&indexed, &kept));
+        assert!(Arc::ptr_eq(&kept, &reimport()));
+        for (archive, text) in [(&jar, "x"), (&sources, "y"), (&sources, "longer")] {
+            crate::tests::write_jar(archive, &[(text, text.into())]);
+            assert!(!Arc::ptr_eq(&kept, &reimport()), "{archive:?}");
+            let replaced = reimport();
+            assert!(Arc::ptr_eq(&replaced, &reimport()));
+            kept = replaced;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 挂上源码包之后又删掉：和上次导入时一样没有源码包，但中间读过它，不能当成没有变。
+    #[test]
+    fn reimport_after_attaching_sources_replaces_the_class_path() {
+        let dir = std::env::temp_dir().join(format!("ja-attached-sources-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (jar, sources) = (dir.join("a.jar"), dir.join("custom.jar"));
+        crate::tests::write_jar(&jar, &[]);
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let mut state = GlobalState::empty(config, Default::default());
+        let graph = |sources: Option<PathBuf>| {
+            Arc::new(ProjectGraph {
+                libraries: vec![base_db::LibraryData {
+                    name: "a".to_owned(),
+                    jar: jar.clone(),
+                    sources,
+                }],
+                ..ProjectGraph::default()
+            })
+        };
+        state.base_project = graph(None);
+        state.project = graph(Some(sources.clone()));
+        let reimport = |state: &mut GlobalState| {
+            let plan = base_db::PlatformPlan::default();
+            let class_path = project_model::build_class_paths(&state.project, &plan);
+            state.replace_class_path(class_path);
+            state.class_path.clone()
+        };
+        reimport(&mut state);
+        let missing = reimport(&mut state);
+        crate::tests::write_jar(&sources, &[("A.java", "class A {}".into())]);
+        state.use_downloaded_sources(&jar, sources.clone(), true);
+        std::fs::remove_file(&sources).unwrap();
+        let after = reimport(&mut state);
+        assert!(!Arc::ptr_eq(&missing, &after));
+        assert!(Arc::ptr_eq(&after, &reimport(&mut state)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

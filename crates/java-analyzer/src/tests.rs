@@ -11250,3 +11250,140 @@ class Widget {}
         "{markdown}"
     );
 }
+
+/// 重新导入时工程结构和类路径没变就不写进数据库（结果都留着）；真的变了时要看得出来。
+/// `edit` 改掉工程，参数是原来的 `java-analyzer.toml`，返回新的；之后 `code` 的个数要从 1 变成 0。
+fn reimport_follows(
+    jdk: Option<&str>,
+    uses: &str,
+    code: &str,
+    edit: impl FnOnce(&TempProject, String) -> String,
+) {
+    let caller =
+        format!("package app;\n\nclass Caller {{\n    void run() {{\n        {uses}\n    }}\n}}\n");
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", ""),
+        ("src/app/Caller.java", &caller),
+        (
+            "more/src/app/Added.java",
+            "package app;\n\nclass Added {}\n",
+        ),
+    ]);
+    for (jdk, extra) in [("jdk-a", None), ("jdk-b", Some("java/util/OnlyInB.class"))] {
+        let names = ["java/lang/Object.class", "java/lang/String.class"];
+        let classes: Vec<(&str, Vec<u8>)> = names
+            .into_iter()
+            .chain(extra)
+            .map(|entry| (entry, class_bytes(entry.strip_suffix(".class").unwrap())))
+            .collect();
+        write_jar(&project.path(&format!("{jdk}/jre/lib/rt.jar")), &classes);
+        let release = project.path(&format!("{jdk}/release"));
+        std::fs::write(release, "JAVA_VERSION=\"1.8.0_392\"\n").unwrap();
+    }
+    write_jar(
+        &project.path("lib/old.jar"),
+        &[("api/Meta.class", class_bytes("api/Meta"))],
+    );
+    let config = project.path("java-analyzer.toml");
+    // 单引号：Windows 路径里的 `\` 不转义
+    let jdk = jdk.map_or_else(String::new, |jdk| {
+        format!("[jdk]\nhome = '{}'\n\n", project.path(jdk).display())
+    });
+    let original = format!(
+        "{jdk}[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/old.jar\"]\nlanguage_level = 8\n"
+    );
+    std::fs::write(&config, &original).unwrap();
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": {
+                "semanticTokens": { "refreshSupport": true },
+                "didChangeWatchedFiles": { "dynamicRegistration": true },
+            },
+        }),
+        json!({ "downloadSources": false }),
+    );
+    let url = project.url("src/app/Caller.java");
+    client.open(&url, &caller);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let reimport = |client: &mut Client| {
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": project.url("java-analyzer.toml"), "type": 2 }] }),
+        );
+        client.wait_server_request("workspace/semanticTokens/refresh");
+    };
+    wait_pulled(&mut client, &url, code, 1);
+    // 内容一样的重新导入
+    reimport(&mut client);
+    wait_pulled(&mut client, &url, code, 1);
+
+    std::fs::write(&config, edit(&project, original)).unwrap();
+    reimport(&mut client);
+    wait_pulled(&mut client, &url, code, 0);
+    client.shutdown();
+}
+
+#[test]
+fn reimport_follows_a_replaced_dependency() {
+    reimport_follows(
+        None,
+        "api.Meta.m();",
+        "unresolved-method",
+        |project, config| {
+            // 路径不变、内容变了的 jar
+            write_jar(
+                &project.path("lib/old.jar"),
+                &[(
+                    "api/Meta.class",
+                    class_bytes_with_static_method("api/Meta", "m", "()V"),
+                )],
+            );
+            config
+        },
+    );
+}
+
+#[test]
+fn reimport_follows_an_added_dependency() {
+    reimport_follows(
+        None,
+        "api.New added;",
+        "unresolved-type",
+        |project, config| {
+            write_jar(
+                &project.path("lib/new.jar"),
+                &[("api/New.class", class_bytes("api/New"))],
+            );
+            config.replace("[\"lib/old.jar\"]", "[\"lib/old.jar\", \"lib/new.jar\"]")
+        },
+    );
+}
+
+#[test]
+fn reimport_follows_another_jdk() {
+    reimport_follows(
+        Some("jdk-a"),
+        "java.util.OnlyInB added;",
+        "unresolved-type",
+        |_, config| config.replace("jdk-a", "jdk-b"),
+    );
+}
+
+#[test]
+fn reimport_follows_an_added_source_root() {
+    reimport_follows(None, "Added added;", "unresolved-type", |_, config| {
+        config.replace("[\"src\"]", "[\"src\", \"more/src\"]")
+    });
+}
+
+#[test]
+fn reimport_follows_another_language_level() {
+    reimport_follows(
+        None,
+        "var text = \"\";",
+        "feature-not-available",
+        |_, config| config.replace("language_level = 8", "language_level = 17"),
+    );
+}

@@ -1,7 +1,7 @@
 //! 依赖包（jar、sources jar）的只读访问：最近用过的目录缓存在内存里，文件句柄只在一次读取期间打开。
 //!
 //! Windows 上被打开着的文件不能被改名覆盖，而 Maven 更新 SNAPSHOT 正是把下载好的新包
-//! 改名覆盖旧包；一直持有句柄会让构建失败。包被替换（大小或修改时间变了）后，下次
+//! 改名覆盖旧包；一直持有句柄会让构建失败。包被替换（见 [`FileStamp`]）后，下次
 //! 访问重新读目录。
 
 use std::{
@@ -13,27 +13,11 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, LazyLock, Mutex,
     },
-    time::SystemTime,
 };
 
 use rustc_hash::FxHasher;
 
-/// 判断包是否被替换的依据。
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-impl Stamp {
-    fn of(path: &Path) -> Option<Stamp> {
-        let meta = fs::metadata(path).ok()?;
-        Some(Stamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-}
+use crate::FileStamp;
 
 /// 读的时候才打开文件的 reader；句柄放在共享的槽里，读完由 [`CachedZip::with`] 关掉。
 pub(crate) struct Reopening {
@@ -94,7 +78,7 @@ impl Seek for Reopening {
 }
 
 struct Loaded {
-    stamp: Stamp,
+    stamp: FileStamp,
     zip: zip::ZipArchive<Reopening>,
 }
 
@@ -260,7 +244,7 @@ pub(crate) struct CachedZip {
     id: usize,
     path: Arc<Path>,
     /// 读取期间一直锁着；条目太多的包在这里留下条目的位置，得不出位置时留 `None`，不再重试
-    access: Mutex<Option<(Stamp, Option<Positions>)>>,
+    access: Mutex<Option<(FileStamp, Option<Positions>)>>,
     handle: Arc<Mutex<Option<File>>>,
 }
 
@@ -322,7 +306,7 @@ impl CachedZip {
             .unwrap_or_else(|e| e.into_inner())
             .take(self.id);
         let result = (|| {
-            let stamp = Stamp::of(&self.path)?;
+            let stamp = FileStamp::new(&fs::metadata(&self.path).ok()?)?;
             positions.take_if(|(s, _)| *s != stamp);
             if let (Some(name), Some((_, Some(positions)))) = (only, &*positions) {
                 return Some(f(&mut positions.archive(name, || self.reader())?, false));
@@ -378,6 +362,26 @@ mod tests {
     fn read(zip: &CachedZip, name: &str) -> Option<String> {
         let bytes = zip.with_entry(name, |archive, _| read_entry(archive, name));
         String::from_utf8(bytes.flatten()?).ok()
+    }
+
+    /// 换上大小和修改时间都相同的包（例如还原时间戳的复制工具）也要重新读目录。
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_with_the_same_size_and_time_is_reopened() {
+        let dir = std::env::temp_dir().join(format!("ja-zip-replaced-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (jar, new) = (dir.join("a.jar"), dir.join("new.jar"));
+        write_jar(&jar, &[("p/A.java", "first text")]);
+        write_jar(&new, &[("p/B.java", "later text")]);
+        let zip = CachedZip::new(jar.clone());
+        assert_eq!(read(&zip, "p/A.java").as_deref(), Some("first text"));
+        let old = fs::metadata(&jar).unwrap();
+        let file = File::options().write(true).open(&new).unwrap();
+        file.set_modified(old.modified().unwrap()).unwrap();
+        fs::rename(&new, &jar).unwrap();
+        assert_eq!(fs::metadata(&jar).unwrap().len(), old.len());
+        assert_eq!(read(&zip, "p/B.java").as_deref(), Some("later text"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

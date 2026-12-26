@@ -26,6 +26,7 @@ use smol_str::SmolStr;
 
 pub use crate::sources::read_source;
 pub use crate::{
+    cache::{file_key, FileStamp},
     container::{
         manifest_class_path, unlisted_classes, ClassContainer, CtSymContainer, DirContainer,
         JImageContainer, JarContainer,
@@ -124,6 +125,8 @@ pub struct ClassPath {
     shadowed: FxHashMap<SmolStr, Vec<(u32, bool)>>,
     /// JDK 的类所在的包
     jdk_packages: FxHashSet<SmolStr>,
+    /// 各个容器建索引之前的内容标记（见 [`cache::load_or_index`]）
+    content_keys: Vec<Option<u64>>,
 }
 
 /// 对每个容器求 `f`（按容器顺序），给在查询里调用的方法用。
@@ -153,13 +156,14 @@ impl ClassPath {
     /// 并行索引所有容器（命中磁盘缓存的直接读取），然后合并。同名的类 JDK 的那一份生效，
     /// 不管容器的先后（javac 先查启动类路径）；其余按容器顺序，靠前的生效。
     pub fn build(containers: Vec<Arc<dyn ClassContainer>>) -> ClassPath {
-        let indexed: Vec<Vec<ClassSummary>> = containers
+        let (content_keys, indexed): (Vec<_>, Vec<_>) = containers
             .par_iter()
             .map(|c| cache::load_or_index(c.as_ref()))
-            .collect();
+            .unzip();
 
         let mut res = ClassPath {
             containers,
+            content_keys,
             ..ClassPath::default()
         };
         // 逐个追加时容量按倍数增长，十几万个类能空出几 MB；先按上限预留，被遮蔽的类不进
@@ -182,11 +186,18 @@ impl ClassPath {
     pub fn with_container(&self, container: Arc<dyn ClassContainer>) -> ClassPath {
         let summaries = index_container(container.as_ref());
         let mut res = self.clone();
+        res.content_keys.push(None);
         res.containers.push(container);
         res.modules = OnceLock::new();
         res.add_summaries(res.containers.len() as u32 - 1, summaries);
         res.sort_names();
         res
+    }
+
+    /// 容器一样，磁盘上的文件也都没有变过。有 class 文件目录时总是 `false`：看不出里面的文件有没有变；
+    /// 有索引是刚建的时也是（见 [`cache::load_or_index`]）。
+    pub fn same_files(&self, other: &ClassPath) -> bool {
+        self.content_keys == other.content_keys && self.content_keys.iter().all(Option::is_some)
     }
 
     // 同一个父类型名、同一个被遮蔽的类名在各个容器里各读出一份字符串；改用表里已有的键
@@ -662,6 +673,48 @@ mod tests {
         // 同名 class 文件内容变了：目录 mtime 不变，但重新索引后指纹必须变化
         std::fs::write(dir.join("a/C.class"), simple_class_bytes("a/D")).unwrap();
         assert_ne!(first.fingerprint_of(&[0]), build().fingerprint_of(&[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_files_follows_the_disk() {
+        let dir = std::env::temp_dir().join(format!("ja-same-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("a.jar");
+        let build = |container: Arc<dyn ClassContainer>| ClassPath::build(vec![container]);
+        let build_jar = || build(Arc::new(JarContainer::new(jar.clone())));
+        // 还没下载的 jar 也算没变，出现之后就变了
+        let missing = build_jar();
+        assert!(missing.same_files(&build_jar()));
+        std::fs::write(&jar, "one").unwrap();
+        // 索引刚建好的那一份下次总是换掉
+        let indexed = build_jar();
+        assert!(!indexed.same_files(&build_jar()));
+        let first = build_jar();
+        assert!(!missing.same_files(&first));
+        assert!(first.same_files(&build_jar()));
+        std::fs::write(&jar, "other").unwrap();
+        assert!(!first.same_files(&build_jar()));
+        // 大小、修改时间都不变的替换
+        #[cfg(unix)]
+        {
+            build_jar();
+            let second = build_jar();
+            let modified = std::fs::metadata(&jar).unwrap().modified().unwrap();
+            let replacement = dir.join("b.jar");
+            std::fs::write(&replacement, "again").unwrap();
+            let file = std::fs::File::options().write(true).open(&replacement);
+            file.unwrap().set_modified(modified).unwrap();
+            std::fs::rename(&replacement, &jar).unwrap();
+            assert!(!second.same_files(&build_jar()));
+        }
+        // 同一个 jar 改由 JDK 提供
+        let as_jdk = build(Arc::new(JarContainer::jdk(jar.clone())));
+        assert!(!as_jdk.same_files(&build_jar()));
+        assert!(!first.same_files(&ClassPath::default()));
+        // 目录里的 class 文件重新编译过也看不出来
+        let build_dir = || build(Arc::new(DirContainer::new(dir.clone())));
+        assert!(!build_dir().same_files(&build_dir()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
