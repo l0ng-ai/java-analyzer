@@ -231,6 +231,11 @@ fn final_assignments(
     }
 
     for (idx, local) in result.locals().iter().enumerate() {
+        // Locals with no explicit writes cannot produce an assignment diagnostic.
+        // Avoid recovering their declaration nodes and modifiers.
+        let Some(targets) = local_targets.get(&idx) else {
+            continue;
+        };
         if !body.text_range().contains_range(local.decl_range) {
             continue;
         }
@@ -279,11 +284,6 @@ fn final_assignments(
             }
         };
         if !is_final {
-            continue;
-        }
-        let empty = FxHashSet::default();
-        let targets = local_targets.get(&idx).unwrap_or(&empty);
-        if targets.is_empty() {
             continue;
         }
         // 已经有初值（或进入体时已经赋值）的 final：任何赋值都非法
@@ -2175,9 +2175,8 @@ fn is_diamond_list(list: &ast::TypeArgList) -> bool {
 /// `new T[n]` 只在语法上就能确定 `T` 是类型参数时报。
 fn creation_type_args(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     for creation in node.descendants() {
-        let explicit = creation.children().find_map(ast::TypeArgList::cast);
         if let Some(array) = ast::ArrayCreationExpr::cast(creation.clone()) {
-            if let Some(list) = explicit {
+            if let Some(list) = array.syntax().children().find_map(ast::TypeArgList::cast) {
                 out.push(error(
                     list.syntax().text_range(),
                     DiagnosticCode::TypeMismatch,
@@ -2250,7 +2249,11 @@ fn creation_type_args(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             let Some(diamond) = class_ty.type_arg_list().filter(is_diamond_list) else {
                 continue;
             };
-            if explicit.is_some() {
+            if new
+                .syntax()
+                .children()
+                .any(|n| ast::TypeArgList::can_cast(n.kind()))
+            {
                 out.push(error(
                     diamond.syntax().text_range(),
                     DiagnosticCode::TypeMismatch,
@@ -11424,6 +11427,62 @@ fn component_assignment_refs(body: &SyntaxNode, name: &str) -> FxHashSet<TextRan
 }
 
 /// 逐个体的检查。
+// The body checks below often walk every descendant looking for just one
+// construct. A single inexpensive feature scan lets us skip the empty walks
+// while preserving the complete (including nested) body for checks that run.
+#[derive(Default)]
+struct BodyFeatures {
+    writes: bool,
+    resource: bool,
+    capture: bool,
+    new_expr: bool,
+    array_creation: bool,
+    explicit_ctor: bool,
+    constructor: bool,
+    this_expr: bool,
+    jump: bool,
+    returns: bool,
+    lambda: bool,
+    switch: bool,
+    yields: bool,
+    labels: bool,
+    instanceof: bool,
+}
+
+impl BodyFeatures {
+    fn of(node: &SyntaxNode) -> Self {
+        let mut features = Self::default();
+        for descendant in node.descendants() {
+            match descendant.kind() {
+                SyntaxKind::ASSIGN_EXPR | SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR => {
+                    features.writes = true;
+                }
+                SyntaxKind::RESOURCE => features.resource = true,
+                SyntaxKind::CLASS_BODY | SyntaxKind::GUARD => features.capture = true,
+                SyntaxKind::LAMBDA_EXPR => {
+                    features.lambda = true;
+                    features.capture = true;
+                }
+                SyntaxKind::NEW_EXPR => features.new_expr = true,
+                SyntaxKind::ARRAY_CREATION_EXPR => features.array_creation = true,
+                SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL => features.explicit_ctor = true,
+                SyntaxKind::CONSTRUCTOR_DECL => features.constructor = true,
+                SyntaxKind::THIS_EXPR => features.this_expr = true,
+                SyntaxKind::BREAK_STMT | SyntaxKind::CONTINUE_STMT => features.jump = true,
+                SyntaxKind::RETURN_STMT => features.returns = true,
+                SyntaxKind::SWITCH_EXPR | SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_BLOCK => {
+                    features.switch = true;
+                }
+                SyntaxKind::YIELD_STMT => features.yields = true,
+                SyntaxKind::LABELED_STMT => features.labels = true,
+                SyntaxKind::INSTANCEOF_EXPR => features.instanceof = true,
+                _ => {}
+            }
+        }
+        features
+    }
+}
+
 fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, sema, file) = (view.db, &view.sema, view.file);
     // 分词器可能和 javac 翻译得不一样的 `\u` 转义会挪动注释边界，creation_type_args 不做
@@ -11433,35 +11492,83 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let body = file_body.id;
         let node = file_body.node.clone();
         let result = file_body.result(view);
-        final_assignments(db, sema, file, &node, &result, out);
-        resource_expressions(db, &node, &result, out);
-        not_effectively_final(db, sema, file, &node, &result, out);
+        let features = BodyFeatures::of(&node);
+        if features.writes {
+            final_assignments(db, sema, file, &node, &result, out);
+        }
+        if features.resource {
+            resource_expressions(db, &node, &result, out);
+        }
+        // A capture boundary outside the node could still matter if the
+        // inference result includes a local declared outside this body.
+        if features.writes
+            && (features.capture
+                || features.resource
+                || result
+                    .locals()
+                    .iter()
+                    .any(|local| !node.text_range().contains_range(local.decl_range)))
+        {
+            not_effectively_final(db, sema, file, &node, &result, out);
+        }
         member_access(db, sema, file, &node, &result, out);
         static_context(db, sema, file, &node, &result, out);
-        inner_class_instantiation(db, sema, file, &node, &result, out);
+        if features.new_expr {
+            inner_class_instantiation(db, sema, file, &node, &result, out);
+        }
         type_qualified_instance_members(db, &node, &result, out);
-        abstract_instantiations(db, &node, &result, out);
-        constructor_access(db, sema, file, &node, &result, out);
-        if !escaped {
+        if features.new_expr {
+            abstract_instantiations(db, &node, &result, out);
+        }
+        if features.new_expr || features.explicit_ctor {
+            constructor_access(db, sema, file, &node, &result, out);
+        }
+        if !escaped && (features.new_expr || features.array_creation) {
             creation_type_args(&node, out);
         }
-        misplaced_jumps(&node, out);
-        misplaced_returns(&node, out);
-        misplaced_constructor_calls(&node, out);
+        if features.jump {
+            misplaced_jumps(&node, out);
+        }
+        if features.returns {
+            misplaced_returns(&node, out);
+        }
+        if features.explicit_ctor {
+            misplaced_constructor_calls(&node, out);
+        }
         not_a_statement(&node, out);
-        crate::lambda_rules::lambda_rules(db, file, &node, out);
-        crate::switch_rules::switch_rules(db, file, &node, out);
-        duplicate_case_labels(db, &result, &node, out);
-        duplicate_labels(&node, out);
-        constant_case_labels(db, view.platform, &node, &result, out);
-        constructor_invocations(db, body, &node, &result, out);
-        constructor_prologue(db, sema, file, &node, &result, out);
-        crate::constructor_rules::constructor_rules(db, file, &node, out);
-        switch_exhaustiveness(db, sema, file, &node, &result, out);
-        switch_dominance(db, sema, file, &node, &result, out);
-        switch_selector(db, file, &node, &result, out);
-        crate::case_labels::case_labels(db, file, &node, out);
-        primitive_pattern_applicability(db, sema, file, &node, &result, out);
+        if features.lambda {
+            crate::lambda_rules::lambda_rules(db, file, &node, out);
+        }
+        // Return and jump checks also inspect enclosing switch expressions;
+        // retain them even when the switch itself is outside this node.
+        if features.switch || features.yields || features.returns || features.jump {
+            crate::switch_rules::switch_rules(db, file, &node, out);
+        }
+        if features.switch {
+            duplicate_case_labels(db, &result, &node, out);
+        }
+        if features.labels {
+            duplicate_labels(&node, out);
+        }
+        if features.switch {
+            constant_case_labels(db, view.platform, &node, &result, out);
+        }
+        if ast::ConstructorDecl::can_cast(node.kind()) {
+            constructor_invocations(db, body, &node, &result, out);
+            constructor_prologue(db, sema, file, &node, &result, out);
+        }
+        if features.constructor || features.this_expr {
+            crate::constructor_rules::constructor_rules(db, file, &node, out);
+        }
+        if features.switch {
+            switch_exhaustiveness(db, sema, file, &node, &result, out);
+            switch_dominance(db, sema, file, &node, &result, out);
+            switch_selector(db, file, &node, &result, out);
+            crate::case_labels::case_labels(db, file, &node, out);
+        }
+        if features.instanceof || features.switch {
+            primitive_pattern_applicability(db, sema, file, &node, &result, out);
+        }
         crate::pattern_rules::pattern_rules(db, file, &node, out);
     }
 }

@@ -5510,6 +5510,55 @@ class Main {
     }
 
     #[test]
+    fn body_checks_retain_sparse_and_nested_construct_diagnostics() {
+        let diags = check(
+            r#"
+import java.util.List;
+class Features {
+    interface F { int run(); }
+    static class R implements AutoCloseable { public void close() {} }
+    Features() {}
+    int ordinary(int x) { x++; int y = x; y += 2; return y; }
+    int finalWrite() { final int value = 1; value++; return value; }
+    F capture(int captured) { captured++; return () -> captured; }
+    Object nested() {
+        int local = 1; local++;
+        class Local { int run() { return local; } }
+        return new Local();
+    }
+    void resource() { R resource = new R(); resource = new R(); try (resource) {} }
+    Object nestedSwitch(int x) {
+        return new Object() {
+            void f() { switch (x) { case 1: break; case 1: break; } }
+        };
+    }
+    void misplaced() { this(); }
+    void array() { List<String>[] array = new List<String>[1]; }
+    void noCapture() { int x = 0; x++; }
+    int validSwitch(int x) { return switch (x) { case 1 -> 2; default -> 3; }; }
+}
+"#,
+        );
+        let captures: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEffectivelyFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(captures, ["captured", "local", "resource"], "{diags:?}");
+        for (code, text) in [
+            (DiagnosticCode::AssignToFinal, "value"),
+            (DiagnosticCode::DuplicateCaseLabel, "1"),
+            (DiagnosticCode::MisplacedConstructorCall, "this()"),
+            (DiagnosticCode::TypeMismatch, "List<String>"),
+        ] {
+            assert!(
+                diags.iter().any(|(c, t)| *c == code && t == text),
+                "{diags:?}"
+            );
+        }
+    }
+
+    #[test]
     fn blank_locals_must_be_effectively_final_at_capture_or_resource() {
         let diags = check(
             r#"
