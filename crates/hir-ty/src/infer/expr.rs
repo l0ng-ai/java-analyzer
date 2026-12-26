@@ -3132,8 +3132,11 @@ impl InferCtx<'_> {
         self.unqualified_sources_are(ok, false)
     }
 
-    /// Missing unqualified methods in a logging-only class are just as certain
-    /// as qualified calls, provided implicit receivers and static imports are complete.
+    /// Missing unqualified methods in logging-only classes, and conventional
+    /// accessor names that cannot be generated from any visible field, can be
+    /// diagnosed when implicit receivers and static imports are complete.
+    /// Keep the conservative path for arbitrary names, unknown Lombok
+    /// transformations and possible configured accessor spellings.
     fn can_report_missing_unqualified_method(&self, name: &str) -> bool {
         if self.can_report_unqualified(true) {
             return true;
@@ -3150,6 +3153,8 @@ impl InferCtx<'_> {
                         .all(|class| {
                             !class_may_have_lombok_members(db, class)
                                 || only_logging_lombok(db, class, name)
+                                || accessor_property(name, false).is_some()
+                                    && lombok_adds_no_method_like(db, class, name)
                         })
             },
             true,
