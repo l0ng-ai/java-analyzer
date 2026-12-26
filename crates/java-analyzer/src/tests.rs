@@ -7782,7 +7782,7 @@ fn move_file_to_another_package_renames_it() {
     let project = TempProject::new(&[
         (
             "src/app/Dog.java",
-            "package app;\npublic class Dog {\n    int bark() { return 1; }\n}\n",
+            "package app;\npublic class Dog {\n    public int bark() { return 1; }\n}\n",
         ),
         (
             "src/app/Main.java",

@@ -251,7 +251,7 @@ fn file_moves_to_another_package() {
 //- /app/Dog.java
 package app;
 public class Dog {
-    int bark() { return 1; }
+    public int bark() { return 1; }
 }
 //- /app/Main.java
 package app;
@@ -671,6 +671,11 @@ fn package_move_rejects_incoming_package_access_without_blocking_public_members(
         (
             "public class Subject { static int value() { return 7; } }",
             "class User { int value = Subject.value(); }",
+            false,
+        ),
+        (
+            "public class Subject { int value() { return 7; } }",
+            "class User { int value(Subject x) { return x.value(); } }",
             false,
         ),
         (
