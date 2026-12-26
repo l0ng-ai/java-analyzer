@@ -1,9 +1,10 @@
 //! 从磁盘批量加载源码文件。
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use encoding_rs::Encoding;
 use rayon::prelude::*;
@@ -154,21 +155,129 @@ pub fn read_file(path: &Path, encoding: Option<&'static Encoding>) -> Option<Str
 /// 跳过隐藏目录；跟随指向源码根以外目录的符号链接（指向文件的链接不算），按规范路径
 /// 登记进去过的目录，同一个目录经多个链接到达也只走第一次。
 pub fn load_java_files(roots: &[PathBuf], encodings: &SourceEncodings) -> Vec<LoadedFile> {
-    let mut paths = Vec::new();
-    let mut seen = HashSet::new();
+    load_sources(roots, encodings).0
+}
+
+/// 同 [`load_java_files`]，另外给出经链接到达的目录是按哪个路径加载的。
+pub fn load_sources(
+    roots: &[PathBuf],
+    encodings: &SourceEncodings,
+) -> (Vec<LoadedFile>, LinkedDirs) {
+    let mut walk = Walk::default();
     let owned = canonical_roots(roots);
     for root in roots {
-        collect(root, &owned, &mut seen, &mut paths);
+        collect(root, &owned, &mut walk);
     }
+    let mut paths = std::mem::take(&mut walk.files);
+    let linked = LinkedDirs::new(walk);
     paths.sort();
     paths.dedup();
-    paths
+    let files = paths
         .into_par_iter()
         .filter_map(|path| {
             let text = read_file(&path, encodings.for_path(&path))?;
             Some(LoadedFile { path, text })
         })
-        .collect()
+        .collect();
+    (files, linked)
+}
+
+/// 经链接到达的一个目录。里面的文件只按 `loaded` 下的路径加载一份。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LinkedDir {
+    real: PathBuf,
+    loaded: PathBuf,
+    /// 源码根里同样指向它、但没有走进去的路径
+    aliases: Vec<PathBuf>,
+}
+
+impl LinkedDir {
+    /// 源码根里到达它的所有路径，加载时用的那个在最前。
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(&self.loaded)
+            .chain(&self.aliases)
+            .map(PathBuf::as_path)
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LinkedDirs(Vec<Arc<LinkedDir>>);
+
+impl LinkedDirs {
+    fn new(mut walk: Walk) -> LinkedDirs {
+        walk.links.sort();
+        walk.links.dedup();
+        let mut dirs: HashMap<PathBuf, LinkedDir> = HashMap::new();
+        for path in walk.links {
+            let Ok(real) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            // 指向文件的链接、隐藏目录里的目标不在 `seen` 里
+            let Some(loaded) = walk.seen.get(&real) else {
+                continue;
+            };
+            let loaded = loaded.as_ref().unwrap_or(&real);
+            let dir = dirs.entry(real.clone()).or_insert_with(|| LinkedDir {
+                loaded: loaded.clone(),
+                aliases: Vec::new(),
+                real: real.clone(),
+            });
+            if path != dir.loaded {
+                dir.aliases.push(path);
+            }
+        }
+        let mut dirs: Vec<Arc<LinkedDir>> = dirs.into_values().map(Arc::new).collect();
+        dirs.sort_by(|a, b| a.loaded.cmp(&b.loaded));
+        LinkedDirs(dirs)
+    }
+
+    /// 能从不止一个路径到达的目录。
+    pub fn shared(&self) -> impl Iterator<Item = &Arc<LinkedDir>> {
+        self.0.iter().filter(|dir| !dir.aliases.is_empty())
+    }
+
+    /// 磁盘上和 `path` 是同一个文件的路径，以及加载时用的是不是它：源码根里的，最后是规范路径。
+    /// `path` 不在经链接到达的目录里时为空。文件可以已经删除。
+    pub fn spellings(&self, path: &Path) -> Vec<(PathBuf, bool)> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let real = path.ancestors().skip(1).find_map(|dir| {
+            let rest = path.strip_prefix(dir).ok()?;
+            Some(std::fs::canonicalize(dir).ok()?.join(rest))
+        });
+        let Some(real) = real else {
+            return Vec::new();
+        };
+        let within = || self.0.iter().filter(|dir| real.starts_with(&dir.real));
+        // 文件按最里层的目录加载时的路径加载
+        let Some(innermost) = within().max_by_key(|dir| dir.real.as_os_str().len()) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<(PathBuf, bool)> = Vec::new();
+        for dir in within() {
+            let rest = real.strip_prefix(&dir.real).unwrap_or(&real);
+            let loaded = |path: &Path| Arc::ptr_eq(dir, innermost) && path == dir.loaded;
+            paths.extend(dir.paths().map(|path| (path.join(rest), loaded(path))));
+        }
+        if paths.iter().all(|(path, _)| *path != real) {
+            paths.push((real, false));
+        }
+        paths
+    }
+
+    /// `path` 是加载时到达某个目录的路径。
+    pub fn contains(&self, path: &Path) -> bool {
+        self.0.iter().any(|dir| dir.paths().any(|p| p == path))
+    }
+
+    /// 有链接在加载之后被移除，或者改成指向别处。
+    pub fn is_stale(&self) -> bool {
+        self.0.iter().any(|dir| {
+            dir.paths()
+                .any(|link| !std::fs::canonicalize(link).is_ok_and(|real| real == dir.real))
+        })
+    }
 }
 
 /// 源码根的规范路径，见 [`walk_into`]。
@@ -189,12 +298,26 @@ fn walk_into(path: &Path, file_type: std::fs::FileType, owned: &[PathBuf]) -> bo
         .is_ok_and(|target| target.is_dir() && !owned.iter().any(|root| target.starts_with(root)))
 }
 
-fn collect(dir: &Path, owned: &[PathBuf], seen: &mut HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
+#[derive(Default)]
+struct Walk {
+    /// 走进去的目录：规范路径 → 走的路径，和规范路径相同时为 `None`
+    seen: HashMap<PathBuf, Option<PathBuf>>,
+    /// 遇到的链接，和换了一个路径又遇到的目录
+    links: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+fn collect(dir: &Path, owned: &[PathBuf], walk: &mut Walk) {
     // 登记走进去的目录的规范路径：环一定经过链接，链接目标登记后不会二次进入
     if let Ok(target) = std::fs::canonicalize(dir) {
-        if !seen.insert(target) {
+        if let Some(loaded) = walk.seen.get(&target) {
+            if loaded.as_ref().unwrap_or(&target) != dir {
+                walk.links.push(dir.to_path_buf());
+            }
             return;
         }
+        let loaded = (target != dir).then(|| dir.to_path_buf());
+        walk.seen.insert(target, loaded);
     }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -211,13 +334,16 @@ fn collect(dir: &Path, owned: &[PathBuf], seen: &mut HashSet<PathBuf>, out: &mut
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if file_type.is_symlink() && !name.starts_with('.') {
+            walk.links.push(path.clone());
+        }
         if walk_into(&path, file_type, owned) {
             if name.starts_with('.') {
                 continue;
             }
-            collect(&path, owned, seen, out);
+            collect(&path, owned, walk);
         } else if file_type.is_file() && name.ends_with(".java") {
-            out.push(path);
+            walk.files.push(path);
         }
     }
 }
@@ -670,6 +796,56 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["A.java", "B.java"]);
+    }
+
+    /// 几个源码根各有一个指向同一目录的链接：文件只加载一份，其余的路径记下来。
+    #[test]
+    fn a_directory_linked_from_several_roots_is_loaded_once() {
+        let dir = TempDir::new("symlink-shared");
+        let shared = dir.0.join("shared");
+        std::fs::create_dir_all(shared.join("util")).unwrap();
+        std::fs::write(shared.join("util/B.java"), SOURCE).unwrap();
+        // a 只链接里层目录；共享目录里还有一个指回自己的链接
+        let roots = ["a", "b", "c"].map(|module| dir.0.join(module).join("src"));
+        let targets = [shared.join("util"), shared.clone(), shared.clone()];
+        let mut linked = link_dir(&shared, &shared.join("self"));
+        for (root, target) in roots.iter().zip(&targets) {
+            std::fs::create_dir_all(root).unwrap();
+            linked &= link_dir(target, &root.join("s"));
+        }
+        if !linked {
+            eprintln!("无法创建目录符号链接，跳过");
+            return;
+        }
+
+        let (files, linked) = load_sources(&roots, &SourceEncodings::default());
+        let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+        let loaded = roots[0].join("s/B.java");
+        assert_eq!(paths, [loaded.as_path()]);
+        let spellings = [
+            loaded,
+            roots[1].join("s/util/B.java"),
+            roots[2].join("s/util/B.java"),
+            shared.canonicalize().unwrap().join("util/B.java"),
+        ];
+        for path in &spellings {
+            let found = linked.spellings(path);
+            let expected = spellings.iter().zip([true, false, false, false]);
+            assert!(
+                expected
+                    .clone()
+                    .all(|(p, l)| found.contains(&(p.clone(), l))),
+                "{found:?}"
+            );
+        }
+        // 已删除的文件也认得出来
+        let gone = linked.spellings(&roots[2].join("s/util/gone/Gone.java"));
+        assert!(gone.contains(&(roots[0].join("s/gone/Gone.java"), true)));
+        assert!(linked.spellings(&roots[1].join("Own.java")).is_empty());
+
+        assert!(!linked.is_stale());
+        std::fs::rename(roots[1].join("s"), roots[1].join("t")).unwrap();
+        assert!(linked.is_stale());
     }
 
     /// 链接指回源码根自己（环）时不能死循环，根下的文件照常加载。

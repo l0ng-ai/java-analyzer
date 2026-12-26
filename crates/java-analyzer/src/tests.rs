@@ -1586,6 +1586,174 @@ fn classes_borrowed_by_a_maven_module_are_not_reported_missing() {
     client.shutdown();
 }
 
+/// `a`、`b`、`c` 的源码目录里各有一个指向同一目录的链接：文件只加载一份，归 `a`。
+#[cfg(unix)]
+#[test]
+fn sources_linked_into_several_modules_are_loaded_once() {
+    let pom = |artifact: &str, body: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+             <artifactId>{artifact}</artifactId><version>1</version>{body}</project>"
+        )
+    };
+    let root = pom(
+        "root",
+        "<packaging>pom</packaging><modules><module>a</module><module>b</module>\
+         <module>c</module></modules>",
+    );
+    let main = "package demo;\nimport demo.shared.util.Greeter;\nimport demo.shared.util.Late;\n\
+        import demo.shared.util.Gone;\nclass Main { Object made = Greeter.make(); }\n";
+    let greeter = "package demo.shared.util;\npublic class Greeter {\n    \
+        public static Object make() { return null; }\n}\n";
+    let main_path = |module: &str| format!("{module}/src/main/java/demo/Main.java");
+    let shared_path =
+        |module: &str, file: &str| format!("{module}/src/main/java/demo/shared/util/{file}.java");
+    let project = TempProject::new(&[
+        ("pom.xml", &root),
+        ("a/pom.xml", &pom("a", "")),
+        ("b/pom.xml", &pom("b", "")),
+        ("c/pom.xml", &pom("c", "")),
+        (&main_path("a"), main),
+        (&main_path("b"), main),
+        (&main_path("c"), main),
+        ("shared/util/Greeter.java", greeter),
+        ("jdk/release", "JAVA_VERSION=\"1.8.0_402\"\n"),
+    ]);
+    for module in ["a", "b", "c"] {
+        std::os::unix::fs::symlink(
+            "../../../../../shared",
+            project.path(&format!("{module}/src/main/java/demo/shared")),
+        )
+        .unwrap();
+    }
+    let mut object = class_bytes("java/lang/Object");
+    let superclass = object.len() - 10;
+    object[superclass..superclass + 2].fill(0);
+    write_jar(
+        &project.path("jdk/jre/lib/rt.jar"),
+        &[("java/lang/Object.class", object)],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "window": { "workDoneProgress": true },
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } },
+        }),
+        json!({ "jdkHome": project.path("jdk"), "maven": { "useCli": false } }),
+    );
+    client.wait_notification("$/progress", |p| {
+        p["token"] == "java-analyzer/load" && p["value"]["kind"] == "end"
+    });
+    for module in ["a", "b", "c"] {
+        client.open(&project.url(&main_path(module)), main);
+    }
+    let check = |client: &mut Client, missing: &[u64]| {
+        for module in ["a", "b", "c"] {
+            let report = client.request_raw(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": project.url(&main_path(module)) } }),
+            );
+            let unresolved: Vec<_> = report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["code"].as_str().unwrap().starts_with("unresolved-"))
+                .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+                .collect();
+            assert_eq!(unresolved, missing, "{module}: {report}");
+        }
+    };
+    let symbols = |client: &mut Client, name: &str| -> Vec<String> {
+        let found = client.request_raw("workspace/symbol", json!({ "query": name }));
+        let found = found.as_array().unwrap().iter();
+        found
+            .filter(|symbol| symbol["name"] == name)
+            .map(|symbol| symbol["location"]["uri"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let changed = |client: &mut Client, path: &str, kind: u32| {
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": project.url(path), "type": kind }] }),
+        );
+    };
+    check(&mut client, &[2, 3]);
+
+    // 新文件按别的模块的路径、按真实路径报告，三个模块都认得
+    let late = "package demo.shared.util;\npublic class Late {}\n";
+    for path in [shared_path("c", "Late"), "shared/util/Late.java".to_owned()] {
+        std::fs::write(project.path("shared/util/Late.java"), late).unwrap();
+        changed(&mut client, &path, 1);
+        check(&mut client, &[3]);
+        assert_eq!(symbols(&mut client, "Late").len(), 1, "{path}");
+        std::fs::remove_file(project.path("shared/util/Late.java")).unwrap();
+        changed(&mut client, &path, 3);
+        check(&mut client, &[2, 3]);
+    }
+    // 已经加载的文件按别的路径报告：每一份都更新，不留旧内容
+    let more = format!("{greeter}class More {{}}\n");
+    for (path, text, loaded, more) in [
+        (shared_path("a", "Greeter"), more.as_str(), 1, 1),
+        (shared_path("c", "Greeter"), more.as_str(), 2, 2),
+        ("shared/util/Greeter.java".to_owned(), greeter, 3, 0),
+    ] {
+        std::fs::write(project.path("shared/util/Greeter.java"), text).unwrap();
+        changed(&mut client, &path, 2);
+        assert_eq!(symbols(&mut client, "More").len(), more, "{path}");
+        assert_eq!(symbols(&mut client, "Greeter").len(), loaded, "{path}");
+        check(&mut client, &[2, 3]);
+    }
+
+    // 删除之后又建，只按 b 的路径报告：a 那一份也恢复
+    for (text, count) in [(None, 0), (Some(greeter), 2)] {
+        let path = project.path("shared/util/Greeter.java");
+        match text {
+            Some(text) => std::fs::write(path, text).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        changed(&mut client, &shared_path("b", "Greeter"), 2);
+        assert_eq!(symbols(&mut client, "Greeter").len(), count);
+    }
+
+    // 在 b 里改名并保存：a 那一份跟着更新
+    let opened = project.url(&shared_path("b", "Greeter"));
+    client.open(&opened, greeter);
+    let renamed = greeter.replace("Greeter", "Renamed");
+    std::fs::write(project.path("shared/util/Greeter.java"), &renamed).unwrap();
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": opened, "version": 2 },
+            "contentChanges": [{ "text": renamed }],
+        }),
+    );
+    client.notify_raw(
+        "textDocument/didSave",
+        json!({ "textDocument": { "uri": opened } }),
+    );
+    assert_eq!(symbols(&mut client, "Greeter"), Vec::<String>::new());
+    check(&mut client, &[1, 2, 3, 4]);
+
+    // 链接移除之后不再当作 b 的源码；变更按 a 的路径报告也要发现
+    std::fs::write(project.path("shared/util/Greeter.java"), greeter).unwrap();
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": opened } }),
+    );
+    std::fs::remove_file(project.path("b/src/main/java/demo/shared")).unwrap();
+    changed(&mut client, &shared_path("a", "Greeter"), 2);
+    client.wait_notification("$/progress", |p| {
+        p["token"] == "java-analyzer/load" && p["value"]["kind"] == "end"
+    });
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": project.url(&main_path("b")) } }),
+    );
+    assert_eq!(report["items"][0]["range"]["start"]["line"], 1, "{report}");
+    client.shutdown();
+}
+
 #[test]
 fn maven_runner_alias_does_not_hide_same_package_type() {
     let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\

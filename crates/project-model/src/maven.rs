@@ -3405,6 +3405,7 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
                 .chain(added)
                 .map(|dir| CompiledDir {
                     path: without_parent_dirs(source_path(eff, dir)),
+                    links: Vec::new(),
                     filters: filters.clone(),
                 })
                 .collect(),

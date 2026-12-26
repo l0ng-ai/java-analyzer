@@ -18,8 +18,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 pub use crate::loader::{
     decode, encoding_for_label, is_editorconfig, is_lombok_config, is_resource_file,
     is_spring_config, is_spring_metadata, is_spring_resource, load_dir_configs, load_java_files,
-    load_lombok_configs, load_spring_configs, read_file, read_file_lossy, select_source_root,
-    starts_with_utf8_bom, LoadedFile, SourceEncodings,
+    load_lombok_configs, load_sources, load_spring_configs, read_file, read_file_lossy,
+    select_source_root, starts_with_utf8_bom, LinkedDir, LinkedDirs, LoadedFile, SourceEncodings,
 };
 pub use crate::spelling::misspelled_components;
 pub use encoding_rs::Encoding;

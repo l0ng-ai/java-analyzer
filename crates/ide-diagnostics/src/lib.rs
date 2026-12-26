@@ -1881,7 +1881,11 @@ fn borrowed_import(
             hir::borrowed_qualified_type(db, file, &[segments, class].concat()).is_some()
         });
         // 别的按需导入也带进同名的类型时，用到它有歧义
-        let unique = |name: &hir::Name| hir::on_demand_import_candidates(db, file, name).is_empty();
+        let used = used_identifiers_in_file(db, file);
+        let unique = |name: &hir::Name| {
+            !used.contains(name.as_str())
+                || hir::on_demand_import_candidates(db, file, name).is_empty()
+        };
         return borrowed.next().is_some_and(unique) && borrowed.all(unique);
     }
     let Some((member, qualifier)) = segments.split_last() else {
@@ -3507,6 +3511,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
 ("/m1/a/Inherits.java", "import demo.Plain; import demo.Holder; class Inherits extends Holder { Plain.OnlyHere a; static class Nested { Plain.OnlyHere b; } }", &[]),
             ("/m1/a/ThisSuper.java", "import demo.*; class ThisSuper { Object a = Shared.Gone.this; String b = demo.Shared.Gone.super.toString(); }", &[UnresolvedName; 2]),
             ("/m1/a/StarClash.java", "import demo.sub.*; import other.*; class StarClash { Deep d; }", &[UnresolvedImport]),
+            ("/m1/a/StarUnused.java", "import demo.sub.*; import other.*; class StarUnused {}", &[]),
             ("/m1/a/Inaccessible.java", "import demo.Hidden; class Inaccessible {}", &[UnresolvedImport]),
             ("/m1/a/Excluded.java", "import demo.skip.Excluded; class Excluded1 {}", &[UnresolvedImport]),
             ("/m1/extra/OtherSet.java", "import demo.Shared; class OtherSet {}", &[UnresolvedImport]),
@@ -3564,6 +3569,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             let mut project = (**ws.project(&fx.db)).clone();
             let dir = |path: String, excludes: &[&str]| base_db::CompiledDir {
                 path: path.into(),
+                links: Vec::new(),
                 filters: vec![Arc::new(base_db::PathFilter {
                     includes: vec!["**/*.java".to_owned()],
                     excludes: excludes.iter().map(|s| s.to_string()).collect(),

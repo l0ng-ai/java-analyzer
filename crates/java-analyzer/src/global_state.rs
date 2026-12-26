@@ -146,6 +146,7 @@ pub struct ProjectLoad {
     pub class_path: base_db::ClassPaths,
     archive_stamps: ArchiveStamps,
     pub files: Vec<LoadedFile>,
+    pub linked_dirs: vfs::LinkedDirs,
     /// Spring 配置文件
     pub configs: Vec<LoadedFile>,
     /// 发起这次导入的客户端配置里的源码兜底编码
@@ -364,6 +365,7 @@ pub struct GlobalState {
     class_path: Arc<base_db::ClassPaths>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
     source_encodings: vfs::SourceEncodings,
+    linked_dirs: vfs::LinkedDirs,
     build_files: Vec<PathBuf>,
     /// 编辑器里打开着的文件及其版本号
     open_files: FxHashMap<FileId, i32>,
@@ -454,6 +456,7 @@ impl GlobalState {
             library_build_generation: 0,
             class_path: Arc::new(base_db::ClassPaths::default()),
             source_encodings: vfs::SourceEncodings::default(),
+            linked_dirs: vfs::LinkedDirs::default(),
             build_files: Vec::new(),
             open_files: FxHashMap::default(),
             pending_opens: Vec::new(),
@@ -1969,7 +1972,13 @@ impl GlobalState {
                 if let Some(text) = text.filter(|_| !self.is_misspelled(&path)) {
                     self.vfs_mut().set_disk_contents(&path, Some(text));
                 }
-                if is_build_file(&path) {
+                for copy in self.changed_copies(path.clone()) {
+                    if copy != path {
+                        let contents = self.read_from_disk(&copy);
+                        self.vfs_mut().set_disk_contents(&copy, contents);
+                    }
+                }
+                if is_build_file(&path) || self.linked_dirs.is_stale() {
                     self.start_project_load();
                 }
             }
@@ -2040,7 +2049,8 @@ impl GlobalState {
     /// 磁盘上的文件变了（来自客户端的通知或自带的监听器）。以磁盘的当前状态为准，
     /// 不依赖事件类型：监听器的事件可能合并、乱序。
     fn on_paths_changed(&mut self, paths: Vec<PathBuf>) {
-        let mut reload = false;
+        // 文件是经链接加载的，链接变了就要重新加载。变更不一定按链接的路径报告
+        let mut reload = self.linked_dirs.is_stale();
         let mut class_path_changed = false;
         for path in paths {
             if is_build_file(&path) || self.build_files.contains(&path) {
@@ -2050,12 +2060,14 @@ impl GlobalState {
             } else if path.extension().is_some_and(|ext| ext == "java")
                 || vfs::is_resource_file(&path)
             {
-                let contents = self.read_from_disk(&path);
-                // 从未见过、现在也不存在的文件不必登记
-                if contents.is_none() && self.vfs_mut().file_id(&path).is_none() {
-                    continue;
+                for path in self.changed_copies(path) {
+                    let contents = self.read_from_disk(&path);
+                    // 从未见过、现在也不存在的文件不必登记
+                    if contents.is_none() && self.vfs_mut().file_id(&path).is_none() {
+                        continue;
+                    }
+                    self.vfs_mut().set_disk_contents(&path, contents);
                 }
-                self.vfs_mut().set_disk_contents(&path, contents);
             }
         }
         if class_path_changed && self.class_path_refresh_at.is_none() {
@@ -2064,6 +2076,26 @@ impl GlobalState {
         if reload {
             self.start_project_load();
         }
+    }
+
+    /// `path` 变了以后要更新的文件：`path` 自己，以及同一个文件经链接从别的路径已经加载的每一份。
+    fn changed_copies(&self, path: PathBuf) -> Vec<PathBuf> {
+        let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+        let refresh = |copy: &Path, imported: bool| {
+            vfs.file_id(copy)
+                .is_some_and(|id| match vfs.is_overlaid(id) {
+                    // 源码根以外的文件关闭时不留，见 [`Self::release_open`]
+                    true => self.project.source_root_of(copy).is_some(),
+                    // 导入时加载的那一份删除之后又建了，要恢复
+                    false => vfs.exists(id) || imported,
+                })
+        };
+        let copies = self.linked_dirs.spellings(&path).into_iter();
+        copies
+            .filter(|(copy, imported)| *copy != path && refresh(copy, *imported))
+            .map(|(copy, _)| copy)
+            .chain([path.clone()])
+            .collect()
     }
 
     /// 源码根以下的部分和磁盘上的名字只差大小写：目录改过名，编辑器用的还是旧路径。
@@ -2132,6 +2164,7 @@ impl GlobalState {
         }
         let tx = self.task_tx.clone();
         let class_path = self.class_path.clone();
+        let linked_dirs = self.linked_dirs.clone();
         let handler = move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
             if matches!(event.kind, notify::EventKind::Access(_)) {
@@ -2146,7 +2179,8 @@ impl GlobalState {
                         && (is_build_file(path)
                             || vfs::is_resource_file(path)
                             || path.extension().is_some_and(|ext| ext == "java")
-                            || class_path.container_index(path).is_some())
+                            || class_path.container_index(path).is_some()
+                            || linked_dirs.contains(path))
                 })
                 .collect();
             if !paths.is_empty() {
@@ -2541,13 +2575,15 @@ impl GlobalState {
             .name("ja-project-load".to_owned())
             .spawn(move || {
                 base_db::set_lang(load_lang);
-                let project = project_model::load_window_projects(&windows, &options);
+                let mut project = project_model::load_window_projects(&windows, &options);
                 let archive_stamps = archive_stamps(&project.graph);
                 let class_path =
                     project_model::build_class_paths(&project.graph, &project.platforms);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
                     .with_fallback(fallback_encoding);
-                let files = vfs::load_java_files(&project.graph.all_source_roots(), &encodings);
+                let (files, linked_dirs) =
+                    vfs::load_sources(&project.graph.all_source_roots(), &encodings);
+                project.graph.add_linked_dirs(&linked_dirs);
                 let module_roots: Vec<PathBuf> = project
                     .graph
                     .modules
@@ -2567,6 +2603,7 @@ impl GlobalState {
                     class_path,
                     archive_stamps,
                     files,
+                    linked_dirs,
                     configs,
                     fallback_encoding,
                     lombok_configs,
@@ -2750,10 +2787,12 @@ impl GlobalState {
             class_path,
             mut archive_stamps,
             files,
+            linked_dirs,
             configs,
             fallback_encoding,
             lombok_configs,
         } = load;
+        self.linked_dirs = linked_dirs;
         for message in &project.messages {
             self.show_message(lsp_types::MessageType::WARNING, message.clone());
         }

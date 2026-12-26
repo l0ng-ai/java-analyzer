@@ -1467,6 +1467,7 @@ fn compilation(
         let dir_filters = dir.filters.iter().map(|idx| filters.get(*idx).cloned());
         Some(CompiledDir {
             path: dir.path.clone(),
+            links: Vec::new(),
             filters: dir_filters.collect::<Option<_>>()?,
         })
     });

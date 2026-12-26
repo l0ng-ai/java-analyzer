@@ -390,23 +390,24 @@ pub fn borrowed_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> Optio
     let (module, test) = file_place(db, from)?;
     let modules = &workspace(db).project(db).modules;
     let data = modules.get(module.0 as usize)?;
+    // 哪个目录带进编译的、在那个目录里的路径：两份都相同时是经链接加载了两次的同一个文件
     let compiled = |compilation: &base_db::Compilation, file: SourceFile| {
         let name = format!("{}.java", file.name(db));
-        let mut dirs = compilation.sources.iter();
-        dirs.any(|dir| dir.compiles(file.dir(db), &name))
+        let mut dirs = compilation.sources.iter().enumerate();
+        dirs.find_map(|(idx, dir)| Some((idx, dir.compiled_as(file.dir(db), &name)?)))
     };
-    if !compiled(&data.compilations[test as usize], from) {
-        return None;
-    }
+    compiled(&data.compilations[test as usize], from)?;
     // 和 javac 一样：先看一起编译的源码，再看类路径上第一个有它的地方
     let own = data.compilations[..=test as usize].iter().rev();
     let mut places = own.chain(
         dependencies(data, test).filter_map(|target| dependency_compilation(modules, target)),
     );
     let file = places.find_map(|compilation| {
-        let mut here = declared.iter().filter(|file| compiled(compilation, **file));
-        let first = here.next()?;
-        Some(here.next().is_none().then_some(*first))
+        let mut here = declared
+            .iter()
+            .filter_map(|file| Some((*file, compiled(compilation, *file)?)));
+        let (first, place) = here.next()?;
+        Some(here.all(|(_, other)| other == place).then_some(first))
     })??;
     let class = crate::class_in_file(db, file, binary_name);
     // `A$B` 是 `A.B` 的二进制名，源码里不能这样写
@@ -447,6 +448,10 @@ pub(crate) fn sees_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> bo
 #[salsa::tracked]
 pub fn borrows_sources(db: &dyn Db, ws: Workspace) -> bool {
     let modules = &ws.project(db).modules;
+    let mut compilations = modules.iter().flat_map(|module| &module.compilations);
+    if compilations.any(|c| c.sources.iter().any(|dir| !dir.links.is_empty())) {
+        return true;
+    }
     let mut roots: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
     let mut compiled: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
     for (idx, module) in modules.iter().enumerate() {
