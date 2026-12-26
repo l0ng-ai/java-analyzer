@@ -448,6 +448,64 @@ fn wait_until_loaded(client: &mut Client, project: &TempProject) {
 }
 
 #[test]
+fn hover_javadoc_generic_signatures_link_exact_overloads() {
+    let source = r#"
+import java.util.Map;
+public class Example {
+    public void take(Map<String,Integer> m, Integer n) {}
+    public void take(Map<String,Integer> m) {}
+    /**
+     * See {@link #take(java.util.Map<java.lang.String, java.lang.Integer>) map link}.
+     * {@link #take(java.util.Map, java.lang.Integer) two link}.
+     * {@link #take(java.util.Map<java.lang.String, Missing>) unresolved}.
+     */
+    public void sample() {}
+}
+"#;
+    let project = TempProject::new(&[("Example.java", source)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("Example.java");
+    client.open(&url, source);
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({
+            "textDocument": {"uri": url},
+            "position": position_of(source, "void sample", 0, 5),
+        }),
+    );
+    let markdown = hover["contents"]["value"].as_str().unwrap().to_owned();
+    client.shutdown();
+    let target = |needle| {
+        let p = position_of(source, needle, 0, 5);
+        let mut uri = url.clone();
+        uri.set_fragment(Some(&format!(
+            "L{},{}",
+            p["line"].as_u64().unwrap() + 1,
+            p["character"].as_u64().unwrap() + 1
+        )));
+        uri
+    };
+    assert!(
+        markdown.contains(&format!(
+            "[`map link`](<{}>)",
+            target("void take(Map<String,Integer> m)")
+        )),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains(&format!(
+            "[`two link`](<{}>)",
+            target("void take(Map<String,Integer> m, Integer n)")
+        )),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("`unresolved`") && !markdown.contains("[`unresolved`]"),
+        "{markdown}"
+    );
+}
+
+#[test]
 fn hover_preserves_resolved_workspace_javadoc_symbol_targets() {
     let source = r#"
 /**
