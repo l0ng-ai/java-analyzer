@@ -350,6 +350,33 @@ class Counter {
 }
 
 #[test]
+fn unicode_escaped_references_check_entire_token_and_lexical_context() {
+    let fx = fixture(
+        r#"
+class Counter {
+    int caf$0é;
+    int caféOther;
+    int read() { return caf\u00E9 + \u0063af\uu00e9 + c\u0061fé + caf\u00e9Other; }
+    String text = \u0022caf\u00e9\u0022;
+    \u002f\u002f caf\u00e9
+    int other() { // \u000A return caf\u00e9;
+    }
+}
+"#,
+    );
+    let pos = position(&fx);
+    let file = fx.file().source;
+    let text = file.text(&fx.db);
+    let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
+    let refs = ide_db::search::find_references(&fx.db, &def);
+    let raw: Vec<_> = refs.iter().map(|r| &text[r.range]).collect();
+    assert_eq!(
+        raw,
+        [r"caf\u00E9", r"\u0063af\uu00e9", r"c\u0061fé", r"caf\u00e9"]
+    );
+}
+
+#[test]
 fn references_keep_repeated_doc_links_separate_from_code() {
     let fx = fixture(
         r#"
