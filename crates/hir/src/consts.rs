@@ -197,11 +197,10 @@ fn literal(token: &syntax::SyntaxToken) -> Option<Constant> {
         SyntaxKind::LONG_LITERAL => {
             parse_integer(text.trim_end_matches(['l', 'L']), true).map(|v| Constant::Long(v as i64))
         }
-        SyntaxKind::FLOAT_LITERAL => {
-            parse_floating(text.trim_end_matches(['f', 'F'])).map(|v| Constant::Float(v as f32))
-        }
+        SyntaxKind::FLOAT_LITERAL => parse_floating(text.trim_end_matches(['f', 'F']), true)
+            .map(|v| Constant::Float(v as f32)),
         SyntaxKind::DOUBLE_LITERAL => {
-            parse_floating(text.trim_end_matches(['d', 'D'])).map(Constant::Double)
+            parse_floating(text.trim_end_matches(['d', 'D']), false).map(Constant::Double)
         }
         SyntaxKind::CHAR_LITERAL => {
             let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
@@ -242,13 +241,19 @@ fn parse_integer(text: &str, long: bool) -> Option<u64> {
     (value <= limit).then_some(value)
 }
 
-fn parse_floating(text: &str) -> Option<f64> {
+fn parse_floating(text: &str, float: bool) -> Option<f64> {
     let text = text.replace('_', "");
     if text.starts_with("0x") || text.starts_with("0X") {
         // 十六进制浮点很少见，不求值
         return None;
     }
-    text.parse().ok()
+    // Decimal float literals must round directly to binary32, not first to
+    // binary64 and then to binary32.
+    if float {
+        text.parse::<f32>().ok().map(f64::from)
+    } else {
+        text.parse().ok()
+    }
 }
 
 /// 字符 / 字符串字面量里的转义。

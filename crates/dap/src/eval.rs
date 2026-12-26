@@ -124,6 +124,9 @@ fn parse_floating(text: &str, float: bool) -> Option<f64> {
     match text.strip_prefix("0x").or(text.strip_prefix("0X")) {
         Some(hex) if float => syntax::parse_hex_floating(hex, 24, -126, 127),
         Some(hex) => syntax::parse_hex_floating(hex, 53, -1022, 1023),
+        // Round directly to the literal's precision; parsing via f64 can
+        // move a decimal across the midpoint of two adjacent f32 values.
+        None if float => text.parse::<f32>().ok().map(f64::from),
         None => text.parse().ok(),
     }
 }
