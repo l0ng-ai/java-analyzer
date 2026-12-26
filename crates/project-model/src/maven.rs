@@ -12,7 +12,6 @@
 
 use std::{
     borrow::Cow,
-    cell::OnceCell,
     cmp::Ordering,
     collections::VecDeque,
     path::{Component, Path, PathBuf},
@@ -1387,6 +1386,7 @@ fn os_matches(os: &XmlNode, os_name: &str, os_arch: &str) -> bool {
 }
 
 /// 一个 JDK 的 `java.version`，区间要比较的数字先拆好。
+#[derive(Clone)]
 struct JavaVersion {
     text: String,
     numbers: Vec<Option<i32>>,
@@ -3265,6 +3265,10 @@ pub(crate) fn set_activation_jdk(jdk_version: Option<&str>) {
 
 /// 收集 reactor 里所有模块的 pom.xml（根在前）。
 fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
+    visit_reactor(pom_path, out, &mut |_| {});
+}
+
+fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(&RawPom)) {
     if out.iter().any(|p| p == pom_path) || out.len() > 2000 {
         return;
     }
@@ -3272,6 +3276,7 @@ fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
         return;
     };
     out.push(pom_path.to_path_buf());
+    visit(&raw);
     let dir = pom_path.parent().unwrap_or(Path::new("."));
     for module in &raw.modules {
         let mut path = dir.join(module);
@@ -3279,7 +3284,7 @@ fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
             path = path.join("pom.xml");
         }
         if path.is_file() {
-            collect_reactor(&path, out);
+            visit_reactor(&path, out, visit);
         }
     }
 }
@@ -3679,17 +3684,92 @@ pub struct MavenRoot {
     pub use_cli: bool,
 }
 
+/// What reading the POMs of a project needs besides the files: found once per project, as it looks
+/// for `mvn` and reads its settings.
+struct PomSettings {
+    jdk: Option<JavaVersion>,
+    user_properties: FxHashMap<String, String>,
+    settings_properties: FxHashMap<String, String>,
+    profiles: ExplicitProfiles,
+}
+
+impl PomSettings {
+    fn current() -> Self {
+        PomSettings {
+            jdk: ACTIVATION_JDK.with_borrow(Clone::clone),
+            user_properties: USER_PROPERTIES.with_borrow(Clone::clone),
+            settings_properties: SETTINGS_PROPERTIES.with_borrow(Clone::clone),
+            profiles: EXPLICIT_PROFILES.with_borrow(Clone::clone),
+        }
+    }
+
+    fn apply(&self) {
+        ACTIVATION_JDK.set(self.jdk.clone());
+        USER_PROPERTIES.set(self.user_properties.clone());
+        SETTINGS_PROPERTIES.set(self.settings_properties.clone());
+        EXPLICIT_PROFILES.set(self.profiles.clone());
+    }
+}
+
+/// A project before its dependencies are resolved.
+struct Reactor {
+    settings: PomSettings,
+    poms: Vec<PathBuf>,
+    names: ModuleNames,
+}
+
+fn read_reactor(root: &MavenRoot, setup: &ResolvedSetup) -> Reactor {
+    let root_pom = root.pom.as_path();
+    set_activation_jdk(root.jdk_version.as_deref());
+    let (profiles, skipped) = set_user_properties(root_pom, &setup.profiles);
+    if let Some(reason) = skipped {
+        tracing::info!(
+            "Maven 工程 {} 不用 settings.xml 的 <activeProfiles>：{reason}",
+            root_pom.display()
+        );
+    }
+    if !profiles.is_empty() {
+        let profiles: Vec<String> = profiles
+            .iter()
+            .map(|(id, source)| format!("{id}（{source}）"))
+            .collect();
+        tracing::info!(
+            "Maven 工程 {} 指定激活的 profile：{}",
+            root_pom.display(),
+            profiles.join("、")
+        );
+    }
+    let _memo = LocalParentsMemo::start();
+    let mut poms = Vec::new();
+    let mut names = ModuleNames::default();
+    visit_reactor(root_pom, &mut poms, &mut |pom| {
+        let group = pom.group.as_ref();
+        if let Some(group) = group.or_else(|| pom.parent.as_ref().map(|p| &p.group)) {
+            names.insert((group.clone(), pom.artifact.clone()));
+        }
+    });
+    Reactor {
+        settings: PomSettings::current(),
+        poms,
+        names,
+    }
+}
+
 fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenImport>> {
-    let coordinates = OnceCell::new();
-    let coordinates =
-        || coordinates.get_or_init(|| roots.iter().map(|root| module_names(root, setup)).collect());
+    let mut coordinates: Vec<ModuleNames> = Vec::new();
+    let mut reactors = Vec::new();
+    for root in roots {
+        let reactor = read_reactor(root, setup);
+        coordinates.push(reactor.names);
+        reactors.push((reactor.settings, reactor.poms));
+    }
     let mut imports: Vec<Option<MavenImport>> = Vec::new();
     let mut waiting: Vec<(usize, ResolvedRoot)> = Vec::new();
-    for (i, root) in roots.iter().enumerate() {
-        let resolved = resolve_root(root, setup);
+    for ((i, root), (settings, poms)) in roots.iter().enumerate().zip(reactors) {
+        let resolved = resolve_root(root, settings, poms, setup);
         imports.push(match resolved {
             Some(resolved)
-                if roots.len() > 1 && can_share_run(i, &resolved, setup, coordinates) =>
+                if roots.len() > 1 && can_share_run(i, &resolved, setup, &coordinates) =>
             {
                 waiting.push((i, resolved));
                 None
@@ -3698,7 +3778,7 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
         });
     }
     if waiting.len() > 1 {
-        confirm_failures(&mut waiting, coordinates(), setup);
+        confirm_failures(&mut waiting, &coordinates, setup);
     }
     for (i, resolved) in waiting {
         imports[i] = Some(resolved.finish(setup));
@@ -3709,6 +3789,7 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
 /// 静态解析、下载过缺件的工程。
 struct ResolvedRoot<'a> {
     root: &'a MavenRoot,
+    settings: PomSettings,
     poms: Vec<PathBuf>,
     import: MavenImport,
     elapsed: Duration,
@@ -3751,8 +3832,7 @@ impl ResolvedRoot<'_> {
             let module_dirs = module_dirs(&self.poms);
             let run_alone = || reactor_dependency_lists(&self.root.pom, &module_dirs, setup);
             let import = |lists: &DependencyLists| {
-                set_activation_jdk(self.root.jdk_version.as_deref());
-                set_user_properties(&self.root.pom, &setup.profiles);
+                self.settings.apply();
                 let _memo = LocalParentsMemo::start();
                 import_once(&self.poms, &setup.repo, Some(lists)).0
             };
@@ -3781,31 +3861,16 @@ fn module_dirs(poms: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// 静态解析 `root`，本地仓库里缺的构件让 Maven 下载。
-fn resolve_root<'a>(root: &'a MavenRoot, setup: &ResolvedSetup) -> Option<ResolvedRoot<'a>> {
+fn resolve_root<'a>(
+    root: &'a MavenRoot,
+    settings: PomSettings,
+    poms: Vec<PathBuf>,
+    setup: &ResolvedSetup,
+) -> Option<ResolvedRoot<'a>> {
     let root_pom = root.pom.as_path();
-    set_activation_jdk(root.jdk_version.as_deref());
-    let (profiles, skipped) = set_user_properties(root_pom, &setup.profiles);
-    if let Some(reason) = skipped {
-        tracing::info!(
-            "Maven 工程 {} 不用 settings.xml 的 <activeProfiles>：{reason}",
-            root_pom.display()
-        );
-    }
-    if !profiles.is_empty() {
-        let profiles: Vec<String> = profiles
-            .iter()
-            .map(|(id, source)| format!("{id}（{source}）"))
-            .collect();
-        tracing::info!(
-            "Maven 工程 {} 指定激活的 profile：{}",
-            root_pom.display(),
-            profiles.join("、")
-        );
-    }
-    let _memo = LocalParentsMemo::start();
     let start = Instant::now();
-    let mut poms = Vec::new();
-    collect_reactor(root_pom, &mut poms);
+    settings.apply();
+    let _memo = LocalParentsMemo::start();
     if poms.is_empty() {
         return None;
     }
@@ -3822,6 +3887,7 @@ fn resolve_root<'a>(root: &'a MavenRoot, setup: &ResolvedSetup) -> Option<Resolv
     let done = |poms, import, listing| {
         Some(ResolvedRoot {
             root,
+            settings,
             poms,
             import,
             elapsed: start.elapsed(),
@@ -3933,15 +3999,6 @@ fn resolve_root<'a>(root: &'a MavenRoot, setup: &ResolvedSetup) -> Option<Resolv
 /// 一个工程各模块的 (groupId, artifactId)。
 type ModuleNames = FxHashSet<(String, String)>;
 
-fn module_names(root: &MavenRoot, setup: &ResolvedSetup) -> ModuleNames {
-    set_activation_jdk(root.jdk_version.as_deref());
-    set_user_properties(&root.pom, &setup.profiles);
-    let _memo = LocalParentsMemo::start();
-    let mut poms = Vec::new();
-    collect_reactor(&root.pom, &mut poms);
-    poms.iter().filter_map(|pom| pom_coordinates(pom)).collect()
-}
-
 /// `group:artifact` 是别的工程的模块。
 fn of_another_root(root: usize, coordinates: &[ModuleNames], group: &str, artifact: &str) -> bool {
     let key = (group.to_owned(), artifact.to_owned());
@@ -4013,11 +4070,11 @@ fn same_downloads(mvn_dir: &Path) -> bool {
 /// - 单独运行时 Maven 能用的仓库，下载缺件时都用过了：别的工程的模块如果发布过，已经在本地仓库里；
 /// - 依赖、父 POM、BOM 里没有别的工程发布过的模块：合并之后读到的会是工作区里的 POM；
 /// - 父 POM 和 BOM 都找得到，没有坐标相同的模块：否则 Maven 拒绝整次运行。
-fn can_share_run<'a>(
+fn can_share_run(
     index: usize,
     root: &ResolvedRoot,
     setup: &ResolvedSetup,
-    coordinates: impl Fn() -> &'a Vec<ModuleNames>,
+    coordinates: &[ModuleNames],
 ) -> bool {
     let facts = &root.import.facts;
     if root.listing.as_ref().is_none_or(|l| l.lists.is_some())
@@ -4031,7 +4088,6 @@ fn can_share_run<'a>(
     if maven_config_dir(&root.root.pom).is_some_and(|dir| !same_downloads(&dir.join(".mvn"))) {
         return false;
     }
-    let coordinates = coordinates();
     let has_sibling = |m: &IncompleteModule| !missing_siblings(index, m, coordinates).is_empty();
     coordinates[index].len() == root.poms.len()
         && facts.incomplete_modules.iter().all(has_sibling)
@@ -7773,6 +7829,70 @@ mod tests {
             assert_eq!(maven.runs(), ["a", "combined 2"], "{body}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Several projects are read before the first is resolved: each keeps its own JDK, properties
+    /// and profiles.
+    #[test]
+    fn projects_keep_their_own_settings() {
+        let dir = temp_dir("own-settings");
+        let setup = ResolvedSetup {
+            repo: dir.join("repo"),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        for (name, config) in [
+            ("a", "-Drelease=11 -Pextra"),
+            ("b", "-Drelease=17"),
+            ("c", ""),
+        ] {
+            root(
+                &dir,
+                name,
+                "<packaging>pom</packaging><properties><release>8</release>\
+                 <maven.compiler.release>${release}</maven.compiler.release></properties>\
+                 <profiles><profile><id>extra</id><modules><module>extra</module></modules></profile>\
+                 <profile><activation><jdk>21</jdk></activation><modules><module>new</module></modules></profile></profiles>",
+            );
+            write(&dir.join(name).join(".mvn/maven.config"), config);
+            for module in ["extra", "new"] {
+                write(
+                    &dir.join(name).join(module).join("pom.xml"),
+                    &format!(
+                        "<project><parent><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version></parent>\
+                         <artifactId>{name}-{module}</artifactId></project>"
+                    ),
+                );
+            }
+        }
+        let root = |name: &str, jdk: &str| MavenRoot {
+            pom: dir.join(name).join("pom.xml"),
+            jdk_version: Some(jdk.to_owned()),
+            use_cli: false,
+        };
+        let modules = |import: Option<MavenImport>| -> Vec<(String, Option<u32>)> {
+            let modules = import.unwrap().modules.into_iter();
+            modules.map(|m| (m.name, m.language_level)).collect()
+        };
+        let roots = [
+            root("a", "17.0.1"),
+            root("b", "21.0.1"),
+            root("c", "17.0.1"),
+        ];
+        let together: Vec<_> = super::import_with(&roots, &setup)
+            .into_iter()
+            .map(modules)
+            .collect();
+        let level = |name: &str, level| (name.to_owned(), Some(level));
+        assert_eq!(
+            together,
+            [
+                vec![level("a", 11), level("a-extra", 11)],
+                vec![level("b", 17), level("b-new", 17)],
+                vec![level("c", 8)],
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 一个工程在另一个的 `<modules>`（也可以是 profile 里的）里：只列一次，结果两个都用。
