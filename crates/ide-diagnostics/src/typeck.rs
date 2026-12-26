@@ -1759,6 +1759,38 @@ fn static_context(
     }
 }
 
+/// An ordinary local class declared in an instance context has an
+/// immediately enclosing instance, even though a local class declared in a
+/// static context does not. Find the actual lexical declaration rather than
+/// guessing from the LOCAL_CLASS flag or its binary name.
+fn local_class_required_outer(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    class: ClassId,
+) -> Option<ClassId> {
+    let source = Definition::Class(class).source(db)?;
+    if source.file != file {
+        return None;
+    }
+    let root = base_db::parse(db, file).syntax_node();
+    let decl = root
+        .covering_element(source.full_range)
+        .ancestors()
+        .find_map(ast::ClassDecl::cast)?;
+    if decl.syntax().text_range() != source.full_range
+        || !innermost_instance_available(decl.syntax())
+    {
+        return None;
+    }
+    let body = decl
+        .syntax()
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.kind() == SyntaxKind::CLASS_BODY)?;
+    class_of_body_scope(sema, file, &body)
+}
+
 /// 静态上下文里 `new` 非静态的成员类（内部类）：创建它需要一个外层类实例。
 fn inner_class_instantiation(
     db: &dyn Db,
@@ -1779,12 +1811,18 @@ fn inner_class_instantiation(
         let Some(data) = class_header(db, *class) else {
             continue;
         };
-        // 静态成员类、局部类和匿名类都不需要外层实例
-        if data.flags.is_static() || data.flags.contains(Modifiers::LOCAL_CLASS) {
+        if data.flags.is_static() {
             continue;
         }
-        // 子类的实例也能当外层实例（可以从实例方法里 new 继承来的内部类）
-        let Some(outer) = hir::outer_class(db, *class) else {
+        // A source local class needs the enclosing instance of its lexical
+        // declaration only when that declaration is in an instance context.
+        // Keep the existing member-class path for other inner classes.
+        let outer = if data.flags.contains(Modifiers::LOCAL_CLASS) {
+            local_class_required_outer(db, sema, file, *class)
+        } else {
+            hir::outer_class(db, *class)
+        };
+        let Some(outer) = outer else {
             continue;
         };
         if instance_available(db, sema, file, new.syntax(), outer, false) != Some(false) {

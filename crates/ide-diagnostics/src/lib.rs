@@ -16283,6 +16283,41 @@ class Main {
         assert_eq!(reported, ["Inner", "Inner"], "{diags:?}");
     }
 
+    #[test]
+    fn local_class_creation_needs_instance_of_its_declaration_context() {
+        let diags = without_unused(check(
+            r#"
+class Creation {
+    void instance() {
+        class Plain {}
+        class Nested { static Object bad() { return new Plain(); } }
+        class Good { Object ok() { return new Plain(); } }
+        new Plain();
+    }
+    static void staticNoCapture() {
+        class Plain {}
+        class Nested { static Object ok() { return new Plain(); } }
+        new Plain();
+    }
+    void instanceRecord() {
+        record R(int v) {}
+        class Nested { static Object ok() { return new R(1); } }
+    }
+    void instanceEnum() {
+        enum E { A }
+        class Nested { static Object ok() { return E.A; } }
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(errors, ["Plain"], "{diags:?}");
+    }
+
     /// `outer.new Inner()`：限定符的类型是已知的类、继承链可靠却没有这个成员类时报告
     /// （javac: cannot find symbol），外层类的同名成员类不算数。限定符上有这个成员类
     /// （含继承来的）、没有限定符的 `new Inner()` 都不报。
