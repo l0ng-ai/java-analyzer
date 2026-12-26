@@ -4717,3 +4717,63 @@ class Sub extends Main {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+const FLOAT_PROMOTION_JAVA: &str = r#"package demo;
+public class FloatPromotion {
+    public static void main(String[] args) {
+        long midpoint = (1L << 54) + (1L << 30);
+        long hi = midpoint + 1;
+        long low = midpoint - 1;
+        System.out.println("stop");
+        System.out.println(hi + 0f);
+        System.out.println(low + 0f);
+    }
+}
+"#;
+
+#[test]
+fn evaluate_long_float_promotion_without_double_rounding() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("long-float-promotion");
+    let source = dir.join("src/demo/FloatPromotion.java");
+    write(&source, FLOAT_PROMOTION_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = FLOAT_PROMOTION_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.FloatPromotion", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (expression, expected) in [
+        ("Float.floatToRawIntBits(hi + 0f)", "1518338049"),
+        ("Float.floatToRawIntBits(low + 0f)", "1518338048"),
+        ("Float.floatToRawIntBits(-hi + 0f)", "-629145599"),
+        ("Float.floatToRawIntBits(-low + 0f)", "-629145600"),
+        ("hi == (float) hi", "true"),
+        ("hi < (float) hi", "false"),
+        ("hi > (float) low", "true"),
+        ("Float.floatToRawIntBits(hi - (float) hi)", "0"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}

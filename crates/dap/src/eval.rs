@@ -772,6 +772,41 @@ mod tests {
     }
 
     #[test]
+    fn long_to_float_binary_promotion_rounds_directly() {
+        use SyntaxKind::*;
+        // At 2^54, the adjacent float values are 2^31 apart. One either
+        // side of their midpoint must round differently, even though both
+        // longs round to the same intermediate double. Expected IEEE bits
+        // were obtained from actual javac / Java 21.
+        let hi = Value::Long(18_014_399_583_223_809);
+        let lo = Value::Long(18_014_399_583_223_807);
+        let neg_hi = Value::Long(-18_014_399_583_223_809);
+        let neg_lo = Value::Long(-18_014_399_583_223_807);
+        for (value, bits) in [
+            (hi, 0x5a80_0001),
+            (lo, 0x5a80_0000),
+            (neg_hi, 0xda80_0001),
+            (neg_lo, 0xda80_0000),
+        ] {
+            let Value::Float(result) = binary(PLUS, value, Value::Float(0.0)).unwrap() else {
+                panic!("expected float");
+            };
+            assert_eq!(result.to_bits(), bits);
+        }
+        let upper = Value::Float(f32::from_bits(0x5a80_0001));
+        let lower = Value::Float(f32::from_bits(0x5a80_0000));
+        assert_eq!(binary(EQ_EQ, hi, upper).unwrap(), Value::Boolean(true));
+        assert_eq!(binary(LT, hi, upper).unwrap(), Value::Boolean(false));
+        assert_eq!(binary(GT, hi, lower).unwrap(), Value::Boolean(true));
+        assert_eq!(binary(MINUS, hi, upper).unwrap(), Value::Float(0.0));
+        // Double promotion still uses double precision.
+        assert_eq!(
+            binary(PLUS, hi, Value::Double(0.0)).unwrap(),
+            Value::Double(18_014_399_583_223_808.0)
+        );
+    }
+
+    #[test]
     fn arithmetic() {
         use SyntaxKind::*;
         assert_eq!(
