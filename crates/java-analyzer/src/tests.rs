@@ -450,14 +450,16 @@ fn wait_until_loaded(client: &mut Client, project: &TempProject) {
 #[test]
 fn hover_javadoc_generic_signatures_link_exact_overloads() {
     let source = r#"
-import java.util.Map;
+class Box<A,B> {}
+class S {}
+class N {}
 public class Example {
-    public void take(Map<String,Integer> m, Integer n) {}
-    public void take(Map<String,Integer> m) {}
+    public void take(Box<S,N> m, N n) {}
+    public void take(Box<S,N> m) {}
     /**
-     * See {@link #take(java.util.Map<java.lang.String, java.lang.Integer>) map link}.
-     * {@link #take(java.util.Map, java.lang.Integer) two link}.
-     * {@link #take(java.util.Map<java.lang.String, Missing>) unresolved}.
+     * See {@link #take(Box<S,N>) map link}.
+     * {@link #take(Box, N) two link}.
+     * {@link #take(Box<S,Missing>) unresolved}.
      */
     public void sample() {}
 }
@@ -488,14 +490,14 @@ public class Example {
     assert!(
         markdown.contains(&format!(
             "[`map link`](<{}>)",
-            target("void take(Map<String,Integer> m)")
+            target("void take(Box<S,N> m)")
         )),
         "{markdown}"
     );
     assert!(
         markdown.contains(&format!(
             "[`two link`](<{}>)",
-            target("void take(Map<String,Integer> m, Integer n)")
+            target("void take(Box<S,N> m, N n)")
         )),
         "{markdown}"
     );
