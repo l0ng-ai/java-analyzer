@@ -46,6 +46,7 @@ pub use crate::{
         LibraryMethodSource,
     },
     lombok::{lombok_onx_element, AccessorKind},
+    lombok_constructors::CONSTRUCTORS as LOMBOK_CONSTRUCTORS,
     lower::{
         is_compact_source, lower_file, lower_file_with, lower_modifiers, lower_param_type,
         lower_type, param_null_annotation, SourceMap,

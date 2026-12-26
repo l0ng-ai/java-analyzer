@@ -2048,7 +2048,7 @@ pub(crate) fn apply(
                     None => continue,
                 },
             };
-            (capitalize(name), m.ret.clone(), m.type_params.clone())
+            (name.to_owned(), m.ret.clone(), m.type_params.clone())
         } else {
             continue;
         };

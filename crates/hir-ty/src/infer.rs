@@ -10,7 +10,7 @@
 //! 相对于子树起点的范围存放，只依赖这棵子树和签名。别的体里的编辑、让这个体挪动位置的编辑
 //! 都不会让它重新推断；对外的 [`InferenceResult`] 在查询时把范围换算到文件里的当前位置。
 
-mod expr;
+pub(crate) mod expr;
 mod pattern_scope;
 
 pub(crate) use expr::hierarchy_resolved;

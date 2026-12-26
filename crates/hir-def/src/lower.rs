@@ -419,7 +419,7 @@ impl Ctx<'_> {
         let known = |what| {
             let unknown_config = match what {
                 Known::Constructors => self.lombok_config.unknown_constructors,
-                Known::Members => self.lombok_config.unknown_members,
+                Known::Members | Known::Statics => self.lombok_config.unknown_members,
             };
             kind == ClassKind::Class
                 && !unknown_config
@@ -438,6 +438,14 @@ impl Ctx<'_> {
             f.name
                 .starts_with(|c: char| !c.is_ascii() && c.is_lowercase())
         });
+        let unnamed = self.lombok_config.unknown_members
+            || matches!(kind, ClassKind::Interface | ClassKind::Annotation);
+        if crate::lombok_constructors::is_known(decl, &self.imports, Known::Statics)
+            && !(unnamed
+                && crate::lombok_constructors::adds_configured_statics(decl, &self.imports))
+        {
+            data.flags.insert(Modifiers::LOMBOK_KNOWN_STATICS);
+        }
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         let members = &mut self.classes[slot + 1..];
         for mut generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config, members) {
@@ -490,7 +498,7 @@ impl Ctx<'_> {
         for member in members {
             match member {
                 ast::Member::FieldDecl(field) => {
-                    if has_unmodeled_lombok(field.modifier_list(), &[]) {
+                    if has_unmodeled_lombok(field.modifier_list(), &["Delegate"]) {
                         data.flags.insert(Modifiers::LOMBOK_UNMODELED_METHODS);
                     }
                     self.lower_field(&field, is_interface, data, lombok);
@@ -504,10 +512,14 @@ impl Ctx<'_> {
                         method.modifier_list(),
                         method.param_list(),
                     ));
-                    if has_unmodeled_lombok(method.modifier_list(), &["Delegate"]) {
+                    if has_unmodeled_lombok(method.modifier_list(), &["Delegate"])
+                        || annotated_after_type_params(&method, |name| {
+                            name.rsplit('.').next() == Some("Delegate")
+                        })
+                    {
                         data.flags.insert(Modifiers::LOMBOK_UNMODELED_METHODS);
                     }
-                    if has_builder_after_type_params(&method) {
+                    if annotated_after_type_params(&method, crate::lombok::is_builder_annotation) {
                         data.flags.insert(Modifiers::LOMBOK_MEMBER_GENERATES);
                     }
                     if crate::lombok_constructors::has_builder(method.modifier_list()) {
@@ -699,7 +711,9 @@ impl Ctx<'_> {
             name: Name::default(),
             binary_name: binary_name.clone(),
             kind: ClassKind::Class,
-            flags: Modifiers(Modifiers::LOCAL_CLASS | Modifiers::ANONYMOUS),
+            flags: Modifiers(
+                Modifiers::LOCAL_CLASS | Modifiers::ANONYMOUS | Modifiers::LOMBOK_KNOWN_STATICS,
+            ),
             type_params: Vec::new(),
             superclass: Some(superclass),
             interfaces: Vec::new(),
@@ -1057,16 +1071,16 @@ pub fn lower_modifiers(list: Option<ast::ModifierList>) -> (Modifiers, Vec<SmolS
     (flags, annotations)
 }
 
-/// 泛型方法的 `@Builder` 写在类型参数后面（`static <T> @Builder Foo of(T t)`，语法树里在返回类型上）。
-/// 这种还不生成构建器，只记下类里有看不见的成员类型。
-fn has_builder_after_type_params(method: &ast::MethodDecl) -> bool {
+/// 泛型方法的注解写在类型参数后面（`static <T> @Builder Foo of(T t)`，语法树里在返回类型上）。
+/// 这种还不生成成员，只记下类里有看不见的成员。
+fn annotated_after_type_params(method: &ast::MethodDecl, is: impl Fn(&str) -> bool) -> bool {
     method.type_param_list().is_some()
         && method.return_type().is_some_and(|ty| {
             ty.syntax()
                 .descendants()
                 .filter_map(ast::Annotation::cast)
                 .filter_map(|annotation| annotation.name())
-                .any(|name| crate::lombok::is_builder_annotation(&name.text()))
+                .any(|name| is(&name.text()))
         })
 }
 
@@ -1074,7 +1088,9 @@ fn has_builder_after_type_params(method: &ast::MethodDecl) -> bool {
 fn has_unmodeled_lombok(modifiers: Option<ast::ModifierList>, more: &[&str]) -> bool {
     modifiers
         .iter()
-        .flat_map(|list| list.annotations())
+        // `@Getter(onMethod_ = @Delegate)` 的也算
+        .flat_map(|list| list.syntax().descendants())
+        .filter_map(ast::Annotation::cast)
         .filter_map(|annotation| annotation.name()?.segments().pop())
         .any(|name| matches!(name.as_str(), "WithBy" | "Wither") || more.contains(&name.as_str()))
 }

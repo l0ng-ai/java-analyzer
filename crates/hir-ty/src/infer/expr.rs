@@ -1158,7 +1158,7 @@ fn arity_never_matches(
 
 /// 注解名去掉 `@` 和参数后的路径：`@Getter(value=NONE)` → `Getter`，
 /// `@Builder.Default` → `Builder.Default`。
-fn annotation_path(annotation: &str) -> &str {
+pub(crate) fn annotation_path(annotation: &str) -> &str {
     annotation
         .strip_prefix('@')
         .unwrap_or(annotation)
@@ -1169,7 +1169,11 @@ fn annotation_path(annotation: &str) -> &str {
 
 /// 类自己的注解里有没有 Lombok 注解；`name` 给出时只算这个简单名的注解。
 /// 简单名按类所在文件的 import 解析（`@Data` + `import lombok.Data;` 是 Lombok 的）。
-fn has_lombok_annotation(db: &dyn base_db::Db, class: ClassId, name: Option<&str>) -> bool {
+pub(crate) fn has_lombok_annotation(
+    db: &dyn base_db::Db,
+    class: ClassId,
+    name: Option<&str>,
+) -> bool {
     let Some(data) = class_header(db, class) else {
         return false;
     };
@@ -1327,15 +1331,6 @@ fn lombok_annotation_adds(
     })
 }
 
-/// 生成构造器（以及 `staticName` 这样的静态工厂方法）的 Lombok 注解。
-const LOMBOK_CONSTRUCTORS: &[&str] = &[
-    "Data",
-    "Value",
-    "NoArgsConstructor",
-    "AllArgsConstructor",
-    "RequiredArgsConstructor",
-];
-
 /// `getName` / `setName` / `isName` / `withName` 里的 `Name`；不是访问器的写法返回 `None`。
 /// `any_case`：`getaField` 也算，beanspec 的规则和 ASCII 以外的字母会这样。
 fn accessor_property(name: &str, any_case: bool) -> Option<&str> {
@@ -1385,9 +1380,9 @@ fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) 
     // 静态工厂方法的名字可能取不出来（写成了常量）
     if property.is_none()
         && !known
-        && LOMBOK_CONSTRUCTORS
+        && hir_def::LOMBOK_CONSTRUCTORS
             .iter()
-            .any(|annotation| has_lombok_annotation(db, class, Some(annotation)))
+            .any(|path| has_lombok_annotation(db, class, path.rsplit('.').next()))
     {
         return false;
     }
@@ -1403,7 +1398,7 @@ fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) 
 
 /// 比 [`lombok_surely_lacks_method`] 多认日志注解和别的库的注解，名字则比得更宽：前缀可以来自外层类的
 /// `@Accessors`、`lombok.config` 或者算不出来的常量，所以某个字段的名字以它结尾就不算确定。
-fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
+pub(crate) fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
     let Some(data) = class_data(db, class) else {
         return false;
     };
@@ -1414,10 +1409,7 @@ fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) 
     if has_unmodeled_lombok_members(db, class)
         || has_other_lombok_annotation(db, class, true)
         // 静态工厂方法的名字可能取不出来
-        || !data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | Modifiers::LOMBOK_KNOWN_MEMBERS)
-            && LOMBOK_CONSTRUCTORS
-                .iter()
-                .any(|annotation| has_lombok_annotation(db, class, Some(annotation)))
+        || crate::lombok_may_add_static(db, class, name)
     {
         return false;
     }

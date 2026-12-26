@@ -1404,7 +1404,12 @@ fn unresolved_qualified_names(
             Prefix::Class(class) => match hir::member_type(db, class, &text) {
                 Some(member) => Prefix::Class(member),
                 None => {
-                    if !hierarchy_is_resolved(db, class) || typeck::lombok_involved(db, class) {
+                    let supers = hir::all_supers(db, class);
+                    let mut classes = std::iter::once(class).chain(supers.iter().copied());
+                    if !hierarchy_is_resolved(db, class)
+                        || typeck::lombok_involved(db, class)
+                            && classes.any(|class| hir::lombok_may_add_static(db, class, &text))
+                    {
                         return None;
                     }
                     return Some(unresolved_segment(&names[..idx + 2], name));
@@ -15793,8 +15798,11 @@ class Worker extends Parent {
 //- /app/Parent.java
 package app;
 class Parent {
-    @lombok.Data Runnable task;
+    @lombok.experimental.Delegate Runnable task;
 }
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
 //- /lombok/Data.java
 package lombok;
 public @interface Data {}
@@ -15806,8 +15814,194 @@ public @interface Data {}
                 (DiagnosticCode::UninitializedFinalField, "UNSET".to_owned()),
                 (DiagnosticCode::InvalidOverride, "Override".to_owned()),
                 (DiagnosticCode::InvalidOverride, "Override".to_owned()),
+                (DiagnosticCode::InvalidOverride, "Override".to_owned()),
             ],
             "{diags:?}"
+        );
+    }
+
+    /// 只有 Lombok 可能加的东西才不报：用了 Lombok 的类里，别的检查照常。
+    #[test]
+    fn lombok_class_is_checked_except_for_what_it_generates() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data { String staticConstructor() default ""; }
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {
+    boolean lazy() default false;
+    AnyAnnotation[] onMethod() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /lombok/experimental/Accessors.java
+package lombok.experimental;
+public @interface Accessors { String[] prefix() default {}; }
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /lombok/experimental/SuperBuilder.java
+package lombok.experimental;
+public @interface SuperBuilder {}
+//- /lombok/experimental/FieldNameConstants.java
+package lombok.experimental;
+public @interface FieldNameConstants { String innerTypeName() default ""; }
+//- /lombok/experimental/WithBy.java
+package lombok.experimental;
+public @interface WithBy {}
+//- /p/Escaped.java
+package p;
+import lo\u006dbok.experimental.WithBy;
+class Escaped {
+    @WithBy int size;
+    static class Child extends Escaped {
+        @Override public Escaped withSizeBy(Object f) { return this; }
+    }
+}
+//- /p/Theme.java
+package p;
+import lombok.Data;
+@Data
+public class Theme {
+    String name;
+    public static class Status {}
+    @Override public void missing() {}
+}
+//- /p/Built.java
+package p;
+import lombok.experimental.SuperBuilder;
+@SuperBuilder
+public class Built {
+    int a;
+    static Built.BuiltBuilderImpl impl() { return null; }
+}
+//- /p/Names.java
+package p;
+import lombok.experimental.FieldNameConstants;
+@FieldNameConstants(innerTypeName = Names.NAME)
+public class Names {
+    static final String NAME = "Keys";
+    int a;
+    static class Child extends Keys { @Override public void hidden() {} }
+    static class Other extends Plain { @Override public void nothing() {} }
+}
+class Keys {}
+//- /p/Plain.java
+package p;
+class Plain {}
+//- /lombok/experimental/FieldDefaults.java
+package lombok.experimental;
+public @interface FieldDefaults {}
+//- /p/Message.java
+package p;
+import lombok.Data;
+@Data
+@lombok.experimental.FieldDefaults
+class Message {
+    String text;
+    static Object send(Message message) { return message.sendNow(); }
+}
+//- /p/Lazy.java
+package p;
+import lombok.Getter;
+class Lazy {
+    private final String host;
+    @Getter(lazy = true)
+    private final int length = host.length();
+    Lazy(String host) { this.host = host; }
+}
+//- /p/Accessor.java
+package p;
+import lombok.Getter;
+class Accessor {
+    @Getter @lombok.experimental.Accessors(prefix = "\155") int mName;
+    static class Child extends Accessor { @Override public int getName() { return 0; } }
+}
+//- /p/OnMethod.java
+package p;
+import lombok.Getter;
+class OnMethod {
+    @Getter(onMethod_ = @lombok.experimental.Delegate) Runnable task;
+    static class Child extends OnMethod { @Override public void run() {} }
+}
+//- /p/AfterTypeParams.java
+package p;
+import lombok.experimental.Delegate;
+class AfterTypeParams {
+    <T> @Delegate Comparable<String> compare() { return null; }
+    static class Child extends AfterTypeParams {
+        @Override public int compareTo(String other) { return 0; }
+    }
+}
+//- /p/ArrayBuilder.java
+package p;
+import lombok.Builder;
+class ArrayBuilder {
+    @Builder static String name(int a)[] { return null; }
+    ArrayBuilder.StringBuilder builder;
+}
+//- /p/LowerCase.java
+package p;
+import lombok.Builder;
+class LowerCase {
+    static class item {}
+    @Builder static item make(int a) { return null; }
+    LowerCase.itemBuilder item;
+}
+//- /p/Final.java
+package p;
+import lombok.Getter;
+class Final {
+    @Getter final int id;
+}
+@lombok.RequiredArgsConstructor
+class Required {
+    final int id;
+}
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {}
+//- /p/Use.java
+package p;
+class Use extends Theme {
+    Theme.Status ok;
+    Theme.StatusZz bad;
+    Built.BuiltBuilderZz none;
+    Names.Keys keys;
+    @Override public void gone() {}
+}
+"#,
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .map(|(path, code, text)| (path.as_str(), *code, text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("/p/Theme.java", DiagnosticCode::InvalidOverride, "Override"),
+                ("/p/Names.java", DiagnosticCode::InvalidOverride, "Override"),
+                (
+                    "/p/Message.java",
+                    DiagnosticCode::UnresolvedMethod,
+                    "sendNow"
+                ),
+                (
+                    "/p/Final.java",
+                    DiagnosticCode::UninitializedFinalField,
+                    "id"
+                ),
+                ("/p/Use.java", DiagnosticCode::UnresolvedType, "StatusZz"),
+                (
+                    "/p/Use.java",
+                    DiagnosticCode::UnresolvedType,
+                    "BuiltBuilderZz"
+                ),
+                ("/p/Use.java", DiagnosticCode::InvalidOverride, "Override"),
+            ]
         );
     }
 
