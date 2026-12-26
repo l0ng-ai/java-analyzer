@@ -859,6 +859,9 @@ struct WindowRoots(Vec<Vec<PathBuf>>);
 impl WindowRoots {
     /// 打开了 `dir` 的窗口。目录不在任何一个根下面时（聚合模块可以在工程根之外）算作每个窗口都有。
     fn windows_of(&self, dir: &Path) -> Vec<usize> {
+        if self.0.len() == 1 {
+            return vec![0];
+        }
         let owners: Vec<usize> = (0..self.0.len())
             .filter(|&window| self.0[window].iter().any(|root| dir.starts_with(root)))
             .collect();
