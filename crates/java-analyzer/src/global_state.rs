@@ -53,6 +53,7 @@ pub enum Task {
     FilesChanged(Vec<PathBuf>),
     /// `findUsages` 的库类扫描结束：载入这些库文件再回答请求（`None`：没有要载入的）
     LibraryUsagesPlanned {
+        client: ClientId,
         request: Request,
         plan: Option<library_usages::Plan>,
     },
@@ -63,6 +64,7 @@ pub enum Task {
     },
     /// `gradleReload` 在后台跑完：响应请求，刷新成功的根触发重新导入
     GradleReloaded {
+        client: ClientId,
         id: RequestId,
         outcomes: Vec<lsp_ext::GradleReloadOutcome>,
     },
@@ -407,7 +409,7 @@ pub struct GlobalState {
     /// 记录发起它的客户端，shutdown 时只拒绝该客户端自己的延迟请求
     deferred_requests: Vec<(ClientId, Request)>,
     /// 为 `findUsages` 临时载入数据库的库文件：请求回答之后卸掉
-    library_scans: FxHashMap<RequestId, LibraryScan>,
+    library_scans: FxHashMap<(ClientId, RequestId), LibraryScan>,
     /// 临时载入的库文件被几个搜索用着
     library_loads: FxHashMap<PathBuf, usize>,
 }
@@ -1432,7 +1434,8 @@ impl GlobalState {
                     .ok()
                     .filter(|params| params.scope == lsp_ext::UsagesScope::All)
             {
-                let snap = self.snapshot();
+                let client = self.current_client.unwrap_or(ClientId(0));
+                let snap = self.snapshot_for(client);
                 let lang = snap.lang;
                 let tx = self.task_tx.clone();
                 self.pool.spawn(Tier::Background, move || {
@@ -1443,16 +1446,43 @@ impl GlobalState {
                     }));
                     let plan = match plan {
                         Ok(Ok(plan)) => plan,
-                        // 被编辑取消时照常回答，让客户端去重发
+                        // The plan can be cancelled by another overlapping
+                        // search loading or unloading library files. Dispatching
+                        // without a plan would return an incomplete result as
+                        // success, so ask the original client to retry.
+                        Ok(Err(err)) if err.is::<ide::Cancelled>() => {
+                            let _ = tx.send(Task::Response(
+                                client,
+                                Response::new_err(
+                                    request.id,
+                                    ErrorCode::ContentModified as i32,
+                                    "content modified".to_owned(),
+                                ),
+                            ));
+                            return;
+                        }
                         Ok(Err(err)) => {
-                            if !err.is::<ide::Cancelled>() {
-                                tracing::warn!("无法为 findUsages 载入库类: {err:#}");
-                            }
+                            tracing::warn!("无法为 findUsages 载入库类: {err:#}");
                             None
+                        }
+                        Err(payload) if payload.is::<ide::Cancelled>() => {
+                            let _ = tx.send(Task::Response(
+                                client,
+                                Response::new_err(
+                                    request.id,
+                                    ErrorCode::ContentModified as i32,
+                                    "content modified".to_owned(),
+                                ),
+                            ));
+                            return;
                         }
                         Err(_) => None,
                     };
-                    let _ = tx.send(Task::LibraryUsagesPlanned { request, plan });
+                    let _ = tx.send(Task::LibraryUsagesPlanned {
+                        client,
+                        request,
+                        plan,
+                    });
                 });
                 return;
             }
@@ -1462,16 +1492,22 @@ impl GlobalState {
 
     /// 把临时要搜索的库文件载入数据库。已经在数据库里的（用户打开的）不动。
     fn load_library_files(&mut self, id: &RequestId, plan: library_usages::Plan) {
+        let client = self.current_client.unwrap_or(ClientId(0));
         let mut loaded = Vec::new();
         for path in plan.files {
+            // A second overlapping scan must hold its own reference to a
+            // temporarily loaded file until its own response is delivered.
+            if let Some(count) = self.library_loads.get_mut(&path) {
+                *count += 1;
+                loaded.push(path);
+                continue;
+            }
             let known = self
                 .vfs
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .file_id(&path)
-                .is_some_and(|file_id| {
-                    self.open_files.contains_key(&file_id) || self.library_loads.contains_key(&path)
-                });
+                .is_some_and(|file_id| self.open_files.contains_key(&file_id));
             if known {
                 continue;
             }
@@ -1484,7 +1520,7 @@ impl GlobalState {
         }
         self.apply_file_changes();
         self.library_scans.insert(
-            id.clone(),
+            (client, id.clone()),
             LibraryScan {
                 loaded,
                 complete: plan.complete,
@@ -1493,8 +1529,8 @@ impl GlobalState {
     }
 
     /// 回答了 `findUsages`：结果的 `complete` 以库类扫描是否完整为准，再卸掉临时载入的文件。
-    fn finish_library_scan(&mut self, response: &mut Response) {
-        let Some(scan) = self.library_scans.remove(&response.id) else {
+    fn finish_library_scan(&mut self, client: ClientId, response: &mut Response) {
+        let Some(scan) = self.library_scans.remove(&(client, response.id.clone())) else {
             return;
         };
         if let Some(result) = response.result.as_mut().and_then(|r| r.as_object_mut()) {
@@ -1720,6 +1756,7 @@ impl GlobalState {
                     return;
                 }
             };
+        let client = self.current_client.unwrap_or(ClientId(0));
         let id = request.id.clone();
         let tx = self.task_tx.clone();
         let lang = base_db::lang();
@@ -1735,7 +1772,11 @@ impl GlobalState {
                         message: project_model::gradle_reload(root).err(),
                     })
                     .collect();
-                let _ = tx.send(Task::GradleReloaded { id, outcomes });
+                let _ = tx.send(Task::GradleReloaded {
+                    client,
+                    id,
+                    outcomes,
+                });
             });
         if spawned.is_err() {
             self.respond(Response::new_err(
@@ -2998,18 +3039,39 @@ impl GlobalState {
     fn on_task(&mut self, task: Task) {
         match task {
             Task::Response(client, mut response) => {
-                self.finish_library_scan(&mut response);
+                self.finish_library_scan(client, &mut response);
                 self.respond_to(client, response);
             }
-            Task::LibraryUsagesPlanned { request, plan } => {
-                // 扫描期间客户端取消了请求：已经回复过，不必再搜
-                if self.req_queue().incoming.is_completed(&request.id) {
+            Task::LibraryUsagesPlanned {
+                client,
+                request,
+                plan,
+            } => {
+                // A detached daemon has no stdio client. Check the original
+                // client's queue, without recreating it after disconnection.
+                if self
+                    .req_queues
+                    .get(&client)
+                    .is_none_or(|queue| queue.incoming.is_completed(&request.id))
+                {
                     return;
+                }
+                let previous_client = self.current_client.replace(client);
+                let previous_config = self.config.clone();
+                let previous_lang = base_db::lang();
+                if let Some(config) = self.client_configs.get(&client) {
+                    self.config = config.clone();
+                }
+                if let Some(&lang) = self.client_langs.get(&client) {
+                    base_db::set_lang(lang);
                 }
                 if let Some(plan) = plan {
                     self.load_library_files(&request.id, plan);
                 }
                 self.dispatch_now(request);
+                self.current_client = previous_client;
+                self.config = previous_config;
+                base_db::set_lang(previous_lang);
             }
             Task::Diagnostics {
                 url,
@@ -3053,9 +3115,13 @@ impl GlobalState {
                 }
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
-            Task::GradleReloaded { id, outcomes } => {
+            Task::GradleReloaded {
+                client,
+                id,
+                outcomes,
+            } => {
                 let refreshed = outcomes.iter().any(|o| o.message.is_none());
-                self.respond(Response::new_ok(id.clone(), outcomes));
+                self.respond_to(client, Response::new_ok(id, outcomes));
                 if refreshed {
                     self.start_project_load();
                 }
@@ -3301,6 +3367,101 @@ mod tests {
             .take_changes()
             .iter()
             .any(|change| change.file_id == open_id && matches!(change.kind, ChangeKind::Delete)));
+    }
+
+    #[test]
+    fn gradle_reload_responses_keep_their_detached_client_and_request_id() {
+        let config = Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        );
+        let clients: ClientMap = Default::default();
+        let (first_tx, first_rx) = crossbeam_channel::unbounded();
+        let (second_tx, second_rx) = crossbeam_channel::unbounded();
+        clients.lock().unwrap().insert(ClientId(1), first_tx);
+        clients.lock().unwrap().insert(ClientId(2), second_tx);
+        let mut state = GlobalState::new_daemon(config, clients, Duration::from_secs(60));
+        let id = RequestId::from(7);
+        for client in [ClientId(1), ClientId(2)] {
+            state.current_client = Some(client);
+            state.on_request(Request::new(
+                id.clone(),
+                lsp_ext::GradleReload::METHOD.to_owned(),
+                serde_json::json!({"roots":[]}),
+            ));
+        }
+        state.current_client = None;
+        for _ in 0..2 {
+            let task = state.task_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            state.on_task(task);
+        }
+        for rx in [first_rx, second_rx] {
+            let Message::Response(response) = rx
+                .try_recv()
+                .expect("each originating client receives a response")
+            else {
+                panic!("expected a response");
+            };
+            assert_eq!(response.id, id);
+            assert!(response.error.is_none());
+            assert_eq!(response.result, Some(serde_json::json!([])));
+        }
+    }
+
+    #[test]
+    fn temporary_library_scans_are_client_scoped_and_reference_counted() {
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let clients: ClientMap = Default::default();
+        let (first_tx, first_rx) = crossbeam_channel::unbounded();
+        let (second_tx, second_rx) = crossbeam_channel::unbounded();
+        clients.lock().unwrap().insert(ClientId(1), first_tx);
+        clients.lock().unwrap().insert(ClientId(2), second_tx);
+        let mut state = GlobalState::empty(config, clients);
+        let path = std::env::temp_dir().join(format!(
+            "java-analyzer-shared-library-{}.java",
+            std::process::id()
+        ));
+        std::fs::write(&path, "class SharedLibrary {}").unwrap();
+        let id = RequestId::from(8);
+        for (client, complete) in [(ClientId(1), false), (ClientId(2), true)] {
+            state.current_client = Some(client);
+            state.req_queue().incoming.register(
+                id.clone(),
+                ("java-analyzer/findUsages".to_owned(), Instant::now()),
+            );
+            state.load_library_files(
+                &id,
+                library_usages::Plan {
+                    files: vec![path.clone()],
+                    complete,
+                },
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(state.library_scans.len(), 2);
+        assert_eq!(state.library_loads.get(&path), Some(&2));
+
+        state.current_client = None;
+        let response =
+            || Response::new_ok(id.clone(), serde_json::json!({"usages":[],"complete":true}));
+        state.on_task(Task::Response(ClientId(1), response()));
+        assert_eq!(state.library_loads.get(&path), Some(&1));
+        let Message::Response(first) = first_rx.try_recv().unwrap() else {
+            panic!("expected response");
+        };
+        assert_eq!(first.result.unwrap()["complete"], false);
+        state.on_task(Task::Response(ClientId(2), response()));
+        assert!(state.library_loads.is_empty());
+        assert!(state.library_scans.is_empty());
+        let Message::Response(second) = second_rx.try_recv().unwrap() else {
+            panic!("expected response");
+        };
+        assert_eq!(second.result.unwrap()["complete"], true);
     }
 
     #[test]

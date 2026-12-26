@@ -8224,6 +8224,113 @@ fn find_usages_in_libraries_searches_unopened_library_classes() {
             || !n.params.to_string().contains("Consumer.java")));
 }
 
+#[test]
+fn detached_shared_find_usages_all_routes_same_id_requests_to_both_windows() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/api-sources.jar\", \"../lib/consumer.jar\", \"../lib/consumer-sources.jar\"]\n";
+    let main = "package app; import api.Same; class Main { int run(){return Same.id();} }";
+    let api_src = "package api; public class Same { public static int id(){return 1;} }";
+    let consumer_src = "package lib; import api.Same; public class Consumer { public static int twice(){return Same.id()*2;} }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+    ]);
+    write_jar(
+        &project.path("lib/api.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/api-sources.jar"),
+        &[("api/Same.java", api_src.as_bytes().to_vec())],
+    );
+    write_jar(
+        &project.path("lib/consumer.jar"),
+        &[(
+            "lib/Consumer.class",
+            class_bytes_full(
+                "lib/Consumer",
+                0x0021,
+                "api/Same",
+                &[],
+                Some(("id", "()I", 0x0009)),
+            ),
+        )],
+    );
+    write_jar(
+        &project.path("lib/consumer-sources.jar"),
+        &[("lib/Consumer.java", consumer_src.as_bytes().to_vec())],
+    );
+
+    let shared = SharedDaemon::start_detached(Duration::from_secs(2));
+    let capabilities = json!({"workspace":{"semanticTokens":{"refreshSupport":true}}});
+    let options = json!({"downloadSources":false});
+    let mut first = shared.connect_with(&project.root, capabilities.clone(), options.clone(), None);
+    let url = project.url("app/src/app/Main.java");
+    first.open(&url, main);
+    first.wait_server_request("workspace/semanticTokens/refresh");
+    let mut second = shared.connect_with(&project.root, capabilities, options, None);
+    second.open(&url, main);
+    let params = json!({"textDocument":{"uri":url},"position":position_of(main,"id()",0,0),"scope":"all","includeDeclaration":false});
+    let sources = first.request_raw("java-analyzer/findUsages", json!({"textDocument":{"uri":url},"position":position_of(main,"id()",0,0),"scope":"sources","includeDeclaration":false}));
+    assert_eq!(sources["usages"].as_array().unwrap().len(), 1);
+    // LSP request ids are local to a client. Overlap these two scans, using
+    // an identical numerical id, and allow standard ContentModified retry.
+    for round in 0..8 {
+        first.next_id = 500 + round * 50;
+        second.next_id = 500 + round * 50;
+        let id1 = first.send_request("java-analyzer/findUsages", params.clone());
+        let id2 = second.send_request("java-analyzer/findUsages", params.clone());
+        assert_eq!(id1, id2);
+        for (client, id) in [(&mut first, id1), (&mut second, id2)] {
+            let response = client.wait_response(&id);
+            let result = if response
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == lsp_server::ErrorCode::ContentModified as i32)
+            {
+                client.request_raw("java-analyzer/findUsages", params.clone())
+            } else {
+                assert!(response.error.is_none(), "{response:?}");
+                response.result.unwrap()
+            };
+            let mut files: Vec<_> = result["usages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|u| {
+                    u["location"]["uri"]
+                        .as_str()
+                        .unwrap()
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                })
+                .collect();
+            files.sort();
+            assert_eq!(files, vec!["Consumer.java", "Main.java"]);
+            assert_eq!(result["complete"], true);
+        }
+    }
+    let source_only = first.request_raw(
+        "java-analyzer/findUsages",
+        json!({"textDocument":{"uri":url},"position":position_of(main,"id()",0,0),"scope":"sources","includeDeclaration":false}),
+    );
+    assert_eq!(source_only["usages"].as_array().unwrap().len(), 1);
+
+    // A real reload failure must also respond to the initiating daemon client,
+    // regardless of whether Gradle is installed on the test host.
+    let missing = project.path("missing-gradle-root");
+    let reload = second.request_raw("java-analyzer/gradleReload", json!({"roots":[missing]}));
+    let outcomes = reload.as_array().unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert!(outcomes[0]["message"].as_str().is_some(), "{reload}");
+    first.shutdown();
+    second.shutdown();
+    shared.join();
+}
+
 /// 依赖库没有源码包、需要反编译时，`scope: "all"` 的后台计划在 rayon 线程上生成桩文件；
 /// 桩文件里的界面文案必须跟发起搜索的客户端语言一致，不能落到线程默认的中文。
 #[test]
