@@ -17095,6 +17095,46 @@ class CD { static final int A = 1; void m(int x) { switch (x) { case A: break; c
         assert_eq!(duplicates, ["1", "2", "\"a\""], "{diags:?}");
     }
 
+    #[test]
+    fn duplicate_case_labels_compare_compatible_char_and_int_values() {
+        let diags = check(
+            r#"
+//- /Test.java
+class CA { void m(int x) { switch (x) { case 'a': break; case 97: break; } } }
+class CB { void m(char x) { switch (x) { case 97: break; case 'a': break; } } }
+class CC { void m(Character x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CD { void m(short x) { switch (x) { case 'a': break; case 97: break; } } }
+class CE { void m(Short x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CF { void m(byte x) { switch (x) { case 'a': break; case 97: break; } } }
+class CG { void m(Byte x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CH { void m(int x) { switch (x) { case (char)97: break; case 97: break; } } }
+class CI { void m(int x) { switch (x) { case 97: break; case (char)97: break; } } }
+class CJ { void m(char x) { switch (x) { case (char)65535: break; case 65535: break; } } }
+class CK { void m(int x) { switch (x) { case (char)(1 + 96): break; case 97: break; } } }
+class CL { void m(Integer x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CM { void m(int x) { switch (x) { case -1: break; case (char)65535: break; } } }
+class CN { void m(int x) { switch (x) { case 'a': break; case 98: break; } } }
+class CO { void m(String x) { switch (x) { case "a": break; case "97": break; } } }
+//- /java/lang/Short.java
+package java.lang;
+public final class Short {}
+//- /java/lang/Byte.java
+package java.lang;
+public final class Byte {}
+"#,
+        );
+        let duplicates: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            duplicates,
+            ["97", "'a'", "97", "97", "97", "97", "97", "97", "(char)97", "65535", "97"],
+            "{diags:?}"
+        );
+    }
+
     /// issue #318：记录模式的规则（JLS 14.30.3）。嵌套模式的个数、组件的类型、
     /// 选择器的类型和显式类型实参都要对得上。
     #[test]
