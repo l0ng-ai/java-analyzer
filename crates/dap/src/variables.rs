@@ -891,10 +891,15 @@ impl Session {
                 || signature == "Ljava/lang/Object;"
                 || signature == "Ljava/lang/CharSequence;" =>
             {
-                match text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-                    Some(inner) if !inner.contains('"') => Some(Value::Object {
+                match text
+                    .strip_prefix('"')
+                    .and_then(|t| t.strip_suffix('"'))
+                    .filter(|inner| !inner.contains('"'))
+                    .and_then(eval::unescape)
+                {
+                    Some(decoded) => Some(Value::Object {
                         tag: tag::STRING,
-                        id: vm.create_string(&unescape(inner))?,
+                        id: vm.create_string(&decoded)?,
                     }),
                     _ => None,
                 }
@@ -1053,25 +1058,6 @@ fn array_slice(vm: &Vm, id: u64, args: &Json) -> anyhow::Result<Vec<(i64, Value)
     Ok((start..).zip(values).collect())
 }
 
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,7 +1067,7 @@ mod tests {
         assert_eq!(quote("a\"b\n"), "\"a\\\"b\\n\"");
         assert_eq!(char_display('x' as u16), "'x'");
         assert_eq!(char_display(0), "'\\u0000'");
-        assert_eq!(unescape("a\\nb\\\\"), "a\nb\\");
+        assert_eq!(eval::unescape("a\\nb\\\\").as_deref(), Some("a\nb\\"));
         assert_eq!(primitive_display(&Value::Double(1.0)).unwrap().0, "1.0");
     }
 }

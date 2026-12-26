@@ -78,7 +78,7 @@ pub fn literal(token: &SyntaxToken) -> Result<Lit, String> {
                 .strip_prefix('\'')
                 .and_then(|t| t.strip_suffix('\''))
                 .ok_or_else(bad)?;
-            let units: Vec<u16> = unescape(inner).ok_or_else(bad)?.encode_utf16().collect();
+            let units = unescape_units(inner).ok_or_else(bad)?;
             match units.as_slice() {
                 [unit] => Lit::Value(Value::Char(*unit)),
                 _ => return Err(bad()),
@@ -129,21 +129,30 @@ fn parse_floating(text: &str, float: bool) -> Option<f64> {
 }
 
 /// 字符 / 字符串字面量里的转义。
-fn unescape(s: &str) -> Option<String> {
-    let mut out = String::new();
+pub(crate) fn unescape(s: &str) -> Option<String> {
+    if !s.contains('\\') {
+        return Some(s.to_owned());
+    }
+    String::from_utf16(&unescape_units(s)?).ok()
+}
+
+// Decode Java escapes as UTF-16 code units, not Unicode scalar values.
+// A Java char may be an isolated surrogate; a String can contain a pair.
+fn unescape_units(s: &str) -> Option<Vec<u16>> {
+    let mut out = Vec::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
             continue;
         }
         match chars.next()? {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            'b' => out.push('\u{8}'),
-            'f' => out.push('\u{c}'),
-            's' => out.push(' '),
+            'n' => out.push(b'\n' as u16),
+            't' => out.push(b'\t' as u16),
+            'r' => out.push(b'\r' as u16),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            's' => out.push(b' ' as u16),
             '\n' => {}
             c @ '0'..='7' => {
                 // 八进制转义：最多三位，值不超过 0o377
@@ -157,17 +166,19 @@ fn unescape(s: &str) -> Option<String> {
                         _ => break,
                     }
                 }
-                out.push(char::from_u32(value)?);
+                out.push(value as u16);
             }
             'u' => {
                 while chars.peek() == Some(&'u') {
                     chars.next();
                 }
-                let hex: String = (0..4).filter_map(|_| chars.next()).collect();
-                let unit = u16::from_str_radix(&hex, 16).ok()?;
-                out.push(char::from_u32(u32::from(unit))?);
+                let mut unit = 0u16;
+                for _ in 0..4 {
+                    unit = (unit << 4) | chars.next()?.to_digit(16)? as u16;
+                }
+                out.push(unit);
             }
-            other => out.push(other),
+            other => out.extend_from_slice(other.encode_utf16(&mut [0; 2])),
         }
     }
     Some(out)
