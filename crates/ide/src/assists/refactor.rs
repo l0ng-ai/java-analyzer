@@ -900,11 +900,17 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if !constant {
         return;
     }
-    let ty = match ctx.sema.type_of_expr(ctx.file, &expr) {
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null | Ty::Void) => {
-            ty.display(ctx.db)
-        }
-        _ => return,
+    let Some(body) = ctx.sema.body_of(ctx.file, expr.syntax()) else {
+        return;
+    };
+    // Literal-only syntax does not imply a compile-time constant: e.g. 1 / 0
+    // completes abruptly, and moving it into a static initializer changes when
+    // the exception is thrown (even if the original branch is never executed).
+    if hir::expr_constant(ctx.db, &ctx.sema.infer(body), expr.syntax()).is_none() {
+        return;
+    }
+    let Some(ty) = ctx.sema.type_of_expr(ctx.file, &expr) else {
+        return;
     };
     let Some((class, decl)) = ctx.enclosing_class() else {
         return;
@@ -916,36 +922,113 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if data.is_interface() || (data.outer.is_some() && !data.flags.is_static()) {
         return;
     }
-    let name = "EXTRACTED";
-    if data.fields.iter().any(|f| f.name == name) {
+    if body.class() != class {
         return;
+    }
+
+    let Some(class_body) = decl.body() else {
+        return;
+    };
+    let ty = match &ty {
+        Ty::Primitive(_) => ty.display(ctx.db),
+        Ty::Class(string, _) if string.binary_name(ctx.db) == "java/lang/String" => {
+            let scope = ctx.sema.type_scope(ctx.file, class_body.syntax());
+            if matches!(hir::resolve_simple_type(ctx.db, &scope, "String"),
+                Some(hir::TypeNs::Class(found)) if found == *string)
+            {
+                "String".to_owned()
+            } else if hir::resolve_simple_type(ctx.db, &scope, "java").is_none() {
+                // A local/nested String class or type parameter must not change
+                // the type of the extracted string literal.
+                "java.lang.String".to_owned()
+            } else {
+                return;
+            }
+        }
+        _ => return,
+    };
+
+    // Reserve names appearing anywhere in the class, including nested bodies,
+    // and names of inherited fields. A new private field must not capture an
+    // existing local/read or hide a field referenced from another class.
+    let mut used = rustc_hash::FxHashSet::default();
+    for token in decl
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+    {
+        if token.kind() == SyntaxKind::IDENT && token.text().starts_with("EXTRACTED") {
+            used.insert(token.text().to_owned());
+        }
+    }
+    for ancestor in std::iter::once(class).chain(hir::all_supers(ctx.db, class).iter().copied()) {
+        if let Some(data) = class_data(ctx.db, ancestor) {
+            used.extend(
+                data.fields
+                    .iter()
+                    .filter(|f| f.name.starts_with("EXTRACTED"))
+                    .map(|f| f.name.to_string()),
+            );
+        }
+    }
+    let mut name = "EXTRACTED".to_owned();
+    let mut suffix = 2;
+    while used.contains(&name) {
+        name = format!("EXTRACTED_{suffix}");
+        suffix += 1;
     }
     let line = format!(
         "private static final {ty} {name} = {};",
         expr.syntax().text()
     );
-    let Some(insert) = ctx.insert_members(&decl, &[vec![line]]) else {
+    let insert = if matches!(body, hir::BodyId::Method(_)) {
+        ctx.insert_members(&decl, &[vec![line]])
+    } else {
+        // A simple name in an earlier static initializer is an illegal forward
+        // reference even to a compile-time constant. Insert before the containing
+        // field/initializer instead, but never before enum constants.
+        let Some(member) = expr
+            .syntax()
+            .ancestors()
+            .find(|node| node.parent().as_ref() == Some(class_body.syntax()))
+        else {
+            return;
+        };
+        if !matches!(
+            member.kind(),
+            SyntaxKind::FIELD_DECL | SyntaxKind::INITIALIZER_BLOCK
+        ) {
+            return;
+        }
+        let start = member.text_range().start();
+        let line_start = ctx.text[..usize::from(start)]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        if ctx.text[line_start..usize::from(start)].trim().is_empty() {
+            let indent = ctx.indent_at(start);
+            Some(TextEdit::insert(
+                TextSize::from(line_start as u32),
+                format!("{indent}{line}\n\n"),
+            ))
+        } else {
+            let indent = format!("{}    ", ctx.indent_at(decl.syntax().text_range().start()));
+            Some(TextEdit::insert(
+                start,
+                format!("\n{indent}{line}\n{indent}"),
+            ))
+        }
+    };
+    let Some(insert) = insert else {
         return;
     };
     let other_occurrences = super::occurrences::equivalent_occurrences(ctx, &expr, None);
-    // 常量名被同名的局部变量遮住的地方不能替换
-    let shadowed = ctx
-        .sema
-        .body_of(ctx.file, expr.syntax())
-        .is_some_and(|body| {
-            ctx.sema
-                .infer(body)
-                .locals()
-                .iter()
-                .any(|local| local.name == name)
-        });
     let make_edits = |replace_all: bool| {
-        let mut edits = vec![TextEdit::replace(selection, name)];
+        let mut edits = vec![TextEdit::replace(selection, name.as_str())];
         if replace_all {
             edits.extend(
                 other_occurrences
                     .iter()
-                    .map(|range| TextEdit::replace(*range, name)),
+                    .map(|range| TextEdit::replace(*range, name.as_str())),
             );
         }
         edits.push(insert.clone());
@@ -959,7 +1042,7 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         make_edits(false),
     ));
     let count = other_occurrences.len() + 1;
-    if count > 1 && !shadowed {
+    if count > 1 {
         out.push(ctx.assist(
             "extract_constant",
             base_db::tr!(
