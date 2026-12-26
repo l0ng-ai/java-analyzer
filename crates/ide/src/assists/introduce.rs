@@ -223,78 +223,145 @@ fn append_to_list(list: &SyntaxNode, has_items: bool, text: &str) -> Option<Text
     Some(TextEdit::insert(close.text_range().start(), insert))
 }
 
-// Introducing a parameter evaluates the selected expression at the call site,
-// before entering the method. Do not move conditional/repeated/caught work
-// there, or move a mutable-state read before a write in the original method.
-fn evaluated_at_entry(ctx: &AssistCtx<'_>, expr: &ast::Expr, method: &ast::MethodDecl) -> bool {
-    let Some(body_id) = ctx.sema.body_of(ctx.file, expr.syntax()) else {
-        return false;
-    };
-    if hir::expr_constant(ctx.db, &ctx.sema.infer(body_id), expr.syntax()).is_some() {
-        return true;
+// Identify a field by its resolved declaration and, for instance fields, a
+// definite local receiver. Unknown aliases are not evidence of a conflict.
+fn definite_field(
+    ctx: &AssistCtx<'_>,
+    mut expr: ast::Expr,
+) -> Option<(hir::FieldId, Option<hir::LocalDef>)> {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        expr = paren.expr()?;
     }
-    let Some(body) = method.body() else {
-        return false;
+    let (name, receiver) = match expr {
+        ast::Expr::NameExpr(name) => (name.name_ref()?, None),
+        ast::Expr::FieldAccess(field) => (field.name_ref()?, field.receiver()),
+        _ => return None,
     };
-    let selected = expr.syntax().text_range();
-    if !super::hoistable(expr.syntax(), body.syntax()) {
-        return false;
+    let Definition::Field(field) = ctx.sema.classify_name_ref(ctx.file, &name)? else {
+        return None;
+    };
+    let flags = hir::field_flags(ctx.db, field)?;
+    if flags.is_static() {
+        return Some((field, None));
     }
-    if expr
-        .syntax()
-        .ancestors()
+    let mut receiver = receiver?;
+    while let ast::Expr::ParenExpr(paren) = receiver {
+        receiver = paren.expr()?;
+    }
+    let ast::Expr::NameExpr(receiver) = receiver else {
+        return None;
+    };
+    let Definition::Local(local) = ctx
+        .sema
+        .classify_name_ref(ctx.file, &receiver.name_ref()?)?
+    else {
+        return None;
+    };
+    Some((field, Some(local)))
+}
+
+fn crosses_exception_or_lock_boundary(node: &SyntaxNode, block: &SyntaxNode) -> bool {
+    node.ancestors()
         .skip(1)
-        .take_while(|node| node != body.syntax())
-        .any(|node| {
+        .take_while(|n| n != block)
+        .any(|n| {
             matches!(
-                node.kind(),
+                n.kind(),
                 SyntaxKind::TRY_STMT
                     | SyntaxKind::CATCH_CLAUSE
                     | SyntaxKind::FINALLY_CLAUSE
                     | SyntaxKind::SYNCHRONIZED_STMT
             )
         })
-    {
+}
+
+// Introducing a parameter deliberately changes evaluation placement. Do not
+// guess about opaque calls: only suppress explicit conditional writes or a
+// direct read moved before a proven preceding write to the same field.
+fn evaluated_at_entry(ctx: &AssistCtx<'_>, expr: &ast::Expr, method: &ast::MethodDecl) -> bool {
+    let Some(body) = method.body() else {
         return false;
+    };
+    let body = body.syntax();
+    let selected = expr.syntax().text_range();
+    let explicit_write = expr
+        .syntax()
+        .descendants()
+        .any(|node| super::refactor::write_target(&node).is_some());
+    if explicit_write {
+        if !super::hoistable(expr.syntax(), body)
+            || crosses_exception_or_lock_boundary(expr.syntax(), body)
+        {
+            return false;
+        }
+        // An earlier return/throw may skip an otherwise unconditional write;
+        // returns in a nested lambda or class are unrelated.
+        if body
+            .descendants()
+            .filter(|node| node.text_range().end() <= selected.start())
+            .any(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::RETURN_STMT | SyntaxKind::THROW_STMT
+                ) && !node.ancestors().skip(1).take_while(|n| n != body).any(|n| {
+                    matches!(
+                        n.kind(),
+                        SyntaxKind::LAMBDA_EXPR | SyntaxKind::METHOD_DECL | SyntaxKind::CLASS_BODY
+                    )
+                })
+            })
+        {
+            return false;
+        }
     }
-    let reads_state = expr.syntax().descendants().any(|node| {
-        super::refactor::reads_mutable_state(ctx, &node)
-            || matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
-    });
-    let changes_state = expr
+
+    let reads: rustc_hash::FxHashSet<_> = expr
         .syntax()
         .descendants()
-        .any(|node| super::refactor::may_change_state(ctx, &node));
-    let may_throw = expr.syntax().descendants().any(|node| {
-        matches!(
-            node.kind(),
-            SyntaxKind::METHOD_CALL
-                | SyntaxKind::NEW_EXPR
-                | SyntaxKind::ARRAY_ACCESS
-                | SyntaxKind::CAST_EXPR
-                | SyntaxKind::FIELD_ACCESS
-        ) || ast::BinaryExpr::cast(node).is_some_and(|binary| {
-            matches!(
-                binary.op_kind(),
-                Some(SyntaxKind::SLASH | SyntaxKind::PERCENT)
-            )
-        })
-    });
-    let before = body
+        .filter_map(ast::Expr::cast)
+        .filter_map(|read| definite_field(ctx, read))
+        .collect();
+    let writes: rustc_hash::FxHashSet<_> = expr
         .syntax()
         .descendants()
-        .filter(|node| node.text_range().end() <= selected.start());
-    for node in before {
-        if matches!(
-            node.kind(),
-            SyntaxKind::RETURN_STMT | SyntaxKind::THROW_STMT
-        ) {
-            return false;
+        .filter_map(|node| super::refactor::write_target(&node).flatten())
+        .filter_map(|target| definite_field(ctx, target))
+        .collect();
+    if reads.is_empty() && writes.is_empty() {
+        return true;
+    }
+    for node in body
+        .descendants()
+        .filter(|node| node.text_range().end() <= selected.start())
+    {
+        let prior_write = super::refactor::write_target(&node)
+            .flatten()
+            .and_then(|target| definite_field(ctx, target))
+            .is_some_and(|field| reads.contains(&field) || writes.contains(&field));
+        let prior_read = !writes.is_empty()
+            && ast::Expr::cast(node.clone())
+                .and_then(|read| definite_field(ctx, read))
+                .is_some_and(|field| writes.contains(&field));
+        if !prior_write && !prior_read {
+            continue;
         }
-        if (reads_state || may_throw) && super::refactor::may_change_state(ctx, &node) {
-            return false;
-        }
-        if changes_state && super::refactor::reads_mutable_state(ctx, &node) {
+        // Only an access that is unconditional in a block shared by the
+        // selection can prove the dependency. A write in another arm,
+        // a nested lambda/class, or a caught path is not such evidence.
+        let Some(block) = expr.syntax().ancestors().find(|ancestor| {
+            ancestor.kind() == SyntaxKind::BLOCK
+                && ancestor.text_range().contains_range(node.text_range())
+        }) else {
+            continue;
+        };
+        if super::hoistable(&node, &block)
+            && !crosses_exception_or_lock_boundary(&node, &block)
+            && !node
+                .ancestors()
+                .skip(1)
+                .take_while(|n| n != &block)
+                .any(|n| matches!(n.kind(), SyntaxKind::METHOD_DECL | SyntaxKind::CLASS_BODY))
+        {
             return false;
         }
     }
