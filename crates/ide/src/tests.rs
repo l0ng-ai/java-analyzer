@@ -3673,45 +3673,62 @@ fn assist_extract_method_from_expression_in_static_method() {
 }
 
 #[test]
-fn assist_introduce_parameter_preserves_conditional_and_exception_boundaries() {
-    let cases = [
-        (
-            "class Main { static int count; private static int tick () { return ++count; } private static int f(boolean run) { if (run) return tick(); return 0; } int call() { return f(false); } }",
-            "tick()",
-        ),
-        (
-            "class Main { private static int f(int divisor) { try { return 1 / divisor; } catch (ArithmeticException ignored) { return 0; } } int call() { return f(0); } }",
-            "1 / divisor",
-        ),
-        (
-            "class Main { static int count; private static int tick () { return ++count; } private static int f(int n) { int sum = 0; for (int i = 0; i < n; i++) sum += tick(); return sum; } int call() { return f(3); } }",
-            "tick()",
-        ),
-        (
-            "class Main { private static boolean f(int n) { return n != 0 && 1 / n > 0; } boolean call() { return f(0); } }",
-            "1 / n",
-        ),
-    ];
-    for (source, selection) in cases {
-        assert!(
-            assist_on_selection(source, selection, "introduce_parameter").is_none(),
-            "{source}"
-        );
+fn assist_introduce_parameter_guards_explicit_conditional_mutations() {
+    for (source, selection) in [
+        ("class Main { static int count; private static int f(boolean run) { if (run) return ++count; return 0; } int call() { return f(false); } }", "++count"),
+        ("class Main { static int count; private static int f(int n) { int sum = 0; for (int i=0; i<n; i++) sum += ++count; return sum; } int call() { return f(3); } }", "++count"),
+        ("class Main { static int count; private static int f() { try { return ++count; } finally {} } int call() { return f(); } }", "++count"),
+        ("class Main { static int count; private static boolean f(boolean run) { return run && ++count > 0; } boolean call() { return f(false); } }", "++count"),
+        ("class Main { static int count; private static int f(boolean run) { if (!run) return 0; return ++count; } int call() { return f(false); } }", "++count"),
+        ("class Main { static int count; private static int f() { int old = count; return old + ++count; } int call() { return f(); } }", "++count"),
+        ("class Main { static int count; private static int f() { count++; return ++count; } int call() { return f(); } }", "++count"),
+    ] {
+        assert!(assist_on_selection(source, selection, "introduce_parameter").is_none(), "{source}");
     }
-    // A compile-time literal never throws or acquires side effects.
-    let source = "class Main { private static int f(boolean run) { if (run) return 42; return 0; } int call() { return f(false); } }";
-    assert!(assist_on_selection(source, "42", "introduce_parameter").is_some());
+    for source in [
+        "class Main { static int count; private static int f() { return ++count; } int call() { return f(); } }",
+        "class Main { static int count, other; private static int f() { int old = other; return old + ++count; } int call() { return f(); } }",
+    ] {
+        assert!(assist_on_selection(source, "++count", "introduce_parameter").is_some(), "{source}");
+    }
 }
 
 #[test]
-fn assist_introduce_parameter_does_not_move_field_reads_before_writes() {
-    let source = "class Main { static int count; private static int changed() { count++; return count * 2; } int call() { return changed(); } }";
-    assert!(assist_on_selection(source, "count * 2", "introduce_parameter").is_none());
-    // Moving a possible arithmetic exception before an observable side effect is unsafe.
-    let source = "class Main { static int count; private static int f(int n) { count++; return 1 / n; } int call() { return f(0); } }";
-    assert!(assist_on_selection(source, "1 / n", "introduce_parameter").is_none());
-    let source = "class Main { static int count; private static int f() { int local = 1; local++; return count + 1; } int call() { return f(); } }";
-    assert!(assist_on_selection(source, "count + 1", "introduce_parameter").is_some());
+fn assist_introduce_parameter_keeps_unknown_method_effects_available() {
+    // Introducing a parameter intentionally moves evaluation to the caller.
+    // Unknown method effects must not suppress this user-requested refactoring.
+    for (source, selection) in [
+        ("import java.util.List; class Main { static class Log { void info(String s) {} } static Log log = new Log(); private void report(List<String> items) { log.info(\"start\"); int count = items.size(); } void call(List<String> items) { report(items); } }", "items.size()"),
+        ("class Main { static boolean verbose; static class User { String name() { return \" A \"; } } private String title(User user) { if (verbose) return user.name().trim(); return \"\"; } String call(User user) { return title(user); } }", "user.name().trim()"),
+        ("class Main { static int count; static int tick () { return ++count; } private static int f(boolean run) { if (run) return tick(); return 0; } int call() { return f(false); } }", "tick()"),
+        ("class Main { static int count; static int tick () { return ++count; } private static int f(int n) { int sum=0; for (int i=0;i<n;i++) sum+=tick(); return sum; } int call() { return f(3); } }", "tick()"),
+        ("class Main { private static int f(int divisor) { try { return 1 / divisor; } catch (ArithmeticException ignored) { return 0; } } int call() { return f(0); } }", "1 / divisor"),
+        ("class Main { private static int f(boolean run) { if (run) return 42; return 0; } int call() { return f(false); } }", "42"),
+        ("class Main { static int count; static void log() {} private static int f() { log(); return count * 2; } int call() { return f(); } }", "count * 2"),
+    ] {
+        assert!(assist_on_selection(source, selection, "introduce_parameter").is_some(), "{source}");
+    }
+}
+
+#[test]
+fn assist_introduce_parameter_does_not_move_matching_field_reads_before_writes() {
+    for (source, selection) in [
+        ("class Main { static int count; private static int f() { count++; return count * 2; } int call() { return f(); } }", "count * 2"),
+        ("class Main { static int count; private static int f() { Main.count = 3; return count * 2; } int call() { return f(); } }", "count * 2"),
+        ("class Main { int value; private static int f(Main box) { (box.value)++; return box.value * 2; } int call(Main box) { return f(box); } }", "box.value * 2"),
+        ("class Main { static int count; private static int f(boolean run) { if (run) { count++; return count * 2; } return 0; } int call() { return f(true); } }", "count * 2"),
+    ] {
+        assert!(assist_on_selection(source, selection, "introduce_parameter").is_none(), "{source}");
+    }
+    for (source, selection) in [
+        ("class Main { static int count; private static int f() { int local = 1; local++; return count + 1; } int call() { return f(); } }", "count + 1"),
+        ("class Main { static int count, other; private static int f() { other++; return count + 1; } int call() { return f(); } }", "count + 1"),
+        ("class Main { int value; private static int f(Main a, Main b) { a.value++; return b.value * 2; } int call(Main a, Main b) { return f(a,b); } }", "b.value * 2"),
+        ("class Main { static int count; private static int f() { Runnable r = () -> count++; return count + 1; } int call() { return f(); } }", "count + 1"),
+        ("class Main { static int count; private static int f(boolean run) { if (run) { count++; return 0; } return count + 1; } int call() { return f(false); } }", "count + 1"),
+    ] {
+        assert!(assist_on_selection(source, selection, "introduce_parameter").is_some(), "{source}");
+    }
 }
 
 #[test]
