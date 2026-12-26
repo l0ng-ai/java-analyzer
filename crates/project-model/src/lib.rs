@@ -2379,6 +2379,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// reactor 里的父 POM 即使写了 `<relativePath/>` 也要能从同一个 reactor 解析，不然子模块的
+    /// 继承属性和依赖管理全丢了（JDT/m2e 在 workspace 里也是按坐标解析父工程）。
+    #[test]
+    fn reactor_child_resolves_parent_with_empty_relative_path() {
+        let dir =
+            std::env::temp_dir().join(format!("ja-reactor-empty-relative-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "pom.xml",
+            "<project><groupId>ja.test.parent</groupId><artifactId>parent</artifactId>\
+             <version>1</version><packaging>pom</packaging>\
+             <modules><module>common-utils</module></modules>\
+             <properties><maven.compiler.release>17</maven.compiler.release></properties></project>",
+        );
+        write(
+            "common-utils/pom.xml",
+            "<project><parent><groupId>ja.test.parent</groupId><artifactId>parent</artifactId>\
+             <version>1</version><relativePath/></parent>\
+             <artifactId>common-utils</artifactId><version>0.0.1-SNAPSHOT</version></project>",
+        );
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+        let loaded = load_projects(&[dir.clone()], &options);
+        assert!(loaded.messages.is_empty(), "{:?}", loaded.messages);
+        let module = loaded
+            .graph
+            .modules
+            .iter()
+            .find(|module| module.name == "common-utils")
+            .unwrap();
+        assert_eq!(module.language_level, Some(17));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 子模块的 `<parent>` 没写 `relativePath`，默认的 `../pom.xml` 不存在：到同级目录里找坐标和
     /// parent 一致、`<modules>` 列出了这个模块的聚合 POM，按它聚合的其他模块补根。
     #[test]

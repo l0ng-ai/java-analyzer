@@ -2421,13 +2421,31 @@ impl Resolver {
                 && self
                     .read_raw_pom_as(&local, PomRole::Project)
                     .is_some_and(|candidate| local_parent_matches(p, &candidate));
+            let coord = Coord {
+                group: p.group.clone(),
+                artifact: p.artifact.clone(),
+            };
+            // Maven resolves a parent POM from the reactor too, even when
+            // `<relativePath/>` disables the literal local lookup; m2e/JDT and
+            // a reactor build do the same, so a workspace parent does not need
+            // to be installed in the local repository.
+            let reactor_parent = match parse_range(&p.version) {
+                Some(ranges) => {
+                    let version = self
+                        .reactor_versions(&coord)
+                        .filter(|version| ranges.iter().any(|range| in_range(version, range)))
+                        .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
+                        .map(str::to_owned);
+                    version.and_then(|version| self.reactor_pom(&coord, &version).cloned())
+                }
+                None => self.reactor_pom(&coord, &p.version).cloned(),
+            };
             let path = if local_matches {
                 local
+            } else if let Some(reactor_parent) = reactor_parent {
+                reactor_parent
             } else {
-                self.repository_modules.insert(Coord {
-                    group: p.group.clone(),
-                    artifact: p.artifact.clone(),
-                });
+                self.repository_modules.insert(coord.clone());
                 // A version range that did not match the local parent
                 // still resolves against the repository, not the reactor.
                 let version = parse_range(&p.version)
@@ -2435,13 +2453,7 @@ impl Resolver {
                         self.local_range_version(&p.group, &p.artifact, &ranges, ".pom")
                     })
                     .unwrap_or_else(|| p.version.clone());
-                let (coord, version) = self.relocate(
-                    &Coord {
-                        group: p.group.clone(),
-                        artifact: p.artifact.clone(),
-                    },
-                    &version,
-                );
+                let (coord, version) = self.relocate(&coord, &version);
                 self.repo_pom(&coord.group, &coord.artifact, &version)
             };
             let parent = self.effective_as(&path, depth + 1, role);
@@ -5923,6 +5935,63 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn parent_in_reactor_resolves_with_empty_relative_path() {
+        let dir = temp_dir("parent-reactor-relative-empty");
+        let repo = dir.join("repo");
+        let parent = dir.join("pom.xml");
+        write(
+            &parent,
+            "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version><packaging>pom</packaging>\
+             <properties><selected>reactor</selected></properties>\
+             <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+             <artifactId>lib</artifactId><version>1</version></dependency>\
+             </dependencies></dependencyManagement></project>",
+        );
+        let child = dir.join("app/pom.xml");
+        write(
+            &child,
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version><relativePath/></parent><artifactId>app</artifactId>\
+             <dependencies><dependency><groupId>g</groupId>\
+             <artifactId>lib</artifactId></dependency></dependencies></project>",
+        );
+        install_version(&repo, "lib", "1", "");
+        let mut resolver = resolver(repo);
+        resolver.index_reactor(&[parent.clone(), child.clone()]);
+        let eff = resolver.effective(&child, 0).unwrap();
+        assert_eq!(
+            eff.properties.get("selected").map(String::as_str),
+            Some("reactor")
+        );
+        assert!(
+            eff.files
+                .iter()
+                .any(|path| normalize(path) == normalize(&parent)),
+            "{:?}",
+            eff.files
+        );
+        assert!(!eff.incomplete, "{:?}", resolver.messages);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(
+            resolver.repository_modules.is_empty(),
+            "{:?}",
+            resolver.repository_modules
+        );
+        let libs: Vec<_> = resolver
+            .resolve_dependencies(&eff)
+            .into_iter()
+            .filter_map(|dep| match dep {
+                ResolvedDep::Library { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(libs, ["g:lib:1"]);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
