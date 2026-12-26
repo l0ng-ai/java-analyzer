@@ -337,6 +337,10 @@ fn parse_reference(
         return;
     }
     let params = if paren < reference.len() {
+        let generic_signature = reference[paren + 1..].contains(['<', '>']);
+        if generic_signature && !reference.ends_with(')') {
+            return;
+        }
         let inner_start = start + paren + 1;
         // 去掉结尾的 `)`。引用在换行处被截断时，结尾可能是一个多字节字符：它不是 `)`，
         // 不能从中间切开。
@@ -350,8 +354,10 @@ fn parse_reference(
         let Some(parts) = parameter_parts(inner) else {
             return;
         };
-        let generic_signature = inner.contains(['<', '>']);
         for (offset, part) in parts {
+            if generic_signature && part.trim().is_empty() {
+                return;
+            }
             let offset = inner_start + offset;
             if part.contains(['<', '>']) {
                 let Some(param) = generic_doc_param(part) else {
