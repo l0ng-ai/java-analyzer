@@ -1159,6 +1159,84 @@ fn evaluate_method_calls_operators_and_conditions() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const STRING_IDENTITY_JAVA: &str = r#"package demo;
+public class StringIdentity {
+    public static void main(String[] args) {
+        String a = new String("equal");
+        String b = new String("equal");
+        String alias = a;
+        String literal = "equal";
+        String sameLiteral = "equal";
+        Object oa = a;
+        Object ob = b;
+        String absent = null;
+        System.out.println("stop");
+        System.out.println(a == b);
+        System.out.println(a != b);
+        System.out.println(a == alias);
+        System.out.println(literal == sameLiteral);
+        System.out.println(oa == ob);
+        System.out.println(a == null);
+        System.out.println(absent == null);
+        System.out.println(a.equals(b));
+    }
+}
+"#;
+
+/// Java == and != compare the identity of live String objects, even if their
+/// contents are equal. Synthetic debugger literals retain their current
+/// convenience behavior (they do not yet have a VM object identity).
+#[test]
+fn evaluate_live_string_reference_identity() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("string-reference-identity");
+    let source = dir.join("src/demo/StringIdentity.java");
+    write(&source, STRING_IDENTITY_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = STRING_IDENTITY_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.StringIdentity",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (expression, expected) in [
+        ("a == b", "false"),
+        ("a != b", "true"),
+        ("a == alias", "true"),
+        ("literal == sameLiteral", "true"),
+        ("oa == ob", "false"),
+        ("a == null", "false"),
+        ("absent == null", "true"),
+        ("a.equals(b)", "true"),
+        ("a == new String(\"equal\")", "false"),
+        ("\"equal\" == \"equal\"", "true"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const FIELDS_JAVA: &str = r#"package demo;
 
 public class Fields {
