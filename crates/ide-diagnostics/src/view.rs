@@ -67,6 +67,8 @@ pub(crate) struct View<'db> {
     skip_ranges: Vec<TextRange>,
     /// 多项检查反复按先序遍历同一部分，只在本次检查期间保留节点。
     nodes: OnceCell<Vec<SyntaxNode>>,
+    /// `bodies` 的下标，按起点排序
+    body_order: OnceCell<Vec<usize>>,
 }
 
 impl<'db> View<'db> {
@@ -86,6 +88,7 @@ impl<'db> View<'db> {
             bodies,
             part: Part::File,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip: FxHashSet::default(),
             skip_ranges: Vec::new(),
         }
@@ -119,6 +122,7 @@ impl<'db> View<'db> {
                 .collect(),
             part: Part::Rest,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip,
             skip_ranges,
         }
@@ -141,9 +145,23 @@ impl<'db> View<'db> {
             bodies: vec![FileBody::new(body, node)],
             part: Part::Body,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip: FxHashSet::default(),
             skip_ranges: Vec::new(),
         })
+    }
+
+    /// `range` 所在的体（体互不重叠）。
+    pub(crate) fn body_at(&self, range: TextRange) -> Option<&FileBody> {
+        let start = |i: &usize| self.bodies[*i].node.text_range().start();
+        let order = self.body_order.get_or_init(|| {
+            let mut order: Vec<usize> = (0..self.bodies.len()).collect();
+            order.sort_by_key(start);
+            order
+        });
+        let before = order.partition_point(|i| start(i) <= range.start());
+        let body = &self.bodies[order[before.checked_sub(1)?]];
+        body.node.text_range().contains_range(range).then_some(body)
     }
 
     /// `root` 的文本，按树里的范围取。

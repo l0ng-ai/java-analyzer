@@ -9,6 +9,7 @@ pub mod ast;
 mod build;
 mod hex_float;
 mod ptr;
+mod text_block;
 
 use std::{marker::PhantomData, sync::Arc};
 
@@ -22,6 +23,7 @@ pub use crate::{
     ast::AstNode,
     hex_float::parse_hex_floating,
     ptr::{AstPtr, SyntaxNodePtr},
+    text_block::strip_text_block,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1996,8 +1996,7 @@ pub fn missing_returns(db: &dyn Db, file: SourceFile) -> Vec<TextRange> {
     }
     let mut res = Vec::new();
     let view = View::file(db, file);
-    let constants = flow::view_bool_constants(&view);
-    flow::flow_diagnostics(view.nodes(), &constants, &mut res);
+    flow::flow_diagnostics(Some(&view), view.nodes(), &mut res);
     res.into_iter()
         .filter(|d| d.code == DiagnosticCode::MissingReturn)
         .map(|d| d.range)
@@ -2567,8 +2566,7 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
-        let constants = flow::view_bool_constants(view);
-        flow::flow_diagnostics(view.nodes(), &constants, out)
+        flow::flow_diagnostics(Some(view), view.nodes(), out)
     });
     timing::timed("flow::expression_inspections", || {
         flow::expression_inspections(view, out)
@@ -2653,7 +2651,7 @@ fn file_inspections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         final_fields::uninitialized_final_fields(view, out)
     });
     timing::timed("typeck::record_constructor_initialization", || {
-        typeck::record_constructor_initialization(view.db, &view.sema, view.file, &view.root, out)
+        typeck::record_constructor_initialization(view, out)
     });
     timing::timed("field_final::field_may_be_final", || {
         field_final::field_may_be_final(view, out)
@@ -8531,6 +8529,141 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(uninit, ["a", "b", "c", "d", "a", "c"], "{diags:?}");
+    }
+
+    /// 循环条件和赋值分析用同一个常量求值：各种写法的常量条件都认得。
+    #[test]
+    fn constant_conditions_in_every_form() {
+        let flow_errors = |text: &str| {
+            let mut diags = check(text);
+            diags.retain(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::MissingReturn
+                        | DiagnosticCode::UnreachableCode
+                        | DiagnosticCode::UninitializedVariable
+                )
+            });
+            diags
+        };
+        for condition in [
+            "010 == 8",
+            "0x1p3 == 8",
+            "1 < 2",
+            "'a' + 1 == 98",
+            "(boolean) true",
+            "true ? true : false",
+            "Main.ON",
+            "\"a\" + 1 == \"a1\"",
+            "TEXT == \"x\"",
+            "local",
+            "copy",
+            "Shape.ON",
+            "(true ? 1 : 1.0) / 2 == 0.5",
+            "1.000000059604644775390626f == 0x1.000002p0f",
+            "4611686293305294849L == 0x1.000002p62f",
+            "a12 != 0",
+            r#""\u005cn" == "\n""#,
+            r"'\ud800' == '\ud800'",
+        ] {
+            // 每一层引用三次：结果要重用，不能每次重新展开
+            let chain: String = (1..13)
+                .map(|i| format!("final int a{i} = a{0} + a{0} + a{0};\n", i - 1))
+                .collect();
+            let text = |body: &str| {
+                format!(
+                    r#"
+class Main {{
+    static final boolean ON = true;
+    static final String TEXT = """
+        x""";
+    int m() {{
+        final boolean local = ON;
+        final boolean copy = local && true;
+        final int a0 = 1;
+        {chain}
+        interface Shape {{ boolean ON = true; }}
+        {body}
+    }}
+}}
+"#
+                )
+            };
+            let loops = text(&format!("while ({condition}) {{ }}"));
+            assert_eq!(flow_errors(&loops), [], "{condition}");
+            let assigned = text(&format!("int x; if ({condition}) x = 1; return x;"));
+            assert_eq!(flow_errors(&assigned), [], "{condition}");
+        }
+    }
+
+    /// 看起来像常量、其实不是常量表达式的条件：循环能结束，赋值不一定执行。
+    #[test]
+    fn cyclic_constants_are_expanded_once() {
+        let diags = check(
+            r#"
+class Main {
+    static final int A = Main.B + Main.B + Main.B;
+    static final int B = A + A + A;
+    static final int C = Main.C + Main.C + Main.C;
+    int m() {
+        while (A != 0 && C != 0) {}
+        return 1;
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::UnreachableCode),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn conditions_that_are_not_constant_expressions() {
+        for condition in [
+            "plain",
+            "boxed",
+            "late",
+            "this.on",
+            "trace",
+            "through",
+            "Main.class == Main.class",
+            "1 / 0 == 0",
+            "(Boolean) true",
+            "(Object) \"a\" == \"a\"",
+            "Color.RED == Color.RED",
+            "called",
+        ] {
+            let text = format!(
+                r#"
+class Main {{
+    enum Color {{ RED }}
+    static boolean debug;
+    final boolean on = true;
+    final boolean trace = debug;
+    final boolean through = this.on;
+    static boolean f() {{ return true; }}
+    int m() {{
+        boolean plain = true;
+        final Boolean boxed = true;
+        final boolean late;
+        late = true;
+        final boolean called = f();
+        int x;
+        if ({condition}) x = 1;
+        return x;
+    }}
+}}
+"#
+            );
+            let uninit = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+                .count();
+            assert_eq!(uninit, 1, "{condition}");
+        }
     }
 
     /// switch 之后只有所有路径都赋值才算确定赋值：某个分支没赋值时要报。

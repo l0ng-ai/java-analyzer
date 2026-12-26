@@ -11325,14 +11325,9 @@ fn record_declaration_checks(
 ///
 /// 只看形参和组件完全对上的显式构造器；紧凑构造器、非规范构造器由别的检查负责。
 /// 构造器体不能正常结束（只有 `throw`）时不需要赋值，javac 也接受。
-pub(crate) fn record_constructor_initialization(
-    db: &dyn Db,
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    root: &SyntaxNode,
-    out: &mut Vec<Diagnostic>,
-) {
-    for record in root.descendants().filter_map(ast::RecordDecl::cast) {
+pub(crate) fn record_constructor_initialization(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    let (db, sema, file) = (view.db, &view.sema, view.file);
+    for record in view.root.descendants().filter_map(ast::RecordDecl::cast) {
         let components = record_components(sema, file, &record);
         let Some(body) = ast::TypeDecl::RecordDecl(record.clone()).body() else {
             continue;
@@ -11359,14 +11354,11 @@ pub(crate) fn record_constructor_initialization(
                 .r_curly_token()
                 .map(|token| token.text_range())
                 .unwrap_or_else(|| block.syntax().text_range());
-            let field_refs = FxHashSet::default();
-            let bool_constants = crate::flow::BoolConstants::default();
             for component in &components {
                 let refs = component_assignment_refs(block.syntax(), &component.name);
                 let mut analysis = DefiniteAssignment {
                     refs: &refs,
-                    field_refs: &field_refs,
-                    bool_constants: &bool_constants,
+                    view,
                     assigned: false,
                     reportable: None,
                     check_local_captures: false,

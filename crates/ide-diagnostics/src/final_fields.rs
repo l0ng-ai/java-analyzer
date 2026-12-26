@@ -23,10 +23,8 @@ use syntax::{
 };
 
 use crate::{
-    blank_final::MaybeAssigned,
-    flow::{BoolConstants, DefiniteAssignment},
-    view::View,
-    Diagnostic, DiagnosticCode, Severity,
+    blank_final::MaybeAssigned, flow::DefiniteAssignment, view::View, Diagnostic, DiagnosticCode,
+    Severity,
 };
 
 fn has_modifier(node: &SyntaxNode, kind: SyntaxKind) -> bool {
@@ -300,8 +298,6 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
     }
 
     // 引用和赋值
-    let mut static_finals: FxHashSet<TextRange> = FxHashSet::default();
-    let mut bool_constants = BoolConstants::default();
     for body in &view.bodies {
         let result = body.result(view);
         // 没有解析结果的同名引用（`x` 或 `this.x`）也当作这个字段，宁可算作已赋值
@@ -333,14 +329,6 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 uses.refs.insert(range);
                 if counts_as_read(root, range, field_is_static(db, *field)) {
                     uses.reads.insert(range);
-                }
-            }
-            let is_static_final = hir::field_flags(db, *field)
-                .is_some_and(|flags| flags.is_static() && flags.contains(hir::Modifiers::FINAL));
-            if is_static_final {
-                static_finals.insert(range);
-                if let Some(hir::Constant::Bool(value)) = hir::field_constant(db, *field) {
-                    bool_constants.insert(range, value);
                 }
             }
         }
@@ -437,8 +425,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
             let check_reads = !has_prologue && (!is_static || check_static_reads);
             let mut analysis = DefiniteAssignment {
                 refs: &uses.refs,
-                field_refs: &static_finals,
-                bool_constants: &bool_constants,
+                view,
                 assigned: false,
                 reportable: Some(&uses.reads),
                 check_local_captures: false,

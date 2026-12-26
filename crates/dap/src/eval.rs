@@ -91,7 +91,11 @@ pub fn literal(token: &SyntaxToken) -> Result<Lit, String> {
                 .ok_or_else(bad)?;
             Lit::Str(unescape(inner).ok_or_else(bad)?)
         }
-        SyntaxKind::TEXT_BLOCK => Lit::Str(text_block(text).ok_or_else(bad)?),
+        SyntaxKind::TEXT_BLOCK => Lit::Str(
+            syntax::strip_text_block(text)
+                .and_then(|text| unescape(&text))
+                .ok_or_else(bad)?,
+        ),
         _ => return Err(bad()),
     })
 }
@@ -171,25 +175,6 @@ fn unescape(s: &str) -> Option<String> {
         }
     }
     Some(out)
-}
-
-/// 文本块：去掉开头的 `"""` 和换行、结尾的 `"""`，按最小缩进去掉每行的公共前导空白。
-fn text_block(text: &str) -> Option<String> {
-    let body = text.strip_prefix("\"\"\"")?.strip_suffix("\"\"\"")?;
-    let body = body.split_once('\n')?.1;
-    let lines: Vec<&str> = body.split('\n').collect();
-    let indent = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, line)| !line.trim().is_empty() || *i == lines.len() - 1)
-        .map(|(_, line)| line.len() - line.trim_start().len())
-        .min()
-        .unwrap_or(0);
-    let stripped: Vec<&str> = lines
-        .iter()
-        .map(|line| line.get(indent..).unwrap_or("").trim_end())
-        .collect();
-    unescape(&stripped.join("\n"))
 }
 
 // ---------------------------------------------------------------
