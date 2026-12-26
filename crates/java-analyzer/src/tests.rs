@@ -1262,6 +1262,200 @@ fn maven_subproject_beside_the_reactor_root_is_imported() {
     client.shutdown();
 }
 
+/// 排除的目录里的副本不导入。它和工程的内容可以不同，打开它的文件时只报语法错误；改设置后不用
+/// 重启就导入。
+#[test]
+fn files_of_excluded_folders_are_isolated() {
+    let pom =
+        "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>";
+    let user = "package app;\n\nclass User {\n    Added added = new Api().fresh();\n}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        (
+            "src/main/java/app/Api.java",
+            "package app;\n\nclass Api {}\n",
+        ),
+        ("copies/one/pom.xml", pom),
+        (
+            "copies/one/src/main/java/app/Api.java",
+            "package app;\n\nclass Api {\n    Added fresh() {\n        return null;\n    }\n}\n",
+        ),
+        (
+            "copies/one/src/main/java/app/Added.java",
+            "package app;\n\nclass Added {}\n",
+        ),
+        ("copies/one/src/main/java/app/User.java", user),
+        (
+            "copies/one/.editorconfig",
+            "root = true\n[*]\nindent_size = 2\n",
+        ),
+    ]);
+    let options =
+        |excluded: &[&str]| json!({ "maven": { "useCli": false }, "excludedFolders": excluded });
+    let capabilities = json!({ "textDocument": { "diagnostic": {} } });
+    let mut client = Client::start_with_options(&project.root, capabilities, options(&["copies"]));
+    let api = project.url("src/main/java/app/Api.java");
+    client.open(&api, "package app;\n\nclass Api {\n    Missing m;\n}\n");
+    let url = project.url("copies/one/src/main/java/app/User.java");
+    client.open(&url, user);
+    let errors = |client: &mut Client, url: &Url| {
+        let params = json!({ "textDocument": { "uri": url } });
+        client.request_raw("textDocument/diagnostic", params)["items"].clone()
+    };
+    // 工程自己的文件报出语义错误：已经导入完
+    for () in polling() {
+        if errors(&mut client, &api) != json!([]) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(errors(&mut client, &api)[0]["code"], "unresolved-type");
+    assert_eq!(errors(&mut client, &url), json!([]));
+    let params =
+        json!({ "textDocument": { "uri": url }, "position": position_of(user, "Added", 0, 1) });
+    let found = client.request_raw("textDocument/definition", params.clone());
+    assert!(!found.to_string().contains("Added.java"), "{found}");
+
+    // 两份 `Api` 同名：从副本不跳到工程里的那份，工程里改名也不动副本
+    let copied_api =
+        json!({ "textDocument": { "uri": url }, "position": position_of(user, "Api", 0, 1) });
+    let found = client.request_raw("textDocument/definition", copied_api);
+    assert_eq!(found, Value::Null);
+    let own =
+        json!({ "textDocument": { "uri": url }, "position": position_of(user, "added", 0, 1) });
+    let found = client.request_raw("textDocument/definition", own.clone());
+    assert_eq!(found[0]["uri"], json!(url));
+    let highlights = client.request_raw("textDocument/documentHighlight", own.clone());
+    assert_eq!(highlights.as_array().unwrap().len(), 1);
+    // 打开着的副本也不出现在工程的搜索结果里
+    let symbols = client.request_raw("workspace/symbol", json!({ "query": "User" }));
+    assert!(!symbols.to_string().contains("copies/one"), "{symbols}");
+    // 副本里别的文件没有加载，不能只改这一个文件
+    let mut rename = own;
+    rename["newName"] = json!("renamed");
+    let id = client.send_request("textDocument/rename", rename);
+    assert!(client.wait_response(&id).error.is_some());
+    // 改文件名时只改它自己
+    let moved = project.url("copies/one/src/main/java/app/Renamed.java");
+    let files = json!({ "files": [{ "oldUri": url, "newUri": moved }] });
+    let edit = client.request_raw("workspace/willRenameFiles", files)["changes"].clone();
+    assert_eq!(edit.as_object().unwrap().len(), 1, "{edit}");
+    assert_eq!(edit[url.as_str()][0]["newText"], "Renamed");
+    // 副本自己的代码风格
+    let style = json!({ "tabSize": 4, "insertSpaces": true });
+    let format = json!({ "textDocument": { "uri": url }, "options": style });
+    let edits = client.request_raw("textDocument/formatting", format);
+    assert_eq!(edits[0]["newText"], "  ", "{edits}");
+    // 编号不是这个进程给的补全项
+    let stale = json!({ "label": "x", "data": { "k": "c", "c": "app/User", "f": 987654321 } });
+    let id = client.send_request("completionItem/resolve", stale);
+    client.wait_response(&id);
+    let change = |client: &Client, version: i32, text: &str| {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": url, "version": version }, "contentChanges": [{ "text": text }] }),
+        );
+    };
+    change(
+        &client,
+        2,
+        "package app;\n\nclass User {\n    Added added = ;\n}\n",
+    );
+    assert_eq!(errors(&mut client, &url).as_array().unwrap().len(), 1);
+    change(&client, 3, user);
+
+    client.notify_raw(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": options(&[]) }),
+    );
+    let mut found = Value::Null;
+    for () in polling() {
+        found = client.request_raw("textDocument/definition", params.clone());
+        if found[0]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.ends_with("Added.java"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        found[0]["uri"],
+        json!(project.url("copies/one/src/main/java/app/Added.java")),
+        "{found}"
+    );
+    assert_eq!(errors(&mut client, &url), json!([]));
+
+    // 重新排除：换了分析库，打开着的文件照旧
+    client.notify_raw(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": options(&["copies"]) }),
+    );
+    for () in polling() {
+        found = client.request_raw("textDocument/definition", params.clone());
+        if found.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(found, Value::Null);
+    assert_eq!(errors(&mut client, &url), json!([]));
+    assert_eq!(errors(&mut client, &api)[0]["code"], "unresolved-type");
+
+    // 单独打开那个副本：设置没有变，打开着的文件也要进库
+    let folder =
+        json!({ "uri": Url::from_file_path(project.path("copies/one")).unwrap(), "name": "one" });
+    client.notify_raw(
+        "workspace/didChangeWorkspaceFolders",
+        json!({ "event": { "added": [folder], "removed": [] } }),
+    );
+    for () in polling() {
+        found = client.request_raw("textDocument/definition", params.clone());
+        if !found.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        found[0]["uri"],
+        json!(project.url("copies/one/src/main/java/app/Added.java")),
+        "{found}"
+    );
+    client.shutdown();
+}
+
+/// 没有构建文件的工作区整个目录都是源码根，排除的目录不算在里面。
+#[test]
+fn excluded_folders_of_a_workspace_without_a_build_are_not_sources() {
+    let app = "package app;\n\nclass App {\n    Copied copied;\n}\n";
+    let project = TempProject::new(&[
+        ("app/App.java", app),
+        ("copies/app/App.java", app),
+        (
+            "copies/app/Copied.java",
+            "package app;\n\nclass Copied {}\n",
+        ),
+    ]);
+    let options = json!({ "excludedFolders": ["copies"] });
+    let capabilities = json!({ "textDocument": { "diagnostic": {} } });
+    let mut client = Client::start_with_options(&project.root, capabilities, options);
+    let url = project.url("app/App.java");
+    client.open(&url, app);
+    let params = json!({ "textDocument": { "uri": url } });
+    let mut found = Value::Null;
+    for () in polling() {
+        found = client.request_raw("textDocument/diagnostic", params.clone())["items"].clone();
+        if found != json!([]) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // 副本加载进来时是 duplicate-class
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found[0]["code"], "unresolved-type");
+    client.shutdown();
+}
+
 /// 声明了 GBK 编码的模块：没打开的 GBK 源文件按 GBK 解码，按 UTF-8 存的文件照样按 UTF-8 读，
 /// 位置和编辑器里看到的一致。
 #[test]

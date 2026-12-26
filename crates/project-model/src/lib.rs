@@ -116,6 +116,9 @@ pub struct LoadOptions {
     pub maven_use_cli: bool,
     /// 是否允许调用 Gradle（关闭后只使用缓存的导入结果）
     pub gradle_allow_run: bool,
+    /// 查找工程时跳过的目录（连同下面的一切），相对路径相对于各个工作区根。
+    /// 工作区根自己不受影响
+    pub excluded_folders: Vec<PathBuf>,
 }
 
 impl Default for LoadOptions {
@@ -124,6 +127,7 @@ impl Default for LoadOptions {
             jdk_home: None,
             maven_use_cli: true,
             gradle_allow_run: true,
+            excluded_folders: Vec::new(),
         }
     }
 }
@@ -743,34 +747,31 @@ fn load_root(
 /// 根 POM 只聚合一部分目录、旁边还放着几个独立工程（各自一个 `pom.xml`）的仓库很常见，不把它们
 /// 也当成根，那些目录里的源码就不属于任何模块，跨文件跳转、查找引用全都没有结果。这时接着往下找，
 /// 见 [`discover_beside_reactor`]。
-fn discover_build_roots(root: &Path, depth: usize, roots: &mut Vec<PathBuf>) {
+fn discover_build_roots(root: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
     let manual = root.join(CONFIG_FILE_NAME).is_file();
     let gradle = gradle::is_gradle_root(root);
     if !manual && !gradle && root.join("pom.xml").is_file() {
         roots.push(root.to_path_buf());
         let reactor = maven::reactor_module_dirs(root);
-        for dir in subdirs_to_scan(root) {
-            discover_beside_reactor(&dir, depth.saturating_sub(1), &reactor, roots);
+        for dir in subdirs_to_scan(root, excluded) {
+            discover_beside_reactor(&dir, depth.saturating_sub(1), &reactor, excluded, roots);
         }
         return;
     }
-    discover_nested_roots(root, depth, roots);
+    discover_nested_roots(root, depth, excluded, roots);
 }
 
 /// 没有构建文件的目录里，四层以内找到的每个工程根（手动配置、Gradle、Maven）。
-fn discover_nested_roots(dir: &Path, depth: usize, roots: &mut Vec<PathBuf>) {
-    if dir.join(CONFIG_FILE_NAME).is_file()
-        || dir.join("pom.xml").is_file()
-        || gradle::is_gradle_root(dir)
-    {
+fn discover_nested_roots(dir: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
+    if is_project_dir(dir) {
         roots.push(dir.to_path_buf());
         return;
     }
     if depth == 0 {
         return;
     }
-    for sub in subdirs_to_scan(dir) {
-        discover_nested_roots(&sub, depth - 1, roots);
+    for sub in subdirs_to_scan(dir, excluded) {
+        discover_nested_roots(&sub, depth - 1, excluded, roots);
     }
 }
 
@@ -783,6 +784,7 @@ fn discover_beside_reactor(
     dir: &Path,
     depth: usize,
     reactor: &[PathBuf],
+    excluded: &[PathBuf],
     roots: &mut Vec<PathBuf>,
 ) {
     if dir.file_name().is_some_and(|name| name == "src") {
@@ -799,14 +801,14 @@ fn discover_beside_reactor(
     if depth == 0 {
         return;
     }
-    for sub in subdirs_to_scan(dir) {
-        discover_beside_reactor(&sub, depth - 1, reactor, roots);
+    for sub in subdirs_to_scan(dir, excluded) {
+        discover_beside_reactor(&sub, depth - 1, reactor, excluded, roots);
     }
 }
 
-/// 查找工程时要看的子目录：跳过隐藏目录、`target`、`build`、`node_modules` 和符号链接
-/// （避免扫描工作区之外的目录）。
-fn subdirs_to_scan(dir: &Path) -> Vec<PathBuf> {
+/// 查找工程时要看的子目录：跳过隐藏目录、`target`、`build`、`node_modules`、符号链接
+/// （避免扫描工作区之外的目录）和 `excluded`（见 [`excluded_folders`]）。
+fn subdirs_to_scan(dir: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -819,7 +821,27 @@ fn subdirs_to_scan(dir: &Path) -> Vec<PathBuf> {
             !name.starts_with('.') && !matches!(name.as_ref(), "target" | "build" | "node_modules")
         })
         .map(|entry| entry.path())
+        .filter(|path| excluded.is_empty() || !excluded.contains(&real_path(path)))
         .collect()
+}
+
+/// 工作区根的 [`LoadOptions::excluded_folders`]，原样的和规范化过的写法都有。
+pub fn excluded_folders(roots: &[PathBuf], options: &LoadOptions) -> Vec<PathBuf> {
+    let folders = options.excluded_folders.iter();
+    let mut folders: Vec<PathBuf> = folders
+        .flat_map(|dir| roots.iter().map(move |root| root.join(dir)))
+        .flat_map(|dir| [real_path(&dir), dir])
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+/// 目录自己是一个工程（手动配置、Gradle、Maven）。
+pub fn is_project_dir(dir: &Path) -> bool {
+    dir.join(CONFIG_FILE_NAME).is_file()
+        || dir.join("pom.xml").is_file()
+        || gradle::is_gradle_root(dir)
 }
 
 /// 导入多个工作区根并合并成一张工程图。
@@ -834,12 +856,13 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
 }
 
 /// 一个窗口打开的目录里的各个工程。
-fn discover_window_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+fn discover_window_roots(roots: &[PathBuf], options: &LoadOptions) -> Vec<PathBuf> {
     let mut expanded = Vec::new();
+    let excluded = excluded_folders(roots, options);
     for root in roots {
         let mut discovered = Vec::new();
         // shortcut: 只找四层目录以内的工程，更深的工程需要显式打开。
-        discover_build_roots(root, 4, &mut discovered);
+        discover_build_roots(root, 4, &excluded, &mut discovered);
         if discovered.is_empty() {
             discovered.push(root.clone());
         }
@@ -883,7 +906,7 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
     let mut siblings: Vec<PathBuf> = Vec::new();
     let mut windows: Vec<Vec<PathBuf>> = windows.to_vec();
     for window in &mut windows {
-        let mut own = discover_window_roots(window);
+        let mut own = discover_window_roots(window, options);
         for root in &own {
             if !expanded.contains(root) {
                 expanded.push(root.clone());
@@ -894,7 +917,11 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
         // 工程没有根 pom（模块平铺）时兄弟模块全成了依赖库，单根又不会触发坐标链接，
         // 跨模块跳转就落不到源码上。多根打开时各自已经链接，不需要再扫。
         if own.len() == 1 {
-            for sibling in maven::sibling_reactor_roots(&own[0]) {
+            let excluded: Vec<PathBuf> = excluded_folders(window, options)
+                .into_iter()
+                .filter(|dir| !real_path(&own[0]).starts_with(dir))
+                .collect();
+            for sibling in maven::sibling_reactor_roots(&own[0], &excluded) {
                 if !own.contains(&sibling) {
                     siblings.push(sibling.clone());
                     own.push(sibling);
@@ -1745,6 +1772,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         let graph = load_projects(std::slice::from_ref(&dir), &options).graph;
         let app =
@@ -2135,6 +2163,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         let loaded = load_projects(&[dir.join("a"), dir.join("b"), dir.join("c")], &options);
         let graph = &loaded.graph;
@@ -2184,6 +2213,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         for (own, home, expected) in [
             ("<settings/>", active, [("a", 11), ("b", 17)]),
@@ -2254,6 +2284,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         let loaded = load_projects(&[dir.join("modules/module-a")], &options);
         let graph = &loaded.graph;
@@ -2355,6 +2386,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         let loaded = load_projects(&[dir.join("app")], &options);
         let mut names: Vec<String> = loaded
@@ -2408,6 +2440,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            excluded_folders: Vec::new(),
         };
         let loaded = load_projects(std::slice::from_ref(&dir), &options);
         assert!(loaded.messages.is_empty(), "{:?}", loaded.messages);
@@ -2475,6 +2508,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         let loaded = load_projects(&[dir.join("app")], &options);
         let mut names: Vec<String> = loaded
@@ -2545,6 +2579,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         let names = |root: &str| {
             let mut names: Vec<String> = load_projects(&[dir.join(root)], &options)
@@ -2630,6 +2665,180 @@ mod tests {
         assert_eq!(manual.kind, ProjectKind::Manual);
         assert_eq!(manual.graph.modules.len(), 1);
         assert_eq!(manual.graph.modules[0].name, "manual");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excluded_folders_are_not_searched_for_projects() {
+        let dir = std::env::temp_dir().join(format!("ja-excluded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parent = "<parent><groupId>g</groupId><artifactId>corp</artifactId><version>1</version></parent>";
+        let pom = |artifact: &str, body: &str| {
+            format!("<project><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>{body}</project>")
+        };
+        let app = pom("app", "");
+        let reactor = pom("root", "<modules><module>lib</module></modules>");
+        for (path, text) in [
+            ("plain/app/pom.xml", &app),
+            ("plain/copies/one/pom.xml", &app),
+            ("reactor/pom.xml", &reactor),
+            ("reactor/lib/pom.xml", &pom("lib", "")),
+            ("reactor/copies/one/pom.xml", &reactor),
+            ("reactor/copies/one/lib/pom.xml", &pom("lib", "")),
+            ("siblings/app/pom.xml", &pom("app", parent)),
+            ("siblings/copy/pom.xml", &pom("app", parent)),
+            ("listed/pom.xml", &pom("corp", "<packaging>pom</packaging><modules><module>app</module><module>lib</module></modules>")),
+            ("listed/app/pom.xml", &pom("app", parent)),
+            ("listed/lib/pom.xml", &pom("lib", parent)),
+            ("nested/app/pom.xml", &app),
+            ("nested/inner/app/pom.xml", &app),
+            ("nested/inner/skip/copy/pom.xml", &app),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let load = |roots: &[&str], excluded: &[PathBuf]| {
+            let options = LoadOptions {
+                maven_use_cli: false,
+                gradle_allow_run: false,
+                excluded_folders: excluded.to_vec(),
+                ..LoadOptions::default()
+            };
+            let roots: Vec<PathBuf> = roots.iter().map(|root| dir.join(root)).collect();
+            let loaded = load_projects(&roots, &options);
+            let modules = loaded.graph.modules.iter();
+            let base = real_path(&dir);
+            let mut roots: Vec<String> = modules
+                .map(|m| {
+                    real_path(&m.root)
+                        .strip_prefix(&base)
+                        .unwrap()
+                        .display()
+                        .to_string()
+                })
+                .map(|root| root.replace('\\', "/"))
+                .collect();
+            roots.sort();
+            roots
+        };
+        let copies = [PathBuf::from("copies")];
+        assert_eq!(load(&["plain"], &[]), ["plain/app", "plain/copies/one"]);
+        assert_eq!(load(&["plain"], &copies), ["plain/app"]);
+        assert_eq!(load(&["reactor"], &copies), ["reactor", "reactor/lib"]);
+        assert_eq!(
+            load(&["reactor"], &[dir.join("reactor/copies/one")]),
+            ["reactor", "reactor/lib"]
+        );
+        // 只剩一个工程时补上的兄弟模块也不能是排除的目录
+        assert_eq!(load(&["siblings"], &["copy".into()]), ["siblings/app"]);
+        // 父 POM 列出的模块不是找出来的，照样导入
+        assert_eq!(
+            load(&["listed/app"], &["../lib".into()]),
+            ["listed/app", "listed/lib"]
+        );
+        // 相对路径对每个根都算，一个根里面的另一个根也一样
+        assert_eq!(
+            load(&["nested", "nested/inner"], &["skip".into()]),
+            ["nested/app", "nested/inner/app"]
+        );
+        // 直接打开的目录照样导入
+        assert_eq!(
+            load(&["plain", "plain/copies/one"], &[dir.join("plain/copies")]),
+            ["plain/app", "plain/copies/one"]
+        );
+        assert_eq!(
+            load(&["plain/copies/one"], &[dir.join("plain/copies")]),
+            ["plain/copies/one"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 排除只决定去哪里找工程。导入了的工程从排除的目录里用到的东西照旧。
+    #[test]
+    fn excluded_folders_keep_what_imported_projects_use() {
+        let dir = std::env::temp_dir().join(format!("ja-excluded-used-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parent = "<project><groupId>g</groupId><artifactId>corp</artifactId><version>1</version><packaging>pom</packaging><properties><maven.compiler.release>17</maven.compiler.release></properties></project>";
+        let app = "<project><parent><groupId>g</groupId><artifactId>corp</artifactId><version>1</version><relativePath>shared/parent.xml</relativePath></parent><artifactId>app</artifactId><modules><module>shared/lib</module></modules><dependencies><dependency><groupId>g</groupId><artifactId>local</artifactId><version>1</version><scope>system</scope><systemPath>${project.basedir}/shared/local.jar</systemPath></dependency></dependencies></project>";
+        let lib = "<project><groupId>g</groupId><artifactId>lib</artifactId><version>1</version></project>";
+        for (path, text) in [
+            ("pom.xml", app),
+            ("shared/parent.xml", parent),
+            ("shared/lib/pom.xml", lib),
+            ("shared/lib/src/main/java/L.java", "class L {}"),
+            ("shared/local.jar", ""),
+            ("src/main/java/A.java", "class A {}"),
+            ("target/generated-sources/annotations/G.java", "class G {}"),
+            (
+                "target/generated-test-sources/test-annotations/T.java",
+                "class T {}",
+            ),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let load = |excluded: &[&str]| {
+            let options = LoadOptions {
+                maven_use_cli: false,
+                gradle_allow_run: false,
+                excluded_folders: excluded.iter().map(PathBuf::from).collect(),
+                ..LoadOptions::default()
+            };
+            load_projects(std::slice::from_ref(&dir), &options).graph
+        };
+        let graph = load(&[]);
+        assert_eq!(graph.modules.len(), 2);
+        assert_eq!(graph.modules[0].language_level, Some(17));
+        assert_eq!(graph.libraries.len(), 1);
+        let roots = graph.modules[0].source_roots.iter();
+        let generated = roots.filter(|root| root.kind == SourceRootKind::Generated);
+        assert_eq!(generated.count(), 2);
+        assert!(load(&["shared", "target", "shared/lib", "src"]) == graph);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 排除的目录的写法和扫描到的不一样，或者设置时还不存在。
+    #[cfg(unix)]
+    #[test]
+    fn excluded_folders_match_by_real_path() {
+        let dir = std::env::temp_dir().join(format!("ja-excluded-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pom =
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>";
+        let add = |path: &str| {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+            std::fs::write(dir.join(path).join("pom.xml"), pom).unwrap();
+        };
+        add("ws/app");
+        std::os::unix::fs::symlink(dir.join("ws"), dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("ws/copies"), dir.join("ws/alias")).unwrap();
+        let count = |root: &str, excluded: PathBuf| {
+            let options = LoadOptions {
+                maven_use_cli: false,
+                gradle_allow_run: false,
+                excluded_folders: vec![excluded],
+                ..LoadOptions::default()
+            };
+            load_projects(&[dir.join(root)], &options)
+                .graph
+                .modules
+                .len()
+        };
+        assert_eq!(count("ws", "copies".into()), 1);
+        add("ws/copies/one");
+        assert_eq!(count("ws", "other".into()), 2);
+        assert_eq!(count("ws", "copies".into()), 1);
+        assert_eq!(count("ws", "alias".into()), 1);
+        assert_eq!(count("ws", dir.join("link/copies")), 1);
+        assert_eq!(count("link", dir.join("ws/copies")), 1);
+        // 大小写不敏感的文件系统（macOS）
+        if dir.join("WS").exists() {
+            assert_eq!(count("ws", "Copies".into()), 1);
+        }
+        std::fs::remove_dir_all(dir.join("ws/copies")).unwrap();
+        assert_eq!(count("ws", "copies".into()), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2745,9 +2954,9 @@ mod tests {
         );
         write("lib/pom.xml", pom("lib", ""));
         let options = LoadOptions {
-            jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         let loaded = load_project(&dir, &options);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2801,6 +3010,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         let loaded = load_projects(&[dir.join("orders"), dir.join("users")], &options);
         let discovered = load_project(&dir, &options);
@@ -2847,7 +3057,7 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
         let mut roots = Vec::new();
-        discover_build_roots(&dir, 4, &mut roots);
+        discover_build_roots(&dir, 4, &[], &mut roots);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(roots, [dir.join("server")]);
     }
@@ -2884,6 +3094,7 @@ mod tests {
             jdk_home: Some(dir.join("jdk")),
             maven_use_cli: true,
             gradle_allow_run: false,
+            ..LoadOptions::default()
         };
         // 和语言服务器一样每次在新的线程里导入
         let import = || {

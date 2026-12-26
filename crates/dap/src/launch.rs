@@ -248,6 +248,7 @@ pub fn load_project(
         jdk_home: given(&settings.jdk_home),
         maven_use_cli: full,
         gradle_allow_run: full,
+        excluded_folders: Vec::new(),
     };
     project_model::load_projects(&[root.to_path_buf()], &options)
 }

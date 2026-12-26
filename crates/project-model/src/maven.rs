@@ -563,7 +563,9 @@ pub(crate) fn pom_coordinates(path: &Path) -> Option<(String, String)> {
 /// groupId 和模块的相同或互为前缀，前缀后面接 `.`、`-` 或 `_`（`com.corp` 和 `com.corp.team`、
 /// `acme` 和 `acme-foo`）。继承 `spring-boot-starter-parent` 这类第三方 parent 的工程，同一个目录下
 /// 往往还放着许多不相干的工程也继承它，不能都当成兄弟模块。
-pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
+///
+/// `excluded` 里的目录只在按坐标扫的时候跳过，父 POM 列出的模块照样要。
+pub(crate) fn sibling_reactor_roots(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
     set_user_properties(&root.join("pom.xml"), &resolved_setup().profiles);
     let _memo = LocalParentsMemo::start();
     let Some(pom) = read_raw_pom(&root.join("pom.xml")) else {
@@ -598,6 +600,12 @@ pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
     sibling_dirs(root)
         .into_iter()
         .filter(|candidate| {
+            if !excluded.is_empty() {
+                let real = crate::real_path(candidate);
+                if excluded.iter().any(|dir| real.starts_with(dir)) {
+                    return false;
+                }
+            }
             read_raw_pom(&candidate.join("pom.xml")).is_some_and(|pom| {
                 !pom.is_aggregator()
                     && pom.parent.is_some_and(|p| {

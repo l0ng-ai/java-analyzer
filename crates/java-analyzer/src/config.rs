@@ -22,6 +22,8 @@ pub struct UserConfig {
     /// 构建文件没有声明编码的模块按这个编码读源码（比如 `"GBK"`）；已声明的仍优先，
     /// 合法的 UTF-8 仍按 UTF-8 读。相当于 IntelliJ 的 project encoding
     pub encoding: Option<String>,
+    /// 查找工程时跳过的目录，相对路径相对于各个工作区根
+    pub excluded_folders: Vec<PathBuf>,
     pub maven: MavenConfig,
     pub gradle: GradleConfig,
     pub completion: CompletionUserConfig,
@@ -436,6 +438,7 @@ impl Config {
             jdk_home: self.user.jdk_home.clone(),
             maven_use_cli: self.user.maven.use_cli,
             gradle_allow_run: self.user.gradle.enabled,
+            excluded_folders: self.user.excluded_folders.clone(),
         }
     }
 }
@@ -444,6 +447,7 @@ impl Config {
 fn project_model_options_differ(a: &UserConfig, b: &UserConfig) -> bool {
     a.jdk_home != b.jdk_home
         || a.encoding != b.encoding
+        || a.excluded_folders != b.excluded_folders
         || a.maven.use_cli != b.maven.use_cli
         || a.maven.home != b.maven.home
         || a.maven.local_repository != b.maven.local_repository
@@ -475,6 +479,20 @@ mod tests {
         // 包在 "java-analyzer" 键下也认
         assert!(c.update(json!({ "java-analyzer": { "encoding": "MS936" } })));
         assert_eq!(c.fallback_encoding(), vfs::encoding_for_label("GBK"));
+    }
+
+    #[test]
+    fn excluded_folders_are_parsed_and_trigger_reload() {
+        let mut c = config(json!({}));
+        let excluded = json!({ "excludedFolders": ["worktrees", "/ws/copy"] });
+        assert!(c.update(excluded.clone()));
+        assert_eq!(
+            c.load_options().excluded_folders,
+            ["worktrees", "/ws/copy"].map(std::path::PathBuf::from)
+        );
+        assert!(!c.update(excluded));
+        assert!(c.update(json!({})));
+        assert!(c.load_options().excluded_folders.is_empty());
     }
 
     #[test]

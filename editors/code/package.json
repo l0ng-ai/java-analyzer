@@ -119,6 +119,14 @@
           "default": null,
           "markdownDescription": "JDK installation directory. Unset: `JAVA_HOME`, `/usr/libexec/java_home`, SDKMAN, `~/.jdks`, Gradle toolchains, mise / asdf, in that order. Changing it re-imports the project."
         },
+        "java-analyzer.excludedFolders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Folders in which to not look for projects, such as copies or Git worktrees of the project kept inside the workspace. Absolute, or relative to each workspace folder; no patterns. Changing it re-imports the project."
+        },
         "java-analyzer.maven.useCli": {
           "type": "boolean",
           "default": true,
