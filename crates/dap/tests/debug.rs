@@ -4521,7 +4521,7 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 单个表达式、悬停、条件断点、日志断点和修改变量都不当作片段。
+/// 单个表达式、悬停、条件断点和修改变量都不当作片段；日志断点的 `{表达式}` 例外，赋值也允许。
 #[test]
 fn only_evaluate_requests_run_fragments() {
     let jdk = require_jdk!();
@@ -4600,4 +4600,42 @@ fn only_evaluate_requests_run_fragments() {
     client.wait_output("Failed to evaluate the breakpoint condition");
     let thread = client.wait_stopped("breakpoint");
     finish_fragments(client, &dir, thread);
+}
+
+/// 多个日志断点的改值表达式（IDEA 的 Evaluate and log）每个都要生效（openidea#14108）。
+#[test]
+fn logpoint_assignments_all_apply() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logpoint-assign");
+    let source = dir.join("src/demo/Main.java");
+    write(&source, FRAGMENT_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Main",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": line_of(FRAGMENT_JAVA, "// breakpoint"), "logMessage": "{field = 9} first={field}"},
+            {"line": line_of(FRAGMENT_JAVA, "next line"), "logMessage": "{count = 5} second={count}"},
+            {"line": line_of(FRAGMENT_JAVA, "last line"), "logMessage": "{slot[0][0] = 7} third={slot[0][0]}"},
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    // 日志断点不停：程序跑完，三个改值表达式各输出一次
+    client.wait_output("9 first=9");
+    client.wait_output("5 second=5");
+    client.wait_output("7 third=7");
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
 }

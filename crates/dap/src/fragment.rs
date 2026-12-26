@@ -1164,7 +1164,7 @@ impl Session {
     }
 }
 
-fn is_constant(cx: &Cx, expr: &ast::Expr) -> bool {
+pub(crate) fn is_constant(cx: &Cx, expr: &ast::Expr) -> bool {
     cx.fragment.as_ref().is_some_and(|f| f.is_constant(expr))
 }
 
