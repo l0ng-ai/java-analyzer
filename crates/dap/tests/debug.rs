@@ -1276,6 +1276,68 @@ public class Plugin {
 }
 "#;
 
+const CONDITIONAL_PROMOTION_JAVA: &str = r#"package demo;
+public class ConditionalPromotion {
+    static int calls;
+    static double unchosen() { calls++; return 4.0; }
+    public static void main(String[] args) {
+        int i=3; long l=2L; double d=2.0; boolean yes=true; float f=2.0f;
+        System.out.println("stop");
+        System.out.println((yes ? i : d) / 2);
+        System.out.println((yes ? 1 : l) << 32);
+        System.out.println((yes ? i : (double)unchosen()) / 2);
+        System.out.println(calls);
+    }
+}
+"#;
+
+#[test]
+fn evaluate_conditional_uses_known_primitive_types_without_evaluating_other_branch() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("conditional-primitive-promotion");
+    let source = dir.join("src/demo/ConditionalPromotion.java");
+    write(&source, CONDITIONAL_PROMOTION_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = CONDITIONAL_PROMOTION_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.ConditionalPromotion", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (expression, expected) in [
+        ("(yes ? i : d) / 2", "1.5"),
+        ("(yes ? 1 : l) << 32", "4294967296"),
+        ("(yes ? -1 : d) / 2", "-0.5"),
+        ("(yes ? i : (double)unchosen()) / 2", "1.5"),
+        ("calls", "0"),
+        ("(yes ? i : f) / 2", "1.5"),
+        ("(false ? i : d) / 2", "1.0"),
+        ("(yes ? i : (d)) / 2", "1.5"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 同名的类由两个 ClassLoader 各载入一份：静态字段要读当前对象自己那份，不是 JVM 里同名的第一个。
 #[test]
 fn evaluate_static_fields_with_the_same_class_in_two_class_loaders() {
