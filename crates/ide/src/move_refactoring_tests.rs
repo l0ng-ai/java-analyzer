@@ -741,6 +741,75 @@ fn package_move_rejects_incoming_package_access_without_blocking_public_members(
 }
 
 #[test]
+fn package_move_preserves_explicit_public_constructor_and_interface_class_access() {
+    for (subject, other) in [
+        (
+            "public class Subject extends Helper { Subject() { super(7); } }",
+            "public class Helper { Helper() {} public Helper(int n) {} }",
+        ),
+        (
+            "public class Subject { Subject() {} public Subject(int n) {} }",
+            "class Helper extends Subject { Helper() { super(7); } }",
+        ),
+        (
+            "public interface Subject { class Nested {} }",
+            "class Helper { Subject.Nested field; }",
+        ),
+        (
+            "public class Subject { Helper.Nested field; }",
+            "public interface Helper { class Nested {} }",
+        ),
+    ] {
+        let fx = fixture(&format!("//- /a/Subject.java\npackage a;\n{subject}\n//- /a/Helper.java\npackage a;\n{other}\n//- /b/Anchor.java\npackage b; public class Anchor {{}}\n"));
+        let needle = if subject.contains("interface") {
+            "interface Subject"
+        } else {
+            "class Subject"
+        };
+        let res = crate::move_refactoring::move_edit(
+            &fx.db,
+            at(&fx, needle),
+            &choice("package", "b"),
+            crate::MoveKind::Type,
+        );
+        assert!(
+            res.is_ok(),
+            "safe package move was refused: {subject} / {other}: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn package_move_preserves_public_members_inherited_from_package_private_class() {
+    let fx = fixture(
+        r#"
+//- /a/Base.java
+package a;
+class Base { public int value() { return 7; } public static int FIELD = 8; public static class Nested {} }
+//- /a/Public.java
+package a;
+public class Public extends Base {}
+//- /a/Subject.java
+package a;
+public class Subject { int f(Public p) { return p.value() + Public.FIELD; } Public.Nested n; }
+//- /b/Anchor.java
+package b;
+public class Anchor {}
+"#,
+    );
+    let res = crate::move_refactoring::move_edit(
+        &fx.db,
+        at(&fx, "class Subject"),
+        &choice("package", "b"),
+        crate::MoveKind::Type,
+    );
+    assert!(
+        res.is_ok(),
+        "public inheritance remains accessible through subclass: {res:?}"
+    );
+}
+
+#[test]
 fn package_move_keeps_package_access_when_both_files_move_together() {
     let fx = fixture(
         r#"
