@@ -591,6 +591,110 @@ enum SearchMode {
     First,
 }
 
+/// Decode a *potential* Java Unicode escape at a raw byte offset. Escape
+/// eligibility and whether it is a real identifier are determined later by the
+/// existing parser; admitting extra candidates here is harmless.
+fn potential_escape(text: &[u8], offset: usize) -> Option<(char, usize)> {
+    if text.get(offset..offset + 2)? != b"\\u" {
+        return None;
+    }
+    let mut hex = offset + 2;
+    while text.get(hex) == Some(&b'u') {
+        hex += 1;
+    }
+    let mut code = 0;
+    for &byte in text.get(hex..hex + 4)? {
+        code = code * 16
+            + match byte {
+                b'0'..=b'9' => u32::from(byte - b'0'),
+                b'a'..=b'f' => u32::from(byte - b'a' + 10),
+                b'A'..=b'F' => u32::from(byte - b'A' + 10),
+                _ => return None,
+            };
+    }
+    Some((char::from_u32(code)?, hex + 4))
+}
+
+/// Store only raw escape locations, ordered by decoded character. Unlike
+/// parsing or lexing every file containing an escape, this cheap index does not
+/// construct syntax trees for large escaped string tables (e.g. the JDK's
+/// GB18030 charset tables). Files with no escapes allocate nothing.
+#[salsa::tracked]
+fn potential_escapes(
+    db: &dyn Db,
+    file: SourceFile,
+) -> Option<std::sync::Arc<Vec<(char, u32, u32)>>> {
+    let text = file.text(db).as_bytes();
+    let finder = Finder::new("\\u");
+    let mut escapes = Vec::new();
+    for start in finder.find_iter(text) {
+        if let Some((decoded, end)) = potential_escape(text, start) {
+            escapes.push((decoded, start as u32, end as u32));
+        }
+    }
+    if escapes.is_empty() {
+        return None;
+    }
+    escapes.sort_unstable_by_key(|&(decoded, _, _)| decoded);
+    Some(std::sync::Arc::new(escapes))
+}
+
+/// Match the spelling of `name` around its first escaped character. All characters
+/// before that escape must be literal bytes; the suffix may mix literal and escaped
+/// characters. Search only escapes spelling a character of the name. The result is
+/// a conservative raw range, not a semantic reference: callers must verify the
+/// exact token, translated name and resolved definition using the syntax tree.
+fn potential_escaped_names(
+    text: &[u8],
+    name: &str,
+    escapes: &[(char, u32, u32)],
+) -> Vec<TextRange> {
+    let mut ranges = Vec::new();
+    for (index, ch) in name.char_indices() {
+        let low = escapes.partition_point(|&(c, _, _)| c < ch);
+        let high = escapes.partition_point(|&(c, _, _)| c <= ch);
+        for &(_, start, end) in &escapes[low..high] {
+            let start = start as usize;
+            let Some(begin) = start.checked_sub(index) else {
+                continue;
+            };
+            if text.get(begin..start) != Some(&name.as_bytes()[..index]) {
+                continue;
+            }
+            let mut cursor = end as usize;
+            let matches = name[index + ch.len_utf8()..].chars().all(|next| {
+                let mut encoded = [0; 4];
+                let literal = next.encode_utf8(&mut encoded).as_bytes();
+                if text
+                    .get(cursor..)
+                    .is_some_and(|suffix| suffix.starts_with(literal))
+                {
+                    cursor += literal.len();
+                    true
+                } else if let Some((decoded, end)) = potential_escape(text, cursor) {
+                    if decoded == next {
+                        cursor = end;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            });
+            if matches {
+                ranges.push(TextRange::new(
+                    TextSize::from(begin as u32),
+                    TextSize::from(cursor as u32),
+                ));
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|range| (range.start(), range.end()));
+    ranges.dedup();
+    ranges
+}
+
 fn search_file(
     db: &dyn Db,
     file: SourceFile,
@@ -601,8 +705,19 @@ fn search_file(
     let def = &target.def;
     let text = file.text(db);
     let name = finder.needle();
+    if name.is_empty() {
+        return Vec::new();
+    }
     let mut offsets = finder.find_iter(text.as_bytes()).peekable();
-    if name.is_empty() || offsets.peek().is_none() {
+    let escaped = potential_escapes(db, file);
+    let escaped_matches = escaped.as_ref().map_or_else(Vec::new, |escapes| {
+        potential_escaped_names(
+            text.as_bytes(),
+            std::str::from_utf8(name).expect("Java identifier is UTF-8"),
+            escapes,
+        )
+    });
+    if offsets.peek().is_none() && escaped_matches.is_empty() {
         return Vec::new();
     }
     let mut res = Vec::new();
@@ -614,6 +729,7 @@ fn search_file(
         }
     }
 
+    let code_start = res.len();
     let sema = Semantics::new(db);
     let file_id = file.file_id(db);
     let mut docs = Vec::new();
@@ -672,6 +788,42 @@ fn search_file(
                 break;
             }
         }
+    }
+    if mode == SearchMode::First && !res.is_empty() {
+        return res;
+    }
+    let before_escaped = res.len();
+    for range in escaped_matches {
+        let Some(token) = root.token_at_offset(range.start()).right_biased() else {
+            continue;
+        };
+        if token.kind() != SyntaxKind::IDENT || token.text_range() != range {
+            continue;
+        }
+        let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
+            continue;
+        };
+        if name_ref.text().as_bytes() != name {
+            continue;
+        }
+        let Some(found) = sema.classify_name_ref(file, &name_ref) else {
+            continue;
+        };
+        if target.matches(db, &found) {
+            res.push(Reference {
+                file_id,
+                range,
+                kind: access_kind(name_ref.syntax()),
+            });
+            if mode == SearchMode::First {
+                return res;
+            }
+        }
+    }
+    if res.len() != before_escaped {
+        // Preserve the original explicit-constructor prefix and docs suffix;
+        // merge escaped and ordinary code references in source order.
+        res[code_start..].sort_by_key(|reference| reference.range.start());
     }
     res.extend(docs);
     res
@@ -745,4 +897,46 @@ fn search(db: &dyn Db, def: &Definition, docs: bool) -> Vec<Reference> {
         dedup_library_copies(db, &mut res);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaped_name_prefilter_covers_every_escaped_position() {
+        for name in ["value", "café", "中文名", "$field1", "äää"] {
+            let chars: Vec<_> = name.chars().collect();
+            for mask in 1..(1 << chars.len()) {
+                let mut raw = String::from("int ");
+                let start = raw.len();
+                for (index, ch) in chars.iter().enumerate() {
+                    if mask & (1 << index) != 0 {
+                        let u = if index % 2 == 0 { "u" } else { "uuuu" };
+                        raw.push_str(&format!("\\{u}{:04X}", u32::from(*ch)));
+                    } else {
+                        raw.push(*ch);
+                    }
+                }
+                let end = raw.len();
+                raw.push(';');
+                let mut escapes: Vec<_> = Finder::new("\\u")
+                    .find_iter(raw.as_bytes())
+                    .filter_map(|offset| {
+                        potential_escape(raw.as_bytes(), offset)
+                            .map(|(c, end)| (c, offset as u32, end as u32))
+                    })
+                    .collect();
+                escapes.sort_unstable_by_key(|&(decoded, _, _)| decoded);
+                assert_eq!(
+                    potential_escaped_names(raw.as_bytes(), name, &escapes),
+                    [TextRange::new(
+                        TextSize::from(start as u32),
+                        TextSize::from(end as u32)
+                    )],
+                    "{raw}"
+                );
+            }
+        }
+    }
 }
