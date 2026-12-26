@@ -2670,11 +2670,8 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
 
 /// 要看整个文件的检查项：字段在各个体里的用法、配置文件里的属性。`view` 是整个文件。
 fn file_inspections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
-    timing::timed("final_fields::uninitialized_final_fields", || {
-        final_fields::uninitialized_final_fields(view, out)
-    });
-    timing::timed("typeck::record_constructor_initialization", || {
-        typeck::record_constructor_initialization(view, out)
+    timing::timed("assignment::check_classes", || {
+        assignment::check_classes(view, out)
     });
     timing::timed("field_final::field_may_be_final", || {
         field_final::field_may_be_final(view, out)
@@ -13702,6 +13699,18 @@ public @interface Repeatable { Class<?> value(); }
 "#,
         );
         assert_eq!(diags, ["@As({@A(3)})", "@As({@A(3)})", "@As({})"]);
+    }
+
+    /// 别的检查已经报了的字段，赋值分析不再报一次。
+    #[test]
+    fn final_field_errors_are_reported_once() {
+        let diags = check(
+            "class X { static final int S; static { S = 1; } X() { S = 2; } } interface I { final int F; }",
+        );
+        let count = |code| diags.iter().filter(|(c, _)| *c == code).count();
+        assert_eq!(count(DiagnosticCode::AssignToFinal), 1);
+        assert_eq!(count(DiagnosticCode::InvalidDeclaration), 1);
+        assert_eq!(count(DiagnosticCode::UninitializedFinalField), 0);
     }
 
     /// 注解类型的声明占满整个文件时，它和编译单元的范围相同。

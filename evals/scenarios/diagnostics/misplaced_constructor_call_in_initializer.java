@@ -11,6 +11,15 @@ class X {
         }
     }
 
+    static class Member {
+        final int a;
+
+        {
+            /*@member*/super();
+            a = 1;
+        }
+    }
+
     Object anonymous() {
         return new Object() {
             final int a;
@@ -24,4 +33,5 @@ class X {
 }
 //? diag misplaced-constructor-call local
 //? diag misplaced-constructor-call anonymous
+//? diag misplaced-constructor-call member
 //? diag exact

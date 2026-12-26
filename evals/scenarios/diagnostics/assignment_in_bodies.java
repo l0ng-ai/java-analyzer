@@ -36,6 +36,20 @@ class X {
         }
     }
 
+    void localStatic() {
+        class L {
+            static final int K;
+
+            static {
+                K = 1;
+            }
+
+            {
+                /*@local_static*/K = 2;
+            }
+        }
+    }
+
     Object anonymous() {
         return new Object() {
             final int /*@anonymous*/x;
@@ -54,6 +68,7 @@ class X {
 //? diag uninitialized-variable header
 //? diag assign-to-final after_dead
 //? diag assign-to-final local_twice
+//? diag assign-to-final local_static
 //? diag uninitialized-final-field anonymous
 //? diag uninitialized-variable component
 //? diag exact

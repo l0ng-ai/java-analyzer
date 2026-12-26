@@ -9,7 +9,7 @@ use std::{borrow::Cow, cell::OnceCell, sync::Arc};
 use base_db::{Db, SourceFile};
 use hir::{BodyId, InferenceResult, Semantics};
 use rustc_hash::FxHashSet;
-use syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange, WalkEvent};
+use syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange, TextSize, WalkEvent};
 
 /// 视图里的一个体和它的语法节点（范围在视图的树里）。
 pub(crate) struct FileBody {
@@ -153,15 +153,27 @@ impl<'db> View<'db> {
 
     /// `range` 所在的体（体互不重叠）。
     pub(crate) fn body_at(&self, range: TextRange) -> Option<&FileBody> {
+        let (order, before) = self.bodies_before(range.start() + TextSize::from(1));
+        let body = &self.bodies[order[before.checked_sub(1)?]];
+        body.node.text_range().contains_range(range).then_some(body)
+    }
+
+    /// `range` 里的体。
+    pub(crate) fn bodies_in(&self, range: TextRange) -> impl Iterator<Item = &FileBody> {
+        let (order, start) = self.bodies_before(range.start());
+        let (_, end) = self.bodies_before(range.end());
+        order[start..end].iter().map(|&i| &self.bodies[i])
+    }
+
+    /// 按起点排好的下标，和其中起点在 `pos` 之前的个数。
+    fn bodies_before(&self, pos: TextSize) -> (&[usize], usize) {
         let start = |i: &usize| self.bodies[*i].node.text_range().start();
         let order = self.body_order.get_or_init(|| {
             let mut order: Vec<usize> = (0..self.bodies.len()).collect();
             order.sort_by_key(start);
             order
         });
-        let before = order.partition_point(|i| start(i) <= range.start());
-        let body = &self.bodies[order[before.checked_sub(1)?]];
-        body.node.text_range().contains_range(range).then_some(body)
+        (order, order.partition_point(|i| start(i) < pos))
     }
 
     /// `root` 的文本，按树里的范围取。

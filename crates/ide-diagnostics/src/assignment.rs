@@ -4,8 +4,9 @@
 //! 读取时不在前一个集合里就是“可能尚未初始化”，赋值时不在后一个集合里就是“可能已经赋值”。走不到的地方
 //! 两个集合都是全集，所以既不报错，合并时也不影响别的路径。
 //!
-//! [`check_body`] 检查一个体，要跟踪哪些变量只由 [`Vars`] 决定：体里没有初值的局部变量，和体里声明的类
-//! （局部类、匿名类和它们的成员类）没有初值的 `final` 字段。成员类的字段由 [`crate::final_fields`] 检查。
+//! 要跟踪哪些变量只由 [`Vars`] 决定：没有初值的局部变量，和没有初值的 `final` 字段。走访从两处开始：
+//! - [`check_body`]：一个体。跟踪体里的局部变量，以及体里声明的类（局部类、匿名类和它们的成员类）的字段；
+//! - [`check_classes`]：一个成员类的初始化器和构造器。跟踪这个类自己的字段。
 
 use std::sync::Arc;
 
@@ -156,7 +157,10 @@ struct Walk<'a, 'db> {
     view: &'a View<'db>,
     vars: &'a [Var],
     by_key: FxHashMap<Key, usize>,
+    /// 正在走的体的推断结果
     result: Arc<InferenceResult>,
+    /// 走成员类时，它的各个体
+    bodies: FxHashMap<TextRange, &'a FileBody>,
     state: State,
     /// 当前 `try` 里一直没有赋值的变量
     unassigned_in_try: u64,
@@ -232,11 +236,20 @@ impl Vars {
         body: &SyntaxNode,
         owner: Option<ClassId>,
     ) {
+        // 接口字段缺初值由声明的检查报
+        if body.parent().is_some_and(|p| {
+            matches!(
+                p.kind(),
+                SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
+            )
+        }) {
+            return;
+        }
         // Lombok 生成的构造器会给实例字段赋值
         let statics_only = owner.is_some_and(|class| {
             body.parent()
                 .is_some_and(|p| ast::TypeDecl::can_cast(p.kind()))
-                && crate::typeck::lombok_involved(view.db, class)
+                && hir::lombok_adds_constructors(view.db, class)
         });
         let is_record = body
             .parent()
@@ -301,6 +314,7 @@ impl Vars {
         self,
         view: &View<'_>,
         result: &Arc<InferenceResult>,
+        bodies: &[&FileBody],
         run: impl Fn(&mut Walk<'_, '_>),
         out: &mut Vec<Diagnostic>,
     ) {
@@ -318,6 +332,7 @@ impl Vars {
                     .collect(),
                 vars: &rest,
                 result: result.clone(),
+                bodies: bodies.iter().map(|b| (b.node.text_range(), *b)).collect(),
                 state: State {
                     assigned: 0,
                     unassigned: all,
@@ -789,8 +804,8 @@ impl Walk<'_, '_> {
         });
     }
 
-    /// 走循环的一轮；`start` 之前声明的变量，一轮里可能赋过值的，按“上一轮可能赋过值”再走一轮。`round` 留下回到循环开头时的
-    /// 状态，返回条件为假时的状态；没有条件的（增强 `for`）为 `None`。
+    /// 走循环的一轮；`start` 之前声明的局部变量和所有字段，一轮里可能赋过值的，按“上一轮可能赋过值”再走一轮。
+    /// `round` 留下回到循环开头时的状态，返回条件为假时的状态；没有条件的（增强 `for`）为 `None`。
     fn repeat(
         &mut self,
         node: &SyntaxNode,
@@ -799,7 +814,7 @@ impl Walk<'_, '_> {
     ) {
         let outer = std::mem::take(&mut self.exits);
         let errors = self.found.len();
-        let before = !self.declared_after(start);
+        let before = !(self.declared_after(start) & self.locals);
         let entry = self.state;
         let skip = round(self);
         let reassigned = entry.unassigned & before & !self.state.unassigned & self.scope;
@@ -850,18 +865,11 @@ impl Walk<'_, '_> {
 
     /// 作为条件求值的布尔表达式。
     fn condition(&mut self, node: &SyntaxNode) -> Branches {
-        match self.constant_condition(node) {
-            Some(branches) => branches,
-            None => self.scan_condition(node),
-        }
-    }
-
-    fn constant_condition(&self, node: &SyntaxNode) -> Option<Branches> {
         match hir::condition_constant(self.view.db, &self.result, node) {
-            Ok(value) => Some(self.constant(value)),
+            Ok(value) => self.constant(value),
             // 不知道是不是常量：两条路径都可能走不到，宁可漏报
-            Err(hir::NoConstant::Unknown) => Some(Branches::both(self.state.vacuous(u64::MAX))),
-            Err(hir::NoConstant::Never) => None,
+            Err(hir::NoConstant::Unknown) => Branches::both(self.state.vacuous(u64::MAX)),
+            Err(hir::NoConstant::Never) => self.scan_condition(node),
         }
     }
 
@@ -901,16 +909,11 @@ impl Walk<'_, '_> {
                         // 左结合的长链用循环走，递归会让很长的条件爆栈
                         let (mut first, last) = sides;
                         let mut rest = vec![last];
-                        let mut branches = loop {
-                            if let Some(branches) = self.constant_condition(&first) {
-                                break branches;
-                            }
-                            let Some((lhs, rhs)) = binary_sides(&first, Some(op)) else {
-                                break self.scan_condition(&first);
-                            };
+                        while let Some((lhs, rhs)) = binary_sides(&first, Some(op)) {
                             rest.push(rhs);
                             first = lhs;
-                        };
+                        }
+                        let mut branches = self.condition(&first);
                         for rhs in rest.iter().rev() {
                             let lhs = branches;
                             let and = op == SyntaxKind::AMP_AMP;
@@ -1213,6 +1216,16 @@ impl Walk<'_, '_> {
         self.state = state;
     }
 
+    /// 走一个成员：成员类的每个体有自己的推断结果，体里声明的类沿用外面的。
+    fn member(&mut self, node: &SyntaxNode, walk: impl FnOnce(&mut Self)) {
+        let Some(body) = self.bodies.get(&node.text_range()) else {
+            return walk(self);
+        };
+        let outer = std::mem::replace(&mut self.result, body.result(self.view));
+        walk(self);
+        self.result = outer;
+    }
+
     /// 按书写顺序执行类的（静态 / 实例）字段初值和初始化块。
     fn initializers(&mut self, body: &SyntaxNode, is_static: bool) {
         let interface = body.parent().is_some_and(|p| {
@@ -1237,12 +1250,14 @@ impl Walk<'_, '_> {
                     member
                         .children()
                         .filter(|c| c.kind() == SyntaxKind::VARIABLE_DECLARATOR)
+                        // `@Getter(lazy = true)` 的初值在 getter 里执行
+                        .filter(|c| !crate::typeck::lazy_getter(c))
                         .collect()
                 }
                 _ => continue,
             };
             for node in nodes {
-                self.children(&node);
+                self.member(&node, |walk| walk.children(&node));
                 self.exits.clear();
             }
         }
@@ -1288,6 +1303,10 @@ impl Walk<'_, '_> {
         self.initializers(body, true);
         self.scope = in_class;
         self.check(statics, |var| var.range, Missing::Static);
+        // 成员类之后给静态字段赋值由“能不能在这里赋值”的检查报；那项检查不看体里声明的类
+        if !self.bodies.is_empty() {
+            self.scope &= !statics;
+        }
         // 静态初始化不能正常结束时也一样
         self.state.alive = true;
         self.state.assigned &= !instance;
@@ -1295,14 +1314,16 @@ impl Walk<'_, '_> {
 
         let mut has_constructor = false;
         for member in body.children() {
-            let Some(constructor) = ast::ConstructorDecl::cast(member.clone()) else {
+            // 匿名类没有构造器，解析出来的是缺返回类型的方法
+            let Some(constructor) = ast::ConstructorDecl::cast(member.clone()).filter(|_| named)
+            else {
                 continue;
             };
             has_constructor = true;
             let Some(block) = constructor.body() else {
                 continue;
             };
-            self.constructor(&constructor, &block);
+            self.member(&member, |walk| walk.constructor(&constructor, &block));
         }
         // 记录的规范构造器会给组件赋值
         let is_record = body
@@ -1525,5 +1546,30 @@ pub(crate) fn check_body(view: &View<'_>, body: &FileBody, out: &mut Vec<Diagnos
             _ => {}
         }
     }
-    vars.walk(view, &result, |walk| walk.children(&body.node), out);
+    vars.walk(view, &result, &[], |walk| walk.children(&body.node), out);
+}
+
+/// 检查各个成员类的字段。`view` 是整个文件。
+pub(crate) fn check_classes(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    for decl in view.nodes().filter_map(ast::TypeDecl::cast) {
+        let (Some(class), Some(body)) = (view.sema.class_of_decl(view.file, &decl), decl.body())
+        else {
+            continue;
+        };
+        // 字段在各个体里引用时都已经登记，不需要体的推断结果
+        let result = Arc::new(InferenceResult::default());
+        let mut vars = Vars::default();
+        vars.add_fields(view, &result, body.syntax(), Some(class));
+        if vars.vars.is_empty() {
+            continue;
+        }
+        let bodies: Vec<&FileBody> = view.bodies_in(body.syntax().text_range()).collect();
+        vars.walk(
+            view,
+            &result,
+            &bodies,
+            |walk| walk.class(body.syntax(), true),
+            out,
+        );
+    }
 }

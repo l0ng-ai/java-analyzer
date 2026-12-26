@@ -66,6 +66,18 @@ import lombok.Getter;
 public class Id {
     @Getter private final int /*@field*/value;
 }
+//- /app/Port.java
+package app;
+
+import lombok.Getter;
+
+public class Port {
+    @Getter private final int number;
+
+    Port(int number) {
+        if (number > 0) this.number = number;
+    /*@constructor*/}
+}
 //- /lombok/experimental/FieldDefaults.java
 package lombok.experimental;
 public @interface FieldDefaults {}
@@ -100,3 +112,4 @@ class Main extends Theme {
 //? diag invalid-override override
 //? diag unresolved-method method
 //? diag uninitialized-final-field field
+//? diag uninitialized-final-field constructor
