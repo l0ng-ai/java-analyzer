@@ -680,6 +680,26 @@ fn hover_lists_annotations_on_the_declaration() {
 
 /// 枚举常量带上构造参数的原文，有类体时加 `{...}`，另起一行显示序数。
 #[test]
+fn hover_decimal_float_constants_match_java_binary32_rounding() {
+    let fx = fixture(
+        r#"
+class HoverRounding {
+    static final boolean FIRST = 1.000000059604644775390651469779601696885595885078146238811314105987548828125f == 1.0f;
+    static final boolean SECOND = 1.000000178813934326171848530220398303114404114921853761188685894012451171875f == 1.0000002384185791015625f;
+    static final boolean CONTROL = 1.25f == 1.25f;
+}
+"#,
+    );
+    for (name, expected) in [("FIRST", "false"), ("SECOND", "false"), ("CONTROL", "true")] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert_eq!(
+            result.info.signature,
+            format!("static final boolean {name} = {expected}")
+        );
+    }
+}
+
+#[test]
 fn hover_shows_enum_constant_arguments_and_ordinal() {
     let cases = [
         (
