@@ -3275,6 +3275,91 @@ fn assist_flip_binary_requires_operands_that_can_swap() {
 }
 
 #[test]
+fn assist_flip_equals_allows_deliberate_null_and_order_changes() {
+    for (body, flipped) in [
+        (r#"return "x".eq$0uals(s);"#, r#"s.equals("x")"#),
+        (r#"return s.eq$0uals("x");"#, r#""x".equals(s)"#),
+        (
+            "return first().eq$0uals(second());",
+            "second().equals(first())",
+        ),
+        (
+            r#"String a = "x"; a = s; return a.eq$0uals("x");"#,
+            r#""x".equals(a)"#,
+        ),
+        (
+            "return a.getId().eq$0uals(b.getId());",
+            "b.getId().equals(a.getId())",
+        ),
+        ("return a.eq$0uals(b);", "b.equals(a)"),
+        ("return s.eq$0uals(array);", "array.equals(s)"),
+        ("return this.eq$0uals(s);", "s.equals(this)"),
+        (
+            "return s.eq$0uals((Object) null);",
+            "((Object) null).equals(s)",
+        ),
+        (r#"return "a".eq$0uals("b");"#, r#""b".equals("a")"#),
+        (
+            r#"String x = "a"; final String y = new String("b"); return x.eq$0uals(y);"#,
+            "y.equals(x)",
+        ),
+        (
+            "Integer x = 1; Integer y = 2; return x.eq$0uals(y);",
+            "y.equals(x)",
+        ),
+    ] {
+        let fx = fixture(&format!(
+            r#"
+class Other {{ String getId() {{ return "x"; }} }}
+class Main {{
+    String first() {{ return "x"; }}
+    String second() {{ return "x"; }}
+    boolean f(String s, Main a, Other b, int[] array) {{
+        {body}
+    }}
+    String getId() {{ return "x"; }}
+}}
+"#
+        ));
+        let text = assist(&fx, "flip_equals").unwrap_or_else(|| panic!("{body}"));
+        assert!(text.contains(&format!("return {flipped};")), "{text}");
+    }
+
+    let fx =
+        fixture("class Main { <T> boolean f(T t, Object value) { return value.eq$0uals(t); } }");
+    assert!(assist(&fx, "flip_equals")
+        .unwrap()
+        .contains("t.equals(value)"));
+}
+
+#[test]
+fn assist_flip_equals_requires_object_equals_on_both_sides() {
+    for source in [
+        // Original overload is not the conventional Object signature.
+        "class A { boolean equals(B b) { return true; } } class B {} class Main { boolean f(A a, B b) { return a.eq$0uals(b); } }",
+        // Original call is Object.equals, but the flipped overload wins.
+        "class A {} class B { boolean equals(A a) { return false; } } class Main { boolean f(A a, B b) { return a.eq$0uals(b); } }",
+        // Inherited overload also wins on the flipped receiver.
+        "class A {} class Base { public boolean equals(A a) { return false; } } class B extends Base {} class Main { boolean f(A a, B b) { return a.eq$0uals(b); } }",
+        // A generic overload can become applicable after the swap.
+        "class A {} class B { <T extends A> boolean equals(T t) { return false; } } class Main { boolean f(A a, B b) { return a.eq$0uals(b); } }",
+        // A target-typed conditional may acquire a narrower standalone type and select an overload.
+        "class A {} class B { boolean equals(A a) { return false; } } class C extends B {} class Main { boolean f(A a, B b, C c, boolean flag) { return a.eq$0uals(flag ? b : c); } }",
+        // The inferred type of an anonymous instance may omit its own overloads.
+        "class A {} class Main { boolean f(A a) { return a.eq$0uals(new Object() { boolean equals(A a) { return false; } }); } }",
+        // A bare super, null, and primitive value cannot become an argument/receiver.
+        "class A {} class B extends A { boolean f(A a) { return super.eq$0uals(a); } }",
+        "class Main { boolean f(String s) { return s.eq$0uals(null); } }",
+        "class Main { boolean f(String s) { return s.eq$0uals(1); } }",
+        // An unresolved or incomplete reference is not proof of a valid call.
+        "class Main { boolean f(String s) { return s.eq$0uals(unknown); } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "flip_equals").is_none(), "{source}");
+    }
+}
+
+#[test]
 fn assist_remove_redundant_else_rejects_name_clashes() {
     for body in [
         // else 里的变量和外层的局部变量同名

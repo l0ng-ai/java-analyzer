@@ -285,6 +285,116 @@ fn cannot_fail(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
     })
 }
 
+/// Only flip calls to the conventional instance `equals(Object)`, not an
+/// overload with a different declared parameter (even after substitution).
+fn is_object_equals(db: &dyn base_db::Db, method: hir::MethodId) -> bool {
+    let sig = hir::method_sig(db, method);
+    hir::method_flags(db, method).is_some_and(|flags| !flags.is_static())
+        && sig.n_type_params == 0
+        && !sig.varargs
+        && sig.ret == Ty::BOOLEAN
+        && matches!(sig.params.as_slice(), [Ty::Class(class, args)]
+            if args.is_empty() && class.binary_name(db) == "java/lang/Object")
+}
+
+/// A flipped equals is allowed to change null behavior and evaluation order
+/// (that is often why a user requests it), but must still be a valid call to
+/// equals(Object). In particular, a bare super cannot become an argument.
+fn can_flip_equals(
+    ctx: &AssistCtx<'_>,
+    call: &ast::MethodCall,
+    receiver: &ast::Expr,
+    arg: &ast::Expr,
+) -> bool {
+    if call.type_arg_list().is_some() || matches!(receiver, ast::Expr::SuperExpr(_)) {
+        return false;
+    }
+    // The former argument becomes a standalone receiver expression. The type
+    // inferred under the Object invocation target can hide a narrower type
+    // for a poly conditional/switch, or an anonymous class's own overload.
+    let mut flipped_receiver = arg.clone();
+    while let ast::Expr::ParenExpr(paren) = &flipped_receiver {
+        let Some(inner) = paren.expr() else {
+            return false;
+        };
+        flipped_receiver = inner;
+    }
+    if matches!(
+        &flipped_receiver,
+        ast::Expr::ConditionalExpr(_) | ast::Expr::SwitchExpr(_)
+    ) || matches!(&flipped_receiver, ast::Expr::NewExpr(new) if new.body().is_some())
+    {
+        return false;
+    }
+    let (Some(receiver_ty), Some(arg_ty)) = (
+        ctx.sema.type_of_expr(ctx.file, receiver),
+        ctx.sema.type_of_expr(ctx.file, arg),
+    ) else {
+        return false;
+    };
+    let reference =
+        |ty: &Ty| ty.is_reference() && !ty.contains_unknown() && !matches!(ty, Ty::Null);
+    if !reference(&receiver_ty) || !reference(&arg_ty) {
+        return false;
+    }
+    let Some(body) = ctx.sema.body_of(ctx.file, call.syntax()) else {
+        return false;
+    };
+    let infer = ctx.sema.infer(body);
+    let Some(info) = call
+        .arg_list()
+        .and_then(|args| infer.call_info(args.syntax().text_range()))
+    else {
+        return false;
+    };
+    if !info.choice_certain || !info.chosen.is_some_and(|m| is_object_equals(ctx.db, m)) {
+        return false;
+    }
+    let platform = hir::Platform::of_file(ctx.db, ctx.file);
+    let candidates = hir::lookup_methods(ctx.db, platform, &arg_ty, "equals");
+    // The old receiver was typed without an invocation target. In the flipped
+    // call, a generic call, diamond creation, or conditional argument can be
+    // target-typed by an overload. Don't use its old type to prove that such a
+    // one-argument overload cannot win. With no competing overload, the
+    // expected Object type imposes no additional type constraint.
+    let competes = |candidate: &hir::MethodCandidate| {
+        let sig = hir::method_sig(ctx.db, candidate.id);
+        !is_object_equals(ctx.db, candidate.id)
+            && (sig.params.len() == 1 || (sig.varargs && sig.params.len() == 2))
+    };
+    if info.candidates.iter().any(competes) || candidates.iter().any(competes) {
+        return false;
+    }
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            hir::method_flags(ctx.db, candidate.id).is_some_and(|flags| {
+                hir::is_accessible_via(
+                    ctx.db,
+                    flags,
+                    candidate.id.class,
+                    Some(body.class()),
+                    &arg_ty,
+                )
+            })
+        })
+        .collect();
+    hir::resolve_call(
+        ctx.db,
+        platform,
+        &candidates,
+        &[hir::Arg::Ty(receiver_ty)],
+        &[],
+        &[],
+    )
+    .is_some_and(|resolved| {
+        resolved.applicable
+            && resolved.ambiguous.is_none()
+            && !resolved.tentative
+            && is_object_equals(ctx.db, resolved.method)
+    })
+}
+
 /// 翻转比较：`a == b` → `b == a`，`a < b` → `b > a`；`a.equals(b)` → `b.equals(a)`。
 pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = cursor_token(ctx) else {
@@ -355,10 +465,8 @@ pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let (Some(arg), None) = (args.next(), args.next()) else {
         return;
     };
-    // 实参是基本类型或者 null 时翻过来就编不过了
-    match ctx.sema.type_of_expr(ctx.file, &arg) {
-        Some(Ty::Class(..)) => {}
-        _ => return,
+    if !can_flip_equals(ctx, &call, &receiver, &arg) {
+        return;
     }
     let arg_text = match &arg {
         ast::Expr::NameExpr(_)

@@ -27,6 +27,18 @@ class Main {
         return a /*@flip*/< b && s./*@flipeq*/equals(t);
     }
 
+    boolean flipKnownStrings() {
+        String s = "a";
+        final String t = new String("b");
+        return s./*@safeEquals*/equals(t);
+    }
+
+    boolean flipKnownIntegers() {
+        Integer a = 1;
+        Integer b = 2;
+        return a./*@safeBoxedEquals*/equals(b);
+    }
+
     int ternary(boolean c) {
         return c /*@tern*/? 1 : 2;
     }
@@ -112,6 +124,8 @@ class Point {
 //? assist join_declaration join ; has "String label = \"x\" + base;" ; lacks "label;"
 //? assist flip_binary flip ; has "b > a && s.equals(t)"
 //? assist flip_equals flipeq ; has "t.equals(s)"
+//? assist flip_equals safeEquals ; has "t.equals(s)"
+//? assist flip_equals safeBoxedEquals ; has "b.equals(a)"
 //? assist ternary_to_if tern ; has "if (c) {\n            return 1;\n        } else {\n            return 2;\n        }"
 //? assist ternary_to_if tdecl ; has "int value;\n        if (c) {\n            value = 10;\n        } else {\n            value = 20;\n        }"
 //? assist if_to_ternary toTern ; has "return c ? 3 : 4;"
