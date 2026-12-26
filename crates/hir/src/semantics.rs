@@ -30,7 +30,12 @@ pub struct Semantics<'db> {
     cache: RefCell<SemaCache>,
     /// 在单独一个体的语法树（[`BodyTree`]）上工作时：树里声明的下标、体的推断结果
     detached: Option<Detached>,
+    // Opt-in for sequential whole-file classification: nearby names usually
+    // use the same inference result. Request-local, never across DB revisions.
+    last_inferred: Option<LastInferred>,
 }
+
+type LastInferred = RefCell<Option<(BodyId, Arc<InferenceResult>)>>;
 
 struct Detached {
     tree: Arc<BodyTree>,
@@ -53,6 +58,16 @@ impl<'db> Semantics<'db> {
             db,
             cache: RefCell::default(),
             detached: None,
+            last_inferred: None,
+        }
+    }
+
+    /// For an immutable snapshot scanned in source order, retain the most
+    /// recently used body inference without allocating a per-body map.
+    pub fn for_sequential_classification(db: &'db dyn Db) -> Semantics<'db> {
+        Semantics {
+            last_inferred: Some(RefCell::new(None)),
+            ..Self::new(db)
         }
     }
 
@@ -65,6 +80,7 @@ impl<'db> Semantics<'db> {
             db,
             cache: RefCell::default(),
             detached: None,
+            last_inferred: None,
         };
         // 体的节点直接对应到这个体：初始化块的下标要数兄弟节点，树里只剩它自己
         if let Some(node) = tree.body_node(&tree.root()) {
@@ -83,7 +99,19 @@ impl<'db> Semantics<'db> {
     pub fn infer(&self, body: BodyId) -> Arc<InferenceResult> {
         match &self.detached {
             Some(detached) if detached.tree.body == body => detached.result.clone(),
-            _ => infer(self.db, body),
+            _ => {
+                let Some(cache) = &self.last_inferred else {
+                    return infer(self.db, body);
+                };
+                if let Some((cached_body, result)) = cache.borrow().as_ref() {
+                    if *cached_body == body {
+                        return result.clone();
+                    }
+                }
+                let result = infer(self.db, body);
+                *cache.borrow_mut() = Some((body, result.clone()));
+                result
+            }
         }
     }
 
@@ -355,17 +383,23 @@ impl<'db> Semantics<'db> {
         })
     }
 
+    /// Syntax kinds that can introduce a body for semantic classification.
+    /// A sequential syntax walker can use the same boundaries as body_of.
+    pub fn is_body_candidate(kind: SyntaxKind) -> bool {
+        matches!(
+            kind,
+            SyntaxKind::METHOD_DECL
+                | SyntaxKind::CONSTRUCTOR_DECL
+                | SyntaxKind::VARIABLE_DECLARATOR
+                | SyntaxKind::ENUM_CONSTANT
+                | SyntaxKind::INITIALIZER_BLOCK
+        )
+    }
+
     /// 包含 `node` 的可推断的"体"。
     pub fn body_of(&self, file: SourceFile, node: &SyntaxNode) -> Option<BodyId> {
         for ancestor in node.ancestors() {
-            if !matches!(
-                ancestor.kind(),
-                SyntaxKind::METHOD_DECL
-                    | SyntaxKind::CONSTRUCTOR_DECL
-                    | SyntaxKind::VARIABLE_DECLARATOR
-                    | SyntaxKind::ENUM_CONSTANT
-                    | SyntaxKind::INITIALIZER_BLOCK
-            ) {
+            if !Self::is_body_candidate(ancestor.kind()) {
                 continue;
             }
             let key = (file, SyntaxNodePtr::new(&ancestor));
@@ -578,6 +612,10 @@ impl<'db> Semantics<'db> {
     /// 方法体推断里对某个范围记录的解析结果。
     fn body_resolution(&self, file: SourceFile, node: &SyntaxNode) -> Option<Definition> {
         let body = self.body_of(file, node)?;
+        self.resolution_in_body(body, node)
+    }
+
+    fn resolution_in_body(&self, body: BodyId, node: &SyntaxNode) -> Option<Definition> {
         let result = self.infer(body);
         let resolution = result.resolution(node.text_range())?;
         self.resolution_to_def(body, resolution)
@@ -589,13 +627,37 @@ impl<'db> Semantics<'db> {
         file: SourceFile,
         name_ref: &ast::NameRef,
     ) -> Option<Definition> {
+        self.classify_name_ref_impl(file, name_ref, None)
+    }
+
+    /// Classify a reference whose enclosing body was established by a
+    /// sequential walker using the same boundaries as body_of.
+    pub fn classify_name_ref_in_body(
+        &self,
+        file: SourceFile,
+        name_ref: &ast::NameRef,
+        body: Option<BodyId>,
+    ) -> Option<Definition> {
+        self.classify_name_ref_impl(file, name_ref, Some(body))
+    }
+
+    fn classify_name_ref_impl(
+        &self,
+        file: SourceFile,
+        name_ref: &ast::NameRef,
+        body_hint: Option<Option<BodyId>>,
+    ) -> Option<Definition> {
         let db = self.db;
         let node = name_ref.syntax();
         let parent = node.parent()?;
+        let body_resolution = || match body_hint {
+            Some(body) => self.resolution_in_body(body?, node),
+            None => self.body_resolution(file, node),
+        };
         match parent.kind() {
             SyntaxKind::CLASS_TYPE => {
                 // `new Foo(...)` 里的类名优先指向被选中的构造器
-                if let Some(def) = self.body_resolution(file, node) {
+                if let Some(def) = body_resolution() {
                     return Some(def);
                 }
                 let class_ty = ast::ClassType::cast(parent)?;
@@ -651,9 +713,7 @@ impl<'db> Semantics<'db> {
                 let idx = *methods_named(db, class, name).first()?;
                 Some(Definition::Method(MethodId { class, idx }))
             }
-            _ => self
-                .body_resolution(file, node)
-                .or_else(|| self.annotation_value_name(file, name_ref)),
+            _ => body_resolution().or_else(|| self.annotation_value_name(file, name_ref)),
         }
     }
 
@@ -822,10 +882,29 @@ impl<'db> Semantics<'db> {
 
     /// 一个声明处的名字定义了什么。
     pub fn classify_name(&self, file: SourceFile, name: &ast::Name) -> Option<Definition> {
+        self.classify_name_impl(file, name, None)
+    }
+
+    /// Classify a declaration with the body established by a sequential walker.
+    pub fn classify_name_in_body(
+        &self,
+        file: SourceFile,
+        name: &ast::Name,
+        body: Option<BodyId>,
+    ) -> Option<Definition> {
+        self.classify_name_impl(file, name, Some(body))
+    }
+
+    fn classify_name_impl(
+        &self,
+        file: SourceFile,
+        name: &ast::Name,
+        body_hint: Option<Option<BodyId>>,
+    ) -> Option<Definition> {
         let node = name.syntax();
         let parent = node.parent()?;
         let local = || -> Option<Definition> {
-            let body = self.body_of(file, node)?;
+            let body = body_hint.unwrap_or_else(|| self.body_of(file, node))?;
             let id = self.infer(body).local_at_decl(node.text_range())?;
             Some(Definition::Local(LocalDef { body, id }))
         };
