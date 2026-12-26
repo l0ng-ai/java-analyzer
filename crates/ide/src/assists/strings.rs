@@ -247,11 +247,68 @@ const BUILDER_COMPATIBLE: &[&str] = &[
 ];
 
 /// 追加的内容：拼接展开成各个操作数，别的表达式整个追加。
-fn append_chain(parts: &[ast::Expr]) -> String {
-    parts
-        .iter()
-        .map(|p| format!(".append({})", p.syntax().text()))
-        .collect()
+fn append_chain(ctx: &AssistCtx<'_>, parts: &[ast::Expr]) -> Option<String> {
+    let mut result = String::new();
+    for part in parts {
+        let ty = ctx.sema.type_of_expr(ctx.file, part)?;
+        if ty.is_unknown() || matches!(ty, Ty::Void) {
+            return None;
+        }
+        if matches!(ty, Ty::Primitive(_)) || is_string_typed(ctx, part) {
+            result.push_str(&format!(".append({})", part.syntax().text()));
+        } else {
+            // Java string conversion invokes Object.toString, not the
+            // char[]/CharSequence/StringBuffer append overloads. The cast
+            // also makes a literal null unambiguous.
+            result.push_str(&format!(
+                ".append((java.lang.Object) ({}))",
+                part.syntax().text()
+            ));
+        }
+    }
+    Some(result)
+}
+
+/// A builder cannot stand for a nullable initial String: it would either
+/// throw during construction or turn an unmodified null into a string.
+fn non_null_concat_initializer(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(lit) => matches!(
+            lit.kind(),
+            Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK)
+        ),
+        ast::Expr::BinaryExpr(binary) => {
+            binary.op_kind() == Some(SyntaxKind::PLUS) && is_string_typed(ctx, expr)
+        }
+        ast::Expr::NewExpr(_) => is_string_typed(ctx, expr),
+        ast::Expr::ParenExpr(paren) => paren
+            .expr()
+            .is_some_and(|inner| non_null_concat_initializer(ctx, &inner)),
+        _ => false,
+    }
+}
+
+/// Only flatten a multi-part append when the operands cannot throw or
+/// run user conversion code after an earlier part has already mutated
+/// the builder. Keep the existing fast path for ordinary string/primitive
+/// local reads and literals.
+fn plain_append_operand(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
+    if !ctx
+        .sema
+        .type_of_expr(ctx.file, expr)
+        .is_some_and(|ty| matches!(ty, Ty::Primitive(_)) || is_string_typed(ctx, expr))
+    {
+        return false;
+    }
+    match expr {
+        ast::Expr::Literal(_) => true,
+        ast::Expr::NameExpr(name) => name.name_ref().is_some_and(|reference| {
+            matches!(ctx.sema.classify_name_ref(ctx.file, &reference), Some(hir::Definition::Local(local))
+                if !matches!(hir::infer(ctx.db, local.body).local(local.id).kind, hir::LocalKind::LocalClassField))
+        }),
+        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|inner| plain_append_operand(ctx, &inner)),
+        _ => false,
+    }
 }
 
 /// 循环里拼接的字符串变量改成 `StringBuilder`：`s += x` → `s.append(x)`，
@@ -305,6 +362,14 @@ pub(super) fn concat_loop_to_builder(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>)
     let Some(init) = declarator.initializer() else {
         return;
     };
+    if !non_null_concat_initializer(ctx, &init) {
+        return;
+    }
+    // A type named java can hide the qualified Object cast used below.
+    let scope = ctx.sema.type_scope(ctx.file, init.syntax());
+    if hir::resolve_simple_type(ctx.db, &scope, "java").is_some() {
+        return;
+    }
     let init_text = match &init {
         ast::Expr::Literal(lit) if lit.syntax().text() == "\"\"" => {
             "new StringBuilder()".to_owned()
@@ -346,7 +411,8 @@ pub(super) fn concat_loop_to_builder(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>)
                     return;
                 }
                 let Some(rhs) = assign.rhs() else { return };
-                let parts: Vec<ast::Expr> = match assign.op_token().map(|t| t.kind()) {
+                let operator = assign.op_token().map(|t| t.kind());
+                let parts: Vec<ast::Expr> = match operator {
                     Some(SyntaxKind::PLUS_EQ) => match &rhs {
                         ast::Expr::BinaryExpr(b)
                             if b.op_kind() == Some(SyntaxKind::PLUS)
@@ -384,9 +450,30 @@ pub(super) fn concat_loop_to_builder(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>)
                 }) {
                     return;
                 }
+                let append = if parts.len() == 1
+                    || parts.iter().all(|part| plain_append_operand(ctx, part))
+                {
+                    let Some(append) = append_chain(ctx, &parts) else {
+                        return;
+                    };
+                    append
+                } else if operator == Some(SyntaxKind::PLUS_EQ) {
+                    // A throwing RHS must not leave a partially appended
+                    // value visible to a catch block. Evaluate it first.
+                    format!(".append({})", rhs.syntax().text())
+                } else {
+                    // The original leading String forces string conversion
+                    // of every suffix operand. Form the suffix first, then
+                    // append once so it is atomic with respect to exceptions.
+                    let mut suffix = String::from("\"\"");
+                    for part in &parts {
+                        suffix.push_str(&format!(" + ({})", part.syntax().text()));
+                    }
+                    format!(".append({suffix})")
+                };
                 edits.push(TextEdit::replace(
                     assign.syntax().text_range(),
-                    format!("{name}{}", append_chain(&parts)),
+                    format!("{name}{append}"),
                 ));
                 covered.push(assign.syntax().text_range());
                 continue;

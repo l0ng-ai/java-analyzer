@@ -7255,6 +7255,41 @@ fn enhanced_for_requires_list_semantics_and_a_fresh_element_name() {
 }
 
 #[test]
+fn assist_concat_loop_builder_preserves_conversion_and_atomic_append() {
+    let nullable = fixture(
+        r#"class Main { String f(){String s=null; for(int i=0;i<2;i++){s$0+="x";}return s;} }"#,
+    );
+    assert!(assist(&nullable, "concat_loop_to_builder").is_none());
+
+    for (source, expected) in [
+        (
+            r#"class Main { String f(){String s="";for(int i=0;i<2;i++){s$0+=null;}return s;} }"#,
+            r#"s.append((java.lang.Object) (null))"#,
+        ),
+        (
+            r#"class Main { String f(char[] arr){String s="";for(int i=0;i<2;i++){s$0+=arr;}return s;} }"#,
+            r#"s.append((java.lang.Object) (arr))"#,
+        ),
+        (
+            r#"class Main { String fail(){throw new RuntimeException();} String f(){String s="prior";try{for(int i=0;i<2;i++){s$0+="p"+fail();}}catch(RuntimeException e){}return s;} }"#,
+            r#"s.append("p"+fail())"#,
+        ),
+        (
+            r#"class Main { String fail(){throw new RuntimeException();} String f(){String s="prior";try{for(int i=0;i<2;i++){s$0=s+"p"+fail();}}catch(RuntimeException e){}return s;} }"#,
+            r#"s.append("" + ("p") + (fail()))"#,
+        ),
+        (
+            r#"class Main { String f(String item){String s="";for(int i=0;i<2;i++){s$0+=item+", ";}return s;} }"#,
+            r#"s.append(item).append(", ")"#,
+        ),
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "concat_loop_to_builder").unwrap_or_else(|| panic!("{source}"));
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
 fn assist_import_static_member_for_an_unresolved_constant() {
     let fx = static_import_fixture(
         "package app;\n\nclass Main {\n    Object f() {\n        return TEST1$0.hashCode();\n    }\n}\n",
