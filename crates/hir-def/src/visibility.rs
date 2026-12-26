@@ -11,7 +11,7 @@
 //! 同名的类出现在多个模块、源码和 jar 或多个 jar 里时，每一份是一个独立的 `ClassId`。
 //! 从文件出发按名字解析时（[`lookup_class_from`]）按 javac 类路径的顺序挑看得到的那一份：
 //! 本模块（测试代码先看本模块的测试代码）→ JDK → 依赖（按依赖列表的顺序，模块和依赖库交错）→
-//! 散落文件 → 其他谁都能看到的类路径容器。JDK 排在依赖前面：javac 先查启动类路径（JDK 9 起
+//! 散落文件 → 其他谁都能看到的类路径容器 → 模块列出的重新打包的 jar。JDK 排在依赖前面：javac 先查启动类路径（JDK 9 起
 //! JDK 模块里的包也不会从类路径上读），依赖 jar 里带的同名类（`xml-apis` 里旧版的
 //! `org.w3c.dom`）遮不住 JDK 的。
 
@@ -24,7 +24,7 @@ use base_db::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    class_header, class_in_origin, file_scope, has_copies, lookup_class, package_classes,
+    class_header, class_in_origin, file_scope, has_copies, lookup_any_class, package_classes,
     package_exists, source_class_index, ClassId, ClassOrigin, Name, Platform, Visibility,
 };
 
@@ -88,6 +88,8 @@ const RANK_JDK: u32 = 2;
 const RANK_DEPENDENCY: u32 = 1 << 23;
 const RANK_UNRESTRICTED: u32 = 1 << 24;
 const RANK_SHARED: u32 = 1 << 25;
+/// The position of [`base_db::ModuleData::repackaged_jars`] among the dependencies: after every other copy
+const REPACKAGED_POSITION: u32 = 1 << 26;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct VisibilityIndex {
@@ -111,8 +113,10 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
             jar_containers.entry(path).or_default().push(idx);
         }
     }
-    let library_jars: FxHashSet<&Path> =
-        project.libraries.iter().map(|l| l.jar.as_path()).collect();
+    let repackaged = project.modules.iter().flat_map(|m| &m.repackaged_jars);
+    let library_jars: FxHashSet<&Path> = (project.libraries.iter().map(|l| l.jar.as_path()))
+        .chain(repackaged.map(|(jar, _)| jar.as_path()))
+        .collect();
     let mut shared = BitSet::with_len(container_count);
     for idx in 0..container_count {
         let owned = class_path
@@ -169,13 +173,13 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                 container_ranks: FxHashMap::default(),
                 replaced: Vec::new(),
             };
+            let containers_at = |jar: &Path| {
+                let containers = jar_containers.get(jar).into_iter().flatten().copied();
+                containers.filter(|container| all_containers.contains(*container))
+            };
             let library_containers = |id: base_db::LibraryId| {
-                let jar = project.libraries.get(id.0 as usize).map(|lib| &lib.jar);
-                jar.and_then(|jar| jar_containers.get(jar.as_path()))
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|container| all_containers.contains(*container))
+                let library = project.libraries.get(id.0 as usize);
+                library.into_iter().flat_map(|lib| containers_at(&lib.jar))
             };
             for dep in &module.replaced_jars {
                 if !test && matches!(dep.scope, Scope::Test | Scope::Runtime) {
@@ -212,6 +216,16 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                             sight.container_ranks.entry(container as u32).or_insert(pos);
                         }
                     }
+                }
+            }
+            for (pos, (jar, scope)) in module.repackaged_jars.iter().enumerate() {
+                if !test && matches!(scope, Scope::Test | Scope::Runtime) {
+                    continue;
+                }
+                for container in containers_at(jar) {
+                    sight.containers.insert(container);
+                    let pos = REPACKAGED_POSITION + pos as u32;
+                    sight.container_ranks.entry(container as u32).or_insert(pos);
                 }
             }
             sight.all = sight.main.is_superset(&all_main)
@@ -289,7 +303,7 @@ pub fn package_visible_from(db: &dyn Db, from: SourceFile, package: &str) -> boo
     names.is_empty()
         || names.iter().any(|name| {
             let binary = format!("{package}/{name}");
-            lookup_class(db, platform, &binary)
+            lookup_any_class(db, platform, &binary)
                 .is_none_or(|_| lookup_class_from(db, Some(from), &binary).is_some())
         })
 }

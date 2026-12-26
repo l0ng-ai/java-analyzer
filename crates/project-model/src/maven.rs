@@ -4435,6 +4435,7 @@ fn import_once(
                 output_dirs: Vec::new(),
                 encoding: None,
                 replaced_jars: Vec::new(),
+                repackaged_jars: Vec::new(),
                 transitive_dependencies: false,
             });
             continue;
@@ -4631,6 +4632,7 @@ fn import_once(
             output_dirs: output_dirs(&eff),
             encoding: eff.encoding.clone(),
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: true,
         });
     }

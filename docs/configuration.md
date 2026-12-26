@@ -172,6 +172,8 @@ set `preview = true`.
 - **Gradle** runs `./gradlew` or `gradle` with an init script. The `javaAnalyzerModel` task
   exports source directories, compile class paths, project group and name for each subproject.
   It resolves dependencies without compiling. Both Groovy and Kotlin DSL builds work.
+  Classes that no project compiles, such as a relocated library, are also found in the jars that
+  the build puts in its build directories, once those jars are built.
   Unresolved dependencies are recorded for workspace linking, while resolved dependencies
   remain on the class path. When something is unresolved, the importer retries offline and
   merges artifacts still present in the Gradle cache, so an unreachable repository does not

@@ -2,6 +2,7 @@
 
 use std::{
     fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
     io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -65,6 +66,10 @@ pub trait ClassContainer: Send + Sync {
     fn is_jdk(&self) -> bool {
         false
     }
+    /// See [`JarContainer::repackaged`].
+    fn is_repackaged(&self) -> bool {
+        false
+    }
 }
 
 fn parse_module(bytes: &[u8]) -> Option<ModuleDescriptor> {
@@ -115,7 +120,8 @@ pub struct JarContainer {
     path: PathBuf,
     archive: CachedZip,
     jdk: bool,
-    /// 只露出这些类（JDK 8 及更早的 `rt.jar` 按 `ct.sym` 筛过）；`None` 时是 jar 里的全部类
+    /// 只露出这些类（JDK 8 及更早的 `rt.jar` 按 `ct.sym` 筛过，或 [`JarContainer::repackaged`]）；
+    /// `None` 时是 jar 里的全部类
     visible: Option<FxHashSet<String>>,
 }
 
@@ -144,6 +150,15 @@ impl JarContainer {
         JarContainer {
             visible,
             ..JarContainer::jdk(path)
+        }
+    }
+
+    /// A jar that the build writes, with only these classes, which no module compiles, and none of its
+    /// resources. Only the modules that compile against the jar know them
+    pub fn repackaged(path: PathBuf, classes: FxHashSet<String>) -> JarContainer {
+        JarContainer {
+            visible: Some(classes),
+            ..JarContainer::new(path)
         }
     }
 
@@ -177,6 +192,10 @@ impl ClassContainer for JarContainer {
         self.jdk
     }
 
+    fn is_repackaged(&self) -> bool {
+        !self.jdk && self.visible.is_some()
+    }
+
     fn display_name(&self) -> String {
         self.path
             .file_name()
@@ -189,8 +208,15 @@ impl ClassContainer for JarContainer {
     }
 
     fn variant(&self) -> String {
-        match self.visible {
-            Some(_) => "ct.sym".to_owned(),
+        match &self.visible {
+            Some(_) if !self.is_repackaged() => "ct.sym".to_owned(),
+            Some(classes) => {
+                let mut classes: Vec<&String> = classes.iter().collect();
+                classes.sort();
+                let mut hasher = DefaultHasher::new();
+                classes.hash(&mut hasher);
+                format!("repackaged {:016x}", hasher.finish())
+            }
             None => String::new(),
         }
     }
@@ -248,6 +274,9 @@ impl ClassContainer for JarContainer {
     }
 
     fn read_resource(&self, entry: &str) -> Option<Vec<u8>> {
+        if self.is_repackaged() {
+            return None;
+        }
         self.read_entry(entry)
     }
 

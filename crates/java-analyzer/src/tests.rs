@@ -4353,6 +4353,366 @@ fn external_dependency_jar_refreshes_without_client_notification() {
     }
 }
 
+/// Writes the model that Gradle would export for modules in directories of these names, whose `main`
+/// compiles `src` against the given jars, and starts a client on it.
+fn start_with_gradle_model(project: &TempProject, modules: &[(&str, &[&str])]) -> Client {
+    let modules: Vec<Value> = modules
+        .iter()
+        .map(|(name, jars)| {
+            let jars: Vec<PathBuf> = jars.iter().map(|jar| project.path(jar)).collect();
+            json!({
+                "name": name,
+                "dir": project.path(name),
+                "buildDir": project.path(&format!("{name}/build")),
+                "sourceSets": [{
+                    "name": "main",
+                    "srcDirs": [project.path(&format!("{name}/src"))],
+                    "classpath": jars,
+                    "outputDirs": [project.path(&format!("{name}/build/classes/java/main"))],
+                }],
+            })
+        })
+        .collect();
+    let cache_file = project_model::gradle_cache_file(&project.root).unwrap();
+    std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+    std::fs::write(&cache_file, json!(modules).to_string()).unwrap();
+    Client::start_with_options(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "semanticTokens": { "refreshSupport": true } },
+        }),
+        json!({ "gradle": { "enabled": false }, "downloadSources": false }),
+    )
+}
+
+fn wait_error_codes(client: &mut Client, url: &Url, expected: &[&str]) {
+    let mut last = Value::Null;
+    for () in polling() {
+        last = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        let items = last["items"].as_array().unwrap();
+        let errors = items.iter().filter(|d| d["severity"] == 1);
+        let codes: Vec<&str> = errors.filter_map(|d| d["code"].as_str()).collect();
+        if codes == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("expected {expected:?}: {last}");
+}
+
+/// A jar in the build directory of `lib` holds a class of `lib`, another class of its package, a
+/// relocated library and an old copy of a class that an ordinary library has.
+#[test]
+fn classes_only_a_repackaged_jar_has() {
+    if std::env::var_os("JAVA_HOME").is_none() {
+        return;
+    }
+    let own = "package lib;\npublic class OwnThing { public static int good() { return 1; } }\n";
+    let user = "package app;\nimport lib.*;\nimport shaded.*;\nimport api.Thing;\nclass Use {\n    int a = DepThing.other().n();\n    int b = OwnThing.good();\n    MoreThing more;\n    int c = Thing.current();\n}\n";
+    let unrelated = "package other;\nimport shaded.DepThing;\nclass Unrelated { }\n";
+    let complete = "package app;\nclass Complete { void f() { DepThin } void g() { OwnThin } }\n";
+    let project = TempProject::new(&[
+        ("settings.gradle", "rootProject.name = 'demo'\n"),
+        ("build.gradle", ""),
+        ("lib/src/lib/OwnThing.java", own),
+        ("app/src/app/Use.java", user),
+        ("app/src/app/Complete.java", complete),
+        ("other/src/other/Unrelated.java", unrelated),
+    ]);
+    let method = |class: &str, name: &str, descriptor: &str| {
+        let bytes = class_bytes_with_static_method(class, name, descriptor);
+        (format!("{class}.class"), bytes)
+    };
+    let jar = |path: &str, classes: &[(String, Vec<u8>)]| {
+        let classes: Vec<(&str, Vec<u8>)> = classes
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        write_jar(&project.path(path), &classes);
+    };
+    jar(
+        "lib/build/libs/all.jar",
+        &[
+            method("lib/OwnThing", "old", "()I"),
+            method("lib/MoreThing", "more", "()I"),
+            method("shaded/DepThing", "other", "()Lshaded/Other;"),
+            method("shaded/Other", "n", "()I"),
+            method("api/Thing", "old", "()I"),
+        ],
+    );
+    jar("libs/api.jar", &[method("api/Thing", "current", "()I")]);
+    let mut client = start_with_gradle_model(
+        &project,
+        &[
+            ("lib", &[]),
+            ("app", &["lib/build/libs/all.jar", "libs/api.jar"]),
+            ("other", &[]),
+        ],
+    );
+    let url = project.url("app/src/app/Use.java");
+    let own_url = project.url("lib/src/lib/OwnThing.java");
+    let other_url = project.url("other/src/other/Unrelated.java");
+    let complete_url = project.url("app/src/app/Complete.java");
+    client.open(&url, user);
+    client.open(&other_url, unrelated);
+    client.open(&complete_url, complete);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    wait_error_codes(&mut client, &url, &[]);
+    // Only the modules that compile against the jar see it
+    wait_error_codes(&mut client, &other_url, &["unresolved-import"]);
+
+    assert_eq!(
+        definition_target(&mut client, &url, user, "OwnThing"),
+        own_url
+    );
+    let shaded = definition_target(&mut client, &url, user, "DepThing");
+    let shaded = std::fs::read_to_string(shaded.to_file_path().unwrap()).unwrap();
+    assert!(shaded.contains("class DepThing"), "{shaded}");
+
+    for (prefix, class) in [("DepThin", "DepThing"), ("OwnThin", "OwnThing")] {
+        let position = position_of(complete, prefix, 0, prefix.len() as u32);
+        let result = client.request_raw(
+            "textDocument/completion",
+            json!({ "textDocument": { "uri": complete_url }, "position": position }),
+        );
+        let items = result["items"].as_array().unwrap();
+        let found = items.iter().filter(|item| item["label"] == class).count();
+        assert_eq!(found, 1, "{class}: {result}");
+    }
+
+    let renamed = client.request_raw(
+        "textDocument/rename",
+        json!({ "textDocument": { "uri": url }, "position": position_of(user, "good", 0, 0), "newName": "better" }),
+    );
+    let mut files: Vec<&String> = renamed["changes"].as_object().unwrap().keys().collect();
+    files.sort();
+    assert_eq!(files, [url.as_str(), own_url.as_str()]);
+    let id = client.send_request(
+        "textDocument/rename",
+        json!({ "textDocument": { "uri": url }, "position": position_of(user, "DepThing", 0, 0), "newName": "Better" }),
+    );
+    assert!(client.wait_response(&id).error.is_some());
+
+    let class_path = client.request_raw(
+        "java-analyzer/projectClasspath",
+        json!({ "uri": url, "scope": "runtime" }),
+    );
+    let class_path = class_path["classPaths"].to_string();
+    assert!(class_path.contains("api.jar"), "{class_path}");
+    assert!(!class_path.contains("all.jar"), "{class_path}");
+
+    // The editor gives another module the same jar as an ordinary library
+    client.request_raw(
+        "java-analyzer/replaceLibraries",
+        json!({ "projects": [{
+            "uri": Url::from_file_path(project.path("other")).unwrap(),
+            "libraries": [{ "path": project.path("lib/build/libs/all.jar") }],
+        }] }),
+    );
+    wait_error_codes(&mut client, &other_url, &[]);
+    wait_error_codes(&mut client, &url, &[]);
+    client.shutdown();
+}
+
+/// A module that does not compile against a repackaged jar works as if the jar did not exist: the
+/// member type that `Client` inherits is not the one of the old `Client` in the jar, and a class in the
+/// jar that implements an interface with the name of ours does not keep us from renaming its method.
+#[test]
+fn repackaged_jar_does_not_affect_other_modules() {
+    if std::env::var_os("JAVA_HOME").is_none() {
+        return;
+    }
+    let api = "package own;\npublic interface CoreApi { int value(); }\n";
+    let user = "package app;\nimport api.Client;\nclass Use {\n    Client.Options options;\n    int a = options.latest();\n    int b(own.CoreApi core) { return core.value(); }\n}\n";
+    let options = "package app;\npublic class Base { public static class Options { public int latest() { return 1; } } }\n";
+    let project = TempProject::new(&[
+        ("settings.gradle", "rootProject.name = 'demo'\n"),
+        ("build.gradle", ""),
+        ("app/src/own/CoreApi.java", api),
+        ("app/src/app/Base.java", options),
+        ("app/src/app/Use.java", user),
+        ("old/src/old/Old.java", "package old; class Old { }\n"),
+    ]);
+    let (public, interface) = (0x0021, 0x0601);
+    write_jar(
+        &project.path("old/build/old.jar"),
+        &[
+            ("api/Client.class", class_bytes("api/Client")),
+            (
+                "api/Client$Options.class",
+                class_bytes("api/Client$Options"),
+            ),
+            (
+                "own/CoreApi.class",
+                class_bytes_full(
+                    "own/CoreApi",
+                    interface,
+                    "java/lang/Object",
+                    &[],
+                    Some(("value", "()I", 0x0401)),
+                ),
+            ),
+            (
+                "shaded/Impl.class",
+                class_bytes_full(
+                    "shaded/Impl",
+                    public,
+                    "java/lang/Object",
+                    &["own/CoreApi"],
+                    Some(("value", "()I", 0x0001)),
+                ),
+            ),
+        ],
+    );
+    write_jar(
+        &project.path("libs/client.jar"),
+        &[(
+            "api/Client.class",
+            class_bytes_full("api/Client", public, "app/Base", &[], None),
+        )],
+    );
+    let mut client = start_with_gradle_model(
+        &project,
+        &[
+            ("app", &["libs/client.jar"]),
+            ("old", &["old/build/old.jar"]),
+        ],
+    );
+    let url = project.url("app/src/app/Use.java");
+    client.open(&url, user);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    wait_error_codes(&mut client, &url, &[]);
+    let mut edits = |name: &str| {
+        let renamed = client.request_raw(
+            "textDocument/rename",
+            json!({ "textDocument": { "uri": url }, "position": position_of(user, name, 0, 0), "newName": "Renamed" }),
+        );
+        let files = renamed["changes"].as_object().unwrap().values();
+        files
+            .map(|edits| edits.as_array().unwrap().len())
+            .sum::<usize>()
+    };
+    assert_eq!(edits("Options"), 2);
+    assert_eq!(edits("latest"), 2);
+    assert_eq!(edits("value"), 2);
+    client.shutdown();
+}
+
+/// Simple names follow javac, which has the jar on the class path: a class of the package goes before
+/// one from an on-demand import, and two on-demand imports of the same name are ambiguous.
+#[test]
+fn simple_names_with_a_repackaged_jar() {
+    if std::env::var_os("JAVA_HOME").is_none() {
+        return;
+    }
+    let same = "package app;\nimport other.*;\nclass Same { int a = X.jar(); }\n";
+    let clash = "package client;\nimport other.*;\nimport more.*;\nclass Clash { X x; }\n";
+    let project = TempProject::new(&[
+        ("settings.gradle", "rootProject.name = 'demo'\n"),
+        ("build.gradle", ""),
+        ("app/src/app/Same.java", same),
+        ("app/src/client/Clash.java", clash),
+    ]);
+    let x = |class: &str, name: &str| class_bytes_with_static_method(class, name, "()I");
+    write_jar(
+        &project.path("app/build/repackaged.jar"),
+        &[
+            ("app/X.class", x("app/X", "jar")),
+            ("more/X.class", x("more/X", "more")),
+        ],
+    );
+    write_jar(
+        &project.path("libs/other.jar"),
+        &[("other/X.class", x("other/X", "lib"))],
+    );
+    let mut client = start_with_gradle_model(
+        &project,
+        &[("app", &["libs/other.jar", "app/build/repackaged.jar"])],
+    );
+    let same_url = project.url("app/src/app/Same.java");
+    let clash_url = project.url("app/src/client/Clash.java");
+    client.open(&same_url, same);
+    client.open(&clash_url, clash);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    wait_error_codes(&mut client, &same_url, &[]);
+    wait_error_codes(&mut client, &clash_url, &["unresolved-type"]);
+    client.shutdown();
+}
+
+/// Builds write the jars with only classes of the modules again and again: they are not watched.
+#[test]
+fn watched_archives_are_on_the_class_path_or_unfinished() {
+    let container = classfile::JarContainer::new(PathBuf::from("/repackaged.jar"));
+    let class_path = classfile::ClassPath::build(vec![std::sync::Arc::new(container)]);
+    let project = TempProject::new(&[("half.jar", "PK")]);
+    let (own, half) = (project.path("own.jar"), project.path("half.jar"));
+    write_jar(&own, &[("own/A.class", class_bytes("own/A"))]);
+    let stamp = Some((1, std::time::SystemTime::UNIX_EPOCH));
+    let stamps = [
+        (PathBuf::from("/repackaged.jar"), stamp),
+        (own, stamp),
+        (half.clone(), stamp),
+        (PathBuf::from("/missing.jar"), None),
+    ];
+    let class_paths = base_db::ClassPaths::single(class_path);
+    let watched = crate::global_state::watched_archives(stamps.into_iter().collect(), &class_paths);
+    let watched: std::collections::BTreeSet<PathBuf> = watched.into_keys().collect();
+    let expected = [
+        PathBuf::from("/repackaged.jar"),
+        half,
+        PathBuf::from("/missing.jar"),
+    ];
+    assert_eq!(watched, expected.into());
+}
+
+/// Without a new import or a client event: a repackaged jar that did not exist yet, one that is
+/// rebuilt, and one that a clean build deletes for a while.
+#[test]
+fn rebuilt_repackaged_jar_is_read_again() {
+    if std::env::var_os("JAVA_HOME").is_none() {
+        return;
+    }
+    let user = "package app;\nclass Use { shaded.Dep dep; shaded.Added added; }\n";
+    let project = TempProject::new(&[
+        ("settings.gradle", "rootProject.name = 'demo'\n"),
+        ("build.gradle", ""),
+        ("app/src/app/Use.java", user),
+    ]);
+    let mut client = start_with_gradle_model(&project, &[("app", &["app/build/all.jar"])]);
+    let url = project.url("app/src/app/Use.java");
+    client.open(&url, user);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let missing = |client: &mut Client, expected: usize| {
+        for () in polling() {
+            let params = json!({ "textDocument": { "uri": url } });
+            let report = client.request_raw("textDocument/diagnostic", params);
+            let items = report["items"].as_array().unwrap();
+            if items.iter().filter(|d| d["severity"] == 1).count() == expected {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the errors never became {expected}");
+    };
+    missing(&mut client, 2);
+    let jar = project.path("app/build/all.jar");
+    let dep = ("shaded/Dep.class", class_bytes("shaded/Dep"));
+    let added = ("shaded/Added.class", class_bytes("shaded/Added"));
+    write_jar(&jar, std::slice::from_ref(&dep));
+    missing(&mut client, 1);
+    write_jar(&jar, &[dep.clone(), added.clone()]);
+    missing(&mut client, 0);
+    std::fs::remove_file(&jar).unwrap();
+    missing(&mut client, 2);
+    write_jar(&jar, &[dep, added]);
+    missing(&mut client, 0);
+    client.shutdown();
+}
+
 /// 依赖 jar 里带着 JDK 的类（`xml-apis` 里旧版的 `org.w3c.dom`、打进 jar 的 `java.util`）：
 /// 和 javac 一样用 JDK 的那一份，jar 里的遮不住它。
 #[test]

@@ -1412,7 +1412,9 @@ fn unresolved_qualified_names(
             },
             Prefix::Package(package, true) => {
                 let qualified = format!("{package}/{text}");
-                if let Some(class) = hir::lookup_class(db, platform, &qualified) {
+                if let Some(class) = hir::lookup_class(db, platform, &qualified)
+                    .or_else(|| hir::lookup_class_from(db, Some(file), &qualified))
+                {
                     Prefix::Class(class)
                 } else if package_exists(db, platform, &qualified) {
                     Prefix::Package(qualified, true)
@@ -3447,6 +3449,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let count = roots
@@ -3677,6 +3680,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {

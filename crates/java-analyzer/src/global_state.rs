@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::Context;
 use base_db::{ProjectGraph, SourceRootKind};
+use classfile::ClassContainer as _;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
@@ -86,7 +87,7 @@ pub enum Task {
 /// Only stat the archives already on the class path. Watching entire external
 /// Maven/Gradle repositories (or registering thousands of native watches) is
 /// unnecessary, and client watchers are usually limited to the workspace.
-type ArchiveStamps = FxHashMap<PathBuf, Option<(u64, SystemTime)>>;
+pub(crate) type ArchiveStamps = FxHashMap<PathBuf, Option<(u64, SystemTime)>>;
 
 fn archive_stamp(path: &Path) -> Option<(u64, SystemTime)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -97,12 +98,33 @@ fn archive_stamp(path: &Path) -> Option<(u64, SystemTime)> {
 }
 
 fn archive_stamps(graph: &ProjectGraph) -> ArchiveStamps {
-    graph
-        .libraries
-        .iter()
-        .filter(|lib| !lib.jar.is_dir())
-        .map(|lib| (lib.jar.clone(), archive_stamp(&lib.jar)))
+    let repackaged = graph.modules.iter().flat_map(|m| &m.repackaged_jars);
+    let libraries = graph.libraries.iter().map(|lib| &lib.jar);
+    let jars: FxHashSet<&PathBuf> = libraries.chain(repackaged.map(|(jar, _)| jar)).collect();
+    jars.into_iter()
+        .filter(|jar| !jar.is_dir())
+        .map(|jar| (jar.clone(), archive_stamp(jar)))
         .collect()
+}
+
+/// Without the jars that hold only classes of the modules: they are not on the class path, and every
+/// build writes them. A jar that does not exist yet, or is only half written, may be a repackaged one.
+pub(crate) fn watched_archives(
+    mut stamps: ArchiveStamps,
+    class_paths: &base_db::ClassPaths,
+) -> ArchiveStamps {
+    let on_class_path: FxHashSet<&Path> = (0..class_paths.container_count() as u32)
+        .filter_map(|container| class_paths.container_path_at(container))
+        .collect();
+    let has_classes = |jar: &Path| {
+        !classfile::JarContainer::new(jar.to_owned())
+            .class_names()
+            .is_empty()
+    };
+    stamps.retain(|jar, stamp| {
+        stamp.is_none() || on_class_path.contains(jar.as_path()) || !has_classes(jar)
+    });
+    stamps
 }
 
 /// The sender is the lifetime of the polling thread. Polling uses full
@@ -2085,10 +2107,23 @@ impl GlobalState {
             .flatten()
     }
 
+    fn watch_class_path(&mut self, stamps: ArchiveStamps) {
+        let stamps = watched_archives(stamps, &self.class_path);
+        self.archive_watcher = watch_archives(stamps, self.task_tx.clone());
+    }
+
     /// 路径是不是类路径上的某个容器（依赖 jar 等）。
     fn is_class_path_entry(&self, path: &Path) -> bool {
         if self.class_path.container_index(path).is_some() {
             return true;
+        }
+        // A repackaged jar may be new. The list is long, and most of the changed files are sources
+        if path.extension().is_some_and(|ext| ext == "jar") {
+            let modules = &self.project.modules;
+            let mut repackaged = modules.iter().flat_map(|m| &m.repackaged_jars);
+            if repackaged.any(|(jar, _)| jar == path) {
+                return true;
+            }
         }
         // 客户端给的路径可能没有解析符号链接
         project_model::canonicalize(path)
@@ -2113,7 +2148,7 @@ impl GlobalState {
             self.class_path.plan(),
         ));
         self.class_path = class_path.clone();
-        self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
+        self.watch_class_path(archive_stamps);
         // 物化过的库源码桩来自旧的类，重新打开时再生成
         self.libraries.clear();
         self.host.apply_change(Change {
@@ -2949,7 +2984,7 @@ impl GlobalState {
             self.reload_requested = false;
             self.start_project_load();
         }
-        self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
+        self.watch_class_path(archive_stamps);
         self.start_fallback_watcher();
         self.start_priming();
         self.refresh_client();
@@ -3129,7 +3164,7 @@ impl GlobalState {
                     self.managed_fingerprint = Some(fingerprint);
                     self.project = graph;
                     self.class_path = class_path;
-                    self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
+                    self.watch_class_path(archive_stamps);
                     self.libraries.clear();
                     let (kinds, files, opened, resources) = self.after_class_path_replaced();
                     self.host.apply_change(Change {

@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use base_db::{Db, SourceFile};
+use base_db::{workspace, Db, SourceFile};
 use rustc_hash::FxHashSet;
 use smol_str::SmolStr;
 
@@ -18,7 +18,7 @@ use crate::{
     data::{ClassId, DeclIdx, GenericOwner, MethodId, Name, TypeParamId, TypeRef},
     index::{
         class_decl_file, class_in_file, class_in_origin, class_origin, direct_supers, item_tree,
-        lookup_class, nested_class, sibling_class,
+        lookup_any_class, lookup_class, nested_class, sibling_class, ClassOrigin,
     },
     platform::Platform,
     signatures::{class_header, file_scope, method_type_param},
@@ -688,14 +688,22 @@ pub fn resolve_type_path<S: AsRef<str>>(
 /// 同名的类有多份时：先找和当前类同一来源的那一份，再找这个文件看得到的；都没有时取主副本。
 pub fn lookup_class_in_scope(db: &dyn Db, scope: &TypeScope, binary_name: &str) -> Option<ClassId> {
     // 所有类都按来源找，不只副本：主副本也可能和它的外层类不在同一个文件里（见 `sibling_class`）
-    if let Some(found) = scope
-        .class
-        .and_then(|class| class_origin(db, class))
-        .and_then(|origin| class_in_origin(db, binary_name, origin))
-    {
+    let origin = scope.class.and_then(|class| class_origin(db, class));
+    if let Some(found) = origin.and_then(|origin| class_in_origin(db, binary_name, origin)) {
         return Some(found);
     }
     let platform = scope.platform(db);
+    // A repackaged jar can need another one
+    let lookup_class = match origin {
+        Some(ClassOrigin::Binary { container })
+            if workspace(db)
+                .class_paths(db)
+                .is_repackaged_container(container) =>
+        {
+            lookup_any_class
+        }
+        _ => lookup_class,
+    };
     match scope.file {
         Some(file) => lookup_class_from(db, Some(file), binary_name)
             .or_else(|| lookup_class(db, platform, binary_name)),

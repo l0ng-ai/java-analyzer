@@ -470,7 +470,23 @@ fn register_backed_packages(
 ///
 /// 这是不看上下文的全局查找（源码优先，然后按类路径顺序），适合 JDK 里的知名类。
 /// 从某个文件出发解析名字时用 [`crate::lookup_class_from`]，它会选这个文件看得到的那一份。
+///
+/// Not the classes that only a [repackaged jar](classfile::JarContainer::repackaged) has: here nothing
+/// tells whether the module that asks compiles against the jar. [`lookup_any_class`] finds them too.
 pub fn lookup_class(db: &dyn Db, platform: Platform, binary_name: &str) -> Option<ClassId> {
+    lookup_any_class(db, platform, binary_name).filter(|_| {
+        let class_paths = workspace(db).class_paths(db);
+        !class_paths
+            .view(platform.index())
+            .is_only_repackaged(binary_name)
+            || source_class_index(db, platform)
+                .classes
+                .contains_key(binary_name)
+    })
+}
+
+/// [`lookup_class`] for a name that a class already has, such as one from the client.
+pub fn lookup_any_class(db: &dyn Db, platform: Platform, binary_name: &str) -> Option<ClassId> {
     if source_class_index(db, platform)
         .classes
         .contains_key(binary_name)
@@ -682,7 +698,7 @@ fn container_hash(class_paths: &base_db::ClassPaths, container: u32) -> u64 {
 /// `from` 是拿到键的那个文件现在的平台：键是只有一个平台时发出的，就在这里找。
 pub fn class_by_key(db: &dyn Db, from: Platform, key: &str) -> Option<ClassId> {
     let Some((name, origin)) = key.split_once(COPY_SEPARATOR) else {
-        return lookup_class(db, from, key);
+        return lookup_any_class(db, from, key);
     };
     let class_paths = workspace(db).class_paths(db);
     let kind = origin.chars().next()?;

@@ -808,6 +808,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -1462,6 +1463,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -4657,6 +4659,7 @@ class Main {}
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -4740,6 +4743,7 @@ record Pair(int a, int b) {}
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -5131,6 +5135,7 @@ class App {}
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -5278,6 +5283,7 @@ class Main extends spring.Holder {
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -5520,6 +5526,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -7109,6 +7116,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {

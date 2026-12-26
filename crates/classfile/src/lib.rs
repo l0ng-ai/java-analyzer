@@ -447,6 +447,20 @@ impl ClassPath {
             .is_some_and(|c| c.is_jdk())
     }
 
+    /// The class is only in [repackaged jars](JarContainer::repackaged). The first container
+    /// tells: the JDK goes first in the index, and libraries have smaller numbers
+    pub fn is_only_repackaged(&self, binary_name: &str) -> bool {
+        self.classes
+            .get(binary_name)
+            .is_some_and(|entry| self.is_repackaged_container(entry.container))
+    }
+
+    pub fn is_repackaged_container(&self, idx: u32) -> bool {
+        self.containers
+            .get(idx as usize)
+            .is_some_and(|c| c.is_repackaged())
+    }
+
     /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后。
     pub fn containers_of(&self, binary_name: &str) -> impl Iterator<Item = u32> + '_ {
         self.classes
