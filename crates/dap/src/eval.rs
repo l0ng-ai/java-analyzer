@@ -698,6 +698,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn java_utf16_literal_units_and_surrogate_pairs() {
+        assert_eq!(lit(r"'\uD800'"), Lit::Value(Value::Char(0xd800)));
+        assert_eq!(lit(r"'\uDC00'"), Lit::Value(Value::Char(0xdc00)));
+        assert_eq!(lit(r"'\uuuuD800'"), Lit::Value(Value::Char(0xd800)));
+        assert_eq!(lit(r#""\uD83D\uDE00""#), Lit::Str("😀".to_owned()));
+        assert_eq!(lit(r#""a\uD83D\uDE00b""#), Lit::Str("a😀b".to_owned()));
+        assert_eq!(lit(r#""\141\n\u0041""#), Lit::Str("a\nA".to_owned()));
+    }
+
     fn double_bits(text: &str) -> u64 {
         match lit(text) {
             Lit::Value(Value::Double(d)) => d.to_bits(),
