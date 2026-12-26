@@ -2528,7 +2528,27 @@ fn duplicate_case_labels(
         .filter(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
     {
         let mut seen: Vec<(Key, Option<String>)> = Vec::new();
-        let selector_unknown = selector_type_unknown(result, &block);
+        let selector = block
+            .parent()
+            .and_then(|switch| switch.children().find_map(ast::Expr::cast));
+        let selector_ty = selector
+            .as_ref()
+            .and_then(|selector| result.type_of(selector.syntax().text_range()));
+        let selector_unknown = selector_ty.is_some_and(Ty::is_unknown);
+        // A char and an int with the same value can denote the same case
+        // after assignment conversion. Keep their raw constant identities for
+        // other selectors, especially Integer, which does not accept char.
+        let integral_range = selector_ty
+            .and_then(|ty| match ty.unboxed(db)? {
+                PrimitiveType::Int if matches!(ty, Ty::Primitive(PrimitiveType::Int)) => {
+                    Some(i32::MIN..=i32::MAX)
+                }
+                PrimitiveType::Byte => Some(i32::from(i8::MIN)..=i32::from(i8::MAX)),
+                PrimitiveType::Short => Some(i32::from(i16::MIN)..=i32::from(i16::MAX)),
+                PrimitiveType::Char => Some(0..=i32::from(u16::MAX)),
+                _ => None,
+            })
+            .filter(|_| !selector_is_untrusted(db, &selector, selector_ty, &block));
         for label in block
             .children()
             .filter_map(ast::SwitchCase::cast)
@@ -2552,7 +2572,19 @@ fn duplicate_case_labels(
                 let name = (selector_unknown && matches!(expr, ast::Expr::NameExpr(_)))
                     .then(|| expr.syntax().text().to_string());
                 match hir::expr_constant(db, result, expr.syntax()) {
-                    Some(value) => keys.push(Key::Constant(value)),
+                    Some(value) => {
+                        let value = match value {
+                            hir::Constant::Char(value)
+                                if integral_range
+                                    .as_ref()
+                                    .is_some_and(|range| range.contains(&i32::from(value))) =>
+                            {
+                                hir::Constant::Int(i32::from(value))
+                            }
+                            value => value,
+                        };
+                        keys.push(Key::Constant(value));
+                    }
                     None => {
                         if matches!(expr, ast::Expr::Literal(_) | ast::Expr::NameExpr(_)) {
                             keys.push(Key::Text(expr.syntax().text().to_string()));
