@@ -283,35 +283,17 @@ fn final_assignments(
                 )
             }
         };
-        if !is_final {
-            continue;
-        }
         // 已经有初值（或进入体时已经赋值）的 final：任何赋值都非法
-        if initial {
-            for &range in targets {
-                out.push(error(
-                    range,
-                    DiagnosticCode::AssignToFinal,
-                    base_db::tr!(
-                        "不能给 final 变量 `{}` 赋值",
-                        "Cannot assign a value to final variable `{}`",
-                        local.name
-                    ),
-                ));
-            }
+        if !is_final || !initial {
             continue;
         }
-        // 没有初值的 final：只有可能重复赋值时才报
-        let mut analysis = MaybeAssigned::new(targets);
-        analysis.reset_at(local.decl_range, initial);
-        analysis.run(body, initial);
-        for &range in analysis.reports() {
+        for &range in targets {
             out.push(error(
                 range,
                 DiagnosticCode::AssignToFinal,
                 base_db::tr!(
-                    "变量 `{}` 可能已经被赋值",
-                    "Variable `{}` might already have been assigned",
+                    "不能给 final 变量 `{}` 赋值",
+                    "Cannot assign a value to final variable `{}`",
                     local.name
                 ),
             ));
@@ -11180,6 +11162,22 @@ fn canonical_constructor_shape(
     }
 }
 
+/// 写了形参列表的规范构造器，声明也没有问题。
+pub(crate) fn is_valid_canonical_constructor(view: &View<'_>, ctor: &ast::ConstructorDecl) -> bool {
+    let Some(record) = ctor
+        .syntax()
+        .parent()
+        .and_then(|body| body.parent())
+        .and_then(ast::RecordDecl::cast)
+    else {
+        return false;
+    };
+    let (db, sema, file) = (view.db, &view.sema, view.file);
+    let components = record_components(sema, file, &record);
+    canonical_constructor_shape(db, sema, file, &components, ctor) == CanonicalShape::Canonical
+        && canonical_declaration_problem(db, sema, file, &record, &components, ctor).is_none()
+}
+
 /// 规范构造器的声明部分不合法的地方：`throws` 子句、类型参数、和组件不同的形参名、
 /// 比记录本身更弱的访问权限（JLS 8.10.4.1）。返回第一个原因。
 fn canonical_declaration_problem(
@@ -11548,8 +11546,13 @@ fn record_declaration_checks(
 pub(crate) fn record_constructor_initialization(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, sema, file) = (view.db, &view.sema, view.file);
     for record in view.root.descendants().filter_map(ast::RecordDecl::cast) {
+        // 局部记录由 [`crate::assignment`] 随所在的体一起检查
+        let decl = ast::TypeDecl::RecordDecl(record.clone());
+        if sema.class_of_decl(file, &decl).is_none() {
+            continue;
+        }
         let components = record_components(sema, file, &record);
-        let Some(body) = ast::TypeDecl::RecordDecl(record.clone()).body() else {
+        let Some(body) = decl.body() else {
             continue;
         };
         for ctor in body.members().filter_map(|member| match member {
@@ -11581,7 +11584,6 @@ pub(crate) fn record_constructor_initialization(view: &View<'_>, out: &mut Vec<D
                     view,
                     assigned: false,
                     reportable: None,
-                    check_local_captures: false,
                     bad_reads: Vec::new(),
                     returns: Vec::new(),
                     labeled_breaks: Vec::new(),
@@ -11701,6 +11703,9 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let body = file_body.id;
         let node = file_body.node.clone();
         let result = file_body.result(view);
+        crate::timing::timed("assignment::check_body", || {
+            crate::assignment::check_body(view, file_body, out)
+        });
         let features = BodyFeatures::of(&node);
         if features.writes {
             final_assignments(db, sema, file, &node, &result, out);

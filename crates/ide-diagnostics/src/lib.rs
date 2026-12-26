@@ -27,6 +27,7 @@ pub use suppress::suppression_key;
 mod annotation_targets;
 mod annotation_use;
 mod arrays;
+mod assignment;
 mod blank_final;
 mod boxing;
 mod bug_patterns;

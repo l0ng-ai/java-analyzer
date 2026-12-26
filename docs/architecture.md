@@ -122,9 +122,11 @@ lookup uses the available signature and source location information to locate a 
 
 `ide-diagnostics/src/flow.rs` applies Java's normal-completion rules to reachability and
 missing returns in syntactically valid files. It handles labeled jumps and common
-`switch` shapes and keeps uncertain paths conservative. Definite assignment follows
-structured control flow, combines the states from branches, and accounts for assignments
-in `try`, `catch` and `finally`. Separate checks cover blank final fields and dead stores.
+`switch` shapes and keeps uncertain paths conservative. Separate checks cover blank final
+fields and dead stores. `ide-diagnostics/src/assignment.rs` checks definite assignment in
+bodies: one pass follows structured control flow, tracks which variables are definitely
+assigned and definitely unassigned, and combines the states from branches, `try`, `catch`
+and `finally`.
 
 `ide-diagnostics/src/exceptions.rs` checks calls and constructors, thrown expressions,
 precise rethrows and implicit resource `close()` calls. It uses enclosing `catch` clauses,

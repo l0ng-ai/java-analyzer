@@ -608,19 +608,36 @@ impl<'a> Eval<'a> {
                     .ok_or(Unknown)
             }
             SyntaxKind::BINARY_EXPR => {
-                let op = ast::BinaryExpr::cast(node.clone()).and_then(|b| b.op_kind());
-                let values = self.operands(node)?;
-                let (Some(op), Ok([lhs, rhs])) = (op, <[Constant; 2]>::try_from(values)) else {
-                    return Err(Unknown);
-                };
-                // 整数除以 0 不能正常结束，不是常量表达式
-                if matches!(op, SyntaxKind::SLASH | SyntaxKind::PERCENT)
-                    && lhs.as_i64().is_some()
-                    && rhs.as_i64() == Some(0)
-                {
-                    return Err(Never);
+                // 左结合的长链用循环走：几千项的条件用递归会爆栈
+                let mut rest = Vec::new();
+                let mut first = Some(node.clone());
+                while let Some(binary) = first.clone().and_then(ast::BinaryExpr::cast) {
+                    let mut operands = Self::children(binary.syntax()).into_iter();
+                    first = operands.next();
+                    rest.push((binary.op_kind(), operands.next()));
                 }
-                binary(op, lhs, rhs).ok_or(Unknown)
+                let operand =
+                    |node: Option<SyntaxNode>| node.map_or(Err(Unknown), |n| self.expr(&n));
+                let mut value = operand(first);
+                for (op, rhs) in rest.into_iter().rev() {
+                    if matches!(value, Err(Never)) {
+                        break;
+                    }
+                    value = match (value, operand(rhs)) {
+                        (_, Err(Never)) => Err(Never),
+                        // 整数除以 0 不能正常结束，不是常量表达式
+                        (Ok(lhs), Ok(rhs))
+                            if matches!(op, Some(SyntaxKind::SLASH | SyntaxKind::PERCENT))
+                                && lhs.as_i64().is_some()
+                                && rhs.as_i64() == Some(0) =>
+                        {
+                            Err(Never)
+                        }
+                        (Ok(lhs), Ok(rhs)) => op.and_then(|op| binary(op, lhs, rhs)).ok_or(Unknown),
+                        _ => Err(Unknown),
+                    };
+                }
+                value
             }
             SyntaxKind::CONDITIONAL_EXPR => {
                 let Ok([cond, then, otherwise]) = <[Constant; 3]>::try_from(self.operands(node)?)

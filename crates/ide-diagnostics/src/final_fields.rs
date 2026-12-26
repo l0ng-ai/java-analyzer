@@ -443,7 +443,6 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 view,
                 assigned: false,
                 reportable: Some(&uses.reads),
-                check_local_captures: false,
                 bad_reads: Vec::new(),
                 returns: Vec::new(),
                 labeled_breaks: Vec::new(),
