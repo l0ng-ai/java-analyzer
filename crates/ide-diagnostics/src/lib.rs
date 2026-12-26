@@ -3192,6 +3192,80 @@ class Other {
         assert_eq!(reported, ["L", "M"], "{diags:?}");
     }
 
+    #[test]
+    fn static_local_members_cannot_capture_enclosing_variables() {
+        let diags = without_unused(check(
+            r#"
+interface IntFn { int read(); }
+class Capture {
+    int outer;
+    void run(int param) {
+        int local = 7;
+        final int constant = 3;
+        class A {
+            int instance() { return param + local + outer; }
+            static int badParam() { return param; }
+            static int badLocal() { return local; }
+            static int badConstant() { return constant; }
+            static int badLambda() { IntFn f = () -> local; return f.read(); }
+            static int badField = param;
+            static int goodParam(int arg) { return arg; }
+            static int goodLocal() { int n = 3; return n+n; }
+            static int goodLambda(int arg) { IntFn f = () -> arg; return f.read(); }
+            static int goodNested(int arg) { class B { int read() { return arg; } } return new B().read(); }
+            static int badNested() { class B { int read() { return local; } } return new B().read(); }
+            static class Nested {
+                int bad() { return local; }
+                int good(int n) { return n; }
+            }
+            static int shadow(int local) { return local; }
+        }
+        Object anon = new Object() {
+            static int bad() { return param; }
+            int good() { return local; }
+        };
+    }
+    static int goodOuterStatic(int arg) { class Local { int read() { return arg; } } return new Local().read(); }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            errors,
+            ["param", "local", "constant", "local", "param", "local", "local", "param"],
+            "{diags:?}"
+        );
+        assert_eq!(diags.len(), errors.len(), "{diags:?}");
+    }
+
+    #[test]
+    fn static_capture_does_not_confuse_compact_constructor_parameters() {
+        let diags = without_unused(check(
+            r#"
+record Compact(int value) {
+    Compact {
+        if (value < 0) throw new RuntimeException();
+        class Nested {
+            static int bad() { return value; }
+            int ok() { return value; }
+        }
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(errors, ["value"], "{diags:?}");
+        assert_eq!(diags.len(), errors.len(), "{diags:?}");
+    }
+
     /// 静态上下文里的 `Outer.this` 还是走原有的 `static-context` 诊断（javac：non-static
     /// variable this cannot be referenced from a static context），不再叠加"不是外层类"。
     #[test]
