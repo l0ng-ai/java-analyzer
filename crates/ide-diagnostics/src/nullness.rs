@@ -19,7 +19,7 @@
 
 use std::{cell::RefCell, sync::Arc};
 
-use base_db::{Db, FileKind, ModuleId};
+use base_db::{Db, FileId, FileKind, ModuleId, SourceFile};
 use hir::{
     class_data, BinaryAnnotation, BodyId, ClassData, ClassId, FieldId, GenericOwner,
     InferenceResult, LocalId, LocalKind, MethodId, MethodSig, Modifiers, NullAnnotation,
@@ -283,15 +283,20 @@ struct ScopeDefaults {
     modules: FxHashMap<Option<ModuleId>, Defaults>,
 }
 
+/// 工作区的 `package-info.java` 和 `module-info.java`。单独成一个查询：它要看遍全部文件名，
+/// 不能跟着 [`scope_defaults`] 降为低耐久度，否则每次编辑后都要逐个核对。
+#[salsa::tracked(returns(ref))]
+fn scope_files(db: &dyn Db) -> Vec<(FileId, SourceFile)> {
+    let mut files = base_db::workspace(db).files(db).workspace_files();
+    files.retain(|(_, file)| matches!(&**file.name(db), "package-info" | "module-info"));
+    files
+}
+
 #[salsa::tracked]
 fn scope_defaults(db: &dyn Db) -> Arc<ScopeDefaults> {
+    base_db::rely_on_edited_sources(db);
     let mut res = ScopeDefaults::default();
-    let workspace = base_db::workspace(db);
-    for (file_id, file) in workspace.files(db).workspace_files() {
-        let name = file.name(db);
-        if name != "package-info" && name != "module-info" {
-            continue;
-        }
+    for &(file_id, file) in scope_files(db) {
         let cu = base_db::parse(db, file).tree();
         if let Some(package) = cu.package() {
             let defaults = Defaults::of_modifiers(package.modifier_list());
@@ -840,13 +845,13 @@ impl<'a> Ctx<'a> {
 /// 类的祖先里有没有写了空值注解（返回值或形参）的方法。绝大多数类没有，据此跳过逐个
 /// 找被覆写方法的工作。
 fn has_annotated_supers(db: &dyn Db, class: ClassId) -> bool {
-    has_annotated_supers_tracked(db, base_db::workspace(db), class)
+    has_annotated_supers_tracked(db, hir::ClassKey::new(db, class))
 }
 
 // 跨文件共用：每个文件都要查一遍用到的类，逐个文件重算祖先太慢
 #[salsa::tracked]
-fn has_annotated_supers_tracked(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) -> bool {
-    hir::all_supers(db, class).iter().copied().any(|sup| {
+fn has_annotated_supers_tracked<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>) -> bool {
+    hir::all_supers(db, key.id(db)).iter().copied().any(|sup| {
         class_data(db, sup).is_some_and(|data| {
             data.methods.iter().any(|m| {
                 m.flags.null_annotation() != NullAnnotation::Unknown

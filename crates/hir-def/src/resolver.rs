@@ -21,7 +21,7 @@ use crate::{
         lookup_class, nested_class, sibling_class,
     },
     platform::Platform,
-    signatures::{class_header, file_scope, method_type_param},
+    signatures::{class_header, file_scope, method_type_param, ClassHeader},
     visibility::{borrowed_class, borrows_sources, lookup_class_from, sees_class},
 };
 
@@ -67,13 +67,21 @@ impl TypeScope {
     }
 
     pub fn class_header(db: &dyn Db, class: ClassId) -> TypeScope {
+        match class_header(db, class) {
+            Some(header) => TypeScope::header_of(db, class, &header),
+            None => TypeScope {
+                in_class_header: true,
+                ..TypeScope::class(db, class)
+            },
+        }
+    }
+
+    /// 同 [`Self::class_header`]，已经取到类的头部时用。
+    pub(crate) fn header_of(db: &dyn Db, class: ClassId, header: &ClassHeader) -> TypeScope {
         // 局部类的头部只能看到在它之前声明的局部类（以及它自己）：拿类声明自己的下标当界限，
         // `class A extends B { } class B { }` 里的 B 就不可见（javac: cannot find symbol）。
-        let decl_limit = class_header(db, class)
-            .and_then(|data| data.decl)
-            .map(|decl| decl + 1);
         TypeScope {
-            decl_limit,
+            decl_limit: header.decl.map(|decl| decl + 1),
             in_class_header: true,
             ..TypeScope::class(db, class)
         }
@@ -289,6 +297,16 @@ fn owner_method_type_param(
 
 /// 解析一个简单类型名。
 pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option<TypeNs> {
+    resolve_simple_type_with(db, scope, None, name)
+}
+
+/// `own`：已经取到的 `scope.class` 的头部，不必再查。
+fn resolve_simple_type_with(
+    db: &dyn Db,
+    scope: &TypeScope,
+    mut own: Option<&ClassHeader>,
+    name: &str,
+) -> Option<TypeNs> {
     if let Some(method) = scope.method {
         if let Some(idx) = method_type_param(db, method, name) {
             return Some(TypeNs::TypeParam(TypeParamId {
@@ -308,7 +326,7 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
 
     let mut current = scope.class;
     while let Some(class) = current {
-        let Some(data) = class_header(db, class) else {
+        let Some(data) = own.take().cloned().or_else(|| class_header(db, class)) else {
             break;
         };
         if let Some(idx) = data.type_params.iter().position(|p| p.name == name) {
@@ -667,8 +685,17 @@ pub fn resolve_type_path<S: AsRef<str>>(
     scope: &TypeScope,
     segments: &[S],
 ) -> Option<TypeNs> {
+    resolve_type_path_with(db, scope, None, segments)
+}
+
+fn resolve_type_path_with<S: AsRef<str>>(
+    db: &dyn Db,
+    scope: &TypeScope,
+    own: Option<&ClassHeader>,
+    segments: &[S],
+) -> Option<TypeNs> {
     let (first, rest) = segments.split_first()?;
-    if let Some(found) = resolve_simple_type(db, scope, first.as_ref()) {
+    if let Some(found) = resolve_simple_type_with(db, scope, own, first.as_ref()) {
         return match found {
             TypeNs::Class(mut class) => {
                 for nested in rest {
@@ -705,10 +732,21 @@ pub fn lookup_class_in_scope(db: &dyn Db, scope: &TypeScope, binary_name: &str) 
 
 /// 把签名里的类型引用解析到它的（擦除后的）类。类型变量、基本类型、数组返回 `None`。
 pub fn resolve_type_ref_to_class(db: &dyn Db, scope: &TypeScope, ty: &TypeRef) -> Option<ClassId> {
+    resolve_type_ref_with(db, scope, None, ty)
+}
+
+/// 同 [`resolve_type_ref_to_class`]，已经取到 `scope.class` 的头部时用：子类型索引每次编辑后
+/// 都要核对每个类的父类型，少一次查询就少核对一轮。
+pub(crate) fn resolve_type_ref_with(
+    db: &dyn Db,
+    scope: &TypeScope,
+    own: Option<&ClassHeader>,
+    ty: &TypeRef,
+) -> Option<ClassId> {
     match ty {
         TypeRef::Path(segments) => {
             let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
-            match resolve_type_path(db, scope, &names)? {
+            match resolve_type_path_with(db, scope, own, &names)? {
                 TypeNs::Class(class) => Some(class),
                 TypeNs::TypeParam(_) => None,
             }

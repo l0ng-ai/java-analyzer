@@ -14,10 +14,11 @@ pub mod spring;
 pub mod spring_metadata;
 pub mod symbol_index;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base_db::{Interner, ParseCache};
 use hir::{class_data, ClassKind, Definition, LocalKind, Modifiers};
+use rustc_hash::FxHashSet;
 use syntax::TextRange;
 
 pub use base_db::{self, Db, FileId, LineCol, LineIndex, SourceFile};
@@ -32,6 +33,7 @@ pub use base_db::{self, Db, FileId, LineCol, LineIndex, SourceFile};
 pub struct RootDatabase {
     storage: salsa::Storage<Self>,
     interner: Arc<Interner>,
+    keyed_files: Arc<Mutex<FxHashSet<SourceFile>>>,
     parse_cache: Arc<ParseCache>,
 }
 
@@ -40,6 +42,7 @@ impl Default for RootDatabase {
         RootDatabase {
             storage: salsa::Storage::new(Some(Box::new(on_salsa_event))),
             interner: Arc::default(),
+            keyed_files: Arc::default(),
             parse_cache: Arc::default(),
         }
     }
@@ -52,6 +55,10 @@ impl salsa::Database for RootDatabase {}
 impl Db for RootDatabase {
     fn interner(&self) -> &Interner {
         &self.interner
+    }
+
+    fn keyed_files(&self) -> &Mutex<FxHashSet<SourceFile>> {
+        &self.keyed_files
     }
 
     fn parse_cache(&self) -> &ParseCache {
@@ -113,8 +120,15 @@ pub fn record_query_events<T>(
     db: &RootDatabase,
     f: impl FnOnce() -> T,
 ) -> (T, QueryExecutions, QueryExecutions) {
+    record_query_events_in(|| (f(), db))
+}
+
+/// 同 [`record_query_events`]，`f` 要修改数据库时用：做完之后才交出数据库。
+pub fn record_query_events_in<'db, T>(
+    f: impl FnOnce() -> (T, &'db RootDatabase),
+) -> (T, QueryExecutions, QueryExecutions) {
     let previous = EXECUTIONS.with(|log| log.borrow_mut().replace(Default::default()));
-    let res = f();
+    let (res, db) = f();
     let counts = EXECUTIONS
         .with(|log| std::mem::replace(&mut *log.borrow_mut(), previous))
         .unwrap_or_default();

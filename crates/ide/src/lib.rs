@@ -293,7 +293,8 @@ impl AnalysisHost {
     ///
     /// 代价是文件的耐久度下降时（第一次被编辑，或者被打开，见 [`Change::opened`]），由它派生的
     /// 缓存即使结果没变也不能沿用（salsa 只在新结果的耐久度不低于旧结果时才判定"没变"）：
-    /// 这个文件、以及经由工作区索引依赖它的其它已打开文件，全部方法体都要重新推断一遍。
+    /// 要在那时重算。别的文件的方法体用到的汇总（类索引等）从一开始就是低耐久度
+    /// （见 [`base_db::rely_on_edited_sources`]），不跟着重算。
     /// 工作区不大时逐个核对很便宜（每个文件约三个缓存），源码一开始就用低耐久度，第一次按键
     /// 也不会卡。
     ///
@@ -326,10 +327,13 @@ impl AnalysisHost {
             salsa::Durability::LOW
         };
 
+        // 离开了工作区的文件
+        let mut left = Vec::new();
         for (file_id, file_change) in change.files {
             match file_change {
                 None => {
-                    if files.get(file_id).is_some() {
+                    if let Some(entry) = files.get(file_id) {
+                        left.push(entry.source);
                         Arc::make_mut(&mut files).remove(file_id);
                     }
                     self.low_durability_files.remove(&file_id);
@@ -365,6 +369,9 @@ impl AnalysisHost {
                                 .to(dir);
                         }
                         if entry.kind != kind {
+                            if !matches!(kind, FileKind::Workspace { .. }) {
+                                left.push(entry.source);
+                            }
                             Arc::make_mut(&mut files).insert(
                                 file_id,
                                 FileEntry {
@@ -414,6 +421,9 @@ impl AnalysisHost {
         for (file_id, kind) in change.kinds {
             if let Some(entry) = files.get(file_id) {
                 if entry.kind != kind {
+                    if !matches!(kind, FileKind::Workspace { .. }) {
+                        left.push(entry.source);
+                    }
                     Arc::make_mut(&mut files).insert(
                         file_id,
                         FileEntry {
@@ -429,6 +439,9 @@ impl AnalysisHost {
             ws.set_files(&mut self.db)
                 .with_durability(salsa::Durability::MEDIUM)
                 .to(files);
+        }
+        for file in left {
+            hir::release_class_keys(&self.db, file);
         }
         if let Some(project) = change.project {
             ws.set_project(&mut self.db)

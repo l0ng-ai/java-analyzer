@@ -2065,7 +2065,7 @@ fn unused_parameters(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             || !method_data.has_body
             || method_data.params.is_empty()
             || SERIALIZATION.contains(&&*method_data.name)
-            || view.file_contains(&format!("::{}", method_data.name))
+            || view.may_reference_method(&method_data.name)
         {
             continue;
         }
@@ -2677,7 +2677,6 @@ const MIN_CACHED_BODY_LEN: u32 = if cfg!(test) { 1 } else { 512 };
 /// 各个体的检查结果（较大的体按体缓存）加上其余部分的检查结果。
 fn body_groups(view: &View<'_>, syntax_ok: bool, groups: &mut Groups) {
     let db = view.db;
-    let ws = workspace(db);
     // 没有语法错误时一个体的全部检查放在一个查询里：两部分用到的签名级查询大都相同，
     // 合在一起记的依赖少得多
     let query: BodyQuery = if syntax_ok { body_full } else { body_basic };
@@ -2690,7 +2689,11 @@ fn body_groups(view: &View<'_>, syntax_ok: bool, groups: &mut Groups) {
                 continue;
             }
             db.unwind_if_revision_cancelled();
-            match query(db, ws, body, base_db::lang()) {
+            let checks = match hir::body_key(db, body) {
+                Some(key) => query(db, body_in_lang(db, key, base_db::lang())),
+                None => BodyChecks::Escaped,
+            };
+            match checks {
                 BodyChecks::Empty => cached.push((body, node)),
                 BodyChecks::Found(found) => {
                     groups.extend_shifted(&found, hir::body_member(&node).text_range().start());
@@ -2708,7 +2711,31 @@ fn body_groups(view: &View<'_>, syntax_ok: bool, groups: &mut Groups) {
     }
 }
 
-type BodyQuery = fn(&dyn Db, base_db::Workspace, BodyId, base_db::Lang) -> BodyChecks;
+type BodyQuery = for<'db> fn(&'db dyn Db, BodyInLang<'db>) -> BodyChecks;
+
+/// 一个体、一种文案语言：[`body_basic`] 和 [`body_full`] 的键，跟着体的声明走（见 [`hir::ClassKey`]）。
+#[salsa::tracked]
+struct BodyInLang<'db> {
+    body: BodyId,
+    lang: base_db::Lang,
+}
+
+#[salsa::tracked]
+fn body_in_langs<'db>(db: &'db dyn Db, key: hir::BodyKey<'db>) -> [BodyInLang<'db>; 2] {
+    [base_db::Lang::Zh, base_db::Lang::En].map(|lang| BodyInLang::new(db, key.id(db), lang))
+}
+
+fn body_in_lang<'db>(
+    db: &'db dyn Db,
+    key: hir::BodyKey<'db>,
+    lang: base_db::Lang,
+) -> BodyInLang<'db> {
+    let [zh, en] = body_in_langs(db, key);
+    match lang {
+        base_db::Lang::Zh => zh,
+        base_db::Lang::En => en,
+    }
+}
 
 /// 一个体单独检查的结果。大多数体没有诊断，不占额外的内存。
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2731,24 +2758,16 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
 /// 都不会让它重新执行。
 #[salsa::tracked]
-fn body_basic(
-    db: &dyn Db,
-    _ws: base_db::Workspace,
-    body: BodyId,
-    lang: base_db::Lang,
-) -> BodyChecks {
-    with_lang(lang, || in_body_tree(db, body, basic_groups))
+fn body_basic<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
+    with_lang(key.lang(db), || {
+        in_body_tree(db, key.body(db), basic_groups)
+    })
 }
 
 /// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
 #[salsa::tracked]
-fn body_full(
-    db: &dyn Db,
-    _ws: base_db::Workspace,
-    body: BodyId,
-    lang: base_db::Lang,
-) -> BodyChecks {
-    with_lang(lang, || in_body_tree(db, body, full_groups))
+fn body_full<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
+    with_lang(key.lang(db), || in_body_tree(db, key.body(db), full_groups))
 }
 
 fn in_body_tree(db: &dyn Db, body: BodyId, check: fn(&View<'_>, &mut Groups)) -> BodyChecks {

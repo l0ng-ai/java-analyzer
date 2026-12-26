@@ -196,7 +196,7 @@ fn has_explicit_type_args(new: &ast::NewExpr) -> bool {
 }
 
 /// 一段可以独立推断的代码。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, salsa::Update)]
 pub enum BodyId {
     Method(MethodId),
     /// 字段初始化式，或枚举常量的实参与类体
@@ -598,6 +598,66 @@ impl InferenceResult {
     }
 }
 
+/// 按体缓存的查询的键，跟着声明走（见 [`hir_def::ClassKey`]）。
+#[salsa::tracked]
+pub struct BodyKey<'db> {
+    pub id: BodyId,
+}
+
+/// 没有对应的声明时（Lombok 生成的方法、已经删掉的方法等）为 `None`。
+pub fn body_key<'db>(db: &'db dyn Db, body: BodyId) -> Option<BodyKey<'db>> {
+    let class = hir_def::ClassKey::new(db, body.class());
+    match body {
+        BodyId::Initializer { idx, .. } => class_initializers(db, class).get(idx as usize).copied(),
+        _ => class_bodies(db, class).get(&body).copied(),
+    }
+}
+
+/// 类的方法和字段初值。
+#[salsa::tracked(returns(ref))]
+fn class_bodies<'db>(
+    db: &'db dyn Db,
+    key: hir_def::ClassKey<'db>,
+) -> FxHashMap<BodyId, BodyKey<'db>> {
+    let class = key.id(db);
+    let Some(data) = class_data(db, class) else {
+        return FxHashMap::default();
+    };
+    let methods = (0u32..)
+        .zip(&data.methods)
+        .filter(|(_, m)| m.decl.is_some());
+    let fields = (0u32..).zip(&data.fields).filter(|(_, f)| f.decl.is_some());
+    methods
+        .map(|(idx, _)| BodyId::Method(MethodId { class, idx }))
+        .chain(fields.map(|(idx, _)| BodyId::Field(FieldId { class, idx })))
+        .map(|id| (id, BodyKey::new(db, id)))
+        .collect()
+}
+
+/// 类的初始化块。和 [`class_bodies`] 分开：增减初始化块不影响方法和字段。
+#[salsa::tracked(returns(ref))]
+fn class_initializers<'db>(db: &'db dyn Db, key: hir_def::ClassKey<'db>) -> Vec<BodyKey<'db>> {
+    let class = key.id(db);
+    let count = class_decl_file(db, class)
+        .zip(class_data(db, class))
+        .and_then(|(file, data)| {
+            let root = base_db::parse(db, file).syntax_node();
+            let node = source_map(db, file).to_node(data.decl?, &root)?;
+            Some(initializer_blocks(node)?.count())
+        });
+    (0..count.unwrap_or(0) as u32)
+        .map(|idx| BodyKey::new(db, BodyId::Initializer { class, idx }))
+        .collect()
+}
+
+fn initializer_blocks(class: SyntaxNode) -> Option<impl Iterator<Item = ast::InitializerBlock>> {
+    let members = ast::TypeDecl::cast(class)?.body()?.members();
+    Some(members.filter_map(|m| match m {
+        ast::Member::InitializerBlock(it) => Some(it),
+        _ => None,
+    }))
+}
+
 /// 体对应的语法节点（方法 / 构造器声明、变量声明符、枚举常量或初始化块）。
 pub fn body_syntax(db: &dyn Db, body: BodyId) -> Option<(SourceFile, SyntaxNode)> {
     let class = body.class();
@@ -611,13 +671,7 @@ pub fn body_syntax(db: &dyn Db, body: BodyId) -> Option<(SourceFile, SyntaxNode)
         BodyId::Field(f) => map.to_node(data.fields.get(f.idx as usize)?.decl?, &root)?,
         BodyId::Initializer { idx, .. } => {
             let class_node = map.to_node(data.decl?, &root)?;
-            let decl = ast::TypeDecl::cast(class_node)?;
-            decl.body()?
-                .members()
-                .filter_map(|m| match m {
-                    ast::Member::InitializerBlock(it) => Some(it),
-                    _ => None,
-                })
+            initializer_blocks(class_node)?
                 .nth(idx as usize)?
                 .syntax()
                 .clone()
@@ -703,8 +757,8 @@ impl BodySource {
 }
 
 #[salsa::tracked]
-fn body_source(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> Option<Arc<BodySource>> {
-    let (file, node) = body_syntax(db, body)?;
+fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodySource>> {
+    let (file, node) = body_syntax(db, key.id(db))?;
     let anchor = body_anchor(&node);
     let offset = anchor.text_range().start();
     let decls = source_map(db, file)
@@ -721,32 +775,29 @@ fn body_source(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> Option<Arc
 
 /// 体的推断结果。
 pub fn infer(db: &dyn Db, body: BodyId) -> Arc<InferenceResult> {
-    infer_located(db, base_db::workspace(db), body)
+    match body_key(db, body) {
+        Some(key) => infer_located(db, key),
+        None => Arc::new(InferenceResult::new(Arc::default(), TextSize::default())),
+    }
 }
 
 /// 把按相对位置存放的推断结果放到体在文件里的当前位置上。文件每次编辑后都会重新执行，
 /// 但只是换算位置，不重新推断。
 #[salsa::tracked]
-fn infer_located(db: &dyn Db, ws: base_db::Workspace, body: BodyId) -> Arc<InferenceResult> {
-    let data = infer_tracked(db, ws, body);
-    let offset = body_syntax(db, body)
+fn infer_located<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<InferenceResult> {
+    let data = infer_tracked(db, key);
+    let offset = body_syntax(db, key.id(db))
         .map(|(_, node)| body_anchor(&node).text_range().start())
         .unwrap_or_default();
     Arc::new(InferenceResult::new(data, offset))
 }
 
-// salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
-// 多参数的追踪函数会自动把参数驻留。
-//
 // 只依赖体自己的语法（[`body_source`]）和签名级的查询：别的体、别的文件里的编辑，
 // 以及让这个体挪动位置的编辑，都不会让它重新执行。
 #[salsa::tracked]
-pub(crate) fn infer_tracked(
-    db: &dyn Db,
-    ws: base_db::Workspace,
-    body: BodyId,
-) -> Arc<BodyInference> {
-    let Some(source) = body_source(db, ws, body) else {
+pub(crate) fn infer_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<BodyInference> {
+    let body = key.id(db);
+    let Some(source) = body_source(db, key) else {
         return Arc::default();
     };
     let root = source.root();

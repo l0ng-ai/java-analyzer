@@ -19,12 +19,13 @@ use crate::lombok_constructors::Known;
 use crate::{
     binary::lower_class_file,
     data::{ClassData, ClassId, CopyOrigin, DeclIdx, ItemTree, Name, COPY_SEPARATOR},
+    keys::{file_class_keys, ClassKey, ClassRef},
     library_decls::{
         library_only_class, library_source_index, merge_library_source, open_library_source,
     },
     lower::{lower_file_with, SourceMap},
     platform::Platform,
-    resolver::{resolve_type_ref_to_class, TypeScope},
+    resolver::{resolve_type_ref_to_class, resolve_type_ref_with, TypeScope},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -147,6 +148,7 @@ pub fn decl_header(db: &dyn Db, file: SourceFile, decl: DeclIdx) -> Option<synta
 
 #[salsa::tracked]
 fn decl_header_tracked(db: &dyn Db, file: SourceFile, decl: DeclIdx) -> Option<syntax::GreenNode> {
+    base_db::rely_on_edited_sources(db);
     let root = base_db::parse(db, file).syntax_node();
     let node = source_map(db, file).to_node(decl, &root)?;
     Some(syntax::algo::green_without_children(
@@ -392,6 +394,7 @@ pub fn source_class_index(db: &dyn Db, platform: Platform) -> Arc<SourceClassInd
 /// 省掉驻留（见 [`lombok_config_files`] 上面的说明）。
 #[salsa::tracked(returns(ref))]
 fn source_class_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Vec<Arc<SourceClassIndex>> {
+    base_db::rely_on_edited_sources(db);
     let mut indexes: Vec<SourceClassIndex> = Vec::new();
     indexes.resize_with(Platform::all(db).len(), Default::default);
     let chunks = workspace_class_names(db);
@@ -728,17 +731,30 @@ fn jdk_container(db: &dyn Db, platform: u32, binary_name: &str) -> Option<u32> {
     containers.find(|container| class_paths.is_jdk_container(*container))
 }
 
+/// 类在工作区源码里的声明：`(文件, ItemTree::classes 的下标)`。
+pub(crate) fn source_declaration(db: &dyn Db, id: ClassId) -> Option<(SourceFile, u32)> {
+    let index = source_class_index(db, id.platform(db)?);
+    let name = id.binary_name(db);
+    if !id.is_copy() {
+        return index.get(&name);
+    }
+    let CopyOrigin::Source(file_id) = id.copy_origin(db)? else {
+        return None;
+    };
+    let mut copies = index.shadowed.get(&name)?.iter();
+    copies
+        .find(|(file, _)| file.file_id(db).0 == file_id)
+        .copied()
+}
+
 pub fn class_origin(db: &dyn Db, id: ClassId) -> Option<ClassOrigin> {
     let platform = id.platform(db)?;
     if id.is_copy() {
         let name = id.binary_name(db);
         return match id.copy_origin(db)? {
-            CopyOrigin::Source(file_id) => source_class_index(db, platform)
-                .shadowed
-                .get(&name)?
-                .iter()
-                .find(|(file, _)| file.file_id(db).0 == file_id)
-                .map(|&(file, idx)| ClassOrigin::Source { file, idx }),
+            CopyOrigin::Source(_) => {
+                source_declaration(db, id).map(|(file, idx)| ClassOrigin::Source { file, idx })
+            }
             CopyOrigin::Container(container) => workspace(db)
                 .class_paths(db)
                 .containers_of(platform.index(), &name)
@@ -746,10 +762,10 @@ pub fn class_origin(db: &dyn Db, id: ClassId) -> Option<ClassOrigin> {
                 .then_some(ClassOrigin::Binary { container }),
         };
     }
-    let name = id.binary_name(db);
-    if let Some((file, idx)) = source_class_index(db, platform).get(&name) {
+    if let Some((file, idx)) = source_declaration(db, id) {
         return Some(ClassOrigin::Source { file, idx });
     }
+    let name = id.binary_name(db);
     if let Some(container) = workspace(db)
         .class_paths(db)
         .containers_of(platform.index(), &name)
@@ -780,12 +796,16 @@ pub(crate) fn versioned_entries(name: &str) -> impl Iterator<Item = String> + '_
 /// javac 按 `--release` 用那一份（也会用更靠前的 jar 里只有版本目录的那一份），这里只读基础版本。
 /// 源码类和 JDK 的类不算。
 pub fn has_versioned_copy(db: &dyn Db, id: ClassId) -> bool {
-    has_versioned_copy_tracked(db, workspace(db), id)
+    match ClassKey::new(db, id) {
+        ClassKey::Library(class) => has_versioned_copy_tracked(db, class),
+        ClassKey::Source(_) => false,
+    }
 }
 
 // 每次探测要把类路径上每个 jar 的每个版本目录都问一遍，按类缓存
 #[salsa::tracked]
-fn has_versioned_copy_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> bool {
+fn has_versioned_copy_tracked(db: &dyn Db, class: ClassRef) -> bool {
+    let id = class.id(db);
     let Some(ClassOrigin::Binary { container }) = class_origin(db, id) else {
         return false;
     };
@@ -810,13 +830,15 @@ pub fn class_source_file(db: &dyn Db, id: ClassId) -> Option<SourceFile> {
 
 /// 类的签名。源码类取自 `ItemTree`，二进制类按需读取 class 文件。
 pub fn class_data(db: &dyn Db, id: ClassId) -> Option<Arc<ClassData>> {
-    class_data_tracked(db, base_db::workspace(db), id)
+    class_data_tracked(db, ClassKey::new(db, id))
 }
 
-// salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
-// 多参数的追踪函数会自动把参数驻留。
 #[salsa::tracked]
-fn class_data_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Option<Arc<ClassData>> {
+pub(crate) fn class_data_tracked<'db>(
+    db: &'db dyn Db,
+    key: ClassKey<'db>,
+) -> Option<Arc<ClassData>> {
+    let id = key.id(db);
     match class_origin(db, id)? {
         ClassOrigin::Source { file, idx } => {
             let data = item_tree(db, file).classes.get(idx as usize).cloned()?;
@@ -925,28 +947,18 @@ thread_local! {
     static RESOLVING_SUPERS: RefCell<Vec<ClassId>> = const { RefCell::new(Vec::new()) };
 }
 
-fn direct_supers_query(db: &dyn Db, id: ClassId) -> Arc<Vec<ClassId>> {
-    direct_supers_query_tracked(db, base_db::workspace(db), id)
-}
-
-// salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
-// 多参数的追踪函数会自动把参数驻留。
-//
 // `RESOLVING_SUPERS` 只在经过 `direct_supers` 时截断循环；salsa 验证旧结果时会直接重算这个查询，
 // 另一个线程也可能正在算循环里的另一个类，这两种情况由 salsa 的不动点迭代收敛（从空表开始）。
 #[salsa::tracked(cycle_fn = direct_supers_cycle_fn, cycle_initial = direct_supers_cycle_initial)]
-fn direct_supers_query_tracked(
-    db: &dyn Db,
-    _ws: base_db::Workspace,
-    id: ClassId,
-) -> Arc<Vec<ClassId>> {
-    let Some(data) = crate::signatures::class_header(db, id) else {
+fn direct_supers_query_tracked<'db>(db: &'db dyn Db, key: ClassKey<'db>) -> Arc<Vec<ClassId>> {
+    let id = key.id(db);
+    let Some(data) = crate::signatures::class_header_tracked(db, key) else {
         return Arc::default();
     };
-    let scope = TypeScope::class_header(db, id);
+    let scope = TypeScope::header_of(db, id, &data);
     let mut res = Vec::new();
     for ty in data.superclass.iter().chain(data.interfaces.iter()) {
-        if let Some(class) = resolve_type_ref_to_class(db, &scope, ty) {
+        if let Some(class) = resolve_type_ref_with(db, &scope, Some(&data), ty) {
             if class != id && !res.contains(&class) {
                 res.push(class);
             }
@@ -955,26 +967,29 @@ fn direct_supers_query_tracked(
     Arc::new(res)
 }
 
-fn direct_supers_cycle_initial(
-    _db: &dyn Db,
-    _ws: base_db::Workspace,
-    _id: ClassId,
-) -> Arc<Vec<ClassId>> {
+fn direct_supers_cycle_initial<'db>(_db: &'db dyn Db, _key: ClassKey<'db>) -> Arc<Vec<ClassId>> {
     Arc::default()
 }
 
-fn direct_supers_cycle_fn(
-    _db: &dyn Db,
+fn direct_supers_cycle_fn<'db>(
+    _db: &'db dyn Db,
     _value: &Arc<Vec<ClassId>>,
     _count: u32,
-    _ws: base_db::Workspace,
-    _id: ClassId,
+    _key: ClassKey<'db>,
 ) -> salsa::CycleRecoveryAction<Arc<Vec<ClassId>>> {
     salsa::CycleRecoveryAction::Iterate
 }
 
 /// 直接父类型（父类在前，接口在后），已擦除类型实参。
 pub fn direct_supers(db: &dyn Db, id: ClassId) -> Arc<Vec<ClassId>> {
+    direct_supers_by_key(db, id, || ClassKey::new(db, id))
+}
+
+fn direct_supers_by_key<'db>(
+    db: &'db dyn Db,
+    id: ClassId,
+    key: impl FnOnce() -> ClassKey<'db>,
+) -> Arc<Vec<ClassId>> {
     let cyclic = RESOLVING_SUPERS.with(|stack| stack.borrow().contains(&id));
     if cyclic {
         return Arc::default();
@@ -990,7 +1005,7 @@ pub fn direct_supers(db: &dyn Db, id: ClassId) -> Arc<Vec<ClassId>> {
         }
     }
     let _guard = PopOnDrop;
-    direct_supers_query(db, id)
+    direct_supers_query_tracked(db, key())
 }
 
 /// 所有祖先类型（不含自身），广度优先；`java.lang.Object` 总在其中（如果存在）。
@@ -1002,14 +1017,12 @@ pub fn all_supers(db: &dyn Db, id: ClassId) -> Arc<Vec<ClassId>> {
     if RESOLVING_SUPERS.with(|stack| !stack.borrow().is_empty()) {
         return Arc::new(collect_all_supers(db, id));
     }
-    all_supers_tracked(db, workspace(db), id)
+    all_supers_tracked(db, ClassKey::new(db, id))
 }
 
-// salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
-// 多参数的追踪函数会自动把参数驻留。
 #[salsa::tracked]
-fn all_supers_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Arc<Vec<ClassId>> {
-    Arc::new(collect_all_supers(db, id))
+fn all_supers_tracked<'db>(db: &'db dyn Db, key: ClassKey<'db>) -> Arc<Vec<ClassId>> {
+    Arc::new(collect_all_supers(db, key.id(db)))
 }
 
 fn collect_all_supers(db: &dyn Db, id: ClassId) -> Vec<ClassId> {
@@ -1051,12 +1064,15 @@ fn source_direct_subtypes_tracked(
         let index = source_class_index(db, platform);
         let mut names: Vec<&SmolStr> = index.iter().map(|(name, _, _)| name).collect();
         names.sort();
-        let decls = names
-            .into_iter()
-            .flat_map(|name| index.declarations(name).map(move |(file, _)| (name, file)));
-        for (binary, file) in decls {
-            let class = class_in_file(db, file, binary);
-            for sup in direct_supers(db, class).iter() {
+        let decls = names.into_iter().flat_map(|name| index.declarations(name));
+        for (file, idx) in decls {
+            // 直接从文件取键，不逐个类查 [`ClassKey::new`]：每次编辑后都要把这里的依赖核对一遍
+            let Some(Some(key)) = file_class_keys(db, file).get(idx as usize) else {
+                continue;
+            };
+            let key = ClassKey::Source(*key);
+            let class = key.id(db);
+            for sup in direct_supers_by_key(db, class, || key).iter() {
                 map.entry(*sup).or_default().push(class);
             }
         }
@@ -1086,6 +1102,13 @@ pub fn source_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
 /// `sealed` 类型允许的直接子类型。没写 `permits` 时是同一个编译单元里直接继承它的类型。
 /// 不是 sealed、或者有解析不了的子类型时返回 `None`。
 pub fn permitted_subclasses(db: &dyn Db, id: ClassId) -> Option<Vec<ClassId>> {
+    permitted_subclasses_tracked(db, ClassKey::new(db, id))
+}
+
+/// 按类缓存：没写 `permits` 时要看声明所在的整个文件，别的文件里的方法体不能直接依赖它。
+#[salsa::tracked]
+fn permitted_subclasses_tracked<'db>(db: &'db dyn Db, key: ClassKey<'db>) -> Option<Vec<ClassId>> {
+    let id = key.id(db);
     let data = class_data(db, id)?;
     if !data.permits.is_empty() {
         let scope = TypeScope::class_header(db, id);

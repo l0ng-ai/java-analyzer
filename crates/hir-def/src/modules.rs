@@ -87,6 +87,7 @@ pub fn has_source_modules(db: &dyn Db) -> bool {
 
 #[salsa::tracked]
 fn has_source_modules_tracked(db: &dyn Db, _ws: base_db::Workspace) -> bool {
+    base_db::rely_on_edited_sources(db);
     crate::index::workspace_class_names(db).iter().any(|chunk| {
         chunk
             .files
@@ -113,6 +114,7 @@ pub fn module_graph(db: &dyn Db, platform: Platform) -> Arc<ModuleGraph> {
 
 #[salsa::tracked]
 fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace, platform: u32) -> Arc<ModuleGraph> {
+    base_db::rely_on_edited_sources(db);
     let mut graph = ModuleGraph::default();
     // 工作区里的模块声明优先
     let chunks = crate::index::workspace_class_names(db);

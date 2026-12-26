@@ -13,6 +13,7 @@ use smol_str::SmolStr;
 use crate::{
     data::ClassId,
     index::{class_origin, ClassOrigin},
+    keys::{ClassKey, ClassRef},
 };
 
 /// 一个注解：二进制名（`org/jspecify/annotations/NullMarked`）和读出来的元素值
@@ -80,15 +81,18 @@ fn annotations_of(descs: &[String], args: &[classfile::AnnotationArgs]) -> Vec<B
 
 /// 类路径上的类在 class 文件里的注解。源码类（以及读不出 class 文件的类）返回 `None`。
 pub fn binary_null_annotations(db: &dyn Db, class: ClassId) -> Option<Arc<BinaryNullAnnotations>> {
-    binary_null_annotations_tracked(db, workspace(db), class)
+    match ClassKey::new(db, class) {
+        ClassKey::Library(class) => binary_null_annotations_tracked(db, class),
+        ClassKey::Source(_) => None,
+    }
 }
 
 #[salsa::tracked]
 fn binary_null_annotations_tracked(
     db: &dyn Db,
-    _ws: base_db::Workspace,
-    class: ClassId,
+    class: ClassRef,
 ) -> Option<Arc<BinaryNullAnnotations>> {
+    let class = class.id(db);
     let ClassOrigin::Binary { container } = class_origin(db, class)? else {
         return None;
     };

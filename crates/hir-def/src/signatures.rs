@@ -26,7 +26,8 @@ use crate::{
         ClassData, ClassId, DeclIdx, FieldData, Import, ItemTree, MethodData, MethodId, Modifiers,
         Name, TypeParamData,
     },
-    index::{class_data, delegating_class, item_tree},
+    index::{class_data, class_data_tracked, delegating_class, item_tree},
+    keys::ClassKey,
 };
 
 /// 类的头部：修饰符、类型参数、父类型、外层类、注解等，再加上各个成员的名字和泛型方法的
@@ -120,20 +121,27 @@ impl std::fmt::Debug for ClassHeader {
 
 /// 类的头部（类型参数、修饰符、父类型、外层类、成员的名字……），不含成员的签名。
 pub fn class_header(db: &dyn Db, id: ClassId) -> Option<ClassHeader> {
-    class_header_tracked(db, base_db::workspace(db), id)
+    class_header_tracked(db, ClassKey::new(db, id))
 }
 
-// salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
-// 多参数的追踪函数会自动把参数驻留。
+/// 同 [`class_header`]，对同一个类连着做几个查询时先取好键，只取一次。
+pub fn class_header_by_key(db: &dyn Db, key: ClassKey<'_>) -> Option<ClassHeader> {
+    class_header_tracked(db, key)
+}
+
 #[salsa::tracked]
-fn class_header_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Option<ClassHeader> {
+pub(crate) fn class_header_tracked<'db>(
+    db: &'db dyn Db,
+    key: ClassKey<'db>,
+) -> Option<ClassHeader> {
+    let id = key.id(db);
     if let Some(data) = delegating_class(db, id) {
         return Some(ClassHeader {
             data,
             delegates: true,
         });
     }
-    class_data(db, id).map(|data| ClassHeader {
+    class_data_tracked(db, key).map(|data| ClassHeader {
         data,
         delegates: false,
     })
@@ -439,6 +447,7 @@ impl std::fmt::Debug for FileScope {
 
 #[salsa::tracked]
 pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
+    base_db::rely_on_edited_sources(db);
     FileScope(item_tree(db, file))
 }
 

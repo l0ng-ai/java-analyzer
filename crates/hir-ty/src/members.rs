@@ -490,7 +490,7 @@ fn common_exceptions(
 /// `ty` is a class and all its supertypes resolve, so not being a subtype is certain.
 fn exception_is_known(db: &dyn Db, ty: &Ty) -> bool {
     matches!(ty, Ty::Class(class, _) if !ty.contains_unknown()
-            && hierarchy_resolved(db, base_db::workspace(db), *class))
+            && hierarchy_resolved(db, hir_def::ClassKey::new(db, *class)))
 }
 
 /// 接口的静态方法不会被实现类或子接口继承（JLS §8.4.8、§9.4.1）：只有接收者就是这个接口
@@ -736,7 +736,7 @@ pub fn functional_method(
     ty: &Ty,
 ) -> Option<MethodCandidate> {
     let class = ty.as_class()?;
-    let id = functional_method_id(db, base_db::workspace(db), class)?;
+    let id = functional_method_id(db, hir_def::ClassKey::new(db, class))?;
     Some(functional_candidate(db, platform, ty, id))
 }
 
@@ -748,7 +748,7 @@ pub fn generic_functional_method(
     ty: &Ty,
 ) -> Option<MethodCandidate> {
     let class = ty.as_class()?;
-    let id = generic_functional_method_id(db, base_db::workspace(db), class)?;
+    let id = generic_functional_method_id(db, hir_def::ClassKey::new(db, class))?;
     Some(functional_candidate(db, platform, ty, id))
 }
 
@@ -858,19 +858,18 @@ fn canonical_params(params: &[Ty], method: MethodId, class: ClassId) -> Vec<Ty> 
 ///
 /// 按类缓存，并且只看各个接口的签名：用到 lambda 的体依赖它，而不是接口和它的父接口的全部签名。
 #[salsa::tracked]
-fn functional_method_id(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) -> Option<MethodId> {
+fn functional_method_id<'db>(db: &'db dyn Db, key: hir_def::ClassKey<'db>) -> Option<MethodId> {
     // 泛型抽象方法也返回：形参类型还要用它来“绑定”，是否合法由调用处的诊断判断
-    single_abstract_method(db, class)
+    single_abstract_method(db, key.id(db))
 }
 
 /// 唯一抽象方法是泛型方法时返回它（诊断用）。
 #[salsa::tracked]
-fn generic_functional_method_id(
-    db: &dyn Db,
-    _ws: base_db::Workspace,
-    class: ClassId,
+fn generic_functional_method_id<'db>(
+    db: &'db dyn Db,
+    key: hir_def::ClassKey<'db>,
 ) -> Option<MethodId> {
-    let id = single_abstract_method(db, class)?;
+    let id = single_abstract_method(db, key.id(db))?;
     (method_sig(db, id).n_type_params != 0).then_some(id)
 }
 

@@ -19,7 +19,7 @@ pub type Name = SmolStr;
 /// 工作区里有几个平台（JDK）时，每个平台按上面的规则各排各的：平台 0 的 id 和只有一个平台时一样，
 /// 别的平台的 id 后面多一个平台的标记（见 [`base_db::ClassPaths::tag`]）。
 /// 从某个文件出发按名字解析时选哪一份由 `visibility::lookup_class_from` 决定。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, salsa::Update)]
 pub struct ClassId(u32);
 
 /// 非主副本的来源。
@@ -182,14 +182,14 @@ fn nested_class_names(db: &dyn Db, class: ClassId) -> Option<String> {
     Some(names.join("."))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, salsa::Update)]
 pub struct FieldId {
     pub class: ClassId,
     /// `ClassData::fields` 的下标
     pub idx: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, salsa::Update)]
 pub struct MethodId {
     pub class: ClassId,
     /// `ClassData::methods` 的下标

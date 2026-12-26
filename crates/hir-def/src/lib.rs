@@ -7,6 +7,7 @@ mod binary;
 mod binary_nullness;
 mod data;
 mod index;
+mod keys;
 mod library_decls;
 mod library_source;
 mod lombok;
@@ -40,6 +41,7 @@ pub use crate::{
         source_class_index, source_direct_subtypes, source_map, source_subclasses, subpackages,
         workspace_item_trees, ClassOrigin, ItemTreeChunk, SourceClassIndex,
     },
+    keys::{release_class_keys, ClassKey, ClassRef, SourceClass},
     library_decls::library_file_owner,
     library_source::{
         library_class_source, library_method_source, method_param_names, LibraryClassSource,
@@ -63,8 +65,9 @@ pub use crate::{
         resolve_type_param, resolve_type_path, resolve_type_ref_to_class, TypeNs, TypeScope,
     },
     signatures::{
-        class_at_decl, class_decls, class_header, constructor_indices, field_named, file_scope,
-        method_type_param, methods_named, ClassHeader, FieldRef, FileScope, MethodRef,
+        class_at_decl, class_decls, class_header, class_header_by_key, constructor_indices,
+        field_named, file_scope, method_type_param, methods_named, ClassHeader, FieldRef,
+        FileScope, MethodRef,
     },
     visibility::{
         borrows_sources, class_in_replaced_jar, is_preferred_from, is_visible_from,

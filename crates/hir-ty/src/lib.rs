@@ -13,8 +13,9 @@ pub use crate::{
     body_tree::{body_member, body_tree, BodyTree},
     constness::never_in_constant,
     infer::{
-        body_syntax, infer, infer_annotation_value, BodyId, CallInfo, InferDiagnostic,
-        InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind, Resolution,
+        body_key, body_syntax, infer, infer_annotation_value, BodyId, BodyKey, CallInfo,
+        InferDiagnostic, InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind,
+        Resolution,
     },
     lower::{
         class_supertypes, field_data, field_flags, field_sig, field_ty, lower_type_ref,

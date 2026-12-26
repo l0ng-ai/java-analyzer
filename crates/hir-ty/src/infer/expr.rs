@@ -113,7 +113,7 @@ fn method_ref_witness_subst(
     fn certain(db: &dyn base_db::Db, ty: &Ty) -> bool {
         match ty {
             Ty::Class(class, args) => {
-                hierarchy_reliable(db, base_db::workspace(db), *class)
+                hierarchy_reliable(db, hir_def::ClassKey::new(db, *class))
                     && args.iter().all(|arg| certain(db, arg))
             }
             Ty::Array(element) => certain(db, element),
@@ -1478,11 +1478,11 @@ fn only_builder_adds_static_members(db: &dyn base_db::Db, class: ClassId, by_val
 /// 类及其所有祖先的声明父类型是否都解析成功。
 /// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 和 `members::exception_is_known` 读它）。
 #[salsa::tracked]
-pub(crate) fn hierarchy_resolved(
-    db: &dyn base_db::Db,
-    _ws: base_db::Workspace,
-    class: ClassId,
+pub(crate) fn hierarchy_resolved<'db>(
+    db: &'db dyn base_db::Db,
+    key: hir_def::ClassKey<'db>,
 ) -> bool {
+    let class = key.id(db);
     std::iter::once(class)
         .chain(all_supers(db, class).iter().copied())
         .all(|c| {
@@ -1498,7 +1498,8 @@ pub(crate) fn hierarchy_resolved(
 /// 按类缓存：每次构造、每个解析不了的方法调用、每次重载决议的排除检查都要问一遍。
 /// 只读追踪查询，可以放心缓存（[`InferCtx::hierarchy_is_reliable`] 读它）。
 #[salsa::tracked]
-fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: ClassId) -> bool {
+fn hierarchy_reliable<'db>(db: &'db dyn base_db::Db, key: hir_def::ClassKey<'db>) -> bool {
+    let class = key.id(db);
     std::iter::once(class)
         .chain(all_supers(db, class).iter().copied())
         .all(|c| {
@@ -1514,8 +1515,9 @@ fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: Clas
 /// `@SuperBuilder` 除外：它的构建器 `KidBuilder<?, ?>` 上连着调用两个继承来的方法之后，`build()` 的类型
 /// 会退回父类（返回的捕获变量只剩父类构建器的上界），拿它下结论会误报。
 #[salsa::tracked]
-fn supertypes_certain(db: &dyn base_db::Db, ws: base_db::Workspace, class: ClassId) -> bool {
-    hierarchy_resolved(db, ws, class)
+fn supertypes_certain<'db>(db: &'db dyn base_db::Db, key: hir_def::ClassKey<'db>) -> bool {
+    let class = key.id(db);
+    hierarchy_resolved(db, key)
         && std::iter::once(class)
             .chain(all_supers(db, class).iter().copied())
             .all(|c| !class_or_outer_has_lombok_annotation(db, c, Some("SuperBuilder")))
@@ -2885,19 +2887,19 @@ impl InferCtx<'_> {
 
     /// 类及其所有祖先的声明父类型是否都解析成功。
     fn hierarchy_is_resolved(&self, class: ClassId) -> bool {
-        hierarchy_resolved(self.db, base_db::workspace(self.db), class)
+        hierarchy_resolved(self.db, hir_def::ClassKey::new(self.db, class))
     }
 
     /// 类及其所有祖先是否都解析成功，并且都不依赖会凭空生成成员的工具。
     /// 只有这样，"找不到成员"才是确定的。
     pub(super) fn hierarchy_is_reliable(&self, class: ClassId) -> bool {
-        hierarchy_reliable(self.db, base_db::workspace(self.db), class)
+        hierarchy_reliable(self.db, hir_def::ClassKey::new(self.db, class))
     }
 
     /// 能不能赋值、转换只看父类型，不看成员齐不齐（见 [`supertypes_certain`]）。
     /// `@ExtensionMethod` 的方法会盖掉同名的方法，类里调用的类型不一定对，照旧要求成员也齐。
     pub(super) fn supertypes_are_certain(&self, class: ClassId) -> bool {
-        supertypes_certain(self.db, base_db::workspace(self.db), class)
+        supertypes_certain(self.db, hir_def::ClassKey::new(self.db, class))
             && (!self.extension_methods || self.hierarchy_is_reliable(class))
     }
 
