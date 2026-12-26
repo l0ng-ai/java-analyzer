@@ -3838,6 +3838,25 @@ fn evaluate_and_set_java_utf16_literals() {
     ] {
         assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
     }
+    // The assignment shortcut must decode ordinary escapes the same way.
+    for (input, expected) in [
+        (r#""\141\n\u0041""#, [97, 10, 65]),
+        (r#""\b\f\s""#, [8, 12, 32]),
+        (r#""abc""#, [97, 98, 99]),
+    ] {
+        let set = client.response(
+            "setVariable",
+            json!({"variablesReference": reference, "name": "text", "value": input}),
+        );
+        assert_eq!(set["success"], json!(true), "{set}");
+        assert_eq!(client.evaluate(frame, "text.length()"), "3");
+        for (index, unit) in expected.into_iter().enumerate() {
+            assert_eq!(
+                client.evaluate(frame, &format!("(int) text.charAt({index})")),
+                unit.to_string()
+            );
+        }
+    }
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
     client.finish();
