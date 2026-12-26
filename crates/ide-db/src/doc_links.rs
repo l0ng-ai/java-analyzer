@@ -1071,6 +1071,22 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_generic_parameter_lists_do_not_guess_a_member() {
+        for text in [
+            "/** {@link #take(List<String>,)} */",
+            "/** {@link #take(,List<String>)} */",
+            "/** {@link #take(List<String> name\n * more} */",
+        ] {
+            assert!(
+                !names(text)
+                    .iter()
+                    .any(|(_, target)| matches!(target, DocTarget::Member { .. })),
+                "{text}",
+            );
+        }
+    }
+
+    #[test]
     fn varargs_and_spaces_in_params() {
         let got = names("/** {@link #m(String[], java.lang.Object... rest)} */");
         let member = got.last().unwrap();
