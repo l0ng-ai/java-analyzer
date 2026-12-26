@@ -4313,6 +4313,46 @@ fn assist_inline_method() {
 }
 
 #[test]
+fn inline_method_preserves_eager_argument_evaluation() {
+    // Explicit writes to the same field and synchronized methods must still
+    // be rejected even when ordinary read arguments are allowed.
+    for (source, name) in [
+        ("class Main { static int count; private static int change(int x) { return count++ + x; } int g() { return change(count); } }", "change"),
+        ("class Main { private synchronized int locked(int x) { return x + 1; } int g() { return locked(3); } }", "locked"),
+    ] {
+        assert!(assist_on_selection(source, name, "inline_method").is_none(), "{source}");
+    }
+    // A whole return or single-variable initializer can evaluate arguments
+    // in separate statements. This keeps the original exception and order.
+    for (source, name, expected) in [
+        ("class Main { private static int remove(int x) { return 7; } int g(int n) { return remove(1 / n); } }", "remove", "int inlinedArg = 1 / n; return 7;"),
+        ("class Main { private static int choose(boolean run, int x) { return run ? x : 7; } int g(int n) { return choose(false, 1 / n); } }", "choose", "boolean inlinedArg = false; int inlinedArg2 = 1 / n; return inlinedArg ? inlinedArg2 : 7;"),
+        ("class Main { int value; private static int reorder(int a, int b) { return b + a; } int g(int n, Main obj) { return reorder(1 / n, obj.value); } }", "reorder", "int inlinedArg = 1 / n; int inlinedArg2 = obj.value; return inlinedArg2 + inlinedArg;"),
+        ("class Main { private int skip(int x) { return 7; } int g(Integer boxed) { return skip(boxed); } }", "skip", "int inlinedArg = boxed; return 7;"),
+        ("class Main { private int skip(int x) { return 7; } int g(String[] items) { return skip(items.length); } }", "skip", "int inlinedArg = items.length; return 7;"),
+        ("class Main { static int count; private static int change(int x) { return count++ + x; } int g(int n) { return change(1 / n); } }", "change", "int inlinedArg = 1 / n; return count++ + inlinedArg;"),
+        (r#"class Main { String name; private String choose(boolean ok, String s) { return ok ? s : ""; } String g(Main user) { return choose(false, user.name); } }"#, "choose", r#"boolean inlinedArg = false; String inlinedArg2 = user.name; return inlinedArg ? inlinedArg2 : "";"#),
+        (r#"class Main { private String choose(boolean ok, String s) { return ok ? s : ""; } String g(String[] items) { String value = choose(false, items[0]); return value; } }"#, "choose", r#"boolean inlinedArg = false; String inlinedArg2 = items[0]; String value = inlinedArg ? inlinedArg2 : "";"#),
+        ("class Main { private int skip(int x) { return 7; } int g(int inlinedArg, int n) { return skip(1 / n); } }", "skip", "int inlinedArg2 = 1 / n; return 7;"),
+    ] {
+        let text = assist_on_selection(source, name, "inline_method").expect(source);
+        assert!(text.contains(expected), "{text}");
+    }
+    // Keep normal inline actions available, including nested expressions
+    // with no safe place to insert a temporary, as on the original assist.
+    for (source, name) in [
+        ("class Main { private static int skip(int x) { return 7; } int g(int n) { return skip(n); } }", "skip"),
+        ("class Main { private static int choose(boolean b, int x) { return b ? x : 7; } int g(int n) { return choose(false, n); } }", "choose"),
+        ("class Main { private static int pass(int x) { return x + 1; } int g(int n) { return pass(1 / n); } }", "pass"),
+        ("class Main { private static int swap(int a, int b) { return b + a; } int g(int x, int y) { return swap(x, y); } }", "swap"),
+        ("class Main { static int other, value; private static int change(int x) { return other++ + x; } int g() { return change(value); } }", "change"),
+        (r#"class Main { private String choose(boolean ok, String s) { return ok ? s : ""; } String g(boolean flag, String[] items) { return flag ? choose(false, items[0]) : ""; } }"#, "choose"),
+    ] {
+        assert!(assist_on_selection(source, name, "inline_method").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn inline_method_qualifies_fields_shadowed_at_call_site() {
     let fx = fixture(
         "class InlineField {\n    static String name = \"field\";\n    private static String fet$0ch() { return name; }\n\n    public static void main(String[] args) {\n        String name = \"local\";\n        System.out.println(fetch());\n    }\n}\n",
