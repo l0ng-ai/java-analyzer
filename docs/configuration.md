@@ -165,6 +165,7 @@ set `preview = true`.
   `.mvn/maven.config` override the project's POM properties and activate
   `<activation><property>` profiles, as on Maven's command line. Profiles listed with `-P`
   there or in `maven.profiles` are activated (or deactivated with `!id`) in the project's POMs and their parents.
+  A parent POM that is neither in the project nor installed is taken from another open project.
   The static importer uses the local repository
   and calls Maven when needed if `maven.useCli` allows it. Every Maven invocation logs its
   reason, command line and elapsed time. `JA_LOG=project_model=info` also shows module counts,

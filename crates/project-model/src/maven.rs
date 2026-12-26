@@ -60,6 +60,8 @@ struct CombineFacts {
     unreadable: bool,
     /// 各模块的 POM 和它们继承的父 POM
     files: FxHashSet<PathBuf>,
+    /// The parent POMs taken from another project, which Maven itself does not find
+    other_parents: FxHashSet<MissingArtifact>,
 }
 
 struct IncompleteModule {
@@ -1945,8 +1947,10 @@ struct ReactorArtifact {
     version: String,
 }
 
-struct Resolver {
+struct Resolver<'a> {
     repo: PathBuf,
+    /// See [`other_parent`]
+    other_parent: Option<&'a OtherParent<'a>>,
     /// A reactor can contain multiple versions of the same group/artifact.
     reactor: FxHashMap<Coord, Vec<ReactorArtifact>>,
     /// (pom.xml 路径, 按什么身份读) → 有效 POM：几种读法的用户属性优先级和 `-P` 不同
@@ -1957,6 +1961,8 @@ struct Resolver {
     missing_hits: usize,
     /// 见 [`CombineFacts::repository_modules`]
     repository_modules: FxHashSet<Coord>,
+    /// See [`CombineFacts::other_parents`]
+    other_parents: FxHashSet<MissingArtifact>,
     /// 正在解析的模块直接声明的依赖里缺的
     missing_direct: Vec<MissingArtifact>,
     /// 工程自己的 POM 导入的 BOM 有找不到的
@@ -1980,7 +1986,7 @@ pub(crate) fn snapshot_base_version(version: &str) -> Option<String> {
     .then(|| format!("{base}-SNAPSHOT"))
 }
 
-impl Resolver {
+impl Resolver<'_> {
     /// Build the reactor index from the effective coordinates, not just the
     /// raw XML. Maven 3 accepts property expressions in groupId/artifactId
     /// (with warnings); the effective group can also use inherited properties.
@@ -2050,6 +2056,7 @@ impl Resolver {
         self.missing.clear();
         self.missing_hits = 0;
         self.repository_modules.clear();
+        self.other_parents.clear();
         self.imported_managed.clear();
         self.missing_direct.clear();
         self.missing_bom = false;
@@ -2453,18 +2460,24 @@ impl Resolver {
                         self.local_range_version(&p.group, &p.artifact, &ranges, ".pom")
                     })
                     .unwrap_or_else(|| p.version.clone());
-                let (coord, version) = self.relocate(&coord, &version);
-                self.repo_pom(&coord.group, &coord.artifact, &version)
+                let (relocated, version) = self.relocate(&coord, &version);
+                let installed = self.repo_pom(&relocated.group, &relocated.artifact, &version);
+                let other = self
+                    .other_parent
+                    .filter(|_| {
+                        !pom_path.starts_with(&self.repo)
+                            && !p.version.contains("${")
+                            && !self.repo_pom(&p.group, &p.artifact, &p.version).is_file()
+                    })
+                    .and_then(|find| find(&(coord, p.version.clone())));
+                if other.is_some() {
+                    self.other_parents.insert(missing_parent(p));
+                }
+                other.unwrap_or(installed)
             };
             let parent = self.effective_as(&path, depth + 1, role);
             if parent.is_none() && !local_matches && !path.is_file() {
-                self.missing.insert(MissingArtifact {
-                    group: p.group.clone(),
-                    artifact: p.artifact.clone(),
-                    version: p.version.clone(),
-                    kind: "pom".to_owned(),
-                    classifier: None,
-                });
+                self.missing.insert(missing_parent(p));
             }
             if parent.is_none() {
                 self.messages.push(base_db::tr!(
@@ -3265,10 +3278,10 @@ pub(crate) fn set_activation_jdk(jdk_version: Option<&str>) {
 
 /// 收集 reactor 里所有模块的 pom.xml（根在前）。
 fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
-    visit_reactor(pom_path, out, &mut |_| {});
+    visit_reactor(pom_path, out, &mut |_, _| {});
 }
 
-fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(&RawPom)) {
+fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(&Path, &RawPom)) {
     if out.iter().any(|p| p == pom_path) || out.len() > 2000 {
         return;
     }
@@ -3276,7 +3289,7 @@ fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(
         return;
     };
     out.push(pom_path.to_path_buf());
-    visit(&raw);
+    visit(pom_path, &raw);
     let dir = pom_path.parent().unwrap_or(Path::new("."));
     for module in &raw.modules {
         let mut path = dir.join(module);
@@ -3682,7 +3695,13 @@ pub struct MavenRoot {
     pub jdk_version: Option<String>,
     /// 本地仓库里缺构件时运行 Maven
     pub use_cli: bool,
+    /// The windows it is a project of, each with the innermost folder opened there that contains it
+    pub windows: Vec<(usize, PathBuf)>,
 }
+
+/// The POMs that can be the parent of another project, each with the index of its project.
+type ParentPoms = FxHashMap<(Coord, String), Vec<(usize, PathBuf)>>;
+type OtherParent<'a> = dyn Fn(&(Coord, String)) -> Option<PathBuf> + 'a;
 
 /// What reading the POMs of a project needs besides the files: found once per project, as it looks
 /// for `mvn` and reads its settings.
@@ -3718,7 +3737,23 @@ struct Reactor {
     names: ModuleNames,
 }
 
-fn read_reactor(root: &MavenRoot, setup: &ResolvedSetup) -> Reactor {
+fn missing_parent(parent: &RawParent) -> MissingArtifact {
+    MissingArtifact {
+        group: parent.group.clone(),
+        artifact: parent.artifact.clone(),
+        version: parent.version.clone(),
+        kind: "pom".to_owned(),
+        classifier: None,
+    }
+}
+
+/// Reads the modules of `roots[index]` and adds those that can be a parent to `parents`.
+fn read_reactor(
+    index: usize,
+    root: &MavenRoot,
+    setup: &ResolvedSetup,
+    parents: &mut ParentPoms,
+) -> Reactor {
     let root_pom = root.pom.as_path();
     set_activation_jdk(root.jdk_version.as_deref());
     let (profiles, skipped) = set_user_properties(root_pom, &setup.profiles);
@@ -3742,10 +3777,21 @@ fn read_reactor(root: &MavenRoot, setup: &ResolvedSetup) -> Reactor {
     let _memo = LocalParentsMemo::start();
     let mut poms = Vec::new();
     let mut names = ModuleNames::default();
-    visit_reactor(root_pom, &mut poms, &mut |pom| {
+    visit_reactor(root_pom, &mut poms, &mut |path, pom| {
         let group = pom.group.as_ref();
         if let Some(group) = group.or_else(|| pom.parent.as_ref().map(|p| &p.group)) {
             names.insert((group.clone(), pom.artifact.clone()));
+        }
+        if pom.packaging.as_deref() != Some("pom") {
+            return;
+        }
+        if let Some((group, artifact, version)) = raw_pom_coordinates(pom) {
+            let coord = Coord {
+                group: group.to_owned(),
+                artifact: artifact.to_owned(),
+            };
+            let found = parents.entry((coord, version.to_owned())).or_default();
+            found.push((index, path.to_path_buf()));
         }
     });
     Reactor {
@@ -3755,18 +3801,52 @@ fn read_reactor(root: &MavenRoot, setup: &ResolvedSetup) -> Reactor {
     }
 }
 
+/// The parent POM of a module of `roots[index]` that is neither in its reactor nor installed: the
+/// only one in the projects of the same opened folder, else the only one in the same window. Of two
+/// copies (two checkouts of a repository) none is chosen.
+fn other_parent(
+    index: usize,
+    roots: &[MavenRoot],
+    parents: &ParentPoms,
+    key: &(Coord, String),
+) -> Option<PathBuf> {
+    let root = &roots[index];
+    let found = parents.get(key)?;
+    let only = |of: &dyn Fn(&MavenRoot) -> bool| {
+        let mut paths = found.iter().filter(|(i, _)| of(&roots[*i])).map(|(_, p)| p);
+        let first = paths.next()?;
+        // Two projects can list the same module
+        let same = |path: &PathBuf| crate::real_path(path) == crate::real_path(first);
+        Some(paths.all(same).then(|| first.clone()))
+    };
+    // A project open in two windows is imported once: both have to choose the same
+    let mut chosen = root.windows.iter().map(|home| {
+        only(&|other| other.windows.contains(home))
+            .or_else(|| only(&|other| other.windows.iter().any(|(window, _)| *window == home.0)))
+            .flatten()
+    });
+    let first = chosen.next()??;
+    chosen
+        .all(|other| other.as_ref() == Some(&first))
+        .then_some(first)
+}
+
 fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenImport>> {
+    let mut parents = ParentPoms::default();
     let mut coordinates: Vec<ModuleNames> = Vec::new();
     let mut reactors = Vec::new();
-    for root in roots {
-        let reactor = read_reactor(root, setup);
+    for (i, root) in roots.iter().enumerate() {
+        let reactor = read_reactor(i, root, setup, &mut parents);
         coordinates.push(reactor.names);
         reactors.push((reactor.settings, reactor.poms));
     }
+    let parents = &parents;
+    let find_for = |index| move |key: &(Coord, String)| other_parent(index, roots, parents, key);
     let mut imports: Vec<Option<MavenImport>> = Vec::new();
     let mut waiting: Vec<(usize, ResolvedRoot)> = Vec::new();
     for ((i, root), (settings, poms)) in roots.iter().enumerate().zip(reactors) {
-        let resolved = resolve_root(root, settings, poms, setup);
+        let find_parent = find_for(i);
+        let resolved = resolve_root(root, settings, poms, setup, &find_parent);
         imports.push(match resolved {
             Some(resolved)
                 if roots.len() > 1 && can_share_run(i, &resolved, setup, &coordinates) =>
@@ -3774,14 +3854,14 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
                 waiting.push((i, resolved));
                 None
             }
-            resolved => resolved.map(|resolved| resolved.finish(setup)),
+            resolved => resolved.map(|resolved| resolved.finish(setup, &find_parent)),
         });
     }
     if waiting.len() > 1 {
         confirm_failures(&mut waiting, &coordinates, setup);
     }
     for (i, resolved) in waiting {
-        imports[i] = Some(resolved.finish(setup));
+        imports[i] = Some(resolved.finish(setup, &find_for(i)));
     }
     imports
 }
@@ -3826,7 +3906,7 @@ impl Listing {
 
 impl ResolvedRoot<'_> {
     /// 没有 Maven 的结果时在这个工程上运行一次，再用它重新解析。
-    fn finish(mut self, setup: &ResolvedSetup) -> MavenImport {
+    fn finish(mut self, setup: &ResolvedSetup, other_parent: &OtherParent) -> MavenImport {
         let start = Instant::now();
         if let Some(listing) = &mut self.listing {
             let module_dirs = module_dirs(&self.poms);
@@ -3834,7 +3914,7 @@ impl ResolvedRoot<'_> {
             let import = |lists: &DependencyLists| {
                 self.settings.apply();
                 let _memo = LocalParentsMemo::start();
-                import_once(&self.poms, &setup.repo, Some(lists)).0
+                import_once(&self.poms, &setup.repo, Some(lists), Some(other_parent)).0
             };
             if listing.lists.is_none() {
                 listing.set(run_alone(), Vec::new());
@@ -3866,6 +3946,7 @@ fn resolve_root<'a>(
     settings: PomSettings,
     poms: Vec<PathBuf>,
     setup: &ResolvedSetup,
+    other_parent: &OtherParent,
 ) -> Option<ResolvedRoot<'a>> {
     let root_pom = root.pom.as_path();
     let start = Instant::now();
@@ -3875,7 +3956,7 @@ fn resolve_root<'a>(
         return None;
     }
     let repo = &setup.repo;
-    let (mut import, mut missing) = import_once(&poms, repo, None);
+    let (mut import, mut missing) = import_once(&poms, repo, None, Some(other_parent));
     tracing::info!(
         "Maven 工程 {}：{} 个模块，本地仓库 {}，静态解析用时 {} ms，缺 {} 个构件",
         root_pom.display(),
@@ -3937,7 +4018,7 @@ fn resolve_root<'a>(
         fetch_artifacts(root_pom, &batch, &repositories, setup);
         fetched_any = true;
         requested.extend(batch);
-        (import, missing) = import_once(&poms, repo, None);
+        (import, missing) = import_once(&poms, repo, None, Some(other_parent));
         if missing.is_empty() {
             return done(poms, import, None);
         }
@@ -3954,6 +4035,8 @@ fn resolve_root<'a>(
         );
     }
 
+    // Installing such a parent changes what Maven lists
+    missing.extend(import.facts.other_parents.iter().cloned());
     let snapshot = sorted_missing(&missing);
     // `mvn` 解析出的依赖取决于 `.mvn/maven.config` 的属性和 `-P`，改了它们要重新解析
     let sorted = |properties: &FxHashMap<String, String>| {
@@ -4079,6 +4162,7 @@ fn can_share_run(
     let facts = &root.import.facts;
     if root.listing.as_ref().is_none_or(|l| l.lists.is_some())
         || facts.unreadable
+        || !facts.other_parents.is_empty()
         || facts.incomplete_modules.is_empty()
         || facts.incomplete_modules.iter().any(|m| m.direct.is_empty())
         || !setup.profiles.is_empty()
@@ -4430,15 +4514,18 @@ fn import_once(
     poms: &[PathBuf],
     repo: &Path,
     cli_lists: Option<&DependencyLists>,
+    other_parent: Option<&OtherParent>,
 ) -> (MavenImport, FxHashSet<MissingArtifact>) {
     let mut resolver = Resolver {
         repo: repo.to_path_buf(),
+        other_parent,
         reactor: FxHashMap::default(),
         cache: FxHashMap::default(),
         messages: Vec::new(),
         missing: FxHashSet::default(),
         missing_hits: 0,
         repository_modules: FxHashSet::default(),
+        other_parents: FxHashSet::default(),
         missing_direct: Vec::new(),
         missing_bom: false,
         relocations: FxHashMap::default(),
@@ -4696,6 +4783,7 @@ fn import_once(
     crate::inherit_module_dependencies(&mut import.modules, &bundle_users);
     import.messages = resolver.messages;
     import.facts.repository_modules = resolver.repository_modules;
+    import.facts.other_parents = resolver.other_parents;
     import.facts.unreadable |= resolver.missing_bom;
     (import, resolver.missing)
 }
@@ -4899,15 +4987,17 @@ mod tests {
         write(&dir.join(format!("{artifact}-1.jar")), "");
     }
 
-    fn resolver(repo: PathBuf) -> Resolver {
+    fn resolver(repo: PathBuf) -> Resolver<'static> {
         Resolver {
             repo,
+            other_parent: None,
             reactor: FxHashMap::default(),
             cache: FxHashMap::default(),
             messages: Vec::new(),
             missing: FxHashSet::default(),
             missing_hits: 0,
             repository_modules: FxHashSet::default(),
+            other_parents: FxHashSet::default(),
             missing_direct: Vec::new(),
             missing_bom: false,
             relocations: FxHashMap::default(),
@@ -7440,6 +7530,14 @@ mod tests {
         root
     }
 
+    fn import_once(
+        poms: &[PathBuf],
+        repo: &Path,
+        cli_lists: Option<&DependencyLists>,
+    ) -> (MavenImport, FxHashSet<MissingArtifact>) {
+        super::import_once(poms, repo, cli_lists, None)
+    }
+
     /// 单独导入一个工程。
     fn import_with(
         root_pom: &Path,
@@ -7451,6 +7549,7 @@ mod tests {
             pom: root_pom.to_path_buf(),
             jdk_version: jdk_version.map(str::to_owned),
             use_cli,
+            windows: Vec::new(),
         };
         super::import_with(&[root], setup).pop()?
     }
@@ -7556,6 +7655,7 @@ mod tests {
                 pom: dir.join(root).join("pom.xml"),
                 jdk_version: None,
                 use_cli: true,
+                windows: vec![(0, dir.to_path_buf())],
             })
             .collect();
         let setup = ResolvedSetup {
@@ -7831,6 +7931,104 @@ mod tests {
         }
     }
 
+    /// The POM of another project is only used for a parent found nowhere else, and then Maven isn't
+    /// run to download it.
+    #[test]
+    fn parent_of_another_project_is_the_last_choice() {
+        let dir = temp_dir("other-parent-order");
+        let repo = dir.join("repo");
+        let manages = |version: &str| {
+            format!(
+                "<packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId><version>{version}</version></dependency></dependencies></dependencyManagement>"
+            )
+        };
+        let parent = |artifact: &str, relative: &str| {
+            format!(
+                "<parent><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>\
+                 <relativePath>{relative}</relativePath></parent>"
+            )
+        };
+        let lib =
+            needs("<dependency><groupId>g</groupId><artifactId>lib</artifactId></dependency>");
+        for version in ["1", "2"] {
+            install_version(&repo, "lib", version, "");
+        }
+        // Copies with version 2 of the library in another project
+        for name in ["relative", "reactor", "installed", "only", "far"] {
+            root(&dir, &format!("others/{name}"), "");
+            write(
+                &dir.join(format!("others/{name}/pom.xml")),
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version>{}</project>",
+                    manages("2")
+                ),
+            );
+        }
+        let app = |name: &str, body: &str| {
+            write(
+                &dir.join(name).join("pom.xml"),
+                &format!("<project><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version>{body}</project>"),
+            )
+        };
+        write(
+            &dir.join("up/parent.xml"),
+            &format!("<project><groupId>g</groupId><artifactId>relative</artifactId><version>1</version>{}</project>", manages("1")),
+        );
+        app(
+            "a-relative",
+            &(parent("relative", "../up/parent.xml") + &lib),
+        );
+        write(
+            &dir.join("a-reactor/own/pom.xml"),
+            &format!("<project><groupId>g</groupId><artifactId>reactor</artifactId><version>1</version>{}</project>", manages("1")),
+        );
+        write(
+            &dir.join("a-reactor/app/pom.xml"),
+            &format!(
+                "<project>{}<artifactId>reactor-app</artifactId>{lib}</project>",
+                parent("reactor", "")
+            ),
+        );
+        app(
+            "a-reactor",
+            "<packaging>pom</packaging><modules><module>own</module><module>app</module></modules>",
+        );
+        install_version(&repo, "installed", "1", &manages("1"));
+        app("a-installed", &(parent("installed", "") + &lib));
+        app("a-only", &(parent("only", "") + &lib));
+        // The parent of an installed library is not looked up in the projects
+        install_version(&repo, "with-parent", "1", &(parent("far", "") + &lib));
+        app("a-library", &needs(&dep("with-parent", "")));
+
+        let runs = maven_runs();
+        let roots = [
+            "a-relative",
+            "a-reactor",
+            "a-installed",
+            "a-only",
+            "others/relative",
+            "others/reactor",
+            "others/installed",
+            "others/only",
+        ];
+        let imported = import_roots(&dir, &repo, &roots);
+        let libraries = |name: &str| {
+            let found = imported.iter().find(|(module, _)| module == name);
+            found.unwrap().1.clone()
+        };
+        assert_eq!(libraries("a-relative"), ["g:lib:1"]);
+        assert_eq!(libraries("reactor-app"), ["g:lib:1"]);
+        assert_eq!(libraries("a-installed"), ["g:lib:1"]);
+        assert_eq!(libraries("a-only"), ["g:lib:2"]);
+        assert_eq!(maven_runs(), runs);
+
+        let _maven = FakeMaven::new(Vec::new(), (Vec::new(), String::new()));
+        let imported = import_roots(&dir, &repo, &["a-library", "others/far"]);
+        assert_eq!(imported[0].1, ["g:with-parent:1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Several projects are read before the first is resolved: each keeps its own JDK, properties
     /// and profiles.
     #[test]
@@ -7869,6 +8067,7 @@ mod tests {
             pom: dir.join(name).join("pom.xml"),
             jdk_version: Some(jdk.to_owned()),
             use_cli: false,
+            windows: vec![(0, dir.clone())],
         };
         let modules = |import: Option<MavenImport>| -> Vec<(String, Option<u32>)> {
             let modules = import.unwrap().modules.into_iter();
@@ -7892,6 +8091,40 @@ mod tests {
                 vec![level("c", 8)],
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the inherited POM declares is kept when Maven, which doesn't find it, can't list the
+    /// dependencies either.
+    #[test]
+    fn parent_of_another_project_beside_a_missing_module() {
+        let dir = temp_dir("other-parent-missing");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        root(
+            &dir,
+            "shared",
+            &format!("<packaging>pom</packaging>{}", needs(&dep("lib", ""))),
+        );
+        root(&dir, "b", "");
+        write(
+            &dir.join("a/pom.xml"),
+            &format!(
+                "<project><parent><groupId>g</groupId><artifactId>shared</artifactId><version>1</version><relativePath/></parent>\
+                 <artifactId>a</artifactId>{}</project>",
+                needs(&dep("b", ""))
+            ),
+        );
+        let maven = FakeMaven::new(Vec::new(), (Vec::new(), String::new()));
+        let imported = import_roots(&dir, &repo, &["a", "b", "shared"]);
+        assert_eq!(imported[0], ("a".to_owned(), vec!["g:lib:1".to_owned()]));
+        assert_eq!(maven.runs(), ["a"]);
+        import_roots(&dir, &repo, &["a", "b", "shared"]);
+        assert!(maven.runs().is_empty());
+        // Once the parent is installed, Maven may list them
+        install(&repo, "shared", "<packaging>pom</packaging>");
+        import_roots(&dir, &repo, &["a", "b", "shared"]);
+        assert_eq!(maven.runs(), ["a"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9708,7 +9941,7 @@ The following files have been resolved:\n\
     }
 
     /// 解析一个模块（`body` 是 `<project>` 里的内容）：返回 classpath 上的库（`g:a:v`）和解析器。
-    fn resolve_root(dir: &Path, repo: PathBuf, body: &str) -> (Vec<String>, Resolver) {
+    fn resolve_root(dir: &Path, repo: PathBuf, body: &str) -> (Vec<String>, Resolver<'static>) {
         let root_pom = dir.join("app/pom.xml");
         write(
             &root_pom,

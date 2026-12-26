@@ -615,12 +615,18 @@ impl RootSetup {
     }
 
     /// 由 Maven 导入器导入时是它的 POM。
-    fn maven_root(&self, root: &Path, options: &LoadOptions) -> Option<maven::MavenRoot> {
+    fn maven_root(
+        &self,
+        root: &Path,
+        options: &LoadOptions,
+        windows: &WindowRoots,
+    ) -> Option<maven::MavenRoot> {
         let pom = root.join("pom.xml");
         (self.config.modules.is_empty() && pom.is_file()).then(|| maven::MavenRoot {
             pom,
             jdk_version: self.jdk.as_ref().map(|jdk| jdk.java_version.clone()),
             use_cli: options.maven_use_cli,
+            windows: windows.homes(root),
         })
     }
 }
@@ -854,22 +860,43 @@ fn discover_window_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// 各个窗口打开的工程根，用来判断两个目录是不是在同一个窗口里打开的。
-struct WindowRoots(Vec<Vec<PathBuf>>);
+struct WindowRoots {
+    projects: Vec<Vec<PathBuf>>,
+    /// The folders opened in each window
+    folders: Vec<Vec<PathBuf>>,
+}
 
 impl WindowRoots {
     /// 打开了 `dir` 的窗口。目录不在任何一个根下面时（聚合模块可以在工程根之外）算作每个窗口都有。
     fn windows_of(&self, dir: &Path) -> Vec<usize> {
-        if self.0.len() == 1 {
+        if self.projects.len() == 1 {
             return vec![0];
         }
-        let owners: Vec<usize> = (0..self.0.len())
-            .filter(|&window| self.0[window].iter().any(|root| dir.starts_with(root)))
+        let owners: Vec<usize> = (0..self.projects.len())
+            .filter(|&window| {
+                self.projects[window]
+                    .iter()
+                    .any(|root| dir.starts_with(root))
+            })
             .collect();
         if owners.is_empty() {
-            (0..self.0.len()).collect()
+            (0..self.projects.len()).collect()
         } else {
             owners
         }
+    }
+
+    /// The windows that have `root` as a project, each with the innermost folder opened there that
+    /// contains it.
+    fn homes(&self, root: &Path) -> Vec<(usize, PathBuf)> {
+        let is_root = |project: &PathBuf| project.as_os_str() == root.as_os_str();
+        let windows = (0..self.projects.len()).filter(|&w| self.projects[w].iter().any(is_root));
+        let folder = |window: usize| {
+            let folders = self.folders[window].iter().filter(|f| root.starts_with(f));
+            let innermost = folders.max_by_key(|folder| folder.as_os_str().len());
+            innermost.map_or(root, PathBuf::as_path).to_path_buf()
+        };
+        windows.map(|window| (window, folder(window))).collect()
     }
 }
 
@@ -884,6 +911,7 @@ fn share_window(a: &[usize], b: &[usize]) -> bool {
 pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> LoadedProject {
     let mut expanded: Vec<PathBuf> = Vec::new();
     let mut siblings: Vec<PathBuf> = Vec::new();
+    let folders = windows.to_vec();
     let mut windows: Vec<Vec<PathBuf>> = windows.to_vec();
     for window in &mut windows {
         let mut own = discover_window_roots(window);
@@ -915,7 +943,10 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
             expanded.push(sibling);
         }
     }
-    let windows = WindowRoots(windows);
+    let windows = WindowRoots {
+        projects: windows,
+        folders,
+    };
     let roots = &expanded;
     // Maven 的设置和 JDK 一样整个工作区共用：取第一个在 `java-analyzer.toml` 里写了 `[maven]` 的根
     maven_settings::set_project_setup(
@@ -924,7 +955,7 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
             .find_map(|root| configured_maven_setup(root))
             .unwrap_or_default(),
     );
-    let (mut merged, imports) = load_and_merge(roots, options);
+    let (mut merged, imports) = load_and_merge(roots, options, &windows);
     if roots.len() > 1 {
         let configured_jdk = roots.iter().find_map(|root| {
             let mut ignored = Vec::new();
@@ -1308,13 +1339,17 @@ fn link_modules_by_coordinates(
     inherit_module_dependencies(&mut graph.modules, &linked);
 }
 
-fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, Vec<RootImport>) {
+fn load_and_merge(
+    roots: &[PathBuf],
+    options: &LoadOptions,
+    windows: &WindowRoots,
+) -> (LoadedProject, Vec<RootImport>) {
     let mut modules = FxHashSet::default();
     let mut maven_roots = Vec::new();
     let mut setups = Vec::new();
     for root in roots {
         let setup = RootSetup::read(root, options);
-        let mut maven_root = setup.maven_root(root, options);
+        let mut maven_root = setup.maven_root(root, options, windows);
         if let Some(maven_root) = maven_root.as_mut().filter(|_| roots.len() > 1) {
             maven_root.use_cli &= !is_imported(root, maven_root, &mut modules);
         }
@@ -2421,6 +2456,182 @@ mod tests {
             .find(|module| module.name == "common-utils")
             .unwrap();
         assert_eq!(module.language_level, Some(17));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A parent POM that isn't installed is taken from another project of the same window: the only
+    /// one in the same opened folder, else the only one in the other folders.
+    #[test]
+    fn parent_in_another_open_project() {
+        let dir = std::env::temp_dir().join(format!("ja-other-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let parent_of = |name: &str, version: &str| {
+            format!(
+                "<parent><groupId>ja.test.other</groupId><artifactId>{name}</artifactId>\
+                 <version>{version}</version><relativePath/></parent>"
+            )
+        };
+        let parent = |path: &str, name: &str, body: &str| {
+            write(
+                &format!("{path}/pom.xml"),
+                &format!(
+                    "<project><groupId>ja.test.other</groupId><artifactId>{name}</artifactId>\
+                     <version>1</version>{body}</project>"
+                ),
+            )
+        };
+        let pom = |release: u32| {
+            format!(
+                "<packaging>pom</packaging><properties>\
+                 <maven.compiler.release>{release}</maven.compiler.release></properties>"
+            )
+        };
+        let app = |path: &str, version: &str| {
+            write(
+                &format!("{path}/pom.xml"),
+                &format!(
+                    "<project>{}<artifactId>app</artifactId></project>",
+                    parent_of("parent", version)
+                ),
+            )
+        };
+        app("one/app", "1");
+        parent("one/parent", "parent", &pom(17));
+        app("two/app", "1");
+        parent("two/parent", "parent", &pom(21));
+        // Two copies in one folder
+        app("twice/app", "1");
+        parent("twice/a", "parent", &pom(11));
+        parent("twice/b", "parent", &pom(17));
+        // A project that lists the parent, which is found as a project too
+        app("listed/app", "1");
+        parent("listed/parent", "parent", &pom(17));
+        parent(
+            "listed/all",
+            "all",
+            "<packaging>pom</packaging><modules><module>../parent</module></modules>",
+        );
+        // The parent of the parent is in a third project
+        app("chain/app", "1");
+        let top = parent_of("top", "1");
+        parent(
+            "chain/parent",
+            "parent",
+            &format!("{top}<packaging>pom</packaging>"),
+        );
+        parent("chain/top", "top", &pom(17));
+        // Not that parent
+        app("version/app", "2");
+        parent("version/parent", "parent", &pom(17));
+        app("range/app", "[1,2)");
+        parent("range/parent", "parent", &pom(17));
+        app("property/app", "${revision}");
+        write(
+            "property/parent/pom.xml",
+            &format!(
+                "<project><groupId>ja.test.other</groupId><artifactId>parent</artifactId>\
+                 <version>${{revision}}</version>{}</project>",
+                pom(17)
+            ),
+        );
+        // The parent of the parent is the root that lists it
+        app("back/app", "1");
+        parent(
+            "back/all/parent",
+            "parent",
+            "<parent><groupId>ja.test.other</groupId><artifactId>all</artifactId>\
+             <version>1</version></parent><packaging>pom</packaging>",
+        );
+        parent(
+            "back/all",
+            "all",
+            &format!("{}<modules><module>parent</module></modules>", pom(17)),
+        );
+        // Not a project of the window: it is in the sources of one
+        app("nested/app", "1");
+        parent("nested/app/src/fixture/parent", "parent", &pom(17));
+        app("jar/app", "1");
+        parent("jar/parent", "parent", "");
+
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+        type Case<'a> = (&'a [&'a [&'a str]], &'a [(&'a str, Option<u32>)]);
+        let cases: &[Case] = &[
+            (&[&["one"]], &[("one/app", Some(17))]),
+            (&[&["one/app", "one/parent"]], &[("one/app", Some(17))]),
+            (&[&["one/parent", "one/app"]], &[("one/app", Some(17))]),
+            // A folder in another one
+            (&[&["one", "one/app"]], &[("one/app", Some(17))]),
+            // Two checkouts: each uses its own copy
+            (
+                &[&["one", "two"]],
+                &[("one/app", Some(17)), ("two/app", Some(21))],
+            ),
+            (
+                &[&["two", "one"]],
+                &[("one/app", Some(17)), ("two/app", Some(21))],
+            ),
+            (
+                &[&["one/app", "one/parent", "two/parent"]],
+                &[("one/app", None)],
+            ),
+            (&[&["twice"]], &[("twice/app", None)]),
+            (&[&["twice", "one/parent"]], &[("twice/app", None)]),
+            (&[&["listed"]], &[("listed/app", Some(17))]),
+            (&[&["chain"]], &[("chain/app", Some(17))]),
+            (&[&["version"]], &[("version/app", None)]),
+            (&[&["range"]], &[("range/app", None)]),
+            (&[&["jar"]], &[("jar/app", None)]),
+            (&[&["property"]], &[("property/app", None)]),
+            (&[&["back"]], &[("back/app", Some(17))]),
+            // Only projects of the same window
+            (&[&["one/app"], &["one/parent"]], &[("one/app", None)]),
+            (
+                &[&["nested/app"], &["nested/app/src/fixture/parent"]],
+                &[("nested/app", None)],
+            ),
+            (&[&["twice"], &["twice/a"]], &[("twice/app", None)]),
+            // The windows choose different copies
+            (
+                &[&["one/app", "two/parent"], &["one"]],
+                &[("one/app", None)],
+            ),
+            (
+                &[&["one/app", "one/parent"], &["two/app", "two/parent"]],
+                &[("one/app", Some(17)), ("two/app", Some(21))],
+            ),
+        ];
+        for (windows, expected) in cases {
+            let roots: Vec<Vec<PathBuf>> = windows
+                .iter()
+                .map(|window| window.iter().map(|root| dir.join(root)).collect())
+                .collect();
+            let loaded = load_window_projects(&roots, &options);
+            for (app, level) in *expected {
+                let app = real_path(&dir.join(app));
+                let module = loaded
+                    .graph
+                    .modules
+                    .iter()
+                    .find(|m| real_path(&m.root) == app);
+                assert_eq!(
+                    module.unwrap().language_level,
+                    *level,
+                    "{windows:?} {app:?}"
+                );
+            }
+            let missing = loaded.messages.iter().any(|m| m.contains("ja.test.other"));
+            let expected = expected.iter().any(|(_, level)| level.is_none());
+            assert_eq!(missing, expected, "{windows:?} {:?}", loaded.messages);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
