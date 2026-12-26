@@ -3702,13 +3702,80 @@ fn assist_extract_constant_replace_all_occurrences() {
 }
 
 #[test]
-fn assist_extract_constant_replace_all_skips_shadowed_name() {
-    // 同名的局部变量会遮住常量，替换进去就变成另一个符号了。
+fn assist_extract_constant_avoids_shadowed_name() {
     let source = "class Main {\n    int f() {\n        int EXTRACTED = 1;\n        return EXTRACTED + 1024 + 1024;\n    }\n}\n";
-    assert_eq!(
-        assist_labels_on_selection(source, "1024", "extract_constant").len(),
-        1
+    let labels = assist_labels_on_selection(source, "1024", "extract_constant");
+    assert!(!labels.is_empty());
+    let text = assist_on_selection(source, "1024", "extract_constant").unwrap();
+    assert!(
+        text.contains("return EXTRACTED + EXTRACTED_2 + 1024;"),
+        "{text}"
     );
+    assert!(
+        text.contains("private static final int EXTRACTED_2 = 1024;"),
+        "{text}"
+    );
+    let all = assist_on_selection_nth(source, "1024", "extract_constant", 1).unwrap();
+    assert!(
+        all.contains("return EXTRACTED + EXTRACTED_2 + EXTRACTED_2;"),
+        "{all}"
+    );
+}
+
+#[test]
+fn assist_extract_constant_does_not_hide_inherited_fields() {
+    let source = "class Base { public static int EXTRACTED = 7; }\nclass Main extends Base {\n    static int f() { return 1 + 2; }\n}\nclass Other { int v = Main.EXTRACTED; }\n";
+    let text = assist_on_selection(source, "1 + 2", "extract_constant").unwrap();
+    assert!(text.contains("return EXTRACTED_2;"), "{text}");
+    assert!(
+        text.contains("private static final int EXTRACTED_2 = 1 + 2;"),
+        "{text}"
+    );
+    assert!(text.contains("Main.EXTRACTED;"), "{text}");
+}
+
+#[test]
+fn assist_extract_constant_preserves_initialization_order() {
+    for source in [
+        "class Main {\n    static int x = 1 + 2;\n}\n",
+        "class Main {\n    static int x;\n    static { x = 1 + 2; }\n}\n",
+    ] {
+        let text = assist_on_selection(source, "1 + 2", "extract_constant").unwrap();
+        let field = text
+            .find("private static final int EXTRACTED = 1 + 2;")
+            .unwrap();
+        let usage = text.find("x = EXTRACTED;").unwrap();
+        assert!(
+            field < usage || text.contains("x = Main.EXTRACTED;"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn assist_extract_constant_requires_non_abrupt_constant_expression() {
+    let source = "class Main { int f(boolean fail) { if (fail) return 1 / 0; return 0; } }";
+    assert!(assist_on_selection(source, "1 / 0", "extract_constant").is_none());
+    let source = "class Main { double f() { return 1.0 / 0.0; } }";
+    let text = assist_on_selection(source, "1.0 / 0.0", "extract_constant").unwrap();
+    assert!(
+        text.contains("private static final double EXTRACTED = 1.0 / 0.0;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn assist_extract_constant_qualifies_shadowed_string_type() {
+    for source in [
+        "class String {} class Main { Object f() { return \"string\"; } }",
+        "class Main<String> { Object f() { return \"string\"; } }",
+    ] {
+        let text = assist_on_selection(source, "\"string\"", "extract_constant").unwrap();
+        assert!(
+            text.contains("private static final java.lang.String EXTRACTED = \"string\";"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
