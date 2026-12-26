@@ -3587,6 +3587,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
                     base_db::Compilation {
                         sources,
                         class_dirs: Vec::from_iter((module == 8).then(|| class_dir.clone())),
+                        ..Default::default()
                     }
                 });
             }
@@ -3953,6 +3954,128 @@ public class T { }
             "/app/src/main/java/app/Main.java",
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// `--add-reads`、`--add-exports`（javac 25 逐条核对过）。
+    #[test]
+    fn module_compiler_args() {
+        let mut fx = fixture(
+            r#"
+//- /app/module-info.java
+module m.app { requires m.core; }
+//- /app/app/Main.java
+package app;
+import core.internal.Fn;
+class Main {
+    other.api.T t;
+    third.api.U u;
+    core.internal.Fn fn;
+}
+//- /app/other/api/Own.java
+package other.api;
+class Own { }
+//- /app/core/internal/Own.java
+package core.internal;
+class Own { }
+//- /core/module-info.java
+module m.core { requires m.third; exports core.api; }
+//- /core/core/api/Api.java
+package core.api;
+public class Api { }
+//- /core/core/internal/Fn.java
+package core.internal;
+public interface Fn { }
+//- /other/module-info.java
+module m.other { requires transitive m.third; exports other.api; }
+//- /other/other/api/T.java
+package other.api;
+public class T { }
+//- /third/module-info.java
+module m.third { exports third.api; }
+//- /third/third/api/U.java
+package third.api;
+public class U { }
+"#,
+        );
+        let roots: Vec<(String, u32, SourceRootKind)> = fx
+            .files
+            .iter()
+            .map(|file| {
+                let modules = ["/app/", "/core/", "/other/", "/third/"];
+                let module = modules.iter().position(|dir| file.path.starts_with(dir));
+                (
+                    file.path.clone(),
+                    module.unwrap() as u32,
+                    SourceRootKind::Main,
+                )
+            })
+            .collect();
+        let roots: Vec<_> = roots.iter().map(|(p, m, k)| (p.as_str(), *m, *k)).collect();
+        assign_modules_with_deps(&mut fx, &roots, &[(0, 1), (0, 2), (0, 3)]);
+        // [Main.java 里报在哪些行, other.api 的 Own.java, core.internal 的 Own.java]
+        let mut check = |set: usize, reads: &[(&str, &str)], exports: &[(&str, &str)]| {
+            let owned = |list: &[(&str, &str)]| {
+                let owned = list.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+                owned.collect::<Vec<_>>()
+            };
+            let ws = workspace(&fx.db);
+            let mut project = (**ws.project(&fx.db)).clone();
+            project.modules[0].compilations = Default::default();
+            project.modules[0].compilations[set].add_reads = owned(reads);
+            project.modules[0].compilations[set].add_exports = owned(exports);
+            ws.set_project(&mut fx.db).to(Arc::new(project));
+            let codes = |path: &str| {
+                let file = fx.files.iter().find(|f| f.path == path).unwrap();
+                let text = file.source.text(&fx.db).to_string();
+                let found = diagnostics(&fx.db, file.source, &DiagnosticsConfig::default());
+                let mut found: Vec<String> = found
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .map(|d| {
+                        let line = text[..usize::from(d.range.start())].matches('\n').count() + 1;
+                        format!("{line} {}", d.code.as_str())
+                    })
+                    .collect();
+                found.sort();
+                found.join(", ")
+            };
+            [
+                codes("/app/app/Main.java"),
+                codes("/app/other/api/Own.java"),
+                codes("/app/core/internal/Own.java"),
+            ]
+        };
+        let own = "m.app";
+        let internal = "m.core/core.internal";
+        let split = "1 split-package";
+        for (reads, exports, lines, own_other, own_internal) in [
+            (None, None, "2456", "", ""),
+            // m.third 经由 requires transitive 带进来；新读到的包不能和自己的包同名
+            (Some((own, "m.other")), None, "26", split, ""),
+            (Some((own, "m.third")), None, "246", "", ""),
+            // 没人 requires 的 m.other 在类路径上，可以和自己的包同名
+            (Some((own, "ALL-UNNAMED")), None, "26", "", ""),
+            (Some((own, "m.missing")), None, "2456", "", ""),
+            (Some(("m.core", "m.other")), None, "2456", "", ""),
+            (None, Some((internal, own)), "45", "", split),
+            (None, Some((internal, "ALL-UNNAMED")), "2456", "", ""),
+            // 导出了，但是没有读取
+            (None, Some(("m.other/other.api", own)), "2456", "", ""),
+        ] {
+            let main = lines
+                .chars()
+                .map(|line| format!("{line} inaccessible-member"));
+            let main = main.collect::<Vec<_>>().join(", ");
+            let (reads, exports) = (Vec::from_iter(reads), Vec::from_iter(exports));
+            let found = check(0, &reads, &exports);
+            assert_eq!(
+                found,
+                [&*main, own_other, own_internal],
+                "{reads:?} {exports:?}"
+            );
+            // 只给测试代码的参数不影响主代码
+            assert!(check(1, &reads, &exports)[0].starts_with("2 inaccessible-member, 4"));
+        }
     }
 
     /// `import module M;` 要求当前模块读取 M（#538）。

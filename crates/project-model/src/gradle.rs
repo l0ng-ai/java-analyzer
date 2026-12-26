@@ -437,6 +437,26 @@ allprojects { p ->
                 def preview = false
                 def release = null
                 def encoding = null
+                // 只取这两个参数：别的可能带密码。只读字面量，不运行构建脚本里的 toString
+                def mainCompilerArgs = []
+                try {
+                    def isValue = false
+                    compileTasks.findAll { it.name == 'compileJava' }.each { task ->
+                        task.options.compilerArgs.each { arg ->
+                            def text = ''
+                            try {
+                                text = JavaAnalyzerDirs.literal(arg)
+                            } catch (Throwable ignored) {
+                            }
+                            def isOption = !isValue && text in ['--add-reads', '--add-exports']
+                            if (isValue || isOption || text.startsWith('--add-reads=') || text.startsWith('--add-exports=')) {
+                                mainCompilerArgs << text
+                            }
+                            isValue = isOption
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
                 try {
                     compileTasks.each { task ->
                         JavaAnalyzerDirs.export(task, javaSets, sets, projectDir)
@@ -474,6 +494,7 @@ allprojects { p ->
                     preview      : preview,
                     release      : release,
                     encoding     : encoding,
+                    mainCompilerArgs: mainCompilerArgs,
                     sourceSets   : sets,
                 ])
             }
@@ -551,6 +572,9 @@ struct GradleProject {
     /// `JavaCompile.options.encoding`，`compileJava` 的优先
     #[serde(default)]
     encoding: Option<String>,
+    /// `compileJava` 的 `options.compilerArgs` 里的 `--add-reads` 和 `--add-exports`
+    #[serde(default)]
+    main_compiler_args: Vec<String>,
     #[serde(default)]
     source_sets: Vec<GradleSourceSet>,
     /// buildSrc 构建里的工程：它的类只给构建脚本用
@@ -1481,6 +1505,7 @@ fn compilation(
             .filter(|entry| !is_jar(entry) && !is_output(entry))
             .cloned()
             .collect(),
+        ..Compilation::default()
     }
 }
 
@@ -1644,15 +1669,20 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 project.name.clone(),
             ));
         }
+        let mut compilations = ["main", "test"].map(|name| {
+            let set = project.source_sets.iter().find(|set| set.name == name);
+            set.map(|set| compilation(&projects, project, set))
+                .unwrap_or_default()
+        });
+        let [main, _] = &mut compilations;
+        crate::read_module_args(main, &project.main_compiler_args);
+        // Gradle 把有模块描述的 jar 都放在模块路径上，`ALL-UNNAMED` 读不到它们
+        main.add_reads.retain(|(_, target)| target != "ALL-UNNAMED");
         import.modules.push(ModuleData {
             name: project.name.clone(),
             root: project.dir.clone(),
             source_roots,
-            compilations: ["main", "test"].map(|name| {
-                let set = project.source_sets.iter().find(|set| set.name == name);
-                set.map(|set| compilation(&projects, project, set))
-                    .unwrap_or_default()
-            }),
+            compilations,
             language_level: project
                 .language_level
                 .as_deref()
@@ -2456,6 +2486,22 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             test.class_dirs,
             ["/app/build/resources/main", "/classes"].map(PathBuf::from)
         );
+    }
+
+    /// 只有 `compileJava` 的参数进入模型。有模块描述的 jar 在模块路径上，`ALL-UNNAMED` 读不到
+    #[test]
+    fn module_args_of_compile_java() {
+        let model = serde_json::json!([{
+            "name": "app", "dir": "/app", "buildDir": "/app/build",
+            "mainCompilerArgs": ["--add-reads", "app=lib,ALL-UNNAMED", "--add-exports=lib/lib.internal=app"],
+            "sourceSets": [{"name": "main"}, {"name": "test"}]
+        }]);
+        let import = convert(serde_json::from_value(model).unwrap());
+        let [main, test] = &import.modules[0].compilations;
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(main.add_reads, [pair("app", "lib")]);
+        assert_eq!(main.add_exports, [pair("lib/lib.internal", "app")]);
+        assert_eq!(*test, Compilation::default());
     }
 
     /// Gradle 因 Isolated Projects 拒绝关掉配置缓存时把它也关掉再导出；第一次不传这些参数

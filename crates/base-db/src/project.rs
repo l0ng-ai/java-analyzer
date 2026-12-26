@@ -47,7 +47,7 @@ pub struct Dependency {
     pub scope: Scope,
 }
 
-/// 模块的 main 或 test 编译。只列构建脚本直接写成路径的目录。
+/// 模块的 main 或 test 编译。目录只列构建脚本直接写成路径的。
 ///
 /// 文件只归一个模块，但别的模块也可以编译它（Gradle 的 `compileJava { source "../old/src" }`、
 /// `srcDir "../old/src"`，Maven 的 build-helper-maven-plugin）。这里只用来避免把这样的类报成不存在。
@@ -56,6 +56,10 @@ pub struct Compilation {
     pub sources: Vec<CompiledDir>,
     /// 类路径上不进 [`ProjectGraph::libraries`] 的目录
     pub class_dirs: Vec<PathBuf>,
+    /// `--add-reads` 的 `(模块, 它另外读取的模块)`，后者可以是 `ALL-UNNAMED`。只有 main 的
+    pub add_reads: Vec<(String, String)>,
+    /// `--add-exports` 的 `(模块/包, 导出给的模块)`。只有 main 的
+    pub add_exports: Vec<(String, String)>,
 }
 
 /// 交给 javac 的一个源码目录。
@@ -145,7 +149,7 @@ pub struct ModuleData {
     pub name: String,
     pub root: PathBuf,
     pub source_roots: Vec<SourceRoot>,
-    /// main 和 test 的编译；不知道时为空
+    /// main 和 test 的编译；不知道的部分为空
     pub compilations: [Compilation; 2],
     /// Java 语言级别（8、11、17、21 …）；未知时为 `None`
     pub language_level: Option<u32>,

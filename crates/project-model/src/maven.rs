@@ -207,6 +207,8 @@ struct RawPom {
     compiler_test_release: Option<String>,
     /// maven-compiler-plugin 开了预览特性（`<enablePreview>` 或 `--enable-preview`）
     compiler_preview: Option<bool>,
+    /// 编译主代码的参数：maven-compiler-plugin 插件级的和 `default-compile` 的，未插值
+    main_compiler_args: Vec<String>,
     /// maven-compiler-plugin 的 `<encoding>`
     compiler_encoding: Option<String>,
     /// maven-toolchains-plugin 的 `<toolchains><jdk><version>`（原文，可能是区间或属性）
@@ -335,6 +337,7 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         {
                             all.merge(&own);
                         }
+                        pom.main_compiler_args.extend(main_compiler_args(plugin));
                     }
                     Some("maven-toolchains-plugin") => {
                         if let Some(version) = toolchain_jdk_version(plugin) {
@@ -489,6 +492,24 @@ fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
             id: Some(text(execution, "id").unwrap_or_else(|| "default".to_owned())),
             dirs: read(execution),
         }))
+        .collect()
+}
+
+/// maven-compiler-plugin 插件级的和 `default-compile` 的 `<compilerArgs>`、`<compilerArgument>`。
+fn main_compiler_args(plugin: &XmlNode) -> Vec<String> {
+    let executions = plugin.child("executions").into_iter();
+    let default_compile = executions
+        .flat_map(|e| e.children_named("execution"))
+        .filter(|execution| execution.child_text("id") == Some("default-compile"));
+    std::iter::once(plugin)
+        .chain(default_compile)
+        .filter_map(|node| node.child("configuration"))
+        .flat_map(|config| {
+            let list = config.child("compilerArgs").into_iter();
+            list.flat_map(|list| &list.children)
+                .chain(config.child("compilerArgument"))
+        })
+        .map(|arg| arg.text.clone())
         .collect()
 }
 
@@ -1586,6 +1607,8 @@ struct Effective {
     extra_test_sources: Vec<String>,
     added_sources: Vec<AddedSources>,
     compile_filters: [CompileFilter; 2],
+    /// 继承链上各处写的都算，和 `preview` 一样；子模块整份换掉父 POM 的参数时会多算
+    main_compiler_args: Vec<String>,
     /// 模块自己的 `<packaging>`，不继承
     packaging: Option<String>,
     build_dir: Option<String>,
@@ -2501,6 +2524,7 @@ impl Resolver {
             eff.extra_test_sources = parent.extra_test_sources.clone();
             eff.added_sources = parent.added_sources.clone();
             eff.compile_filters = parent.compile_filters.clone();
+            eff.main_compiler_args = parent.main_compiler_args.clone();
             eff.build_dir = parent.build_dir.clone();
             eff.output_dir = parent.output_dir.clone();
             eff.test_output_dir = parent.test_output_dir.clone();
@@ -2676,6 +2700,8 @@ impl Resolver {
         for (all, own) in eff.compile_filters.iter_mut().zip(&raw.compile_filters) {
             all.merge(own);
         }
+        eff.main_compiler_args
+            .extend(raw.main_compiler_args.iter().cloned());
         let mut seen = FxHashSet::default();
         eff.extra_sources
             .retain(|source| seen.insert(source.clone()));
@@ -3408,7 +3434,7 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
                     filters: filters.clone(),
                 })
                 .collect(),
-            class_dirs: Vec::new(),
+            ..Compilation::default()
         }
     })
 }
@@ -4614,11 +4640,15 @@ fn import_once(
             }
         }
         import.toolchain_jdk = import.toolchain_jdk.max(eff.toolchain);
+        let mut compilations = compilations(&eff);
+        let args = eff.main_compiler_args.iter();
+        let args: Vec<String> = args.map(|arg| interpolate(arg, &eff.properties)).collect();
+        crate::read_module_args(&mut compilations[0], &args);
         import.modules.push(ModuleData {
             name: eff.artifact.clone(),
             root: eff.dir.clone(),
             source_roots: roots,
-            compilations: compilations(&eff),
+            compilations,
             language_level: eff.level,
             test_language_level: eff.test_level,
             // JDK 的 API 整个工作区共用一份：测试代码用更高的 `--release` 编译时放宽到它
@@ -6426,6 +6456,53 @@ mod tests {
                 "{config}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编译主代码的参数从各处收集；只给测试代码的不算。
+    #[test]
+    fn main_compiler_args_from_every_level() {
+        let dir = temp_dir("compiler-args");
+        let args = |list: &str| {
+            format!("<configuration><compilerArgs>{list}</compilerArgs></configuration>")
+        };
+        let execution =
+            |id: &str, config: &str| format!("<execution><id>{id}</id>{config}</execution>");
+        let plugins = |body: &str| {
+            format!("<plugins><plugin><artifactId>maven-compiler-plugin</artifactId>{body}</plugin></plugins>")
+        };
+        let reads = |target: &str| format!("<arg>--add-reads</arg><arg>app={target}</arg>");
+        let both = "<configuration><compilerArgument>--add-reads=app=single</compilerArgument>\
+                    <testCompilerArgument>--add-reads=app=no</testCompilerArgument></configuration>";
+        let executions = [("default-compile", "main"), ("default-testCompile", "no")]
+            .map(|(id, target)| execution(id, &args(&reads(target))));
+        let executions = format!("<executions>{}</executions>", executions.concat());
+        write(
+            &dir.join("pom.xml"),
+            &format!(
+                "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+                 <packaging>pom</packaging><modules><module>app</module></modules>\
+                 <properties><v>parent</v></properties>\
+                 <build><pluginManagement>{}</pluginManagement>{}</build></project>",
+                plugins(&args(&reads("managed"))),
+                plugins(&args("<compilerArg>--add-reads=app=${v}</compilerArg>"))
+            ),
+        );
+        write(
+            &dir.join("app/pom.xml"),
+            &format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent><artifactId>app</artifactId>\
+                 <properties><v>child</v></properties><build>{}</build></project>",
+                plugins(&format!("{both}{executions}"))
+            ),
+        );
+        let mut resolver = resolver(dir.join("repo"));
+        let eff = resolver.effective(&dir.join("app/pom.xml"), 0).unwrap();
+        let args = eff.main_compiler_args.iter();
+        let found: Vec<String> = args.map(|arg| interpolate(arg, &eff.properties)).collect();
+        let expected = "--add-reads=app=child --add-reads app=managed --add-reads=app=single --add-reads app=main";
+        assert_eq!(found.join(" "), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

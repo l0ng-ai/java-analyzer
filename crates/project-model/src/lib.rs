@@ -203,6 +203,29 @@ pub struct UnresolvedDep {
     pub scope: Scope,
 }
 
+/// 从编译主代码的参数里读出 `--add-reads` 和 `--add-exports`（`--x=值`，或者值是下一个参数）。
+fn read_module_args(main: &mut base_db::Compilation, args: &[String]) {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        let list = match name {
+            "--add-reads" => &mut main.add_reads,
+            "--add-exports" => &mut main.add_exports,
+            _ => continue,
+        };
+        let value = value.or_else(|| args.next().map(String::as_str));
+        if let Some((from, targets)) = value.and_then(|value| value.split_once('=')) {
+            let targets = targets
+                .split([',', ' '])
+                .filter(|target| !target.is_empty());
+            list.extend(targets.map(|target| (from.to_owned(), target.to_owned())));
+        }
+    }
+}
+
 /// 让 `modules` 里列出的模块继承它们所依赖的模块的依赖（scope 按 Maven 的传递规则合成），
 /// 一直到不再变化。用在导入器没有展开传递依赖的地方：手动配置的模块依赖、Eclipse 插件之间的依赖、
 /// 跨工作区根的模块链接。
@@ -1758,6 +1781,33 @@ mod tests {
             [app_test_out, app_out, core_out, lib]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_args_forms() {
+        let args = [
+            "-Xlint:all",
+            "--add-reads",
+            "app=lib,java.sql",
+            "--add-reads=app=ALL-UNNAMED",
+            "--add-exports",
+            "java.base/sun.security.x509=other, app",
+            "-Akey=--add-reads",
+            "--add-exports java.base/sun.nio.ch=app",
+            "--add-exports",
+        ];
+        let mut main = base_db::Compilation::default();
+        read_module_args(&mut main, &args.map(str::to_owned));
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            let owned = list.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+            owned.collect()
+        };
+        assert_eq!(
+            main.add_reads,
+            pairs(&[("app", "lib"), ("app", "java.sql"), ("app", "ALL-UNNAMED")])
+        );
+        let x509 = "java.base/sun.security.x509";
+        assert_eq!(main.add_exports, pairs(&[(x509, "other"), (x509, "app")]));
     }
 
     #[test]
