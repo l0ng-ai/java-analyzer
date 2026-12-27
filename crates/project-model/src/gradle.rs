@@ -17,7 +17,7 @@ use base_db::{
     Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
     ModuleData, ModuleId, PathFilter, Scope, SourceRoot, SourceRootKind,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 const INIT_SCRIPT: &str = r#"
@@ -1466,17 +1466,20 @@ fn test_output(project: &GradleProject, entry: &Path) -> TestOutput {
 }
 
 fn compilation(
-    projects: &[GradleProject],
+    all_output_dirs: &FxHashSet<&PathBuf>,
+    library_ids: &FxHashMap<PathBuf, LibraryId>,
     project: &GradleProject,
     set: &GradleSourceSet,
 ) -> Compilation {
-    let is_jar =
-        |entry: &Path| entry.extension().is_some_and(|ext| ext == "jar") && !entry.is_dir();
+    let is_jar = |entry: &Path| {
+        entry.extension().is_some_and(|ext| ext == "jar")
+            && (library_ids.contains_key(entry) || !entry.is_dir())
+    };
     // 自己构建目录里的 jar 不进依赖，不知道里面有哪些类
     if set
         .classpath
         .iter()
-        .any(|entry| is_jar(entry) && entry.starts_with(&project.build_dir))
+        .any(|entry| entry.starts_with(&project.build_dir) && is_jar(entry))
     {
         return Compilation::default();
     }
@@ -1495,15 +1498,11 @@ fn compilation(
             filters: dir_filters.collect::<Option<_>>()?,
         })
     });
-    let is_output = |entry: &PathBuf| {
-        let mut sets = projects.iter().flat_map(|project| &project.source_sets);
-        sets.any(|set| set.output_dirs.contains(entry))
-    };
     let class_dirs = set.classpath.iter();
     Compilation {
         sources: sources.collect(),
         class_dirs: class_dirs
-            .filter(|entry| !is_jar(entry) && !is_output(entry))
+            .filter(|entry| !is_jar(entry) && !all_output_dirs.contains(entry))
             .cloned()
             .collect(),
         ..Compilation::default()
@@ -1516,14 +1515,15 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
 
     // 先排好模块下标，classpath 里指向别的子工程产物的条目要转成模块依赖
     let project_ids: Vec<ModuleId> = (0..projects.len()).map(|i| ModuleId(i as u32)).collect();
-    let owner_of = |path: &Path| -> Option<ModuleId> {
-        projects
-            .iter()
-            .zip(&project_ids)
-            .filter(|(p, _)| path.starts_with(&p.build_dir))
-            .max_by_key(|(p, _)| p.build_dir.components().count())
-            .map(|(_, id)| *id)
+    let owners = projects.iter().zip(&project_ids);
+    let build_dirs: FxHashMap<&Path, ModuleId> =
+        owners.map(|(p, id)| (p.build_dir.as_path(), *id)).collect();
+    let owner_of = |path: &Path| {
+        path.ancestors()
+            .find_map(|dir| build_dirs.get(dir).copied())
     };
+    let sets = projects.iter().flat_map(|project| &project.source_sets);
+    let all_output_dirs: FxHashSet<&PathBuf> = sets.flat_map(|set| &set.output_dirs).collect();
 
     for (idx, project) in projects.iter().enumerate() {
         let mut source_roots = Vec::new();
@@ -1581,7 +1581,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                         ],
                     },
                     None => {
-                        if !entry.is_file() {
+                        if !library_ids.contains_key(entry) && !entry.is_file() {
                             continue;
                         }
                         let id = *library_ids.entry(entry.clone()).or_insert_with(|| {
@@ -1677,7 +1677,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
         }
         let mut compilations = ["main", "test"].map(|name| {
             let set = project.source_sets.iter().find(|set| set.name == name);
-            set.map(|set| compilation(&projects, project, set))
+            set.map(|set| compilation(&all_output_dirs, &library_ids, project, set))
                 .unwrap_or_default()
         });
         let [main, _] = &mut compilations;
@@ -2921,6 +2921,54 @@ fi
             import.modules[0].dependencies,
             vec![dep(DependencyTarget::Module(ModuleId(1)), Scope::Compile)]
         );
+    }
+
+    #[test]
+    fn last_module_owns_a_shared_build_directory() {
+        let json = r#"[
+            {"name":"first","dir":"/w/first","buildDir":"/w/out","sourceSets":[]},
+            {"name":"last","dir":"/w/last","buildDir":"/w/out","sourceSets":[]},
+            {"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+                {"name":"main","classpath":["/w/out/libs/x.jar"]}]}
+        ]"#;
+        let import = convert(serde_json::from_str(json).unwrap());
+        let target = DependencyTarget::Module(ModuleId(1));
+        let scope = Scope::Compile;
+        assert_eq!(
+            import.modules[2].dependencies,
+            [Dependency { target, scope }]
+        );
+    }
+
+    /// A directory on the class path counts even when it is named like a jar, unless a module compiles into it.
+    #[test]
+    fn class_directories_leave_out_jars_and_outputs_of_every_module() {
+        let dir = temp_dir("class-directories");
+        let jar = touch_jar(&dir, "lib/a.jar");
+        let classes = dir.join("lib/classes.jar");
+        std::fs::create_dir_all(&classes).unwrap();
+        let output = dir.join("out/classes");
+        let module = |name: &str, output_dirs: &[&Path]| {
+            serde_json::json!({"name": name, "dir": dir.join(name), "buildDir": dir.join(name).join("build"),
+                "sourceSets": [{"name": "main", "classpath": [jar, classes, output],
+                                "outputDirs": output_dirs}]})
+        };
+        let model =
+            serde_json::json!([module("a", &[]), module("b", &[]), module("c", &[&output])]);
+        let import = convert(serde_json::from_value(model).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(import.libraries.len(), 1);
+        let library = Dependency {
+            target: DependencyTarget::Library(LibraryId(0)),
+            scope: Scope::Compile,
+        };
+        for module in &import.modules {
+            assert_eq!(module.dependencies, [library]);
+            assert_eq!(
+                module.compilations[0].class_dirs,
+                std::slice::from_ref(&classes)
+            );
+        }
     }
 
     fn temp_dir(name: &str) -> PathBuf {
