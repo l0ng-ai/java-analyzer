@@ -116,3 +116,39 @@ pub fn green_without_children(node: &SyntaxNode, kinds: &[SyntaxKind]) -> rowan:
         .collect();
     rowan::GreenNode::new(green.kind(), children)
 }
+
+// Visit the first significant token of the first direct NameRef in each
+// CLASS_TYPE node. This is the same selection as the AST accessors, but
+// does not construct a red node (or parent chain) for every descendant.
+// Order is intentionally unspecified; callers aggregate occurrences.
+pub fn visit_class_type_names(root: &SyntaxNode, mut visit: impl FnMut(&str, TextRange)) {
+    use rowan::NodeOrToken;
+
+    let green = root.green();
+    let mut stack = vec![(&*green, root.text_range().start())];
+    while let Some((node, start)) = stack.pop() {
+        let mut find_name = node.kind().0 == SyntaxKind::CLASS_TYPE as u16;
+        let mut offset = start;
+        for child in node.children() {
+            let len = child.text_len();
+            if let NodeOrToken::Node(child) = child {
+                if find_name && child.kind().0 == SyntaxKind::NAME_REF as u16 {
+                    find_name = false;
+                    let mut token_offset = offset;
+                    for item in child.children() {
+                        let len = item.text_len();
+                        if let NodeOrToken::Token(token) = item {
+                            if !SyntaxKind::from_u16(token.kind().0).is_trivia() {
+                                visit(token.text(), TextRange::at(token_offset, len));
+                                break;
+                            }
+                        }
+                        token_offset += len;
+                    }
+                }
+                stack.push((child, offset));
+            }
+            offset += len;
+        }
+    }
+}

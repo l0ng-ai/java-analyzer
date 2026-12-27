@@ -580,11 +580,11 @@ impl Session {
                         .with_context(|| unknown_name(&name))?,
                 )
             }
-            ast::Expr::FieldAccess(access) => match self.field_access(cx, access)? {
+            ast::Expr::FieldAccess(access) => match self.field_access(cx, access, true)? {
                 Access::Place(place) => Some(place),
                 Access::Val(_) => None,
             },
-            ast::Expr::ArrayAccess(access) => Some(self.element_place(cx, access)?),
+            ast::Expr::ArrayAccess(access) => Some(self.element_place(cx, access, true)?),
             _ => None,
         }
         .with_context(|| {
@@ -610,7 +610,7 @@ impl Session {
         let signature = match &place {
             Place::Local { signature, .. } => signature,
             Place::Field { field, .. } => &field.signature,
-            Place::Element { runtime, .. } => runtime,
+            Place::Element { declared, .. } => declared,
         };
         let value = self.convert_for_assignment(cx, value, signature, constant)?;
         // 求值和装箱会调用方法，栈帧 ID 随之更换：这里才取 `cx.frame`
@@ -623,9 +623,46 @@ impl Session {
                 declaring, field, ..
             } if field.is_static() => cx.vm.set_static_value(*declaring, field.id, &value)?,
             Place::Field { field, object, .. } => {
+                // Simple assignment evaluates and converts the RHS before
+                // the null check of the final instance-field receiver.
+                if *object == 0 {
+                    let ast::Expr::FieldAccess(access) = &target else {
+                        bail!(incomplete());
+                    };
+                    bail!(null_pointer(operand(access.receiver())?.syntax().text()));
+                }
                 cx.vm.set_object_value(*object, field.id, &value)?
             }
-            Place::Element { array, index, .. } => cx.vm.set_array_value(*array, *index, &value)?,
+            Place::Element {
+                array,
+                index,
+                declared,
+                runtime,
+            } => {
+                // JLS 15.26.1: RHS conversion precedes null/bounds checks;
+                // a covariant reference array's store check comes last.
+                if *array == 0 {
+                    let ast::Expr::ArrayAccess(access) = &target else {
+                        bail!(incomplete());
+                    };
+                    bail!(null_pointer(operand(access.array())?.syntax().text()));
+                }
+                check_array_bounds(&cx.vm, *array, *index)?;
+                if let Some(id) = value.object_id().filter(|_| runtime != declared) {
+                    let class = cx.vm.object_type(id)?;
+                    let signature = cx.vm.class_signature(class)?;
+                    anyhow::ensure!(
+                        is_subtype(&cx.vm, class, &signature, runtime)?,
+                        tr!(
+                            "java.lang.ArrayStoreException: {} 不能存入 {} 数组",
+                            "java.lang.ArrayStoreException: {} cannot be stored in an array of {}",
+                            signature_to_type_name(&signature),
+                            signature_to_type_name(runtime)
+                        )
+                    );
+                }
+                cx.vm.set_array_value(*array, *index, &value)?;
+            }
         }
         self.read_place(cx, &place)
     }
@@ -710,13 +747,18 @@ impl Session {
     }
 
     fn eval_field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Val> {
-        match self.field_access(cx, access)? {
+        match self.field_access(cx, access, false)? {
             Access::Place(place) => self.read_place(cx, &place),
             Access::Val(val) => Ok(val),
         }
     }
 
-    fn field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Access> {
+    fn field_access(
+        &mut self,
+        cx: &mut Cx,
+        access: &ast::FieldAccess,
+        defer_null_check: bool,
+    ) -> anyhow::Result<Access> {
         let name = access.name_ref().context(incomplete())?.text();
         let receiver_expr = operand(access.receiver())?;
         let receiver = self.eval(cx, &receiver_expr)?;
@@ -794,7 +836,7 @@ impl Session {
                     ));
                 };
                 // 静态字段不读接收者，接收者是 null 也合法
-                if id == 0 && !field.is_static() {
+                if id == 0 && !field.is_static() && !defer_null_check {
                     bail!(null_pointer(receiver_expr.syntax().text()));
                 }
                 if field.is_static() {
@@ -810,11 +852,16 @@ impl Session {
     }
 
     fn eval_array_access(&mut self, cx: &mut Cx, access: &ast::ArrayAccess) -> anyhow::Result<Val> {
-        let place = self.element_place(cx, access)?;
+        let place = self.element_place(cx, access, false)?;
         self.read_place(cx, &place)
     }
 
-    fn element_place(&mut self, cx: &mut Cx, access: &ast::ArrayAccess) -> anyhow::Result<Place> {
+    fn element_place(
+        &mut self,
+        cx: &mut Cx,
+        access: &ast::ArrayAccess,
+        defer_checks: bool,
+    ) -> anyhow::Result<Place> {
         let array_expr = operand(access.array())?;
         let array = self.eval(cx, &array_expr)?;
         let index = self.eval(cx, &operand(access.index())?)?;
@@ -829,7 +876,21 @@ impl Session {
         };
         let vm = cx.vm.clone();
         let (id, declared) = match array {
-            Val::Jdwp(Value::Object { id: 0, .. }, _) => {
+            Val::Jdwp(Value::Object { id: 0, .. }, signature) => {
+                // A known array type is enough to perform the assignment
+                // conversion even though its value is null.
+                if let Some(component) = signature
+                    .as_deref()
+                    .filter(|_| defer_checks)
+                    .and_then(|s| s.strip_prefix('['))
+                {
+                    return Ok(Place::Element {
+                        array: 0,
+                        index,
+                        declared: component.to_owned(),
+                        runtime: component.to_owned(),
+                    });
+                }
                 bail!(null_pointer(array_expr.syntax().text()))
             }
             Val::Jdwp(Value::Object { id, .. }, signature) => (id, signature),
@@ -848,11 +909,9 @@ impl Session {
                 array_expr.syntax().text()
             )
         );
-        let len = vm.array_length(id)?;
-        anyhow::ensure!(
-            (0..len).contains(&index),
-            "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {len}"
-        );
+        if !defer_checks {
+            check_array_bounds(&vm, id, index)?;
+        }
         let runtime = runtime[1..].to_owned();
         let declared = declared
             .as_deref()
@@ -2663,6 +2722,15 @@ impl Session {
     fn describe_value(&self, vm: &Vm, value: &Value, declared: Option<&str>) -> String {
         self.describe(vm, value, declared).value
     }
+}
+
+fn check_array_bounds(vm: &Vm, array: u64, index: i32) -> anyhow::Result<()> {
+    let len = vm.array_length(array)?;
+    anyhow::ensure!(
+        (0..len).contains(&index),
+        "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {len}"
+    );
+    Ok(())
 }
 
 /// 拆箱：包装类型对象的 `value` 字段；不是包装类型时返回 `None`。

@@ -5338,6 +5338,193 @@ fn evaluate_long_float_promotion_without_double_rounding() {
 }
 
 #[test]
+fn simple_assignment_defers_array_and_instance_field_faults_until_rhs() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("assignment-fault-order");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace = "";
+    static int[] nil = null, row = {1};
+    static Object[] covariant = new String[1];
+    static int[][] nested = {null};
+    static int[] saved = row;
+    static int shared = 1;
+    static Main absent = null;
+    int field = 1;
+    Main child;
+    static int badIndex() { trace += "i"; return 9; }
+    static int goodIndex() { trace += "i"; return 0; }
+    static int rhs() { trace += "r"; return 2; }
+    static int boom() { trace += "b"; throw new IllegalStateException(); }
+    static Integer noBox() { trace += "u"; return null; }
+    static Object wrong() { trace += "w"; return new Object(); }
+    static String right() { trace += "s"; return "ok"; }
+    static int replaceRow() { trace += "r"; row = new int[]{5}; return 7; }
+    public static void main(String[] args) {
+        trace = "";
+        System.out.println("case null"); // case-null
+        trace = "";
+        System.out.println("case bounds"); // case-bounds
+        trace = "";
+        System.out.println("case null boom"); // case-nboom
+        trace = "";
+        System.out.println("case bounds boom"); // case-bboom
+        trace = "";
+        System.out.println("case bounds unbox"); // case-unbox
+        trace = "";
+        System.out.println("case covariant bounds"); // case-cbounds
+        trace = "";
+        System.out.println("case covariant store"); // case-cstore
+        trace = "";
+        System.out.println("case null field"); // case-field
+        trace = "";
+        System.out.println("case null field boom"); // case-fboom
+        trace = "";
+        System.out.println("case successful array"); // case-success
+        System.out.println("row=" + row[0]);
+        trace = "";
+        System.out.println("nested intermediate"); // case-nested-intermediate
+        trace = "";
+        System.out.println("nested final null"); // case-nested-final
+        trace = "";
+        System.out.println("field intermediate"); // case-field-intermediate
+        trace = "";
+        System.out.println("static via null"); // case-static
+        trace = "";
+        System.out.println("covariant success"); // case-cvalid
+        trace = "";
+        System.out.println("covariant null"); // case-cnull
+        trace = "";
+        System.out.println("saved receiver"); // case-saved
+        System.out.println("saved=" + saved[0] + " row=" + row[0] + " shared=" + shared);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.Main", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let cases = [
+        (
+            "case-null",
+            "nil[badIndex()] = rhs()",
+            "NullPointerException",
+            "ir",
+        ),
+        (
+            "case-bounds",
+            "row[badIndex()] = rhs()",
+            "ArrayIndexOutOfBoundsException",
+            "ir",
+        ),
+        (
+            "case-nboom",
+            "nil[badIndex()] = boom()",
+            "IllegalStateException",
+            "ib",
+        ),
+        (
+            "case-bboom",
+            "row[badIndex()] = boom()",
+            "IllegalStateException",
+            "ib",
+        ),
+        (
+            "case-unbox",
+            "row[badIndex()] = noBox()",
+            "NullPointerException",
+            "iu",
+        ),
+        (
+            "case-cbounds",
+            "covariant[badIndex()] = wrong()",
+            "ArrayIndexOutOfBoundsException",
+            "iw",
+        ),
+        (
+            "case-cstore",
+            "covariant[goodIndex()] = wrong()",
+            "ArrayStoreException",
+            "iw",
+        ),
+        (
+            "case-field",
+            "absent.field = rhs()",
+            "NullPointerException",
+            "r",
+        ),
+        (
+            "case-fboom",
+            "absent.field = boom()",
+            "IllegalStateException",
+            "b",
+        ),
+        ("case-success", "row[goodIndex()] = rhs()", "2", "ir"),
+        (
+            "case-nested-intermediate",
+            "nested[badIndex()][goodIndex()] = rhs()",
+            "ArrayIndexOutOfBoundsException",
+            "i",
+        ),
+        (
+            "case-nested-final",
+            "nested[goodIndex()][badIndex()] = rhs()",
+            "NullPointerException",
+            "iir",
+        ),
+        (
+            "case-field-intermediate",
+            "absent.child.field = rhs()",
+            "NullPointerException",
+            "",
+        ),
+        ("case-static", "absent.shared = rhs()", "2", "r"),
+        (
+            "case-cvalid",
+            "covariant[goodIndex()] = right()",
+            "\"ok\"",
+            "is",
+        ),
+        ("case-cnull", "covariant[goodIndex()] = null", "null", "i"),
+        ("case-saved", "row[goodIndex()] = replaceRow()", "7", "ir"),
+    ];
+    let breakpoints: Vec<_> = cases
+        .iter()
+        .map(|(label, expression, _, _)| {
+            json!({"line": line_of(text, &format!("// {label}")),
+               "logMessage": format!("{label}:{{{expression}}} trace={{trace}}")})
+        })
+        .collect();
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": breakpoints}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    let output = client.output.replace("\r\n", "\n");
+    for (label, _, error, trace) in cases {
+        let line = output
+            .lines()
+            .find(|line| line.starts_with(&format!("{label}:")))
+            .unwrap_or_else(|| panic!("Missing {label}: {output}"));
+        assert!(
+            line.contains(error) && line.ends_with(&format!(" trace=\"{trace}\"")),
+            "{label}: {line}\n{output}"
+        );
+    }
+    assert!(output.contains("row=2\n"), "{output}");
+    assert!(output.contains("saved=7 row=5 shared=2\n"), "{output}");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn evaluate_null_method_receiver_after_arguments_and_allow_static_calls() {
     let jdk = require_jdk!();
     let dir = temp_dir("null-call-order");

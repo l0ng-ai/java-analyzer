@@ -4641,6 +4641,57 @@ fn default_method_conflicts(
                 || return_type_compatible(db, platform, &m.ret, &n.ret, true))
             && copies.is_some()
     };
+    // 枚举常量的类体自己覆写了，枚举的冲突还在，仍然报在常量上
+    let is_enum_constant_body = data.flags.contains(Modifiers::ANONYMOUS)
+        && hir::direct_supers(db, class)
+            .iter()
+            .any(|sup| class_header(db, *sup).is_some_and(|d| d.kind == ClassKind::Enum));
+    // 形参写成原始类型的方法也覆写这一组（子签名，JLS §8.4.2），但签名不同，不在组里。
+    // 类里的方法压过接口方法，离这个类最近的那个算数。只用来去掉冲突；说不准就照常报
+    let settled_by_raw_override = |group: &[&InheritedMethod]| {
+        let erased: Vec<Ty> = group[0]
+            .params
+            .iter()
+            .map(|p| p.erasure(db, platform))
+            .collect();
+        let candidates: Vec<&InheritedMethod> = methods
+            .iter()
+            .filter(|n| {
+                n.name == group[0].name
+                    && !(is_enum_constant_body && n.owner == class)
+                    && is_inherited(db, class, n)
+                    && !group.iter().any(|m| m.id == n.id)
+                    && same_tys(db, platform, &method_sig(db, n.id).params, &erased)
+            })
+            .collect();
+        let overrides_group = |n: &InheritedMethod| {
+            let throws = &method_sig(db, n.id).throws;
+            let unclear = |ty: &Ty| ty.contains_unknown() || ty.mentions_params_where(&|_| true);
+            !n.flags.is_static()
+                && n.rank() == 3
+                && (!n.is_abstract() || n.owner_is_interface || data.flags.is_abstract())
+                && !n.ret.contains_unknown()
+                && hir::method_data(db, n.id).is_some_and(|d| d.type_params.is_empty())
+                && group.iter().all(|m| {
+                    let overridden = &method_sig(db, m.id).throws;
+                    return_type_compatible(db, platform, &n.ret, &m.ret, n.is_abstract())
+                        && !throws.iter().chain(overridden.iter()).any(unclear)
+                        && wider_checked_exception(db, platform, throws, overridden).is_none()
+                })
+        };
+        if let Some(n) = candidates
+            .iter()
+            .find(|n| n.owner == class || !n.owner_is_interface)
+        {
+            return overrides_group(n);
+        }
+        candidates.iter().all(|n| overrides_group(n))
+            && candidates.iter().any(|n| {
+                group
+                    .iter()
+                    .all(|m| hir::is_subclass_of(db, n.owner, m.owner))
+            })
+    };
     let mut same_in_copies = FxHashMap::default();
     for group in groups {
         if !group.iter().any(|m| is_default_method(m))
@@ -4719,6 +4770,17 @@ fn default_method_conflicts(
             .copied()
             .filter(|m| m.is_abstract())
             .collect();
+        let conflict = match (defaults.len(), abstracts.len()) {
+            (0, _) | (1, 0) => false,
+            (1, _) => data.is_interface() || data.flags.is_abstract(),
+            _ => true,
+        };
+        // 有几份副本时，看到的可能不是这个文件看得见的那一份
+        if !conflict
+            || copies.as_ref().is_some_and(Vec::is_empty) && settled_by_raw_override(&group)
+        {
+            continue;
+        }
         let class_name = class_header(db, class).map_or_else(
             || class.binary_name(db).to_string(),
             |header| header.name.to_string(),
@@ -4746,19 +4808,17 @@ fn default_method_conflicts(
         } else if let ([default], [abstract_method, ..]) =
             (defaults.as_slice(), abstracts.as_slice())
         {
-            if data.is_interface() || data.flags.is_abstract() {
-                let default_owner = owner_name(default.owner);
-                let abstract_owner = owner_name(abstract_method.owner);
-                let method = method_name(default);
-                out.push(error(
-                    range,
-                    DiagnosticCode::IncompatibleDefaults,
-                    base_db::tr!(
-                        "类型 `{default_owner}` 和 `{abstract_owner}` 不兼容：`{class_name}` 同时继承了 `{method}` 的默认方法和抽象声明",
-                        "Types `{default_owner}` and `{abstract_owner}` are incompatible; `{class_name}` inherits abstract and default for `{method}`"
-                    ),
-                ));
-            }
+            let default_owner = owner_name(default.owner);
+            let abstract_owner = owner_name(abstract_method.owner);
+            let method = method_name(default);
+            out.push(error(
+                range,
+                DiagnosticCode::IncompatibleDefaults,
+                base_db::tr!(
+                    "类型 `{default_owner}` 和 `{abstract_owner}` 不兼容：`{class_name}` 同时继承了 `{method}` 的默认方法和抽象声明",
+                    "Types `{default_owner}` and `{abstract_owner}` are incompatible; `{class_name}` inherits abstract and default for `{method}`"
+                ),
+            ));
         }
     }
 }

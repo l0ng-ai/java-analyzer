@@ -943,7 +943,7 @@ impl WindowRoots {
     /// The windows that have `root` as a project, each with the innermost folder opened there that
     /// contains it.
     fn homes(&self, root: &Path) -> Vec<(usize, PathBuf)> {
-        let is_root = |project: &PathBuf| project.as_os_str() == root.as_os_str();
+        let is_root = |project: &PathBuf| project == root;
         let windows = (0..self.projects.len()).filter(|&w| self.projects[w].iter().any(is_root));
         let folder = |window: usize| {
             let folders = self.folders[window].iter().filter(|f| root.starts_with(f));
@@ -2941,6 +2941,11 @@ mod tests {
             // The windows choose different copies
             (
                 &[&["one/app", "two/parent"], &["one"]],
+                &[("one/app", None)],
+            ),
+            // The same with the path written in another way
+            (
+                &[&["one/app/", "two/parent"], &["one"]],
                 &[("one/app", None)],
             ),
             (

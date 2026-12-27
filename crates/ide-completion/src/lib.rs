@@ -293,7 +293,7 @@ fn finish(
             qualifier,
             location,
         } if qualifier.is_empty() && *location != TypeLocation::Annotation => {
-            Some(type_position_usage(ctx))
+            Some(type_position_usage(&ctx.original_root, ctx.offset))
         }
         _ => None,
     };
@@ -437,26 +437,22 @@ fn apply_usage_frequency(
 }
 
 /// 本文件里每个简单名被写成类型（声明、`new`、强转、类型实参……）的次数，不含正在输入的这一处。
-fn type_position_usage(ctx: &CompletionContext<'_>) -> rustc_hash::FxHashMap<String, i32> {
+fn type_position_usage(
+    root: &syntax::SyntaxNode,
+    offset: TextSize,
+) -> rustc_hash::FxHashMap<String, i32> {
     let mut counts: rustc_hash::FxHashMap<String, i32> = rustc_hash::FxHashMap::default();
-    for node in ctx.original_root.descendants() {
-        if node.kind() != syntax::SyntaxKind::CLASS_TYPE {
-            continue;
+    syntax::algo::visit_class_type_names(root, |name, range| {
+        if range.contains_inclusive(offset) {
+            return;
         }
-        let Some(name) = node
-            .children()
-            .find_map(<syntax::ast::NameRef as syntax::AstNode>::cast)
-        else {
-            continue;
-        };
-        let Some(token) = name.ident_token() else {
-            continue;
-        };
-        if token.text_range().contains_inclusive(ctx.offset) {
-            continue;
+        match counts.get_mut(name) {
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(name.to_owned(), 1);
+            }
         }
-        *counts.entry(token.text().to_owned()).or_insert(0) += 1;
-    }
+    });
     counts
 }
 
@@ -480,5 +476,55 @@ pub fn resolve_definition(
             Some(Definition::Field(FieldId { class, idx: *idx }))
         }
         CompletionResolve::ConfigKey { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod type_usage_tests {
+    use super::*;
+
+    #[test]
+    fn type_usage_matches_ast_at_every_cursor_boundary() {
+        use syntax::AstNode;
+        for source in [
+            r#"package p; import java.util.Map; class A<T extends Map<String, Integer>> {
+                @Ann String name; java.util.List<? extends String[]> xs;
+                T m(@Ann T value) { Object a = new java.util.ArrayList<String>();
+                    return (T) a;
+                }
+            }"#,
+            "class A { Map<String,List<Foo>> xs; void f() { var x = (String) value; } }",
+            "class A { java.util. /*comment*/ List<Str /*missing closing bracket*/ x; }",
+            r#"class A { \u0053tring a; @Ann List<éclair> b; A. /*comment*/ B c; }"#,
+            "record R(java.util.List<String> values) { R { String a = null; } }",
+            "class A { Foo<Bar<Baz<Qux>>>> malformed; void f() { new Bad<(); } }",
+            "class A { String[] a; String b; int i; Object o = String.class; }",
+        ] {
+            let root = syntax::ast::CompilationUnit::parse(source).syntax_node();
+            for offset in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+                let offset = TextSize::from(offset as u32);
+                let mut expected = rustc_hash::FxHashMap::<String, i32>::default();
+                for node in root
+                    .descendants()
+                    .filter(|node| node.kind() == syntax::SyntaxKind::CLASS_TYPE)
+                {
+                    let Some(token) = node
+                        .children()
+                        .find_map(syntax::ast::NameRef::cast)
+                        .and_then(|name| name.ident_token())
+                    else {
+                        continue;
+                    };
+                    if !token.text_range().contains_inclusive(offset) {
+                        *expected.entry(token.text().to_owned()).or_default() += 1;
+                    }
+                }
+                assert_eq!(
+                    type_position_usage(&root, offset),
+                    expected,
+                    "{source} at {offset:?}"
+                );
+            }
+        }
     }
 }
