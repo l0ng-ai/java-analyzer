@@ -66,10 +66,37 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
                 if !interfaces {
                     continue;
                 }
+                let mut types = node.children().filter_map(ast::Type::cast).peekable();
+                let Some(first) = types.next() else {
+                    continue;
+                };
+                if types.peek().is_none() {
+                    continue;
+                }
                 let mut seen = Vec::new();
-                for ty in node.children().filter_map(ast::Type::cast) {
+                let mut seen_interfaces = Vec::new();
+                for ty in std::iter::once(first).chain(types) {
                     let text = normalized(ty.syntax());
-                    if seen.contains(&text) && !wrong_kind.contains(&ty.syntax().text_range()) {
+                    // JLS 8.1.5 / 9.1.3: direct interfaces must have distinct
+                    // declarations, even with different qualifications or type arguments.
+                    let class = view
+                        .sema
+                        .resolve_type(file, &ty)
+                        .as_class()
+                        .filter(|&class| {
+                            hir::class_header(db, class).is_some_and(|d| d.is_interface())
+                        });
+                    let repeated_interface = class.is_some_and(|class| {
+                        if seen_interfaces.contains(&class) {
+                            true
+                        } else {
+                            seen_interfaces.push(class);
+                            false
+                        }
+                    });
+                    if (seen.contains(&text) || repeated_interface)
+                        && !wrong_kind.contains(&ty.syntax().text_range())
+                    {
                         push(
                             ty.syntax().text_range(),
                             DiagnosticCode::InvalidSupertype,
