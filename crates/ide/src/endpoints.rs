@@ -613,7 +613,7 @@ enum Scan {
 }
 
 /// 一个文件里和契约接口有关的类型。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_shapes(db: &dyn Db, file: SourceFile, scan: Scan) -> Arc<Vec<TypeShape>> {
     let text: &str = file.text(db);
     if !text.contains("implements")
@@ -910,7 +910,7 @@ fn push_endpoints(
 }
 
 /// 一个文件里的端点（`module` 还没有填）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_endpoints(db: &dyn Db, file: SourceFile) -> Arc<Vec<Endpoint>> {
     let text: &str = file.text(db);
     // 绝大多数文件没有端点：先按文本筛一遍，不解析
@@ -926,7 +926,7 @@ fn file_endpoints(db: &dyn Db, file: SourceFile) -> Arc<Vec<Endpoint>> {
 }
 
 /// 只筛选能提供 HTTP 方法的注解。类名中的 `Mapping` 和 `Exchange` 不必触发解析。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn may_have_route_annotation(db: &dyn Db, file: SourceFile) -> bool {
     let text = file.text(db);
     // `@` 本身也可能是 Unicode 转义。拿不准的名字仍交给语法树判断。
@@ -971,7 +971,7 @@ fn may_have_route_annotation(db: &dyn Db, file: SourceFile) -> bool {
 }
 
 /// 工作区里的全部端点（服务端和客户端）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
     let files = workspace(db).files(db);
     let workspace_files = files.workspace_files();
@@ -1075,7 +1075,7 @@ struct ModuleWebConfig {
 }
 
 /// 每个模块（按编号）的 [`ModuleWebConfig`]。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn module_web_configs(db: &dyn Db) -> Arc<Vec<ModuleWebConfig>> {
     let ws = workspace(db);
     let mut res = vec![ModuleWebConfig::default(); ws.project(db).modules.len()];
@@ -1245,7 +1245,7 @@ fn matching_clients(db: &dyn Db, servers: &[&Endpoint]) -> Vec<Endpoint> {
 /// 文件里的端点只来自它自己的映射（`file_endpoints`）和它里面契约相关类型的方法（`file_shapes`，
 /// 见 `contract_endpoints`）。这里是这些方法的名字和映射字符串所在的范围：每个方法一个名字的范围，
 /// 有映射字符串时再加一个从第一个到最后一个字符串的范围。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn endpoint_ranges(db: &dyn Db, file: SourceFile) -> Arc<Vec<TextRange>> {
     let mut ranges = Vec::new();
     let mut push = |focus: TextRange, literals: &[TextRange]| {

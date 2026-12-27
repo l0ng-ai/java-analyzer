@@ -189,7 +189,7 @@ struct LocalClassInfo {
     scope_end: DeclIdx,
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_local_classes(db: &dyn Db, file: SourceFile) -> Arc<Vec<LocalClassInfo>> {
     Arc::new(
         item_tree(db, file)

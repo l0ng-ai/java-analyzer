@@ -702,7 +702,7 @@ impl BodySource {
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_source(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> Option<Arc<BodySource>> {
     let (file, node) = body_syntax(db, body)?;
     let anchor = body_anchor(&node);
@@ -726,7 +726,7 @@ pub fn infer(db: &dyn Db, body: BodyId) -> Arc<InferenceResult> {
 
 /// 把按相对位置存放的推断结果放到体在文件里的当前位置上。文件每次编辑后都会重新执行，
 /// 但只是换算位置，不重新推断。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn infer_located(db: &dyn Db, ws: base_db::Workspace, body: BodyId) -> Arc<InferenceResult> {
     let data = infer_tracked(db, ws, body);
     let offset = body_syntax(db, body)
@@ -740,7 +740,7 @@ fn infer_located(db: &dyn Db, ws: base_db::Workspace, body: BodyId) -> Arc<Infer
 //
 // 只依赖体自己的语法（[`body_source`]）和签名级的查询：别的体、别的文件里的编辑，
 // 以及让这个体挪动位置的编辑，都不会让它重新执行。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn infer_tracked(
     db: &dyn Db,
     ws: base_db::Workspace,

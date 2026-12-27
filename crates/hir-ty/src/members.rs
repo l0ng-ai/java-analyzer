@@ -857,14 +857,14 @@ fn canonical_params(params: &[Ty], method: MethodId, class: ClassId) -> Vec<Ty> 
 /// 合法的函数式接口描述符。
 ///
 /// 按类缓存，并且只看各个接口的签名：用到 lambda 的体依赖它，而不是接口和它的父接口的全部签名。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn functional_method_id(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) -> Option<MethodId> {
     // 泛型抽象方法也返回：形参类型还要用它来“绑定”，是否合法由调用处的诊断判断
     single_abstract_method(db, class)
 }
 
 /// 唯一抽象方法是泛型方法时返回它（诊断用）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn generic_functional_method_id(
     db: &dyn Db,
     _ws: base_db::Workspace,

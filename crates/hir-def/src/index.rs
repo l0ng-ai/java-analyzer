@@ -38,7 +38,7 @@ pub enum ClassOrigin {
     Binary { container: u32 },
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn item_tree_and_map(db: &dyn Db, file: SourceFile) -> (Arc<ItemTree>, Arc<SourceMap>) {
     // 预热时对全部文件算条目树：不把语法树留到下一个 revision
     let parse = base_db::parse_uncached(db, file);
@@ -107,7 +107,7 @@ fn lombok_config_tracked(
 }
 
 /// 找得到的 `lombok.config` 都不影响 `what` 是否确定。不按目录分：只用来决定报不报，保守一些就够了。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace, what: Known) -> bool {
     lombok_config_files(db, ws)
         .iter()
@@ -117,7 +117,7 @@ fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace, what: Known)
 }
 
 /// 找得到的 `lombok.config` 里有 `lombok.accessors.*`。和上面一样不按目录分。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn lombok_configs_set_accessors(db: &dyn Db, ws: base_db::Workspace) -> bool {
     lombok_config_files(db, ws)
         .iter()
@@ -127,12 +127,12 @@ fn lombok_configs_set_accessors(db: &dyn Db, ws: base_db::Workspace) -> bool {
 }
 
 /// 文件的签名级摘要。方法体内的编辑不会改变返回值，salsa 因此不会让下游失效。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn item_tree(db: &dyn Db, file: SourceFile) -> Arc<ItemTree> {
     item_tree_and_map(db, file).0
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn source_map(db: &dyn Db, file: SourceFile) -> Arc<SourceMap> {
     item_tree_and_map(db, file).1
 }
@@ -145,7 +145,7 @@ pub fn decl_header(db: &dyn Db, file: SourceFile, decl: DeclIdx) -> Option<synta
     decl_header_tracked(db, file, decl).map(syntax::SyntaxNode::new_root)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn decl_header_tracked(db: &dyn Db, file: SourceFile, decl: DeclIdx) -> Option<syntax::GreenNode> {
     let root = base_db::parse(db, file).syntax_node();
     let node = source_map(db, file).to_node(decl, &root)?;
@@ -285,7 +285,7 @@ pub struct ItemTreeChunk {
 const CHUNK_SIZE: usize = 128;
 
 /// 工作区源码文件（按文件号排序）和它们的角色。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn sorted_workspace_files(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -300,7 +300,7 @@ pub(crate) fn sorted_workspace_files(
     )
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn item_tree_chunk(db: &dyn Db, _ws: base_db::Workspace, chunk: u32) -> Arc<ItemTreeChunk> {
     let files = sorted_workspace_files(db, workspace(db));
     let start = chunk as usize * CHUNK_SIZE;
@@ -346,7 +346,7 @@ pub(crate) struct ClassNamesChunk {
 
 // 每次编辑所在的组之后都会重新计算（很便宜），但只要类名没变，结果就和上次相等：
 // 全局类索引和模块图不必重建
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn class_names_chunk(db: &dyn Db, ws: base_db::Workspace, chunk: u32) -> Arc<ClassNamesChunk> {
     let chunk = item_tree_chunk(db, ws, chunk);
     Arc::new(ClassNamesChunk {
@@ -784,7 +784,7 @@ pub fn has_versioned_copy(db: &dyn Db, id: ClassId) -> bool {
 }
 
 // 每次探测要把类路径上每个 jar 的每个版本目录都问一遍，按类缓存
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn has_versioned_copy_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> bool {
     let Some(ClassOrigin::Binary { container }) = class_origin(db, id) else {
         return false;
@@ -815,7 +815,7 @@ pub fn class_data(db: &dyn Db, id: ClassId) -> Option<Arc<ClassData>> {
 
 // salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
 // 多参数的追踪函数会自动把参数驻留。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn class_data_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Option<Arc<ClassData>> {
     match class_origin(db, id)? {
         ClassOrigin::Source { file, idx } => {
@@ -934,7 +934,7 @@ fn direct_supers_query(db: &dyn Db, id: ClassId) -> Arc<Vec<ClassId>> {
 //
 // `RESOLVING_SUPERS` 只在经过 `direct_supers` 时截断循环；salsa 验证旧结果时会直接重算这个查询，
 // 另一个线程也可能正在算循环里的另一个类，这两种情况由 salsa 的不动点迭代收敛（从空表开始）。
-#[salsa::tracked(cycle_fn = direct_supers_cycle_fn, cycle_initial = direct_supers_cycle_initial)]
+#[salsa::tracked(returns(clone), cycle_initial = direct_supers_cycle_initial)]
 fn direct_supers_query_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -957,20 +957,12 @@ fn direct_supers_query_tracked(
 
 fn direct_supers_cycle_initial(
     _db: &dyn Db,
+    _query_id: salsa::Id,
+    _last_provisional_value: Option<&Arc<Vec<ClassId>>>,
     _ws: base_db::Workspace,
     _id: ClassId,
 ) -> Arc<Vec<ClassId>> {
     Arc::default()
-}
-
-fn direct_supers_cycle_fn(
-    _db: &dyn Db,
-    _value: &Arc<Vec<ClassId>>,
-    _count: u32,
-    _ws: base_db::Workspace,
-    _id: ClassId,
-) -> salsa::CycleRecoveryAction<Arc<Vec<ClassId>>> {
-    salsa::CycleRecoveryAction::Iterate
 }
 
 /// 直接父类型（父类在前，接口在后），已擦除类型实参。
@@ -1007,7 +999,7 @@ pub fn all_supers(db: &dyn Db, id: ClassId) -> Arc<Vec<ClassId>> {
 
 // salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
 // 多参数的追踪函数会自动把参数驻留。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn all_supers_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Arc<Vec<ClassId>> {
     Arc::new(collect_all_supers(db, id))
 }
@@ -1041,7 +1033,7 @@ pub fn source_direct_subtypes(db: &dyn Db) -> Arc<FxHashMap<ClassId, Vec<ClassId
     source_direct_subtypes_tracked(db, workspace(db))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn source_direct_subtypes_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,

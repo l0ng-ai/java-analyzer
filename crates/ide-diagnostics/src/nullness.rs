@@ -283,7 +283,7 @@ struct ScopeDefaults {
     modules: FxHashMap<Option<ModuleId>, Defaults>,
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn scope_defaults(db: &dyn Db) -> Arc<ScopeDefaults> {
     let mut res = ScopeDefaults::default();
     let workspace = base_db::workspace(db);
@@ -844,7 +844,7 @@ fn has_annotated_supers(db: &dyn Db, class: ClassId) -> bool {
 }
 
 // 跨文件共用：每个文件都要查一遍用到的类，逐个文件重算祖先太慢
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn has_annotated_supers_tracked(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) -> bool {
     hir::all_supers(db, class).iter().copied().any(|sup| {
         class_data(db, sup).is_some_and(|data| {

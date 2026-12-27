@@ -546,7 +546,7 @@ pub(crate) fn file_bodies_syntax(db: &dyn Db, file: SourceFile) -> Vec<(BodyId, 
         .collect()
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn bodies_tracked(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<BodyId>> {
     std::sync::Arc::new(compute_bodies_in_file(db, file))
 }
@@ -1011,7 +1011,7 @@ pub(crate) fn hierarchy_is_resolved(db: &dyn Db, class: hir::ClassId) -> bool {
 }
 
 /// 按类缓存：每个方法调用、每个带类型实参的名字都要判断一次。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn hierarchy_is_resolved_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -1028,7 +1028,7 @@ fn hierarchy_is_resolved_tracked(
 }
 
 /// 按需 import 和模块导入都解析得了：只有这样，解析不了的简单名才确定是错的。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
     let platform = hir::Platform::of_file(db, file);
     let tree = hir::item_tree(db, file);
@@ -1045,7 +1045,7 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
 /// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let tree = hir::item_tree(db, file);
     let mut known: FxHashSet<String> = tree
@@ -1503,7 +1503,7 @@ pub fn suspend_used_identifiers_lru(db: &mut dyn Db, suspend: bool) {
 
 /// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
 /// 在同一次编辑上共用一次遍历。
-#[salsa::tracked(lru = 64)]
+#[salsa::tracked(returns(clone), lru = 64)]
 pub fn used_identifiers_in_file(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let cu = base_db::parse(db, file).tree();
     Arc::new(used_identifiers(&cu))
@@ -2327,7 +2327,7 @@ pub fn whole_file_diagnostics(
 
 /// 默认配置下的诊断（缓存）。语言是缓存键的一部分：不同窗口的同一文件
 /// 不能互相复用已经按另一种界面语言缓存的文案。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn default_diagnostics(
     db: &dyn Db,
     file: SourceFile,
@@ -2730,7 +2730,7 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 ///
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
 /// 都不会让它重新执行。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_basic(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -2741,7 +2741,7 @@ fn body_basic(
 }
 
 /// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_full(
     db: &dyn Db,
     _ws: base_db::Workspace,
