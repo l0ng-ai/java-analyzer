@@ -5894,6 +5894,18 @@ fn evaluate_explicit_reference_cast_selects_java_overload() {
         "new Choice((CharSequence) \"value\").kind",
         "new Choice((Object) null).kind",
         "new Choice(text).kind",
+        "pick((Object) (CharSequence) text)",
+        "pick((CharSequence) (Object) text)",
+        "number((Number) null)",
+        "number((Integer) null)",
+        "number((Object) 7)",
+        "array((int[][][]) null)",
+        "join((Object) strings)",
+        "join((Object[]) strings)",
+        "join((Object[]) null)",
+        "join((Object) null)",
+        "join(strings)",
+        "new Choice((CharSequence) null).kind",
         "pick((Object) next())",
         "calls",
     ];
@@ -5912,6 +5924,8 @@ public class CastOverload {
     static int array(Cloneable x) { return 9; }
     static int array(Object[] x) { return 10; }
     static int array(String[] x) { return 11; }
+    static int join(Object... items) { return items == null ? -1 : items.length; }
+    static int exclusive(String value) { calls++; return 99; }
     static class Choice {
         int kind;
         Choice(Object x) { kind = 12; }
@@ -5921,7 +5935,7 @@ public class CastOverload {
     public static void main(String[] args) {
         String text = "value";
         Integer integer = 7;
-        String[] strings = {text};
+        String[] strings = {text, "other"};
         System.out.println("stop");
 "#
     .to_owned();
@@ -5940,6 +5954,35 @@ public class CastOverload {
     let stdout = String::from_utf8(oracle.stdout).unwrap();
     let expected: Vec<_> = stdout.lines().skip(1).collect();
     assert_eq!(expected.len(), expressions.len());
+
+    let invalid = [
+        "exclusive((Object) text)",
+        "exclusive((Object) null)",
+        "exclusive((CharSequence) \"value\")",
+    ];
+    let invalid_source = dir.join("invalid/demo/CastOverload.java");
+    std::fs::create_dir_all(dir.join("invalid-out")).unwrap();
+    for expr in invalid {
+        let invalid_program = program.replace(
+            "System.out.println(\"stop\");",
+            &format!("System.out.println({expr});"),
+        );
+        write(&invalid_source, &invalid_program);
+        let result = Command::new(tool(&jdk, "javac"))
+            .args(["-encoding", "UTF-8", "-XDrawDiagnostics"])
+            .arg("-d")
+            .arg(dir.join("invalid-out"))
+            .arg(&invalid_source)
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success()
+                && String::from_utf8_lossy(&result.stderr)
+                    .contains("compiler.err.cant.apply.symbol"),
+            "unexpected javac result for {expr}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 
     let mut client = Client::start();
     client.request(
@@ -5972,6 +6015,20 @@ public class CastOverload {
                 response["message"]
             ));
         }
+    }
+    // A cast to an incompatible reference type cannot silently invoke a
+    // runtime-only overload. The method must not run for rejected calls.
+    for expr in invalid {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expr, "frameId": frame, "context": "watch"}),
+        );
+        if response["success"] != json!(false) {
+            mismatches.push(format!("javac rejected {expr}, DAP accepted it"));
+        }
+    }
+    if client.evaluate(frame, "calls") != "1" {
+        mismatches.push("a rejected call executed, or an argument was evaluated twice".to_owned());
     }
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
