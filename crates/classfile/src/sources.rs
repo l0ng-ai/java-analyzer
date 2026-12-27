@@ -70,3 +70,39 @@ pub fn read_source(archive_path: &Path, relative: &str) -> Option<String> {
         .or_else(|| archive.zip.with(read))
         .flatten()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::read_source;
+    use std::{fs, io::Write};
+
+    #[test]
+    fn source_text_preserves_unicode_and_lossy_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!("ja-source-utf8-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sources.jar");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in [
+            (
+                "p/Valid.java",
+                "class Valid { String s = \"é😀\"; }".as_bytes(),
+            ),
+            ("p/Invalid.java", b"class Invalid { // \xff\xc3\n}" as &[u8]),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        assert_eq!(
+            read_source(&path, "p/Valid.java").as_deref(),
+            Some("class Valid { String s = \"é😀\"; }")
+        );
+        assert_eq!(
+            read_source(&path, "p/Invalid.java").as_deref(),
+            Some("class Invalid { // ��\n}")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
