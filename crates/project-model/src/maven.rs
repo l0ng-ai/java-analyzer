@@ -2148,8 +2148,8 @@ struct Resolver<'a> {
     missing_direct: Vec<MissingArtifact>,
     /// 工程自己的 POM 导入的 BOM 有找不到的
     missing_bom: bool,
-    /// [`Resolver::relocate`] 的结果：(坐标, 版本) → relocation 之后的 (坐标, 版本)
-    relocations: FxHashMap<(Coord, String), (Coord, String)>,
+    /// [`Resolver::relocate`] 的结果：(坐标, 版本, `expand_own`) → relocation 之后的 (坐标, 版本)
+    relocations: FxHashMap<(Coord, String, bool), (Coord, String)>,
     /// [`Resolver::imported_managed`] 的结果：按导入的 BOM（路径与读取身份，依次）共享
     imported_managed: FxHashMap<ImportedManagedKey, Arc<ManagedMap>>,
 }
@@ -2491,31 +2491,96 @@ impl Resolver<'_> {
     /// 坐标没变（只有 `<message>`）或绕成环时停下。
     ///
     /// 每条依赖边都要问一次，结果按坐标缓存，免得同一个 POM 反复读、反复解析。
-    fn relocate(&mut self, coord: &Coord, version: &str) -> (Coord, String) {
-        let key = (coord.clone(), version.to_owned());
+    ///
+    /// `expand_own`：relocation 里的 `${project.version}` 等也换成这个 POM 自己的坐标，见
+    /// [`Resolver::relocate_dependency`]。
+    fn relocate(&mut self, coord: &Coord, version: &str, expand_own: bool) -> (Coord, String) {
+        let key = (coord.clone(), version.to_owned(), expand_own);
         if let Some(relocated) = self.relocations.get(&key) {
             return relocated.clone();
         }
-        let relocated = self.follow_relocations(coord, version);
+        let relocated = self.follow_relocations(coord, version, expand_own);
         self.relocations.insert(key, relocated.clone());
         relocated
     }
 
-    fn follow_relocations(&self, coord: &Coord, version: &str) -> (Coord, String) {
+    /// 依赖的 relocation。`io.quarkus:quarkus-junit5` 的写着 `${project.version}`，版本是从 `<parent>` 继承的。
+    /// Maven 不按 relocation 找父 POM 和 BOM，所以只有依赖这样展开。
+    ///
+    /// Maven 对新坐标会再套一遍受管信息和排除项，这里没有：它们会改变结果时保留没展开的坐标，
+    /// 当作缺件交给 `mvn`。
+    fn relocate_dependency(&mut self, root: &Effective, pending: &Pending) -> (Coord, String) {
+        let unresolved = |(coord, version): &(Coord, String)| {
+            [&coord.group, &coord.artifact, version]
+                .into_iter()
+                .any(|value| value.contains("${"))
+        };
+        let old = pending.dep.coord();
+        let declared = self.relocate(&old, &pending.version, false);
+        if !unresolved(&declared) {
+            return declared;
+        }
+        let relocated = self.relocate(&old, &pending.version, true);
+        let (coord, version) = &relocated;
+        let mut key = pending.dep.managed_key();
+        key.0.clone_from(&coord.group);
+        key.1.clone_from(&coord.artifact);
+        // 直接依赖的版本和 scope 就是写的那个，不受管理
+        let managed = root.managed.get(&key).is_some_and(|managed| {
+            !managed.exclusions.is_empty()
+                || !pending.direct
+                    && (managed.scope.is_some()
+                        || managed.version.as_ref().is_some_and(|v| v != version))
+        });
+        let excluded = !pending.direct && is_excluded(&pending.exclusions, coord);
+        if unresolved(&relocated) || managed || excluded {
+            declared
+        } else {
+            relocated
+        }
+    }
+
+    fn follow_relocations(
+        &self,
+        coord: &Coord,
+        version: &str,
+        expand_own: bool,
+    ) -> (Coord, String) {
         let mut coord = coord.clone();
         let mut version = version.to_owned();
         let mut visited = FxHashSet::default();
         while visited.insert((coord.group.clone(), coord.artifact.clone(), version.clone())) {
-            let Some(raw) =
-                self.read_raw_pom_as(&self.pom_for(&coord, &version), PomRole::Descriptor)
-            else {
+            let path = self.pom_for(&coord, &version);
+            // Maven 不看工作区里的模块自己的 relocation；不展开时照旧
+            if expand_own && !path.starts_with(&self.repo) {
+                break;
+            }
+            let Some(raw) = self.read_raw_pom_as(&path, PomRole::Descriptor) else {
                 break;
             };
             let Some(relocation) = &raw.relocation else {
                 break;
             };
             let properties: FxHashMap<String, String> = raw.properties.into_iter().collect();
-            let resolve = |value: &str| interpolate(value, &properties);
+            let parent = raw.parent.as_ref();
+            let own = [
+                ("groupId", raw.group.as_ref().or(parent.map(|p| &p.group))),
+                ("artifactId", Some(&raw.artifact)),
+                (
+                    "version",
+                    raw.version.as_ref().or(parent.map(|p| &p.version)),
+                ),
+            ];
+            let resolve = |value: &str| {
+                let mut value = value.to_owned();
+                for (field, own) in own.iter().filter(|_| expand_own) {
+                    let Some(own) = own else { continue };
+                    for prefix in ["project", "pom"] {
+                        value = value.replace(&format!("${{{prefix}.{field}}}"), own);
+                    }
+                }
+                interpolate(&value, &properties)
+            };
             let group = relocation
                 .group
                 .as_deref()
@@ -2790,7 +2855,7 @@ impl Resolver<'_> {
                 self.local_range_version(&parent.group, &parent.artifact, &ranges, ".pom")
             })
             .unwrap_or_else(|| parent.version.clone());
-        let (relocated, version) = self.relocate(&coord, &version);
+        let (relocated, version) = self.relocate(&coord, &version, false);
         let installed = self.repo_pom(&relocated.group, &relocated.artifact, &version);
         let other = self
             .other_parent
@@ -2960,7 +3025,7 @@ impl Resolver<'_> {
                 continue;
             };
             self.repository_modules.insert(bom.coord());
-            let (bom_coord, version) = self.relocate(&bom.coord(), &version);
+            let (bom_coord, version) = self.relocate(&bom.coord(), &version, false);
             let path = self.pom_for(&bom_coord, &version);
             let bom_role = match role {
                 PomRole::Project | PomRole::Module | PomRole::Import => PomRole::Import,
@@ -3305,7 +3370,7 @@ impl Resolver<'_> {
             {
                 (pending.dep.coord(), pending.version.clone())
             } else {
-                self.relocate(&pending.dep.coord(), &pending.version)
+                self.relocate_dependency(root, &pending)
             };
             let kind = pending.dep.kind.as_deref().unwrap_or("jar");
             // POM 和 jar 是不同的构件；`test-jar` 和同一模块的普通依赖也是不同的构件，
@@ -11112,6 +11177,82 @@ The following files have been resolved:\n\
         assert_eq!(libs, ["h:new:1"]);
         assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `io.quarkus:quarkus-junit5` 这样的 POM：版本只写在 `<parent>` 里，relocation 写的是 `${project.version}`。
+    fn install_relocated_to_own_version(repo: &Path) {
+        write(
+            &repo.join("g/old/1/old-1.pom"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version></parent><artifactId>old</artifactId>\
+             <distributionManagement><relocation><artifactId>new</artifactId>\
+             <version>${project.version}</version></relocation></distributionManagement></project>",
+        );
+        install_version(repo, "new", "1", "");
+    }
+
+    #[test]
+    fn relocation_to_the_inherited_version() {
+        let dir = temp_dir("relocation-own-version");
+        let repo = dir.join("repo");
+        install_relocated_to_own_version(&repo);
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!(
+                "<dependencies>{}</dependencies>",
+                with_version(dep("old", ""), "1")
+            ),
+        );
+        assert_eq!(libs, ["g:new:1"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Maven 对新坐标再套一遍受管信息和排除项：会改变结果时仍算缺件，由 `mvn` 决定。
+    #[test]
+    fn managed_or_excluded_relocation_targets_are_left_to_maven() {
+        let excluded = "<exclusions><exclusion><groupId>g</groupId><artifactId>new</artifactId>\
+                        </exclusion></exclusions>";
+        let new = |version: &str, extra: &str| with_version(dep("new", extra), version);
+        let scope_only = new("1", "<scope>test</scope>").replace("<version>1</version>", "");
+        for (direct, managed, exclusions, resolved) in [
+            (false, new("1", ""), "", true),
+            (false, new("2", ""), "", false),
+            (false, scope_only, "", false),
+            (false, new("1", excluded), "", false),
+            (false, String::new(), excluded, false),
+            // 直接依赖的版本不受管理，受管的排除项照样生效
+            (true, new("2", ""), "", true),
+            (true, new("1", excluded), "", false),
+        ] {
+            let dir = temp_dir("relocation-managed");
+            let repo = dir.join("repo");
+            install_relocated_to_own_version(&repo);
+            install_version(&repo, "new", "2", "");
+            let old = dep("old", "");
+            install_version(
+                &repo,
+                "lib",
+                "1",
+                &format!("<dependencies>{old}</dependencies>"),
+            );
+            let own = if direct { old } else { dep("lib", exclusions) };
+            let (libs, resolver) = resolve_root(
+                &dir,
+                repo,
+                &format!(
+                    "<dependencyManagement><dependencies>{managed}</dependencies>\
+                     </dependencyManagement><dependencies>{own}</dependencies>"
+                ),
+            );
+            let case = format!("{direct} {managed} {exclusions}");
+            assert_eq!(libs.contains(&"g:new:1".to_owned()), resolved, "{case}");
+            assert!(!libs.contains(&"g:new:2".to_owned()), "{case}");
+            assert_eq!(resolver.missing.is_empty(), resolved, "{case}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// 依赖直接写了时间戳快照版本：构件在基础版本 `-SNAPSHOT` 的目录里，文件名带时间戳。
