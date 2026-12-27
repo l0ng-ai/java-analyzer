@@ -28,7 +28,7 @@ pub use crate::{
     class_paths::{ClassPaths, ModulePlatforms, PlatformPlan},
     interner::Interner,
     line_idx::{LineCol, LineIndex},
-    parse_cache::ParseCache,
+    parse_cache::{IdentifierCounts, ParseCache},
     project::{
         Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
         ModuleData, ModuleId, PathFilter, ProjectGraph, Scope, SourceRoot, SourceRootKind,
@@ -57,6 +57,7 @@ pub trait Db: salsa::Database {
 /// 一个源码文件。
 #[salsa::input(debug)]
 pub struct SourceFile {
+    #[returns(copy)]
     pub file_id: FileId,
     #[returns(ref)]
     pub text: Arc<str>,
@@ -280,7 +281,7 @@ pub fn suspend_parse_lru(db: &mut dyn Db, suspend: bool) {
 }
 
 /// 解析一个文件。语法树占内存较多，只保留最近使用的一批，其余按需重算。
-#[salsa::tracked(lru = 256)]
+#[salsa::tracked(returns(clone), lru = 256)]
 pub fn parse(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {
     let text = file.text(db);
     let file_id = file.file_id(db);
@@ -312,7 +313,7 @@ pub fn parse_uncached(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUn
     ast::CompilationUnit::parse(file.text(db))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn line_index(db: &dyn Db, file: SourceFile) -> Arc<LineIndex> {
     Arc::new(LineIndex::new(file.text(db)))
 }

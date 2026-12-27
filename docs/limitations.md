@@ -150,6 +150,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `maven-compiler-plugin` excludes them, although `javac` can still find an excluded class through
   its source path, when its `<includes>` and `<excludes>` belong to one execution or differ between
   POMs, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
+  A directory that several modules reach through symbolic links in their source roots is handled
+  like a borrowed directory: its files are loaded once, under one of these paths, and belong to
+  that module; the other modules do not report its classes as unresolved but do not know their
+  types. A file that is created or changed through another of these paths is loaded under that path
+  too until the next import. A link that is removed or retargeted while the server runs is noticed
+  when the next file changes or is saved.
 - **Another version of a dependency in the workspace**: a dependency on a module of another
   workspace folder points to that module's sources, whichever version is checked out. When the
   build uses the installed jar of another version, importing a top-level class that only this jar

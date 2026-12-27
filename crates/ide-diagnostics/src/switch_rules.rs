@@ -172,7 +172,7 @@ fn switch_expression(switch: &SyntaxNode, out: &mut Vec<Diagnostic>) {
             }) else {
                 continue;
             };
-            if completes(block.syntax(), || flow::block_completes(&block)) {
+            if completes(block.syntax(), || flow::block_completes(None, &block)) {
                 let range = block
                     .r_curly_token()
                     .map_or_else(|| block.syntax().text_range(), |t| t.text_range());

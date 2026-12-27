@@ -126,7 +126,7 @@ pub fn open_library_source(db: &dyn Db, class: ClassId) -> Option<(SourceFile, u
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn open_library_source_tracked(db: &dyn Db, class: ClassRef) -> Option<(SourceFile, u32)> {
     let class = class.id(db);
     let name = class.binary_name(db);

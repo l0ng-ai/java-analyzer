@@ -39,13 +39,22 @@ pub enum ClassOrigin {
     Binary { container: u32 },
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn item_tree_and_map(db: &dyn Db, file: SourceFile) -> (Arc<ItemTree>, Arc<SourceMap>) {
     // 预热时对全部文件算条目树：不把语法树留到下一个 revision
     let parse = base_db::parse_uncached(db, file);
-    let config = lombok_config(db, file.dir(db).clone());
-    let (tree, map) = lower_file_with(&parse.tree(), || file.name(db).clone(), config);
+    let (tree, map) = lower_source(db, file, &parse.tree());
     (Arc::new(tree), Arc::new(map))
+}
+
+/// `file` 的内容是 `cu` 时的条目树（文件名和 Lombok 配置照当前的）。
+pub fn lower_source(
+    db: &dyn Db,
+    file: SourceFile,
+    cu: &syntax::ast::CompilationUnit,
+) -> (ItemTree, SourceMap) {
+    let config = lombok_config(db, file.dir(db).clone());
+    lower_file_with(cu, || file.name(db).clone(), config)
 }
 
 // 没有参数的追踪函数，salsa 会把单元键驻留（intern），每次查询都要拿一次驻留表的分片锁；
@@ -108,7 +117,7 @@ fn lombok_config_tracked(
 }
 
 /// 找得到的 `lombok.config` 都不影响 `what` 是否确定。不按目录分：只用来决定报不报，保守一些就够了。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace, what: Known) -> bool {
     lombok_config_files(db, ws)
         .iter()
@@ -118,7 +127,7 @@ fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace, what: Known)
 }
 
 /// 找得到的 `lombok.config` 里有 `lombok.accessors.*`。和上面一样不按目录分。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn lombok_configs_set_accessors(db: &dyn Db, ws: base_db::Workspace) -> bool {
     lombok_config_files(db, ws)
         .iter()
@@ -128,12 +137,12 @@ fn lombok_configs_set_accessors(db: &dyn Db, ws: base_db::Workspace) -> bool {
 }
 
 /// 文件的签名级摘要。方法体内的编辑不会改变返回值，salsa 因此不会让下游失效。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn item_tree(db: &dyn Db, file: SourceFile) -> Arc<ItemTree> {
     item_tree_and_map(db, file).0
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn source_map(db: &dyn Db, file: SourceFile) -> Arc<SourceMap> {
     item_tree_and_map(db, file).1
 }
@@ -146,7 +155,7 @@ pub fn decl_header(db: &dyn Db, file: SourceFile, decl: DeclIdx) -> Option<synta
     decl_header_tracked(db, file, decl).map(syntax::SyntaxNode::new_root)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn decl_header_tracked(db: &dyn Db, file: SourceFile, decl: DeclIdx) -> Option<syntax::GreenNode> {
     base_db::rely_on_edited_sources(db);
     let root = base_db::parse(db, file).syntax_node();
@@ -287,7 +296,7 @@ pub struct ItemTreeChunk {
 const CHUNK_SIZE: usize = 128;
 
 /// 工作区源码文件（按文件号排序）和它们的角色。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn sorted_workspace_files(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -302,7 +311,7 @@ pub(crate) fn sorted_workspace_files(
     )
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn item_tree_chunk(db: &dyn Db, _ws: base_db::Workspace, chunk: u32) -> Arc<ItemTreeChunk> {
     let files = sorted_workspace_files(db, workspace(db));
     let start = chunk as usize * CHUNK_SIZE;
@@ -348,7 +357,7 @@ pub(crate) struct ClassNamesChunk {
 
 // 每次编辑所在的组之后都会重新计算（很便宜），但只要类名没变，结果就和上次相等：
 // 全局类索引和模块图不必重建
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn class_names_chunk(db: &dyn Db, ws: base_db::Workspace, chunk: u32) -> Arc<ClassNamesChunk> {
     let chunk = item_tree_chunk(db, ws, chunk);
     Arc::new(ClassNamesChunk {
@@ -473,7 +482,23 @@ fn register_backed_packages(
 ///
 /// 这是不看上下文的全局查找（源码优先，然后按类路径顺序），适合 JDK 里的知名类。
 /// 从某个文件出发解析名字时用 [`crate::lookup_class_from`]，它会选这个文件看得到的那一份。
+///
+/// Not the classes that only a [repackaged jar](classfile::JarContainer::repackaged) has: here nothing
+/// tells whether the module that asks compiles against the jar. [`lookup_any_class`] finds them too.
 pub fn lookup_class(db: &dyn Db, platform: Platform, binary_name: &str) -> Option<ClassId> {
+    lookup_any_class(db, platform, binary_name).filter(|_| {
+        let class_paths = workspace(db).class_paths(db);
+        !class_paths
+            .view(platform.index())
+            .is_only_repackaged(binary_name)
+            || source_class_index(db, platform)
+                .classes
+                .contains_key(binary_name)
+    })
+}
+
+/// [`lookup_class`] for a name that a class already has, such as one from the client.
+pub fn lookup_any_class(db: &dyn Db, platform: Platform, binary_name: &str) -> Option<ClassId> {
     if source_class_index(db, platform)
         .classes
         .contains_key(binary_name)
@@ -625,7 +650,31 @@ pub fn sibling_class(db: &dyn Db, of: ClassId, binary_name: &str) -> Option<Clas
 
 /// `class` 自己声明的成员类型 `name`（不看继承来的）。
 pub fn nested_class(db: &dyn Db, class: ClassId, name: &str) -> Option<ClassId> {
-    sibling_class(db, class, &format!("{}${name}", class.binary_name(db)))
+    nested_class_or_stray(db, class, name).map(|(found, _)| found)
+}
+
+/// 和 [`nested_class`] 相同，另外说明找到的是不是另一个版本的库里的：`class` 所在的 jar 里没有这个
+/// 成员类型，而按名字全局找到的那一份旁边有它自己的外层类。`class` 的 class 文件里登记了这个成员时不算，
+/// 只是 jar 里缺了它的 class 文件。
+pub(crate) fn nested_class_or_stray(
+    db: &dyn Db,
+    class: ClassId,
+    name: &str,
+) -> Option<(ClassId, bool)> {
+    let outer = class.binary_name(db);
+    let binary_name = format!("{outer}${name}");
+    let origin = class_origin(db, class)?;
+    if let Some(found) = class_in_origin(db, &binary_name, origin) {
+        return Some((found, false));
+    }
+    if matches!(origin, ClassOrigin::Source { .. }) {
+        return None;
+    }
+    let found = lookup_class(db, Platform::of_class(db, class), &binary_name)?;
+    let stray = class_origin(db, found)
+        .is_some_and(|origin| class_in_origin(db, &outer, origin).is_some())
+        && class_data(db, class).is_none_or(|data| data.nested.iter().all(|nested| nested != name));
+    Some((found, stray))
 }
 
 /// 直接外层的类。
@@ -685,7 +734,7 @@ fn container_hash(class_paths: &base_db::ClassPaths, container: u32) -> u64 {
 /// `from` 是拿到键的那个文件现在的平台：键是只有一个平台时发出的，就在这里找。
 pub fn class_by_key(db: &dyn Db, from: Platform, key: &str) -> Option<ClassId> {
     let Some((name, origin)) = key.split_once(COPY_SEPARATOR) else {
-        return lookup_class(db, from, key);
+        return lookup_any_class(db, from, key);
     };
     let class_paths = workspace(db).class_paths(db);
     let kind = origin.chars().next()?;
@@ -803,7 +852,7 @@ pub fn has_versioned_copy(db: &dyn Db, id: ClassId) -> bool {
 }
 
 // 每次探测要把类路径上每个 jar 的每个版本目录都问一遍，按类缓存
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn has_versioned_copy_tracked(db: &dyn Db, class: ClassRef) -> bool {
     let id = class.id(db);
     let Some(ClassOrigin::Binary { container }) = class_origin(db, id) else {
@@ -833,7 +882,7 @@ pub fn class_data(db: &dyn Db, id: ClassId) -> Option<Arc<ClassData>> {
     class_data_tracked(db, ClassKey::new(db, id))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn class_data_tracked<'db>(
     db: &'db dyn Db,
     key: ClassKey<'db>,
@@ -949,7 +998,7 @@ thread_local! {
 
 // `RESOLVING_SUPERS` 只在经过 `direct_supers` 时截断循环；salsa 验证旧结果时会直接重算这个查询，
 // 另一个线程也可能正在算循环里的另一个类，这两种情况由 salsa 的不动点迭代收敛（从空表开始）。
-#[salsa::tracked(cycle_fn = direct_supers_cycle_fn, cycle_initial = direct_supers_cycle_initial)]
+#[salsa::tracked(returns(clone), cycle_initial = direct_supers_cycle_initial)]
 fn direct_supers_query_tracked<'db>(db: &'db dyn Db, key: ClassKey<'db>) -> Arc<Vec<ClassId>> {
     let id = key.id(db);
     let Some(data) = crate::signatures::class_header_tracked(db, key) else {
@@ -967,17 +1016,13 @@ fn direct_supers_query_tracked<'db>(db: &'db dyn Db, key: ClassKey<'db>) -> Arc<
     Arc::new(res)
 }
 
-fn direct_supers_cycle_initial<'db>(_db: &'db dyn Db, _key: ClassKey<'db>) -> Arc<Vec<ClassId>> {
-    Arc::default()
-}
-
-fn direct_supers_cycle_fn<'db>(
+fn direct_supers_cycle_initial<'db>(
     _db: &'db dyn Db,
-    _value: &Arc<Vec<ClassId>>,
-    _count: u32,
+    _query_id: salsa::Id,
+    _last_provisional_value: Option<&Arc<Vec<ClassId>>>,
     _key: ClassKey<'db>,
-) -> salsa::CycleRecoveryAction<Arc<Vec<ClassId>>> {
-    salsa::CycleRecoveryAction::Iterate
+) -> Arc<Vec<ClassId>> {
+    Arc::default()
 }
 
 /// 直接父类型（父类在前，接口在后），已擦除类型实参。
@@ -1020,7 +1065,7 @@ pub fn all_supers(db: &dyn Db, id: ClassId) -> Arc<Vec<ClassId>> {
     all_supers_tracked(db, ClassKey::new(db, id))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn all_supers_tracked<'db>(db: &'db dyn Db, key: ClassKey<'db>) -> Arc<Vec<ClassId>> {
     Arc::new(collect_all_supers(db, key.id(db)))
 }
@@ -1054,7 +1099,7 @@ pub fn source_direct_subtypes(db: &dyn Db) -> Arc<FxHashMap<ClassId, Vec<ClassId
     source_direct_subtypes_tracked(db, workspace(db))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn source_direct_subtypes_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -1106,7 +1151,7 @@ pub fn permitted_subclasses(db: &dyn Db, id: ClassId) -> Option<Vec<ClassId>> {
 }
 
 /// 按类缓存：没写 `permits` 时要看声明所在的整个文件，别的文件里的方法体不能直接依赖它。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn permitted_subclasses_tracked<'db>(db: &'db dyn Db, key: ClassKey<'db>) -> Option<Vec<ClassId>> {
     let id = key.id(db);
     let data = class_data(db, id)?;

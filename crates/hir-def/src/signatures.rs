@@ -129,7 +129,7 @@ pub fn class_header_by_key(db: &dyn Db, key: ClassKey<'_>) -> Option<ClassHeader
     class_header_tracked(db, key)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn class_header_tracked<'db>(
     db: &'db dyn Db,
     key: ClassKey<'db>,
@@ -445,14 +445,14 @@ impl std::fmt::Debug for FileScope {
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
     base_db::rely_on_edited_sources(db);
     FileScope(item_tree(db, file))
 }
 
 /// 文件里各个类（含局部类、匿名类）的声明下标和二进制名，按声明下标排序。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn class_decls(db: &dyn Db, file: SourceFile) -> Arc<Vec<(DeclIdx, SmolStr)>> {
     let mut res: Vec<(DeclIdx, SmolStr)> = item_tree(db, file)
         .classes

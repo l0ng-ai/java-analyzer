@@ -30,7 +30,7 @@ pub(crate) fn field_never_constant(db: &dyn Db, field: FieldId) -> bool {
 }
 
 // 别的文件只依赖这个结论，字段所在文件的其它编辑不会让它们失效
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn field_never_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: FieldId) -> bool {
     let Some(f) = field_data(db, field) else {
         return false;
@@ -81,7 +81,7 @@ fn initializer_never_constant(declarator: &ast::VariableDeclarator) -> bool {
 }
 
 /// 不可能出现在常量表达式（JLS §15.29）里的写法。
-pub fn never_in_constant(kind: SyntaxKind) -> bool {
+fn never_in_constant(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::METHOD_CALL

@@ -82,6 +82,7 @@ struct ModuleInfoKey {
 
 pub struct LibraryFiles {
     cache_dir: PathBuf,
+    pub(crate) navigation: crate::library_navigation_cache::LibraryNavigationCache,
     /// (最外层类的二进制名, 容器路径, 是否反编译方法体) → 物化后的路径（`None` 表示确认无法物化）
     materialized: Mutex<FxHashMap<MaterializeKey, Option<PathBuf>>>,
     /// (归档, 条目) → module-info 物化路径；工程重新导入 / 挂源码时才由 `clear` 失效。
@@ -148,8 +149,9 @@ fn find_source_entry<R: Read + std::io::Seek>(
     let suffix = format!("/{entry}");
     archive
         .file_names()
-        .find(|name| *name == entry || name.ends_with(&suffix))
-        .map(str::to_owned)
+        .filter_map(Result::ok)
+        .find(|name| name.as_ref() == entry || name.ends_with(&suffix))
+        .map(|name| name.into_owned())
 }
 
 fn source_entry_name(archive_path: &Path, entry: &str) -> Option<String> {
@@ -178,6 +180,7 @@ impl LibraryFiles {
             .join("sources");
         LibraryFiles {
             cache_dir,
+            navigation: Default::default(),
             materialized: Mutex::new(FxHashMap::default()),
             module_info_paths: Mutex::new(FxHashMap::default()),
             path_containers: Mutex::new(FxHashMap::default()),
@@ -338,6 +341,7 @@ impl LibraryFiles {
 
     /// 工程重新导入后类路径可能变了，之前的结论作废。
     pub fn clear(&self) {
+        self.navigation.clear();
         self.materialized
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -754,6 +758,7 @@ mod tests {
         );
         let files = LibraryFiles {
             cache_dir: root.join("cache"),
+            navigation: Default::default(),
             materialized: Mutex::new(FxHashMap::default()),
             module_info_paths: Mutex::new(FxHashMap::default()),
             path_containers: Mutex::new(FxHashMap::default()),

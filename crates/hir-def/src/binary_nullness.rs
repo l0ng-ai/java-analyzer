@@ -87,7 +87,7 @@ pub fn binary_null_annotations(db: &dyn Db, class: ClassId) -> Option<Arc<Binary
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn binary_null_annotations_tracked(
     db: &dyn Db,
     class: ClassRef,
@@ -173,7 +173,7 @@ pub fn binary_package_annotations(db: &dyn Db, class: ClassId) -> Arc<Vec<Binary
     package_annotations_tracked(db, workspace(db), container, package)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn package_annotations_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -201,7 +201,7 @@ pub fn binary_module_annotations(db: &dyn Db, class: ClassId) -> Arc<Vec<BinaryA
     module_annotations_tracked(db, workspace(db), container)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn module_annotations_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,

@@ -19,7 +19,7 @@ pub type Name = SmolStr;
 /// 工作区里有几个平台（JDK）时，每个平台按上面的规则各排各的：平台 0 的 id 和只有一个平台时一样，
 /// 别的平台的 id 后面多一个平台的标记（见 [`base_db::ClassPaths::tag`]）。
 /// 从某个文件出发按名字解析时选哪一份由 `visibility::lookup_class_from` 决定。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, salsa::Update)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ClassId(u32);
 
 /// 非主副本的来源。
@@ -182,14 +182,14 @@ fn nested_class_names(db: &dyn Db, class: ClassId) -> Option<String> {
     Some(names.join("."))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, salsa::Update)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FieldId {
     pub class: ClassId,
     /// `ClassData::fields` 的下标
     pub idx: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, salsa::Update)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct MethodId {
     pub class: ClassId,
     /// `ClassData::methods` 的下标
@@ -274,6 +274,8 @@ impl Modifiers {
     pub const LOMBOK_KNOWN_MEMBERS: u32 = 1 << 28;
     /// 构建器类：Lombok 往里加的方法全都合成了，名字也都是确定的
     pub const LOMBOK_KNOWN_BUILDER: u32 = 1 << 29;
+    /// 类：Lombok 往类里加的成员类型和静态工厂方法叫什么都是确定的（没用 Lombok 的类也算）
+    pub const LOMBOK_KNOWN_STATICS: u32 = 1 << 30;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {

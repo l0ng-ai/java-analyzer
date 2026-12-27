@@ -3,6 +3,7 @@
 mod body_tree;
 mod constness;
 mod infer;
+mod lombok;
 mod lower;
 mod members;
 mod method_resolution;
@@ -11,12 +12,12 @@ mod ty;
 
 pub use crate::{
     body_tree::{body_member, body_tree, BodyTree},
-    constness::never_in_constant,
     infer::{
-        body_key, body_syntax, infer, infer_annotation_value, BodyId, BodyKey, CallInfo,
-        InferDiagnostic, InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind,
-        Resolution,
+        body_key, body_syntax, can_complete_normally, infer, infer_annotation_value, BodyId,
+        BodyKey, CallInfo, InferDiagnostic, InferDiagnosticKind, InferenceResult, LocalData,
+        LocalId, LocalKind, Resolution,
     },
+    lombok::{lombok_adds_constructors, lombok_may_add_method, lombok_may_add_static},
     lower::{
         class_supertypes, field_data, field_flags, field_sig, field_ty, lower_type_ref,
         method_data, method_flags, method_sig, non_interface_components, this_ty,

@@ -306,7 +306,7 @@ pub fn class_supertypes(db: &dyn Db, class: ClassId) -> Arc<Vec<Ty>> {
     class_supertypes_tracked(db, hir_def::ClassKey::new(db, class))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn class_supertypes_tracked<'db>(
     db: &'db dyn Db,
     key: hir_def::ClassKey<'db>,
@@ -391,7 +391,7 @@ pub fn method_flags(db: &dyn Db, method: MethodId) -> Option<Modifiers> {
 
 // salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
 // 多参数的追踪函数会自动把参数驻留。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn method_sig_tracked(db: &dyn Db, _ws: base_db::Workspace, method: MethodId) -> Arc<MethodSig> {
     let Some(m) = class_data(db, method.class).and_then(|class| MethodRef::new(class, method.idx))
     else {
@@ -444,7 +444,7 @@ pub fn type_param_bounds(db: &dyn Db, param: TypeParamId) -> Arc<Vec<Ty>> {
 
 // salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
 // 多参数的追踪函数会自动把参数驻留。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn type_param_bounds_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,

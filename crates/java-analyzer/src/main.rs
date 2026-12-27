@@ -11,6 +11,7 @@ mod config;
 mod global_state;
 mod handlers;
 mod library_files;
+mod library_navigation_cache;
 mod library_snapshot;
 mod library_usages;
 mod lsp_ext;

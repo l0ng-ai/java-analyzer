@@ -19,7 +19,9 @@ use crate::{
 /// 工作区源码里声明的类。
 #[salsa::tracked]
 pub struct SourceClass<'db> {
+    #[returns(copy)]
     file: SourceFile,
+    #[returns(copy)]
     platform: Platform,
     #[returns(ref)]
     name: SmolStr,
@@ -40,14 +42,15 @@ impl SourceClass<'_> {
 }
 
 /// 查过的类名。不回收：源码类的旧名字只留下这一项和 [`class_key`] 的结果，不留类的缓存。
-#[salsa::interned(no_lifetime, revisions = usize::MAX)]
+#[salsa::interned(unsafe(no_lifetime), revisions = usize::MAX)]
 pub struct ClassRef {
+    #[returns(copy)]
     pub id: ClassId,
 }
 
 /// 一个类。只在查询的参数里用，除了 [`class_key`] 不要放进查询的结果：
 /// 声明没了以后不能再读它。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, salsa::Supertype, salsa::Update)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, salsa::Supertype, salsa::SalsaValue)]
 pub enum ClassKey<'db> {
     Source(SourceClass<'db>),
     /// 类路径上的、或者打开的库源码文件里的类
@@ -67,7 +70,7 @@ impl<'db> ClassKey<'db> {
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn class_key<'db>(db: &'db dyn Db, class: ClassRef) -> ClassKey<'db> {
     source_declaration(db, class.id(db))
         .and_then(|(file, idx)| *file_class_keys(db, file).get(idx as usize)?)

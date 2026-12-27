@@ -130,7 +130,7 @@ pub fn body_tree(db: &dyn Db, body: BodyId) -> Option<Arc<BodyTree>> {
 
 // 每次编辑所在文件后都会重新计算（很便宜），只要成员和外层声明头没变，结果就和上次相等，
 // 依赖它的查询不会重新执行。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_tree_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodyTree>> {
     let body = key.id(db);
     let (file, node) = body_syntax(db, body)?;

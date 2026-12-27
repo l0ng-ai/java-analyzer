@@ -546,7 +546,7 @@ pub(crate) fn file_bodies_syntax(db: &dyn Db, file: SourceFile) -> Vec<(BodyId, 
         .collect()
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn bodies_tracked(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<BodyId>> {
     std::sync::Arc::new(compute_bodies_in_file(db, file))
 }
@@ -1011,7 +1011,7 @@ pub(crate) fn hierarchy_is_resolved(db: &dyn Db, class: hir::ClassId) -> bool {
 }
 
 /// 按类缓存：每个方法调用、每个带类型实参的名字都要判断一次。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn hierarchy_is_resolved_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -1028,7 +1028,7 @@ fn hierarchy_is_resolved_tracked(
 }
 
 /// 按需 import 和模块导入都解析得了：只有这样，解析不了的简单名才确定是错的。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
     let platform = hir::Platform::of_file(db, file);
     let tree = hir::item_tree(db, file);
@@ -1045,7 +1045,7 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
 /// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let tree = hir::item_tree(db, file);
     let mut known: FxHashSet<String> = tree
@@ -1404,7 +1404,12 @@ fn unresolved_qualified_names(
             Prefix::Class(class) => match hir::member_type(db, class, &text) {
                 Some(member) => Prefix::Class(member),
                 None => {
-                    if !hierarchy_is_resolved(db, class) || typeck::lombok_involved(db, class) {
+                    let supers = hir::all_supers(db, class);
+                    let mut classes = std::iter::once(class).chain(supers.iter().copied());
+                    if !hierarchy_is_resolved(db, class)
+                        || typeck::lombok_involved(db, class)
+                            && classes.any(|class| hir::lombok_may_add_static(db, class, &text))
+                    {
                         return None;
                     }
                     return Some(unresolved_segment(&names[..idx + 2], name));
@@ -1412,7 +1417,9 @@ fn unresolved_qualified_names(
             },
             Prefix::Package(package, true) => {
                 let qualified = format!("{package}/{text}");
-                if let Some(class) = hir::lookup_class(db, platform, &qualified) {
+                if let Some(class) = hir::lookup_class(db, platform, &qualified)
+                    .or_else(|| hir::lookup_class_from(db, Some(file), &qualified))
+                {
                     Prefix::Class(class)
                 } else if package_exists(db, platform, &qualified) {
                     Prefix::Package(qualified, true)
@@ -1503,7 +1510,7 @@ pub fn suspend_used_identifiers_lru(db: &mut dyn Db, suspend: bool) {
 
 /// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
 /// 在同一次编辑上共用一次遍历。
-#[salsa::tracked(lru = 64)]
+#[salsa::tracked(returns(clone), lru = 64)]
 pub fn used_identifiers_in_file(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let cu = base_db::parse(db, file).tree();
     Arc::new(used_identifiers(&cu))
@@ -1881,7 +1888,11 @@ fn borrowed_import(
             hir::borrowed_qualified_type(db, file, &[segments, class].concat()).is_some()
         });
         // 别的按需导入也带进同名的类型时，用到它有歧义
-        let unique = |name: &hir::Name| hir::on_demand_import_candidates(db, file, name).is_empty();
+        let used = used_identifiers_in_file(db, file);
+        let unique = |name: &hir::Name| {
+            !used.contains(name.as_str())
+                || hir::on_demand_import_candidates(db, file, name).is_empty()
+        };
         return borrowed.next().is_some_and(unique) && borrowed.all(unique);
     }
     let Some((member, qualifier)) = segments.split_last() else {
@@ -1996,8 +2007,7 @@ pub fn missing_returns(db: &dyn Db, file: SourceFile) -> Vec<TextRange> {
     }
     let mut res = Vec::new();
     let view = View::file(db, file);
-    let constants = flow::view_bool_constants(&view);
-    flow::flow_diagnostics(view.nodes(), &constants, &mut res);
+    flow::flow_diagnostics(Some(&view), view.nodes(), &mut res);
     res.into_iter()
         .filter(|d| d.code == DiagnosticCode::MissingReturn)
         .map(|d| d.range)
@@ -2327,7 +2337,7 @@ pub fn whole_file_diagnostics(
 
 /// 默认配置下的诊断（缓存）。语言是缓存键的一部分：不同窗口的同一文件
 /// 不能互相复用已经按另一种界面语言缓存的文案。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn default_diagnostics(
     db: &dyn Db,
     file: SourceFile,
@@ -2567,8 +2577,7 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
-        let constants = flow::view_bool_constants(view);
-        flow::flow_diagnostics(view.nodes(), &constants, out)
+        flow::flow_diagnostics(Some(view), view.nodes(), out)
     });
     timing::timed("flow::expression_inspections", || {
         flow::expression_inspections(view, out)
@@ -2653,7 +2662,7 @@ fn file_inspections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         final_fields::uninitialized_final_fields(view, out)
     });
     timing::timed("typeck::record_constructor_initialization", || {
-        typeck::record_constructor_initialization(view.db, &view.sema, view.file, &view.root, out)
+        typeck::record_constructor_initialization(view, out)
     });
     timing::timed("field_final::field_may_be_final", || {
         field_final::field_may_be_final(view, out)
@@ -2716,11 +2725,13 @@ type BodyQuery = for<'db> fn(&'db dyn Db, BodyInLang<'db>) -> BodyChecks;
 /// 一个体、一种文案语言：[`body_basic`] 和 [`body_full`] 的键，跟着体的声明走（见 [`hir::ClassKey`]）。
 #[salsa::tracked]
 struct BodyInLang<'db> {
+    #[returns(copy)]
     body: BodyId,
+    #[returns(copy)]
     lang: base_db::Lang,
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_in_langs<'db>(db: &'db dyn Db, key: hir::BodyKey<'db>) -> [BodyInLang<'db>; 2] {
     [base_db::Lang::Zh, base_db::Lang::En].map(|lang| BodyInLang::new(db, key.id(db), lang))
 }
@@ -2757,7 +2768,7 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 ///
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
 /// 都不会让它重新执行。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_basic<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
     with_lang(key.lang(db), || {
         in_body_tree(db, key.body(db), basic_groups)
@@ -2765,7 +2776,7 @@ fn body_basic<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
 }
 
 /// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_full<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
     with_lang(key.lang(db), || in_body_tree(db, key.body(db), full_groups))
 }
@@ -3211,6 +3222,80 @@ class Other {
         assert_eq!(reported, ["L", "M"], "{diags:?}");
     }
 
+    #[test]
+    fn static_local_members_cannot_capture_enclosing_variables() {
+        let diags = without_unused(check(
+            r#"
+interface IntFn { int read(); }
+class Capture {
+    int outer;
+    void run(int param) {
+        int local = 7;
+        final int constant = 3;
+        class A {
+            int instance() { return param + local + outer; }
+            static int badParam() { return param; }
+            static int badLocal() { return local; }
+            static int badConstant() { return constant; }
+            static int badLambda() { IntFn f = () -> local; return f.read(); }
+            static int badField = param;
+            static int goodParam(int arg) { return arg; }
+            static int goodLocal() { int n = 3; return n+n; }
+            static int goodLambda(int arg) { IntFn f = () -> arg; return f.read(); }
+            static int goodNested(int arg) { class B { int read() { return arg; } } return new B().read(); }
+            static int badNested() { class B { int read() { return local; } } return new B().read(); }
+            static class Nested {
+                int bad() { return local; }
+                int good(int n) { return n; }
+            }
+            static int shadow(int local) { return local; }
+        }
+        Object anon = new Object() {
+            static int bad() { return param; }
+            int good() { return local; }
+        };
+    }
+    static int goodOuterStatic(int arg) { class Local { int read() { return arg; } } return new Local().read(); }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            errors,
+            ["param", "local", "constant", "local", "param", "local", "local", "param"],
+            "{diags:?}"
+        );
+        assert_eq!(diags.len(), errors.len(), "{diags:?}");
+    }
+
+    #[test]
+    fn static_capture_does_not_confuse_compact_constructor_parameters() {
+        let diags = without_unused(check(
+            r#"
+record Compact(int value) {
+    Compact {
+        if (value < 0) throw new RuntimeException();
+        class Nested {
+            static int bad() { return value; }
+            int ok() { return value; }
+        }
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(errors, ["value"], "{diags:?}");
+        assert_eq!(diags.len(), errors.len(), "{diags:?}");
+    }
+
     /// 静态上下文里的 `Outer.this` 还是走原有的 `static-context` 诊断（javac：non-static
     /// variable this cannot be referenced from a static context），不再叠加"不是外层类"。
     #[test]
@@ -3466,6 +3551,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let count = roots
@@ -3526,6 +3612,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
 ("/m1/a/Inherits.java", "import demo.Plain; import demo.Holder; class Inherits extends Holder { Plain.OnlyHere a; static class Nested { Plain.OnlyHere b; } }", &[]),
             ("/m1/a/ThisSuper.java", "import demo.*; class ThisSuper { Object a = Shared.Gone.this; String b = demo.Shared.Gone.super.toString(); }", &[UnresolvedName; 2]),
             ("/m1/a/StarClash.java", "import demo.sub.*; import other.*; class StarClash { Deep d; }", &[UnresolvedImport]),
+            ("/m1/a/StarUnused.java", "import demo.sub.*; import other.*; class StarUnused {}", &[]),
             ("/m1/a/Inaccessible.java", "import demo.Hidden; class Inaccessible {}", &[UnresolvedImport]),
             ("/m1/a/Excluded.java", "import demo.skip.Excluded; class Excluded1 {}", &[UnresolvedImport]),
             ("/m1/extra/OtherSet.java", "import demo.Shared; class OtherSet {}", &[UnresolvedImport]),
@@ -3583,6 +3670,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             let mut project = (**ws.project(&fx.db)).clone();
             let dir = |path: String, excludes: &[&str]| base_db::CompiledDir {
                 path: path.into(),
+                links: Vec::new(),
                 filters: vec![Arc::new(base_db::PathFilter {
                     includes: vec!["**/*.java".to_owned()],
                     excludes: excludes.iter().map(|s| s.to_string()).collect(),
@@ -3606,6 +3694,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
                     base_db::Compilation {
                         sources,
                         class_dirs: Vec::from_iter((module == 8).then(|| class_dir.clone())),
+                        ..Default::default()
                     }
                 });
             }
@@ -3696,6 +3785,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -3972,6 +4062,128 @@ public class T { }
             "/app/src/main/java/app/Main.java",
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// `--add-reads`、`--add-exports`（javac 25 逐条核对过）。
+    #[test]
+    fn module_compiler_args() {
+        let mut fx = fixture(
+            r#"
+//- /app/module-info.java
+module m.app { requires m.core; }
+//- /app/app/Main.java
+package app;
+import core.internal.Fn;
+class Main {
+    other.api.T t;
+    third.api.U u;
+    core.internal.Fn fn;
+}
+//- /app/other/api/Own.java
+package other.api;
+class Own { }
+//- /app/core/internal/Own.java
+package core.internal;
+class Own { }
+//- /core/module-info.java
+module m.core { requires m.third; exports core.api; }
+//- /core/core/api/Api.java
+package core.api;
+public class Api { }
+//- /core/core/internal/Fn.java
+package core.internal;
+public interface Fn { }
+//- /other/module-info.java
+module m.other { requires transitive m.third; exports other.api; }
+//- /other/other/api/T.java
+package other.api;
+public class T { }
+//- /third/module-info.java
+module m.third { exports third.api; }
+//- /third/third/api/U.java
+package third.api;
+public class U { }
+"#,
+        );
+        let roots: Vec<(String, u32, SourceRootKind)> = fx
+            .files
+            .iter()
+            .map(|file| {
+                let modules = ["/app/", "/core/", "/other/", "/third/"];
+                let module = modules.iter().position(|dir| file.path.starts_with(dir));
+                (
+                    file.path.clone(),
+                    module.unwrap() as u32,
+                    SourceRootKind::Main,
+                )
+            })
+            .collect();
+        let roots: Vec<_> = roots.iter().map(|(p, m, k)| (p.as_str(), *m, *k)).collect();
+        assign_modules_with_deps(&mut fx, &roots, &[(0, 1), (0, 2), (0, 3)]);
+        // [Main.java 里报在哪些行, other.api 的 Own.java, core.internal 的 Own.java]
+        let mut check = |set: usize, reads: &[(&str, &str)], exports: &[(&str, &str)]| {
+            let owned = |list: &[(&str, &str)]| {
+                let owned = list.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+                owned.collect::<Vec<_>>()
+            };
+            let ws = workspace(&fx.db);
+            let mut project = (**ws.project(&fx.db)).clone();
+            project.modules[0].compilations = Default::default();
+            project.modules[0].compilations[set].add_reads = owned(reads);
+            project.modules[0].compilations[set].add_exports = owned(exports);
+            ws.set_project(&mut fx.db).to(Arc::new(project));
+            let codes = |path: &str| {
+                let file = fx.files.iter().find(|f| f.path == path).unwrap();
+                let text = file.source.text(&fx.db).to_string();
+                let found = diagnostics(&fx.db, file.source, &DiagnosticsConfig::default());
+                let mut found: Vec<String> = found
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .map(|d| {
+                        let line = text[..usize::from(d.range.start())].matches('\n').count() + 1;
+                        format!("{line} {}", d.code.as_str())
+                    })
+                    .collect();
+                found.sort();
+                found.join(", ")
+            };
+            [
+                codes("/app/app/Main.java"),
+                codes("/app/other/api/Own.java"),
+                codes("/app/core/internal/Own.java"),
+            ]
+        };
+        let own = "m.app";
+        let internal = "m.core/core.internal";
+        let split = "1 split-package";
+        for (reads, exports, lines, own_other, own_internal) in [
+            (None, None, "2456", "", ""),
+            // m.third 经由 requires transitive 带进来；新读到的包不能和自己的包同名
+            (Some((own, "m.other")), None, "26", split, ""),
+            (Some((own, "m.third")), None, "246", "", ""),
+            // 没人 requires 的 m.other 在类路径上，可以和自己的包同名
+            (Some((own, "ALL-UNNAMED")), None, "26", "", ""),
+            (Some((own, "m.missing")), None, "2456", "", ""),
+            (Some(("m.core", "m.other")), None, "2456", "", ""),
+            (None, Some((internal, own)), "45", "", split),
+            (None, Some((internal, "ALL-UNNAMED")), "2456", "", ""),
+            // 导出了，但是没有读取
+            (None, Some(("m.other/other.api", own)), "2456", "", ""),
+        ] {
+            let main = lines
+                .chars()
+                .map(|line| format!("{line} inaccessible-member"));
+            let main = main.collect::<Vec<_>>().join(", ");
+            let (reads, exports) = (Vec::from_iter(reads), Vec::from_iter(exports));
+            let found = check(0, &reads, &exports);
+            assert_eq!(
+                found,
+                [&*main, own_other, own_internal],
+                "{reads:?} {exports:?}"
+            );
+            // 只给测试代码的参数不影响主代码
+            assert!(check(1, &reads, &exports)[0].starts_with("2 inaccessible-member, 4"));
+        }
     }
 
     /// `import module M;` 要求当前模块读取 M（#538）。
@@ -5529,6 +5741,55 @@ class Main {
     }
 
     #[test]
+    fn body_checks_retain_sparse_and_nested_construct_diagnostics() {
+        let diags = check(
+            r#"
+import java.util.List;
+class Features {
+    interface F { int run(); }
+    static class R implements AutoCloseable { public void close() {} }
+    Features() {}
+    int ordinary(int x) { x++; int y = x; y += 2; return y; }
+    int finalWrite() { final int value = 1; value++; return value; }
+    F capture(int captured) { captured++; return () -> captured; }
+    Object nested() {
+        int local = 1; local++;
+        class Local { int run() { return local; } }
+        return new Local();
+    }
+    void resource() { R resource = new R(); resource = new R(); try (resource) {} }
+    Object nestedSwitch(int x) {
+        return new Object() {
+            void f() { switch (x) { case 1: break; case 1: break; } }
+        };
+    }
+    void misplaced() { this(); }
+    void array() { List<String>[] array = new List<String>[1]; }
+    void noCapture() { int x = 0; x++; }
+    int validSwitch(int x) { return switch (x) { case 1 -> 2; default -> 3; }; }
+}
+"#,
+        );
+        let captures: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEffectivelyFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(captures, ["captured", "local", "resource"], "{diags:?}");
+        for (code, text) in [
+            (DiagnosticCode::AssignToFinal, "value"),
+            (DiagnosticCode::DuplicateCaseLabel, "1"),
+            (DiagnosticCode::MisplacedConstructorCall, "this()"),
+            (DiagnosticCode::TypeMismatch, "List<String>"),
+        ] {
+            assert!(
+                diags.iter().any(|(c, t)| *c == code && t == text),
+                "{diags:?}"
+            );
+        }
+    }
+
+    #[test]
     fn blank_locals_must_be_effectively_final_at_capture_or_resource() {
         let diags = check(
             r#"
@@ -5667,7 +5928,7 @@ class Main {
     }
 
     /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；未知类型、
-    /// 类型变量、数组、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
+    /// 类型变量、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
     #[test]
     fn try_resource_accepts_closeable_and_uncertain_types() {
         let diags = check(
@@ -5695,8 +5956,6 @@ class Main {
     void uncertain() {
         try (Missing m = null) { }
         try (var v = missing()) { }
-        String[] arr = {};
-        try (arr) { }
         try (int i = 1) { }
     }
 }
@@ -8550,6 +8809,141 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(uninit, ["a", "b", "c", "d", "a", "c"], "{diags:?}");
+    }
+
+    /// 循环条件和赋值分析用同一个常量求值：各种写法的常量条件都认得。
+    #[test]
+    fn constant_conditions_in_every_form() {
+        let flow_errors = |text: &str| {
+            let mut diags = check(text);
+            diags.retain(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::MissingReturn
+                        | DiagnosticCode::UnreachableCode
+                        | DiagnosticCode::UninitializedVariable
+                )
+            });
+            diags
+        };
+        for condition in [
+            "010 == 8",
+            "0x1p3 == 8",
+            "1 < 2",
+            "'a' + 1 == 98",
+            "(boolean) true",
+            "true ? true : false",
+            "Main.ON",
+            "\"a\" + 1 == \"a1\"",
+            "TEXT == \"x\"",
+            "local",
+            "copy",
+            "Shape.ON",
+            "(true ? 1 : 1.0) / 2 == 0.5",
+            "1.000000059604644775390626f == 0x1.000002p0f",
+            "4611686293305294849L == 0x1.000002p62f",
+            "a12 != 0",
+            r#""\u005cn" == "\n""#,
+            r"'\ud800' == '\ud800'",
+        ] {
+            // 每一层引用三次：结果要重用，不能每次重新展开
+            let chain: String = (1..13)
+                .map(|i| format!("final int a{i} = a{0} + a{0} + a{0};\n", i - 1))
+                .collect();
+            let text = |body: &str| {
+                format!(
+                    r#"
+class Main {{
+    static final boolean ON = true;
+    static final String TEXT = """
+        x""";
+    int m() {{
+        final boolean local = ON;
+        final boolean copy = local && true;
+        final int a0 = 1;
+        {chain}
+        interface Shape {{ boolean ON = true; }}
+        {body}
+    }}
+}}
+"#
+                )
+            };
+            let loops = text(&format!("while ({condition}) {{ }}"));
+            assert_eq!(flow_errors(&loops), [], "{condition}");
+            let assigned = text(&format!("int x; if ({condition}) x = 1; return x;"));
+            assert_eq!(flow_errors(&assigned), [], "{condition}");
+        }
+    }
+
+    /// 看起来像常量、其实不是常量表达式的条件：循环能结束，赋值不一定执行。
+    #[test]
+    fn cyclic_constants_are_expanded_once() {
+        let diags = check(
+            r#"
+class Main {
+    static final int A = Main.B + Main.B + Main.B;
+    static final int B = A + A + A;
+    static final int C = Main.C + Main.C + Main.C;
+    int m() {
+        while (A != 0 && C != 0) {}
+        return 1;
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::UnreachableCode),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn conditions_that_are_not_constant_expressions() {
+        for condition in [
+            "plain",
+            "boxed",
+            "late",
+            "this.on",
+            "trace",
+            "through",
+            "Main.class == Main.class",
+            "1 / 0 == 0",
+            "(Boolean) true",
+            "(Object) \"a\" == \"a\"",
+            "Color.RED == Color.RED",
+            "called",
+        ] {
+            let text = format!(
+                r#"
+class Main {{
+    enum Color {{ RED }}
+    static boolean debug;
+    final boolean on = true;
+    final boolean trace = debug;
+    final boolean through = this.on;
+    static boolean f() {{ return true; }}
+    int m() {{
+        boolean plain = true;
+        final Boolean boxed = true;
+        final boolean late;
+        late = true;
+        final boolean called = f();
+        int x;
+        if ({condition}) x = 1;
+        return x;
+    }}
+}}
+"#
+            );
+            let uninit = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+                .count();
+            assert_eq!(uninit, 1, "{condition}");
+        }
     }
 
     /// switch 之后只有所有路径都赋值才算确定赋值：某个分支没赋值时要报。
@@ -15595,6 +15989,62 @@ class Uncertain {
         );
     }
 
+    #[test]
+    fn lombok_reports_definitely_missing_unqualified_accessor_names() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data { String staticConstructor() default ""; }
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /app/Calls.java
+package app;
+@lombok.Data class Calls {
+    private int present;
+    void call() { getPresent(); getRemoved(); missingOrdinary(); }
+    class Inner { void call() { getPresent(); getGone(); } }
+}
+class Child extends Calls { void call() { getPresent(); getAbsent(); } }
+@lombok.Getter class Prefix {
+    private int arbitraryPrefixPresent;
+    void call() { getPresent(); getMissing(); }
+}
+class Delegating {
+    interface Target { int getDelegated(); }
+    @lombok.experimental.Delegate Target target;
+    void call() { getDelegated(); }
+}
+@lombok.Data(staticConstructor = "getFactory") class Factory {
+    private final int present;
+    void call() { getFactory(1); getPresent(); }
+}
+//- /app/Unknown.java
+package app;
+import static missing.Utilities.*;
+@lombok.Getter class Unknown {
+    int present;
+    void call() { getUnknown(); }
+}
+"#,
+        );
+        let mut names: Vec<_> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["getAbsent", "getGone", "getMissing", "getRemoved"],
+            "{errors:?}"
+        );
+    }
+
     /// 只 import 了 Lombok、没有 Lombok 注解的文件照常报无法解析的成员和实参不匹配（#106）。
     #[test]
     fn lombok_import_only_does_not_suppress_unrelated_checks() {
@@ -15812,8 +16262,11 @@ class Worker extends Parent {
 //- /app/Parent.java
 package app;
 class Parent {
-    @lombok.Data Runnable task;
+    @lombok.experimental.Delegate Runnable task;
 }
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
 //- /lombok/Data.java
 package lombok;
 public @interface Data {}
@@ -15825,8 +16278,194 @@ public @interface Data {}
                 (DiagnosticCode::UninitializedFinalField, "UNSET".to_owned()),
                 (DiagnosticCode::InvalidOverride, "Override".to_owned()),
                 (DiagnosticCode::InvalidOverride, "Override".to_owned()),
+                (DiagnosticCode::InvalidOverride, "Override".to_owned()),
             ],
             "{diags:?}"
+        );
+    }
+
+    /// 只有 Lombok 可能加的东西才不报：用了 Lombok 的类里，别的检查照常。
+    #[test]
+    fn lombok_class_is_checked_except_for_what_it_generates() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data { String staticConstructor() default ""; }
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {
+    boolean lazy() default false;
+    AnyAnnotation[] onMethod() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /lombok/experimental/Accessors.java
+package lombok.experimental;
+public @interface Accessors { String[] prefix() default {}; }
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /lombok/experimental/SuperBuilder.java
+package lombok.experimental;
+public @interface SuperBuilder {}
+//- /lombok/experimental/FieldNameConstants.java
+package lombok.experimental;
+public @interface FieldNameConstants { String innerTypeName() default ""; }
+//- /lombok/experimental/WithBy.java
+package lombok.experimental;
+public @interface WithBy {}
+//- /p/Escaped.java
+package p;
+import lo\u006dbok.experimental.WithBy;
+class Escaped {
+    @WithBy int size;
+    static class Child extends Escaped {
+        @Override public Escaped withSizeBy(Object f) { return this; }
+    }
+}
+//- /p/Theme.java
+package p;
+import lombok.Data;
+@Data
+public class Theme {
+    String name;
+    public static class Status {}
+    @Override public void missing() {}
+}
+//- /p/Built.java
+package p;
+import lombok.experimental.SuperBuilder;
+@SuperBuilder
+public class Built {
+    int a;
+    static Built.BuiltBuilderImpl impl() { return null; }
+}
+//- /p/Names.java
+package p;
+import lombok.experimental.FieldNameConstants;
+@FieldNameConstants(innerTypeName = Names.NAME)
+public class Names {
+    static final String NAME = "Keys";
+    int a;
+    static class Child extends Keys { @Override public void hidden() {} }
+    static class Other extends Plain { @Override public void nothing() {} }
+}
+class Keys {}
+//- /p/Plain.java
+package p;
+class Plain {}
+//- /lombok/experimental/FieldDefaults.java
+package lombok.experimental;
+public @interface FieldDefaults {}
+//- /p/Message.java
+package p;
+import lombok.Data;
+@Data
+@lombok.experimental.FieldDefaults
+class Message {
+    String text;
+    static Object send(Message message) { return message.sendNow(); }
+}
+//- /p/Lazy.java
+package p;
+import lombok.Getter;
+class Lazy {
+    private final String host;
+    @Getter(lazy = true)
+    private final int length = host.length();
+    Lazy(String host) { this.host = host; }
+}
+//- /p/Accessor.java
+package p;
+import lombok.Getter;
+class Accessor {
+    @Getter @lombok.experimental.Accessors(prefix = "\155") int mName;
+    static class Child extends Accessor { @Override public int getName() { return 0; } }
+}
+//- /p/OnMethod.java
+package p;
+import lombok.Getter;
+class OnMethod {
+    @Getter(onMethod_ = @lombok.experimental.Delegate) Runnable task;
+    static class Child extends OnMethod { @Override public void run() {} }
+}
+//- /p/AfterTypeParams.java
+package p;
+import lombok.experimental.Delegate;
+class AfterTypeParams {
+    <T> @Delegate Comparable<String> compare() { return null; }
+    static class Child extends AfterTypeParams {
+        @Override public int compareTo(String other) { return 0; }
+    }
+}
+//- /p/ArrayBuilder.java
+package p;
+import lombok.Builder;
+class ArrayBuilder {
+    @Builder static String name(int a)[] { return null; }
+    ArrayBuilder.StringBuilder builder;
+}
+//- /p/LowerCase.java
+package p;
+import lombok.Builder;
+class LowerCase {
+    static class item {}
+    @Builder static item make(int a) { return null; }
+    LowerCase.itemBuilder item;
+}
+//- /p/Final.java
+package p;
+import lombok.Getter;
+class Final {
+    @Getter final int id;
+}
+@lombok.RequiredArgsConstructor
+class Required {
+    final int id;
+}
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {}
+//- /p/Use.java
+package p;
+class Use extends Theme {
+    Theme.Status ok;
+    Theme.StatusZz bad;
+    Built.BuiltBuilderZz none;
+    Names.Keys keys;
+    @Override public void gone() {}
+}
+"#,
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .map(|(path, code, text)| (path.as_str(), *code, text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("/p/Theme.java", DiagnosticCode::InvalidOverride, "Override"),
+                ("/p/Names.java", DiagnosticCode::InvalidOverride, "Override"),
+                (
+                    "/p/Message.java",
+                    DiagnosticCode::UnresolvedMethod,
+                    "sendNow"
+                ),
+                (
+                    "/p/Final.java",
+                    DiagnosticCode::UninitializedFinalField,
+                    "id"
+                ),
+                ("/p/Use.java", DiagnosticCode::UnresolvedType, "StatusZz"),
+                (
+                    "/p/Use.java",
+                    DiagnosticCode::UnresolvedType,
+                    "BuiltBuilderZz"
+                ),
+                ("/p/Use.java", DiagnosticCode::InvalidOverride, "Override"),
+            ]
         );
     }
 
@@ -16300,6 +16939,41 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(reported, ["Inner", "Inner"], "{diags:?}");
+    }
+
+    #[test]
+    fn local_class_creation_needs_instance_of_its_declaration_context() {
+        let diags = without_unused(check(
+            r#"
+class Creation {
+    void instance() {
+        class Plain {}
+        class Nested { static Object bad() { return new Plain(); } }
+        class Good { Object ok() { return new Plain(); } }
+        new Plain();
+    }
+    static void staticNoCapture() {
+        class Plain {}
+        class Nested { static Object ok() { return new Plain(); } }
+        new Plain();
+    }
+    void instanceRecord() {
+        record R(int v) {}
+        class Nested { static Object ok() { return new R(1); } }
+    }
+    void instanceEnum() {
+        enum E { A }
+        class Nested { static Object ok() { return E.A; } }
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(errors, ["Plain"], "{diags:?}");
     }
 
     /// `outer.new Inner()`：限定符的类型是已知的类、继承链可靠却没有这个成员类时报告
@@ -17114,6 +17788,88 @@ class CD { static final int A = 1; void m(int x) { switch (x) { case A: break; c
         assert_eq!(duplicates, ["1", "2", "\"a\""], "{diags:?}");
     }
 
+    #[test]
+    fn duplicate_case_labels_compare_compatible_char_and_int_values() {
+        let diags = check(
+            r#"
+//- /Test.java
+class CA { void m(int x) { switch (x) { case 'a': break; case 97: break; } } }
+class CB { void m(char x) { switch (x) { case 97: break; case 'a': break; } } }
+class CC { void m(Character x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CD { void m(short x) { switch (x) { case 'a': break; case 97: break; } } }
+class CE { void m(Short x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CF { void m(byte x) { switch (x) { case 'a': break; case 97: break; } } }
+class CG { void m(Byte x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CH { void m(int x) { switch (x) { case (char)97: break; case 97: break; } } }
+class CI { void m(int x) { switch (x) { case 97: break; case (char)97: break; } } }
+class CJ { void m(char x) { switch (x) { case (char)65535: break; case 65535: break; } } }
+class CK { void m(int x) { switch (x) { case (char)(1 + 96): break; case 97: break; } } }
+class CL { void m(Integer x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CM { void m(int x) { switch (x) { case -1: break; case (char)65535: break; } } }
+class CN { void m(int x) { switch (x) { case 'a': break; case 98: break; } } }
+class CO { void m(String x) { switch (x) { case "a": break; case "97": break; } } }
+//- /java/lang/Short.java
+package java.lang;
+public final class Short {}
+//- /java/lang/Byte.java
+package java.lang;
+public final class Byte {}
+"#,
+        );
+        let duplicates: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            duplicates,
+            ["97", "'a'", "97", "97", "97", "97", "97", "97", "(char)97", "65535", "97"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_default_labels_include_combined_null_default() {
+        let diags = check(
+            r#"
+class CA { int f(Object x) { return switch(x) { case null, default -> 1; default -> 2; }; } }
+class CB { int f(Object x) { return switch(x) { default -> 1; case null, default -> 2; }; } }
+class CC { int f(Object x) { return switch(x) { case null, default -> 1; case null, default -> 2; }; } }
+class CD { int f(Object x) { return switch(x) { case null -> 1; case null, default -> 2; }; } }
+class CE { int f(Object x) { return switch(x) { case null, default -> 1; case null -> 2; }; } }
+class CF { int f(Object x) { return switch(x) { case String s -> 1; case null, default -> 2; }; } }
+class CG { int f(Object x) { return switch(x) { case null -> 1; default -> 2; }; } }
+class CH { int f(Object x) { return switch(x) { default -> 1; default -> 2; }; } }
+class CI { int f(Object x) { return switch(x) { case null, default -> 1; }; } }
+class CJ { int f(Object x) { return switch(x) { case null, default -> 1; case String s -> 2; }; } }
+"#,
+        );
+        let count = |code, text: &str| {
+            diags
+                .iter()
+                .filter(|(actual, actual_text)| *actual == code && actual_text == text)
+                .count()
+        };
+        assert_eq!(
+            count(DiagnosticCode::DuplicateCaseLabel, "default"),
+            4,
+            "{diags:?}"
+        );
+        assert_eq!(
+            count(DiagnosticCode::DuplicateCaseLabel, "null"),
+            3,
+            "{diags:?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+                .count(),
+            2,
+            "{diags:?}"
+        );
+    }
+
     /// issue #318：记录模式的规则（JLS 14.30.3）。嵌套模式的个数、组件的类型、
     /// 选择器的类型和显式类型实参都要对得上。
     #[test]
@@ -17841,7 +18597,16 @@ class C {
             .iter()
             .filter(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch)
             .count();
-        assert_eq!(found, 14, "{diags:?}");
+        // The constant-true guarded pattern covers E; javac reports the following E.A as dominated, not non-exhaustiveness.
+        assert_eq!(found, 13, "{diags:?}");
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+                .count(),
+            1,
+            "{diags:?}"
+        );
         let duplicates = diags
             .iter()
             .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
@@ -17931,6 +18696,64 @@ class Main {
     /// `when` 的守卫必须是 boolean（JLS 14.11.1，javac：incompatible types: X cannot be
     /// converted to boolean）：int、String 守卫报 type-mismatch；boolean 守卫、比较、
     /// 短路运算和 Boolean 包装类（自动拆箱）都不报。
+    #[test]
+    fn constant_true_switch_guards_cover_and_dominate() {
+        let good = check(
+            r#"
+class C {
+    static final boolean YES = 1 + 1 == 2;
+    static final Boolean BOXED = true;
+    C self() { return this; }
+    static C make() { return new C(); }
+    static final boolean FROM_CALL = make().YES;
+    int a(Object x) { return switch (x) { case Object o when true -> 1; }; }
+    int b(Object x) { return switch (x) { case Object o when !false -> 1; }; }
+    int c(Object x) { return switch (x) { case Object o when YES -> 1; }; }
+    int d(Object x, boolean flag) { return switch(x) { case String s when true || flag -> 1; case String s -> 2; default -> 3; }; }
+    int e(Object x, C other) { return switch(x) { case String s when other.YES -> 1; case String s -> 2; default -> 3; }; }
+    int f(Object x) { return switch(x) { case String s when self().YES -> 1; case String s -> 2; default -> 3; }; }
+    int g(Object x) { return switch(x) { case String s when BOXED -> 1; case String s -> 2; default -> 3; }; }
+    int h(Object x) { return switch(x) { case String s when FROM_CALL -> 1; case String s -> 2; default -> 3; }; }
+    int i(Object x) { return switch(x) { case Object o when C.YES -> 1; }; }
+}
+"#,
+        );
+        assert!(
+            !good.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::NonExhaustiveSwitch
+                    | DiagnosticCode::DominatedCase
+                    | DiagnosticCode::InvalidCaseLabel
+            )),
+            "{good:?}"
+        );
+        let bad = check(
+            r#"
+class C {
+    static final boolean YES = 1 + 1 == 2;
+    int a(Object x) { return switch (x) { case String s when true -> 1; case String s -> 2; default -> 3; }; }
+    int b(Object x) { return switch (x) { case Object o when true -> 1; default -> 3; }; }
+    int c(Object x) { return switch (x) { case String s when YES -> 1; case String s -> 2; default -> 3; }; }
+    int d(Object x) { return switch (x) { case String s when 1 == 2 -> 1; default -> 2; }; }
+}
+"#,
+        );
+        assert_eq!(
+            bad.iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+                .count(),
+            3,
+            "{bad:?}"
+        );
+        assert_eq!(
+            bad.iter()
+                .filter(|(code, _)| *code == DiagnosticCode::InvalidCaseLabel)
+                .count(),
+            1,
+            "{bad:?}"
+        );
+    }
+
     #[test]
     fn non_boolean_guard() {
         let diags = check(
@@ -19287,6 +20110,58 @@ class Main {
             .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
             .collect();
         assert_eq!(errors, [(DiagnosticCode::TypeMismatch, "1".to_owned())]);
+    }
+
+    #[test]
+    fn generic_method_reference_receiver_uses_fixed_input() {
+        let diags = check(
+            r#"
+import java.util.Optional;
+import java.util.stream.Stream;
+import java.util.function.Function;
+class Mixed {
+    int value() { return 1; }
+    static int value(Integer x) { return 2; }
+    int bound(String x) { return 3; }
+}
+interface IntString { int apply(String x); }
+class Input<T> {
+    <R> R use(Function<? super T, ? extends R> f) { return null; }
+    <R> R exact(Function<T, R> f) { return null; }
+    <R> R upper(Function<? extends T, R> f) { return null; }
+    <R> R overloaded(Function<T, R> f) { return null; }
+    <R> R overloaded(IntString f) { return null; }
+}
+class Main {
+    int bad1(Optional<Integer> x) { return x.map(String::length).orElse(0); }
+    Stream<Integer> bad2(Stream<Integer> x) { return x.map(String::length); }
+    Integer bad3(Input<Integer> x) { return x.use(CharSequence::length); }
+    Integer bad4(Input<Integer> x) { return x.exact(String::length); }
+    int good1(Optional<String> x) { return x.map(String::length).orElse(0); }
+    Stream<Integer> good2(Stream<String> x) { return x.map(CharSequence::length); }
+    int good3(Optional<Integer> x) { return x.map(Mixed::value).orElse(0); }
+    int good4(Input<String> x) { return x.upper(String::length); }
+    int good5(Input<Integer> x) { return x.overloaded(String::length); }
+    int good6(Input<Integer> x) { return x.use(Object::hashCode); }
+    int good7(Optional<String> x, Mixed m) { return x.map(m::bound).orElse(0); }
+    static <T,R> R generic(Function<T,R> f) { return null; }
+    int good8() { return generic(String::length); }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::TypeMismatch, "String::length".to_owned()),
+                (DiagnosticCode::TypeMismatch, "String::length".to_owned()),
+                (
+                    DiagnosticCode::TypeMismatch,
+                    "CharSequence::length".to_owned()
+                ),
+                (DiagnosticCode::TypeMismatch, "String::length".to_owned()),
+            ],
+            "{diags:?}"
+        );
     }
 
     #[test]
@@ -22389,6 +23264,56 @@ class Main {
             ],
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn diamond_self_construction_checks_fixed_target_without_rebinding_caller_params() {
+        let diags = without_unused(check(
+            r#"
+class Other {}
+class Pair<A, B> {
+    A first;
+    B second;
+    Pair(A a, B b) { first = a; second = b; }
+    Pair<Other,A> badOther(B b, A a) { return new Pair<>(b,a); }
+    Pair<Other,A> badField() { return new Pair<>(second,first); }
+    Pair<String,A> badString(B b, A a) { return new Pair<>(b,a); }
+    Pair<A,B> badSwap(A a,B b) { return new Pair<>(b,a); }
+    static Pair<String,Integer> badFixed() { return new Pair<>(1,2); }
+    Pair<B,A> good(B b,A a) { return new Pair<>(b,a); }
+    Pair<Object,A> goodWide(B b,A a) { return new Pair<>(b,a); }
+    Pair<? extends Object,A> wildcard(B b,A a) { return new Pair<>(b,a); }
+    Pair<Number,Object> boxed() { return new Pair<>(1,2); }
+    Pair<A,B> nulls() { return new Pair<>(null,null); }
+    static Pair<String,Integer> goodFixed() { return new Pair<>("x",2); }
+}
+class Bounded<A extends Number, B extends A> {
+    Bounded(A a,B b) {}
+    Bounded<A,B> good(B b) { return new Bounded<>(b,b); }
+}
+class Overloaded<T> {
+    Overloaded(T t) {}
+    Overloaded(int t) {}
+    Overloaded<String> good() { return new Overloaded<>(1); }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            errors,
+            ["(b,a)", "(second,first)", "(b,a)", "(b,a)", "(1,2)"],
+            "{diags:?}"
+        );
+        assert_eq!(diags.len(), errors.len(), "{diags:?}");
     }
 
     /// #580：嵌套的菱形逐层和对应的目标类型一起推断；普通菱形赋值（含直接赋值和
