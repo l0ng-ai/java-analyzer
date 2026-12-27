@@ -5472,6 +5472,7 @@ impl InferCtx<'_> {
         expected: Option<&Ty>,
     ) {
         let db = self.db;
+        let mut adapted = Vec::new();
         for (idx, arg) in arg_exprs.iter().enumerate() {
             let Some(first) = &arg_tys[idx] else {
                 continue;
@@ -5488,6 +5489,13 @@ impl InferCtx<'_> {
                     continue;
                 }
                 if let Some(refined) = self.retarget_known_arg(call, idx, arg, &first, expected) {
+                    if let Ty::TypeParam(param) = call.formal_param_ty(idx) {
+                        if param.owner == GenericOwner::Method(call.method)
+                            && !call.inference.fixed.contains(&param)
+                        {
+                            adapted.push((idx, param, first, refined.clone()));
+                        }
+                    }
                     arg_tys[idx] = Some(refined);
                     continue;
                 }
@@ -5564,6 +5572,78 @@ impl InferCtx<'_> {
             if !refined.is_unknown() {
                 call.refine_arg(db, self.platform, idx, &refined);
                 arg_tys[idx] = Some(refined);
+            }
+        }
+        if !adapted.is_empty() {
+            self.refresh_adapted_argument_bounds(call, arg_tys, &adapted);
+        }
+    }
+
+    /// A known poly argument can replace its standalone lower bound. Only do
+    /// so for a parameter whose *entire* direct argument sequence is known and
+    /// compatible with the target, and accounts exactly for the saved bounds.
+    /// A fixed argument with the same old type must never lose its constraint.
+    fn refresh_adapted_argument_bounds(
+        &self,
+        call: &mut Call,
+        arg_tys: &[Option<Ty>],
+        adapted: &[(usize, TypeParamId, Ty, Ty)],
+    ) {
+        for (at, (_, param, _, target)) in adapted.iter().enumerate() {
+            if adapted[..at].iter().any(|(_, p, _, _)| p == param)
+                || call.inference.bindings.get(*param) != Some(target)
+            {
+                continue;
+            }
+            let mut original = Vec::new();
+            let all_compatible = arg_tys.iter().enumerate().all(|(idx, actual)| {
+                let formal = call.formal_param_ty(idx);
+                if !formal.mentions_params_where(&|p| p == *param) {
+                    return true;
+                }
+                let Some(actual) = actual else {
+                    return false;
+                };
+                if formal != Ty::TypeParam(*param)
+                    || !matches!(actual, Ty::Class(..) | Ty::Array(_))
+                    || actual.contains_unknown()
+                    || mentions_type_param(actual)
+                    || crate::subtype::involves_raw(self.db, actual)
+                    || !is_subtype(self.db, self.platform, actual, target)
+                {
+                    return false;
+                }
+                let previous = adapted
+                    .iter()
+                    .find(|(i, p, _, _)| *i == idx && p == param)
+                    .map_or(actual, |(_, _, old, _)| old);
+                original.push(previous);
+                true
+            });
+            if !all_compatible || original.len() < 2 {
+                continue;
+            }
+            let argument_bounds_match = call
+                .inference
+                .argument_bounds
+                .iter()
+                .filter(|(p, _)| p == param)
+                .map(|(_, ty)| ty)
+                .eq(original.iter().copied());
+            let lower_bounds_match = call
+                .inference
+                .lower_bounds
+                .iter()
+                .filter(|(p, _)| p == param)
+                .map(|(_, ty)| ty)
+                .eq(original[1..].iter().copied());
+            if !argument_bounds_match || !lower_bounds_match {
+                continue;
+            }
+            for (_, p, old, new) in adapted {
+                if p == param {
+                    call.inference.replace_argument_bound(*param, old, new);
+                }
             }
         }
     }
