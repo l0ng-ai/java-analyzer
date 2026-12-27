@@ -263,7 +263,7 @@ impl decompiler::ClassEnv for StubEnv<'_> {
     }
 
     fn is_generic(&self, binary_name: &str) -> bool {
-        lookup_class(self.db, self.platform, binary_name)
+        hir::lookup_any_class(self.db, self.platform, binary_name)
             .and_then(|c| class_data(self.db, c))
             .is_some_and(|d| !d.type_params.is_empty())
     }

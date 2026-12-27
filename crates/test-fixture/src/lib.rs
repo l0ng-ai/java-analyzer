@@ -81,6 +81,7 @@ impl Fixture {
                 output_dirs: Vec::new(),
                 encoding: None,
                 replaced_jars: Vec::new(),
+                repackaged_jars: Vec::new(),
                 transitive_dependencies: false,
             }],
             ..ProjectGraph::default()

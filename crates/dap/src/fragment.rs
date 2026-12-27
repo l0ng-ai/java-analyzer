@@ -569,7 +569,7 @@ fn compound_operator(op: SyntaxKind) -> Option<SyntaxKind> {
 }
 
 /// 常量 `value` 能否隐式收窄成 `to`（JLS 5.2）。
-fn narrows_to(value: Value, to: u8) -> Option<Value> {
+pub(crate) fn narrows_to(value: Value, to: u8) -> Option<Value> {
     if !matches!(value.tag(), b'B' | b'S' | b'C' | b'I') || !matches!(to, b'B' | b'S' | b'C') {
         return None;
     }

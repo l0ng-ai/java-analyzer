@@ -399,7 +399,7 @@ fn scope_pointcut(
 }
 
 /// 文件里的切面及其 advice（`pointcut` 还没有展开具名引用）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
     let platform = hir::Platform::of_file(db, file);
     let text: &str = file.text(db);
@@ -466,7 +466,7 @@ fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
 }
 
 /// 工作区里所有切面的 advice。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_advices(db: &dyn Db) -> Arc<Vec<Advice>> {
     let files = workspace(db).files(db);
     let mut res = Vec::new();
@@ -478,7 +478,7 @@ fn workspace_advices(db: &dyn Db) -> Arc<Vec<Advice>> {
 }
 
 /// 文件里 `@Pointcut` 方法定义的具名 pointcut：`(声明类型全限定名, 名字, 表达式)`。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_pointcuts(db: &dyn Db, file: SourceFile) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
     let platform = hir::Platform::of_file(db, file);
     let text: &str = file.text(db);
@@ -516,7 +516,7 @@ fn file_pointcuts(db: &dyn Db, file: SourceFile) -> Arc<Vec<(String, SmolStr, Po
 }
 
 /// 工作区里全部 `@Pointcut` 定义。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_pointcuts(db: &dyn Db) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
     let files = workspace(db).files(db);
     let mut res = Vec::new();
@@ -528,7 +528,7 @@ fn workspace_pointcuts(db: &dyn Db) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
 }
 
 /// 展开具名引用之后的 advice；无法解析的整条丢弃。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_resolved_advices(db: &dyn Db) -> Arc<Vec<(Advice, Pointcut)>> {
     let advices = workspace_advices(db);
     if advices.is_empty() {
@@ -591,7 +591,7 @@ fn proxyable(method: &ast::MethodDecl) -> bool {
 }
 
 /// 文件里的方法连接点（构造器、静态初始化块以及 Spring 代理不到的方法不算）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
     let platform = hir::Platform::of_file(db, file);
     let file_id = file.file_id(db);
@@ -677,7 +677,7 @@ fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
 }
 
 /// 工作区里 Spring 会代理的方法连接点：所在的类是 Bean。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_join_points(db: &dyn Db) -> Arc<Vec<JoinPoint>> {
     let files = workspace(db).files(db);
     let beans: rustc_hash::FxHashSet<ClassId> = bean_classes(db).iter().copied().collect();
@@ -803,7 +803,7 @@ fn advised_target_count(db: &dyn Db, pointcut: &Pointcut, points: &[JoinPoint]) 
 ///
 /// salsa 按文件缓存，两次编辑之间的重复请求直接复用结果。`toAdvised` 标记只给目标数量，
 /// 目标由 [`spring_aop_advised`] 按需计算。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<AopMarker>> {
     let file_id = file.file_id(db);
     let advices = workspace_resolved_advices(db);
@@ -892,7 +892,7 @@ pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<AopMarker>> 
 /// salsa 按文件和位置缓存：两次编辑之间重复点开同一个标记直接复用结果。位置不在本文件的
 /// advice 方法名上时返回空。目标按文件和位置排序、去重，和标记请求原来的 `toAdvised` 目标
 /// 一致；数量与 [`aop_markers`] 给出的 `target_count` 相同。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn spring_aop_advised(
     db: &dyn Db,
     file: SourceFile,

@@ -5,6 +5,7 @@
 //! 访问重新读目录。
 
 use std::{
+    borrow::Cow,
     fs::{self, File},
     hash::{Hash, Hasher},
     io::{self, BufReader, Read, Seek, SeekFrom},
@@ -18,6 +19,32 @@ use std::{
 use rustc_hash::FxHasher;
 
 use crate::FileStamp;
+
+const UTF8_NAME_FLAG: u16 = 1 << 11;
+
+pub(crate) fn valid_name(raw: &[u8], flags: u16) -> bool {
+    flags & UTF8_NAME_FLAG == 0 || std::str::from_utf8(raw).is_ok()
+}
+
+/// ZIP 9 borrows valid UTF-8 names and owns names decoded using CP437.
+/// An explicitly UTF-8 entry with invalid bytes must not be indexed under a fabricated name.
+pub(crate) fn file_names<R: Read + Seek>(
+    archive: &zip::ZipArchive<R>,
+) -> impl Iterator<Item = Cow<'_, str>> {
+    archive
+        .file_names()
+        .enumerate()
+        .filter_map(move |(index, name)| {
+            let name = name.ok()?;
+            if matches!(name, Cow::Owned(_)) {
+                let entry = archive.by_index_data(index).ok()?;
+                if !valid_name(entry.name_raw(), entry.flags().as_u16()) {
+                    return None;
+                }
+            }
+            Some(name)
+        })
+}
 
 /// 读的时候才打开文件的 reader；句柄放在共享的槽里，读完由 [`CachedZip::with`] 关掉。
 pub(crate) struct Reopening {
@@ -435,6 +462,49 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_entry_name_does_not_hide_valid_jar_classes() {
+        use crate::{ClassContainer, JarContainer};
+
+        let dir = std::env::temp_dir().join(format!("ja-zip-bad-name-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("lib.jar");
+        write_jar(
+            &jar,
+            &[
+                ("p/Good.class", "good"),
+                ("p/é.class", "bad"),
+                ("p/合法.class", "unicode"),
+            ],
+        );
+        let mut bytes = fs::read(&jar).unwrap();
+        // Preserve both header lengths, but invalidate the explicitly UTF-8
+        // filename in the local header and central directory.
+        let malformed = "p/é.class".as_bytes();
+        let mut replaced = 0;
+        for at in 0..=bytes.len() - malformed.len() {
+            if &bytes[at..at + malformed.len()] == malformed {
+                bytes[at + 2..at + 4].copy_from_slice(&[0xff, 0xff]);
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 2);
+        fs::write(&jar, bytes).unwrap();
+        let container = JarContainer::new(jar);
+        let mut names = container.class_names();
+        names.sort();
+        assert_eq!(names, ["p/Good", "p/合法"]);
+        assert_eq!(
+            container.read_class("p/Good").as_deref(),
+            Some(b"good".as_slice())
+        );
+        assert_eq!(
+            container.read_class("p/合法").as_deref(),
+            Some(b"unicode".as_slice())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn idle_directories_are_evicted_and_reopened() {
         let dir = std::env::temp_dir().join(format!("ja-zip-lru-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -458,7 +528,10 @@ mod tests {
         let Some(positions) = Positions::new(&zip, cached.reader()) else {
             return false;
         };
-        let names: Vec<_> = zip.file_names().map(str::to_owned).collect();
+        let names: Vec<_> = zip
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
         for name in &names {
             let mut one = positions.archive(name, || cached.reader()).unwrap();
             assert_eq!(
@@ -496,12 +569,15 @@ mod tests {
         };
         fs::write(&jar, rename(&bytes, b"a/A31.class", b"a/A00.class")).unwrap();
         assert!(!same_through_positions(&jar));
-        // 没有标明是 UTF-8 的名字按 CP437 解码
+        // ZIP 9 prefers valid UTF-8 even when the flag is unset.
         fs::write(
             &jar,
             rename(&bytes, b"a/A31.class", "a/é1.class".as_bytes()),
         )
         .unwrap();
+        assert!(same_through_positions(&jar));
+        // Actual legacy CP437 still needs the full archive fallback.
+        fs::write(&jar, rename(&bytes, b"a/A31.class", b"a/\x82B1.class")).unwrap();
         assert!(!same_through_positions(&jar));
         // 比目录结尾记录里的条目数多一条
         let end = bytes.len() - 22;

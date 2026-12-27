@@ -205,6 +205,7 @@ mod tests {
             ],
             encoding: (name == "app").then(|| "UTF-8".to_owned()),
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
             root,
         }

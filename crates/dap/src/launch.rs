@@ -248,6 +248,7 @@ pub fn load_project(
         jdk_home: given(&settings.jdk_home),
         maven_use_cli: full,
         gradle_allow_run: full,
+        excluded_folders: Vec::new(),
     };
     project_model::load_projects(&[root.to_path_buf()], &options)
 }
@@ -1065,6 +1066,7 @@ mod tests {
             output_dirs: Vec::new(),
             encoding: encoding.map(str::to_owned),
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let graph = |a: Option<&str>, b: Option<&str>| ProjectGraph {
@@ -1144,6 +1146,7 @@ mod tests {
                     output_dirs: outputs(app_classes.clone(), app_tests.clone()),
                     encoding: None,
                     replaced_jars: Vec::new(),
+                    repackaged_jars: Vec::new(),
                     transitive_dependencies: false,
                 },
                 ModuleData {
@@ -1165,6 +1168,7 @@ mod tests {
                     ),
                     encoding: None,
                     replaced_jars: Vec::new(),
+                    repackaged_jars: Vec::new(),
                     transitive_dependencies: false,
                 },
             ],

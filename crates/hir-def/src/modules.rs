@@ -85,7 +85,7 @@ pub fn has_source_modules(db: &dyn Db) -> bool {
     has_source_modules_tracked(db, workspace(db))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn has_source_modules_tracked(db: &dyn Db, _ws: base_db::Workspace) -> bool {
     crate::index::workspace_class_names(db).iter().any(|chunk| {
         chunk
@@ -100,7 +100,7 @@ pub fn has_module_info_file(db: &dyn Db) -> bool {
     has_module_info_file_tracked(db, workspace(db))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn has_module_info_file_tracked(db: &dyn Db, ws: base_db::Workspace) -> bool {
     crate::index::sorted_workspace_files(db, ws)
         .iter()
@@ -111,7 +111,7 @@ pub fn module_graph(db: &dyn Db, platform: Platform) -> Arc<ModuleGraph> {
     module_graph_tracked(db, workspace(db), platform.index())
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace, platform: u32) -> Arc<ModuleGraph> {
     let mut graph = ModuleGraph::default();
     // 工作区里的模块声明优先
