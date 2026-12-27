@@ -4427,6 +4427,40 @@ class Outer {
         assert_eq!(duplicates, ["Outer"], "{diags:?}");
     }
 
+    #[test]
+    fn local_type_redeclarations_respect_lexical_scope() {
+        let diags = check(
+            r#"
+class Main {
+    void same() { class L {} class L {} }
+    void nested() { class N {} { record N(int x) {} } }
+    void lambda() { class B {} Runnable r = () -> { enum B {} }; }
+    void colon(int i) { switch(i) { case 0: class C {} class C {} break; default: break; } }
+    void colonNested(int i) { switch(i) { case 0: class D {} { class D {} } break; default: break; } }
+    void arrow(int i) { switch(i) { case 0 -> { class E {} class E {} } default -> {} } }
+    void tryBlock() { class F {} try { class F {} } finally {} }
+    void sibling() { { class L {} } { class L {} } }
+    void after() { { class L {} } class L {} }
+    void lambdaSibling() { Runnable a = () -> { class L {} }; Runnable b = () -> { class L {} }; }
+    void boundary() { class L {} class Other { class L {} void f() { class L {} } } }
+    void anonymous() { class L {} Object o = new Object() { class L {} void f() { class L {} } }; }
+    void separateCases(int i) { switch(i) { case 0: class L {} break; default: class L {} } }
+    void caseScope(int i) { switch(i) { case 0: class L {} break; default: { class L {} } } class L {} }
+    void arrowSeparate(int i) { switch(i) { case 0 -> { class L {} } default -> { class L {} } } }
+    <T> void typeParameter() { class T {} }
+    { class L {} }
+    { class L {} }
+}
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["L", "N", "B", "C", "D", "E", "F"], "{diags:?}");
+    }
+
     /// #438 / #439：局部类的名字只在声明之后可见。声明之前的引用（`new L()`、`L x`、
     /// `extends B`）javac 报 cannot find symbol；声明之后、以及后面的局部类引用前面的
     /// 局部类都合法。
