@@ -77,6 +77,7 @@ pub(crate) struct Cx {
     pub allow_invoke: bool,
     /// 正在执行代码片段时：它的局部变量和时限
     pub fragment: Option<Fragment>,
+    passive_type_lookup: bool,
     imports: Option<Rc<Imports>>,
 }
 
@@ -103,6 +104,7 @@ impl Cx {
             frame,
             allow_invoke,
             fragment: None,
+            passive_type_lookup: false,
             imports: None,
         }
     }
@@ -931,18 +933,19 @@ impl Session {
         cx: &mut Cx,
         literal: &ast::ClassLiteral,
     ) -> anyhow::Result<Val> {
-        let signature = match (literal.ty(), literal.expr()) {
-            (Some(ty), _) => self.resolve_type(cx, &ty)?,
-            (None, Some(expr)) => match self.eval(cx, &expr)? {
-                Val::Type { signature, .. } => signature,
-                _ => bail!(tr!(
-                    "`{}` 不是类型",
-                    "`{}` is not a type",
-                    expr.syntax().text()
-                )),
-            },
-            (None, None) => bail!(incomplete()),
-        };
+        let signature =
+            self.with_passive_type_lookup(cx, |this, cx| match (literal.ty(), literal.expr()) {
+                (Some(ty), _) => this.resolve_type(cx, &ty),
+                (None, Some(expr)) => match this.eval(cx, &expr)? {
+                    Val::Type { signature, .. } => Ok(signature),
+                    _ => bail!(tr!(
+                        "`{}` 不是类型",
+                        "`{}` is not a type",
+                        expr.syntax().text()
+                    )),
+                },
+                (None, None) => bail!(incomplete()),
+            })?;
         let id = self.class_object_of(cx, &signature)?;
         Ok(Val::Jdwp(
             Value::Object {
@@ -1167,7 +1170,7 @@ impl Session {
             }
             _ => bail!(trs!("不支持记录模式", "Record patterns are not supported")),
         };
-        let signature = self.resolve_type(cx, &ty)?;
+        let signature = self.with_passive_type_lookup(cx, |this, cx| this.resolve_type(cx, &ty))?;
         let vm = cx.vm.clone();
         let result = match value {
             Val::Str(_) => self.signature_is_subtype(cx, STRING, &signature)?,
@@ -1187,7 +1190,7 @@ impl Session {
 
     fn eval_cast(&mut self, cx: &mut Cx, cast: &ast::CastExpr) -> anyhow::Result<Val> {
         let ty = cast.ty().context(incomplete())?;
-        let signature = self.resolve_type(cx, &ty)?;
+        let signature = self.with_passive_type_lookup(cx, |this, cx| this.resolve_type(cx, &ty))?;
         let value = self.eval(cx, &operand(cast.expr())?)?;
         if is_primitive_signature(&signature) {
             let primitive = self.primitive(cx, &value)?.with_context(|| {
@@ -1262,6 +1265,20 @@ impl Session {
     // ---------------------------------------------------------------
     // 类型
     // ---------------------------------------------------------------
+
+    /// Class literals, casts and instanceof may resolve a reference type, but
+    /// are not active uses of it (JLS 12.4.1). Restore the lookup mode even if
+    /// resolution fails so subsequent active uses keep their normal behavior.
+    fn with_passive_type_lookup<T>(
+        &mut self,
+        cx: &mut Cx,
+        resolve: impl FnOnce(&mut Self, &mut Cx) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let previous = std::mem::replace(&mut cx.passive_type_lookup, true);
+        let result = resolve(self, cx);
+        cx.passive_type_lookup = previous;
+        result
+    }
 
     /// 语法里的类型 → 签名。
     pub(crate) fn resolve_type(&mut self, cx: &mut Cx, ty: &ast::Type) -> anyhow::Result<String> {
@@ -1410,7 +1427,7 @@ impl Session {
         let vm = cx.vm.clone();
         let loader = vm.class_loader(cx.frame.location.class)?;
         // 片段里提到类型不初始化它（JLS 12.4.1）
-        let initialize = cx.fragment.is_none();
+        let initialize = cx.fragment.is_none() && !cx.passive_type_lookup;
         for binary in binary_name_variants(name) {
             let Some(invoke) = self.for_name(cx, &binary, initialize, loader)? else {
                 return Ok(None);
@@ -1842,6 +1859,9 @@ impl Session {
                 signature_to_type_name(&signature)
             )
         );
+        // A class previously loaded by a passive type lookup may still
+        // need initialization. Java performs this before constructor arguments.
+        self.ensure_initialized(cx, class)?;
         let mut args = Vec::new();
         if let Some(list) = new.arg_list() {
             for arg in list.args() {
@@ -2072,6 +2092,10 @@ impl Session {
                     method.is_static(),
                     tr!("`{name}` 不是静态方法", "`{name}` is not a static method")
                 );
+                // JDWP can invoke a static method in a prepared but still
+                // uninitialized class. Java initializes the declaring class
+                // after argument evaluation and conversion.
+                self.ensure_initialized(cx, declaring)?;
                 Invoke::Static {
                     class: declaring,
                     interface: cx.vm.is_interface(declaring)?,
