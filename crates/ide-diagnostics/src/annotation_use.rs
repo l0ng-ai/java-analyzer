@@ -616,19 +616,98 @@ fn has_field_name_constants(db: &dyn Db, class: ClassId) -> bool {
 /// 注解元素值引用的字段必须是常量变量（JLS 9.7.1）。class 文件里的字段只有带
 /// `ConstantValue` 属性时才是常量，`static final int X = 初始化方法()` 不是。
 fn non_constant_field(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Option<TextRange> {
-    let name_ref = match expr {
-        ast::Expr::NameExpr(name) => name.name_ref()?,
-        ast::Expr::FieldAccess(field) => field.name_ref()?,
-        _ => return None,
+    // Class literal names belong to the type namespace; nested annotations
+    // check their own values. Do not treat their descendants as operands.
+    let value_operand = |node: &SyntaxNode| {
+        !node
+            .ancestors()
+            .take_while(|node| node != expr.syntax())
+            .any(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::ANNOTATION | SyntaxKind::CLASS_LITERAL
+                )
+            })
+            && expr.syntax().kind() != SyntaxKind::CLASS_LITERAL
     };
-    let Definition::Field(field) = ctx.sema.classify_name_ref(ctx.file, &name_ref)? else {
-        return None;
+    let definition = |name: &ast::NameRef| {
+        let definition = ctx.sema.classify_name_ref(ctx.file, name)?;
+        // Synthetic annotation inference can see a class's own fields in
+        // its header, where a simple name is not actually in scope.
+        if let Definition::Field(field) = definition {
+            if name
+                .syntax()
+                .parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::NAME_EXPR)
+            {
+                let scope = ctx.sema.type_scope(ctx.file, name.syntax());
+                if scope.in_class_header && scope.class == Some(field.class) {
+                    return None;
+                }
+            }
+        }
+        Some(definition)
     };
-    // 枚举常量不是常量变量，但注解元素允许引用它
-    if field_data(ctx.db, field).is_some_and(|data| data.is_enum_constant()) {
-        return None;
+    let inferred = std::cell::OnceCell::new();
+    for operand in expr
+        .syntax()
+        .descendants()
+        .filter_map(ast::Expr::cast)
+        .filter(|operand| value_operand(operand.syntax()))
+    {
+        let name = match &operand {
+            ast::Expr::NameExpr(name) => name.name_ref(),
+            ast::Expr::FieldAccess(access) => {
+                if let (Some(name), Some(receiver)) = (access.name_ref(), access.receiver()) {
+                    let receiver_name = match &receiver {
+                        ast::Expr::NameExpr(name) => name.name_ref(),
+                        ast::Expr::FieldAccess(access) => access.name_ref(),
+                        _ => None,
+                    };
+                    // The annotation name resolver does not follow value
+                    // qualifiers. Confirm the selected field by inference,
+                    // but only after identifying a reliable value receiver.
+                    let value_receiver = receiver_name.as_ref().is_none_or(|name| {
+                        matches!(
+                            definition(name),
+                            Some(Definition::Local(_) | Definition::Field(_))
+                        )
+                    });
+                    if value_receiver
+                        && inferred
+                            .get_or_init(|| {
+                                let class = ctx.sema.type_scope(ctx.file, expr.syntax()).class?;
+                                Some(hir::infer_annotation_value(ctx.db, ctx.file, class, expr))
+                            })
+                            .as_ref()
+                            .is_some_and(|result| {
+                                matches!(
+                                    result.resolution(name.syntax().text_range()),
+                                    Some(Resolution::Field(_) | Resolution::ArrayLength)
+                                ) && matches!(
+                                    hir::strict_expr_constant(ctx.db, result, access.syntax()),
+                                    Err(hir::NoConstant::Never)
+                                )
+                            })
+                    {
+                        return Some(expr.syntax().text_range());
+                    }
+                }
+                access.name_ref()
+            }
+            _ => None,
+        };
+        if let Some(Definition::Field(field)) = name.as_ref().and_then(definition) {
+            // Preserve valid enum element values. The shared field query
+            // already evaluates final initializers in strict mode.
+            if !field_data(ctx.db, field).is_some_and(|data| data.is_enum_constant())
+                && hir::field_certainly_not_constant(ctx.db, field)
+            {
+                return Some(expr.syntax().text_range());
+            }
+        }
     }
-    hir::field_certainly_not_constant(ctx.db, field).then(|| expr.syntax().text_range())
+    None
 }
 
 fn value_ty(ctx: &Ctx<'_, '_>, value: &AnnotationValue) -> Option<Ty> {
