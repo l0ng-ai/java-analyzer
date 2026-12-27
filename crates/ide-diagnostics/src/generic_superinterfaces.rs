@@ -18,6 +18,17 @@ pub(crate) fn diagnose(
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
+    // Object provides no generic superinterfaces. Most classes have at
+    // most one other parent, so avoid creating a diagnostic query for them.
+    let direct = hir::direct_supers(db, class);
+    if direct.len() < 2
+        || (direct.len() == 2
+            && direct
+                .iter()
+                .any(|id| id.binary_name(db) == "java/lang/Object"))
+    {
+        return;
+    }
     let Some((target, left, right)) =
         conflicting_interfaces(db, base_db::workspace(db), platform, class)
     else {
