@@ -1559,7 +1559,12 @@ public class ReceiverCast {
         .unwrap();
     let errors = String::from_utf8_lossy(&result.stderr);
     assert!(
-        !result.status.success() && errors.contains("4 errors"),
+        !result.status.success()
+            && errors
+                .lines()
+                .filter(|line| line.contains("compiler.err."))
+                .count()
+                == invalid.len(),
         "{errors}"
     );
 
