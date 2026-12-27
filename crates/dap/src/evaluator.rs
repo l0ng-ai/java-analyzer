@@ -30,7 +30,7 @@ use syntax::{
 
 use crate::{
     eval::{self, Lit},
-    fragment::{fragment_timeout, is_constant, narrows_to, Fragment},
+    fragment::{check_unboxing, fragment_timeout, is_constant, narrows_to, Fragment},
     jdwp::{
         self, event_kind, reply_result, signature_to_type_name, suspend_policy, tag, FieldInfo,
         Invoke, JdwpEvent, MethodInfo, Modifier, Value, Vm,
@@ -333,7 +333,9 @@ impl Session {
                         "Increment and decrement are not supported"
                     ));
                 }
-                let value = self.eval(cx, &operand(unary.operand())?)?;
+                let expression = operand(unary.operand())?;
+                let value = self.eval(cx, &expression)?;
+                check_unboxing(&value, &expression)?;
                 let value = self.primitive(cx, &value)?.with_context(|| {
                     tr!(
                         "运算符 `{}` 只能用在基本类型上",
@@ -1016,9 +1018,11 @@ impl Session {
         let rhs = operand(binary.rhs())?;
         if matches!(op, SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE) {
             let left = self.eval(cx, &lhs)?;
+            check_unboxing(&left, &lhs)?;
             let left = self.truthy(cx, &left)?;
             let result = if (op == SyntaxKind::AMP_AMP) == left {
                 let right = self.eval(cx, &rhs)?;
+                check_unboxing(&right, &rhs)?;
                 self.truthy(cx, &right)?
             } else {
                 left
@@ -1026,6 +1030,29 @@ impl Session {
             return Ok(Val::Jdwp(Value::Boolean(result), None));
         }
         let left = self.eval(cx, &lhs)?;
+        // For these operators a wrapper operand must be unboxed. Java
+        // performs that conversion before evaluating the right operand.
+        // `+` may be string concatenation and equality may compare
+        // references: leave those decisions to binary_values.
+        if matches!(
+            op,
+            SyntaxKind::MINUS
+                | SyntaxKind::STAR
+                | SyntaxKind::SLASH
+                | SyntaxKind::PERCENT
+                | SyntaxKind::SHL
+                | SyntaxKind::SHR
+                | SyntaxKind::USHR
+                | SyntaxKind::LT
+                | SyntaxKind::LT_EQ
+                | SyntaxKind::GT
+                | SyntaxKind::GT_EQ
+                | SyntaxKind::AMP
+                | SyntaxKind::PIPE
+                | SyntaxKind::CARET
+        ) {
+            check_unboxing(&left, &lhs)?;
+        }
         let right = self.eval(cx, &rhs)?;
         self.binary_values(cx, op, &left, &right, &lhs, &rhs)
     }
@@ -1061,6 +1088,10 @@ impl Session {
                 rhs.syntax().text()
             ))
         };
+        // At this point neither string concatenation nor reference equality
+        // applies, so an actual typed null wrapper means failed unboxing.
+        check_unboxing(left, lhs)?;
+        check_unboxing(right, rhs)?;
         let left = self.primitive(cx, left)?.ok_or_else(bad)?;
         let right = self.primitive(cx, right)?.ok_or_else(bad)?;
         Ok(Val::Jdwp(

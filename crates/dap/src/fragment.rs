@@ -1169,7 +1169,7 @@ fn iterated(cx: &mut Cx) -> &mut Vec<u64> {
 }
 
 /// 包装类型的值是 null 时不能拆箱。
-fn check_unboxing(value: &Val, expr: &ast::Expr) -> anyhow::Result<()> {
+pub(crate) fn check_unboxing(value: &Val, expr: &ast::Expr) -> anyhow::Result<()> {
     if let Val::Jdwp(value, Some(declared)) = value {
         anyhow::ensure!(
             !value.is_null() || eval::unboxed_tag(declared).is_none(),
