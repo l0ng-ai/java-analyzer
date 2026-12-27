@@ -66,7 +66,7 @@ fn join(
                     if x == y {
                         Some((id, x))
                     } else if x == Nullness::MaybeNull || y == Nullness::MaybeNull
-                        || matches!(id, Var::Local(local) if local_contracts.get(&local) == Some(&NullAnnotation::Nullable)) {
+                        || (!local_contracts.is_empty() && matches!(id, Var::Local(local) if local_contracts.get(&local) == Some(&NullAnnotation::Nullable))) {
                         // 某条路径上可能是 null，汇合后仍然可能是 null
                         Some((id, Nullness::MaybeNull))
                     } else {
@@ -1617,7 +1617,12 @@ impl Analysis<'_> {
                             }
                         }
                         if let Some(initializer) = initializer {
-                            self.assign_value(Var::Local(id), &initializer);
+                            if self.local_contracts.is_empty() {
+                                let nullness = self.nullness_of(&initializer);
+                                self.set(Var::Local(id), nullness);
+                            } else {
+                                self.assign_value(Var::Local(id), &initializer);
+                            }
                         }
                     }
                 }
@@ -1632,10 +1637,14 @@ impl Analysis<'_> {
                     Some((var, _)) => {
                         self.node(rhs);
                         let simple = operator(node) == Some(SyntaxKind::EQ);
-                        if simple {
+                        if simple
+                            && !self.local_contracts.is_empty()
+                            && matches!(var, Var::Local(_))
+                        {
                             self.assign_value(var, rhs);
                         } else {
-                            self.set(var, None);
+                            let nullness = if simple { self.nullness_of(rhs) } else { None };
+                            self.set(var, nullness);
                         }
                     }
                     None => {
