@@ -38,6 +38,7 @@ mod diamond;
 mod duplicate_class;
 mod empty_blocks;
 mod flow;
+mod generic_superinterfaces;
 mod ignored_results;
 mod inspections;
 mod jumps;

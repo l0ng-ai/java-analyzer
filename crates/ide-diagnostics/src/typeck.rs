@@ -8820,6 +8820,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     let range = name.syntax().text_range();
                     functional_interface_annotation(db, sema, file, &decl, class, out);
                     cyclic_inheritance(db, sema, file, &decl, class, out);
+                    crate::generic_superinterfaces::diagnose(db, view.platform, class, range, out);
                     // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
                     if enum_has_constant_bodies(&node) {
                         inherited_method_checks(db, view.platform, class, range, out);
@@ -8856,6 +8857,15 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
             cyclic_inheritance(db, sema, file, &decl, class, out);
+            if let Some(name) = decl.name() {
+                crate::generic_superinterfaces::diagnose(
+                    db,
+                    view.platform,
+                    class,
+                    name.syntax().text_range(),
+                    out,
+                );
+            }
             implicit_super_calls(db, class, &decl, out);
             // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
             if let Some(name) = node.children().find_map(ast::Name::cast) {
