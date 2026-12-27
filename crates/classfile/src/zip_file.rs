@@ -431,6 +431,49 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_entry_name_does_not_hide_valid_jar_classes() {
+        use crate::{ClassContainer, JarContainer};
+
+        let dir = std::env::temp_dir().join(format!("ja-zip-bad-name-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("lib.jar");
+        write_jar(
+            &jar,
+            &[
+                ("p/Good.class", "good"),
+                ("p/é.class", "bad"),
+                ("p/合法.class", "unicode"),
+            ],
+        );
+        let mut bytes = fs::read(&jar).unwrap();
+        // Preserve both header lengths, but invalidate the explicitly UTF-8
+        // filename in the local header and central directory.
+        let malformed = "p/é.class".as_bytes();
+        let mut replaced = 0;
+        for at in 0..=bytes.len() - malformed.len() {
+            if &bytes[at..at + malformed.len()] == malformed {
+                bytes[at + 2..at + 4].copy_from_slice(&[0xff, 0xff]);
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 2);
+        fs::write(&jar, bytes).unwrap();
+        let container = JarContainer::new(jar);
+        let mut names = container.class_names();
+        names.sort();
+        assert_eq!(names, ["p/Good", "p/合法"]);
+        assert_eq!(
+            container.read_class("p/Good").as_deref(),
+            Some(b"good".as_slice())
+        );
+        assert_eq!(
+            container.read_class("p/合法").as_deref(),
+            Some(b"unicode".as_slice())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn idle_directories_are_evicted_and_reopened() {
         let dir = std::env::temp_dir().join(format!("ja-zip-lru-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
