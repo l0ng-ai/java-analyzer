@@ -2737,8 +2737,8 @@ fn duplicate_case_labels(
                 // 选择器的类型不知道时，两个不同的简单名可能是两个枚举常量
                 let name = (selector_unknown && matches!(expr, ast::Expr::NameExpr(_)))
                     .then(|| expr.syntax().text().to_string());
-                match hir::expr_constant(db, result, expr.syntax()) {
-                    Some(value) => {
+                match hir::strict_expr_constant(db, result, expr.syntax()) {
+                    Ok(value) => {
                         let value = match value {
                             hir::Constant::Char(value)
                                 if integral_range
@@ -2751,8 +2751,16 @@ fn duplicate_case_labels(
                         };
                         keys.push(Key::Constant(value));
                     }
-                    None => {
-                        if matches!(expr, ast::Expr::Literal(_) | ast::Expr::NameExpr(_)) {
+                    Err(reason) => {
+                        // Preserve textual recovery for unresolved labels and
+                        // null (not a constant expression, but a legal label).
+                        // A proven non-constant must not also be treated as a
+                        // duplicate just because its spelling is repeated.
+                        if expr.syntax().text() == "null"
+                            || name.is_some()
+                            || (reason == hir::NoConstant::Unknown
+                                && matches!(expr, ast::Expr::Literal(_) | ast::Expr::NameExpr(_)))
+                        {
                             keys.push(Key::Text(expr.syntax().text().to_string()));
                         }
                         // 枚举常量另外按字段比较：`case A`（静态导入）和 `case E.A` 也重复
@@ -2859,7 +2867,15 @@ fn constant_case_labels(
                 if selector_unknown && matches!(expr, ast::Expr::NameExpr(_)) {
                     continue;
                 }
-                if certainly_not_constant(db, result, node, &expr) {
+                // Null and enum constants are legal label forms even though
+                // they are not JLS §15.29 constant expressions.
+                if expr.syntax().text() != "null"
+                    && enum_constant_label(db, result, expr.syntax()).is_none()
+                    && matches!(
+                        hir::strict_expr_constant(db, result, expr.syntax()),
+                        Err(hir::NoConstant::Never)
+                    )
+                {
                     out.push(error(
                         expr.syntax().text_range(),
                         DiagnosticCode::NonConstantCaseLabel,

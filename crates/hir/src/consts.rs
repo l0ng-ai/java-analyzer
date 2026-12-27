@@ -880,18 +880,29 @@ pub fn expr_constant(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode) -
     Eval::new(db, result).expr(expr).ok()
 }
 
+/// A JLS §15.29 constant expression, using the same evaluator as reachability.
+/// Evaluate final locals and reject value-qualified fields. Preserve the
+/// distinction between proven non-constants and unknown/incomplete expressions.
+pub fn strict_expr_constant(
+    db: &dyn Db,
+    result: &InferenceResult,
+    expr: &SyntaxNode,
+) -> Result<Constant, NoConstant> {
+    Eval {
+        strict: true,
+        root: expr.ancestors().last(),
+        ..Eval::new(db, result)
+    }
+    .expr(expr)
+}
+
 /// 条件的值。和 [`expr_constant`] 不同，final 局部变量也求值，并且像 javac 那样不接受 `this.F`、`g().F`。
 pub fn condition_constant(
     db: &dyn Db,
     result: &InferenceResult,
     expr: &SyntaxNode,
 ) -> Result<bool, NoConstant> {
-    let eval = Eval {
-        strict: true,
-        root: expr.ancestors().last(),
-        ..Eval::new(db, result)
-    };
-    match eval.expr(expr)? {
+    match strict_expr_constant(db, result, expr)? {
         Constant::Bool(value) => Ok(value),
         // `?:` 的分支可以是别的类型的常量
         _ => Err(NoConstant::Never),

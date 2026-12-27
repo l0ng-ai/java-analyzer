@@ -48,7 +48,7 @@ pub use hir_ty::{
 pub use crate::{
     consts::{
         condition_constant, expr_constant, field_certainly_not_constant, field_constant,
-        local_constant, Constant, NoConstant,
+        local_constant, strict_expr_constant, Constant, NoConstant,
     },
     definition::{DeclSource, Definition, LocalDef},
     semantics::Semantics,
