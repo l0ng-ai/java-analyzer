@@ -1161,6 +1161,27 @@ mod tests {
     }
 
     #[test]
+    fn string_constants_distinguish_lone_surrogates_from_replacement_characters() {
+        let pool = ConstPool {
+            entries: vec![
+                Const::Unused,
+                Const::Utf8(&[0xed, 0xa0, 0x80]),
+                Const::Str(1),
+                Const::Utf8(&[0xed, 0xa0, 0x81]),
+                Const::Str(3),
+                Const::Utf8(&[0xef, 0xbf, 0xbd]),
+                Const::Str(5),
+                Const::Utf8(&[0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]),
+                Const::Str(7),
+            ],
+        };
+        let high = pool.const_value(2).unwrap();
+        assert_ne!(high, pool.const_value(4).unwrap());
+        assert_ne!(high, pool.const_value(6).unwrap());
+        assert_eq!(pool.const_value(8).unwrap(), ConstValue::Str("😀".into()));
+    }
+
+    #[test]
     fn parses_minimal_class() {
         let bytes = tiny_class();
         let class = parse_class(&bytes).unwrap();

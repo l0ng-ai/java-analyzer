@@ -5968,6 +5968,45 @@ class Main {
         assert!(mismatches.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn switch_string_constants_preserve_utf16_code_units() {
+        let diags = check(
+            r#"
+class CA { void m(String x) { switch (x) { case ""+(char)0xd800: break; case "\\ud800": break; } } }
+class CB { void m(String x) { switch (x) { case ""+(char)0xd801: break; case "\\ud801": break; } } }
+class CC { void m(String x) { switch (x) { case ""+(char)0xd800: break; case ""+(char)0xd801: break; } } }
+class CD { void m(String x) { switch (x) { case ""+(char)0xd800: break; case ""+(char)0xd800: break; } } }
+class CE { void m(String x) { switch (x) { case ""+(char)0xd83d+(char)0xde00: break; case "😀": break; } } }
+class CF { void m(String x) { switch (x) { case "X"+(char)0xd83d+(char)0xde00: break; case "X😀": break; } } }
+class CG { void m(String x) { switch (x) { case ""+(char)0xd83d+(char)0xde00: break; case "\\ud83d\\ude00": break; } } }
+class CH { void m(String x) { switch (x) { case ""+(char)0x61: break; case "a": break; } } }
+class CI { void m(String x) { switch (x) { case "\uD800": break; case "\ud800": break; } } }
+class CJ { void m(String x) { switch (x) { case "\uD83D\uDE00": break; case "😀": break; } } }
+class CK { void m(String x) { switch (x) { case """
+    \uD800\
+    """: break; case "\ud800": break; } } }
+"#,
+        );
+        let dup: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            dup,
+            [
+                "\"\"+(char)0xd800",
+                r#""😀""#,
+                r#""X😀""#,
+                r#""a""#,
+                r#""\ud800""#,
+                r#""😀""#,
+                r#""\ud800""#
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// 注释里的 `\u000A`（JLS 3.3 在分词前翻译）结束注释：后面的
     /// `int x = 1;` 是真代码，javac 能编译，不该报 Cannot resolve symbol。
     #[test]

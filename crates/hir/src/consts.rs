@@ -986,6 +986,39 @@ mod tests {
     }
 
     #[test]
+    fn surrogate_char_concatenation_preserves_java_utf16() {
+        let high = binary(
+            SyntaxKind::PLUS,
+            Constant::Str("".into()),
+            Constant::Char(0xd800),
+        )
+        .unwrap();
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                high.clone(),
+                Constant::Str(r"\ud800".into())
+            ),
+            Some(Constant::Bool(false))
+        );
+        assert_eq!(
+            binary(SyntaxKind::EQ_EQ, high.clone(), high),
+            Some(Constant::Bool(true))
+        );
+        let prefix = binary(
+            SyntaxKind::PLUS,
+            Constant::Str("X".into()),
+            Constant::Char(0xd83d),
+        )
+        .unwrap();
+        assert_eq!(
+            binary(SyntaxKind::PLUS, prefix, Constant::Char(0xde00)),
+            Some(Constant::Str("X😀".into()))
+        );
+        assert_eq!(Constant::Char(0xd800).render(), r"'\ud800'");
+    }
+
+    #[test]
     fn evaluates_operators() {
         assert_eq!(
             binary(SyntaxKind::SHL, Constant::Int(1), Constant::Int(33)),
