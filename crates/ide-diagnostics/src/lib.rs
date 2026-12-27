@@ -10949,6 +10949,92 @@ class SamePackage {
         );
     }
 
+    #[test]
+    fn final_local_case_labels_use_constant_values() {
+        let diags = check(
+            r#"
+class CA { void f(int x) { final int A=97; switch(x) { case A: break; case 97: break; } } }
+class CB { void f(String x) { final String A="a"; switch(x) { case A: break; case "a": break; } } }
+class CC { void f(int x) { final int A=1; final int B=A+1; switch(x) { case B: break; case 2: break; } } }
+class CD { void f(int x) { final var A=97; switch(x) { case A: break; case 97: break; } } }
+class CE { void f(int x) { final int A=1; final int B=A; switch(x) { case A: break; case B: break; } } }
+class CF { void f(int x) { final int A=97; switch(x) { case A: break; case 98: break; } } }
+class CG { void f(String x) { final String A="a"; switch(x) { case A: break; case "b": break; } } }
+class CH { void f(int x) { int A=97; switch(x) { case A: break; case 97: break; } } }
+class CI { void f(int x) { final Integer A=97; switch(x) { case A: break; case 97: break; } } }
+class CJ { int get() { return 1; } void f(int x) { final int A=get(); switch(x) { case A: break; case 1: break; } } }
+class CK { void f(int x) { final int A; A=1; switch(x) { case A: break; case 1: break; } } }
+class CL { int get() { return 1; } void f(int x) { final int A=get(); final int B=A+1; switch(x) { case B: break; case 2: break; } } }
+class CM { static final int V=1; void f(CM self, int x) { final int A=self.V; switch(x) { case A: break; case 1: break; } } }
+class CN { final int V=1; void f(int x) { final int A=this.V; switch(x) { case A: break; case 1: break; } } }
+class CO { static final int V=1; void f(int x) { final int A=CO.V; switch(x) { case A: break; case 1: break; } } }
+class CP { final int V=1; void f(int x) { final int A=V; switch(x) { case A: break; case 1: break; } } }
+class CQ { void f(int x) { final int A=java.lang.Integer.MAX_VALUE; switch(x) { case A: break; case 2147483647: break; } } }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            duplicates,
+            ["97", r#""a""#, "2", "97", "B", "1", "1", "2147483647"],
+            "{diags:?}"
+        );
+        let nonconstants: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NonConstantCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(nonconstants.len(), 7, "{diags:?}");
+    }
+
+    #[test]
+    fn local_constant_dependency_graph_respects_evaluator_depth_limit() {
+        let mut src =
+            String::from("class Main { int get(){return 1;} void f(int x) { final int A0=1;");
+        for i in 1..=8 {
+            src.push_str(&format!("final int A{i}=A{}+A{};", i - 1, i - 1));
+        }
+        src.push_str("switch(x){case A8: break; case 256: break;} final int B0=get();");
+        for i in 1..=8 {
+            src.push_str(&format!("final int B{i}=B{}+B{};", i - 1, i - 1));
+        }
+        src.push_str(
+            "switch(x){case B8: break; case 1: break;} final int C0=1; final int D0=get();",
+        );
+        for i in 1..=30 {
+            src.push_str(&format!(
+                "final int C{i}=C{}+C{}; final int D{i}=D{}+D{};",
+                i - 1,
+                i - 1,
+                i - 1,
+                i - 1
+            ));
+        }
+        src.push_str("switch(x){case C30: break; case 1073741824: break;} switch(x){case D30: break; case 1: break;}}}");
+        let diags = check(&src);
+        // The existing evaluator proves the shallow chains; deeper chains
+        // return Unknown, which must not be mistaken for Never or guessed.
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
+                .count(),
+            1,
+            "{diags:?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::NonConstantCaseLabel)
+                .count(),
+            1,
+            "{diags:?}"
+        );
+    }
+
     /// #595：`static final` 只是必要条件；只有真正的常量变量（class 文件带 `ConstantValue`，
     /// 或源码初始化式能求值）才能当 switch 标签和注解值。枚举常量和能求值的字段仍然合法。
     #[test]
