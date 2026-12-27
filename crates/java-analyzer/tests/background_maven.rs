@@ -425,6 +425,41 @@ fn a_newer_import_replaces_the_running_maven() {
     server.exit();
 }
 
+/// Only the changed project is resolved again, and the other one still waits for Maven.
+#[test]
+fn another_project_changes_while_maven_runs() {
+    let (other, app) = (pom("other", &[]), pom("app", &["thing", "gone"]));
+    let files = [
+        ("other/pom.xml", other.as_str()),
+        ("app/pom.xml", app.as_str()),
+        ("app/src/main/java/app/Uses.java", USES),
+    ];
+    let ws = Workspace::new("another", &files, &[("thing", "Thing")]);
+    let uses = ws.file("app/src/main/java/app/Uses.java");
+    let mut server = Server::start(&ws);
+    server.wait_for("maven begin", 1);
+    let first = ws.wait_for_run();
+
+    write(&ws.file("other/pom.xml"), other + "\n");
+    let changed = json!([{"uri": uri(&ws.file("other/pom.xml")), "type": 2}]);
+    server.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": changed}),
+    );
+    server.wait_for("load end", 2);
+    server.wait_for("maven begin", 2);
+    wait_until_gone(first);
+    server.open(&uses);
+    assert_eq!(server.unresolved(&uses), [""; 0]);
+    let class_path = server.request_class_path(&uses);
+    ws.finish_maven();
+    let class_path = server.class_path(class_path);
+    assert!(class_path.contains("thing-1.jar"), "{class_path}");
+    assert_eq!(server.count("load end"), 3, "{:?}", server.log);
+    assert_eq!(server.unresolved(&uses), ["Missing"]);
+    server.exit();
+}
+
 #[test]
 fn exiting_stops_the_running_maven() {
     let app = pom("app", &["thing"]);

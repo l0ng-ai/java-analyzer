@@ -63,13 +63,13 @@ impl XmlNode {
 /// 国内不少 POM 是 GBK 的，按 UTF-8 读会整个读不进来，工程就当成没有构建文件。
 /// 没有声明、或者按声明的编码也解不了的，仍然读不进来：换成替换字符会把路径之类的值解成乱码。
 pub fn read(path: &Path) -> Option<String> {
-    decode(std::fs::read(path).ok()?, false)
+    decode(crate::inputs::read(path).ok()?, false)
 }
 
 /// 和 [`read`] 一样，但没有声明编码（或声明的是 UTF-8）又不是合法 UTF-8 的文件，和 Maven 一样
 /// 按 UTF-8 读、解不了的字节换成替换字符（#723：描述里有 Latin-1 重音字母的 POM）。
 pub fn read_lossy(path: &Path) -> Option<String> {
-    decode(std::fs::read(path).ok()?, true)
+    decode(crate::inputs::read(path).ok()?, true)
 }
 
 fn decode(bytes: Vec<u8>, lossy: bool) -> Option<String> {

@@ -2,6 +2,7 @@
 
 mod eclipse;
 mod gradle;
+mod inputs;
 mod jdk;
 mod maven;
 mod maven_output;

@@ -575,6 +575,11 @@ pub(crate) fn maven_cancelled() -> bool {
     CANCEL.with_borrow(|cancel| cancel.as_ref().is_some_and(MavenCancel::is_cancelled))
 }
 
+/// The current thread runs Maven after the import, see [`MavenCancel::enter`].
+pub(crate) fn maven_in_background() -> bool {
+    CANCEL.with_borrow(Option::is_some)
+}
+
 pub(crate) struct CancelScope;
 
 impl Drop for CancelScope {
