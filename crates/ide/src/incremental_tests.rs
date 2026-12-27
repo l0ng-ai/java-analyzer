@@ -1396,3 +1396,49 @@ fn class_paths_of_removed_platforms_are_released() {
     assert!(host.release_replaced_results());
     assert!(removed.upgrade().is_none());
 }
+
+/// Exercise repeated revision invalidation and parallel readers through a
+/// potentially cyclic static-import resolution path. Both snapshots must see
+/// the current supertype, not a cached provisional result from an older edit.
+#[test]
+fn parallel_readers_observe_repeated_supertype_revisions() {
+    let mut fx = fixture(
+        r#"
+//- /p/Tree.java
+package p;
+import q.*;
+import static p.Tree.*;
+public interface Tree extends Left {}
+//- /q/Left.java
+package q;
+public interface Left {}
+//- /q/Right.java
+package q;
+public interface Right {}
+"#,
+    );
+    let file = source(&fx, "/p/Tree.java");
+    let platform = hir::Platform::of_workspace(&fx.db);
+    let tree = hir::lookup_class(&fx.db, platform, "p/Tree").unwrap();
+    let left = hir::lookup_class(&fx.db, platform, "q/Left").unwrap();
+    let right = hir::lookup_class(&fx.db, platform, "q/Right").unwrap();
+    for revision in 0..32 {
+        let (present, absent, from, to) = if revision % 2 == 0 {
+            (left, right, "extends Left", "extends Right")
+        } else {
+            (right, left, "extends Right", "extends Left")
+        };
+        std::thread::scope(|scope| {
+            let first = fx.db.clone();
+            let second = fx.db.clone();
+            for db in [first, second] {
+                scope.spawn(move || {
+                    let supers = hir::all_supers(&db, tree);
+                    assert!(supers.contains(&present), "revision {revision}: {supers:?}");
+                    assert!(!supers.contains(&absent), "revision {revision}: {supers:?}");
+                });
+            }
+        });
+        replace(&mut fx.db, file, from, to);
+    }
+}
