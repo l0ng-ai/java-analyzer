@@ -864,7 +864,25 @@ impl Session {
 
     /// 不用求值就能直接转换的输入。
     fn quick_value(&self, vm: &Vm, text: &str, signature: &str) -> anyhow::Result<Option<Value>> {
-        let number = text.trim_end_matches(['L', 'l', 'f', 'F', 'd', 'D']);
+        // An explicit Java numeric suffix or octal integer spelling carries
+        // type/radix information. Do not parse it as the destination type.
+        if let Some(target) = signature
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|tag| b"BSIJFD".contains(tag))
+        {
+            let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+            let octal_spelling = unsigned.len() > 1
+                && unsigned.starts_with('0')
+                && unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'_');
+            if octal_spelling || unsigned.ends_with(['L', 'l', 'f', 'F', 'd', 'D']) {
+                return Ok(typed_numeric_literal(text, target));
+            }
+        }
+        // Keep the existing convenience for directly entered plain values
+        // (e.g. typing 1.5 in a float watch without an f suffix).
+        let number = text;
         Ok(match signature.as_bytes().first() {
             Some(b'I') => number.parse().ok().map(Value::Int),
             Some(b'J') => number.parse().ok().map(Value::Long),
@@ -891,10 +909,15 @@ impl Session {
                 || signature == "Ljava/lang/Object;"
                 || signature == "Ljava/lang/CharSequence;" =>
             {
-                match text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-                    Some(inner) if !inner.contains('"') => Some(Value::Object {
+                match text
+                    .strip_prefix('"')
+                    .and_then(|t| t.strip_suffix('"'))
+                    .filter(|inner| !inner.contains('"'))
+                    .and_then(eval::unescape)
+                {
+                    Some(decoded) => Some(Value::Object {
                         tag: tag::STRING,
-                        id: vm.create_string(&unescape(inner))?,
+                        id: vm.create_string(&decoded)?,
                     }),
                     _ => None,
                 }
@@ -1032,6 +1055,40 @@ impl Session {
     }
 }
 
+/// Interpret only a literal (optionally signed), without reading a frame or
+/// running a method. Explicit suffixes must participate in Java widening;
+/// an int constant can narrow to a representable byte or short.
+fn typed_numeric_literal(text: &str, target: u8) -> Option<Value> {
+    fn literal(expr: ast::Expr) -> Option<Value> {
+        match expr {
+            ast::Expr::Literal(literal) => match eval::literal(&literal.token()?).ok()? {
+                eval::Lit::Value(value) => Some(value),
+                _ => None,
+            },
+            ast::Expr::UnaryExpr(unary) => {
+                let op = unary.op_token()?.kind();
+                if !matches!(op, SyntaxKind::PLUS | SyntaxKind::MINUS) {
+                    return None;
+                }
+                eval::unary(op, literal(unary.operand()?)?).ok()
+            }
+            _ => None,
+        }
+    }
+    let value = literal(eval::parse(text).ok()?)?;
+    if eval::widens_to(eval::primitive_tag(&value)?, target) {
+        return eval::convert_primitive(value, target).ok();
+    }
+    if let Value::Int(value) = value {
+        return match target {
+            b'B' => i8::try_from(value).ok().map(Value::Byte),
+            b'S' => i16::try_from(value).ok().map(Value::Short),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// 数组里客户端要的那一段 `(下标, 值)`：`start`、`count`，没有分页时最多 `MAX_ARRAY_ELEMENTS` 个。
 fn array_slice(vm: &Vm, id: u64, args: &Json) -> anyhow::Result<Vec<(i64, Value)>> {
     let len = vm.array_length(id)? as i64;
@@ -1053,25 +1110,6 @@ fn array_slice(vm: &Vm, id: u64, args: &Json) -> anyhow::Result<Vec<(i64, Value)
     Ok((start..).zip(values).collect())
 }
 
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,7 +1119,7 @@ mod tests {
         assert_eq!(quote("a\"b\n"), "\"a\\\"b\\n\"");
         assert_eq!(char_display('x' as u16), "'x'");
         assert_eq!(char_display(0), "'\\u0000'");
-        assert_eq!(unescape("a\\nb\\\\"), "a\nb\\");
+        assert_eq!(eval::unescape("a\\nb\\\\").as_deref(), Some("a\nb\\"));
         assert_eq!(primitive_display(&Value::Double(1.0)).unwrap().0, "1.0");
     }
 }

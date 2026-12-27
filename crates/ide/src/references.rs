@@ -2,12 +2,13 @@
 
 use base_db::{workspace, Db, FileKind};
 use hir::{class_data, AccessorKind, Definition, MethodId, Modifiers};
-use ide_db::search::{find_references_with_docs, references_with_docs_in_file, ReferenceKind};
+use ide_db::search::{references_with_docs_in_file, ReferenceKind};
 use syntax::TextRange;
 
 use crate::{
     navigation::{definition_at, position_file},
     rename::{accessor_origin, builder_fields, field_accessors},
+    usage_cache::UsageCache,
     FileId, FilePosition,
 };
 
@@ -154,20 +155,30 @@ pub(crate) fn find_all_refs(
     position: FilePosition,
     include_declaration: bool,
 ) -> Option<Vec<ReferenceItem>> {
+    find_all_refs_cached(db, &UsageCache::default(), position, include_declaration)
+}
+
+pub(crate) fn find_all_refs_cached(
+    db: &dyn Db,
+    cache: &UsageCache,
+    position: FilePosition,
+    include_declaration: bool,
+) -> Option<Vec<ReferenceItem>> {
     let def = target_at(db, position)?;
-    Some(references_of(db, &def, include_declaration))
+    Some(references_of(db, cache, &def, include_declaration))
 }
 
 /// 语义查找用法（#181）：与 [`find_all_refs`] 相同，但带上访问方式和用法种类，
 /// `scope` 可以排除打开的依赖库源码。
 pub(crate) fn find_usages(
     db: &dyn Db,
+    cache: &UsageCache,
     position: FilePosition,
     scope: UsagesScope,
     include_declaration: bool,
 ) -> Option<FindUsages> {
     let def = target_at(db, position)?;
-    let mut usages = references_of(db, &def, include_declaration);
+    let mut usages = references_of(db, cache, &def, include_declaration);
     if scope == UsagesScope::Sources {
         let files = workspace(db).files(db);
         usages.retain(|item| {
@@ -189,11 +200,17 @@ pub(crate) fn find_usages(
     })
 }
 
-fn references_of(db: &dyn Db, def: &Definition, include_declaration: bool) -> Vec<ReferenceItem> {
+fn references_of(
+    db: &dyn Db,
+    cache: &UsageCache,
+    def: &Definition,
+    include_declaration: bool,
+) -> Vec<ReferenceItem> {
     let mut res: Vec<ReferenceItem> = Vec::new();
     for (target, usage) in accessor_group(db, def) {
         res.extend(
-            find_references_with_docs(db, &target)
+            cache
+                .references_with_docs(db, &target)
                 .into_iter()
                 .map(|reference| {
                     let access = reference_access(reference.kind, usage);

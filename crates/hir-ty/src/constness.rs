@@ -81,7 +81,7 @@ fn initializer_never_constant(declarator: &ast::VariableDeclarator) -> bool {
 }
 
 /// 不可能出现在常量表达式（JLS §15.29）里的写法。
-pub fn never_in_constant(kind: SyntaxKind) -> bool {
+fn never_in_constant(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::METHOD_CALL

@@ -58,6 +58,40 @@ fn replace(db: &mut RootDatabase, file: SourceFile, from: &str, to: &str) {
     file.set_text(db).to(new);
 }
 
+#[test]
+fn escaped_reference_index_tracks_file_edits() {
+    let mut fx = fixture(
+        r#"
+//- /p/Counter.java
+package p;
+class Counter { int value; int other; }
+//- /p/Use.java
+package p;
+class Use { int get(Counter c) { return c.value; } }
+"#,
+    );
+    let counter = source(&fx, "/p/Counter.java");
+    let use_file = source(&fx, "/p/Use.java");
+    let raw = |db: &RootDatabase| {
+        let offset = counter.text(db).find("value;").unwrap();
+        let (_, def) =
+            crate::navigation::definition_at(db, counter, syntax::TextSize::from(offset as u32))
+                .unwrap();
+        let text = use_file.text(db);
+        ide_db::search::find_references(db, &def)
+            .into_iter()
+            .map(|reference| text[reference.range].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(raw(&fx.db), ["value"]);
+    replace(&mut fx.db, use_file, "c.value", r"c.\u0076alue");
+    assert_eq!(raw(&fx.db), [r"\u0076alue"]);
+    replace(&mut fx.db, use_file, r"c.\u0076alue", r"c.\u006fther");
+    assert!(raw(&fx.db).is_empty());
+    replace(&mut fx.db, use_file, r"c.\u006fther", "c.value");
+    assert_eq!(raw(&fx.db), ["value"]);
+}
+
 fn diagnostics_of(db: &RootDatabase, file: SourceFile) -> (Vec<String>, QueryExecutions) {
     let (diags, executions) = record_executions(db, || {
         ide_diagnostics::diagnostics(db, file, &DiagnosticsConfig::default())
@@ -710,7 +744,7 @@ fn replacing_libraries_keeps_the_source_symbols() {
 }
 
 /// 大工程（文件数超过 [`crate::MEDIUM_DURABILITY_FILES`]）里源码导入时是中等耐久度，文件第一次被
-/// 编辑时才降为低耐久度，由它派生的缓存那时全部重算一遍（见 [`AnalysisHost::apply_change`]）。
+/// 编辑时才降为低耐久度，由它派生的缓存那时要重算（见 [`AnalysisHost::apply_change`]）。
 /// 宿主用 [`Change::opened`] 报告刚打开的文件，耐久度在打开时就降下来：那次重算由打开后的
 /// 第一个请求承担，用户的第一次按键和之后的按键一样快。
 #[test]
@@ -749,7 +783,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
         host.analysis().diagnostics(file, &config).unwrap();
     }
 
-    // 打开：文本不变。耐久度下降引起的重算在这里做掉（全部方法体重新推断，类索引重建）
+    // 打开：文本不变。耐久度下降引起的重算在这里做掉（类索引重建）
     host.apply_change(Change {
         opened: vec![main],
         ..Change::default()
@@ -757,11 +791,15 @@ fn opening_a_file_takes_the_first_edit_cost() {
     let (_, executed, _) = host
         .analysis()
         .record_query_events(|a| a.diagnostics(main, &config));
-    assert!(executed.count("infer_tracked") > 1, "{executed:?}");
     assert!(
         executed.count("source_class_index_tracked") > 0,
         "{executed:?}"
     );
+    // 内容没变，别的文件的方法体不跟着重新推断
+    let (_, executed, _) = host
+        .analysis()
+        .record_query_events(|a| a.diagnostics(other, &config));
+    assert_eq!(executed.count("infer_tracked"), 0, "{executed:?}");
 
     // 第一次按键：和在编辑过的文件上一样，只重新推断被编辑的那个体，类索引不重建
     let edited: Arc<str> = Arc::from(
@@ -1440,5 +1478,370 @@ public interface Right {}
             }
         });
         replace(&mut fx.db, file, from, to);
+    }
+}
+
+/// 重新导入常常得到一样的工程结构和类路径：不能让推断过的结果全部作废。
+#[test]
+fn unchanged_reimport_keeps_every_result() {
+    let mut fx = fixture(MAIN);
+    warm(&fx);
+    let main = source(&fx, "/p/Main.java");
+    let ws = base_db::workspace(&fx.db);
+    let project = (**ws.project(&fx.db)).clone();
+    let class_paths = ws.class_paths(&fx.db).clone();
+    let mut host = AnalysisHost::new();
+    std::mem::swap(&mut host.db, &mut fx.db);
+    host.apply_change(Change {
+        project: Some(Arc::new(project.clone())),
+        class_paths: Some(class_paths),
+        ..Change::default()
+    });
+    let (_, executions) = diagnostics_of(&host.db, main);
+    assert_eq!(executions.0.values().sum::<usize>(), 0, "{executions:?}");
+
+    // 只给工程结构（重新挂上同一路径的源码包）：没有比较过文件，照旧重算
+    host.apply_change(Change {
+        project: Some(Arc::new(project)),
+        ..Change::default()
+    });
+    let (_, executions) = diagnostics_of(&host.db, main);
+    assert!(executions.0.values().sum::<usize>() > 0, "{executions:?}");
+}
+
+/// 一个有 `files` 个文件的工程：编号从 0 开始，JDK 的类排在后面。
+fn host_with(files: &[(String, String)]) -> AnalysisHost {
+    let files = files
+        .iter()
+        .cloned()
+        .chain(split_fixture(MINICORE))
+        .enumerate()
+        .map(|(i, (path, text))| (FileId(i as u32), Some(main_file(&path, &text))))
+        .collect();
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        ..Change::default()
+    });
+    host
+}
+
+fn main_file(path: &str, text: &str) -> FileChange {
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    FileChange::at_path(path, Arc::from(text), kind)
+}
+
+fn set_file(host: &mut AnalysisHost, file: u32, path: &str, text: &str) {
+    host.apply_change(Change {
+        files: vec![(FileId(file), Some(main_file(path, text)))],
+        ..Change::default()
+    });
+}
+
+fn executions_of_diagnostics(host: &AnalysisHost, file: u32) -> QueryExecutions {
+    let config = DiagnosticsConfig::default();
+    let (_, executed, _) = host
+        .analysis()
+        .record_query_events(|a| a.diagnostics(FileId(file), &config).unwrap());
+    executed
+}
+
+/// 不管类改名多少次，旧名字的缓存都跟着声明一起释放。
+#[test]
+fn caches_of_renamed_classes_are_released() {
+    let text = |i: usize| {
+        format!("package p; class C{i} extends Base {{ C{i} self; int id() {{ return size(); }} }}")
+    };
+    let mut host = host_with(&[
+        ("/p/C.java".into(), text(0)),
+        (
+            "/p/Base.java".into(),
+            "package p; class Base { int size() { return 1; } }".into(),
+        ),
+    ]);
+    let mut supers = Vec::new();
+    let mut inferred = Vec::new();
+    for i in 1..=1200 {
+        set_file(&mut host, 0, "/p/C.java", &text(i));
+        executions_of_diagnostics(&host, 0);
+        let db = host.raw_database();
+        let class = hir::ClassId::primary(db, hir::Platform::of_workspace(db), &format!("p/C{i}"));
+        supers.push(Arc::downgrade(&hir::direct_supers(db, class)));
+        let method = hir::MethodId { class, idx: 0 };
+        inferred.push(Arc::downgrade(&hir::infer(db, hir::BodyId::Method(method))));
+    }
+    set_file(&mut host, 0, "/p/C.java", &text(0));
+    executions_of_diagnostics(&host, 0);
+    host.release_replaced_results();
+    let alive = |count: usize, what: &str| assert!(count <= 2, "{what}: {count}");
+    alive(
+        supers.iter().filter(|w| w.strong_count() > 0).count(),
+        "direct_supers",
+    );
+    alive(
+        inferred.iter().filter(|w| w.strong_count() > 0).count(),
+        "infer",
+    );
+}
+
+/// 互相继承的类里删掉一个，再加回来：键随声明释放，依赖它的缓存不能再去读它。
+#[test]
+fn classes_in_an_inheritance_cycle_can_be_removed() {
+    let a = "package p; class A extends B { int a() { return b(); } }";
+    let b = "package p; class B extends A { int b() { return a(); } }";
+    let mut host = host_with(&[
+        ("/p/A.java".into(), a.into()),
+        ("/p/B.java".into(), b.into()),
+    ]);
+    let count = |host: &AnalysisHost| {
+        let config = DiagnosticsConfig::default();
+        host.analysis()
+            .diagnostics(FileId(0), &config)
+            .unwrap()
+            .len()
+    };
+    let with_both = count(&host);
+    executions_of_diagnostics(&host, 1);
+    for _ in 0..3 {
+        host.apply_change(Change {
+            files: vec![(FileId(1), None)],
+            ..Change::default()
+        });
+        assert!(count(&host) > 0);
+        set_file(&mut host, 1, "/p/B.java", "package p; class C {}");
+        assert!(count(&host) > 0);
+        set_file(&mut host, 1, "/p/B.java", b);
+        assert_eq!(count(&host), with_both);
+        executions_of_diagnostics(&host, 1);
+    }
+}
+
+fn remove_file(host: &mut AnalysisHost, file: u32) {
+    host.apply_change(Change {
+        files: vec![(FileId(file), None)],
+        ..Change::default()
+    });
+}
+
+/// 文件删掉之后，里面的类和方法体的缓存一起释放。
+#[test]
+fn caches_of_removed_files_are_released() {
+    let text = "package p; class C extends Base { int id() { return size(); } }";
+    let base = "package p; class Base { int size() { return 1; } }";
+    let mut host = host_with(&[
+        ("/p/C.java".into(), text.into()),
+        ("/p/Base.java".into(), base.into()),
+    ]);
+    let mut supers = Vec::new();
+    let mut inferred = Vec::new();
+    for _ in 0..50 {
+        executions_of_diagnostics(&host, 0);
+        let db = host.raw_database();
+        let class = hir::ClassId::primary(db, hir::Platform::of_workspace(db), "p/C");
+        supers.push(Arc::downgrade(&hir::direct_supers(db, class)));
+        let method = hir::MethodId { class, idx: 0 };
+        inferred.push(Arc::downgrade(&hir::infer(db, hir::BodyId::Method(method))));
+        remove_file(&mut host, 0);
+        executions_of_diagnostics(&host, 1);
+        set_file(&mut host, 0, "/p/C.java", text);
+    }
+    remove_file(&mut host, 0);
+    executions_of_diagnostics(&host, 1);
+    host.release_replaced_results();
+    let alive = |weak: usize, what: &str| assert!(weak <= 1, "{what}: {weak}");
+    alive(
+        supers.iter().filter(|w| w.strong_count() > 0).count(),
+        "direct_supers",
+    );
+    alive(
+        inferred.iter().filter(|w| w.strong_count() > 0).count(),
+        "infer",
+    );
+}
+
+/// 80 个各自单独缓存检查结果的方法，加上会互相查看的字段和构造器。
+fn class_with_long_methods(first_body: &str, tail: &str) -> String {
+    let pad = "x".repeat(520);
+    let methods: String = (1..80)
+        .map(|i| format!("int m{i}(int v) {{ /* {pad} */ return v + size + {i}; }}\n"))
+        .collect();
+    format!(
+        "package p; class Main {{ final int size; Object made = new Object();\n\
+         Main(int size) {{ /* {pad} */ this.size = size; }}\n\
+         Main() {{ /* {pad} */ this(1); }}\n\
+         int m0(int v) {{ /* {pad} */ return {first_body}; }}\n{methods}{tail}}}"
+    )
+}
+
+fn body_checks_after_edit(before: &str, after: &str) -> usize {
+    let mut host = host_with(&[("/p/Main.java".into(), before.into())]);
+    executions_of_diagnostics(&host, 0);
+    set_file(&mut host, 0, "/p/Main.java", after);
+    executions_of_diagnostics(&host, 0).count("body_full")
+}
+
+/// 文件里第一次出现某个运算符，只重新检查关心它的方法。
+#[test]
+fn text_precheck_changes_keep_unrelated_bodies() {
+    let checked = body_checks_after_edit(
+        &class_with_long_methods("v - 1", ""),
+        &class_with_long_methods("v << 1", ""),
+    );
+    assert!(checked <= 2, "{checked}");
+}
+
+/// 增减初始化块不影响别的方法。
+#[test]
+fn new_initializers_keep_other_bodies() {
+    let checked = body_checks_after_edit(
+        &class_with_long_methods("v - 1", ""),
+        &class_with_long_methods("v - 1", "static { }"),
+    );
+    assert!(checked <= 3, "{checked}");
+}
+
+/// 重名的类里删掉起作用的那一个，另一个接替它；同一个文件里重名的也一样。
+#[test]
+fn duplicate_classes_take_over() {
+    let user = "package p; class User { int f() { return new Dup().only(); } }";
+    let one = "package p; class Dup { int only() { return 1; } }";
+    let other = "package p; class Dup { String only() { return null; } }";
+    let mut host = host_with(&[
+        ("/p/User.java".into(), user.into()),
+        ("/p/A.java".into(), one.into()),
+        ("/p/B.java".into(), other.into()),
+    ]);
+    let errors = |host: &AnalysisHost| {
+        for file in 1..=2 {
+            let _ = host
+                .analysis()
+                .diagnostics(FileId(file), &DiagnosticsConfig::default());
+        }
+        host.analysis()
+            .diagnostics(FileId(0), &DiagnosticsConfig::default())
+            .unwrap()
+            .len()
+    };
+    for _ in 0..3 {
+        assert_eq!(errors(&host), 0);
+        remove_file(&mut host, 1);
+        assert_eq!(errors(&host), 1);
+        set_file(
+            &mut host,
+            1,
+            "/p/A.java",
+            &format!("{one} class Dup {{ String only() {{ return null; }} }}"),
+        );
+        assert_eq!(errors(&host), 0);
+        set_file(
+            &mut host,
+            1,
+            "/p/A.java",
+            "package p; class Dup { String only() { return null; } }",
+        );
+        assert_eq!(errors(&host), 1);
+        set_file(&mut host, 1, "/p/A.java", one);
+    }
+}
+
+/// 先打开文件、后导入工程时所有文件一起换角色，切换分支时成批删除没看过的文件：
+/// 主线程写入这些改动时不做任何查询。
+#[test]
+fn applying_changes_does_not_query_unrelated_files() {
+    let files: Vec<_> = (0..20)
+        .map(|i| {
+            let text = format!("package p; class C{i} {{ int f() {{ return {i}; }} }}");
+            (format!("/p/C{i}.java"), text)
+        })
+        .collect();
+    let mut host = host_with(&files);
+    executions_of_diagnostics(&host, 0);
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Test,
+    };
+    let imported = Change {
+        kinds: (0..20).map(|i| (FileId(i), kind)).collect(),
+        ..Change::default()
+    };
+    let removed = Change {
+        files: (1..20).map(|i| (FileId(i), None)).collect(),
+        ..Change::default()
+    };
+    for change in [imported, removed] {
+        let (_, executed, validated) = ide_db::record_query_events_in(|| {
+            host.apply_change(change);
+            ((), host.raw_database())
+        });
+        assert!(executed.0.is_empty(), "{executed:?}");
+        assert!(validated.0.is_empty(), "{validated:?}");
+        executions_of_diagnostics(&host, 0);
+    }
+}
+
+/// 编辑方法体之后查子类型，不逐个类重新找它的键：大工程里这一步要核对每个类。
+#[test]
+fn subtypes_after_an_edit_do_not_look_up_every_class() {
+    let text = |i: usize, value: usize| {
+        format!("package p; class C{i} extends Base {{ int f() {{ return {value}; }} }}")
+    };
+    let mut files: Vec<_> = (0..200)
+        .map(|i| (format!("/p/C{i}.java"), text(i, 0)))
+        .collect();
+    files.push(("/p/Base.java".into(), "package p; class Base {}".into()));
+    let mut host = host_with(&files);
+    let subclasses = |host: &AnalysisHost| {
+        let db = host.raw_database();
+        let base = hir::ClassId::primary(db, hir::Platform::of_workspace(db), "p/Base");
+        ide_db::record_query_events(db, || hir::source_subclasses(db, base).len())
+    };
+    assert_eq!(subclasses(&host).0, 200);
+    set_file(&mut host, 0, "/p/C0.java", &text(0, 1));
+    let (found, executed, validated) = subclasses(&host);
+    assert_eq!(found, 200);
+    assert_eq!(
+        executed.count("direct_supers_query_tracked"),
+        0,
+        "{executed:?}"
+    );
+    let looked_up = executed.count("class_key") + validated.count("class_key");
+    assert!(looked_up < 50, "{executed:?} {validated:?}");
+}
+
+/// 没有查过的类不登记名字：类名表只增不减，生成代码反复换名字时不能跟着变大。
+#[test]
+fn unused_class_names_are_not_interned() {
+    let generated = |round: usize| format!("package gen; class Gen{round} {{}}");
+    // 同一个文件里只查过外层类
+    let outer = |round: usize| {
+        format!(
+            "package p; class Outer {{ static int size() {{ return 1; }} static class G{round} {{}} \
+             Object made() {{ return new Object() {{}}; }} }}"
+        )
+    };
+    let mut host = host_with(&[
+        (
+            "/p/User.java".into(),
+            "package p; class User { int f() { return Outer.size(); } }".into(),
+        ),
+        ("/gen/Gen.java".into(), generated(0)),
+        ("/p/Outer.java".into(), outer(0)),
+    ]);
+    for round in 1..=5 {
+        executions_of_diagnostics(&host, 0);
+        set_file(&mut host, 1, "/gen/Gen.java", &generated(round));
+        set_file(&mut host, 2, "/p/Outer.java", &outer(round));
+    }
+    executions_of_diagnostics(&host, 0);
+    let names = hir::Db::interner(host.raw_database());
+    assert!(names.get("p/User").is_some());
+    assert!(names.get("p/Outer").is_some());
+    assert_eq!(names.get("p/Outer$1"), None);
+    for round in 0..=5 {
+        assert_eq!(names.get(&format!("gen/Gen{round}")), None);
+        assert_eq!(names.get(&format!("p/Outer$G{round}")), None);
     }
 }

@@ -10,10 +10,11 @@
 //! 相对于子树起点的范围存放，只依赖这棵子树和签名。别的体里的编辑、让这个体挪动位置的编辑
 //! 都不会让它重新推断；对外的 [`InferenceResult`] 在查询时把范围换算到文件里的当前位置。
 
-mod expr;
+pub(crate) mod expr;
 mod pattern_scope;
 
 pub(crate) use expr::hierarchy_resolved;
+pub use pattern_scope::can_complete_normally;
 
 use std::sync::Arc;
 
@@ -196,7 +197,7 @@ fn has_explicit_type_args(new: &ast::NewExpr) -> bool {
 }
 
 /// 一段可以独立推断的代码。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, salsa::SalsaValue)]
 pub enum BodyId {
     Method(MethodId),
     /// 字段初始化式，或枚举常量的实参与类体
@@ -598,6 +599,67 @@ impl InferenceResult {
     }
 }
 
+/// 按体缓存的查询的键，跟着声明走（见 [`hir_def::ClassKey`]）。
+#[salsa::tracked]
+pub struct BodyKey<'db> {
+    #[returns(copy)]
+    pub id: BodyId,
+}
+
+/// 没有对应的声明时（Lombok 生成的方法、已经删掉的方法等）为 `None`。
+pub fn body_key<'db>(db: &'db dyn Db, body: BodyId) -> Option<BodyKey<'db>> {
+    let class = hir_def::ClassKey::new(db, body.class());
+    match body {
+        BodyId::Initializer { idx, .. } => class_initializers(db, class).get(idx as usize).copied(),
+        _ => class_bodies(db, class).get(&body).copied(),
+    }
+}
+
+/// 类的方法和字段初值。
+#[salsa::tracked(returns(ref))]
+fn class_bodies<'db>(
+    db: &'db dyn Db,
+    key: hir_def::ClassKey<'db>,
+) -> FxHashMap<BodyId, BodyKey<'db>> {
+    let class = key.id(db);
+    let Some(data) = class_data(db, class) else {
+        return FxHashMap::default();
+    };
+    let methods = (0u32..)
+        .zip(&data.methods)
+        .filter(|(_, m)| m.decl.is_some());
+    let fields = (0u32..).zip(&data.fields).filter(|(_, f)| f.decl.is_some());
+    methods
+        .map(|(idx, _)| BodyId::Method(MethodId { class, idx }))
+        .chain(fields.map(|(idx, _)| BodyId::Field(FieldId { class, idx })))
+        .map(|id| (id, BodyKey::new(db, id)))
+        .collect()
+}
+
+/// 类的初始化块。和 [`class_bodies`] 分开：增减初始化块不影响方法和字段。
+#[salsa::tracked(returns(ref))]
+fn class_initializers<'db>(db: &'db dyn Db, key: hir_def::ClassKey<'db>) -> Vec<BodyKey<'db>> {
+    let class = key.id(db);
+    let count = class_decl_file(db, class)
+        .zip(class_data(db, class))
+        .and_then(|(file, data)| {
+            let root = base_db::parse(db, file).syntax_node();
+            let node = source_map(db, file).to_node(data.decl?, &root)?;
+            Some(initializer_blocks(node)?.count())
+        });
+    (0..count.unwrap_or(0) as u32)
+        .map(|idx| BodyKey::new(db, BodyId::Initializer { class, idx }))
+        .collect()
+}
+
+fn initializer_blocks(class: SyntaxNode) -> Option<impl Iterator<Item = ast::InitializerBlock>> {
+    let members = ast::TypeDecl::cast(class)?.body()?.members();
+    Some(members.filter_map(|m| match m {
+        ast::Member::InitializerBlock(it) => Some(it),
+        _ => None,
+    }))
+}
+
 /// 体对应的语法节点（方法 / 构造器声明、变量声明符、枚举常量或初始化块）。
 pub fn body_syntax(db: &dyn Db, body: BodyId) -> Option<(SourceFile, SyntaxNode)> {
     let class = body.class();
@@ -611,13 +673,7 @@ pub fn body_syntax(db: &dyn Db, body: BodyId) -> Option<(SourceFile, SyntaxNode)
         BodyId::Field(f) => map.to_node(data.fields.get(f.idx as usize)?.decl?, &root)?,
         BodyId::Initializer { idx, .. } => {
             let class_node = map.to_node(data.decl?, &root)?;
-            let decl = ast::TypeDecl::cast(class_node)?;
-            decl.body()?
-                .members()
-                .filter_map(|m| match m {
-                    ast::Member::InitializerBlock(it) => Some(it),
-                    _ => None,
-                })
+            initializer_blocks(class_node)?
                 .nth(idx as usize)?
                 .syntax()
                 .clone()
@@ -703,8 +759,8 @@ impl BodySource {
 }
 
 #[salsa::tracked(returns(clone))]
-fn body_source(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> Option<Arc<BodySource>> {
-    let (file, node) = body_syntax(db, body)?;
+fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodySource>> {
+    let (file, node) = body_syntax(db, key.id(db))?;
     let anchor = body_anchor(&node);
     let offset = anchor.text_range().start();
     let decls = source_map(db, file)
@@ -721,32 +777,29 @@ fn body_source(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> Option<Arc
 
 /// 体的推断结果。
 pub fn infer(db: &dyn Db, body: BodyId) -> Arc<InferenceResult> {
-    infer_located(db, base_db::workspace(db), body)
+    match body_key(db, body) {
+        Some(key) => infer_located(db, key),
+        None => Arc::new(InferenceResult::new(Arc::default(), TextSize::default())),
+    }
 }
 
 /// 把按相对位置存放的推断结果放到体在文件里的当前位置上。文件每次编辑后都会重新执行，
 /// 但只是换算位置，不重新推断。
 #[salsa::tracked(returns(clone))]
-fn infer_located(db: &dyn Db, ws: base_db::Workspace, body: BodyId) -> Arc<InferenceResult> {
-    let data = infer_tracked(db, ws, body);
-    let offset = body_syntax(db, body)
+fn infer_located<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<InferenceResult> {
+    let data = infer_tracked(db, key);
+    let offset = body_syntax(db, key.id(db))
         .map(|(_, node)| body_anchor(&node).text_range().start())
         .unwrap_or_default();
     Arc::new(InferenceResult::new(data, offset))
 }
 
-// salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
-// 多参数的追踪函数会自动把参数驻留。
-//
 // 只依赖体自己的语法（[`body_source`]）和签名级的查询：别的体、别的文件里的编辑，
 // 以及让这个体挪动位置的编辑，都不会让它重新执行。
 #[salsa::tracked(returns(clone))]
-pub(crate) fn infer_tracked(
-    db: &dyn Db,
-    ws: base_db::Workspace,
-    body: BodyId,
-) -> Arc<BodyInference> {
-    let Some(source) = body_source(db, ws, body) else {
+pub(crate) fn infer_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<BodyInference> {
+    let body = key.id(db);
+    let Some(source) = body_source(db, key) else {
         return Arc::default();
     };
     let root = source.root();
@@ -1195,22 +1248,27 @@ impl<'a> InferCtx<'a> {
         // 匿名类 / 局部类的类体里，简单名可以指向从父类型继承来的成员类型
         if self.frames.len() > 1 {
             if let hir_def::TypeRef::Path(segments) = type_ref {
-                if let [segment] = segments.as_slice() {
+                if let ([segment], true) = (segments.as_slice(), segments[0].args.is_empty()) {
                     let inherited =
-                        self.frames
-                            .iter()
-                            .skip(1)
-                            .rev()
-                            .enumerate()
-                            .find_map(|(depth, frame)| match &frame.this_ty {
-                                Ty::Class(class, _) => {
-                                    hir_def::member_type(self.db, *class, &segment.name)
-                                        .map(|member| (member, &frame.this_ty, depth))
-                                }
-                                _ => None,
-                            });
-                    if let (Some((class, site, depth)), true) = (inherited, segment.args.is_empty())
-                    {
+                        |lookup: fn(&dyn Db, ClassId, &str) -> Option<ClassId>| {
+                            self.frames.iter().skip(1).rev().enumerate().find_map(
+                                |(depth, frame)| match &frame.this_ty {
+                                    Ty::Class(class, _) => lookup(self.db, *class, &segment.name)
+                                        .map(|member| (member, &frame.this_ty, depth)),
+                                    _ => None,
+                                },
+                            )
+                        };
+                    let mut found = inherited(hir_def::own_member_type);
+                    if found.is_none() {
+                        let ty = lower_type_ref(self.db, &scope, type_ref);
+                        if !matches!(ty, Ty::Unknown) {
+                            return ty;
+                        }
+                        // 别处都没有，才用别的版本的库里的
+                        found = inherited(hir_def::member_type);
+                    }
+                    if let Some((class, site, depth)) = found {
                         // 更内层的局部类在前：核对声明它的块在不在这一层类体之内
                         let ty = lower_type_ref(self.db, &scope, type_ref);
                         if ty
@@ -1346,6 +1404,11 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// An operand whose type settles whether an operator takes it: no array unboxes or is a string.
+    pub(crate) fn is_known_operand(&self, ty: &Ty) -> bool {
+        self.is_simple_ty(ty) || matches!(ty, Ty::Array(_)) && !ty.contains_unknown()
+    }
+
     /// 赋值检查里能下结论的类型：在 [`Self::is_simple_ty`] 的基础上，元素也满足的类型数组
     /// 也算（`int[]`、`String[]`）。数组的赋值规则是确定的（JLS §5.2），只有元素类型也确定
     /// 时才拿它下结论。
@@ -1378,7 +1441,7 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::AssignExpr(_)
         );
         if definite
-            && self.is_simple_ty(&ty)
+            && self.is_known_operand(&ty)
             && ty.unboxed(self.db) != Some(hir_def::PrimitiveType::Boolean)
         {
             self.diagnostic(
@@ -2198,19 +2261,17 @@ impl<'a> InferCtx<'a> {
             return None;
         }
         let throwable = hir_def::lookup_class(self.db, self.platform, "java/lang/Throwable")?;
-        let wrong = match ty {
-            Ty::Primitive(_) => true,
-            Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
-                !is_assignable(
-                    self.db,
-                    self.platform,
-                    &Ty::class(class),
-                    &Ty::class(throwable),
-                )
-            }),
-            _ => false,
-        };
+        let wrong = ty.is_primitive() || self.certainly_not_subclass(ty, throwable);
         wrong.then_some(throwable)
+    }
+
+    /// 类型确定不是 `class` 的子类型（`class` 不是 `Object` / `Cloneable` / `Serializable`，数组
+    /// 一定不是）。未知类型、类型变量以及层次结构没解析全的类不下结论。
+    fn certainly_not_subclass(&self, ty: &Ty, class: hir_def::ClassId) -> bool {
+        matches!(ty, Ty::Array(_)) && !ty.contains_unknown()
+            || self.reliable_class(ty).is_some_and(|sub| {
+                !is_assignable(self.db, self.platform, &Ty::class(sub), &Ty::class(class))
+            })
     }
 
     /// `catch` 形参的类型确定不是 `Throwable` 的子类型时报错（`catch (String s)`）。
@@ -2257,14 +2318,7 @@ impl<'a> InferCtx<'a> {
             // `for (int i : null)`：null 既不是数组也不是 Iterable
             Ty::Null => true,
             Ty::Primitive(_) => true,
-            Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
-                !is_assignable(
-                    self.db,
-                    self.platform,
-                    &Ty::class(class),
-                    &Ty::class(iterable),
-                )
-            }),
+            Ty::Class(..) => self.certainly_not_subclass(ty, iterable),
             _ => false,
         };
         if wrong {
@@ -2293,7 +2347,7 @@ impl<'a> InferCtx<'a> {
     }
 
     /// `try` 的资源确定不是 `AutoCloseable`（JLS §14.20.3，`try (String s = "x")`）：
-    /// 只有类型完全已知、继承链可靠的类才下结论。未知类型、类型变量、数组、基本类型
+    /// 只有数组和类型完全已知、继承链可靠的类才下结论。未知类型、类型变量、基本类型
     /// 以及层次结构没解析全的类一律放过，宁可漏报也不误报。
     fn check_closeable(&mut self, range: TextRange, ty: &Ty) {
         if self.suppress_unresolved {
@@ -2304,15 +2358,7 @@ impl<'a> InferCtx<'a> {
         else {
             return;
         };
-        let Some(class) = self.reliable_class(ty) else {
-            return;
-        };
-        if !is_assignable(
-            self.db,
-            self.platform,
-            &Ty::class(class),
-            &Ty::class(auto_closeable),
-        ) {
+        if self.certainly_not_subclass(ty, auto_closeable) {
             self.diagnostic(
                 range,
                 InferDiagnosticKind::TypeMismatch {

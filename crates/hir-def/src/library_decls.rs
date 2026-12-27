@@ -19,6 +19,7 @@ use smol_str::SmolStr;
 use crate::{
     data::{ClassData, CopyOrigin, FieldData, MethodData, Modifiers, TypeRef},
     index::{item_tree, source_class_index},
+    keys::{ClassKey, ClassRef},
     ClassId, Platform,
 };
 
@@ -119,15 +120,15 @@ pub fn library_file_owner(db: &dyn Db, file: SourceFile) -> SourceFile {
 /// 单独做成按类缓存的查询：打开另一个库文件时整张索引会变，但大多数类的结果不变，
 /// 依赖它的 `class_data` 也就不必重算。
 pub fn open_library_source(db: &dyn Db, class: ClassId) -> Option<(SourceFile, u32)> {
-    open_library_source_tracked(db, workspace(db), class)
+    match ClassKey::new(db, class) {
+        ClassKey::Library(class) => open_library_source_tracked(db, class),
+        ClassKey::Source(_) => None,
+    }
 }
 
 #[salsa::tracked(returns(clone))]
-fn open_library_source_tracked(
-    db: &dyn Db,
-    _ws: base_db::Workspace,
-    class: ClassId,
-) -> Option<(SourceFile, u32)> {
+fn open_library_source_tracked(db: &dyn Db, class: ClassRef) -> Option<(SourceFile, u32)> {
+    let class = class.id(db);
     let name = class.binary_name(db);
     let platform = class.platform(db)?;
     let index = library_source_index(db, platform);

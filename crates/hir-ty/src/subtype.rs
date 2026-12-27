@@ -6,11 +6,11 @@
 use std::collections::VecDeque;
 
 use base_db::Db;
-use hir_def::{ClassId, PrimitiveType};
+use hir_def::{ClassId, ClassKey, PrimitiveType};
 use rustc_hash::FxHashSet;
 
 use crate::{
-    lower::{class_supertypes, type_param_bounds},
+    lower::{class_supertypes, class_supertypes_tracked, type_param_bounds},
     ty::{Subst, Ty, Wildcard},
 };
 
@@ -46,13 +46,19 @@ fn all_super_tys_impl(
                 if !seen.insert(*class) {
                     continue;
                 }
-                if erase_raw && is_raw(db, *class, args) {
-                    for sup in class_supertypes(db, *class).iter() {
+                let key = ClassKey::new(db, *class);
+                let n = own_type_params(db, key);
+                let supertypes = class_supertypes_tracked(db, key);
+                if erase_raw && args.len() < n {
+                    for sup in supertypes.iter() {
                         queue.push_back(sup.erasure(db, platform));
                     }
+                } else if erase_raw && args.is_empty() {
+                    // 不是泛型类，没有要替换的
+                    queue.extend(supertypes.iter().cloned());
                 } else {
-                    let subst = Subst::for_class(db, platform, *class, args);
-                    for sup in class_supertypes(db, *class).iter() {
+                    let subst = Subst::for_class_with(db, platform, *class, n, args);
+                    for sup in supertypes.iter() {
                         queue.push_back(sup.subst(&subst));
                     }
                 }
@@ -115,8 +121,12 @@ pub fn find_super(
 
 /// 泛型类的原始类型（本类自己的类型实参没写全）。
 fn is_raw(db: &dyn Db, class: ClassId, args: &[Ty]) -> bool {
-    let n = hir_def::class_header(db, class).map_or(0, |d| d.type_params.len());
-    args.len() < n
+    args.len() < own_type_params(db, ClassKey::new(db, class))
+}
+
+/// 本类自己（不含外层类）的类型参数个数。
+fn own_type_params(db: &dyn Db, key: ClassKey<'_>) -> usize {
+    hir_def::class_header_by_key(db, key).map_or(0, |d| d.type_params.len())
 }
 
 /// 类型本身是原始类型，或者它的父类型链上经过了原始类型（`class TreeList extends AbstractList`）：
@@ -129,13 +139,14 @@ pub fn involves_raw(db: &dyn Db, ty: &Ty) -> bool {
         let Ty::Class(class, args) = &current else {
             continue;
         };
-        if is_raw(db, *class, args) {
+        let key = ClassKey::new(db, *class);
+        if args.len() < own_type_params(db, key) {
             return true;
         }
         if !seen.insert(*class) || seen.len() > 64 {
             continue;
         }
-        queue.extend(class_supertypes(db, *class).iter().cloned());
+        queue.extend(class_supertypes_tracked(db, key).iter().cloned());
     }
     false
 }
@@ -161,9 +172,16 @@ pub fn find_super_keeping_raw(
                 if !seen.insert(*class) {
                     continue;
                 }
-                let raw = is_raw(db, *class, args);
-                let subst = Subst::for_class(db, platform, *class, args);
-                for sup in class_supertypes(db, *class).iter() {
+                let key = ClassKey::new(db, *class);
+                let n = own_type_params(db, key);
+                let raw = args.len() < n;
+                // 没有实参的类要么是原始类型，要么不是泛型类，都没有要替换的
+                let subst = if args.is_empty() {
+                    Subst::empty()
+                } else {
+                    Subst::for_class_with(db, platform, *class, n, args)
+                };
+                for sup in class_supertypes_tracked(db, key).iter() {
                     queue.push_back(match sup {
                         Ty::Class(sup_class, _) if raw => Ty::class(*sup_class),
                         _ => sup.subst(&subst),

@@ -20,7 +20,7 @@ use rayon::prelude::*;
 pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Result<bool> {
     let root = project_model::canonicalize(root)?;
     let started = Instant::now();
-    let project = project_model::load_project(&root, &project_model::LoadOptions::default());
+    let mut project = project_model::load_project(&root, &project_model::LoadOptions::default());
     println!(
         "== 工程检查 {}（{:?}，{} 个模块，{} 个依赖）==",
         root.display(),
@@ -53,7 +53,8 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
 
     let class_path = project_model::build_class_paths(&project.graph, &project.platforms);
     let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings());
-    let files = vfs::load_java_files(&project.graph.all_source_roots(), &encodings);
+    let (files, linked_dirs) = vfs::load_sources(&project.graph.all_source_roots(), &encodings);
+    project.graph.add_linked_dirs(&linked_dirs);
     let graph = Arc::new(project.graph);
     let mut change = Change {
         project: Some(graph.clone()),

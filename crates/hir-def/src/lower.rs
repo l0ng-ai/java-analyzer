@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
@@ -151,8 +151,11 @@ pub fn lower_file_with(
         decls: Vec::new(),
         local_classes: Vec::new(),
         local_counts: FxHashMap::default(),
-        anonymous_counts: FxHashMap::default(),
+        dollar_names: FxHashSet::default(),
     };
+    for decl in cu.type_decls() {
+        ctx.collect_dollar_names(&decl, None);
+    }
     if compact {
         // 隐式类隐式导入 `java.base` 模块
         ctx.lower_implicit_class(cu, implicit_name());
@@ -216,16 +219,55 @@ struct Ctx<'c> {
     classes: Vec<Option<ClassData>>,
     decls: Vec<SyntaxNodePtr>,
     local_classes: Vec<LocalClass>,
-    /// (外层类, 名字) → 已经有几个同名局部类
+    /// (外层类, 名字) → 已经有几个同名局部类；匿名类的名字是空的
     local_counts: FxHashMap<(SmolStr, Name), u32>,
-    /// 外层类 → 已经有几个匿名类
-    anonymous_counts: FxHashMap<SmolStr, u32>,
+    /// 名字里有 `$` 的顶层类型和成员类型的二进制名
+    dollar_names: FxHashSet<SmolStr>,
 }
 
 impl Ctx<'_> {
     fn alloc_decl(&mut self, node: &SyntaxNode) -> DeclIdx {
         self.decls.push(SyntaxNodePtr::new(node));
         (self.decls.len() - 1) as DeclIdx
+    }
+
+    fn collect_dollar_names(&mut self, decl: &ast::TypeDecl, outer: Option<&str>) {
+        let Some(name) = decl.name().map(|n| n.text()) else {
+            return;
+        };
+        let binary_name: SmolStr = match outer {
+            Some(outer) => format!("{outer}${name}").into(),
+            None if self.package.is_empty() => name.clone(),
+            None => format!("{}/{}", self.package, name).into(),
+        };
+        let body = decl.syntax().children().filter_map(ast::ClassBody::cast);
+        for nested in body.flat_map(|body| body.syntax().children()) {
+            if let Some(nested) = ast::TypeDecl::cast(nested) {
+                self.collect_dollar_names(&nested, Some(&binary_name));
+            }
+        }
+        if name.contains('$') {
+            self.dollar_names.insert(binary_name);
+        }
+    }
+
+    /// 局部类、匿名类的二进制名里的序号。和 javac 一样跳过已经声明的名字：文件里有 `class H$1`
+    /// 时，`H` 的第一个匿名类是 `H$2`。
+    fn next_local_number(&mut self, outer: &str, name: &str) -> u32 {
+        let count = self
+            .local_counts
+            .entry((SmolStr::new(outer), Name::new(name)))
+            .or_insert(0);
+        loop {
+            *count += 1;
+            if self.dollar_names.is_empty()
+                || !self
+                    .dollar_names
+                    .contains(format!("{outer}${count}{name}").as_str())
+            {
+                return *count;
+            }
+        }
     }
 
     fn lower_type_decl(&mut self, decl: &ast::TypeDecl, outer: Option<&Outer<'_>>) -> Option<Name> {
@@ -427,7 +469,7 @@ impl Ctx<'_> {
         let known = |what| {
             let unknown_config = match what {
                 Known::Constructors => self.lombok_config.unknown_constructors,
-                Known::Members => self.lombok_config.unknown_members,
+                Known::Members | Known::Statics => self.lombok_config.unknown_members,
             };
             kind == ClassKind::Class
                 && !unknown_config
@@ -446,6 +488,14 @@ impl Ctx<'_> {
             f.name
                 .starts_with(|c: char| !c.is_ascii() && c.is_lowercase())
         });
+        let unnamed = self.lombok_config.unknown_members
+            || matches!(kind, ClassKind::Interface | ClassKind::Annotation);
+        if crate::lombok_constructors::is_known(decl, &self.imports, Known::Statics)
+            && !(unnamed
+                && crate::lombok_constructors::adds_configured_statics(decl, &self.imports))
+        {
+            data.flags.insert(Modifiers::LOMBOK_KNOWN_STATICS);
+        }
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         let members = &mut self.classes[slot + 1..];
         for mut generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config, members) {
@@ -498,7 +548,7 @@ impl Ctx<'_> {
         for member in members {
             match member {
                 ast::Member::FieldDecl(field) => {
-                    if has_unmodeled_lombok(field.modifier_list(), &[]) {
+                    if has_unmodeled_lombok(field.modifier_list(), &["Delegate"]) {
                         data.flags.insert(Modifiers::LOMBOK_UNMODELED_METHODS);
                     }
                     self.lower_field(&field, is_interface, data, lombok);
@@ -512,10 +562,14 @@ impl Ctx<'_> {
                         method.modifier_list(),
                         method.param_list(),
                     ));
-                    if has_unmodeled_lombok(method.modifier_list(), &["Delegate"]) {
+                    if has_unmodeled_lombok(method.modifier_list(), &["Delegate"])
+                        || annotated_after_type_params(&method, |name| {
+                            name.rsplit('.').next() == Some("Delegate")
+                        })
+                    {
                         data.flags.insert(Modifiers::LOMBOK_UNMODELED_METHODS);
                     }
-                    if has_builder_after_type_params(&method) {
+                    if annotated_after_type_params(&method, crate::lombok::is_builder_annotation) {
                         data.flags.insert(Modifiers::LOMBOK_MEMBER_GENERATES);
                     }
                     if crate::lombok_constructors::has_builder(method.modifier_list()) {
@@ -630,12 +684,7 @@ impl Ctx<'_> {
             let Some(name) = decl.name().map(|n| n.text()) else {
                 continue;
             };
-            let count = self
-                .local_counts
-                .entry((SmolStr::new(outer), name))
-                .or_insert(0);
-            *count += 1;
-            let n = *count;
+            let n = self.next_local_number(outer, &name);
             let local_outer = Outer {
                 binary_name: outer,
                 is_interface: false,
@@ -686,12 +735,8 @@ impl Ctx<'_> {
         let Some(class_body) = ast::ClassBody::cast(body.clone()) else {
             return;
         };
-        let count = self
-            .anonymous_counts
-            .entry(SmolStr::new(outer))
-            .or_insert(0);
-        *count += 1;
-        let binary_name: SmolStr = format!("{outer}${count}").into();
+        let n = self.next_local_number(outer, "");
+        let binary_name: SmolStr = format!("{outer}${n}").into();
         let slot = self.classes.len();
         self.classes.push(None);
         let decl_idx = self.alloc_decl(body);
@@ -707,7 +752,9 @@ impl Ctx<'_> {
             name: Name::default(),
             binary_name: binary_name.clone(),
             kind: ClassKind::Class,
-            flags: Modifiers(Modifiers::LOCAL_CLASS | Modifiers::ANONYMOUS),
+            flags: Modifiers(
+                Modifiers::LOCAL_CLASS | Modifiers::ANONYMOUS | Modifiers::LOMBOK_KNOWN_STATICS,
+            ),
             type_params: Vec::new(),
             superclass: Some(superclass),
             interfaces: Vec::new(),
@@ -1063,16 +1110,16 @@ pub fn lower_modifiers(list: Option<ast::ModifierList>) -> (Modifiers, Vec<SmolS
     (flags, annotations)
 }
 
-/// 泛型方法的 `@Builder` 写在类型参数后面（`static <T> @Builder Foo of(T t)`，语法树里在返回类型上）。
-/// 这种还不生成构建器，只记下类里有看不见的成员类型。
-fn has_builder_after_type_params(method: &ast::MethodDecl) -> bool {
+/// 泛型方法的注解写在类型参数后面（`static <T> @Builder Foo of(T t)`，语法树里在返回类型上）。
+/// 这种还不生成成员，只记下类里有看不见的成员。
+fn annotated_after_type_params(method: &ast::MethodDecl, is: impl Fn(&str) -> bool) -> bool {
     method.type_param_list().is_some()
         && method.return_type().is_some_and(|ty| {
             ty.syntax()
                 .descendants()
                 .filter_map(ast::Annotation::cast)
                 .filter_map(|annotation| annotation.name())
-                .any(|name| crate::lombok::is_builder_annotation(&name.text()))
+                .any(|name| is(&name.text()))
         })
 }
 
@@ -1080,7 +1127,9 @@ fn has_builder_after_type_params(method: &ast::MethodDecl) -> bool {
 fn has_unmodeled_lombok(modifiers: Option<ast::ModifierList>, more: &[&str]) -> bool {
     modifiers
         .iter()
-        .flat_map(|list| list.annotations())
+        // `@Getter(onMethod_ = @Delegate)` 的也算
+        .flat_map(|list| list.syntax().descendants())
+        .filter_map(ast::Annotation::cast)
         .filter_map(|annotation| annotation.name()?.segments().pop())
         .any(|name| matches!(name.as_str(), "WithBy" | "Wither") || more.contains(&name.as_str()))
 }

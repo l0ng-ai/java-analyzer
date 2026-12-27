@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use base_db::{Db, SourceFile};
+use base_db::{workspace, Db, SourceFile};
 use rustc_hash::FxHashSet;
 use smol_str::SmolStr;
 
@@ -18,10 +18,11 @@ use crate::{
     data::{ClassId, DeclIdx, GenericOwner, MethodId, Name, TypeParamId, TypeRef},
     index::{
         class_decl_file, class_in_file, class_in_origin, class_origin, direct_supers, item_tree,
-        lookup_class, nested_class, sibling_class,
+        lookup_any_class, lookup_class, nested_class, nested_class_or_stray, sibling_class,
+        ClassOrigin,
     },
     platform::Platform,
-    signatures::{class_header, file_scope, method_type_param},
+    signatures::{class_header, file_scope, method_type_param, ClassHeader, FileScope},
     visibility::{borrowed_class, borrows_sources, lookup_class_from, sees_class},
 };
 
@@ -67,13 +68,21 @@ impl TypeScope {
     }
 
     pub fn class_header(db: &dyn Db, class: ClassId) -> TypeScope {
+        match class_header(db, class) {
+            Some(header) => TypeScope::header_of(db, class, &header),
+            None => TypeScope {
+                in_class_header: true,
+                ..TypeScope::class(db, class)
+            },
+        }
+    }
+
+    /// 同 [`Self::class_header`]，已经取到类的头部时用。
+    pub(crate) fn header_of(db: &dyn Db, class: ClassId, header: &ClassHeader) -> TypeScope {
         // 局部类的头部只能看到在它之前声明的局部类（以及它自己）：拿类声明自己的下标当界限，
         // `class A extends B { } class B { }` 里的 B 就不可见（javac: cannot find symbol）。
-        let decl_limit = class_header(db, class)
-            .and_then(|data| data.decl)
-            .map(|decl| decl + 1);
         TypeScope {
-            decl_limit,
+            decl_limit: header.decl.map(|decl| decl + 1),
             in_class_header: true,
             ..TypeScope::class(db, class)
         }
@@ -103,19 +112,47 @@ pub enum TypeNs {
 }
 
 /// `class` 的成员类型 `name`：先看自己声明的，再看继承来的。
+///
+/// 名字在这里找不到还能去别处找时用 [`own_member_type`]。
 pub fn member_type(db: &dyn Db, class: ClassId, name: &str) -> Option<ClassId> {
-    if let Some(found) = nested_class(db, class, name) {
-        return Some(found);
+    let found = find_member_type(db, class, name);
+    found.own.or(found.stray)
+}
+
+/// 和 [`member_type`] 相同，但不要别的版本的库里的：那一份要等名字在别处都找不到时才用。
+pub fn own_member_type(db: &dyn Db, class: ClassId, name: &str) -> Option<ClassId> {
+    find_member_type(db, class, name).own
+}
+
+#[derive(Default)]
+struct MemberType {
+    own: Option<ClassId>,
+    /// 沿途遇到的第一个别的版本的库里的成员类型（见 [`nested_class_or_stray`]）
+    stray: Option<ClassId>,
+}
+
+fn find_member_type(db: &dyn Db, class: ClassId, name: &str) -> MemberType {
+    let mut result = MemberType::default();
+    match nested_class_or_stray(db, class, name) {
+        Some((found, false)) => {
+            result.own = Some(found);
+            return result;
+        }
+        Some((found, true)) => result.stray = Some(found),
+        None => {}
     }
     let mut seen = FxHashSet::default();
     seen.insert(class);
     let package = class_header(db, class).map(|data| SmolStr::new(data.package()));
-    direct_supers(db, class)
-        .iter()
-        .find_map(|sup| inherited_member_type(db, *sup, name, package.as_deref(), &mut seen))
+    result.own = direct_supers(db, class).iter().find_map(|sup| {
+        let stray = &mut result.stray;
+        inherited_member_type(db, *sup, name, package.as_deref(), true, &mut seen, stray)
+    });
+    result
 }
 
-/// 包 `package` 里的子类能从 `class` 继承到的成员类型 `name`。
+/// 包 `package` 里的子类能从 `class` 继承到的成员类型 `name`。`same_package`：子类和 `class` 之间的
+/// 父类型都在这个包里；中间隔着别的包的类时，包私有的成员类型传不下来。
 ///
 /// 父类型自己声明了同名的成员类型时，它隐藏更上层的同名类型：如果这个声明继承不到（私有的，
 /// 或者包私有而子类在别的包），沿这条路径就什么也继承不到（`WeakHashMap` 的私有 `Entry`
@@ -125,22 +162,33 @@ fn inherited_member_type(
     class: ClassId,
     name: &str,
     package: Option<&str>,
+    same_package: bool,
     seen: &mut FxHashSet<ClassId>,
+    stray: &mut Option<ClassId>,
 ) -> Option<ClassId> {
     if !seen.insert(class) {
         return None;
     }
-    if let Some(found) = nested_class(db, class, name) {
+    let same_package = same_package
+        && package.is_none_or(|package| {
+            class_header(db, class).is_none_or(|data| data.package() == package)
+        });
+    if let Some((found, other_version)) = nested_class_or_stray(db, class, name) {
         let hidden = class_header(db, found).is_some_and(|data| match data.flags.visibility() {
             crate::Visibility::Private => true,
-            crate::Visibility::Package => package.is_some_and(|p| p != data.package()),
+            crate::Visibility::Package => !same_package,
             _ => false,
         });
-        return (!hidden).then_some(found);
+        if !other_version {
+            return (!hidden).then_some(found);
+        }
+        if !hidden {
+            stray.get_or_insert(found);
+        }
     }
     direct_supers(db, class)
         .iter()
-        .find_map(|sup| inherited_member_type(db, *sup, name, package, seen))
+        .find_map(|sup| inherited_member_type(db, *sup, name, package, same_package, seen, stray))
 }
 
 /// 只在类型参数里找（方法的 → 各层类的）。
@@ -289,6 +337,16 @@ fn owner_method_type_param(
 
 /// 解析一个简单类型名。
 pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option<TypeNs> {
+    resolve_simple_type_with(db, scope, None, name)
+}
+
+/// `own`：已经取到的 `scope.class` 的头部，不必再查。
+fn resolve_simple_type_with(
+    db: &dyn Db,
+    scope: &TypeScope,
+    mut own: Option<&ClassHeader>,
+    name: &str,
+) -> Option<TypeNs> {
     if let Some(method) = scope.method {
         if let Some(idx) = method_type_param(db, method, name) {
             return Some(TypeNs::TypeParam(TypeParamId {
@@ -306,9 +364,11 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
         }
     }
 
+    // 别的版本的库里的同名成员类型，或者静态导入指名、这里却访问不到的：每一步都找不到时才用
+    let mut stray = None;
     let mut current = scope.class;
     while let Some(class) = current {
-        let Some(data) = class_header(db, class) else {
+        let Some(data) = own.take().cloned().or_else(|| class_header(db, class)) else {
             break;
         };
         if let Some(idx) = data.type_params.iter().position(|p| p.name == name) {
@@ -324,9 +384,11 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
                     && class_header(db, found)
                         .is_some_and(|data| data.flags.contains(crate::Modifiers::SYNTHETIC))
             };
-            if let Some(found) = member_type(db, class, name).filter(|found| !hidden(*found)) {
+            let found = find_member_type(db, class, name);
+            if let Some(found) = found.own.filter(|found| !hidden(*found)) {
                 return Some(TypeNs::Class(found));
             }
+            stray = stray.or(found.stray.filter(|found| !hidden(*found)));
         }
         // 局部类：和它声明在同一个体里的局部类（包括它自己），然后是所在方法的类型参数
         if data.flags.contains(crate::Modifiers::LOCAL_CLASS) {
@@ -350,14 +412,14 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
     }
 
     if let Some(file) = scope.file {
-        if let Some(found) = resolve_in_file(db, file, name) {
+        if let Some(found) = resolve_in_file(db, file, name, &mut stray) {
             return Some(TypeNs::Class(found));
         }
     } else if scope.class.is_none() {
         return lookup_class(db, scope.platform(db), &format!("java/lang/{name}"))
             .map(TypeNs::Class);
     }
-    None
+    stray.map(TypeNs::Class)
 }
 
 /// 按文件的 import、所在的包、`java.lang` 和模块导入解析简单类名。
@@ -365,19 +427,30 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
 /// 同名的类有多份时取这个文件看得到的、按类路径顺序最靠前的那一份。
 ///
 /// 只读文件的 [`file_scope`]：改成员的签名、新增成员都不影响这里的结果。
-fn resolve_in_file(db: &dyn Db, file: SourceFile, name: &str) -> Option<ClassId> {
+fn resolve_in_file(
+    db: &dyn Db,
+    file: SourceFile,
+    name: &str,
+    stray: &mut Option<ClassId>,
+) -> Option<ClassId> {
     let scope = file_scope(db, file);
 
     for import in scope.imports().iter().filter(|i| !i.is_on_demand) {
         if import.segments.last().is_some_and(|last| last == name) {
             let found = if import.is_static {
                 let (_, qualifier) = import.segments.split_last()?;
-                resolve_import_class_visible(db, file, qualifier)
-                    .and_then(|c| member_type(db, c, name))
-                    // 静态导入只带进静态成员类型；非静态成员类型要靠外层实例
-                    .filter(|found| {
-                        class_header(db, *found).is_none_or(|data| data.flags.is_static())
-                    })
+                resolve_import_class_visible(db, file, qualifier).and_then(|class| {
+                    let found = find_member_type(db, class, name);
+                    let imported =
+                        (found.own).filter(|found| is_importable(db, &scope, *found, true));
+                    if imported.is_none() {
+                        // 访问不到的没有被带进来，但别处都没有时名字指的就是它
+                        *stray = stray.or(found.own.or(found.stray).filter(|found| {
+                            class_header(db, *found).is_none_or(|data| data.flags.is_static())
+                        }));
+                    }
+                    imported
+                })
             } else {
                 resolve_import_class_visible(db, file, &import.segments)
             };
@@ -404,10 +477,14 @@ fn resolve_in_file(db: &dyn Db, file: SourceFile, name: &str) -> Option<ClassId>
         return Some(found);
     }
 
-    match on_demand_import_candidates(db, file, name).as_slice() {
+    let (candidates, strays) = on_demand_imports(db, file, name);
+    match candidates.as_slice() {
         [single] => return Some(*single),
         [] => {}
         _ => return None,
+    }
+    if let [single] = strays.as_slice() {
+        stray.get_or_insert(*single);
     }
 
     // 模块导入的优先级最低；两个模块导入带进同名的类时有歧义，不选
@@ -417,10 +494,34 @@ fn resolve_in_file(db: &dyn Db, file: SourceFile, name: &str) -> Option<ClassId>
     }
 }
 
+/// 导入能不能带进成员类型 `found`：要能从这个文件访问；静态导入只带进静态的，非静态的要靠外层实例。
+/// 类路径已登记的类可能读不到 class 文件；没有头部时保留候选，避免误报类型不存在。
+fn is_importable(db: &dyn Db, scope: &FileScope, found: ClassId, is_static: bool) -> bool {
+    class_header(db, found).is_none_or(|data| {
+        (!is_static || data.flags.is_static())
+            && match data.flags.visibility() {
+                crate::Visibility::Public => true,
+                crate::Visibility::Private => false,
+                _ => data.package() == scope.package(),
+            }
+    })
+}
+
 /// 按需导入（含隐式的 java.lang.*）带进的可访问类型；重复导入同一个类型不产生歧义。
 pub fn on_demand_import_candidates(db: &dyn Db, file: SourceFile, name: &str) -> Vec<ClassId> {
+    let (candidates, strays) = on_demand_imports(db, file, name);
+    if candidates.is_empty() {
+        strays
+    } else {
+        candidates
+    }
+}
+
+/// [`on_demand_import_candidates`] 和别的版本的库里的同名成员类型。
+fn on_demand_imports(db: &dyn Db, file: SourceFile, name: &str) -> (Vec<ClassId>, Vec<ClassId>) {
     let scope = file_scope(db, file);
     let mut candidates = Vec::new();
+    let mut strays = Vec::new();
     for import in scope.imports().iter().filter(|i| i.is_on_demand) {
         let found = if !import.is_static {
             let package = import.segments.join("/");
@@ -431,28 +532,31 @@ pub fn on_demand_import_candidates(db: &dyn Db, file: SourceFile, name: &str) ->
         };
         // `import a.b.Outer.*` / `import static a.b.Outer.*` 都能带进成员类型。
         // 和 javac 一致：非静态的只带进 `Outer` 自己声明的，静态的还包括继承来的。
-        let found = found.or_else(|| {
-            resolve_import_class_visible(db, file, &import.segments).and_then(|outer| {
-                if import.is_static {
-                    member_type(db, outer, name)
-                } else {
-                    nested_class(db, outer, name)
+        let found = match found {
+            Some(_) => MemberType {
+                own: found,
+                stray: None,
+            },
+            None => match resolve_import_class_visible(db, file, &import.segments) {
+                Some(outer) if import.is_static => find_member_type(db, outer, name),
+                Some(outer) => match nested_class_or_stray(db, outer, name) {
+                    Some((found, true)) => MemberType {
+                        own: None,
+                        stray: Some(found),
+                    },
+                    found => MemberType {
+                        own: found.map(|(found, _)| found),
+                        stray: None,
+                    },
+                },
+                None => MemberType::default(),
+            },
+        };
+        for (found, list) in [(found.own, &mut candidates), (found.stray, &mut strays)] {
+            if let Some(found) = found {
+                if is_importable(db, &scope, found, import.is_static) && !list.contains(&found) {
+                    list.push(found);
                 }
-            })
-        });
-        // 类路径已登记的类可能读不到 class 文件；没有头部时保留候选，避免误报类型不存在。
-        if let Some(found) = found.filter(|found| {
-            class_header(db, *found).is_none_or(|data| {
-                (!import.is_static || data.flags.is_static())
-                    && match data.flags.visibility() {
-                        crate::Visibility::Public => true,
-                        crate::Visibility::Private => false,
-                        _ => data.package() == scope.package(),
-                    }
-            })
-        }) {
-            if !candidates.contains(&found) {
-                candidates.push(found);
             }
         }
     }
@@ -466,7 +570,7 @@ pub fn on_demand_import_candidates(db: &dyn Db, file: SourceFile, name: &str) ->
             candidates.push(found);
         }
     }
-    candidates
+    (candidates, strays)
 }
 
 /// 在文件 `file` 里解析完全限定名：最外层的类要对这个文件可见（有多份时取这个文件看得到的那一份），
@@ -667,8 +771,17 @@ pub fn resolve_type_path<S: AsRef<str>>(
     scope: &TypeScope,
     segments: &[S],
 ) -> Option<TypeNs> {
+    resolve_type_path_with(db, scope, None, segments)
+}
+
+fn resolve_type_path_with<S: AsRef<str>>(
+    db: &dyn Db,
+    scope: &TypeScope,
+    own: Option<&ClassHeader>,
+    segments: &[S],
+) -> Option<TypeNs> {
     let (first, rest) = segments.split_first()?;
-    if let Some(found) = resolve_simple_type(db, scope, first.as_ref()) {
+    if let Some(found) = resolve_simple_type_with(db, scope, own, first.as_ref()) {
         return match found {
             TypeNs::Class(mut class) => {
                 for nested in rest {
@@ -688,14 +801,22 @@ pub fn resolve_type_path<S: AsRef<str>>(
 /// 同名的类有多份时：先找和当前类同一来源的那一份，再找这个文件看得到的；都没有时取主副本。
 pub fn lookup_class_in_scope(db: &dyn Db, scope: &TypeScope, binary_name: &str) -> Option<ClassId> {
     // 所有类都按来源找，不只副本：主副本也可能和它的外层类不在同一个文件里（见 `sibling_class`）
-    if let Some(found) = scope
-        .class
-        .and_then(|class| class_origin(db, class))
-        .and_then(|origin| class_in_origin(db, binary_name, origin))
-    {
+    let origin = scope.class.and_then(|class| class_origin(db, class));
+    if let Some(found) = origin.and_then(|origin| class_in_origin(db, binary_name, origin)) {
         return Some(found);
     }
     let platform = scope.platform(db);
+    // A repackaged jar can need another one
+    let lookup_class = match origin {
+        Some(ClassOrigin::Binary { container })
+            if workspace(db)
+                .class_paths(db)
+                .is_repackaged_container(container) =>
+        {
+            lookup_any_class
+        }
+        _ => lookup_class,
+    };
     match scope.file {
         Some(file) => lookup_class_from(db, Some(file), binary_name)
             .or_else(|| lookup_class(db, platform, binary_name)),
@@ -705,10 +826,21 @@ pub fn lookup_class_in_scope(db: &dyn Db, scope: &TypeScope, binary_name: &str) 
 
 /// 把签名里的类型引用解析到它的（擦除后的）类。类型变量、基本类型、数组返回 `None`。
 pub fn resolve_type_ref_to_class(db: &dyn Db, scope: &TypeScope, ty: &TypeRef) -> Option<ClassId> {
+    resolve_type_ref_with(db, scope, None, ty)
+}
+
+/// 同 [`resolve_type_ref_to_class`]，已经取到 `scope.class` 的头部时用：子类型索引每次编辑后
+/// 都要核对每个类的父类型，少一次查询就少核对一轮。
+pub(crate) fn resolve_type_ref_with(
+    db: &dyn Db,
+    scope: &TypeScope,
+    own: Option<&ClassHeader>,
+    ty: &TypeRef,
+) -> Option<ClassId> {
     match ty {
         TypeRef::Path(segments) => {
             let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
-            match resolve_type_path(db, scope, &names)? {
+            match resolve_type_path_with(db, scope, own, &names)? {
                 TypeNs::Class(class) => Some(class),
                 TypeNs::TypeParam(_) => None,
             }

@@ -23,10 +23,8 @@ use syntax::{
 };
 
 use crate::{
-    blank_final::MaybeAssigned,
-    flow::{BoolConstants, DefiniteAssignment},
-    view::View,
-    Diagnostic, DiagnosticCode, Severity,
+    blank_final::MaybeAssigned, flow::DefiniteAssignment, view::View, Diagnostic, DiagnosticCode,
+    Severity,
 };
 
 fn has_modifier(node: &SyntaxNode, kind: SyntaxKind) -> bool {
@@ -234,6 +232,18 @@ fn unassigned_static_fields(body: &ast::ClassBody, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// 类体里有没有构造器、初始化块，或者带赋值的字段初值。
+fn may_assign_fields(body: &ast::ClassBody) -> bool {
+    body.members().any(|member| match member {
+        ast::Member::ConstructorDecl(_) | ast::Member::InitializerBlock(_) => true,
+        ast::Member::FieldDecl(field) => field
+            .syntax()
+            .descendants()
+            .any(|node| assignment_target(&node).is_some()),
+        _ => false,
+    })
+}
+
 /// 要看整个文件（`view` 是整个文件）。
 pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
@@ -255,7 +265,10 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
             continue;
         }
         let Some(body) = decl.body() else { continue };
-        if crate::typeck::lombok_involved(db, class) {
+        // 构造时的赋值顺序不在 Lombok 的文件里分析；没有构造器也没有赋值的地方，字段就一定没有初始化
+        if crate::typeck::lombok_involved(db, class)
+            && (hir::lombok_adds_constructors(db, class) || may_assign_fields(&body))
+        {
             unassigned_static_fields(&body, out);
             continue;
         }
@@ -300,8 +313,6 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
     }
 
     // 引用和赋值
-    let mut static_finals: FxHashSet<TextRange> = FxHashSet::default();
-    let mut bool_constants = BoolConstants::default();
     for body in &view.bodies {
         let result = body.result(view);
         // 没有解析结果的同名引用（`x` 或 `this.x`）也当作这个字段，宁可算作已赋值
@@ -333,14 +344,6 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 uses.refs.insert(range);
                 if counts_as_read(root, range, field_is_static(db, *field)) {
                     uses.reads.insert(range);
-                }
-            }
-            let is_static_final = hir::field_flags(db, *field)
-                .is_some_and(|flags| flags.is_static() && flags.contains(hir::Modifiers::FINAL));
-            if is_static_final {
-                static_finals.insert(range);
-                if let Some(hir::Constant::Bool(value)) = hir::field_constant(db, *field) {
-                    bool_constants.insert(range, value);
                 }
             }
         }
@@ -437,8 +440,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
             let check_reads = !has_prologue && (!is_static || check_static_reads);
             let mut analysis = DefiniteAssignment {
                 refs: &uses.refs,
-                field_refs: &static_finals,
-                bool_constants: &bool_constants,
+                view,
                 assigned: false,
                 reportable: Some(&uses.reads),
                 check_local_captures: false,

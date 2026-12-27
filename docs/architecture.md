@@ -102,6 +102,10 @@ Find References first filters by identifier text, then resolves matching occurre
 confirm they refer to the selected declaration. Local symbols and private members can
 often be searched within their declaring file.
 
+Results of workspace-wide searches are remembered. After edits that leave the item tree and
+the field initializers of the edited files unchanged, only those files are searched again.
+Rename and the other refactorings always search from scratch.
+
 ## Library classes
 
 The class path is scanned in parallel for class summaries such as names, access flags

@@ -13,9 +13,12 @@ mod line_idx;
 mod parse_cache;
 mod project;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{ast, Parse};
 
 pub use salsa;
@@ -25,7 +28,7 @@ pub use crate::{
     class_paths::{ClassPaths, ModulePlatforms, PlatformPlan},
     interner::Interner,
     line_idx::{LineCol, LineIndex},
-    parse_cache::ParseCache,
+    parse_cache::{IdentifierCounts, ParseCache},
     project::{
         Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
         ModuleData, ModuleId, PathFilter, ProjectGraph, Scope, SourceRoot, SourceRootKind,
@@ -40,6 +43,9 @@ pub trait Db: salsa::Database {
     /// 每个文件上一次的解析结果，供块级增量重解析使用。
     /// 增量结果与整文件解析等价，因此不影响查询的确定性。
     fn parse_cache(&self) -> &ParseCache;
+
+    /// 建过类的键的文件，离开工作区时要释放它们。
+    fn keyed_files(&self) -> &Mutex<FxHashSet<SourceFile>>;
 
     /// 共享同一份存储的另一个句柄，交给别的线程并行查询（例如在很多文件里找引用）。
     /// 不支持时为 `None`，调用方退回单线程。
@@ -202,6 +208,8 @@ pub struct Workspace {
     /// 只用来判断生成的构造器是否确定
     #[returns(ref)]
     pub lombok_configs: Arc<Vec<Arc<str>>>,
+    /// 从不改变，只有耐久度有意义，见 [`rely_on_edited_sources`]
+    pub edited_sources: (),
 }
 
 /// 一个资源文件：配置文件的文本和它所属的模块。
@@ -242,10 +250,20 @@ pub fn init_workspace(db: &dyn Db) -> Workspace {
             Arc::new(Vec::new()),
             PlatformPlan::default().modules(),
             Arc::new(Vec::new()),
+            (),
         )
         .durability(salsa::Durability::MEDIUM)
+        .edited_sources_durability(salsa::Durability::LOW)
         .new(db),
     }
+}
+
+/// 让当前查询从一开始就是低耐久度，供依赖源码文本、又被别的文件的方法体直接读取的查询使用。
+///
+/// 大工程里导入的源码是中等耐久度，打开或编辑一个文件时把它降为低。耐久度下降的结果就算相等，
+/// salsa 也当作变了：不先降下来，第一次打开文件会让推断过的方法体全部重算。
+pub fn rely_on_edited_sources(db: &dyn Db) {
+    workspace(db).edited_sources(db);
 }
 
 pub fn file_entry(db: &dyn Db, file_id: FileId) -> Option<FileEntry> {

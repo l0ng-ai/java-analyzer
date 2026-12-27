@@ -231,7 +231,7 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
         .collect::<Result<Vec<_>, _>>()?;
 
     let start = Instant::now();
-    let project = project_model::load_projects(&roots, &project_model::LoadOptions::default());
+    let mut project = project_model::load_projects(&roots, &project_model::LoadOptions::default());
     println!(
         "{}",
         base_db::tr!(
@@ -282,7 +282,8 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
 
     let start = Instant::now();
     let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings());
-    let files = vfs::load_java_files(&project.graph.all_source_roots(), &encodings);
+    let (files, linked_dirs) = vfs::load_sources(&project.graph.all_source_roots(), &encodings);
+    project.graph.add_linked_dirs(&linked_dirs);
     let lines: usize = files.iter().map(|f| f.text.lines().count()).sum();
     println!(
         "{}",

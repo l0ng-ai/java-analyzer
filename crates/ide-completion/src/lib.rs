@@ -293,11 +293,11 @@ fn finish(
             qualifier,
             location,
         } if qualifier.is_empty() && *location != TypeLocation::Annotation => {
-            Some(type_position_usage(ctx))
+            Some(type_position_usage(&ctx.original_root, ctx.offset))
         }
         _ => None,
     };
-    apply_usage_frequency(&mut items, &ctx.usage, type_usage.as_deref());
+    apply_usage_frequency(&mut items, &ctx.usage, type_usage.as_ref());
     items.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
@@ -408,7 +408,7 @@ fn merge_overloads(items: &mut Vec<CompletionItem>) {
 /// 作用域里的类型都在同一档（导入的、同包的、成员类型），使用次数是区分它们的主要依据，上限更高。
 fn apply_usage_frequency(
     items: &mut [CompletionItem],
-    usage: &rustc_hash::FxHashMap<&str, i32>,
+    usage: &context::UsageCounts<'_>,
     type_usage: Option<&rustc_hash::FxHashMap<String, i32>>,
 ) {
     const MAX_BONUS: i32 = 6;
@@ -428,7 +428,7 @@ fn apply_usage_frequency(
         let cap = if is_type { MAX_TYPE_BONUS } else { MAX_BONUS };
         let count = match type_usage {
             Some(type_usage) if is_type => type_usage.get(item.lookup.as_str()).copied(),
-            _ => usage.get(item.lookup.as_str()).copied(),
+            _ => usage.get(item.lookup.as_str()),
         };
         if let Some(count) = count {
             item.score += count.clamp(0, cap);
@@ -437,43 +437,22 @@ fn apply_usage_frequency(
 }
 
 /// 本文件里每个简单名被写成类型（声明、`new`、强转、类型实参……）的次数，不含正在输入的这一处。
-fn type_position_usage<'a>(
-    ctx: &'a CompletionContext<'_>,
-) -> std::borrow::Cow<'a, rustc_hash::FxHashMap<String, i32>> {
-    let text = ctx.file.text(ctx.db);
-    if (48 * 1024..=ide_db::type_usage::MAX_BYTES).contains(&text.len()) {
-        if let Some(counts) = ide_db::type_usage::type_position_counts(ctx.db, ctx.file, ctx.offset)
-        {
-            return std::borrow::Cow::Borrowed(counts);
-        }
-    }
-    // Small files and entries outside the cache budget retain the original
-    // AST path, avoiding an extra green-tree scan on the ordinary fast path.
-    std::borrow::Cow::Owned(direct_type_position_usage(&ctx.original_root, ctx.offset))
-}
-
-fn direct_type_position_usage(
+fn type_position_usage(
     root: &syntax::SyntaxNode,
     offset: TextSize,
 ) -> rustc_hash::FxHashMap<String, i32> {
-    let mut counts = rustc_hash::FxHashMap::default();
-    for node in root.descendants() {
-        if node.kind() != syntax::SyntaxKind::CLASS_TYPE {
-            continue;
+    let mut counts: rustc_hash::FxHashMap<String, i32> = rustc_hash::FxHashMap::default();
+    syntax::algo::visit_class_type_names(root, |name, range| {
+        if range.contains_inclusive(offset) {
+            return;
         }
-        let Some(name) = node
-            .children()
-            .find_map(<syntax::ast::NameRef as syntax::AstNode>::cast)
-        else {
-            continue;
-        };
-        let Some(token) = name.ident_token() else {
-            continue;
-        };
-        if !token.text_range().contains_inclusive(offset) {
-            *counts.entry(token.text().to_owned()).or_insert(0) += 1;
+        match counts.get_mut(name) {
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(name.to_owned(), 1);
+            }
         }
-    }
+    });
     counts
 }
 
@@ -503,44 +482,6 @@ pub fn resolve_definition(
 #[cfg(test)]
 mod type_usage_tests {
     use super::*;
-
-    #[test]
-    fn cached_type_usage_keys_cursor_and_revalidates_after_edits() {
-        use base_db::salsa::Setter;
-        let source = r#"class A<T extends java.util.List<String>> {
-            java.util.Map<String, List<T>> m;
-            \u0053tring escaped; @Ann List<éclair> b; A. /*comment*/ B c;
-            Foo<Bar<Baz<Qux>>>> malformed;
-            void f() { Object o = new String(new char[0]); var x = (String) o; }
-        }"#;
-        let mut fx = test_fixture::fixture(source);
-        let file = fx.file().source;
-        for replacement in [None, Some("String"), Some("Integer"), Some("String")] {
-            if let Some(replacement) = replacement {
-                let text = source.replace("List<T>", &format!("List<{replacement}>"));
-                file.set_text(&mut fx.db).to(std::sync::Arc::from(text));
-            }
-            let root = base_db::parse(&fx.db, file).syntax_node();
-            let text = file.text(&fx.db);
-            let type_offset = text.find("List").unwrap();
-            for offset in [0, type_offset, type_offset + 4] {
-                let offset = TextSize::from(offset as u32);
-                let (cached, executions) = ide_db::record_executions(&fx.db, || {
-                    ide_db::type_usage::type_position_counts(&fx.db, file, offset)
-                });
-                assert_eq!(executions.count("type_position_counts"), 1);
-                assert_eq!(
-                    cached.as_ref().unwrap(),
-                    &ide_db::type_usage::count_type_positions(&root, offset)
-                );
-                let (cached, executions) = ide_db::record_executions(&fx.db, || {
-                    ide_db::type_usage::type_position_counts(&fx.db, file, offset)
-                });
-                assert!(cached.is_some());
-                assert_eq!(executions.count("type_position_counts"), 0);
-            }
-        }
-    }
 
     #[test]
     fn type_usage_matches_ast_at_every_cursor_boundary() {
@@ -578,9 +519,8 @@ mod type_usage_tests {
                         *expected.entry(token.text().to_owned()).or_default() += 1;
                     }
                 }
-                assert_eq!(direct_type_position_usage(&root, offset), expected);
                 assert_eq!(
-                    ide_db::type_usage::count_type_positions(&root, offset),
+                    type_position_usage(&root, offset),
                     expected,
                     "{source} at {offset:?}"
                 );

@@ -472,7 +472,10 @@ pub fn nav_location(
                 return Ok(None);
             };
             let doc = snap.library_doc(&path)?;
-            let located = ide::locate_in_library_source(&doc.text, class, member.as_ref());
+            let located =
+                snap.libraries
+                    .navigation
+                    .locate(&path, &doc.text, class, member.as_ref());
             let (full_range, focus_range) = match located {
                 Some(source) => (doc.range(source.full_range), doc.range(source.focus_range)),
                 None => (Range::default(), Range::default()),

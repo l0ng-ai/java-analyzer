@@ -11,7 +11,9 @@ use base_db::{Db, SourceFile};
 use hir_def::{source_map, DeclIdx};
 use syntax::{GreenNode, GreenToken, NodeOrToken, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
-use crate::infer::{body_anchor, body_syntax, infer_tracked, BodyId, InferenceResult};
+use crate::infer::{
+    body_anchor, body_key, body_syntax, infer_tracked, BodyId, BodyKey, InferenceResult,
+};
 
 /// 一个体的语法树：体所在的成员原样保留，外层只有类型声明的头部。位置从 0 开始。
 #[derive(Eq, Debug)]
@@ -102,7 +104,7 @@ impl BodyTree {
 
     /// 体的推断结果，范围换算到这棵树里。
     pub fn infer(&self, db: &dyn Db) -> InferenceResult {
-        let data = infer_tracked(db, base_db::workspace(db), self.body);
+        let data = body_key(db, self.body).map_or_else(Arc::default, |key| infer_tracked(db, key));
         InferenceResult::new(data, self.infer_offset)
     }
 }
@@ -123,13 +125,14 @@ pub fn body_member(node: &SyntaxNode) -> SyntaxNode {
 
 /// 体的语法树（见 [`BodyTree`]）。拿不到体的语法时为 `None`。
 pub fn body_tree(db: &dyn Db, body: BodyId) -> Option<Arc<BodyTree>> {
-    body_tree_tracked(db, base_db::workspace(db), body)
+    body_tree_tracked(db, body_key(db, body)?)
 }
 
 // 每次编辑所在文件后都会重新计算（很便宜），只要成员和外层声明头没变，结果就和上次相等，
 // 依赖它的查询不会重新执行。
 #[salsa::tracked(returns(clone))]
-fn body_tree_tracked(db: &dyn Db, _ws: base_db::Workspace, body: BodyId) -> Option<Arc<BodyTree>> {
+fn body_tree_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodyTree>> {
+    let body = key.id(db);
     let (file, node) = body_syntax(db, body)?;
     let anchor = body_anchor(&node);
     // 字段的初值以外，检查还要看字段声明的类型和修饰符：保留整个字段声明

@@ -303,13 +303,15 @@ pub fn this_ty(db: &dyn Db, class: ClassId) -> Ty {
 
 /// 直接父类型（父类在前，接口在后），类型实参用本类的类型参数表示。
 pub fn class_supertypes(db: &dyn Db, class: ClassId) -> Arc<Vec<Ty>> {
-    class_supertypes_tracked(db, base_db::workspace(db), class)
+    class_supertypes_tracked(db, hir_def::ClassKey::new(db, class))
 }
 
-// salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
-// 多参数的追踪函数会自动把参数驻留。
 #[salsa::tracked(returns(clone))]
-fn class_supertypes_tracked(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) -> Arc<Vec<Ty>> {
+pub(crate) fn class_supertypes_tracked<'db>(
+    db: &'db dyn Db,
+    key: hir_def::ClassKey<'db>,
+) -> Arc<Vec<Ty>> {
+    let class = key.id(db);
     let Some(data) = class_header(db, class) else {
         return Arc::default();
     };

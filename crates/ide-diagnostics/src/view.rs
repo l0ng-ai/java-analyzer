@@ -67,6 +67,8 @@ pub(crate) struct View<'db> {
     skip_ranges: Vec<TextRange>,
     /// 多项检查反复按先序遍历同一部分，只在本次检查期间保留节点。
     nodes: OnceCell<Vec<SyntaxNode>>,
+    /// `bodies` 的下标，按起点排序
+    body_order: OnceCell<Vec<usize>>,
 }
 
 impl<'db> View<'db> {
@@ -86,6 +88,7 @@ impl<'db> View<'db> {
             bodies,
             part: Part::File,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip: FxHashSet::default(),
             skip_ranges: Vec::new(),
         }
@@ -119,6 +122,7 @@ impl<'db> View<'db> {
                 .collect(),
             part: Part::Rest,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip,
             skip_ranges,
         }
@@ -141,9 +145,23 @@ impl<'db> View<'db> {
             bodies: vec![FileBody::new(body, node)],
             part: Part::Body,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip: FxHashSet::default(),
             skip_ranges: Vec::new(),
         })
+    }
+
+    /// `range` 所在的体（体互不重叠）。
+    pub(crate) fn body_at(&self, range: TextRange) -> Option<&FileBody> {
+        let start = |i: &usize| self.bodies[*i].node.text_range().start();
+        let order = self.body_order.get_or_init(|| {
+            let mut order: Vec<usize> = (0..self.bodies.len()).collect();
+            order.sort_by_key(start);
+            order
+        });
+        let before = order.partition_point(|i| start(i) <= range.start());
+        let body = &self.bodies[order[before.checked_sub(1)?]];
+        body.node.text_range().contains_range(range).then_some(body)
     }
 
     /// `root` 的文本，按树里的范围取。
@@ -271,18 +289,105 @@ impl<'db> View<'db> {
     /// 整个文件的文本里有没有 `needle`（便宜的预检）。单独看一个体时只依赖这个结果，
     /// 不依赖文件的文本。
     pub(crate) fn file_contains(&self, needle: &str) -> bool {
+        debug_assert!(NEEDLES.contains(&needle), "{needle}");
         match self.part {
             Part::File | Part::Rest => self.file.text(self.db).contains(needle),
-            Part::Body => file_contains(self.db, self.file, needle.to_owned()),
+            Part::Body => NEEDLES
+                .iter()
+                .position(|n| *n == needle)
+                .is_some_and(|idx| needles_in_file(self.db, self.file)[idx].present(self.db)),
+        }
+    }
+
+    /// 文件的文本里有没有 `::name`。不以方法名为键，理由同 [`needles_in_file`]。
+    pub(crate) fn may_reference_method(&self, name: &str) -> bool {
+        match self.part {
+            Part::File | Part::Rest => self.file.text(self.db).contains(&format!("::{name}")),
+            Part::Body => hir::body_key(self.db, self.bodies[0].id)
+                .is_none_or(|key| may_reference_body(self.db, key)),
         }
     }
 }
 
-/// 文件的文本里有没有 `needle`。每次编辑后都重新计算，但结果通常不变，依赖它的查询
-/// 也就不会重新执行。
+/// [`View::file_contains`] 查的字符串。
+const NEEDLES: &[&str] = &[
+    "*",
+    ".map(",
+    ".put(",
+    ".stream()",
+    "<<",
+    "Collections.sort",
+    "String.valueOf",
+    "Value()",
+    "]",
+    "append(",
+    "containsKey",
+    "equals",
+    "finally",
+    "format",
+    "indexOf(",
+    "instanceof",
+    "lombok",
+    "new ",
+    "new String",
+    "printf",
+    "synchronized",
+    "toString()",
+    "valueOf",
+    "volatile",
+];
+
+/// 一个文件里有没有某个 [`NEEDLES`]。各项分开记：一项变了只影响查过这一项的体。
+#[salsa::tracked]
+struct Needle<'db> {
+    #[returns(copy)]
+    idx: usize,
+    #[tracked]
+    #[returns(copy)]
+    present: bool,
+}
+
+/// 文件的文本里有没有各个 [`NEEDLES`]，顺序相同。每次编辑后都重新计算，但结果通常不变，依赖它的
+/// 查询也就不会重新执行。不以字符串为键：检查一个新的文件会把别的文件几次编辑没用到的键挤掉。
+#[salsa::tracked(returns(ref))]
+fn needles_in_file<'db>(db: &'db dyn Db, file: SourceFile) -> Vec<Needle<'db>> {
+    let text = file.text(db);
+    let needles = NEEDLES.iter().enumerate();
+    needles
+        .map(|(idx, needle)| Needle::new(db, idx, text.contains(needle)))
+        .collect()
+}
+
+/// 体所在的文件里有没有 `::` 加上这个方法的名字。
 #[salsa::tracked(returns(clone))]
-fn file_contains(db: &dyn Db, file: SourceFile, needle: String) -> bool {
-    file.text(db).contains(needle.as_str())
+fn may_reference_body<'db>(db: &'db dyn Db, key: hir::BodyKey<'db>) -> bool {
+    let BodyId::Method(method) = key.id(db) else {
+        return false;
+    };
+    let data = hir::method_data(db, method);
+    let file = hir::class_decl_file(db, method.class);
+    data.zip(file).is_some_and(|(data, file)| {
+        let names = names_after_colons(db, file);
+        names.iter().any(|name| name.starts_with(&*data.name))
+    })
+}
+
+/// 文件的文本里紧跟在 `::` 后面的标识符，去重、排序。
+#[salsa::tracked(returns(ref))]
+fn names_after_colons(db: &dyn Db, file: SourceFile) -> Vec<String> {
+    let mut names: Vec<String> = file
+        .text(db)
+        .split("::")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_alphanumeric() || "_$".contains(*c))
+                .collect()
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// 文件里有分词器可能和 javac 翻译得不一样的 `\uXXXX`：转义出来的反斜杠 `\u005c`（它后面的

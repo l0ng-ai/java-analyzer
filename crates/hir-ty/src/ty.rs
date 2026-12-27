@@ -518,10 +518,18 @@ impl Subst {
     /// 本类的实参个数不符（原始类型）时，本类的参数擦除为 `Object`；外层没有给出实参时保持原样
     /// （在 `Outer<T>.Inner` 自己里面，`T` 就是作用域里的那个类型变量）。
     pub fn for_class(db: &dyn Db, platform: Platform, class: ClassId, args: &[Ty]) -> Subst {
-        let Some(data) = class_header(db, class) else {
-            return Subst::empty();
-        };
-        let n = data.type_params.len();
+        let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+        Subst::for_class_with(db, platform, class, n, args)
+    }
+
+    /// 同 [`Subst::for_class`]，已经知道 `class` 自己有 `n` 个类型参数时用。
+    pub(crate) fn for_class_with(
+        db: &dyn Db,
+        platform: Platform,
+        class: ClassId,
+        n: usize,
+        args: &[Ty],
+    ) -> Subst {
         // 原始类型：类型参数换成它的擦除（第一个上界的擦除，没有上界时是 `Object`）
         let raw = args.len() < n;
         let mut entries: Vec<(TypeParamId, Ty)> = (0..n)
@@ -538,12 +546,15 @@ impl Subst {
                 (id, ty)
             })
             .collect();
-        // 后面的是外层类的实参；没给外层实参时什么也不做（外层类型参数保持原样）
+        // 后面的是外层类的实参；没给外层实参时什么也不做（外层类型参数保持原样），也不去查外层类
         let mut offset = n;
-        let mut current = hir_def::outer_class(db, class);
-        while let Some(c) = current {
+        let mut inner = class;
+        while args.len() > offset {
+            let Some(c) = hir_def::outer_class(db, inner) else {
+                break;
+            };
             let m = class_header(db, c).map_or(0, |data| data.type_params.len());
-            if m > 0 && args.len() >= offset + m {
+            if args.len() >= offset + m {
                 for i in 0..m {
                     let id = TypeParamId {
                         owner: GenericOwner::Class(c),
@@ -553,7 +564,7 @@ impl Subst {
                 }
             }
             offset += m;
-            current = hir_def::outer_class(db, c);
+            inner = c;
         }
         Subst { entries }
     }
