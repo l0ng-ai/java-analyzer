@@ -750,6 +750,62 @@ impl Session {
         }
     }
 
+    /// A cast written by the user constrains method lookup; ordinary watches
+    /// without a cast keep their runtime-type lookup for erased source types.
+    fn cast_receiver_signature(
+        &mut self,
+        cx: &mut Cx,
+        expr: &ast::Expr,
+        receiver: &Val,
+    ) -> anyhow::Result<Option<String>> {
+        let mut expression = match expr {
+            ast::Expr::CastExpr(_) | ast::Expr::ParenExpr(_) => expr.clone(),
+            _ => return Ok(None),
+        };
+        while let ast::Expr::ParenExpr(paren) = expression {
+            expression = operand(paren.expr())?;
+        }
+        let ast::Expr::CastExpr(cast) = expression else {
+            return Ok(None);
+        };
+        let signature = match receiver {
+            Val::Jdwp(_, Some(signature)) => signature.clone(),
+            // Synthetic strings retain only their text after a cast. Resolve
+            // its type passively; never evaluate the operand a second time.
+            Val::Str(_) => {
+                let ty = cast.ty().context(incomplete())?;
+                self.with_passive_type_lookup(cx, |this, cx| this.resolve_type(cx, &ty))?
+            }
+            _ => return Ok(None),
+        };
+        Ok((signature.starts_with('L') || signature.starts_with('[')).then_some(signature))
+    }
+
+    fn receiver_lookup_class(
+        &mut self,
+        cx: &mut Cx,
+        object: u64,
+        cast: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let Some(signature) = cast else {
+            return cx.vm.object_type(object);
+        };
+        if signature.starts_with('[') {
+            return loaded_class(&cx.vm, OBJECT)?.context(trs!(
+                "找不到 java.lang.Object",
+                "Cannot find java.lang.Object"
+            ));
+        }
+        self.declared_class(cx, object, signature)?
+            .with_context(|| {
+                tr!(
+                    "找不到接收者的声明类型 `{}`",
+                    "Cannot find the declared receiver type `{}`",
+                    signature_to_type_name(signature)
+                )
+            })
+    }
+
     fn eval_field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Val> {
         match self.field_access(cx, access, false)? {
             Access::Place(place) => self.read_place(cx, &place),
@@ -1656,6 +1712,7 @@ impl Session {
         );
         let vm = cx.vm.clone();
         // 先求接收者，再求实参（和 Java 的求值顺序一致）
+        let mut explicit_receiver = false;
         let receiver = match call.receiver() {
             None => None,
             Some(ast::Expr::SuperExpr(_)) => {
@@ -1678,6 +1735,8 @@ impl Session {
             }
             Some(expr) => {
                 let receiver = self.eval(cx, &expr)?;
+                let cast = self.cast_receiver_signature(cx, &expr, &receiver)?;
+                explicit_receiver = cast.is_some();
                 Some(match receiver {
                     Val::Type { class, .. } => (Target::Static, class),
                     Val::Package(name) => {
@@ -1693,7 +1752,7 @@ impl Session {
                                 id,
                                 nonvirtual: false,
                             },
-                            vm.object_type(id)?,
+                            self.receiver_lookup_class(cx, id, cast.as_deref())?,
                         )
                     }
                     Val::Jdwp(Value::Object { id: 0, .. }, signature) => {
@@ -1721,7 +1780,7 @@ impl Session {
                             id,
                             nonvirtual: false,
                         },
-                        vm.object_type(id)?,
+                        self.receiver_lookup_class(cx, id, cast.as_deref())?,
                     ),
                     Val::Jdwp(..) => bail!(tr!(
                         "`{}` 是基本类型，没有方法",
@@ -1743,10 +1802,26 @@ impl Session {
                 let mut candidates = self.methods_named(&vm, class, &name)?;
                 if matches!(target, Target::Static) {
                     candidates.retain(|(_, m)| m.is_static());
-                } else if matches!(target, Target::NullObject { .. }) && vm.is_interface(class)? {
-                    // A static interface method requires a type qualifier,
-                    // not an expression of that interface type.
+                } else if (explicit_receiver || matches!(target, Target::NullObject { .. }))
+                    && vm.is_interface(class)?
+                {
+                    // Static interface methods need a type qualifier. An
+                    // interface expression may also call Object's public
+                    // instance methods even if the interface declares none.
                     candidates.retain(|(_, m)| !m.is_static());
+                    if let Some(object) = loaded_class(&vm, OBJECT)? {
+                        for candidate in self.methods_named(&vm, object, &name)? {
+                            let method = &candidate.1;
+                            if !method.is_static()
+                                && method.is_public()
+                                && !candidates
+                                    .iter()
+                                    .any(|(_, m)| m.signature == method.signature)
+                            {
+                                candidates.push(candidate);
+                            }
+                        }
+                    }
                 }
                 (target, candidates)
             }
