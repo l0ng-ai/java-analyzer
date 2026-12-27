@@ -52,11 +52,16 @@ impl<T> SourceRootIndex<T> {
     }
 
     pub fn get(&self, path: &Path) -> Option<&T> {
+        self.find(path).map(|(_, value)| value)
+    }
+
+    /// 选中的源码根和它的数据。根取自 `path` 的前几段。
+    pub fn find<'p>(&self, path: &'p Path) -> Option<(&'p Path, &T)> {
         let mut external = None;
         for dir in path.ancestors() {
             match self.roots.get(dir) {
-                Some((true, value)) => return Some(value),
-                Some((false, value)) => external = external.or(Some(value)),
+                Some((true, value)) => return Some((dir, value)),
+                Some((false, value)) => external = external.or(Some((dir, value))),
                 None => {}
             }
         }
@@ -536,6 +541,8 @@ mod tests {
             let path = Path::new(path);
             let expected = select_source_root(path, candidates());
             assert_eq!(index.get(path).copied(), expected, "{path:?}");
+            let root = expected.map(|i| Path::new(roots[i].0));
+            assert_eq!(index.find(path).map(|(root, _)| root), root, "{path:?}");
         }
     }
 

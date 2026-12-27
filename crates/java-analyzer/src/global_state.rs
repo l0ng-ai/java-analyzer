@@ -2072,9 +2072,9 @@ impl GlobalState {
     /// 源码根以下的部分和磁盘上的名字只差大小写：目录改过名，编辑器用的还是旧路径。
     /// 源码根本身的写法以工程模型为准，不检查。
     fn is_misspelled(&self, path: &Path) -> bool {
-        self.project
-            .source_root_of(path)
-            .and_then(|(_, root)| path.strip_prefix(&root.path).ok())
+        self.source_roots
+            .find(path)
+            .and_then(|(root, _)| path.strip_prefix(root).ok())
             .is_some_and(|relative| {
                 vfs::misspelled_components(path, relative.components().count()) > 0
             })
