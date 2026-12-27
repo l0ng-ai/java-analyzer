@@ -470,7 +470,40 @@ pub enum TypeRef {
     Error,
 }
 
+fn shrink_types(types: &mut Vec<TypeRef>) {
+    types.shrink_to_fit();
+    types.iter_mut().for_each(TypeRef::shrink_to_fit);
+}
+
+fn shrink_type_params(params: &mut Vec<TypeParamData>) {
+    params.shrink_to_fit();
+    for param in params {
+        shrink_types(&mut param.bounds);
+    }
+}
+
 impl TypeRef {
+    fn shrink_to_fit(&mut self) {
+        match self {
+            TypeRef::Path(segments) => {
+                segments.shrink_to_fit();
+                for segment in segments {
+                    shrink_types(&mut segment.args);
+                }
+            }
+            TypeRef::Class { args, .. } | TypeRef::Intersection(args) => shrink_types(args),
+            TypeRef::Array(ty)
+            | TypeRef::Wildcard(WildcardBound::Extends(ty) | WildcardBound::Super(ty)) => {
+                ty.shrink_to_fit();
+            }
+            TypeRef::Primitive(_)
+            | TypeRef::Void
+            | TypeRef::TypeVar(_)
+            | TypeRef::Wildcard(WildcardBound::Unbounded)
+            | TypeRef::Error => {}
+        }
+    }
+
     pub fn class(binary_name: &str) -> TypeRef {
         TypeRef::Class {
             name: SmolStr::new(binary_name),
@@ -628,6 +661,30 @@ pub struct DelegateFilter {
 }
 
 impl ClassData {
+    /// Drops the spare capacity left over from lowering: the declarations of every
+    /// source file stay in memory for the whole session.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        shrink_type_params(&mut self.type_params);
+        if let Some(ty) = &mut self.superclass {
+            ty.shrink_to_fit();
+        }
+        shrink_types(&mut self.interfaces);
+        shrink_types(&mut self.permits);
+        self.fields.shrink_to_fit();
+        self.methods.shrink_to_fit();
+        for method in &mut self.methods {
+            shrink_type_params(&mut method.type_params);
+            method.params.shrink_to_fit();
+            for param in &mut method.params {
+                param.ty.shrink_to_fit();
+            }
+            method.ret.shrink_to_fit();
+            shrink_types(&mut method.throws);
+        }
+        self.nested.shrink_to_fit();
+        self.annotations.shrink_to_fit();
+    }
+
     pub fn is_interface(&self) -> bool {
         matches!(self.kind, ClassKind::Interface | ClassKind::Annotation)
     }

@@ -121,7 +121,7 @@ pub fn lower_file_with(
     };
 
     let mut module_imports = Vec::new();
-    let imports: Vec<Import> = cu
+    let mut imports: Vec<Import> = cu
         .imports()
         .filter_map(|import| {
             if import.is_module() {
@@ -170,8 +170,8 @@ pub fn lower_file_with(
 
     let Ctx {
         classes,
-        decls,
-        local_classes,
+        mut decls,
+        mut local_classes,
         ..
     } = ctx;
     let mut classes: Vec<ClassData> = classes.into_iter().flatten().collect();
@@ -190,7 +190,13 @@ pub fn lower_file_with(
             }
         }
     }
-    let classes = classes.into_iter().map(Arc::new).collect();
+    classes.iter_mut().for_each(ClassData::shrink_to_fit);
+    let mut classes: Vec<Arc<ClassData>> = classes.into_iter().map(Arc::new).collect();
+    // Collected in place, so the buffer still has the size of the ClassData vector
+    classes.shrink_to_fit();
+    imports.shrink_to_fit();
+    local_classes.shrink_to_fit();
+    decls.shrink_to_fit();
     (
         ItemTree {
             package,
@@ -1425,6 +1431,56 @@ mod tests {
     fn lower(text: &str) -> ItemTree {
         let parse = ast::CompilationUnit::parse(text);
         lower_file(&parse.tree()).0
+    }
+
+    #[test]
+    fn lowered_declarations_have_no_spare_capacity() {
+        let tree = lower(
+            "import java.util.List;
+             class A<T extends Number> extends B<T> implements C {
+                 List<String> names;
+                 <E extends Exception> List<E> find(List<? extends T> from) throws E { return null; }
+                 class Inner {}
+             }",
+        );
+        fn check<T>(items: &Vec<T>) {
+            assert_eq!(
+                items.capacity(),
+                items.len(),
+                "{}",
+                std::any::type_name::<T>()
+            );
+        }
+        fn check_type(ty: &TypeRef) {
+            match ty {
+                TypeRef::Path(segments) => {
+                    check(segments);
+                    for segment in segments {
+                        check(&segment.args);
+                        segment.args.iter().for_each(check_type);
+                    }
+                }
+                TypeRef::Wildcard(WildcardBound::Extends(ty)) => check_type(ty),
+                other => panic!("unexpected type {other:?}"),
+            }
+        }
+        check(&tree.imports);
+        check(&tree.classes);
+        let class = &tree.classes[0];
+        check(&class.type_params);
+        check(&class.type_params[0].bounds);
+        check_type(class.superclass.as_ref().unwrap());
+        check(&class.interfaces);
+        check(&class.nested);
+        check(&class.fields);
+        check_type(&class.fields[0].ty);
+        check(&class.methods);
+        let find = class.methods.iter().find(|m| m.name == "find").unwrap();
+        check(&find.type_params);
+        check(&find.params);
+        check_type(&find.params[0].ty);
+        check_type(&find.ret);
+        check(&find.throws);
     }
 
     #[test]

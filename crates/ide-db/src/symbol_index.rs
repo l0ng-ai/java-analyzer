@@ -44,10 +44,10 @@ impl<T> NameIndex<T> {
             lowercased.extend_from_slice(key.as_bytes());
             offsets.push(lowercased.len() as u32);
         }
-        let entries = keyed
-            .into_iter()
-            .map(|(_, name, item)| (name, item))
-            .collect();
+        lowercased.shrink_to_fit();
+        // Collecting would keep the larger buffer of keyed
+        let mut entries = Vec::with_capacity(keyed.len());
+        entries.extend(keyed.into_iter().map(|(_, name, item)| (name, item)));
         NameIndex {
             lowercased,
             offsets,
@@ -1327,6 +1327,14 @@ mod tests {
                 assert_eq!(actual, expected, "query {query:?}, limit {limit}");
             }
         }
+    }
+
+    #[test]
+    fn name_index_has_no_spare_capacity() {
+        let items = (0..100).map(|i| (SmolStr::new(format!("Name{i}")), i));
+        let index = NameIndex::build(items.collect());
+        assert_eq!(index.entries.capacity(), index.entries.len());
+        assert_eq!(index.lowercased.capacity(), index.lowercased.len());
     }
 
     #[test]
