@@ -7484,6 +7484,10 @@ interface SameRaw extends Raw, RawGeneric {}
 interface W1 extends G<java.util.List<?>> {}
 interface W2 extends G<java.util.List<? extends Object>> {}
 interface GoodWildcards extends W1, W2 {}
+interface Fixed extends G<String> {}
+interface RawBridge<T> extends Fixed {}
+interface RawThroughNongeneric extends RawBridge, A {}
+interface GoodRawThroughNongeneric extends RawBridge, Raw {}
 "#,
         );
         let invalid: Vec<_> = diags
@@ -7500,7 +7504,8 @@ interface GoodWildcards extends W1, W2 {}
                 "RawMix",
                 "DifferentVariables",
                 "IndirectRaw",
-                "NestedArguments"
+                "NestedArguments",
+                "RawThroughNongeneric"
             ],
             "{diags:?}"
         );

@@ -24,6 +24,10 @@ interface SameRaw extends Raw, RawGeneric {}
 interface W1 extends G<java.util.List<?>> {}
 interface W2 extends G<java.util.List<? extends Object>> {}
 interface GoodWildcards extends W1, W2 {}
+interface Fixed extends G<String> {}
+interface RawBridge<T> extends Fixed {}
+interface /*@bad8*/RawThroughNongeneric extends RawBridge, A {}
+interface GoodRawThroughNongeneric extends RawBridge, Raw {}
 //? diag invalid-supertype bad1
 //? diag invalid-supertype bad2
 //? diag invalid-supertype bad3
@@ -31,4 +35,5 @@ interface GoodWildcards extends W1, W2 {}
 //? diag invalid-supertype bad5
 //? diag invalid-supertype bad6
 //? diag invalid-supertype bad7
+//? diag invalid-supertype bad8
 //? diag only invalid-supertype
