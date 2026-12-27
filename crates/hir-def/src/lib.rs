@@ -51,8 +51,8 @@ pub use crate::{
     lombok::{lombok_onx_element, AccessorKind},
     lombok_constructors::CONSTRUCTORS as LOMBOK_CONSTRUCTORS,
     lower::{
-        is_compact_source, lower_file, lower_file_with, lower_modifiers, lower_param_type,
-        lower_type, param_null_annotation, SourceMap,
+        is_compact_source, local_null_annotation, lower_file, lower_file_with, lower_modifiers,
+        lower_param_type, lower_type, param_null_annotation, SourceMap,
     },
     modules::{
         has_module_info_file, has_source_modules, module_graph, module_import_candidates,

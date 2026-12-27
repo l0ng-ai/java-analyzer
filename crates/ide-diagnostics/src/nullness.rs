@@ -52,7 +52,11 @@ enum Var {
 type State = FxHashMap<Var, Nullness>;
 
 /// 两条路径汇合：只保留两边一致的事实。`None` 表示那条路径走不到。
-fn join(a: Option<State>, b: Option<State>) -> Option<State> {
+fn join(
+    a: Option<State>,
+    b: Option<State>,
+    local_contracts: &FxHashMap<LocalId, NullAnnotation>,
+) -> Option<State> {
     match (a, b) {
         (None, other) | (other, None) => other,
         (Some(a), Some(b)) => Some(
@@ -61,7 +65,8 @@ fn join(a: Option<State>, b: Option<State>) -> Option<State> {
                     let y = *b.get(&id)?;
                     if x == y {
                         Some((id, x))
-                    } else if x == Nullness::MaybeNull || y == Nullness::MaybeNull {
+                    } else if x == Nullness::MaybeNull || y == Nullness::MaybeNull
+                        || matches!(id, Var::Local(local) if local_contracts.get(&local) == Some(&NullAnnotation::Nullable)) {
                         // 某条路径上可能是 null，汇合后仍然可能是 null
                         Some((id, Nullness::MaybeNull))
                     } else {
@@ -869,6 +874,9 @@ struct Analysis<'a> {
     body_id: BodyId,
     /// 被跟踪的 `@Nullable` 字段
     tracked_fields: FxHashSet<FieldId>,
+    /// Explicit contracts of local declarations, independent of flow facts.
+    local_contracts: FxHashMap<LocalId, NullAnnotation>,
+    may_have_local_contracts: bool,
     result: &'a InferenceResult,
     /// 所在文件的源码文本
     file_text: &'a str,
@@ -999,6 +1007,46 @@ impl Analysis<'_> {
                 }
             }
         }
+    }
+
+    /// A declared local contract supplies the fallback only when the actual
+    /// initializer/assignment does not establish nullness. Keep the flow fact
+    /// even for a bad assignment so a later dereference remains diagnosable.
+    fn assign_value(&mut self, var: Var, value: &SyntaxNode) {
+        let contract = match var {
+            Var::Local(id) => self.local_contracts.get(&id).copied().unwrap_or_default(),
+            Var::Field(_) => NullAnnotation::Unknown,
+        };
+        let known = self.nullness_of(value);
+        if contract == NullAnnotation::NotNull {
+            let name = self.var_name(var);
+            self.check_not_null(
+                value,
+                base_db::tr!(
+                    "局部变量 `{name}` 标注了 @NotNull，却被赋予 null",
+                    "Assigning `null` to local variable `{name}` annotated @NotNull"
+                ),
+                |value| {
+                    base_db::tr!(
+                        "`{value}` 可能是 null，但局部变量 `{name}` 标注了 @NotNull",
+                        "`{value}` may be null but local variable `{name}` is annotated @NotNull"
+                    )
+                },
+            );
+        }
+        let nullness = if contract == NullAnnotation::Nullable && known.is_none() {
+            let explicit_nonnull = self
+                .annotated(&strip_parens(value.clone()))
+                .is_some_and(|a| a.nullness == NullAnnotation::NotNull);
+            Some(if explicit_nonnull {
+                Nullness::NotNull
+            } else {
+                Nullness::MaybeNull
+            })
+        } else {
+            known
+        };
+        self.set(var, nullness);
     }
 
     /// 一次可能修改字段的调用之后：判空、赋值得到的字段事实作废。`all` 时连"可能是 null"
@@ -1278,13 +1326,13 @@ impl Analysis<'_> {
                             let (t1, f1) = self.cond(lhs);
                             self.state = t1;
                             let (t2, f2) = self.cond(rhs);
-                            return (t2, join(f1, f2));
+                            return (t2, join(f1, f2, &self.local_contracts));
                         }
                         SyntaxKind::PIPE_PIPE => {
                             let (t1, f1) = self.cond(lhs);
                             self.state = f1;
                             let (t2, f2) = self.cond(rhs);
-                            return (join(t1, t2), f2);
+                            return (join(t1, t2, &self.local_contracts), f2);
                         }
                         SyntaxKind::EQ_EQ | SyntaxKind::NEQ => {
                             let tested = if is_null_literal(rhs) {
@@ -1505,7 +1553,7 @@ impl Analysis<'_> {
                 let otherwise = if_stmt.else_branch();
                 let after_then = self.branch(then.as_ref().map(|s| s.syntax()), when_true);
                 let after_else = self.branch(otherwise.as_ref().map(|s| s.syntax()), when_false);
-                self.state = join(after_then, after_else);
+                self.state = join(after_then, after_else, &self.local_contracts);
             }
             SyntaxKind::WHILE_STMT => {
                 self.kill_assigned_in(node);
@@ -1554,11 +1602,23 @@ impl Analysis<'_> {
                     .children()
                     .find(|c| c.kind() == SyntaxKind::NAME)
                     .and_then(|name| self.result.local_at_decl(name.text_range()));
-                if let (Some(id), Some(initializer)) = (declared, initializer) {
+                if let Some(id) = declared {
                     let local = self.result.local(id);
                     if !matches!(local.ty, Ty::Primitive(_)) {
-                        let nullness = self.nullness_of(&initializer);
-                        self.set(Var::Local(id), nullness);
+                        if self.may_have_local_contracts {
+                            if let (Some(decl), Some(variable)) = (
+                                node.parent().and_then(ast::LocalVarDecl::cast),
+                                ast::VariableDeclarator::cast(node.clone()),
+                            ) {
+                                let annotation = hir::local_null_annotation(&decl, &variable);
+                                if annotation != NullAnnotation::Unknown {
+                                    self.local_contracts.insert(id, annotation);
+                                }
+                            }
+                        }
+                        if let Some(initializer) = initializer {
+                            self.assign_value(Var::Local(id), &initializer);
+                        }
                     }
                 }
             }
@@ -1572,8 +1632,11 @@ impl Analysis<'_> {
                     Some((var, _)) => {
                         self.node(rhs);
                         let simple = operator(node) == Some(SyntaxKind::EQ);
-                        let nullness = if simple { self.nullness_of(rhs) } else { None };
-                        self.set(var, nullness);
+                        if simple {
+                            self.assign_value(var, rhs);
+                        } else {
+                            self.set(var, None);
+                        }
                     }
                     None => {
                         self.node(lhs);
@@ -1583,7 +1646,7 @@ impl Analysis<'_> {
             }
             SyntaxKind::UNARY_EXPR if operator(node) == Some(SyntaxKind::BANG) => {
                 let (t, f) = self.cond(node);
-                self.state = join(t, f);
+                self.state = join(t, f, &self.local_contracts);
             }
             SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR => {
                 self.children(node);
@@ -1603,14 +1666,14 @@ impl Analysis<'_> {
                     )
                 ) {
                     let (t, f) = self.cond(node);
-                    self.state = join(t, f);
+                    self.state = join(t, f, &self.local_contracts);
                 } else {
                     self.children(node);
                 }
             }
             SyntaxKind::INSTANCEOF_EXPR => {
                 let (t, f) = self.cond(node);
-                self.state = join(t, f);
+                self.state = join(t, f, &self.local_contracts);
             }
             SyntaxKind::CONDITIONAL_EXPR => {
                 let parts = exprs(node);
@@ -1621,7 +1684,7 @@ impl Analysis<'_> {
                 let (when_true, when_false) = self.cond(condition);
                 let after_then = self.branch(Some(then), when_true);
                 let after_else = self.branch(Some(otherwise), when_false);
-                self.state = join(after_then, after_else);
+                self.state = join(after_then, after_else, &self.local_contracts);
             }
             SyntaxKind::METHOD_CALL => {
                 let Some(call) = ast::MethodCall::cast(node.clone()) else {
@@ -1871,6 +1934,9 @@ fn analyze(
         state: Some(State::default()),
         out: Vec::new(),
         tracked_fields,
+        local_contracts: FxHashMap::default(),
+        may_have_local_contracts: file_text[node.text_range()].contains('@')
+            || file_text[node.text_range()].contains("\\u"),
     };
     let fields: Vec<FieldId> = analysis.tracked_fields.iter().copied().collect();
     for field in fields {

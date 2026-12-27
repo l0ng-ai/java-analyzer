@@ -1228,6 +1228,20 @@ pub fn param_null_annotation(param: &ast::Param) -> NullAnnotation {
     declared_nullness(flags, param.ty().as_ref(), param.extra_dims())
 }
 
+/// Nullness of a local variable's declared type, using the same array
+/// annotation convention as for parameters and fields. Dimensions after the
+/// declarator name are not modeled precisely enough to apply the annotation.
+pub fn local_null_annotation(
+    decl: &ast::LocalVarDecl,
+    variable: &ast::VariableDeclarator,
+) -> NullAnnotation {
+    if variable.extra_dims() != 0 {
+        return NullAnnotation::Unknown;
+    }
+    let (flags, _) = lower_modifiers(decl.modifier_list());
+    declared_nullness(flags, decl.ty().as_ref(), 0)
+}
+
 fn lower_type_params(list: Option<ast::TypeParamList>) -> Vec<TypeParamData> {
     let Some(list) = list else { return Vec::new() };
     list.type_params()
