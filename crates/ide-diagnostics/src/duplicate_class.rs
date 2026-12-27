@@ -86,27 +86,17 @@ pub(crate) fn duplicate_class_diagnostics(
         report(range, &binary.replace('/', "."), out);
     }
 
-    local_class_conflicts(&cu, &package, out);
+    enclosing_type_conflicts(&cu, &package, out);
 }
 
-/// 局部类和它的词法外层类型同名（javac: `class Use is already defined in package
+/// 局部类或成员类型和它的词法外层类型同名（javac: `class Use is already defined in package
 /// unnamed package`）。只和真正的外层类型冲突：同一个编译单元里另一个顶层类、或者字段 /
 /// 局部变量同名都是合法的，局部类可以遮蔽它们。
-fn local_class_conflicts(cu: &ast::CompilationUnit, package: &str, out: &mut Vec<Diagnostic>) {
+fn enclosing_type_conflicts(cu: &ast::CompilationUnit, package: &str, out: &mut Vec<Diagnostic>) {
     for decl in cu.syntax().descendants().filter_map(ast::TypeDecl::cast) {
         let Some(name) = decl.name() else {
             continue;
         };
-        // 局部类：声明在块（方法体、初始化块、lambda 体……）里
-        let local = decl
-            .syntax()
-            .ancestors()
-            .skip(1)
-            .take_while(|a| a.kind() != SyntaxKind::COMPILATION_UNIT)
-            .any(|a| a.kind() == SyntaxKind::BLOCK);
-        if !local {
-            continue;
-        }
         let Some(conflict) = decl
             .syntax()
             .ancestors()
