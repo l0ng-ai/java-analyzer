@@ -8,7 +8,7 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use crate::{navigation, references, FilePosition};
+use crate::{navigation, references, usage_cache::UsageCache, FilePosition};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeLensKind {
@@ -88,11 +88,15 @@ pub(crate) fn code_lenses(db: &dyn Db, file: SourceFile) -> Vec<CodeLens> {
 }
 
 /// lens 上显示的数量。`position` 是声明名字里的任意位置。
-pub(crate) fn code_lens_count(db: &dyn Db, position: FilePosition, kind: CodeLensKind) -> usize {
+pub(crate) fn code_lens_count(
+    db: &dyn Db,
+    cache: &UsageCache,
+    position: FilePosition,
+    kind: CodeLensKind,
+) -> usize {
     match kind {
-        CodeLensKind::References => {
-            references::find_all_refs(db, position, false).map_or(0, |refs| refs.len())
-        }
+        CodeLensKind::References => references::find_all_refs_cached(db, cache, position, false)
+            .map_or(0, |refs| refs.len()),
         CodeLensKind::Implementations => {
             navigation::goto_implementation(db, position).map_or(0, |found| found.info.len())
         }

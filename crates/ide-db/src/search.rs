@@ -343,6 +343,19 @@ pub fn refers_to(db: &dyn Db, found: &Definition, target: &Definition) -> bool {
     }
 }
 
+/// 引用可能在工作区的任何文件里，而不是只在声明所在的文件里（局部的、私有的）。
+pub fn searches_workspace(db: &dyn Db, def: &Definition) -> bool {
+    own_class(def).is_some_and(|class| !in_local_class(db, class))
+        && !matches!(def, Definition::Local(_) | Definition::TypeParam(_))
+        && !is_private(db, def)
+}
+
+fn is_private(db: &dyn Db, def: &Definition) -> bool {
+    matches!(def, Definition::Field(_) | Definition::Method(_))
+        && definition_flags(db, def).visibility() == Visibility::Private
+        && !is_record_component(db, def)
+}
+
 /// 需要搜索哪些文件。
 fn search_scope(db: &dyn Db, def: &Definition) -> Vec<(FileId, SourceFile)> {
     let single = |class| {
@@ -353,12 +366,7 @@ fn search_scope(db: &dyn Db, def: &Definition) -> Vec<(FileId, SourceFile)> {
     match def {
         Definition::Local(local) => single(local.body.class()),
         Definition::TypeParam(_) => def.container_class().map(single).unwrap_or_default(),
-        Definition::Field(_) | Definition::Method(_)
-            if definition_flags(db, def).visibility() == Visibility::Private
-                && !is_record_component(db, def) =>
-        {
-            def.container_class().map(single).unwrap_or_default()
-        }
+        _ if is_private(db, def) => def.container_class().map(single).unwrap_or_default(),
         // 局部类 / 匿名类（及其成员类）只在声明它的文件里可见
         Definition::Class(class) if in_local_class(db, *class) => single(*class),
         Definition::Field(field) if in_local_class(db, field.class) => single(field.class),
@@ -680,16 +688,30 @@ fn search_file(
 /// 在整个搜索范围里找代码里对 `def` 的引用（不含声明本身，不含文档注释里的提及）。
 /// 要按引用改写代码的重构用它。
 pub fn find_references(db: &dyn Db, def: &Definition) -> Vec<Reference> {
-    search(db, def, false)
+    search(db, def, false, None)
 }
 
 /// 同 [`find_references`]，另外加上文档注释里的 `{@link}`、`@see`、`@param` 等。
 /// 查找引用、重命名用它。
 pub fn find_references_with_docs(db: &dyn Db, def: &Definition) -> Vec<Reference> {
-    search(db, def, true)
+    search(db, def, true, None)
 }
 
-fn search(db: &dyn Db, def: &Definition, docs: bool) -> Vec<Reference> {
+/// 同 [`find_references_with_docs`]，只看搜索范围里的 `files`。
+pub fn find_references_with_docs_in(
+    db: &dyn Db,
+    def: &Definition,
+    files: &[SourceFile],
+) -> Vec<Reference> {
+    search(db, def, true, Some(files))
+}
+
+fn search(
+    db: &dyn Db,
+    def: &Definition,
+    docs: bool,
+    only: Option<&[SourceFile]>,
+) -> Vec<Reference> {
     let Some(name) = def.name(db) else {
         return Vec::new();
     };
@@ -700,7 +722,10 @@ fn search(db: &dyn Db, def: &Definition, docs: bool) -> Vec<Reference> {
         SearchMode::Code
     };
     let targets = targets(db, def);
-    let scope = targeted_files(db, &targets);
+    let mut scope = targeted_files(db, &targets);
+    if let Some(files) = only {
+        scope.retain(|(file, _)| files.contains(file));
+    }
     // 文件多时分块在多个线程上并行搜索（每块一个共享存储的数据库句柄）
     const PARALLEL_MIN_FILES: usize = 256;
     if scope.len() >= PARALLEL_MIN_FILES {

@@ -42,9 +42,18 @@ pub enum ClassOrigin {
 pub fn item_tree_and_map(db: &dyn Db, file: SourceFile) -> (Arc<ItemTree>, Arc<SourceMap>) {
     // 预热时对全部文件算条目树：不把语法树留到下一个 revision
     let parse = base_db::parse_uncached(db, file);
-    let config = lombok_config(db, file.dir(db).clone());
-    let (tree, map) = lower_file_with(&parse.tree(), || file.name(db).clone(), config);
+    let (tree, map) = lower_source(db, file, &parse.tree());
     (Arc::new(tree), Arc::new(map))
+}
+
+/// `file` 的内容是 `cu` 时的条目树（文件名和 Lombok 配置照当前的）。
+pub fn lower_source(
+    db: &dyn Db,
+    file: SourceFile,
+    cu: &syntax::ast::CompilationUnit,
+) -> (ItemTree, SourceMap) {
+    let config = lombok_config(db, file.dir(db).clone());
+    lower_file_with(cu, || file.name(db).clone(), config)
 }
 
 // 没有参数的追踪函数，salsa 会把单元键驻留（intern），每次查询都要拿一次驻留表的分片锁；

@@ -4360,7 +4360,7 @@ class Main { double f(Shape s) { return s.area() + s.area(); } }
             file_id: shape.file_id,
             offset: lens.range.start(),
         };
-        crate::code_lens::code_lens_count(&fx.db, position, kind)
+        crate::code_lens::code_lens_count(&fx.db, &Default::default(), position, kind)
     };
     assert_eq!(count("area", crate::CodeLensKind::References), 2);
     assert_eq!(count("area", crate::CodeLensKind::Implementations), 1);

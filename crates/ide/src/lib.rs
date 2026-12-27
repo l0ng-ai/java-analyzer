@@ -47,6 +47,7 @@ mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod usage_cache;
 mod views;
 
 use std::{
@@ -237,6 +238,7 @@ pub struct AnalysisHost {
     db: RootDatabase,
     /// 文本已经是低耐久度的文件（见 [`AnalysisHost::apply_change`]）。
     low_durability_files: rustc_hash::FxHashSet<FileId>,
+    usages: Arc<usage_cache::UsageCache>,
 }
 
 impl Default for AnalysisHost {
@@ -250,6 +252,7 @@ impl AnalysisHost {
         AnalysisHost {
             db: RootDatabase::new(),
             low_durability_files: Default::default(),
+            usages: Default::default(),
         }
     }
 
@@ -277,6 +280,7 @@ impl AnalysisHost {
     pub fn analysis(&self) -> Analysis {
         Analysis {
             db: self.db.clone(),
+            usages: self.usages.clone(),
         }
     }
 
@@ -300,11 +304,26 @@ impl AnalysisHost {
     /// 宿主报告刚打开的文件时，这次重算由打开之后的第一批请求（诊断等）承担，用户第一次按键
     /// 时和之后的按键一样快。
     pub fn apply_change(&mut self, change: Change) {
+        // 新增字段时要决定它变了之后查过的引用还能不能用（见 [`usage_cache`]）
+        let Change {
+            files: changed_files,
+            kinds,
+            project,
+            class_paths,
+            resources,
+            lombok_configs,
+            opened,
+        } = change;
+        let mut others = !kinds.is_empty()
+            || project.is_some()
+            || class_paths.is_some()
+            || resources.is_some()
+            || lombok_configs.is_some();
+        let mut edited = Vec::new();
         let ws = workspace(&self.db);
         // 只改文本时不复制也不遍历工作区的文件表。只有新增源码才需要确定初始耐久度。
         let mut files = ws.files(&self.db).clone();
-        let added = change
-            .files
+        let added = changed_files
             .iter()
             .filter(|(file_id, change)| {
                 files.get(*file_id).is_none()
@@ -326,7 +345,7 @@ impl AnalysisHost {
             salsa::Durability::LOW
         };
 
-        for (file_id, file_change) in change.files {
+        for (file_id, file_change) in changed_files {
             match file_change {
                 None => {
                     if files.get(file_id).is_some() {
@@ -343,6 +362,9 @@ impl AnalysisHost {
                     Some(entry) => {
                         let same_text = **entry.source.text(&self.db) == *text;
                         if !same_text {
+                            edited.push((entry.source, entry.source.text(&self.db).clone()));
+                            // 库源码有几份副本时，引用在它们之间去重，不能只重查一份
+                            others |= matches!(entry.kind, FileKind::Library { .. });
                             entry
                                 .source
                                 .set_text(&mut self.db)
@@ -351,6 +373,7 @@ impl AnalysisHost {
                             self.low_durability_files.insert(file_id);
                         }
                         if *entry.source.name(&self.db) != name {
+                            others = true;
                             entry
                                 .source
                                 .set_name(&mut self.db)
@@ -358,6 +381,7 @@ impl AnalysisHost {
                                 .to(name);
                         }
                         if *entry.source.dir(&self.db) != dir {
+                            others = true;
                             entry
                                 .source
                                 .set_dir(&mut self.db)
@@ -392,7 +416,7 @@ impl AnalysisHost {
         }
         // 刚打开的文件：文本没变也把耐久度降下来（见函数文档）。已经是低耐久度的文件不再写入：
         // salsa 的每次写入都是一个新版本，会打断其它线程上正在进行的查询。
-        for file_id in change.opened {
+        for file_id in opened {
             if self.low_durability_files.contains(&file_id) {
                 continue;
             }
@@ -411,7 +435,7 @@ impl AnalysisHost {
                 .to(text);
             self.low_durability_files.insert(file_id);
         }
-        for (file_id, kind) in change.kinds {
+        for (file_id, kind) in kinds {
             if let Some(entry) = files.get(file_id) {
                 if entry.kind != kind {
                     Arc::make_mut(&mut files).insert(
@@ -426,16 +450,17 @@ impl AnalysisHost {
         }
 
         if !Arc::ptr_eq(&files, ws.files(&self.db)) {
+            others = true;
             ws.set_files(&mut self.db)
                 .with_durability(salsa::Durability::MEDIUM)
                 .to(files);
         }
-        if let Some(project) = change.project {
+        if let Some(project) = project {
             ws.set_project(&mut self.db)
                 .with_durability(salsa::Durability::HIGH)
                 .to(project);
         }
-        if let Some(class_paths) = change.class_paths {
+        if let Some(class_paths) = class_paths {
             let platforms = class_paths.plan().modules();
             if *ws.platforms(&self.db) != platforms {
                 ws.set_platforms(&mut self.db)
@@ -446,18 +471,25 @@ impl AnalysisHost {
                 .with_durability(salsa::Durability::HIGH)
                 .to(class_paths);
         }
-        if let Some(resources) = change.resources {
+        if let Some(resources) = resources {
             if **ws.resources(&self.db) != *resources {
                 ws.set_resources(&mut self.db)
                     .with_durability(salsa::Durability::MEDIUM)
                     .to(resources);
             }
         }
-        if let Some(configs) = change.lombok_configs {
+        if let Some(configs) = lombok_configs {
             if *ws.lombok_configs(&self.db) != configs {
                 ws.set_lombok_configs(&mut self.db)
                     .with_durability(salsa::Durability::MEDIUM)
                     .to(configs);
+            }
+        }
+        if others {
+            self.usages = Arc::default();
+        } else {
+            for (file, before) in edited {
+                self.usages.edited(file, before);
             }
         }
     }
@@ -472,6 +504,7 @@ const MEDIUM_DURABILITY_FILES: usize = 5000;
 #[derive(Debug, Clone)]
 pub struct Analysis {
     db: RootDatabase,
+    usages: Arc<usage_cache::UsageCache>,
 }
 
 /// 依赖库里的一个类的来源信息，供宿主把它"物化"成可以打开的文件。
@@ -789,7 +822,9 @@ impl Analysis {
     ) -> Cancellable<Option<Vec<ReferenceItem>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration),
-            None => references::find_all_refs(db, position, include_declaration),
+            None => {
+                references::find_all_refs_cached(db, &self.usages, position, include_declaration)
+            }
         })
     }
 
@@ -816,7 +851,7 @@ impl Analysis {
                     usages,
                     complete: true,
                 }),
-            None => references::find_usages(db, position, scope, include_declaration),
+            None => references::find_usages(db, &self.usages, position, scope, include_declaration),
         })
     }
 
@@ -1337,7 +1372,7 @@ impl Analysis {
         position: FilePosition,
         kind: CodeLensKind,
     ) -> Cancellable<usize> {
-        self.with_db(|db| code_lens::code_lens_count(db, position, kind))
+        self.with_db(|db| code_lens::code_lens_count(db, &self.usages, position, kind))
     }
 
     /// 依赖库里的类在哪里能找到源码。
