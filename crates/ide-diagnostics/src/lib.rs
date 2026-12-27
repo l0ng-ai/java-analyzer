@@ -7453,6 +7453,58 @@ class Util {
         assert!(illegal.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn incompatible_generic_interface_inheritance() {
+        let diags = check(
+            r#"
+interface G<T> {}
+interface A extends G<String> {}
+interface B extends G<Integer> {}
+interface Both extends A, B {}
+abstract class Parent implements G<String> {}
+abstract class Child extends Parent implements B {}
+interface C<T> extends G<T> {}
+interface D<T> extends C<T> {}
+interface Transitive extends D<String>, B {}
+interface Raw extends G {}
+interface RawMix extends Raw, A {}
+interface F<T> extends G<T> {}
+interface H<T> extends G<T> {}
+interface DifferentVariables<T,U> extends F<T>, H<U> {}
+interface RawGeneric<T> extends G<T> {}
+interface IndirectRaw extends RawGeneric, A {}
+interface Lists extends G<java.util.List<String>> {}
+interface IntLists extends G<java.util.List<Integer>> {}
+interface NestedArguments extends Lists, IntLists {}
+interface Same extends G<String> {}
+interface Good extends A, Same {}
+interface SameGeneric<U> extends C<U>, D<U> {}
+interface SameRaw extends Raw, RawGeneric {}
+interface W1 extends G<java.util.List<?>> {}
+interface W2 extends G<java.util.List<? extends Object>> {}
+interface GoodWildcards extends W1, W2 {}
+"#,
+        );
+        let invalid: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidSupertype)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            [
+                "Both",
+                "Child",
+                "Transitive",
+                "RawMix",
+                "DifferentVariables",
+                "IndirectRaw",
+                "NestedArguments"
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// `extends` / `implements` 里的类型类别（#264）：`implements` 里写类、接口的 `extends`
     /// 里写类、类的 `extends` 里写接口都要报（javac：`interface expected here` /
     /// `no interface expected here`），继承枚举也要报（javac：`enum classes are not
