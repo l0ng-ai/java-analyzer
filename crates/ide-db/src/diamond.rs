@@ -33,11 +33,69 @@ pub struct DiamondAnonymous {
     pub methods: Vec<DiamondMethod>,
 }
 
+/// `<>` 后面是不是 `(…) {`。`rest` 从 `<>` 之后开始；代码没写完时返回 `None`。
+fn diamond_has_body(rest: &str) -> Option<bool> {
+    let bytes = rest.as_bytes();
+    let mut depth = 0;
+    let mut closed = false;
+    let mut i = 0;
+    loop {
+        match *bytes.get(i)? {
+            b if b.is_ascii_whitespace() => {}
+            b'/' if bytes.get(i + 1) == Some(&b'/') => i += rest[i..].find(['\n', '\r'])?,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i += rest[i + 2..].find("*/")? + 3,
+            // 实参列表之后，或者没有实参列表（正在编辑的 `new Job<> {`，语法树仍有类体）
+            b if closed || depth == 0 && b != b'(' => return Some(b == b'{'),
+            // 实参里的 `{` 是块、数组、匿名类，或者漏写 `)` 的类体：交给语法树
+            b'{' => return None,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                closed = depth == 0;
+            }
+            quote @ (b'"' | b'\'') => {
+                let end: &[u8] = match quote {
+                    b'"' if bytes[i..].starts_with(b"\"\"\"") => b"\"\"\"",
+                    b'"' => b"\"",
+                    _ => b"'",
+                };
+                i += end.len();
+                while !bytes.get(i..)?.starts_with(end) {
+                    i += if *bytes.get(i)? == b'\\' { 2 } else { 1 };
+                }
+                i += end.len() - 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// 文本里有没有 `<>(…) {`：绝大多数 `<>` 后面没有类体，不必为它们解析整个文件。
+#[salsa::tracked(returns(copy))]
+fn has_diamond_body(db: &dyn Db, file: SourceFile) -> bool {
+    let text = file.text(db);
+    // Unicode 转义可以写成括号、引号或换行，这种文件交给语法树
+    let escapes = text.contains("\\u");
+    text.match_indices("<>")
+        .any(|(at, _)| escapes || diamond_has_body(&text[at + 2..]).unwrap_or(true))
+}
+
+#[salsa::tracked(returns(clone))]
+fn files_with_diamond_bodies(db: &dyn Db, ws: base_db::Workspace) -> Arc<Vec<SourceFile>> {
+    let files = ws.files(db).workspace_files().into_iter();
+    Arc::new(
+        files
+            .map(|(_, file)| file)
+            .filter(|file| has_diamond_body(db, *file))
+            .collect(),
+    )
+}
+
 /// 文件里的菱形匿名类。
 #[salsa::tracked(returns(clone))]
 pub fn diamond_anonymous_classes(db: &dyn Db, file: SourceFile) -> Arc<Vec<DiamondAnonymous>> {
-    let text = file.text(db);
-    if !text.contains("<>") {
+    if !has_diamond_body(db, file) {
         return Arc::default();
     }
     let sema = Semantics::new(db);
@@ -88,10 +146,10 @@ pub fn find_diamond_anonymous(
     mut accept: impl FnMut(ClassId) -> bool,
 ) -> Vec<(SourceFile, DiamondAnonymous)> {
     let mut res = Vec::new();
-    for (_, file) in base_db::workspace(db).files(db).workspace_files() {
+    for &file in files_with_diamond_bodies(db, base_db::workspace(db)).iter() {
         db.unwind_if_revision_cancelled();
         let text = file.text(db);
-        if !text.contains("<>") || !(words.is_empty() || words.iter().any(|w| text.contains(w))) {
+        if !(words.is_empty() || words.iter().any(|w| text.contains(w))) {
             continue;
         }
         for anon in diamond_anonymous_classes(db, file).iter() {
@@ -101,4 +159,34 @@ pub fn find_diamond_anonymous(
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::diamond_has_body;
+
+    #[test]
+    fn diamond_body_scan() {
+        for (rest, expected) in [
+            ("() {}", Some(true)),
+            ("();", Some(false)),
+            (" ( a, (b) ) \n {", Some(true)),
+            ("(a).b() {", Some(false)),
+            (".class {", Some(false)),
+            (r#"(")", '(', "\")") {"#, Some(true)),
+            (r#"(')', '\'', '"') {"#, Some(true)),
+            ("(\"\"\"\n ) \" \\\"\"\" \"\"\") {", Some(true)),
+            ("(/* ) */ x // )\n) /* { */ ;", Some(false)),
+            ("(/* ) */ x // )\n) // ;\n {", Some(true)),
+            ("(new B<>() {}, a / b) {", None),
+            ("( { void run() {} });", None),
+            ("(() -> { run(); });", None),
+            ("(\"中文)\") {", Some(true)),
+            (" {", Some(true)),
+            ("(a", None),
+            ("() // {", None),
+        ] {
+            assert_eq!(diamond_has_body(rest), expected, "{rest}");
+        }
+    }
 }

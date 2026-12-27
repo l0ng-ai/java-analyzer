@@ -949,7 +949,8 @@ fn may_have_route_annotation(db: &dyn Db, file: SourceFile) -> bool {
             {
                 return true;
             }
-            let mut tail = rest[name.len()..].trim_start();
+            let after = &rest[name.len()..];
+            let mut tail = after.trim_start();
             // 普通注解后常跟行注释。仅当后面还可能有 `.` 时它才可能是限定名。
             while let Some(comment) = tail.strip_prefix("//") {
                 let end = comment.find(['\n', '\r']).unwrap_or(comment.len());
@@ -965,9 +966,95 @@ fn may_have_route_annotation(db: &dyn Db, file: SourceFile) -> bool {
             return name.is_empty() && rest.starts_with('/')
                 || tail.starts_with("/*")
                 || tail.starts_with("\\u")
-                || tail.as_bytes().first().is_some_and(|b| !b.is_ascii());
+                // 只有紧挨着的才可能是名字的一部分；`@author 张三` 不是
+                || after.as_bytes().first().is_some_and(|b| !b.is_ascii());
         }
     })
+}
+
+/// 具名类型的名字、父类和接口的简单名（和 [`TypeShape`] 一样取限定名的最后一段）。
+type TypeSupers = (hir::Name, Option<hir::Name>, Vec<hir::Name>);
+
+/// 文件里具名类型的继承关系。改方法体、字段、import、方法签名都不改变它。
+#[salsa::tracked(returns(ref))]
+fn file_type_supers(db: &dyn Db, file: SourceFile) -> Vec<TypeSupers> {
+    let simple_name = |ty: &hir::TypeRef| match ty {
+        hir::TypeRef::Path(segments) => Some(segments.last()?.name.clone()),
+        _ => None,
+    };
+    hir::item_tree(db, file)
+        .classes
+        .iter()
+        // 匿名类没有名字，也不会成为端点
+        .filter(|class| !class.name.is_empty())
+        .map(|class| {
+            (
+                class.name.clone(),
+                class.superclass.as_ref().and_then(simple_name),
+                class.interfaces.iter().filter_map(simple_name).collect(),
+            )
+        })
+        .collect()
+}
+
+/// 工作区里有没有能被继承的路由：契约和继承来的路由最终都要有一个带映射的方法。注释、字符串里的
+/// 例子不能触发全工程的继承扫描，用和生成端点相同的类型形状确认。
+#[salsa::tracked(returns(copy))]
+fn has_inheritable_route(db: &dyn Db, ws: base_db::Workspace) -> bool {
+    ws.files(db).workspace_files().into_iter().any(|(_, file)| {
+        db.unwind_if_revision_cancelled();
+        may_have_route_annotation(db, file)
+            && file_shapes(db, file, Scan::Workspace)
+                .iter()
+                .any(|s| s.methods.iter().any(|m| !m.verbs.is_empty()))
+    })
+}
+
+/// [`contract_endpoints`] 可能用到的文件：带路由注解的，以及里面有类型（按简单名、直接或间接）
+/// 继承它们的，再加上这些类型的父类（契约的方法可能由父类实现）。没有能被继承的路由时为空。
+#[salsa::tracked(returns(clone))]
+fn related_to_routes(db: &dyn Db, ws: base_db::Workspace) -> Arc<FxHashSet<SourceFile>> {
+    if !has_inheritable_route(db, ws) {
+        return Arc::default();
+    }
+    let mut related = FxHashSet::default();
+    let mut names: Vec<&hir::Name> = Vec::new();
+    let mut subtypes: FxHashMap<&hir::Name, Vec<&hir::Name>> = FxHashMap::default();
+    let mut superclasses: FxHashMap<&hir::Name, Vec<&hir::Name>> = FxHashMap::default();
+    let mut declared: FxHashMap<&hir::Name, Vec<SourceFile>> = FxHashMap::default();
+    for (_, file) in ws.files(db).workspace_files() {
+        db.unwind_if_revision_cancelled();
+        let has_route = may_have_route_annotation(db, file);
+        if has_route {
+            related.insert(file);
+        }
+        for (name, superclass, interfaces) in file_type_supers(db, file) {
+            if has_route {
+                names.push(name);
+            }
+            for sup in superclass.iter().chain(interfaces) {
+                subtypes.entry(sup).or_default().push(name);
+            }
+            if let Some(superclass) = superclass {
+                superclasses.entry(name).or_default().push(superclass);
+            }
+            declared.entry(name).or_default().push(file);
+        }
+    }
+    let mut seen: FxHashSet<&hir::Name> = names.iter().copied().collect();
+    // 先往下找子类型，再从找到的全部类型往上找父类
+    for next in [&subtypes, &superclasses] {
+        while let Some(name) = names.pop() {
+            for &other in next.get(name).into_iter().flatten() {
+                if seen.insert(other) {
+                    names.push(other);
+                }
+            }
+        }
+        names.extend(&seen);
+    }
+    related.extend(seen.iter().filter_map(|name| declared.get(name)).flatten());
+    Arc::new(related)
 }
 
 /// 工作区里的全部端点（服务端和客户端）。
@@ -976,18 +1063,11 @@ fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
     let files = workspace(db).files(db);
     let workspace_files = files.workspace_files();
     let mut res = Vec::new();
-    let mut contracts_possible = false;
     for &(file_id, file) in &workspace_files {
         db.unwind_if_revision_cancelled();
         if !may_have_route_annotation(db, file) {
             continue;
         }
-        // 契约和继承来的路由最终都要有一个带映射的方法。注释、字符串里的例子不能触发
-        // 全工程的继承扫描，先用和生成端点相同的类型形状确认。
-        contracts_possible = contracts_possible
-            || file_shapes(db, file, Scan::Workspace)
-                .iter()
-                .any(|s| s.methods.iter().any(|m| !m.verbs.is_empty()));
         let found = file_endpoints(db, file);
         if found.is_empty() {
             continue;
@@ -998,10 +1078,14 @@ fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
             e
         }));
     }
-    if contracts_possible {
+    let related = related_to_routes(db, workspace(db));
+    if !related.is_empty() {
         let mut shapes = Vec::new();
         for (file_id, file) in workspace_files {
             db.unwind_if_revision_cancelled();
+            if !related.contains(&file) {
+                continue;
+            }
             let file_shapes = file_shapes(db, file, Scan::Workspace);
             if !file_shapes.is_empty() {
                 shapes.push((file_id, file_module(db, file_id), file_shapes));
@@ -1319,7 +1403,10 @@ fn may_have_endpoint(db: &dyn Db, file: SourceFile, hit: impl Fn(TextRange) -> b
             .map(|entry| entry.kind),
         Some(FileKind::Workspace { .. })
     );
-    in_workspace && endpoint_ranges(db, file).iter().any(|range| hit(*range))
+    in_workspace
+        && endpoint_ranges(db, file).iter().any(|range| hit(*range))
+        && (may_have_route_annotation(db, file)
+            || related_to_routes(db, workspace(db)).contains(&file))
 }
 
 /// 文件里光标所在的端点（方法名上或映射注解的字符串里）。
@@ -1649,8 +1736,196 @@ class Circle implements Shape {
             hover::hover(&fx.db, FilePosition { file_id, offset })
         });
         assert!(found.is_some());
-        assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
+        assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
         assert_eq!(executions.count("file_shapes"), 1, "{executions:?}");
+    }
+
+    /// 注释里的例子不是能被继承的路由：不建继承关系。
+    #[test]
+    fn unconfirmed_routes_do_not_build_the_hierarchy() {
+        use crate::hover;
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Example.java
+package p;
+/** {@code @GetMapping("/x")} */
+interface Example { void area(); }
+//- /p/Circle.java
+package p;
+class Circle implements Example { public void area() {} }
+"#,
+        );
+        let (_, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, at(&fx, "/p/Circle.java", "area"))
+        });
+        assert_eq!(
+            executions.count("has_inheritable_route"),
+            1,
+            "{executions:?}"
+        );
+        assert_eq!(executions.count("file_type_supers"), 0, "{executions:?}");
+        assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
+    }
+
+    /// 只有类名、父类型和路由注解的变化才重建和路由有关的文件。
+    #[test]
+    fn related_files_survive_unrelated_edits() {
+        use super::*;
+        use base_db::salsa::Setter;
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /p/Api.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+interface Api { @GetMapping("/x") String api(); }
+//- /p/Ctl.java
+package p;
+class Ctl implements Api { public String api() { return ""; } }
+//- /p/Other.java
+package p;
+class Other { int f; void run() {} Object o = new Object() {}; }
+//- /p/Another.java
+package p;
+class Another { Object o = new Api() { public String api() { return ""; } }; }
+"#,
+        );
+        let related = |fx: &test_fixture::Fixture| {
+            let (found, executions) = ide_db::record_executions(&fx.db, || {
+                related_to_routes(&fx.db, base_db::workspace(&fx.db))
+            });
+            (found.len(), executions.count("related_to_routes"))
+        };
+        // 匿名类不把别的文件带进来
+        assert_eq!(related(&fx), (2, 1));
+        for (path, from, to, expected) in [
+            (
+                "/p/Ctl.java",
+                "return \"\";",
+                "int i = 0; return \"\";",
+                (2, 0),
+            ),
+            ("/p/Other.java", "int f;", "long g;", (2, 0)),
+            (
+                "/p/Other.java",
+                "package p;",
+                "package p; import java.util.List;",
+                (2, 0),
+            ),
+            ("/p/Other.java", "void run()", "int run(String a)", (2, 0)),
+            (
+                "/p/Api.java",
+                "interface Api {",
+                "interface Api { int N = 1;",
+                (2, 0),
+            ),
+            (
+                "/p/Other.java",
+                "class Other",
+                "class Other extends Ctl",
+                (3, 1),
+            ),
+            ("/p/Ctl.java", "class Ctl", "class Ctl2", (2, 1)),
+            ("/p/Api.java", "@GetMapping(\"/x\")", "", (0, 1)),
+        ] {
+            let file = fx.file_by_path(path).source;
+            let text = file.text(&fx.db).to_string();
+            assert!(text.contains(from), "{from}");
+            file.set_text(&mut fx.db)
+                .to(text.replacen(from, to, 1).into());
+            assert_eq!(related(&fx), expected, "{from} -> {to}");
+        }
+    }
+
+    /// 名字后面隔着空白的中文不是注解名的一部分；紧挨着的仍然拿不准。
+    #[test]
+    fn javadoc_tags_are_not_route_annotations() {
+        let may = |text: &str| {
+            let fx = test_fixture::fixture(&format!("//- /p/A.java\n{text}\nclass A {{}}\n"));
+            super::may_have_route_annotation(&fx.db, fx.file_by_path("/p/A.java").source)
+        };
+        assert!(!may("/** @author 芋道源码 */"));
+        assert!(!may("/** @param id 编号 */"));
+        assert!(may("/** @author中文 */"));
+        assert!(may("@包名.GetMapping"));
+        assert!(may("@org.包名.GetMapping"));
+        assert!(may("@org . GetMapping"));
+    }
+
+    /// 只解析和路由有关的文件时，经继承得到的端点一个也不少，无关的文件不解析。
+    #[test]
+    fn only_types_related_to_routes_are_scanned() {
+        use super::*;
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Web.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+//- /p/Api.java
+package p;
+public interface Api { @GetMapping("/api") String api(); }
+//- /p/Middle.java
+package p;
+public interface Middle extends p.Api {}
+//- /p/Root.java
+package p;
+public abstract class Root implements java.io.Serializable { public String api() { return ""; } }
+//- /p/Support.java
+package p;
+public abstract class Support extends Root {}
+//- /p/FromParent.java
+package p;
+@RestController public class FromParent extends Support implements Middle, Api {}
+//- /p/Direct.java
+package p;
+@RestController public class Direct implements Api { public String api() { return ""; } }
+//- /p/Holder.java
+package p;
+class Holder {
+    void run() {
+        @RestController class Local implements Api { public String api() { return ""; } }
+    }
+}
+//- /p/Constant.java
+package p;
+@RestController enum Constant implements Api { ONE; public String api() { return ""; } }
+//- /p/Data.java
+package p;
+@RestController record Data(int id) implements Api { public String api() { return ""; } }
+//- /p/Other.java
+package p;
+class Other implements Runnable { public void run() {} }
+"#,
+        );
+        let related = related_to_routes(&fx.db, base_db::workspace(&fx.db));
+        for file in [
+            "Root",
+            "Support",
+            "Middle",
+            "FromParent",
+            "Holder",
+            "Constant",
+            "Data",
+        ] {
+            let source = fx.file_by_path(&format!("/p/{file}.java")).source;
+            assert!(related.contains(&source), "{file}");
+        }
+        assert!(!related.contains(&fx.file_by_path("/p/Other.java").source));
+        let (found, executions) = ide_db::record_executions(&fx.db, || workspace_endpoints(&fx.db));
+        // Middle、Root、Support 和五个控制器所在的文件；Api 查 related 时已经算过，Other 不解析
+        assert_eq!(executions.count("file_shapes"), 8, "{executions:?}");
+        // 与不筛选文件时的结果相同
+        let mut shapes = Vec::new();
+        for (file_id, file) in base_db::workspace(&fx.db).files(&fx.db).workspace_files() {
+            let file_shapes = file_shapes(&fx.db, file, Scan::Workspace);
+            if !file_shapes.is_empty() {
+                shapes.push((file_id, file_module(&fx.db, file_id), file_shapes));
+            }
+        }
+        let mut all = Vec::new();
+        contract_endpoints(&shapes, &mut all);
+        assert_eq!(all.len(), 5, "{all:?}");
+        assert_eq!(*found, all);
     }
 
     /// 文件里第一个 `name` 的位置。
@@ -1907,6 +2182,58 @@ public interface OrderClient {
             NavFile::Source(fx.file_by_path("/p/BaseCrud.java").file_id)
         );
         assert_eq!(target.focus_range.start(), base.offset);
+    }
+
+    /// 改了父类型或注解之后，和路由有关的文件跟着变。
+    #[test]
+    fn related_files_follow_edits() {
+        use crate::hover;
+        use base_db::salsa::Setter;
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /p/Api.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+interface Api { @GetMapping("/x") String api(); }
+//- /p/Ctl.java
+package p;
+@RestController class Ctl extends Plain { public String api() { return ""; } }
+//- /p/Plain.java
+package p;
+class Plain {}
+"#,
+        );
+        let route = |fx: &test_fixture::Fixture| {
+            hover::hover(&fx.db, at(fx, "/p/Ctl.java", "api"))
+                .and_then(|found| found.info.docs)
+                .is_some_and(|docs| docs.contains("GET /x"))
+        };
+        let edit = |fx: &mut test_fixture::Fixture, path: &str, from: &str, to: &str| {
+            let file = fx.file_by_path(path).source;
+            let text = file.text(&fx.db).to_string();
+            assert!(text.contains(from), "{from}");
+            file.set_text(&mut fx.db).to(text.replace(from, to).into());
+        };
+        assert!(!route(&fx));
+        edit(
+            &mut fx,
+            "/p/Ctl.java",
+            "extends Plain",
+            "extends Plain implements Api",
+        );
+        assert!(route(&fx));
+        edit(&mut fx, "/p/Api.java", "@GetMapping(\"/x\") ", "");
+        assert!(!route(&fx));
+        edit(
+            &mut fx,
+            "/p/Api.java",
+            "String api()",
+            "@GetMapping(\"/x\") String api()",
+        );
+        assert!(route(&fx));
+        edit(&mut fx, "/p/Ctl.java", " implements Api", "");
+        assert!(!route(&fx));
     }
 
     /// 编辑之后闸门跟着文件变：改了的路由、新加的映射都照样查得到。

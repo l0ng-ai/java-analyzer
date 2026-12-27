@@ -162,6 +162,56 @@ class Square implements Shape { public double area() { return 2; } }
     assert_eq!(containers, ["Circle", "Square"]);
 }
 
+/// 菱形匿名类也是实现；只有 `<>(…)` 后面真有类体的文件才解析。
+#[test]
+fn goto_implementation_parses_only_files_with_diamond_bodies() {
+    let fx = fixture(
+        r#"
+//- /p/Job.java
+package p;
+public interface Job<T> { void r$0un(T value); }
+//- /p/Uses.java
+package p;
+class Uses {
+    static <T> Job<T> wrap(Job<T> job, String name) { return job; }
+    static class Base<T> implements Job<T> {
+        Base(Object... args) {}
+        public void run(T value) {}
+    }
+    Job<String> nested = wrap(new Base<>(")", new Base<>() { public void run(Object value) {} }) {
+        public void run(String value) {}
+    }, "<>");
+    Job<String> lines = new Job<>(
+        /* ) */
+    )
+    // {
+    {
+        public void run(String value) {}
+    };
+}
+//- /p/Unfinished.java
+package p;
+class Unfinished { void f() { register(new Job<>( { public void run(String value) {} }); } }
+//- /p/Escaped.java
+package p;
+class Escaped { Job<String> job = new Job<>() // \u000a {
+    public void run(String value) {} }; }
+//- /p/Lists.java
+package p;
+class Lists { java.util.List<String> run = new java.util.ArrayList<>(); }
+"#,
+    );
+    let (result, executions) = ide_db::record_executions(&fx.db, || {
+        navigation::goto_implementation(&fx.db, position(&fx)).unwrap()
+    });
+    assert_eq!(result.info.len(), 6, "{:?}", result.info);
+    assert_eq!(
+        executions.count("diamond_anonymous_classes"),
+        3,
+        "{executions:?}"
+    );
+}
+
 #[test]
 fn goto_implementation_of_inherited_default_method() {
     let fx = fixture(
