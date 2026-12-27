@@ -161,8 +161,7 @@ impl JarContainer {
 /// JDK 8 及更早的 `lib/ct.sym` 里 `rt.jar` 的类（条目 `META-INF/sym/rt.jar/java/lang/Object.class`）。
 fn ct_sym_classes(ct_sym: &Path) -> Option<FxHashSet<String>> {
     let archive = zip::ZipArchive::new(File::open(ct_sym).ok()?).ok()?;
-    let classes = archive
-        .file_names()
+    let classes = zip_file::file_names(&archive)
         .filter_map(|name| {
             name.strip_prefix("META-INF/sym/rt.jar/")?
                 .strip_suffix(".class")
@@ -197,13 +196,13 @@ impl ClassContainer for JarContainer {
 
     fn class_names(&self) -> Vec<String> {
         self.with_archive(|archive| {
-            archive
-                .file_names()
+            zip_file::file_names(archive)
                 // 多版本 jar 的 META-INF/versions/N/ 下是同名类的覆盖版本，这里只取基础版本
                 .filter(|name| !name.starts_with("META-INF/"))
-                .filter_map(|name| name.strip_suffix(".class"))
-                .filter(|name| is_indexable_class(name) && self.is_visible(name))
-                .map(str::to_owned)
+                .filter_map(|name| {
+                    let name = name.strip_suffix(".class")?;
+                    (is_indexable_class(name) && self.is_visible(name)).then(|| name.to_owned())
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -233,7 +232,15 @@ impl ClassContainer for JarContainer {
                 let Ok(mut file) = archive.by_index(index) else {
                     continue;
                 };
-                let name = file.name().to_owned();
+                let Ok(name) = file.name() else {
+                    continue;
+                };
+                if matches!(name, std::borrow::Cow::Owned(_))
+                    && !zip_file::valid_name(file.name_raw(), file.flags().as_u16())
+                {
+                    continue;
+                }
+                let name = name.into_owned();
                 let Some(binary_name) = name.strip_suffix(".class").filter(|n| {
                     !name.starts_with("META-INF/") && is_indexable_class(n) && self.is_visible(n)
                 }) else {
@@ -297,14 +304,15 @@ impl JarContainer {
     fn versioned_module_info(&self) -> Option<Vec<u8>> {
         let entry = self
             .with_archive(|archive| {
-                archive
-                    .file_names()
+                zip_file::file_names(archive)
                     .filter_map(|name| {
                         let rest = name.strip_prefix("META-INF/versions/")?;
                         let (version, file) = rest.split_once('/')?;
-                        (file == "module-info.class")
-                            .then(|| Some((version.parse::<u32>().ok()?, name.to_owned())))
-                            .flatten()
+                        if file == "module-info.class" {
+                            Some((version.parse::<u32>().ok()?, name.into_owned()))
+                        } else {
+                            None
+                        }
                     })
                     .max_by_key(|(version, _)| *version)
             })
@@ -344,8 +352,11 @@ fn percent_decode(url: &str) -> String {
 /// jar 的清单里 `Class-Path` 列出的路径，按清单里的顺序；相对路径相对 jar 所在的目录。
 /// 不检查路径是否存在。
 pub fn manifest_class_path(container: &JarContainer) -> Vec<PathBuf> {
-    let is_manifest = |name: &&str| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF");
-    let name = container.with_archive(|a| a.file_names().find(is_manifest).map(str::to_owned));
+    let name = container.with_archive(|a| {
+        zip_file::file_names(a)
+            .find(|name| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))
+            .map(|name| name.into_owned())
+    });
     let Some(manifest) = name.flatten().and_then(|name| container.read_entry(&name)) else {
         return Vec::new();
     };
@@ -400,7 +411,7 @@ pub fn unlisted_classes(jar: &Path) -> (FxHashSet<String>, Vec<PathBuf>) {
             classes.extend(container.class_names());
         }
         container.with_archive(|archive| {
-            classes.extend(archive.file_names().filter_map(|name| {
+            classes.extend(zip_file::file_names(archive).filter_map(|name| {
                 let (_, class) = name.strip_prefix("META-INF/versions/")?.split_once('/')?;
                 Some(class.strip_suffix(".class")?.to_owned())
             }))
@@ -596,7 +607,7 @@ impl CtSymContainer {
             let mut modules = Vec::new();
             let map = self.with_archive(|archive| {
                 let mut map = FxHashMap::default();
-                for name in archive.file_names() {
+                for name in zip_file::file_names(archive) {
                     let Some(stem) = name.strip_suffix(".sig") else {
                         continue;
                     };
@@ -612,9 +623,9 @@ impl CtSymContainer {
                         _ => rest,
                     };
                     if is_indexable_class(binary_name) {
-                        map.insert(binary_name.to_owned(), name.to_owned());
+                        map.insert(binary_name.to_owned(), name.into_owned());
                     } else if binary_name == "module-info" {
-                        modules.push(name.to_owned());
+                        modules.push(name.into_owned());
                     }
                 }
                 map

@@ -5,6 +5,7 @@
 //! 访问重新读目录。
 
 use std::{
+    borrow::Cow,
     fs::{self, File},
     hash::{Hash, Hasher},
     io::{self, BufReader, Read, Seek, SeekFrom},
@@ -17,6 +18,32 @@ use std::{
 };
 
 use rustc_hash::FxHasher;
+
+const UTF8_NAME_FLAG: u16 = 1 << 11;
+
+pub(crate) fn valid_name(raw: &[u8], flags: u16) -> bool {
+    flags & UTF8_NAME_FLAG == 0 || std::str::from_utf8(raw).is_ok()
+}
+
+/// ZIP 9 borrows valid UTF-8 names and owns names decoded using CP437.
+/// An explicitly UTF-8 entry with invalid bytes must not be indexed under a fabricated name.
+pub(crate) fn file_names<R: Read + Seek>(
+    archive: &zip::ZipArchive<R>,
+) -> impl Iterator<Item = Cow<'_, str>> {
+    archive
+        .file_names()
+        .enumerate()
+        .filter_map(move |(index, name)| {
+            let name = name.ok()?;
+            if matches!(name, Cow::Owned(_)) {
+                let entry = archive.by_index_data(index).ok()?;
+                if !valid_name(entry.name_raw(), entry.flags().as_u16()) {
+                    return None;
+                }
+            }
+            Some(name)
+        })
+}
 
 /// 判断包是否被替换的依据。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -497,7 +524,10 @@ mod tests {
         let Some(positions) = Positions::new(&zip, cached.reader()) else {
             return false;
         };
-        let names: Vec<_> = zip.file_names().map(str::to_owned).collect();
+        let names: Vec<_> = zip
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
         for name in &names {
             let mut one = positions.archive(name, || cached.reader()).unwrap();
             assert_eq!(
@@ -535,12 +565,15 @@ mod tests {
         };
         fs::write(&jar, rename(&bytes, b"a/A31.class", b"a/A00.class")).unwrap();
         assert!(!same_through_positions(&jar));
-        // 没有标明是 UTF-8 的名字按 CP437 解码
+        // ZIP 9 prefers valid UTF-8 even when the flag is unset.
         fs::write(
             &jar,
             rename(&bytes, b"a/A31.class", "a/é1.class".as_bytes()),
         )
         .unwrap();
+        assert!(same_through_positions(&jar));
+        // Actual legacy CP437 still needs the full archive fallback.
+        fs::write(&jar, rename(&bytes, b"a/A31.class", b"a/\x82B1.class")).unwrap();
         assert!(!same_through_positions(&jar));
         // 比目录结尾记录里的条目数多一条
         let end = bytes.len() - 22;

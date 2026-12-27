@@ -8,20 +8,20 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use crate::zip_file::{read_entry, CachedZip, Reopening};
+use crate::zip_file::{file_names, read_entry, CachedZip, Reopening};
 
 /// 去掉第一段之后的路径 → 压缩包里的条目名：JDK 9+ 的 `src.zip` 多一层模块目录
 /// （`java.base/java/util/List.java`）。
 fn source_index(zip: &zip::ZipArchive<Reopening>) -> HashMap<String, String> {
     let mut index = HashMap::new();
-    for name in zip.file_names() {
+    for name in file_names(zip) {
         if !name.ends_with(".java") {
             continue;
         }
         if let Some((_, rest)) = name.split_once('/') {
             index
                 .entry(rest.to_owned())
-                .or_insert_with(|| name.to_owned());
+                .or_insert_with(|| name.into_owned());
         }
     }
     index
