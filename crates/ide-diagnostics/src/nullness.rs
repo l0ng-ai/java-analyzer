@@ -1879,9 +1879,18 @@ fn analyze(
             .contains(&Some(NullAnnotation::Nullable))
             .then(|| ctx.method(method))
             .flatten();
-        let params = node
+        // 记录的紧凑构造器没有形参列表：形参就是全部组件
+        let param_list = node
             .children()
             .find(|c| c.kind() == SyntaxKind::PARAM_LIST)
+            .or_else(|| {
+                (node.kind() == SyntaxKind::CONSTRUCTOR_DECL)
+                    .then(|| node.ancestors().find_map(ast::TypeDecl::cast))
+                    .flatten()
+                    .and_then(|class| class.record_components())
+                    .map(|list| list.syntax().clone())
+            });
+        let params = param_list
             .into_iter()
             .flat_map(|list| list.children().filter_map(ast::Param::cast))
             .filter(|p| p.name().is_some());
@@ -1929,17 +1938,18 @@ fn uses_nullable_member(ctx: &Ctx<'_>, result: &InferenceResult) -> bool {
         })
 }
 
-/// 方法有没有从被覆写的方法继承来的 `@Nullable` 形参。
-fn inherits_nullable_param(ctx: &Ctx<'_>, body: BodyId) -> bool {
+/// 方法有没有 `@Nullable` 形参，包括从被覆写的方法继承来的，以及紧凑构造器里来自记录组件的。
+fn has_nullable_param(ctx: &Ctx<'_>, body: BodyId) -> bool {
     let BodyId::Method(method) = body else {
         return false;
     };
-    let has_params = hir::method_data(ctx.db, method).is_some_and(|m| !m.params.is_empty());
-    has_params
-        && ctx
-            .inherited(method)
-            .params
-            .contains(&Some(NullAnnotation::Nullable))
+    let Some(data) = hir::method_data(ctx.db, method) else {
+        return false;
+    };
+    let nullable = NullAnnotation::Nullable;
+    !data.params.is_empty()
+        && (data.params.iter().any(|p| p.nullness == nullable)
+            || ctx.inherited(method).params.contains(&Some(nullable)))
 }
 
 pub(crate) fn nullness_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
@@ -1949,12 +1959,12 @@ pub(crate) fn nullness_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         db.unwind_if_revision_cancelled();
         let text = body.text(view);
         let result = body.result(view);
-        // "一定是 null" 只能来自 `null` 字面量，"可能是 null" 只能来自 `@Nullable` 形参（注解名都含
-        // `Null`）、继承来的 `@Nullable` 形参或者标了 `@Nullable` 的成员：都没有时分析不出任何问题
+        // "一定是 null" 只能来自 `null` 字面量，"可能是 null" 只能来自 `@Nullable` 形参（包括继承来的、
+        // 来自记录组件的）或者标了 `@Nullable` 的成员：都没有时分析不出任何问题
         if !text.contains("null")
             && !text.contains("Null")
             && !uses_nullable_member(&ctx, &result)
-            && !inherits_nullable_param(&ctx, body.id)
+            && !has_nullable_param(&ctx, body.id)
         {
             continue;
         }
@@ -2003,6 +2013,132 @@ mod tests {
                 (d.code, source[range].to_owned())
             })
             .collect()
+    }
+
+    #[test]
+    fn record_component_annotations_reach_the_generated_members() {
+        for annotation in [
+            "jakarta.annotation.Nullable",
+            "org.jspecify.annotations.Nullable",
+        ] {
+            let diags = nullness(&format!(
+                r#"
+//- /p/A.java
+package p;
+
+class A {{
+    void use(Person person) {{
+        person.gender().trim();
+        person.name().trim();
+        if (person.gender() != null) {{ person.gender().trim(); }}
+    }}
+}}
+//- /p/Person.java
+package p;
+
+record Person(String name, @{annotation} String gender) {{}}
+"#
+            ));
+            assert_eq!(diags.len(), 0, "checked in the same body: {diags:?}");
+            let diags = nullness(&format!(
+                r#"
+//- /p/A.java
+package p;
+
+class A {{
+    void use(Person person) {{
+        person.gender().trim();
+        person.name().trim();
+    }}
+}}
+//- /p/Person.java
+package p;
+
+record Person(String name, @{annotation} String gender) {{}}
+"#
+            ));
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            assert_eq!(diags[0].0, DiagnosticCode::NullableDereference);
+        }
+    }
+
+    #[test]
+    fn explicit_record_accessor_uses_its_own_annotations() {
+        let diags = nullness(
+            r#"
+//- /p/A.java
+package p;
+
+class A {
+    void use(Person person) { person.gender().trim(); }
+}
+//- /p/Person.java
+package p;
+
+record Person(@org.jspecify.annotations.Nullable String gender) {
+    public String gender() { return gender == null ? "" : gender; }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn record_constructor_parameters_use_the_component_annotations() {
+        for body in ["", "Person { }"] {
+            let diags = nullness(&format!(
+                r#"
+//- /p/A.java
+package p;
+
+class A {{
+    Person bad() {{ return new Person(null, ""); }}
+    Person good() {{ return new Person("", null); }}
+}}
+//- /p/Person.java
+package p;
+
+import org.jetbrains.annotations.*;
+record Person(@NotNull String name, @Nullable String gender) {{ {body} }}
+"#
+            ));
+            assert_eq!(diags.len(), 1, "{body}: {diags:?}");
+            assert_eq!(diags[0].1, "null");
+        }
+    }
+
+    #[test]
+    fn nullable_component_inside_the_record() {
+        let diags = nullness(
+            r#"
+//- /p/Person.java
+package p;
+
+record Person(@org.jspecify.annotations.Nullable String gender) {
+    Person { gender.trim(); }
+    int checked() { return gender == null ? 0 : gender.length(); }
+    int unchecked() { return gender.length(); }
+}
+"#,
+        );
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        let normalized = nullness(
+            r#"
+//- /p/Person.java
+package p;
+
+record Person(@org.jspecify.annotations.Nullable String gender) {
+    Person {
+        if (gender == null) { gender = ""; }
+        gender.trim();
+    }
+}
+"#,
+        );
+        assert!(normalized.is_empty(), "{normalized:?}");
+        assert!(diags
+            .iter()
+            .all(|(code, _)| *code == DiagnosticCode::NullableDereference));
     }
 
     #[test]
