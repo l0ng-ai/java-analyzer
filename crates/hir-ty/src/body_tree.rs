@@ -123,14 +123,18 @@ pub fn body_member(node: &SyntaxNode) -> SyntaxNode {
     }
 }
 
+pub(crate) fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    body_tree_tracked::set_lru_capacity(db, if suspend { usize::MAX } else { 2048 });
+}
+
 /// 体的语法树（见 [`BodyTree`]）。拿不到体的语法时为 `None`。
 pub fn body_tree(db: &dyn Db, body: BodyId) -> Option<Arc<BodyTree>> {
     body_tree_tracked(db, body_key(db, body)?)
 }
 
 // 每次编辑所在文件后都会重新计算（很便宜），只要成员和外层声明头没变，结果就和上次相等，
-// 依赖它的查询不会重新执行。
-#[salsa::tracked(returns(clone))]
+// 依赖它的查询不会重新执行。大工程里按体的语法子树占用不低，按 LRU 淘汰避免全量常驻。
+#[salsa::tracked(returns(clone), lru = 2048)]
 fn body_tree_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodyTree>> {
     let body = key.id(db);
     let (file, node) = body_syntax(db, body)?;

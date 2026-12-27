@@ -546,7 +546,8 @@ pub(crate) fn file_bodies_syntax(db: &dyn Db, file: SourceFile) -> Vec<(BodyId, 
         .collect()
 }
 
-#[salsa::tracked(returns(clone))]
+// 每个文件的体列表：按文件缓存，超过上限的旧文件按 LRU 淘汰，避免大工程所有文件的列表常驻。
+#[salsa::tracked(returns(clone), lru = 256)]
 fn bodies_tracked(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<BodyId>> {
     std::sync::Arc::new(compute_bodies_in_file(db, file))
 }
@@ -1044,8 +1045,9 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
-/// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。
-#[salsa::tracked(returns(clone))]
+/// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。按文件 LRU 淘汰，避免
+/// 大工程所有文件的集合常驻。
+#[salsa::tracked(returns(clone), lru = 256)]
 fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let tree = hir::item_tree(db, file);
     let mut known: FxHashSet<String> = tree
@@ -1502,10 +1504,18 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     used
 }
 
-/// 暂停（`true`）或恢复 [`used_identifiers_in_file`] 的 LRU 上限（和它属性里的值一致），
+/// 暂停（`true`）或恢复本 crate 所有带 LRU 查询的上限（和各自属性里的值一致），
 /// 见 `ide::AnalysisHost::release_replaced_results`。
-pub fn suspend_used_identifiers_lru(db: &mut dyn Db, suspend: bool) {
-    used_identifiers_in_file::set_lru_capacity(db, if suspend { usize::MAX } else { 64 });
+pub fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    let cap_64 = if suspend { usize::MAX } else { 64 };
+    let cap_256 = if suspend { usize::MAX } else { 256 };
+    let cap_2048 = if suspend { usize::MAX } else { 2048 };
+    used_identifiers_in_file::set_lru_capacity(db, cap_64);
+    bodies_tracked::set_lru_capacity(db, cap_256);
+    known_type_names::set_lru_capacity(db, cap_256);
+    body_basic::set_lru_capacity(db, cap_2048);
+    body_full::set_lru_capacity(db, cap_2048);
+    may_be_static::suspend_lru(db, suspend);
 }
 
 /// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
@@ -2337,6 +2347,9 @@ pub fn whole_file_diagnostics(
 
 /// 默认配置下的诊断（缓存）。语言是缓存键的一部分：不同窗口的同一文件
 /// 不能互相复用已经按另一种界面语言缓存的文案。
+///
+/// 不设 LRU 上限：`workspace/diagnostic` 每次请求都会遍历所有文件，淘汰任意一项都会让
+/// 整个工程重新计算诊断。
 #[salsa::tracked(returns(clone))]
 fn default_diagnostics(
     db: &dyn Db,
@@ -2767,16 +2780,16 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 /// 的起点（见 [`hir::BodyTree`]）。
 ///
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
-/// 都不会让它重新执行。
-#[salsa::tracked(returns(clone))]
+/// 都不会让它重新执行。按 LRU 淘汰，避免全工程所有体的检查结果常驻内存。
+#[salsa::tracked(returns(clone), lru = 2048)]
 fn body_basic<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
     with_lang(key.lang(db), || {
         in_body_tree(db, key.body(db), basic_groups)
     })
 }
 
-/// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
-#[salsa::tracked(returns(clone))]
+/// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。同样按 LRU 淘汰。
+#[salsa::tracked(returns(clone), lru = 2048)]
 fn body_full<'db>(db: &'db dyn Db, key: BodyInLang<'db>) -> BodyChecks {
     with_lang(key.lang(db), || in_body_tree(db, key.body(db), full_groups))
 }

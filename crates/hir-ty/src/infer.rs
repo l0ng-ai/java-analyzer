@@ -758,7 +758,16 @@ impl BodySource {
     }
 }
 
-#[salsa::tracked(returns(clone))]
+pub(crate) fn suspend_lru(db: &mut dyn Db, suspend: bool) {
+    let cap = if suspend { usize::MAX } else { 2048 };
+    body_source::set_lru_capacity(db, cap);
+    infer_located::set_lru_capacity(db, cap);
+    infer_tracked::set_lru_capacity(db, cap);
+}
+
+// 体推断时用到，保存的是语法树子树（GreenNode）。按 LRU 淘汰后，大工程不会让所有体的语法
+// 子树常驻，base_db::parse 的 LRU 也才能真正把不再被引用的语法树释放掉。
+#[salsa::tracked(returns(clone), lru = 2048)]
 fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodySource>> {
     let (file, node) = body_syntax(db, key.id(db))?;
     let anchor = body_anchor(&node);
@@ -784,8 +793,8 @@ pub fn infer(db: &dyn Db, body: BodyId) -> Arc<InferenceResult> {
 }
 
 /// 把按相对位置存放的推断结果放到体在文件里的当前位置上。文件每次编辑后都会重新执行，
-/// 但只是换算位置，不重新推断。
-#[salsa::tracked(returns(clone))]
+/// 但只是换算位置，不重新推断。大工程里按 LRU 淘汰，避免所有体的推断结果常驻内存。
+#[salsa::tracked(returns(clone), lru = 2048)]
 fn infer_located<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<InferenceResult> {
     let data = infer_tracked(db, key);
     let offset = body_syntax(db, key.id(db))
@@ -796,7 +805,8 @@ fn infer_located<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<InferenceResult
 
 // 只依赖体自己的语法（[`body_source`]）和签名级的查询：别的体、别的文件里的编辑，
 // 以及让这个体挪动位置的编辑，都不会让它重新执行。
-#[salsa::tracked(returns(clone))]
+// 全量分析后所有体的推断中间结果不必常驻，超过上限按 LRU 淘汰、需要时重算。
+#[salsa::tracked(returns(clone), lru = 2048)]
 pub(crate) fn infer_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<BodyInference> {
     let body = key.id(db);
     let Some(source) = body_source(db, key) else {

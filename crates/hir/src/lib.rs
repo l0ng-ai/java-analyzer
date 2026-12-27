@@ -40,10 +40,10 @@ pub use hir_ty::{
     is_assignable, is_constructor_accessible, is_object_method, is_subtype,
     lombok_adds_constructors, lombok_may_add_method, lombok_may_add_static, lookup_field,
     lookup_methods, lower_type_ref, lub, method_data, method_flags, method_sig,
-    non_interface_components, resolve_call, this_ty, type_param_bounds, type_param_name, Arg,
-    BodyId, BodyKey, BodyTree, CallInfo, FieldCandidate, InferDiagnostic, InferDiagnosticKind,
-    InferenceResult, InheritedField, LocalData, LocalId, LocalKind, MethodCandidate, MethodSig,
-    Resolution, Subst, Ty, Wildcard,
+    non_interface_components, resolve_call, suspend_lru, this_ty, type_param_bounds,
+    type_param_name, Arg, BodyId, BodyKey, BodyTree, CallInfo, FieldCandidate, InferDiagnostic,
+    InferDiagnosticKind, InferenceResult, InheritedField, LocalData, LocalId, LocalKind,
+    MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,
 };
 
 pub use crate::{
