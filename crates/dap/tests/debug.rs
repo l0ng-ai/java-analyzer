@@ -1666,6 +1666,102 @@ fn evaluate_field_through_null_does_not_initialize_the_class() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn passive_reference_type_operations_do_not_initialize_classes() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("passive-reference-types");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace = "";
+    static Object nil = null, wrong = "x";
+    static int arg() { trace += "r"; return 7; }
+    public static void main(String[] args) {
+        System.out.println("breakpoint"); // stop
+        System.out.println("done");
+    }
+}
+class Literal { static int value = init(); static int init() { Main.trace += "l"; return 1; } }
+class Cast { static int value = init(); static int init() { Main.trace += "c"; return 2; } }
+class Check { static int value = init(); static int init() { Main.trace += "i"; return 3; } }
+class Qualified { static int value = init(); static int init() { Main.trace += "q"; return 4; } }
+class BadCast { static int value = init(); static int init() { Main.trace += "b"; return 5; } }
+class Active { static int value = init(); static int init() { Main.trace += "a"; return 6; } }
+class Construct { static { Main.trace += "n"; } int value; Construct(int v) { Main.trace += "k"; value = v; } }
+class Call { static { Main.trace += "s"; } static int invoke(int v) { Main.trace += "m"; return v; } }
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request("launch", json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}));
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(text,"// stop")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let cases = [
+        ("Literal.class.getName()", true, "\"demo.Literal\"", ""),
+        ("((Cast) nil) == null", true, "true", ""),
+        ("wrong instanceof Check", true, "false", ""),
+        (
+            "demo.Qualified.class.getName()",
+            true,
+            "\"demo.Qualified\"",
+            "",
+        ),
+        ("(BadCast) wrong", false, "ClassCastException", ""),
+        ("Literal.value", true, "1", "l"),
+        ("Cast.value", true, "2", "lc"),
+        ("Check.value", true, "3", "lci"),
+        ("Qualified.value", true, "4", "lciq"),
+        ("BadCast.value", true, "5", "lciqb"),
+        ("Active.value", true, "6", "lciqba"),
+        (
+            "Construct.class.getName()",
+            true,
+            "\"demo.Construct\"",
+            "lciqba",
+        ),
+        ("new Construct(arg()).value", true, "7", "lciqbanrk"),
+        ("Call.class.getName()", true, "\"demo.Call\"", "lciqbanrk"),
+        ("Call.invoke(arg())", true, "7", "lciqbanrkrsm"),
+    ];
+    let mut failures = Vec::new();
+    for (expression, success, expected, trace) in cases {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        let actual = if response["success"] == json!(true) {
+            &response["body"]["result"]
+        } else {
+            &response["message"]
+        };
+        let observed_trace = client.evaluate(frame, "trace");
+        if response["success"] != json!(success)
+            || !actual.as_str().is_some_and(|s| {
+                if success {
+                    s == expected
+                } else {
+                    s.contains(expected)
+                }
+            })
+            || observed_trace != format!("\"{trace}\"")
+        {
+            failures.push(format!("{expression}: {response}, trace={observed_trace}; expected {expected}, trace={trace}"));
+        }
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 fn create_jar(jdk: &Path, jar: &Path, dir: &Path) {
     std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
     let status = Command::new(tool(jdk, "jar"))
