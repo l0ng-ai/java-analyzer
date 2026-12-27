@@ -265,6 +265,7 @@ impl AnalysisHost {
         let suspend = |db: &mut RootDatabase, suspend: bool| {
             base_db::suspend_parse_lru(db, suspend);
             ide_db::imports::suspend_import_positions_lru(db, suspend);
+            ide_db::type_usage::suspend_type_position_counts_lru(db, suspend);
             ide_diagnostics::suspend_used_identifiers_lru(db, suspend);
         };
         suspend(&mut self.db, true);

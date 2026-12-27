@@ -13,6 +13,7 @@ pub mod search;
 pub mod spring;
 pub mod spring_metadata;
 pub mod symbol_index;
+pub mod type_usage;
 
 use std::sync::Arc;
 
