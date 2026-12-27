@@ -5883,10 +5883,16 @@ fn evaluate_variable_arity_overload_specificity() {
         "new Choice().value",
         "new Choice(1, 2).value",
         "new Choice(1L).value",
+        "cold()",
+        "initializations",
     ];
     let declarations = r#"package demo;
 public class Main {
-    static int calls = 0;
+    static int calls = 0, initializations = 0;
+    static class ColdBase { static { initializations++; } }
+    static class ColdDerived extends ColdBase { static { initializations++; } }
+    static int cold(ColdBase... x) { calls++; return 130 + x.length; }
+    static int cold(ColdDerived... x) { calls++; return 140 + x.length; }
     static int numeric(long... x) { calls++; return 10 + x.length; }
     static int numeric(int... x) { calls++; return 20 + x.length; }
     static int prefix(long... x) { calls++; return 30 + x.length; }
