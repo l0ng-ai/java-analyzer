@@ -4427,6 +4427,47 @@ class Outer {
         assert_eq!(duplicates, ["Outer"], "{diags:?}");
     }
 
+    #[test]
+    fn member_types_cannot_redeclare_enclosing_type_names() {
+        let diags = check(
+            r#"
+class Outer { class Outer {} }
+interface Contract { interface Contract {} }
+enum Choice { ; enum Choice {} }
+record Value() { record Value() {} }
+@interface Marker { @interface Marker {} }
+class Deep { class Middle { class Deep {} } }
+class NestedLocal { void f() { class Local { class NestedLocal {} } } }
+class Anon { Object x = new Object() { class Anon {} }; }
+enum ConstantBody { A { class ConstantBody {} } }
+class Same {} class Unrelated { class Same {} }
+class Parent { class Inherited {} } class Child extends Parent { class Inherited {} }
+class Siblings { class A { class Shared {} } class B { class Shared {} } }
+class TypeParam { class Nested<TypeParam> {} }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            duplicates,
+            [
+                "Outer",
+                "Contract",
+                "Choice",
+                "Value",
+                "Marker",
+                "Deep",
+                "NestedLocal",
+                "Anon",
+                "ConstantBody"
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// #438 / #439：局部类的名字只在声明之后可见。声明之前的引用（`new L()`、`L x`、
     /// `extends B`）javac 报 cannot find symbol；声明之后、以及后面的局部类引用前面的
     /// 局部类都合法。
