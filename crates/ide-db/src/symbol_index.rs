@@ -293,7 +293,7 @@ type FileSymbols = Arc<Vec<(SmolStr, SymbolEntry)>>;
 /// 按文件缓存：编辑一个文件时只重算这个文件的条目；改动没有影响名字（方法体、形参类型）时
 /// 结果不变，salsa 不会让下面的全局索引失效，补全时也就不用重建整个索引。只依赖这个文件：
 /// 类按二进制名取主副本，重复声明的类在检索时改正（见 [`class_fixups`]）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_symbols(db: &dyn Db, file: SourceFile) -> FileSymbols {
     let platform = hir::Platform::of_file(db, file);
     let tree = item_tree(db, file);
@@ -386,7 +386,7 @@ fn static_member_names(data: &hir::ClassData) -> Vec<(SmolStr, bool)> {
 }
 
 /// 一个工作区文件里可以静态导入的成员，见 [`static_member_names`]。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_static_members(db: &dyn Db, file: SourceFile) -> FileSymbols {
     let platform = hir::Platform::of_file(db, file);
     let tree = item_tree(db, file);
@@ -426,7 +426,7 @@ fn file_static_members(db: &dyn Db, file: SourceFile) -> FileSymbols {
 
 /// 平台 `platform` 的工作区源码文件，按文件号排序（索引里同名条目的先后因此是确定的）。
 /// 只有文件的增删会改变它。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_source_files(
     db: &dyn Db,
     ws: base_db::Workspace,
@@ -539,7 +539,7 @@ type ClassFixups = FxHashMap<(SourceFile, ClassId), ClassId>;
 
 /// 条目按文件建立，不读全局的类索引（读了就要在任何文件编辑之后逐个核对）；重复声明的类在
 /// 检索时按这张表改正。通常是空的。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn class_fixups(db: &dyn Db) -> Arc<ClassFixups> {
     let mut res = ClassFixups::default();
     for platform in hir::Platform::all(db) {
@@ -583,7 +583,7 @@ fn build_chunk(
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn symbol_chunk(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -594,7 +594,7 @@ fn symbol_chunk(
 }
 
 // 只有类的增删、改名、过时标记的变化会改变它：改方法签名、加方法都不会让它重建
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn type_chunk(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -607,7 +607,7 @@ fn type_chunk(
 }
 
 // 只依赖各文件的静态成员名：方法体、非静态成员的改动不会让它重建
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn static_member_chunk(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -764,7 +764,7 @@ impl std::fmt::Debug for LibraryStaticMembers {
 
 /// 一个文件 import 的类的路径（`import a.B`、`import static a.B.x` 的 `a.B`、`import static a.B.*` 的
 /// `a.B`），去重排序。按文件缓存：别的签名变了而 import 没变时结果不变，下游不用重新解析路径。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_imported_class_paths(db: &dyn Db, file: SourceFile) -> Arc<Vec<Vec<SmolStr>>> {
     let mut paths: Vec<Vec<SmolStr>> = item_tree(db, file)
         .imports
@@ -786,7 +786,7 @@ fn file_imported_class_paths(db: &dyn Db, file: SourceFile) -> Arc<Vec<Vec<SmolS
 /// 平台 `platform` 上要收录静态成员的库类：工作区文件 import 过的类（含 `import static` 的所属类）加上常用类，
 /// 不含工作区自己的类。每条不同的路径只解析一次。结果是排好序的类集合：改的不是 import 时它不变，
 /// 下游的索引也就不会重建。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn static_member_library_classes(
     db: &dyn Db,
     ws: base_db::Workspace,
@@ -822,7 +822,7 @@ fn static_member_library_classes(
 }
 
 /// 一个库类的可静态导入成员名。按类缓存：多一条 import 只多读一个类。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn library_class_static_names(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -840,7 +840,7 @@ fn library_class_static_names(
     Arc::new(names)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn library_static_members(
     db: &dyn Db,
     ws: base_db::Workspace,

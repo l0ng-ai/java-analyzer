@@ -1159,6 +1159,84 @@ fn evaluate_method_calls_operators_and_conditions() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const STRING_IDENTITY_JAVA: &str = r#"package demo;
+public class StringIdentity {
+    public static void main(String[] args) {
+        String a = new String("equal");
+        String b = new String("equal");
+        String alias = a;
+        String literal = "equal";
+        String sameLiteral = "equal";
+        Object oa = a;
+        Object ob = b;
+        String absent = null;
+        System.out.println("stop");
+        System.out.println(a == b);
+        System.out.println(a != b);
+        System.out.println(a == alias);
+        System.out.println(literal == sameLiteral);
+        System.out.println(oa == ob);
+        System.out.println(a == null);
+        System.out.println(absent == null);
+        System.out.println(a.equals(b));
+    }
+}
+"#;
+
+/// Java == and != compare the identity of live String objects, even if their
+/// contents are equal. Synthetic debugger literals retain their current
+/// convenience behavior (they do not yet have a VM object identity).
+#[test]
+fn evaluate_live_string_reference_identity() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("string-reference-identity");
+    let source = dir.join("src/demo/StringIdentity.java");
+    write(&source, STRING_IDENTITY_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = STRING_IDENTITY_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.StringIdentity",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (expression, expected) in [
+        ("a == b", "false"),
+        ("a != b", "true"),
+        ("a == alias", "true"),
+        ("literal == sameLiteral", "true"),
+        ("oa == ob", "false"),
+        ("a == null", "false"),
+        ("absent == null", "true"),
+        ("a.equals(b)", "true"),
+        ("a == new String(\"equal\")", "false"),
+        ("\"equal\" == \"equal\"", "true"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const FIELDS_JAVA: &str = r#"package demo;
 
 public class Fields {
@@ -1275,6 +1353,68 @@ public class Plugin {
     }
 }
 "#;
+
+const CONDITIONAL_PROMOTION_JAVA: &str = r#"package demo;
+public class ConditionalPromotion {
+    static int calls;
+    static double unchosen() { calls++; return 4.0; }
+    public static void main(String[] args) {
+        int i=3; long l=2L; double d=2.0; boolean yes=true; float f=2.0f;
+        System.out.println("stop");
+        System.out.println((yes ? i : d) / 2);
+        System.out.println((yes ? 1 : l) << 32);
+        System.out.println((yes ? i : (double)unchosen()) / 2);
+        System.out.println(calls);
+    }
+}
+"#;
+
+#[test]
+fn evaluate_conditional_uses_known_primitive_types_without_evaluating_other_branch() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("conditional-primitive-promotion");
+    let source = dir.join("src/demo/ConditionalPromotion.java");
+    write(&source, CONDITIONAL_PROMOTION_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = CONDITIONAL_PROMOTION_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.ConditionalPromotion", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (expression, expected) in [
+        ("(yes ? i : d) / 2", "1.5"),
+        ("(yes ? 1 : l) << 32", "4294967296"),
+        ("(yes ? -1 : d) / 2", "-0.5"),
+        ("(yes ? i : (double)unchosen()) / 2", "1.5"),
+        ("calls", "0"),
+        ("(yes ? i : f) / 2", "1.5"),
+        ("(false ? i : d) / 2", "1.0"),
+        ("(yes ? i : (d)) / 2", "1.5"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
 
 /// 同名的类由两个 ClassLoader 各载入一份：静态字段要读当前对象自己那份，不是 JVM 里同名的第一个。
 #[test]
@@ -2386,6 +2526,95 @@ fn messages_follow_chinese_locale() {
     assert_eq!(unsupported, "不支持的请求 `bogusRequest`");
 }
 
+const NARROWING_ASSIGNMENT_JAVA: &str = r#"package demo;
+public class NarrowingAssignment {
+    public static void main(String[] args) {
+        byte b = 0;
+        short s = 0;
+        char c = 'a';
+        int variable = 1;
+        System.out.println("stop");
+        System.out.println(b + ":" + s + ":" + c + ":" + variable);
+    }
+}
+"#;
+
+#[test]
+fn set_variable_allows_in_range_integral_constant_expressions() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("set-variable-constant-narrowing");
+    let source = dir.join("src/demo/NarrowingAssignment.java");
+    write(&source, NARROWING_ASSIGNMENT_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = NARROWING_ASSIGNMENT_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.NarrowingAssignment", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reference = &scopes["scopes"][0]["variablesReference"];
+    for (name, expression, expected) in [
+        ("b", "1 + 2", "3"),
+        ("s", "1000 + 2", "1002"),
+        ("c", "65 + 1", "66"),
+    ] {
+        let response = client.response(
+            "setVariable",
+            json!({
+                "variablesReference": reference, "name": name, "value": expression,
+            }),
+        );
+        assert_eq!(
+            response["success"],
+            json!(true),
+            "{name} = {expression}: {response}"
+        );
+        assert_eq!(client.evaluate(frame, &format!("(int) {name}")), expected);
+    }
+    for (name, expression) in [
+        ("b", "128 + 0"),
+        ("b", "variable + 1"),
+        ("s", "1L + 2L"),
+        ("c", "-1 + 0"),
+    ] {
+        let response = client.response(
+            "setVariable",
+            json!({
+                "variablesReference": reference, "name": name, "value": expression,
+            }),
+        );
+        assert_eq!(
+            response["success"],
+            json!(false),
+            "{name} = {expression}: {response}"
+        );
+    }
+    assert_eq!(client.evaluate(frame, "(int) b"), "3");
+    assert_eq!(client.evaluate(frame, "(int) s"), "1002");
+    assert_eq!(client.evaluate(frame, "(int) c"), "66");
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const COMPLETE_JAVA: &str = r#"package demo;
 
 import java.util.ArrayList;
@@ -3082,6 +3311,100 @@ fn stepping_on_virtual_threads_stays_readable() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const NUMERIC_ASSIGNMENT_JAVA: &str = r#"package demo;
+public class NumericAssignments {
+    public static void main(String[] args) {
+        int i = 0; long l = 0L; byte b = 0; short s = 0;
+        float f = 0.0f; double d = 0.0;
+        System.out.println("stop");
+        System.out.println(i + ":" + l + ":" + b + ":" + s + ":" + f + ":" + d);
+    }
+}
+"#;
+
+#[test]
+fn set_variable_respects_explicit_numeric_literal_types_and_radix() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("numeric-assignment-literal-types");
+    let source = dir.join("src/demo/NumericAssignments.java");
+    write(&source, NUMERIC_ASSIGNMENT_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = NUMERIC_ASSIGNMENT_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.NumericAssignments", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reference = &scopes["scopes"][0]["variablesReference"];
+    let mut mismatches = Vec::new();
+    for (name, input, check, expected) in [
+        ("d", "16777217f", "(long) d", "16777216"),
+        ("l", "012L", "l", "10"),
+        ("i", "010", "i", "8"),
+        ("b", "017", "(int) b", "15"),
+        ("s", "-020", "(int) s", "-16"),
+        ("f", "16777217L", "(long) f", "16777216"),
+        ("d", "1.25D", "d == 1.25", "true"),
+        ("f", "1.5", "f == 1.5f", "true"),
+        ("l", "-42L", "l", "-42"),
+        ("i", "42", "i", "42"),
+    ] {
+        let response = client.response(
+            "setVariable",
+            json!({"variablesReference": reference, "name": name, "value": input}),
+        );
+        let accepted = response["success"] == json!(true);
+        let value = client.evaluate(frame, check);
+        if !accepted || value != expected {
+            mismatches.push(format!(
+                "{name} = {input}: accepted={accepted}, value={value}, expected={expected}"
+            ));
+        }
+    }
+    for (name, input) in [
+        ("i", "1L"),
+        ("i", "1f"),
+        ("b", "1L"),
+        ("f", "1d"),
+        ("l", "1f"),
+        ("l", "1LL"),
+        ("d", "1ff"),
+        ("i", "08"),
+    ] {
+        let before = client.evaluate(frame, name);
+        let response = client.response(
+            "setVariable",
+            json!({"variablesReference": reference, "name": name, "value": input}),
+        );
+        let after = client.evaluate(frame, name);
+        if response["success"] != json!(false) || before != after {
+            mismatches.push(format!("{name} = {input}: expected rejection and unchanged value, response={response}, {before} -> {after}"));
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 const BRIDGE_MAIN_JAVA: &str = r#"package demo;
 
 public class BridgeMain {
@@ -3187,6 +3510,57 @@ fn skip_synthetics_controls_stepping_into_bridge_methods() {
         ("demo.BridgeMain.main", 20)
     );
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const DECIMAL_FLOAT_JAVA: &str = r#"package demo;
+public class DecimalFloat {
+    public static void main(String[] args) {
+        System.out.println("stop");
+    }
+}
+"#;
+
+#[test]
+fn evaluate_decimal_float_literal_rounding_matches_java() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("decimal-float-literal-rounding");
+    let source = dir.join("src/demo/DecimalFloat.java");
+    write(&source, DECIMAL_FLOAT_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = DECIMAL_FLOAT_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.DecimalFloat", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (literal, expected) in [
+        ("0.0000000000000000000000000000007888609522407858383032497650065453138415190207967948966059580347397565718296432058257444171768827119559271132676059323785011656582355499267578125f", "226492417"),
+        ("0.00000095367448693650658242401936552085714637222682468591095084065045739407651126384735107421875f", "897581057"),
+        ("1.000000059604644775390651469779601696885595885078146238811314105987548828125f", "1065353217"),
+        ("1.000000178813934326171848530220398303114404114921853761188685894012451171875f", "1065353217"),
+        ("1267650675786093127411060178944.0f", "1904214017"),
+        ("0.0f", "0"),
+    ] {
+        let expression = format!("Float.floatToRawIntBits({literal})");
+        assert_eq!(client.evaluate(frame, &expression), expected, "{literal}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3434,6 +3808,55 @@ fn forward_events(
     }
     // JVM 那边的连接断了：让适配器也读到 EOF，否则它不知道目标已经退出
     let _ = adapter.shutdown(std::net::Shutdown::Both);
+}
+
+const FLOAT_STRING_JAVA: &str = r#"package demo;
+public class FloatString {
+    public static void main(String[] args) {
+        System.out.println("stop");
+    }
+}
+"#;
+
+#[test]
+fn evaluate_scientific_float_string_concatenation_matches_java() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("scientific-float-strings");
+    let source = dir.join("src/demo/FloatString.java");
+    write(&source, FLOAT_STRING_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = FLOAT_STRING_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.FloatString", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (expression, expected) in [
+        (r#""" + 1.4e-45f"#, r#""1.4E-45""#),
+        (r#""" + 4.9e-324"#, r#""4.9E-324""#),
+        (r#""" + -1.4e-45f"#, r#""-1.4E-45""#),
+        (r#""" + 1e7f"#, r#""1.0E7""#),
+        (r#""" + 1.5f"#, r#""1.5""#),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 const EXCEPTION_FILTER_JAVA: &str = r#"package demo;
@@ -3776,6 +4199,89 @@ fn replaced_exception_event_does_not_stop_at_a_later_exception() {
     client.wait_event("terminated");
     child.kill().ok();
     child.wait().ok();
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const UTF16_LITERAL_JAVA: &str = r#"package demo;
+public class LiteralUnits {
+    public static void main(String[] args) {
+        String text = "old";
+        System.out.println("stop");
+        System.out.println(text.length());
+    }
+}
+"#;
+
+#[test]
+fn evaluate_and_set_java_utf16_literals() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("java-utf16-literals");
+    let source = dir.join("src/demo/LiteralUnits.java");
+    write(&source, UTF16_LITERAL_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = UTF16_LITERAL_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.LiteralUnits", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reference = &scopes["scopes"][0]["variablesReference"];
+    let set = client.response(
+        "setVariable",
+        json!({
+            "variablesReference": reference, "name": "text", "value": r#""\uD83D\uDE00""#,
+        }),
+    );
+    assert_eq!(set["success"], json!(true), "{set}");
+    assert_eq!(client.evaluate(frame, "text.length()"), "2");
+    assert_eq!(client.evaluate(frame, "text.codePointAt(0)"), "128512");
+    for (expression, expected) in [
+        (r"(int) '\uD800'", "55296"),
+        (r"(int) '\uDC00'", "56320"),
+        (r#""\uD83D\uDE00".length()"#, "2"),
+        (r#""\uD83D\uDE00".codePointAt(0)"#, "128512"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    // The assignment shortcut must decode ordinary escapes the same way.
+    for (input, expected) in [
+        (r#""\141\n\u0041""#, [97, 10, 65]),
+        (r#""\b\f\s""#, [8, 12, 32]),
+        (r#""abc""#, [97, 98, 99]),
+    ] {
+        let set = client.response(
+            "setVariable",
+            json!({"variablesReference": reference, "name": "text", "value": input}),
+        );
+        assert_eq!(set["success"], json!(true), "{set}");
+        assert_eq!(client.evaluate(frame, "text.length()"), "3");
+        for (index, unit) in expected.into_iter().enumerate() {
+            assert_eq!(
+                client.evaluate(frame, &format!("(int) text.charAt({index})")),
+                unit.to_string()
+            );
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4521,7 +5027,7 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 单个表达式、悬停、条件断点、日志断点和修改变量都不当作片段。
+/// 单个表达式、悬停、条件断点和修改变量都不当作片段；日志断点的 `{表达式}` 例外，赋值也允许。
 #[test]
 fn only_evaluate_requests_run_fragments() {
     let jdk = require_jdk!();
@@ -4600,4 +5106,178 @@ fn only_evaluate_requests_run_fragments() {
     client.wait_output("Failed to evaluate the breakpoint condition");
     let thread = client.wait_stopped("breakpoint");
     finish_fragments(client, &dir, thread);
+}
+
+/// 多个日志断点的改值表达式（IDEA 的 Evaluate and log）每个都要生效（openidea#14108）。
+#[test]
+fn logpoint_assignments_all_apply() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logpoint-assign");
+    let source = dir.join("src/demo/Main.java");
+    write(&source, FRAGMENT_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Main",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": line_of(FRAGMENT_JAVA, "// breakpoint"), "logMessage": "{field = 9} first={field}"},
+            {"line": line_of(FRAGMENT_JAVA, "next line"), "logMessage": "{count = 5} second={count}"},
+            {"line": line_of(FRAGMENT_JAVA, "last line"), "logMessage": "{slot[0][0] = 7} third={slot[0][0]}"},
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    // 日志断点不停：程序跑完，三个改值表达式各输出一次
+    client.wait_output("9 first=9");
+    client.wait_output("5 second=5");
+    client.wait_output("7 third=7");
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 日志断点里的赋值：目标只求值一次、先于右边求值，装箱和常量收窄与 Java 一样，
+/// 同名字段写的是代码里看得见的那个，final 字段不能写。
+#[test]
+fn logpoint_assignments_follow_java_rules() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logpoint-assign-rules");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+
+public class Main {
+    static int calls = 0;
+    static int[] row = {1, 2, 3};
+    static byte small = 1;
+    static final Object FIXED = new Object();
+    int own = 1;
+
+    static int next() { return calls++; }
+
+    void show() {
+        System.out.println("own is " + own); // field
+    }
+
+    public static void main(String[] args) {
+        Integer boxed = 1;
+        Object any = "text";
+        long wide = 1;
+        System.out.println("start"); // locals
+        System.out.println(boxed + " " + any + " " + wide + " " + small); // elements
+        System.out.println(row[0] + " " + row[1] + " " + row[2] + " calls " + calls);
+        Sub sub = new Sub();
+        sub.show();
+        System.out.println("sub is " + sub.own);
+    }
+}
+
+class Sub extends Main {
+    int own = 2;
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.Main", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": line_of(text, "// locals"), "logMessage":
+                "{boxed = 500} {any = 600} {(wide = 7)} {small = 5} {small = wide} {FIXED = null} {wide += 1}"},
+            {"line": line_of(text, "// elements"), "logMessage": "{row[next()] = next() + 10} {row[9] = 1}"},
+            {"line": line_of(text, "// field"), "logMessage": "{own = 9}"},
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    // Windows 上 println 输出的是 \r\n
+    let output = client.output.replace("\r\n", "\n");
+    for expected in [
+        "500 600 7 5\n",
+        "11 2 3 calls 2\n",
+        "own is 9\n",
+        "sub is 2\n",
+        "Cannot assign a value to the final field `FIXED`",
+        "Assignment is not supported",
+        "ArrayIndexOutOfBoundsException",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const FLOAT_PROMOTION_JAVA: &str = r#"package demo;
+public class FloatPromotion {
+    public static void main(String[] args) {
+        long midpoint = (1L << 54) + (1L << 30);
+        long hi = midpoint + 1;
+        long low = midpoint - 1;
+        System.out.println("stop");
+        System.out.println(hi + 0f);
+        System.out.println(low + 0f);
+    }
+}
+"#;
+
+#[test]
+fn evaluate_long_float_promotion_without_double_rounding() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("long-float-promotion");
+    let source = dir.join("src/demo/FloatPromotion.java");
+    write(&source, FLOAT_PROMOTION_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = FLOAT_PROMOTION_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.FloatPromotion", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (expression, expected) in [
+        ("Float.floatToRawIntBits(hi + 0f)", "1518338049"),
+        ("Float.floatToRawIntBits(low + 0f)", "1518338048"),
+        ("Float.floatToRawIntBits(-hi + 0f)", "-629145599"),
+        ("Float.floatToRawIntBits(-low + 0f)", "-629145600"),
+        ("hi == (float) hi", "true"),
+        ("hi < (float) hi", "false"),
+        ("hi > (float) low", "true"),
+        ("Float.floatToRawIntBits(hi - (float) hi)", "0"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
 }

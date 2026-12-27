@@ -120,6 +120,8 @@ pub struct ClassPath {
     subtypes: FxHashMap<SmolStr, Vec<u32>>,
     /// 各容器里的模块声明（同名的取靠前的），第一次用到时才读
     modules: OnceLock<(Vec<ModuleDescriptor>, Vec<u32>)>,
+    /// 规整过的容器路径 → 下标（几个容器路径相同时取靠前的），第一次用到时才建
+    paths: OnceLock<FxHashMap<std::path::PathBuf, u32>>,
     /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序），以及那一份能不能导入
     shadowed: FxHashMap<SmolStr, Vec<(u32, bool)>>,
     /// JDK 的类所在的包
@@ -184,6 +186,7 @@ impl ClassPath {
         let mut res = self.clone();
         res.containers.push(container);
         res.modules = OnceLock::new();
+        res.paths = OnceLock::new();
         res.add_summaries(res.containers.len() as u32 - 1, summaries);
         res.sort_names();
         res
@@ -433,11 +436,16 @@ impl ClassPath {
     /// 磁盘路径为 `path` 的容器下标。路径按字面规整（去掉 `.` / `..`）后比较：
     /// `java-analyzer.toml` 里的 `../lib/x.jar` 和客户端拿到的绝对路径指的是同一个 jar。
     pub fn container_index(&self, path: &std::path::Path) -> Option<u32> {
-        let path = lexically_normal(path);
-        self.containers
-            .iter()
-            .position(|c| lexically_normal(c.path()) == path)
-            .map(|i| i as u32)
+        let paths = self.paths.get_or_init(|| {
+            let mut paths = FxHashMap::default();
+            for (i, container) in self.containers.iter().enumerate() {
+                paths
+                    .entry(lexically_normal(container.path()))
+                    .or_insert(i as u32);
+            }
+            paths
+        });
+        paths.get(&lexically_normal(path)).copied()
     }
 
     /// 第 `idx` 个容器是不是 JDK 自带的类。
@@ -445,6 +453,20 @@ impl ClassPath {
         self.containers
             .get(idx as usize)
             .is_some_and(|c| c.is_jdk())
+    }
+
+    /// The class is only in [repackaged jars](JarContainer::repackaged). The first container
+    /// tells: the JDK goes first in the index, and libraries have smaller numbers
+    pub fn is_only_repackaged(&self, binary_name: &str) -> bool {
+        self.classes
+            .get(binary_name)
+            .is_some_and(|entry| self.is_repackaged_container(entry.container))
+    }
+
+    pub fn is_repackaged_container(&self, idx: u32) -> bool {
+        self.containers
+            .get(idx as usize)
+            .is_some_and(|c| c.is_repackaged())
     }
 
     /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后。
@@ -916,5 +938,78 @@ mod tests {
         assert!(mk("a/B$1Local").is_anonymous_or_local());
         assert!(!mk("a/B$Inner").is_anonymous_or_local());
         assert!(!mk("a/B").is_anonymous_or_local());
+    }
+
+    /// 数一数 `path()` 被读了几次的空容器。
+    struct PathContainer(std::path::PathBuf, std::sync::atomic::AtomicUsize);
+
+    impl ClassContainer for PathContainer {
+        fn display_name(&self) -> String {
+            String::new()
+        }
+        fn path(&self) -> &std::path::Path {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            &self.0
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    fn path_container(path: &str) -> Arc<PathContainer> {
+        Arc::new(PathContainer(path.into(), Default::default()))
+    }
+
+    /// 不经过 [`ClassPath::build`]：它会按路径写磁盘上的索引缓存。
+    fn path_class_path(containers: Vec<Arc<dyn ClassContainer>>) -> ClassPath {
+        ClassPath {
+            containers,
+            ..ClassPath::default()
+        }
+    }
+
+    #[test]
+    fn container_index_normalizes_paths_and_prefers_the_first() {
+        use std::path::Path;
+        let class_path = path_class_path(vec![
+            path_container("/w/lib/a.jar"),
+            path_container("/w/app/../lib/./b.jar"),
+            path_container("/w/lib/b.jar"),
+            // 多个平台时没用到的库占位，路径是空的
+            path_container(""),
+            path_container(""),
+        ]);
+        let index = |path: &str| class_path.container_index(Path::new(path));
+        assert_eq!(index("/w/lib/a.jar"), Some(0));
+        assert_eq!(index("/w/x/.././lib/a.jar"), Some(0));
+        assert_eq!(index("/w/lib/b.jar"), Some(1));
+        assert_eq!(index("/w/app/../lib/./b.jar"), Some(1));
+        assert_eq!(index("/w/lib/c.jar"), None);
+        assert_eq!(index(""), Some(3));
+
+        // 查过之后再加的容器也要找得到，原来那份不受影响
+        let extended = class_path
+            .with_container(path_container("/w/lib/a.jar"))
+            .with_container(path_container("/w/lib/c.jar"));
+        assert_eq!(extended.container_index(Path::new("/w/lib/a.jar")), Some(0));
+        assert_eq!(extended.container_index(Path::new("/w/lib/c.jar")), Some(6));
+        assert_eq!(index("/w/lib/c.jar"), None);
+    }
+
+    /// 切换分支时每个变动的文件都要查一次，不能每次都把所有容器比一遍。
+    #[test]
+    fn container_index_does_not_scan_the_containers_every_time() {
+        let container = path_container("/w/lib/a.jar");
+        let class_path = path_class_path(vec![container.clone()]);
+        let reads = || container.1.load(std::sync::atomic::Ordering::Relaxed);
+        class_path.container_index("/w/src/A.java".as_ref());
+        let after_first = reads();
+        for _ in 0..10 {
+            class_path.container_index("/w/src/B.java".as_ref());
+        }
+        assert_eq!(reads(), after_first);
     }
 }

@@ -179,6 +179,10 @@ pub struct ModuleData {
     /// 构建时用的 jar，在 `dependencies` 里换成了工作区里同坐标、不同版本的模块。
     /// 类型按那个模块的源码解析；这里只用来避免把它没有、jar 里有的类报成不存在
     pub replaced_jars: Vec<Dependency>,
+    /// The jars of the build class path that `dependencies` holds as the module whose build directory
+    /// they are in, or not at all. Only for the classes in them that no module compiles, such as a
+    /// relocated library, and only where nothing else has the name. An entry may repeat
+    pub repackaged_jars: Vec<(PathBuf, Scope)>,
     /// 编译输出目录（`kind` 为 `Main` 或 `Test`），例如 Maven 的 `target/classes`、
     /// Gradle 的 `build/classes/java/main`。调试器拼运行时类路径时用；目录不一定已经存在
     pub output_dirs: Vec<SourceRoot>,
@@ -290,6 +294,21 @@ impl ProjectGraph {
                     })
             }),
         )
+    }
+
+    /// 给很多文件找源码根时用，结果同 [`Self::source_root_of`]。
+    pub fn source_root_index(&self) -> vfs::SourceRootIndex<(ModuleId, SourceRootKind)> {
+        vfs::SourceRootIndex::new(self.modules.iter().enumerate().flat_map(|(index, module)| {
+            module
+                .source_root_candidates()
+                .map(move |(path, internal, root)| {
+                    (
+                        path.to_path_buf(),
+                        internal,
+                        (ModuleId(index as u32), root.kind),
+                    )
+                })
+        }))
     }
 
     pub fn all_source_roots(&self) -> Vec<PathBuf> {

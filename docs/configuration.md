@@ -11,6 +11,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 |---|---|---|
 | `jdkHome` | Auto-detected | JDK installation directory. See [JDK selection](#jdk-selection). |
 | `encoding` | Unset | Encoding for reading sources of modules whose build declares none (for example `"GBK"`; Java aliases such as `MS936` and `Cp1252` are accepted, spelled as in the build file). Modules with a declared encoding still use it. Explicit UTF-16 (including LE/BE) takes precedence over UTF-8 detection; for other encodings, valid UTF-8 files are still read as UTF-8. For legacy projects stored in an encoding such as GBK; the equivalent of IntelliJ's project encoding. |
+| `excludedFolders` | `[]` | Folders in which the importer does not look for projects, such as copies or Git worktrees of the project kept inside the workspace. Absolute, or relative to each workspace folder; no patterns. What an imported build itself refers to is still used: listed modules, included builds, parent POMs, jars and generated sources. Where the sources are the module's folder itself, as in a workspace without a build file, these folders are not part of them. A folder that contains the opened workspace folder has no effect on it. Other files in these folders are kept apart from the project: when opened, they see only themselves, the JDK and the project's libraries, get syntax errors only, and cannot be refactored. |
 | `maven.useCli` | `true` | Allow Maven to fetch missing artifacts and POMs during import. The importer prefers the wrapper, tries exact coordinates first, and falls back to exporting the reactor's class paths if needed. Modules in the reactor do not require a separate `mvn install`. Failed fetches are remembered for the life of the server. |
 | `maven.home` | Unset | Maven installation directory. Its `bin/mvn` is run, also in projects with a Maven wrapper, and its `conf/settings.xml` is read as the installation's settings file. Unset, or without a `bin/mvn` in it, the wrapper or `mvn` on `PATH` is used. |
 | `maven.localRepository` | Auto-detected | Local Maven repository directory. The lookup order is described below. |
@@ -36,7 +37,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | `diagnostics.inspections` | `true` | Enable flow analysis and inspections such as unreachable code, unhandled checked exceptions, string equality with `==` and self-assignment. |
 | `format` | Unset | Object containing [code style](#code-style-with-editorconfig) keys and string, number or boolean values, for example `{ "indent_size": 2, "ij_java_brace_style": "next_line" }`. Import layout comes from `.editorconfig`. |
 
-Changes to `jdkHome`, `encoding`, `maven.*` or `gradle.*` trigger a project reimport.
+Changes to `jdkHome`, `encoding`, `excludedFolders`, `maven.*` or `gradle.*` trigger a project reimport.
 
 Maven local repository lookup starts with the explicit `maven.localRepository` option, then checks
 `-Dmaven.repo.local` in `MAVEN_OPTS`, `<localRepository>` in the user settings file, and
@@ -167,11 +168,15 @@ set `preview = true`.
   there or in `maven.profiles` are activated (or deactivated with `!id`) in the project's POMs and their parents.
   The static importer uses the local repository
   and calls Maven when needed if `maven.useCli` allows it. Every Maven invocation logs its
-  reason, command line and elapsed time. `JA_LOG=project_model=info` also shows module counts,
-  the local repository, static import time and missing artifact counts.
+  reason, command line and elapsed time. When Maven fails, the import warning quotes the first
+  error it reported, up to anything that could contain a credential, such as a repository URL.
+  Run the logged command to see the whole output. `JA_LOG=project_model=info` also shows module
+  counts, the local repository, static import time and missing artifact counts.
 - **Gradle** runs `./gradlew` or `gradle` with an init script. The `javaAnalyzerModel` task
   exports source directories, compile class paths, project group and name for each subproject.
   It resolves dependencies without compiling. Both Groovy and Kotlin DSL builds work.
+  Classes that no project compiles, such as a relocated library, are also found in the jars that
+  the build puts in its build directories, once those jars are built.
   Unresolved dependencies are recorded for workspace linking, while resolved dependencies
   remain on the class path. When something is unresolved, the importer retries offline and
   merges artifacts still present in the Gradle cache, so an unreachable repository does not

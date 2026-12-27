@@ -1,13 +1,14 @@
 //! 从磁盘批量加载源码文件。
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use encoding_rs::Encoding;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 pub struct LoadedFile {
     pub path: PathBuf,
@@ -26,12 +27,55 @@ pub fn select_source_root<'a, T>(
         .map(|(_, _, value)| value)
 }
 
+/// 按目录索引的源码根：给很多文件找源码根时，每个文件只查它的各级上级目录，不用和全部根比较。
+/// 选出来的和 [`select_source_root`] 一样，只有空路径的根不匹配绝对路径。
+#[derive(Debug, Default, Clone)]
+pub struct SourceRootIndex<T> {
+    roots: FxHashMap<PathBuf, (bool, T)>,
+}
+
+impl<T> SourceRootIndex<T> {
+    /// 候选同 [`select_source_root`]。
+    pub fn new(roots: impl IntoIterator<Item = (PathBuf, bool, T)>) -> Self {
+        let mut index = FxHashMap::default();
+        for (root, internal, value) in roots {
+            match index.entry(root) {
+                Entry::Vacant(entry) => {
+                    entry.insert((internal, value));
+                }
+                Entry::Occupied(mut entry) if internal && !entry.get().0 => {
+                    entry.insert((internal, value));
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        SourceRootIndex { roots: index }
+    }
+
+    pub fn get(&self, path: &Path) -> Option<&T> {
+        self.find(path).map(|(_, value)| value)
+    }
+
+    /// 选中的源码根和它的数据。根取自 `path` 的前几段。
+    pub fn find<'p>(&self, path: &'p Path) -> Option<(&'p Path, &T)> {
+        let mut external = None;
+        for dir in path.ancestors() {
+            match self.roots.get(dir) {
+                Some((true, value)) => return Some((dir, value)),
+                Some((false, value)) => external = external.or(Some((dir, value))),
+                None => {}
+            }
+        }
+        external
+    }
+}
+
 /// 各源码根的源文件编码（来自构建文件里的 `project.build.sourceEncoding` 等）。
 /// 编码取自文件的主源码根；没有声明编码的根按 UTF-8 读，
 /// 除非调用方给了 `fallback`：那时没有声明的根按 fallback 读（已声明的仍优先）。
 #[derive(Debug, Default, Clone)]
 pub struct SourceEncodings {
-    roots: Vec<(PathBuf, bool, Option<&'static Encoding>)>,
+    roots: SourceRootIndex<Option<&'static Encoding>>,
     fallback: Option<&'static Encoding>,
 }
 
@@ -39,24 +83,21 @@ impl SourceEncodings {
     /// `roots`：源码根、它是否位于声明模块内、模块声明的编码名（没有声明时为 `None`）。
     /// 认不出的编码名当作没有声明。
     pub fn new<'a>(roots: impl IntoIterator<Item = (PathBuf, bool, Option<&'a str>)>) -> Self {
-        let roots = roots
-            .into_iter()
-            .map(|(root, internal, label)| {
-                let encoding = label.and_then(|label| {
-                    let encoding = encoding_for_label(label);
-                    if encoding.is_none() {
-                        tracing::warn!(
-                            "不认识的源文件编码 {label}，{} 下按 UTF-8 读",
-                            root.display()
-                        );
-                    }
-                    encoding
-                });
-                (root, internal, encoding)
-            })
-            .collect();
+        let roots = roots.into_iter().map(|(root, internal, label)| {
+            let encoding = label.and_then(|label| {
+                let encoding = encoding_for_label(label);
+                if encoding.is_none() {
+                    tracing::warn!(
+                        "不认识的源文件编码 {label}，{} 下按 UTF-8 读",
+                        root.display()
+                    );
+                }
+                encoding
+            });
+            (root, internal, encoding)
+        });
         SourceEncodings {
-            roots,
+            roots: SourceRootIndex::new(roots),
             fallback: None,
         }
     }
@@ -72,13 +113,7 @@ impl SourceEncodings {
     /// 路径所在源码根声明的编码；没有声明时按 fallback（没有 fallback 时为 `None`，
     /// 调用方按 UTF-8 读）。不在任何源码根下时也为 `None`。
     pub fn for_path(&self, path: &Path) -> Option<&'static Encoding> {
-        select_source_root(
-            path,
-            self.roots
-                .iter()
-                .map(|(root, internal, encoding)| (root.as_path(), *internal, *encoding)),
-        )?
-        .or(self.fallback)
+        self.roots.get(path)?.or(self.fallback)
     }
 }
 
@@ -599,6 +634,43 @@ fn upward_paths(module_roots: &[PathBuf], name: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_root_index_selects_like_the_scan() {
+        let roots = [
+            ("/w/a/src", false),
+            ("/w/a", true),
+            ("/w/a/src/gen", false),
+            ("/w/a/src/gen", true),
+            ("/w/a/src/gen", true),
+            ("/w/b/src", false),
+            ("/w/b/src", false),
+            ("/w/b/src/deep/", false),
+            ("/", false),
+        ];
+        let candidates = || {
+            let numbered = roots.iter().enumerate();
+            numbered.map(|(i, (root, internal))| (Path::new(root), *internal, i))
+        };
+        let index =
+            SourceRootIndex::new(candidates().map(|(root, inner, i)| (root.into(), inner, i)));
+        for path in [
+            "/w/a/src/A.java",
+            "/w/a/src/gen/p/A.java",
+            "/w/a/src/generated/A.java",
+            "/w/b/src/deep/A.java",
+            "/w/b/src/./deep/A.java",
+            "/w/b/src",
+            "/other/A.java",
+            "relative/A.java",
+        ] {
+            let path = Path::new(path);
+            let expected = select_source_root(path, candidates());
+            assert_eq!(index.get(path).copied(), expected, "{path:?}");
+            let root = expected.map(|i| Path::new(roots[i].0));
+            assert_eq!(index.find(path).map(|(root, _)| root), root, "{path:?}");
+        }
+    }
 
     #[test]
     fn lombok_configs_are_found_where_lombok_looks() {

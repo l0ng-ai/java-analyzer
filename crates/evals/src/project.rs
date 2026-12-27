@@ -61,11 +61,12 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
         class_paths: Some(Arc::new(class_path)),
         ..Change::default()
     };
+    let source_roots = graph.source_root_index();
     for (idx, file) in files.iter().enumerate() {
-        let kind = match graph.source_root_of(&file.path) {
-            Some((module, source_root)) => FileKind::Workspace {
+        let kind = match source_roots.get(&file.path) {
+            Some(&(module, root)) => FileKind::Workspace {
                 module: Some(module),
-                root: source_root.kind,
+                root,
             },
             None => FileKind::Workspace {
                 module: None,

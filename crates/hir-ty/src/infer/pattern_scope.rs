@@ -12,6 +12,8 @@
 //! 这里纯按语法算出每个模式变量有效的文本范围。拿不准的地方（语句能不能正常结束说不清）
 //! 一律按"有效"处理：宁可漏报，不可误报。
 
+use std::cell::RefCell;
+
 use rustc_hash::FxHashMap;
 use syntax::{
     ast::{self, AstNode},
@@ -24,14 +26,6 @@ pub(super) type PatternScopes = FxHashMap<TextRange, Vec<TextRange>>;
 pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
     let mut scopes = PatternScopes::default();
     for instanceof in body.descendants().filter_map(ast::InstanceofExpr::cast) {
-        // `case ... when o instanceof String s ->` 的守卫不在这里建模
-        if instanceof
-            .syntax()
-            .ancestors()
-            .any(|n| n.kind() == SyntaxKind::GUARD)
-        {
-            continue;
-        }
         if let Some(pattern) = instanceof.pattern() {
             for name in pattern_names(&pattern) {
                 scopes.entry(name).or_default();
@@ -54,6 +48,7 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
     if scopes.is_empty() {
         return scopes;
     }
+    let completion = Completion::default();
     let mut add = |names: Vec<TextRange>, region: TextRange| {
         for name in names {
             if let Some(regions) = scopes.get_mut(&name) {
@@ -63,6 +58,15 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
     };
     for node in body.descendants() {
         match node.kind() {
+            // `case T x when x.o instanceof String s ->`
+            SyntaxKind::SWITCH_CASE => {
+                let guard = ast::SwitchCase::cast(node.clone())
+                    .and_then(|case| case.label()?.guard()?.expr());
+                if let Some(guard) = guard {
+                    let after = TextRange::new(range_of(&guard).end(), node.text_range().end());
+                    add(introduced(&guard, true), after);
+                }
+            }
             SyntaxKind::BINARY_EXPR => {
                 let Some(bin) = ast::BinaryExpr::cast(node) else {
                     continue;
@@ -105,7 +109,7 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
                 if let Some(otherwise) = &otherwise {
                     add(introduced(&cond, false), range_of(otherwise));
                 }
-                let then_completes = then.as_ref().map_or(Some(true), can_complete_normally);
+                let then_completes = then.as_ref().map_or(Some(true), |t| completion.of(t));
                 let after = rest_after(&node);
                 match &otherwise {
                     None => {
@@ -114,7 +118,7 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
                         }
                     }
                     Some(otherwise) => {
-                        let else_completes = can_complete_normally(otherwise);
+                        let else_completes = completion.of(otherwise);
                         if then_completes != Some(false) && else_completes != Some(true) {
                             add(introduced(&cond, true), after);
                         }
@@ -134,7 +138,7 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
                 if let Some(body) = stmt.body() {
                     add(introduced(&cond, true), range_of(&body));
                 }
-                if !has_break_to(&node) {
+                if !completion.jumps_out(&node, SyntaxKind::BREAK_STMT, false) {
                     add(introduced(&cond, false), rest_after(&node));
                 }
             }
@@ -145,7 +149,7 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
                 let Some(cond) = stmt.condition() else {
                     continue;
                 };
-                if !has_break_to(&node) {
+                if !completion.jumps_out(&node, SyntaxKind::BREAK_STMT, false) {
                     add(introduced(&cond, false), rest_after(&node));
                 }
             }
@@ -162,7 +166,7 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
                 if let Some(body) = stmt.body() {
                     add(introduced(&cond, true), range_of(&body));
                 }
-                if !has_break_to(&node) {
+                if !completion.jumps_out(&node, SyntaxKind::BREAK_STMT, false) {
                     add(introduced(&cond, false), rest_after(&node));
                 }
             }
@@ -232,78 +236,317 @@ fn introduced(expr: &ast::Expr, when_true: bool) -> Vec<TextRange> {
 /// 语句之后、同一个块（或 `switch` 分支）结束之前的范围。
 fn rest_after(stmt: &SyntaxNode) -> TextRange {
     let end = stmt.text_range().end();
+    // `if (a) if (!(o instanceof T t)) return;`: only a statement of the block itself introduces
     let container = stmt
         .ancestors()
         .skip(1)
-        .find(|n| matches!(n.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE));
+        .find(|n| n.kind() != SyntaxKind::LABELED_STMT)
+        .filter(|n| matches!(n.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE));
     match container {
         Some(container) => TextRange::new(end, container.text_range().end()),
         None => TextRange::empty(end),
     }
 }
 
-/// 语句能否正常结束（JLS §14.22）：`Some(false)` 表示一定不能（`return`、`throw` …），
-/// `None` 表示这里判断不了。lambda 体的值兼容性也用它。
-pub(super) fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
-    match stmt {
-        ast::Stmt::ReturnStmt(_)
-        | ast::Stmt::ThrowStmt(_)
-        | ast::Stmt::BreakStmt(_)
-        | ast::Stmt::ContinueStmt(_)
-        | ast::Stmt::YieldStmt(_) => Some(false),
-        ast::Stmt::Block(block) => {
-            let mut res = Some(true);
-            for stmt in block.statements() {
-                match can_complete_normally(&stmt) {
-                    Some(false) => return Some(false),
-                    None => res = None,
-                    Some(true) => {}
-                }
-            }
-            res
+/// Which statements can complete normally (JLS 14.22), each decided once: whether a loop can depends on
+/// the `finally` blocks in it, and those contain loops again.
+#[derive(Default)]
+pub(super) struct Completion(RefCell<FxHashMap<SyntaxNode, Option<bool>>>);
+
+impl Completion {
+    /// 语句能否正常结束：`Some(false)` 表示一定不能（`return`、`throw` …），`None` 表示这里判断
+    /// 不了。lambda 体的值兼容性也用它。
+    pub(super) fn of(&self, stmt: &ast::Stmt) -> Option<bool> {
+        if let Some(known) = self.0.borrow().get(stmt.syntax()) {
+            return *known;
         }
-        ast::Stmt::IfStmt(it) => match it.else_branch() {
-            None => Some(true),
-            Some(otherwise) => {
-                let then = it
-                    .then_branch()
-                    .map_or(Some(true), |t| can_complete_normally(&t));
-                match (then, can_complete_normally(&otherwise)) {
-                    (Some(false), Some(false)) => Some(false),
-                    (Some(true), _) | (_, Some(true)) => Some(true),
-                    _ => None,
+        let completes = self.decide(stmt);
+        self.0.borrow_mut().insert(stmt.syntax().clone(), completes);
+        completes
+    }
+
+    fn decide(&self, stmt: &ast::Stmt) -> Option<bool> {
+        match stmt {
+            ast::Stmt::ReturnStmt(_)
+            | ast::Stmt::ThrowStmt(_)
+            | ast::Stmt::BreakStmt(_)
+            | ast::Stmt::ContinueStmt(_)
+            | ast::Stmt::YieldStmt(_) => Some(false),
+            ast::Stmt::Block(block) => {
+                let mut res = Some(true);
+                for stmt in block.statements() {
+                    match self.of(&stmt) {
+                        Some(false) => return Some(false),
+                        None => res = None,
+                        Some(true) => {}
+                    }
+                }
+                res
+            }
+            ast::Stmt::IfStmt(it) => match it.else_branch() {
+                None => Some(true),
+                Some(otherwise) => {
+                    let then = it.then_branch().map_or(Some(true), |t| self.of(&t));
+                    match (then, self.of(&otherwise)) {
+                        (Some(false), Some(false)) => Some(false),
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        _ => None,
+                    }
+                }
+            },
+            ast::Stmt::SynchronizedStmt(it) => it
+                .syntax()
+                .children()
+                .find_map(ast::Block::cast)
+                .and_then(|b| self.of(&ast::Stmt::Block(b))),
+            ast::Stmt::TryStmt(it) => {
+                let completes =
+                    |b: Option<ast::Block>| b.map_or(Some(true), |b| self.of(&ast::Stmt::Block(b)));
+                let block = |n: &SyntaxNode| n.children().find_map(ast::Block::cast);
+                let ends = it.finally_clause().map(|f| completes(block(f.syntax())));
+                if ends == Some(Some(false)) {
+                    return Some(false);
+                }
+                let mut any = completes(it.body());
+                for clause in it.catch_clauses() {
+                    any = match (any, completes(block(clause.syntax()))) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    };
+                }
+                match ends {
+                    Some(None) if any != Some(false) => None,
+                    _ => any,
                 }
             }
-        },
-        ast::Stmt::SynchronizedStmt(it) => it
-            .syntax()
-            .children()
-            .find_map(ast::Block::cast)
-            .and_then(|b| can_complete_normally(&ast::Stmt::Block(b))),
-        ast::Stmt::WhileStmt(it) => {
             // 只有条件确实是常量表达式 `true` 时才停不下来；`while (x == 0 || true)`
             // 不是常量表达式，循环可能正常结束（javac 的 `canCompleteNormally`）。
-            let infinite = it
-                .condition()
-                .is_none_or(|c| constant_bool(&c) == Some(true));
-            Some(!(infinite && !has_break_to(it.syntax())))
+            ast::Stmt::WhileStmt(it) => self.loop_completes(it.condition(), it.syntax()),
+            ast::Stmt::ForStmt(it) => self.loop_completes(it.condition(), it.syntax()),
+            ast::Stmt::DoWhileStmt(it) => {
+                if self.jumps_out(it.syntax(), SyntaxKind::BREAK_STMT, true) {
+                    return Some(true);
+                }
+                // without a `continue` the condition is only reached through the end of the body
+                let body = it.body().map_or(Some(true), |b| self.of(&b));
+                match (body, self.loop_completes(it.condition(), it.syntax())) {
+                    (_, Some(false)) => Some(false),
+                    (Some(false), _)
+                        if !self.jumps_out(it.syntax(), SyntaxKind::CONTINUE_STMT, true) =>
+                    {
+                        Some(false)
+                    }
+                    (None, _) => None,
+                    (_, completes) => completes,
+                }
+            }
+            ast::Stmt::LabeledStmt(it) => {
+                let label = it.label().map(|l| l.text());
+                let mut breaks = it
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::BreakStmt::cast)
+                    .filter(|b| b.label().map(|l| l.text()) == label)
+                    .peekable();
+                match self.of(&it.body()?) {
+                    Some(false) if breaks.peek().is_some() => breaks
+                        .any(|b| self.plainly_reachable(b.syntax(), it.syntax()))
+                        .then_some(true),
+                    completes => completes,
+                }
+            }
+            ast::Stmt::SwitchStmt(it) => {
+                let cases: Vec<_> = it.block()?.cases().collect();
+                let last = cases.last()?;
+                let completes = cases
+                    .iter()
+                    .filter(|case| case.is_arrow() || case.syntax() == last.syntax())
+                    .any(|case| case.statements().all(|s| self.of(&s) == Some(true)));
+                if completes || self.jumps_out(it.syntax(), SyntaxKind::BREAK_STMT, true) {
+                    return Some(true);
+                }
+                let labels = || cases.iter().filter_map(|case| case.label());
+                if labels().any(|label| label.is_default()) {
+                    return cases
+                        .iter()
+                        .filter(|case| case.is_arrow() || case.syntax() == last.syntax())
+                        .all(|case| case.statements().any(|s| self.of(&s) == Some(false)))
+                        .then_some(false);
+                }
+                // with literal labels alone it need not be exhaustive; otherwise that depends on types
+                labels()
+                    .all(|label| {
+                        label.patterns().next().is_none()
+                            && label.exprs().all(|e| only_literals(&e))
+                    })
+                    .then_some(true)
+            }
+            ast::Stmt::LocalVarDecl(_)
+            | ast::Stmt::ExprStmt(_)
+            | ast::Stmt::EmptyStmt(_)
+            | ast::Stmt::AssertStmt(_)
+            | ast::Stmt::ForeachStmt(_)
+            | ast::Stmt::ClassDecl(_)
+            | ast::Stmt::InterfaceDecl(_)
+            | ast::Stmt::EnumDecl(_)
+            | ast::Stmt::RecordDecl(_) => Some(true),
         }
-        ast::Stmt::ForStmt(it) => {
-            let infinite = it
-                .condition()
-                .is_none_or(|c| constant_bool(&c) == Some(true));
-            Some(!(infinite && !has_break_to(it.syntax())))
+    }
+
+    /// A loop ends when its condition may be false or a `break` leaves it.
+    fn loop_completes(&self, condition: Option<ast::Expr>, stmt: &SyntaxNode) -> Option<bool> {
+        let Some(condition) =
+            condition.filter(|_| !self.jumps_out(stmt, SyntaxKind::BREAK_STMT, true))
+        else {
+            return Some(self.jumps_out(stmt, SyntaxKind::BREAK_STMT, true));
+        };
+        match constant_bool(&condition) {
+            Some(value) => Some(!value),
+            // `1 < 2` is a constant too, one that is not computed here
+            None if only_literals(&condition) => None,
+            None => Some(true),
         }
-        ast::Stmt::LocalVarDecl(_)
-        | ast::Stmt::ExprStmt(_)
-        | ast::Stmt::EmptyStmt(_)
-        | ast::Stmt::AssertStmt(_)
-        | ast::Stmt::ForeachStmt(_)
-        | ast::Stmt::ClassDecl(_)
-        | ast::Stmt::InterfaceDecl(_)
-        | ast::Stmt::EnumDecl(_)
-        | ast::Stmt::RecordDecl(_) => Some(true),
-        _ => None,
+    }
+
+    /// 循环（或 `switch`）里有没有跳出它的 `break`：不带标签、且不在内层循环 / `switch` 里的，
+    /// 或者带着这个循环的标签的。lambda 和类体里的不算。
+    ///
+    /// `a: b: while (..)` 里外层标签 `a` 的 `break` 也跳出循环，但 javac 只算它扫描时认为可达的
+    /// `break`（扫描时不为内层循环登记 `break`，内层循环之后的代码算不可达）；这里只在明显可达时
+    /// 才算（见 `plainly_reachable`），判断不了就和没有外层标签一样。
+    ///
+    /// `jump` 是 `CONTINUE_STMT` 时问的是跳到循环条件的 `continue`。`finallys`: a jump out of a `try` whose
+    /// `finally` cannot complete normally does not count (it does for the scope after a loop).
+    fn jumps_out(&self, loop_stmt: &SyntaxNode, jump: SyntaxKind, finallys: bool) -> bool {
+        let mut labeled = loop_stmt.parent().and_then(ast::LabeledStmt::cast);
+        let label = labeled.as_ref().and_then(|l| l.label()).map(|l| l.text());
+        let mut outer = Vec::new();
+        while let Some(parent) = labeled
+            .and_then(|l| l.syntax().parent())
+            .and_then(ast::LabeledStmt::cast)
+        {
+            outer.extend(parent.label().map(|l| l.text()));
+            labeled = Some(parent);
+        }
+        let jumps = Jumps {
+            completion: self,
+            stmt: loop_stmt,
+            jump,
+            finallys,
+            label,
+            outer,
+        };
+        jumps.any_in(loop_stmt, false)
+    }
+
+    /// The `finally` of a `try` statement when it cannot complete normally: nothing else decides where that
+    /// statement goes on.
+    fn closing_finally(&self, stmt: &SyntaxNode) -> Option<SyntaxNode> {
+        let finally = ast::TryStmt::cast(stmt.clone())?.finally_clause()?;
+        let block = finally.syntax().children().find_map(ast::Block::cast)?;
+        (self.of(&ast::Stmt::Block(block)) == Some(false)).then(|| finally.syntax().clone())
+    }
+
+    /// 从 `target` 到 `stmt` 不经过别的循环和 `switch`，每层块里排在它前面的语句都能正常结束，
+    /// 并且不含循环（javac 扫描时把内层循环之后的代码算作不可达）。
+    fn plainly_reachable(&self, stmt: &SyntaxNode, target: &SyntaxNode) -> bool {
+        let mut node = stmt.clone();
+        while let Some(parent) = node.parent() {
+            if &parent == target {
+                return true;
+            }
+            let passes = match parent.kind() {
+                SyntaxKind::IF_STMT
+                | SyntaxKind::LABELED_STMT
+                | SyntaxKind::SYNCHRONIZED_STMT
+                | SyntaxKind::CATCH_CLAUSE
+                | SyntaxKind::FINALLY_CLAUSE => true,
+                SyntaxKind::TRY_STMT => self.closing_finally(&parent).is_none_or(|f| f == node),
+                SyntaxKind::BLOCK => parent
+                    .children()
+                    .take_while(|c| c != &node)
+                    .filter_map(ast::Stmt::cast)
+                    .all(|s| self.of(&s) == Some(true) && !has_loop(s.syntax())),
+                _ => false,
+            };
+            if !passes {
+                return false;
+            }
+            node = parent;
+        }
+        false
+    }
+}
+
+/// What [`Completion::jumps_out`] looks for.
+struct Jumps<'a> {
+    completion: &'a Completion,
+    stmt: &'a SyntaxNode,
+    jump: SyntaxKind,
+    finallys: bool,
+    label: Option<SmolStr>,
+    outer: Vec<SmolStr>,
+}
+
+impl Jumps<'_> {
+    /// `nested`: an unlabeled jump here belongs to another statement.
+    fn any_in(&self, node: &SyntaxNode, nested: bool) -> bool {
+        node.children().any(|child| match child.kind() {
+            kind if kind == self.jump => {
+                let target = ast::BreakStmt::cast(child.clone())
+                    .and_then(|b| b.label())
+                    .or_else(|| ast::ContinueStmt::cast(child.clone())?.label())
+                    .map(|l| l.text());
+                match target {
+                    None => !nested,
+                    target if target == self.label => true,
+                    Some(target) => {
+                        self.outer.contains(&target)
+                            && self.completion.plainly_reachable(&child, self.stmt)
+                    }
+                }
+            }
+            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY => false,
+            SyntaxKind::WHILE_STMT
+            | SyntaxKind::DO_WHILE_STMT
+            | SyntaxKind::FOR_STMT
+            | SyntaxKind::FOREACH_STMT => self.any_in(&child, true),
+            SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_EXPR => {
+                self.any_in(&child, nested || self.jump == SyntaxKind::BREAK_STMT)
+            }
+            // `try { break; } finally { return; }` never gets there
+            SyntaxKind::TRY_STMT if self.finallys => {
+                let finally = self.completion.closing_finally(&child);
+                self.any_in(&finally.unwrap_or(child), nested)
+            }
+            _ => self.any_in(&child, nested),
+        })
+    }
+}
+
+/// A loop in the code that runs with `node`, not in a lambda or a class declared there.
+fn has_loop(node: &SyntaxNode) -> bool {
+    match node.kind() {
+        SyntaxKind::WHILE_STMT
+        | SyntaxKind::DO_WHILE_STMT
+        | SyntaxKind::FOR_STMT
+        | SyntaxKind::FOREACH_STMT => true,
+        SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY => false,
+        _ => node.children().any(|child| has_loop(&child)),
+    }
+}
+
+fn only_literals(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(lit) => lit.kind() != Some(SyntaxKind::NULL_KW),
+        ast::Expr::ParenExpr(it) => it.expr().is_some_and(|e| only_literals(&e)),
+        ast::Expr::UnaryExpr(it) => it.operand().is_some_and(|e| only_literals(&e)),
+        ast::Expr::BinaryExpr(it) => {
+            it.lhs().is_some_and(|e| only_literals(&e))
+                && it.rhs().is_some_and(|e| only_literals(&e))
+        }
+        _ => false,
     }
 }
 
@@ -334,101 +577,6 @@ fn constant_bool(expr: &ast::Expr) -> Option<bool> {
         }
         _ => None,
     }
-}
-
-/// 循环里有没有跳出它的 `break`：不带标签、且不在内层循环 / `switch` 里的，
-/// 或者带着这个循环的标签的。lambda 和类体里的不算。
-///
-/// `a: b: while (..)` 里外层标签 `a` 的 `break` 也跳出循环，但 javac 只算它扫描时认为可达的
-/// `break`（扫描时不为内层循环登记 `break`，内层循环之后的代码算不可达）；这里只在明显可达时
-/// 才算（见 `plainly_reachable`），判断不了就和没有外层标签一样。
-fn has_break_to(loop_stmt: &SyntaxNode) -> bool {
-    let mut labeled = loop_stmt.parent().and_then(ast::LabeledStmt::cast);
-    let label = labeled.as_ref().and_then(|l| l.label()).map(|l| l.text());
-    let mut outer = Vec::new();
-    while let Some(parent) = labeled
-        .and_then(|l| l.syntax().parent())
-        .and_then(ast::LabeledStmt::cast)
-    {
-        outer.extend(parent.label().map(|l| l.text()));
-        labeled = Some(parent);
-    }
-    fn walk(
-        node: &SyntaxNode,
-        loop_stmt: &SyntaxNode,
-        label: Option<&str>,
-        outer: &[SmolStr],
-        nested: bool,
-    ) -> bool {
-        for child in node.children() {
-            match child.kind() {
-                SyntaxKind::BREAK_STMT => {
-                    let target = ast::BreakStmt::cast(child.clone())
-                        .and_then(|b| b.label())
-                        .map(|l| l.text());
-                    let hits = match &target {
-                        None => !nested,
-                        Some(target) => {
-                            label == Some(target.as_str())
-                                || (outer.contains(target) && plainly_reachable(&child, loop_stmt))
-                        }
-                    };
-                    if hits {
-                        return true;
-                    }
-                }
-                SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY => {}
-                SyntaxKind::WHILE_STMT
-                | SyntaxKind::DO_WHILE_STMT
-                | SyntaxKind::FOR_STMT
-                | SyntaxKind::FOREACH_STMT
-                | SyntaxKind::SWITCH_STMT
-                | SyntaxKind::SWITCH_EXPR => {
-                    if walk(&child, loop_stmt, label, outer, true) {
-                        return true;
-                    }
-                }
-                _ => {
-                    if walk(&child, loop_stmt, label, outer, nested) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-    walk(loop_stmt, loop_stmt, label.as_deref(), &outer, false)
-}
-
-/// 从循环体到 `stmt` 只经过块和 `if`，且每层块里排在它前面的都是表达式、局部变量声明或空语句。
-fn plainly_reachable(stmt: &SyntaxNode, loop_stmt: &SyntaxNode) -> bool {
-    let mut node = stmt.clone();
-    while let Some(parent) = node.parent() {
-        if &parent == loop_stmt {
-            return true;
-        }
-        match parent.kind() {
-            SyntaxKind::IF_STMT => {}
-            SyntaxKind::BLOCK => {
-                let simple = parent.children().take_while(|c| c != &node).all(|c| {
-                    matches!(
-                        ast::Stmt::cast(c),
-                        Some(
-                            ast::Stmt::ExprStmt(_)
-                                | ast::Stmt::LocalVarDecl(_)
-                                | ast::Stmt::EmptyStmt(_)
-                        )
-                    )
-                });
-                if !simple {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        node = parent;
-    }
-    false
 }
 
 /// 偏移 `offset` 处的引用能否看到模式变量 `decl`。
