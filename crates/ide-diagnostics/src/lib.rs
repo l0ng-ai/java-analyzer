@@ -17854,6 +17854,82 @@ class NL3 {
         );
     }
 
+    #[test]
+    fn constant_variable_access_requires_a_type_qualified_or_simple_name() {
+        let diags = check(
+            r#"
+class CA { static final int V=1; void f(CA obj,int x) { switch(x) { case obj.V: break; case 1: break; } } }
+class CB { final int V=1; void f(int x) { switch(x) { case this.V: break; } } }
+class CC { static final int V=1; void f(int x) { switch(x) { case new CC().V: break; } } }
+class CD { final int V=1; void f(CD obj,int x) { switch(x) { case obj.V: break; } } }
+class CE { static class Base { final int V=1; } static class Child extends Base { void f(int x) { switch(x) { case super.V: break; } } } }
+class CF { static final int V=1; void f(int x) { switch(x) { case CF.V: break; case 1: break; } } }
+class CG { static final int V=1; static final CG OBJ=new CG(); static final int A=OBJ.V; static final int B=A+1;
+    void f(int x) { switch(x) { case A: break; case B: break; } }
+}
+class CH { static final int V=1; static final CH OBJ=new CH(); static final int A=OBJ.V;
+    @interface N { int value(); }
+    @N(OBJ.V) void f() {}
+    @N(A) void g() {}
+    @N(CH.V) void ok() {}
+}
+class CI { static final String V="a"; void f(CI obj,String x) { switch(x) { case obj.V: break; case "a": break; } } }
+"#,
+        );
+        let count = |code| diags.iter().filter(|(actual, _)| *actual == code).count();
+        assert_eq!(count(DiagnosticCode::NonConstantCaseLabel), 8, "{diags:?}");
+        assert_eq!(count(DiagnosticCode::DuplicateCaseLabel), 1, "{diags:?}");
+        assert_eq!(count(DiagnosticCode::InvalidAnnotation), 2, "{diags:?}");
+    }
+
+    #[test]
+    fn value_qualified_constants_remain_nonconstant_in_annotation_operands() {
+        let diags = check(
+            r#"
+class A25 {
+    static final int V=1;
+    static final A25 OBJ=new A25();
+    static final int BAD=OBJ.V;
+    static final int INDIRECT=BAD+1;
+    @interface N { int value(); }
+    @N(OBJ.V+1) void invalid1() {}
+    @N(A25.OBJ.V) void invalid2() {}
+    @N(INDIRECT+1) void invalid3() {}
+    @N((BAD)) void invalid4() {}
+    @N((OBJ.V)) void invalid5() {}
+    @N(A25.V+1) void valid() {}
+}
+class A26 {
+    static class T { static final int V=1; }
+    static final T T=new T();
+    @interface N { int value(); }
+    @N(T.V) void invalid() {}
+}
+class A27 {
+    static class Inner { static final int V=1; }
+    @interface N { int value(); }
+    @N(A27.Inner.V) void valid() {}
+    void f(int x) { switch(x) { case A27.Inner.V: break; case 1: break; } }
+}
+class A28 {
+    @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)
+    @interface An { int[] value(); }
+    static final int V=1;
+    static final int A=(@An({1,2}) int) V;
+    void f(int x) { switch(x) { case A: break; case 1: break; } }
+}
+"#,
+        );
+        let count = |code| diags.iter().filter(|(actual, _)| *actual == code).count();
+        assert_eq!(count(DiagnosticCode::InvalidAnnotation), 6, "{diags:?}");
+        assert_eq!(count(DiagnosticCode::DuplicateCaseLabel), 2, "{diags:?}");
+        assert_eq!(count(DiagnosticCode::NonConstantCaseLabel), 0, "{diags:?}");
+        // A malformed cyclic field reference must not create a Salsa query cycle.
+        let _ = check(
+            "class Cycle { static final int A=Cycle.B; static final int B=Cycle.A; void f(int x) { switch(x) { case A: break; } } }",
+        );
+    }
+
     /// issue #649：重复的 case 标签在常量折叠之后比较，命名的常量、算术表达式和字符串
     /// 常量的结果也要参与。
     #[test]
