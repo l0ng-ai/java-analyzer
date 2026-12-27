@@ -352,7 +352,9 @@ pub struct GlobalState {
     open_by: FxHashMap<PathBuf, FxHashSet<ClientId>>,
     /// 已经从工作区移除、等下一次工程导入完成后清掉的根
     unload_roots: Vec<PathBuf>,
+    /// 换工程用 [`Self::set_project`]：`source_roots` 要一起换
     project: Arc<ProjectGraph>,
+    source_roots: vfs::SourceRootIndex<(base_db::ModuleId, SourceRootKind)>,
     /// 导入得到的工程模型，不含 `library_snapshot` 里的外部库
     base_project: Arc<ProjectGraph>,
     /// 客户端通过 `java-analyzer/replaceLibraries` 提供的外部库
@@ -448,6 +450,7 @@ impl GlobalState {
             open_by: FxHashMap::default(),
             unload_roots: Vec::new(),
             project: Arc::new(ProjectGraph::default()),
+            source_roots: ProjectGraph::default().source_root_index(),
             base_project: Arc::new(ProjectGraph::default()),
             library_snapshot: library_snapshot::Snapshot::default(),
             managed_fingerprint: None,
@@ -753,7 +756,7 @@ impl GlobalState {
         }
         // 源码目录里的文件回到磁盘上的当前内容。VFS 的磁盘侧可能是旧的：打开之后才建的文件
         // 不一定有监听事件，磁盘侧还是空的，关闭会被当成删除。
-        if self.project.source_root_of(path).is_some() {
+        if self.source_roots.get(path).is_some() {
             let contents = self.read_from_disk(path);
             self.vfs_mut().set_disk_contents(path, contents);
         }
@@ -2243,6 +2246,11 @@ impl GlobalState {
     // 变更
     // ------------------------------------------------------------------
 
+    fn set_project(&mut self, project: Arc<ProjectGraph>) {
+        self.source_roots = project.source_root_index();
+        self.project = project;
+    }
+
     fn file_kind(&self, path: &Path) -> FileKind {
         if self.libraries.is_library_path(path) {
             let class_paths = &self.class_path;
@@ -2270,10 +2278,10 @@ impl GlobalState {
             };
             return FileKind::Library { container };
         }
-        match self.project.source_root_of(path) {
-            Some((module, root)) => FileKind::Workspace {
+        match self.source_roots.get(path) {
+            Some(&(module, root)) => FileKind::Workspace {
                 module: Some(module),
-                root: root.kind,
+                root,
             },
             None => FileKind::Workspace {
                 module: None,
@@ -2313,7 +2321,7 @@ impl GlobalState {
             !self.open_files.contains_key(&changed.file_id)
                 // `.editorconfig` 只影响格式化；源码根以外的 Java 文件只在打开时属于工程
                 && !vfs::is_editorconfig(path)
-                && (vfs::is_resource_file(path) || self.project.source_root_of(path).is_some())
+                && (vfs::is_resource_file(path) || self.source_roots.get(path).is_some())
                 // 关闭从没读过磁盘的文件（刚保存、监听事件还没到）也记成删除，那不是磁盘上的改动
                 && !(matches!(changed.kind, ChangeKind::Delete) && path.exists())
         });
@@ -2716,7 +2724,7 @@ impl GlobalState {
             }
         }
         if base_changed || graph_changed {
-            self.project = Arc::new(graph);
+            self.set_project(Arc::new(graph));
             self.host.apply_change(Change {
                 project: Some(self.project.clone()),
                 ..Default::default()
@@ -2773,7 +2781,7 @@ impl GlobalState {
         let (mut graph, _) = library_snapshot::apply(&self.base_project, &self.library_snapshot);
         // 快照里的库不在 base_project 里：挂上的源码包在合并之后也要应用
         self.attach_sources_to_libraries(&mut graph);
-        self.project = Arc::new(graph);
+        self.set_project(Arc::new(graph));
         // 没有外部库时沿用导入线程已经建好的类路径，避免重新索引一遍依赖
         if self.library_snapshot.is_empty() {
             self.class_path = Arc::new(class_path);
@@ -3127,7 +3135,7 @@ impl GlobalState {
                 self.library_snapshot = snapshot;
                 if path_changed > 0 || contents_changed {
                     self.managed_fingerprint = Some(fingerprint);
-                    self.project = graph;
+                    self.set_project(graph);
                     self.class_path = class_path;
                     self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
                     self.libraries.clear();

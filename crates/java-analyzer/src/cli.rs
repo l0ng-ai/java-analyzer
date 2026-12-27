@@ -346,11 +346,12 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
     let mut file_kinds = Vec::with_capacity(files.len());
     // 编辑后延迟的抽样要原样写回文件，记下每个文件的名字和角色
     let mut file_meta: Vec<(ide::FileId, FileChange)> = Vec::with_capacity(files.len());
+    let source_roots = graph.source_root_index();
     for file in files {
-        let kind = match graph.source_root_of(&file.path) {
-            Some((module, source_root)) => FileKind::Workspace {
+        let kind = match source_roots.get(&file.path) {
+            Some(&(module, root)) => FileKind::Workspace {
                 module: Some(module),
-                root: source_root.kind,
+                root,
             },
             None => FileKind::Workspace {
                 module: None,
