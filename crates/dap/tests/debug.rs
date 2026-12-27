@@ -5855,3 +5855,131 @@ interface Face {
     std::fs::remove_dir_all(&dir).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn evaluate_variable_arity_overload_specificity() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("varargs-overload-specificity");
+    let source = dir.join("src/demo/Main.java");
+    let cases = [
+        "numeric()",
+        "numeric(1)",
+        "numeric(1, 2, 3)",
+        "numeric(1L)",
+        "numeric(new int[] {1, 2})",
+        "numeric(new long[] {1, 2})",
+        "prefix(1)",
+        "prefix(1, 2)",
+        "prefix(1, 2L)",
+        "prefix(1, 2, 3)",
+        "prefixReverse(1)",
+        "prefixReverse(1, 2)",
+        "reference()",
+        "reference(\"a\")",
+        "reference(\"a\", \"b\")",
+        "reference(new Object())",
+        "phase(1)",
+        "phase(1, 2)",
+        "new Choice().value",
+        "new Choice(1, 2).value",
+        "new Choice(1L).value",
+    ];
+    let declarations = r#"package demo;
+public class Main {
+    static int calls = 0;
+    static int numeric(long... x) { calls++; return 10 + x.length; }
+    static int numeric(int... x) { calls++; return 20 + x.length; }
+    static int prefix(long... x) { calls++; return 30 + x.length; }
+    static int prefix(int n, int... x) { calls++; return 40 + x.length; }
+    static int prefixReverse(int n, int... x) { calls++; return 40 + x.length; }
+    static int prefixReverse(long... x) { calls++; return 30 + x.length; }
+    static int reference(Object... x) { calls++; return 50 + x.length; }
+    static int reference(String... x) { calls++; return 60 + x.length; }
+    static int phase(Integer n) { calls++; return 70; }
+    static int phase(int... x) { calls++; return 80 + x.length; }
+    static int ambiguous(int... x) { calls++; return 90; }
+    static int ambiguous(int n, int... x) { calls++; return 91; }
+    static int unrelated(String... x) { calls++; return 92; }
+    static int unrelated(Integer... x) { calls++; return 93; }
+    static class Choice {
+        int value;
+        Choice(long... x) { calls++; value = 100 + x.length; }
+        Choice(int... x) { calls++; value = 110 + x.length; }
+    }
+    public static void main(String[] args) {
+        System.out.println("breakpoint"); // stop
+"#;
+    let mut text = declarations.to_owned();
+    for expression in cases {
+        text.push_str(&format!("System.out.println({expression});\n"));
+    }
+    text.push_str("}\n}\n");
+    write(&source, &text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(tool(&jdk, "java"))
+        .arg("-cp")
+        .arg(&out)
+        .arg("demo.Main")
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{:?}", oracle.stderr);
+    let oracle = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = oracle.lines().skip(1).collect();
+    assert_eq!(expected.len(), cases.len());
+
+    let mut client = Client::start();
+    client.request("launch", json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}));
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(&text,"// stop")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut failures = Vec::new();
+    for (expression, expected) in cases.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        if response["success"] != json!(true) || response["body"]["result"] != json!(expected) {
+            failures.push(format!("{expression}: {response}; javac/JVM: {expected}"));
+        }
+    }
+    let calls = client.evaluate(frame, "calls");
+    for expression in ["ambiguous(1)", "ambiguous(1, 2)", "unrelated()"] {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        if response["success"] != json!(false)
+            || !response["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("ambiguous"))
+            || client.evaluate(frame, "calls") != calls
+        {
+            failures.push(format!(
+                "{expression}: {response}; must not invoke an ambiguous overload"
+            ));
+        }
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    client.finish();
+    // The same ambiguous expressions are rejected by the real compiler.
+    for expression in ["ambiguous(1)", "ambiguous(1, 2)", "unrelated()"] {
+        let invalid = format!("{declarations}System.out.println({expression});\n}}\n}}\n");
+        write(&source, &invalid);
+        let result = Command::new(tool(&jdk, "javac"))
+            .arg("-d")
+            .arg(&out)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "javac accepted {expression}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
