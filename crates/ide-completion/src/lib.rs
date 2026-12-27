@@ -446,24 +446,15 @@ fn type_position_usage_at(
     offset: TextSize,
 ) -> rustc_hash::FxHashMap<String, i32> {
     let mut counts: rustc_hash::FxHashMap<String, i32> = rustc_hash::FxHashMap::default();
-    for node in root.descendants() {
-        if node.kind() != syntax::SyntaxKind::CLASS_TYPE {
-            continue;
+    syntax::algo::visit_class_type_names(root, |text, range| {
+        if !range.contains_inclusive(offset) {
+            if let Some(count) = counts.get_mut(text) {
+                *count += 1;
+            } else {
+                counts.insert(text.to_owned(), 1);
+            }
         }
-        let Some(name) = node
-            .children()
-            .find_map(<syntax::ast::NameRef as syntax::AstNode>::cast)
-        else {
-            continue;
-        };
-        let Some(token) = name.ident_token() else {
-            continue;
-        };
-        if token.text_range().contains_inclusive(offset) {
-            continue;
-        }
-        *counts.entry(token.text().to_owned()).or_insert(0) += 1;
-    }
+    });
     counts
 }
 
