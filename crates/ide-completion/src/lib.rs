@@ -438,8 +438,15 @@ fn apply_usage_frequency(
 
 /// 本文件里每个简单名被写成类型（声明、`new`、强转、类型实参……）的次数，不含正在输入的这一处。
 fn type_position_usage(ctx: &CompletionContext<'_>) -> rustc_hash::FxHashMap<String, i32> {
+    type_position_usage_at(&ctx.original_root, ctx.offset)
+}
+
+fn type_position_usage_at(
+    root: &syntax::SyntaxNode,
+    offset: TextSize,
+) -> rustc_hash::FxHashMap<String, i32> {
     let mut counts: rustc_hash::FxHashMap<String, i32> = rustc_hash::FxHashMap::default();
-    for node in ctx.original_root.descendants() {
+    for node in root.descendants() {
         if node.kind() != syntax::SyntaxKind::CLASS_TYPE {
             continue;
         }
@@ -452,12 +459,62 @@ fn type_position_usage(ctx: &CompletionContext<'_>) -> rustc_hash::FxHashMap<Str
         let Some(token) = name.ident_token() else {
             continue;
         };
-        if token.text_range().contains_inclusive(ctx.offset) {
+        if token.text_range().contains_inclusive(offset) {
             continue;
         }
         *counts.entry(token.text().to_owned()).or_insert(0) += 1;
     }
     counts
+}
+
+#[cfg(test)]
+mod type_usage_tests {
+    use super::*;
+
+    #[test]
+    fn type_usage_matches_ast_at_every_cursor_boundary() {
+        use syntax::AstNode;
+        for source in [
+            r#"package p; import java.util.Map; class A<T extends Map<String, Integer>> {
+                @Ann String name; java.util.List<? extends String[]> xs;
+                T m(@Ann T value) { Object a = new java.util.ArrayList<String>();
+                    return (T) a;
+                }
+            }"#,
+            "class A { Map<String,List<Foo>> xs; void f() { var x = (String) value; } }",
+            "class A { java.util. /*comment*/ List<Str /*missing closing bracket*/ x; }",
+            r#"class A { \u0053tring a; @Ann List<éclair> b; A. /*comment*/ B c; }"#,
+            "record R(java.util.List<String> values) { R { String a = null; } }",
+            "class A { Foo<Bar<Baz<Qux>>>> malformed; void f() { new Bad<(); } }",
+            "class A { String[] a; String b; int i; Object o = String.class; }",
+        ] {
+            let root = syntax::ast::CompilationUnit::parse(source).syntax_node();
+            for offset in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+                let offset = TextSize::from(offset as u32);
+                let mut expected = rustc_hash::FxHashMap::<String, i32>::default();
+                for node in root
+                    .descendants()
+                    .filter(|node| node.kind() == syntax::SyntaxKind::CLASS_TYPE)
+                {
+                    let Some(token) = node
+                        .children()
+                        .find_map(syntax::ast::NameRef::cast)
+                        .and_then(|name| name.ident_token())
+                    else {
+                        continue;
+                    };
+                    if !token.text_range().contains_inclusive(offset) {
+                        *expected.entry(token.text().to_owned()).or_default() += 1;
+                    }
+                }
+                assert_eq!(
+                    type_position_usage_at(&root, offset),
+                    expected,
+                    "{source} at {offset:?}"
+                );
+            }
+        }
+    }
 }
 
 /// 把延迟解析数据还原成定义（用于取文档和完整签名）。
