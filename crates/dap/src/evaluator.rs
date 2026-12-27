@@ -1744,11 +1744,13 @@ impl Session {
                         },
                         None => bail!(trs!("数组长度不是 int", "The array length is not an int")),
                     };
-                    anyhow::ensure!(
-                        length >= 0,
-                        "java.lang.NegativeArraySizeException: {length}"
-                    );
                     lengths.push(length);
+                }
+                // Java evaluates every dimension expression left to right
+                // before checking for negative sizes (JLS 15.10.2). A later
+                // side effect or exception must not be skipped.
+                if let Some(length) = lengths.iter().find(|length| **length < 0) {
+                    bail!("java.lang.NegativeArraySizeException: {length}");
                 }
                 self.array_with_lengths(cx, &signature, &lengths)?
             }
