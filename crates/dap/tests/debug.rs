@@ -1044,6 +1044,100 @@ fn evaluate_error(client: &mut Client, frame: i64, expression: &str) -> String {
 }
 
 #[test]
+fn evaluate_typed_null_unboxing_preserves_operator_order() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("null-unboxing-order");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace = "";
+    static Integer absent = null, other = null, present = 9;
+    static Boolean flag = null;
+    static int reset() { trace = ""; return 0; }
+    static int touch() { trace += "t"; return 3; }
+    static int boom() { trace += "b"; throw new IllegalStateException(); }
+    static boolean boolTouch() { trace += "f"; return true; }
+    static String stringTouch() { trace += "s"; return "x"; }
+    public static void main(String[] args) {
+        System.out.println("breakpoint"); // stop
+        System.out.println("done");
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request("launch", json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}));
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(text,"// stop")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let cases = [
+        ("absent - touch()", false, "NullPointerException", ""),
+        ("absent * boom()", false, "NullPointerException", ""),
+        ("absent / touch()", false, "NullPointerException", ""),
+        ("absent % touch()", false, "NullPointerException", ""),
+        ("absent << touch()", false, "NullPointerException", ""),
+        ("absent < touch()", false, "NullPointerException", ""),
+        ("absent & touch()", false, "NullPointerException", ""),
+        ("flag | boolTouch()", false, "NullPointerException", ""),
+        ("flag && boolTouch()", false, "NullPointerException", ""),
+        ("true && flag", false, "NullPointerException", ""),
+        ("-absent", false, "NullPointerException", ""),
+        ("!flag", false, "NullPointerException", ""),
+        ("touch() - absent", false, "NullPointerException", "t"),
+        ("1 + absent", false, "NullPointerException", ""),
+        ("1 == absent", false, "NullPointerException", ""),
+        ("absent == other", true, "true", ""),
+        ("absent != null", true, "false", ""),
+        ("absent + stringTouch()", true, "\"nullx\"", "s"),
+        ("stringTouch() + absent", true, "\"xnull\"", "s"),
+        ("present - touch()", true, "6", "t"),
+        ("false && boolTouch()", true, "false", ""),
+        ("true || flag", true, "true", ""),
+        ("boom() - absent", false, "IllegalStateException", "b"),
+    ];
+    let mut failures = Vec::new();
+    for (expr, success, expected, trace) in cases {
+        assert_eq!(client.evaluate(frame, "reset()"), "0");
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expr,"frameId":frame,"context":"watch"}),
+        );
+        let actual = if response["success"] == json!(true) {
+            &response["body"]["result"]
+        } else {
+            &response["message"]
+        };
+        let observed_trace = client.evaluate(frame, "trace");
+        if response["success"] != json!(success)
+            || !actual.as_str().is_some_and(|s| {
+                if success {
+                    s == expected
+                } else {
+                    s.contains(expected)
+                }
+            })
+            || observed_trace != format!("\"{trace}\"")
+        {
+            failures.push(format!(
+                "{expr}: {response}, trace={observed_trace}; expected {expected}, trace={trace}"
+            ));
+        }
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn evaluate_method_calls_operators_and_conditions() {
     let jdk = require_jdk!();
     let dir = temp_dir("evaluate");
