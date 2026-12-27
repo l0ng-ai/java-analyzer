@@ -4,6 +4,7 @@ mod eclipse;
 mod gradle;
 mod jdk;
 mod maven;
+mod maven_output;
 mod maven_settings;
 mod runtime;
 mod sources;
@@ -147,6 +148,8 @@ pub struct LoadedProject {
     pub graph: ProjectGraph,
     /// 导入过程中需要告诉用户的问题（缺失的依赖、失败的命令 …）
     pub messages: Vec<String>,
+    /// 合并完所有的根之后才写进 `messages`
+    maven_notes: maven::MavenNotes,
     /// 这些文件变化后需要重新导入
     pub build_files: Vec<PathBuf>,
     /// 解析不到的依赖构件，合并多个工作区根时用来链接另一个根里的模块
@@ -407,6 +410,7 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
             output_dirs,
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         });
     }
@@ -519,6 +523,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             output_dirs: conventional_output_dirs(root),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         libraries: Vec::new(),
@@ -649,6 +654,7 @@ fn load_root(
     let mut coordinates = Vec::new();
     let mut versions = FxHashMap::default();
     let mut toolchain_jdk = None;
+    let mut maven_notes = maven::MavenNotes::default();
     let (kind, mut graph) = if !config.modules.is_empty() {
         (
             ProjectKind::Manual,
@@ -658,6 +664,7 @@ fn load_root(
         match maven {
             Some(import) => {
                 messages.extend(import.messages);
+                maven_notes = import.notes;
                 for module in &import.modules {
                     build_files.push(module.root.join("pom.xml"));
                 }
@@ -732,6 +739,7 @@ fn load_root(
         kind,
         graph,
         messages,
+        maven_notes,
         build_files,
         unresolved,
         coordinates,
@@ -1010,6 +1018,9 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
         }
     }
     warn_if_jdk_too_old(&merged.graph, &merged.platforms);
+    let notes = std::mem::take(&mut merged.maven_notes);
+    merged.messages.extend(notes.into_messages());
+    merged.messages = maven::distinct(merged.messages);
     merged
 }
 
@@ -1355,6 +1366,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
             kind: ProjectKind::Plain,
             graph: ProjectGraph::default(),
             messages: Vec::new(),
+            maven_notes: maven::MavenNotes::default(),
             build_files: Vec::new(),
             unresolved: Vec::new(),
             coordinates: Vec::new(),
@@ -1365,6 +1377,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
         return (empty, Vec::new());
     };
     let mut imports = vec![RootImport::new(&merged)];
+    // 只有一个根时不用建
+    let mut paths = None;
     for project in loaded {
         let mut import = RootImport::new(&project);
         let module_offset = merged.graph.modules.len();
@@ -1374,7 +1388,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
             .iter()
             .map(|m| m.root.clone())
             .collect();
-        merge_graph(&mut merged.graph, project.graph);
+        let paths = paths.get_or_insert_with(|| MergedPaths::new(&merged.graph));
+        merge_graph(&mut merged.graph, paths, project.graph);
         import.modules = module_offset..merged.graph.modules.len();
         imports.push(import);
         // 模块编号顺延；嵌套的根里被跳过的重复模块不再记
@@ -1396,11 +1411,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
                 merged.coordinates.push((module, group, artifact));
             }
         }
-        for message in project.messages {
-            if !merged.messages.contains(&message) {
-                merged.messages.push(message);
-            }
-        }
+        merged.messages.extend(project.messages);
+        merged.maven_notes.merge(project.maven_notes);
         merged.versions.extend(project.versions);
         merged.build_files.extend(project.build_files);
         merged.requested_jdk = merged.requested_jdk.max(project.requested_jdk);
@@ -1427,24 +1439,47 @@ fn is_imported(
     imported
 }
 
-fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
+/// 合并后的图里每个库、每个模块的编号，按路径查。逐个比较路径的话，次数是库数的平方
+struct MergedPaths {
+    libraries: FxHashMap<PathBuf, u32>,
+    modules: FxHashMap<PathBuf, u32>,
+}
+
+impl MergedPaths {
+    fn new(graph: &ProjectGraph) -> Self {
+        let mut paths = Self {
+            libraries: FxHashMap::default(),
+            modules: FxHashMap::default(),
+        };
+        // 路径重复时取第一个
+        for (idx, lib) in graph.libraries.iter().enumerate() {
+            paths.libraries.entry(lib.jar.clone()).or_insert(idx as u32);
+        }
+        for (idx, module) in graph.modules.iter().enumerate() {
+            paths
+                .modules
+                .entry(module.root.clone())
+                .or_insert(idx as u32);
+        }
+        paths
+    }
+}
+
+/// `paths` 是 `into` 的编号，合并时一起更新
+fn merge_graph(into: &mut ProjectGraph, paths: &mut MergedPaths, other: ProjectGraph) {
     let module_offset = into.modules.len();
     // 另一张图里的库编号 → 合并后的编号
     let library_map: Vec<LibraryId> = other
         .libraries
         .into_iter()
         .map(|lib| {
-            match into
-                .libraries
-                .iter()
-                .position(|existing| existing.jar == lib.jar)
-            {
-                Some(idx) => LibraryId(idx as u32),
-                None => {
-                    into.libraries.push(lib);
-                    LibraryId((into.libraries.len() - 1) as u32)
-                }
+            if let Some(&idx) = paths.libraries.get(&lib.jar) {
+                return LibraryId(idx);
             }
+            let idx = into.libraries.len() as u32;
+            paths.libraries.insert(lib.jar.clone(), idx);
+            into.libraries.push(lib);
+            LibraryId(idx)
         })
         .collect();
     // 另一张图里的模块编号 → 合并后的编号。嵌套的工作区根（一个根在另一个根里面）会把同一个模块
@@ -1453,15 +1488,13 @@ fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
         .modules
         .into_iter()
         .map(|module| {
-            let idx = into
-                .modules
-                .iter()
-                .position(|existing| existing.root == module.root)
-                .unwrap_or_else(|| {
-                    into.modules.push(module);
-                    into.modules.len() - 1
-                });
-            base_db::ModuleId(idx as u32)
+            if let Some(&idx) = paths.modules.get(&module.root) {
+                return base_db::ModuleId(idx);
+            }
+            let idx = into.modules.len() as u32;
+            paths.modules.insert(module.root.clone(), idx);
+            into.modules.push(module);
+            base_db::ModuleId(idx)
         })
         .collect();
     for module in &mut into.modules[module_offset..] {
@@ -1520,15 +1553,20 @@ pub fn build_class_paths(graph: &ProjectGraph, plan: &PlatformPlan) -> ClassPath
     for on in &mut used {
         on[0] |= !on.contains(&true);
     }
-    let mut first_slots: FxHashMap<PathBuf, u32> = FxHashMap::default();
-    let same_file = graph
+    let repackaged: FxHashMap<&Path, _> = repackaged_jars(graph).into_iter().collect();
+    // The slots after the libraries: jars that are no library anywhere
+    let mut jars: Vec<&Path> = graph
         .libraries
         .iter()
+        .map(|lib| lib.jar.as_path())
+        .collect();
+    jars.extend(repackaged.keys().filter(|jar| !slots.contains_key(*jar)));
+    jars[graph.libraries.len()..].sort();
+    let mut first_slots: FxHashMap<PathBuf, u32> = FxHashMap::default();
+    let same_file = jars
+        .iter()
         .enumerate()
-        .map(|(slot, lib)| {
-            let first = first_slots.entry(real_path(&lib.jar));
-            *first.or_insert(slot as u32)
-        })
+        .map(|(slot, jar)| *first_slots.entry(real_path(jar)).or_insert(slot as u32))
         .collect();
     let libraries: Vec<Arc<dyn ClassContainer>> =
         graph.libraries.iter().map(library_container).collect();
@@ -1537,11 +1575,20 @@ pub fn build_class_paths(graph: &ProjectGraph, plan: &PlatformPlan) -> ClassPath
         .chain(plan.jdks.iter().map(Some))
         .enumerate()
         .map(|(platform, jdk)| {
-            let mut containers: Vec<Arc<dyn ClassContainer>> = libraries
-                .iter()
-                .zip(&used)
-                .map(|(lib, on)| if on[platform] { lib } else { &unused }.clone())
+            let modules = graph.modules.iter().enumerate();
+            let listed: FxHashSet<&Path> = modules
+                .filter(|(idx, _)| {
+                    plan.module_platform(base_db::ModuleId(*idx as u32)) == platform as u32
+                })
+                .flat_map(|(_, module)| &module.repackaged_jars)
+                .map(|(jar, _)| jar.as_path())
                 .collect();
+            let container = |(slot, jar): (usize, &&Path)| {
+                let library = libraries.get(slot).filter(|_| used[slot][platform]);
+                let repackaged = || repackaged.get(jar).filter(|_| listed.contains(jar));
+                library.or_else(repackaged).unwrap_or(&unused).clone()
+            };
+            let mut containers: Vec<_> = jars.iter().enumerate().map(container).collect();
             if let Some(jdk) = jdk {
                 containers.extend(jdk_containers(jdk, plan.api_releases[platform]));
             }
@@ -1582,15 +1629,218 @@ fn library_container(lib: &LibraryData) -> Arc<dyn ClassContainer> {
 pub fn build_class_path(graph: &ProjectGraph) -> ClassPath {
     let mut containers: Vec<Arc<dyn ClassContainer>> =
         graph.libraries.iter().map(library_container).collect();
+    let libraries: FxHashSet<&Path> = graph
+        .libraries
+        .iter()
+        .map(|lib| lib.jar.as_path())
+        .collect();
+    let mut repackaged = repackaged_jars(graph);
+    repackaged.retain(|(jar, _)| !libraries.contains(jar));
+    containers.extend(repackaged.into_iter().map(|(_, container)| container));
     if let Some(jdk) = &graph.jdk {
         containers.extend(jdk_containers(jdk, graph.api_release()));
     }
     ClassPath::build(containers)
 }
 
+/// The [`ModuleData::repackaged_jars`] that hold a class no module compiles, with only those classes.
+/// They follow the libraries: the index of a library is its [`LibraryId`], and other copies of a class win
+fn repackaged_jars(graph: &ProjectGraph) -> Vec<(&Path, Arc<dyn ClassContainer>)> {
+    let mut seen = FxHashSet::default();
+    let listed = graph.modules.iter().flat_map(|m| &m.repackaged_jars);
+    let jars: Vec<&Path> = listed
+        .map(|(jar, _)| jar.as_path())
+        .filter(|jar| seen.insert(*jar))
+        .collect();
+    if jars.is_empty() {
+        return Vec::new();
+    }
+    let roots: FxHashSet<&PathBuf> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.output_dirs.iter().chain(&m.source_roots))
+        .map(|root| &root.path)
+        .filter(|dir| dir.is_dir())
+        .collect();
+    let roots = roots.into_iter().cloned().collect();
+    let mut dirs = FxHashMap::from_iter([(String::new(), roots)]);
+    let mut compiled: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+    let mut is_foreign = |name: &str| {
+        let (package, class) = name.rsplit_once('/').unwrap_or(("", name));
+        if !compiled.contains_key(package) {
+            find_package(&mut dirs, package);
+            let names = dirs[package].iter().flat_map(|dir| file_classes(dir));
+            compiled.insert(package.to_owned(), names.collect());
+        }
+        // A nested class goes with its top level class. That may have a `$` in its own name
+        let compiled = &compiled[package];
+        let mut ends = class.match_indices('$').map(|(end, _)| end);
+        !compiled.contains(class) && !ends.any(|end| compiled.contains(&class[..end]))
+    };
+    jars.into_iter()
+        .filter_map(|jar| {
+            let mut classes = JarContainer::new(jar.to_owned()).class_names();
+            classes.retain(|name| is_foreign(name));
+            if classes.is_empty() {
+                return None;
+            }
+            let container = JarContainer::repackaged(jar.to_owned(), classes.into_iter().collect());
+            Some((jar, Arc::new(container) as Arc<dyn ClassContainer>))
+        })
+        .collect()
+}
+
+/// Fills `dirs[package]` with the directories of `package` below the roots, `dirs[""]`. Goes down from
+/// the parent package, so a package that is in few roots does not stat all of them
+fn find_package(dirs: &mut FxHashMap<String, Vec<PathBuf>>, package: &str) {
+    if dirs.contains_key(package) {
+        return;
+    }
+    let (parent, name) = package.rsplit_once('/').unwrap_or(("", package));
+    find_package(dirs, parent);
+    let found = dirs[parent].iter().map(|dir| dir.join(name));
+    let found = found.filter(|dir| dir.is_dir()).collect();
+    dirs.insert(package.to_owned(), found);
+}
+
+/// Names of the class and source files in `dir`, without the extension
+fn file_classes(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (class, extension) = name.rsplit_once('.')?;
+            matches!(extension, "class" | "java" | "kt" | "groovy").then(|| class.to_owned())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Repackaged jars follow the libraries with only the classes that no module compiles, on the platforms
+    /// of the modules that list them, and never twice when a library is the same jar.
+    #[test]
+    fn repackaged_jars_follow_the_libraries_with_the_classes_no_module_compiles() {
+        let dir = std::env::temp_dir().join(format!("ja-repackaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let class_bytes = |name: &str| {
+            let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 5];
+            for (index, name) in [(1, name), (3, "java/lang/Object")] {
+                bytes.push(1);
+                bytes.extend((name.len() as u16).to_be_bytes());
+                bytes.extend(name.as_bytes());
+                bytes.extend([7, 0, index]);
+            }
+            // public, this_class, super_class, and no members
+            bytes.extend([0, 1, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+            bytes
+        };
+        let jar = |name: &str, classes: &[&str]| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut jar = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for class in classes {
+                let options = zip::write::SimpleFileOptions::default();
+                jar.start_file(format!("{class}.class"), options).unwrap();
+                std::io::Write::write_all(&mut jar, &class_bytes(class)).unwrap();
+            }
+            jar.finish().unwrap();
+            path
+        };
+        for file in ["src/own/Source.java", "out/own/Compiled.class"] {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let own = ["own/Source", "own/Source$In", "own/Compiled"];
+        let mixed = [&own[..], &["own/Other", "shaded/Dep", "shaded/Dep$In"]].concat();
+        let mixed = jar("mixed.jar", &mixed);
+        let own = jar("own.jar", &own);
+        let library = jar("library.jar", &["shaded/Dep", "own/Source"]);
+        let root = |name: &str| SourceRoot {
+            path: dir.join(name),
+            kind: SourceRootKind::Main,
+        };
+        let module = |jars: &[&PathBuf]| ModuleData {
+            name: String::new(),
+            root: PathBuf::new(),
+            source_roots: vec![root("src")],
+            compilations: Default::default(),
+            language_level: None,
+            api_release: None,
+            test_language_level: None,
+            preview: false,
+            dependencies: vec![Dependency {
+                target: DependencyTarget::Library(LibraryId(0)),
+                scope: Scope::Compile,
+            }],
+            output_dirs: vec![root("out")],
+            encoding: None,
+            replaced_jars: Vec::new(),
+            repackaged_jars: jars
+                .iter()
+                .map(|jar| ((*jar).clone(), Scope::Compile))
+                .collect(),
+            transitive_dependencies: false,
+        };
+        let missing = dir.join("missing.jar");
+        let graph = ProjectGraph {
+            modules: vec![
+                module(&[]),
+                module(&[&own, &library, &missing, &mixed, &mixed]),
+            ],
+            libraries: vec![LibraryData {
+                name: String::new(),
+                jar: library.clone(),
+                sources: None,
+            }],
+            ..ProjectGraph::default()
+        };
+        let class_path = build_class_path(&graph);
+        assert_eq!(class_path.container_count(), 2);
+        assert_eq!(class_path.container_path_at(0), Some(library.as_path()));
+        assert_eq!(class_path.container_path_at(1), Some(mixed.as_path()));
+        let containers = |class: &str| class_path.containers_of(class).collect::<Vec<_>>();
+        assert_eq!(containers("shaded/Dep"), [0, 1]);
+        assert_eq!(containers("shaded/Dep$In"), [1]);
+        assert_eq!(containers("own/Other"), [1]);
+        assert_eq!(containers("own/Source"), [0]);
+        assert_eq!(containers("own/Source$In"), [0; 0]);
+        assert_eq!(containers("own/Compiled"), [0; 0]);
+
+        // The second module has another JDK
+        let plan = PlatformPlan {
+            jdks: vec![JdkInfo {
+                home: PathBuf::from("/nonexistent/jdk"),
+                version: 17,
+                java_version: "17".to_owned(),
+                src_zip: None,
+            }],
+            module_platforms: vec![0, 1],
+            api_releases: vec![None, None],
+            libraries: Vec::new(),
+        };
+        let class_paths = build_class_paths(&graph, &plan);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(class_paths.view(0).container_index(&mixed), None);
+        assert!(class_paths.view(1).container_index(&mixed).is_some());
+        // The library of the first module is a repackaged jar for the second: the same slot. The other
+        // slots are the same on both platforms, behind the libraries
+        let slot = |platform: u32, jar: &PathBuf| {
+            let container = class_paths.container_index_on(platform, jar)?;
+            class_paths.library_of(container)
+        };
+        assert_eq!(slot(0, &library), Some(0));
+        assert_eq!(slot(1, &mixed), Some(1));
+
+        let mut without = graph.clone();
+        without.modules[1].repackaged_jars.clear();
+        assert_eq!(
+            runtime_class_path(&graph, base_db::ModuleId(1), false).entries,
+            runtime_class_path(&without, base_db::ModuleId(1), false).entries
+        );
+    }
 
     /// 一组里的几个根导入同一个模块时，合并只留第一份：能用的 JDK API 仍按组里最高的 `--release`，
     /// 和根的顺序无关。用不到的库在平台上只占位，按路径找不到；根导入了、没有模块用的库在它的平台上。
@@ -1628,6 +1878,7 @@ mod tests {
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let jar = |name: &str| LibraryData {
@@ -1803,6 +2054,7 @@ mod tests {
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let graph = |modules| ProjectGraph {
@@ -1899,6 +2151,7 @@ mod tests {
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -1931,7 +2184,8 @@ mod tests {
             libraries: vec![lib("/m2/slf4j.jar"), lib("/m2/guava.jar")],
             jdk: None,
         };
-        merge_graph(&mut first, second);
+        let mut paths = MergedPaths::new(&first);
+        merge_graph(&mut first, &mut paths, second);
 
         assert_eq!(first.modules.len(), 3);
         assert_eq!(first.libraries.len(), 2, "guava 只保留一份");
@@ -1966,7 +2220,7 @@ mod tests {
             libraries: Vec::new(),
             jdk: None,
         };
-        merge_graph(&mut first, nested);
+        merge_graph(&mut first, &mut paths, nested);
 
         assert_eq!(first.modules.len(), 5);
         assert_eq!(
@@ -1993,6 +2247,7 @@ mod tests {
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -3121,6 +3376,27 @@ mod tests {
         );
         let (modules, runs) = import();
         assert!(modules == 3 && runs > 2, "{modules} {runs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一个依赖写了两遍、都没有版本号：只提示一次。
+    #[test]
+    fn identical_messages_are_reported_once() {
+        let dir = std::env::temp_dir().join(format!("ja-same-message-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dependency = "<dependency><groupId>g</groupId><artifactId>a</artifactId></dependency>";
+        std::fs::write(
+            dir.join("pom.xml"),
+            format!(
+                "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+                 <dependencies>{dependency}{dependency}</dependencies></project>"
+            ),
+        )
+        .unwrap();
+        let project = load_project(&dir, &LoadOptions::default());
+        let about = |m: &&String| m.contains("g:a ");
+        assert_eq!(project.messages.iter().filter(about).count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

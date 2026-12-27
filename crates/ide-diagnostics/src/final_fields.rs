@@ -234,6 +234,18 @@ fn unassigned_static_fields(body: &ast::ClassBody, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// 类体里有没有构造器、初始化块，或者带赋值的字段初值。
+fn may_assign_fields(body: &ast::ClassBody) -> bool {
+    body.members().any(|member| match member {
+        ast::Member::ConstructorDecl(_) | ast::Member::InitializerBlock(_) => true,
+        ast::Member::FieldDecl(field) => field
+            .syntax()
+            .descendants()
+            .any(|node| assignment_target(&node).is_some()),
+        _ => false,
+    })
+}
+
 /// 要看整个文件（`view` 是整个文件）。
 pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
@@ -255,7 +267,10 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
             continue;
         }
         let Some(body) = decl.body() else { continue };
-        if crate::typeck::lombok_involved(db, class) {
+        // 构造时的赋值顺序不在 Lombok 的文件里分析；没有构造器也没有赋值的地方，字段就一定没有初始化
+        if crate::typeck::lombok_involved(db, class)
+            && (hir::lombok_adds_constructors(db, class) || may_assign_fields(&body))
+        {
             unassigned_static_fields(&body, out);
             continue;
         }

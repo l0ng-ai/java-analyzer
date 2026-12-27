@@ -21,7 +21,7 @@ pub(crate) struct ModuleAccess {
 }
 
 /// 文件所在命名模块的可见性信息。整个文件只算一次：import、类型引用、lambda 目标类型共用。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn module_access(db: &dyn Db, file: SourceFile) -> Option<Arc<ModuleAccess>> {
     if !hir::has_source_modules(db) {
         return None;

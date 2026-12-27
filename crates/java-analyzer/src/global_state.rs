@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::Context;
 use base_db::{ProjectGraph, SourceRootKind};
+use classfile::ClassContainer as _;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
@@ -53,6 +54,7 @@ pub enum Task {
     FilesChanged(Vec<PathBuf>),
     /// `findUsages` 的库类扫描结束：载入这些库文件再回答请求（`None`：没有要载入的）
     LibraryUsagesPlanned {
+        client: ClientId,
         request: Request,
         plan: Option<library_usages::Plan>,
     },
@@ -63,6 +65,7 @@ pub enum Task {
     },
     /// `gradleReload` 在后台跑完：响应请求，刷新成功的根触发重新导入
     GradleReloaded {
+        client: ClientId,
         id: RequestId,
         outcomes: Vec<lsp_ext::GradleReloadOutcome>,
     },
@@ -86,7 +89,7 @@ pub enum Task {
 /// Only stat the archives already on the class path. Watching entire external
 /// Maven/Gradle repositories (or registering thousands of native watches) is
 /// unnecessary, and client watchers are usually limited to the workspace.
-type ArchiveStamps = FxHashMap<PathBuf, Option<(u64, SystemTime)>>;
+pub(crate) type ArchiveStamps = FxHashMap<PathBuf, Option<(u64, SystemTime)>>;
 
 fn archive_stamp(path: &Path) -> Option<(u64, SystemTime)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -97,12 +100,33 @@ fn archive_stamp(path: &Path) -> Option<(u64, SystemTime)> {
 }
 
 fn archive_stamps(graph: &ProjectGraph) -> ArchiveStamps {
-    graph
-        .libraries
-        .iter()
-        .filter(|lib| !lib.jar.is_dir())
-        .map(|lib| (lib.jar.clone(), archive_stamp(&lib.jar)))
+    let repackaged = graph.modules.iter().flat_map(|m| &m.repackaged_jars);
+    let libraries = graph.libraries.iter().map(|lib| &lib.jar);
+    let jars: FxHashSet<&PathBuf> = libraries.chain(repackaged.map(|(jar, _)| jar)).collect();
+    jars.into_iter()
+        .filter(|jar| !jar.is_dir())
+        .map(|jar| (jar.clone(), archive_stamp(jar)))
         .collect()
+}
+
+/// Without the jars that hold only classes of the modules: they are not on the class path, and every
+/// build writes them. A jar that does not exist yet, or is only half written, may be a repackaged one.
+pub(crate) fn watched_archives(
+    mut stamps: ArchiveStamps,
+    class_paths: &base_db::ClassPaths,
+) -> ArchiveStamps {
+    let on_class_path: FxHashSet<&Path> = (0..class_paths.container_count() as u32)
+        .filter_map(|container| class_paths.container_path_at(container))
+        .collect();
+    let has_classes = |jar: &Path| {
+        !classfile::JarContainer::new(jar.to_owned())
+            .class_names()
+            .is_empty()
+    };
+    stamps.retain(|jar, stamp| {
+        stamp.is_none() || on_class_path.contains(jar.as_path()) || !has_classes(jar)
+    });
+    stamps
 }
 
 /// The sender is the lifetime of the polling thread. Polling uses full
@@ -465,7 +489,9 @@ pub struct GlobalState {
     open_by: FxHashMap<PathBuf, FxHashSet<ClientId>>,
     /// 已经从工作区移除、等下一次工程导入完成后清掉的根
     unload_roots: Vec<PathBuf>,
+    /// 换工程用 [`Self::set_project`]：`source_roots` 要一起换
     project: Arc<ProjectGraph>,
+    source_roots: vfs::SourceRootIndex<(base_db::ModuleId, SourceRootKind)>,
     /// 导入得到的工程模型，不含 `library_snapshot` 里的外部库
     base_project: Arc<ProjectGraph>,
     /// 客户端通过 `java-analyzer/replaceLibraries` 提供的外部库
@@ -527,7 +553,7 @@ pub struct GlobalState {
     /// 记录发起它的客户端，shutdown 时只拒绝该客户端自己的延迟请求
     deferred_requests: Vec<(ClientId, Request)>,
     /// 为 `findUsages` 临时载入数据库的库文件：请求回答之后卸掉
-    library_scans: FxHashMap<RequestId, LibraryScan>,
+    library_scans: FxHashMap<(ClientId, RequestId), LibraryScan>,
     /// 临时载入的库文件被几个搜索用着
     library_loads: FxHashMap<PathBuf, usize>,
 }
@@ -568,6 +594,7 @@ impl GlobalState {
             open_by: FxHashMap::default(),
             unload_roots: Vec::new(),
             project: Arc::new(ProjectGraph::default()),
+            source_roots: ProjectGraph::default().source_root_index(),
             base_project: Arc::new(ProjectGraph::default()),
             library_snapshot: library_snapshot::Snapshot::default(),
             managed_fingerprint: None,
@@ -909,7 +936,7 @@ impl GlobalState {
         }
         // 源码目录里的文件回到磁盘上的当前内容。VFS 的磁盘侧可能是旧的：打开之后才建的文件
         // 不一定有监听事件，磁盘侧还是空的，关闭会被当成删除。
-        if self.project.source_root_of(path).is_some() {
+        if self.source_roots.get(path).is_some() {
             let contents = self.read_from_disk(path);
             self.vfs_mut().set_disk_contents(path, contents);
         } else if self.exclusions_of(path).next().is_some() {
@@ -1591,7 +1618,8 @@ impl GlobalState {
                     .ok()
                     .filter(|params| params.scope == lsp_ext::UsagesScope::All)
             {
-                let snap = self.snapshot();
+                let client = self.current_client.unwrap_or(ClientId(0));
+                let snap = self.snapshot_for(client);
                 let lang = snap.lang;
                 let tx = self.task_tx.clone();
                 self.pool.spawn(Tier::Background, move || {
@@ -1602,16 +1630,43 @@ impl GlobalState {
                     }));
                     let plan = match plan {
                         Ok(Ok(plan)) => plan,
-                        // 被编辑取消时照常回答，让客户端去重发
+                        // The plan can be cancelled by another overlapping
+                        // search loading or unloading library files. Dispatching
+                        // without a plan would return an incomplete result as
+                        // success, so ask the original client to retry.
+                        Ok(Err(err)) if err.is::<ide::Cancelled>() => {
+                            let _ = tx.send(Task::Response(
+                                client,
+                                Response::new_err(
+                                    request.id,
+                                    ErrorCode::ContentModified as i32,
+                                    "content modified".to_owned(),
+                                ),
+                            ));
+                            return;
+                        }
                         Ok(Err(err)) => {
-                            if !err.is::<ide::Cancelled>() {
-                                tracing::warn!("无法为 findUsages 载入库类: {err:#}");
-                            }
+                            tracing::warn!("无法为 findUsages 载入库类: {err:#}");
                             None
+                        }
+                        Err(payload) if payload.is::<ide::Cancelled>() => {
+                            let _ = tx.send(Task::Response(
+                                client,
+                                Response::new_err(
+                                    request.id,
+                                    ErrorCode::ContentModified as i32,
+                                    "content modified".to_owned(),
+                                ),
+                            ));
+                            return;
                         }
                         Err(_) => None,
                     };
-                    let _ = tx.send(Task::LibraryUsagesPlanned { request, plan });
+                    let _ = tx.send(Task::LibraryUsagesPlanned {
+                        client,
+                        request,
+                        plan,
+                    });
                 });
                 return;
             }
@@ -1621,16 +1676,22 @@ impl GlobalState {
 
     /// 把临时要搜索的库文件载入数据库。已经在数据库里的（用户打开的）不动。
     fn load_library_files(&mut self, id: &RequestId, plan: library_usages::Plan) {
+        let client = self.current_client.unwrap_or(ClientId(0));
         let mut loaded = Vec::new();
         for path in plan.files {
+            // A second overlapping scan must hold its own reference to a
+            // temporarily loaded file until its own response is delivered.
+            if let Some(count) = self.library_loads.get_mut(&path) {
+                *count += 1;
+                loaded.push(path);
+                continue;
+            }
             let known = self
                 .vfs
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .file_id(&path)
-                .is_some_and(|file_id| {
-                    self.open_files.contains_key(&file_id) || self.library_loads.contains_key(&path)
-                });
+                .is_some_and(|file_id| self.open_files.contains_key(&file_id));
             if known {
                 continue;
             }
@@ -1643,7 +1704,7 @@ impl GlobalState {
         }
         self.apply_file_changes();
         self.library_scans.insert(
-            id.clone(),
+            (client, id.clone()),
             LibraryScan {
                 loaded,
                 complete: plan.complete,
@@ -1652,8 +1713,8 @@ impl GlobalState {
     }
 
     /// 回答了 `findUsages`：结果的 `complete` 以库类扫描是否完整为准，再卸掉临时载入的文件。
-    fn finish_library_scan(&mut self, response: &mut Response) {
-        let Some(scan) = self.library_scans.remove(&response.id) else {
+    fn finish_library_scan(&mut self, client: ClientId, response: &mut Response) {
+        let Some(scan) = self.library_scans.remove(&(client, response.id.clone())) else {
             return;
         };
         if let Some(result) = response.result.as_mut().and_then(|r| r.as_object_mut()) {
@@ -1879,6 +1940,7 @@ impl GlobalState {
                     return;
                 }
             };
+        let client = self.current_client.unwrap_or(ClientId(0));
         let id = request.id.clone();
         let tx = self.task_tx.clone();
         let lang = base_db::lang();
@@ -1894,7 +1956,11 @@ impl GlobalState {
                         message: project_model::gradle_reload(root).err(),
                     })
                     .collect();
-                let _ = tx.send(Task::GradleReloaded { id, outcomes });
+                let _ = tx.send(Task::GradleReloaded {
+                    client,
+                    id,
+                    outcomes,
+                });
             });
         if spawned.is_err() {
             self.respond(Response::new_err(
@@ -2243,9 +2309,9 @@ impl GlobalState {
     /// 源码根以下的部分和磁盘上的名字只差大小写：目录改过名，编辑器用的还是旧路径。
     /// 源码根本身的写法以工程模型为准，不检查。
     fn is_misspelled(&self, path: &Path) -> bool {
-        self.project
-            .source_root_of(path)
-            .and_then(|(_, root)| path.strip_prefix(&root.path).ok())
+        self.source_roots
+            .find(path)
+            .and_then(|(root, _)| path.strip_prefix(root).ok())
             .is_some_and(|relative| {
                 vfs::misspelled_components(path, relative.components().count()) > 0
             })
@@ -2259,10 +2325,23 @@ impl GlobalState {
             .flatten()
     }
 
+    fn watch_class_path(&mut self, stamps: ArchiveStamps) {
+        let stamps = watched_archives(stamps, &self.class_path);
+        self.archive_watcher = watch_archives(stamps, self.task_tx.clone());
+    }
+
     /// 路径是不是类路径上的某个容器（依赖 jar 等）。
     fn is_class_path_entry(&self, path: &Path) -> bool {
         if self.class_path.container_index(path).is_some() {
             return true;
+        }
+        // A repackaged jar may be new. The list is long, and most of the changed files are sources
+        if path.extension().is_some_and(|ext| ext == "jar") {
+            let modules = &self.project.modules;
+            let mut repackaged = modules.iter().flat_map(|m| &m.repackaged_jars);
+            if repackaged.any(|(jar, _)| jar == path) {
+                return true;
+            }
         }
         // 客户端给的路径可能没有解析符号链接
         project_model::canonicalize(path)
@@ -2287,7 +2366,7 @@ impl GlobalState {
             self.class_path.plan(),
         ));
         self.class_path = class_path.clone();
-        self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
+        self.watch_class_path(archive_stamps);
         // 物化过的库源码桩来自旧的类，重新打开时再生成
         self.libraries.clear();
         self.host.apply_change(Change {
@@ -2417,6 +2496,11 @@ impl GlobalState {
     // 变更
     // ------------------------------------------------------------------
 
+    fn set_project(&mut self, project: Arc<ProjectGraph>) {
+        self.source_roots = project.source_root_index();
+        self.project = project;
+    }
+
     fn exclusions_of(&self, path: &Path) -> impl Iterator<Item = &PathBuf> {
         exclusions_of(&self.excluded_folders, &self.roots, path)
     }
@@ -2452,10 +2536,10 @@ impl GlobalState {
         if is_excluded_source(&self.project, &self.excluded_folders, &self.roots, path) {
             return None;
         }
-        Some(match self.project.source_root_of(path) {
-            Some((module, root)) => FileKind::Workspace {
+        Some(match self.source_roots.get(path) {
+            Some(&(module, root)) => FileKind::Workspace {
                 module: Some(module),
-                root: root.kind,
+                root,
             },
             None => FileKind::Workspace {
                 module: None,
@@ -2510,7 +2594,7 @@ impl GlobalState {
             !self.open_files.contains_key(&changed.file_id)
                 // `.editorconfig` 只影响格式化；源码根以外的 Java 文件只在打开时属于工程
                 && !vfs::is_editorconfig(path)
-                && (vfs::is_resource_file(path) || self.project.source_root_of(path).is_some())
+                && (vfs::is_resource_file(path) || self.source_roots.get(path).is_some())
                 // 关闭从没读过磁盘的文件（刚保存、监听事件还没到）也记成删除，那不是磁盘上的改动
                 && !(matches!(changed.kind, ChangeKind::Delete) && path.exists())
         });
@@ -2945,7 +3029,7 @@ impl GlobalState {
             }
         }
         if base_changed || graph_changed {
-            self.project = Arc::new(graph);
+            self.set_project(Arc::new(graph));
             self.host.apply_change(Change {
                 project: Some(self.project.clone()),
                 ..Default::default()
@@ -3003,7 +3087,7 @@ impl GlobalState {
         let (mut graph, _) = library_snapshot::apply(&self.base_project, &self.library_snapshot);
         // 快照里的库不在 base_project 里：挂上的源码包在合并之后也要应用
         self.attach_sources_to_libraries(&mut graph);
-        self.project = Arc::new(graph);
+        self.set_project(Arc::new(graph));
         // 没有外部库时沿用导入线程已经建好的类路径，避免重新索引一遍依赖
         if self.library_snapshot.is_empty() {
             self.class_path = Arc::new(class_path);
@@ -3201,7 +3285,7 @@ impl GlobalState {
             self.reload_requested = false;
             self.start_project_load();
         }
-        self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
+        self.watch_class_path(archive_stamps);
         self.start_fallback_watcher();
         self.start_priming();
         self.refresh_client();
@@ -3250,18 +3334,39 @@ impl GlobalState {
     fn on_task(&mut self, task: Task) {
         match task {
             Task::Response(client, mut response) => {
-                self.finish_library_scan(&mut response);
+                self.finish_library_scan(client, &mut response);
                 self.respond_to(client, response);
             }
-            Task::LibraryUsagesPlanned { request, plan } => {
-                // 扫描期间客户端取消了请求：已经回复过，不必再搜
-                if self.req_queue().incoming.is_completed(&request.id) {
+            Task::LibraryUsagesPlanned {
+                client,
+                request,
+                plan,
+            } => {
+                // A detached daemon has no stdio client. Check the original
+                // client's queue, without recreating it after disconnection.
+                if self
+                    .req_queues
+                    .get(&client)
+                    .is_none_or(|queue| queue.incoming.is_completed(&request.id))
+                {
                     return;
+                }
+                let previous_client = self.current_client.replace(client);
+                let previous_config = self.config.clone();
+                let previous_lang = base_db::lang();
+                if let Some(config) = self.client_configs.get(&client) {
+                    self.config = config.clone();
+                }
+                if let Some(&lang) = self.client_langs.get(&client) {
+                    base_db::set_lang(lang);
                 }
                 if let Some(plan) = plan {
                     self.load_library_files(&request.id, plan);
                 }
                 self.dispatch_now(request);
+                self.current_client = previous_client;
+                self.config = previous_config;
+                base_db::set_lang(previous_lang);
             }
             Task::Diagnostics {
                 url,
@@ -3305,9 +3410,13 @@ impl GlobalState {
                 }
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
-            Task::GradleReloaded { id, outcomes } => {
+            Task::GradleReloaded {
+                client,
+                id,
+                outcomes,
+            } => {
                 let refreshed = outcomes.iter().any(|o| o.message.is_none());
-                self.respond(Response::new_ok(id.clone(), outcomes));
+                self.respond_to(client, Response::new_ok(id, outcomes));
                 if refreshed {
                     self.start_project_load();
                 }
@@ -3379,9 +3488,9 @@ impl GlobalState {
                 self.library_snapshot = snapshot;
                 if path_changed > 0 || contents_changed {
                     self.managed_fingerprint = Some(fingerprint);
-                    self.project = graph;
+                    self.set_project(graph);
                     self.class_path = class_path;
-                    self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
+                    self.watch_class_path(archive_stamps);
                     self.libraries.clear();
                     let (kinds, files, opened, resources) = self.after_class_path_replaced();
                     self.host.apply_change(Change {
@@ -3652,6 +3761,101 @@ mod tests {
     }
 
     #[test]
+    fn gradle_reload_responses_keep_their_detached_client_and_request_id() {
+        let config = Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        );
+        let clients: ClientMap = Default::default();
+        let (first_tx, first_rx) = crossbeam_channel::unbounded();
+        let (second_tx, second_rx) = crossbeam_channel::unbounded();
+        clients.lock().unwrap().insert(ClientId(1), first_tx);
+        clients.lock().unwrap().insert(ClientId(2), second_tx);
+        let mut state = GlobalState::new_daemon(config, clients, Duration::from_secs(60));
+        let id = RequestId::from(7);
+        for client in [ClientId(1), ClientId(2)] {
+            state.current_client = Some(client);
+            state.on_request(Request::new(
+                id.clone(),
+                lsp_ext::GradleReload::METHOD.to_owned(),
+                serde_json::json!({"roots":[]}),
+            ));
+        }
+        state.current_client = None;
+        for _ in 0..2 {
+            let task = state.task_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            state.on_task(task);
+        }
+        for rx in [first_rx, second_rx] {
+            let Message::Response(response) = rx
+                .try_recv()
+                .expect("each originating client receives a response")
+            else {
+                panic!("expected a response");
+            };
+            assert_eq!(response.id, id);
+            assert!(response.error.is_none());
+            assert_eq!(response.result, Some(serde_json::json!([])));
+        }
+    }
+
+    #[test]
+    fn temporary_library_scans_are_client_scoped_and_reference_counted() {
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let clients: ClientMap = Default::default();
+        let (first_tx, first_rx) = crossbeam_channel::unbounded();
+        let (second_tx, second_rx) = crossbeam_channel::unbounded();
+        clients.lock().unwrap().insert(ClientId(1), first_tx);
+        clients.lock().unwrap().insert(ClientId(2), second_tx);
+        let mut state = GlobalState::empty(config, clients);
+        let path = std::env::temp_dir().join(format!(
+            "java-analyzer-shared-library-{}.java",
+            std::process::id()
+        ));
+        std::fs::write(&path, "class SharedLibrary {}").unwrap();
+        let id = RequestId::from(8);
+        for (client, complete) in [(ClientId(1), false), (ClientId(2), true)] {
+            state.current_client = Some(client);
+            state.req_queue().incoming.register(
+                id.clone(),
+                ("java-analyzer/findUsages".to_owned(), Instant::now()),
+            );
+            state.load_library_files(
+                &id,
+                library_usages::Plan {
+                    files: vec![path.clone()],
+                    complete,
+                },
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(state.library_scans.len(), 2);
+        assert_eq!(state.library_loads.get(&path), Some(&2));
+
+        state.current_client = None;
+        let response =
+            || Response::new_ok(id.clone(), serde_json::json!({"usages":[],"complete":true}));
+        state.on_task(Task::Response(ClientId(1), response()));
+        assert_eq!(state.library_loads.get(&path), Some(&1));
+        let Message::Response(first) = first_rx.try_recv().unwrap() else {
+            panic!("expected response");
+        };
+        assert_eq!(first.result.unwrap()["complete"], false);
+        state.on_task(Task::Response(ClientId(2), response()));
+        assert!(state.library_loads.is_empty());
+        assert!(state.library_scans.is_empty());
+        let Message::Response(second) = second_rx.try_recv().unwrap() else {
+            panic!("expected response");
+        };
+        assert_eq!(second.result.unwrap()["complete"], true);
+    }
+
+    #[test]
     fn send_to_does_not_fall_back_to_primary_client() {
         let config = Arc::new(Config::new(
             &lsp_types::ClientCapabilities::default(),
@@ -3673,5 +3877,34 @@ mod tests {
             primary_rx.try_recv().is_err(),
             "发给已断开客户端的消息不能回退给 0 号主客户端"
         );
+    }
+
+    /// 类路径上的 jar 按客户端给的路径找，找不到再按解析符号链接之后的路径找。
+    #[test]
+    #[cfg(unix)]
+    fn class_path_entries_are_found_through_symlinks() {
+        // 用目录代替 jar：目录不写索引缓存
+        let project = crate::tests::TempProject::new(&[
+            ("real/a.jar/entry", ""),
+            ("real/other.jar/entry", ""),
+        ]);
+        std::os::unix::fs::symlink(project.path("real"), project.path("link")).unwrap();
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let entries = |on_class_path: &str| {
+            let mut state = GlobalState::empty(config.clone(), Default::default());
+            let container = classfile::DirContainer::new(project.path(on_class_path));
+            state.class_path = Arc::new(base_db::ClassPaths::single(classfile::ClassPath::build(
+                vec![Arc::new(container)],
+            )));
+            ["real/a.jar", "link/a.jar", "link/other.jar"]
+                .map(|path| state.is_class_path_entry(&project.path(path)))
+        };
+        assert_eq!(entries("real/a.jar"), [true, true, false]);
+        // 类路径本身写的是链接时，只有原样的路径对得上
+        assert_eq!(entries("link/a.jar"), [false, true, false]);
     }
 }

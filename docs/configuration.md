@@ -168,11 +168,15 @@ set `preview = true`.
   there or in `maven.profiles` are activated (or deactivated with `!id`) in the project's POMs and their parents.
   The static importer uses the local repository
   and calls Maven when needed if `maven.useCli` allows it. Every Maven invocation logs its
-  reason, command line and elapsed time. `JA_LOG=project_model=info` also shows module counts,
-  the local repository, static import time and missing artifact counts.
+  reason, command line and elapsed time. When Maven fails, the import warning quotes the first
+  error it reported, up to anything that could contain a credential, such as a repository URL.
+  Run the logged command to see the whole output. `JA_LOG=project_model=info` also shows module
+  counts, the local repository, static import time and missing artifact counts.
 - **Gradle** runs `./gradlew` or `gradle` with an init script. The `javaAnalyzerModel` task
   exports source directories, compile class paths, project group and name for each subproject.
   It resolves dependencies without compiling. Both Groovy and Kotlin DSL builds work.
+  Classes that no project compiles, such as a relocated library, are also found in the jars that
+  the build puts in its build directories, once those jars are built.
   Unresolved dependencies are recorded for workspace linking, while resolved dependencies
   remain on the class path. When something is unresolved, the importer retries offline and
   merges artifacts still present in the Gradle cache, so an unreachable repository does not

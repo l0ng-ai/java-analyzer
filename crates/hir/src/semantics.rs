@@ -4,10 +4,10 @@ use std::{cell::RefCell, sync::Arc};
 
 use base_db::{Db, SourceFile};
 use hir_def::{
-    class_at_decl, class_data, class_decl_file, file_scope, lookup_class, lower_type, member_type,
-    methods_named, package_exists, resolve_qualified_class, resolve_qualified_class_visible,
-    resolve_type_path, source_map, ClassId, FieldId, GenericOwner, MethodId, Name, TypeNs,
-    TypeParamId, TypeScope,
+    class_at_decl, class_data, class_decl_file, file_scope, lookup_any_class, lower_type,
+    member_type, methods_named, package_exists, resolve_qualified_class,
+    resolve_qualified_class_visible, resolve_type_path, source_map, ClassId, FieldId, GenericOwner,
+    MethodId, Name, TypeNs, TypeParamId, TypeScope,
 };
 use hir_ty::{
     infer, lookup_field, lookup_methods, lower_type_ref, BodyId, BodyTree, InferenceResult,
@@ -904,6 +904,6 @@ impl<'db> Semantics<'db> {
         platform: hir_def::Platform,
         binary_name: &str,
     ) -> Option<ClassId> {
-        lookup_class(self.db, platform, binary_name)
+        lookup_any_class(self.db, platform, binary_name)
     }
 }
