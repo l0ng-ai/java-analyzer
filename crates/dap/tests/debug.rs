@@ -1183,6 +1183,38 @@ public class Fields {
 }
 "#;
 
+#[test]
+fn primitive_casts_require_compatible_boxed_reference_type() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "primitive_reference_cast");
+    for expression in [
+        "(String) 1",
+        "(Long) 1",
+        "(Byte) 1",
+        "(Boolean) 1",
+        "(Integer) true",
+        "(int[]) 1",
+    ] {
+        let error = evaluate_error(&mut client, frame, expression);
+        assert!(error.contains("cannot be cast"), "{expression}: {error}");
+    }
+    for (expression, expected) in [
+        ("((Integer) 1).intValue()", "1"),
+        ("((Long) 1L).longValue()", "1"),
+        ("((Number) 1).intValue()", "1"),
+        ("((Object) 1) instanceof Integer", "true"),
+        ("((java.io.Serializable) true) instanceof Boolean", "true"),
+        ("((Comparable) 1) instanceof Integer", "true"),
+        ("(String) null == null", "true"),
+        ("(int) 1L", "1"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    let error = evaluate_error(&mut client, frame, "(String) (Object) Integer.valueOf(1)");
+    assert!(error.contains("ClassCastException"), "{error}");
+    finish_fragments(client, &dir, thread);
+}
+
 /// 字段不按运行时类型分派：隐藏字段由表达式的静态类型决定，静态字段不读接收者。
 #[test]
 fn evaluate_fields_use_the_static_type() {
