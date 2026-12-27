@@ -2099,6 +2099,102 @@ mod tests {
     }
 
     #[test]
+    fn configured_instance_logger_flags_and_generated_members() {
+        let lower = |text: &str, config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(text).tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            ClassData::clone(&tree.classes[0])
+        };
+        let text =
+            "@lombok.extern.java.Log @lombok.Data @lombok.With class A { final String name; }";
+        let mut config = super::LombokConfig::default();
+        let flags = |data: &ClassData, name: &str| data.field_named(name).unwrap().1.flags;
+        assert!(flags(&lower(text, &config), "log").is_static());
+
+        config.apply_file("LOMBOK.LOG.FIELDISSTATIC = FaLsE\nlombok.log.fieldName = LOGGER");
+        let data = lower(text, &config);
+        let logger = flags(&data, "LOGGER");
+        assert!(!logger.is_static(), "{logger:?}");
+        assert!(logger.is_final() && logger.visibility() == Visibility::Private);
+        assert!(data
+            .methods
+            .iter()
+            .any(|m| m.name == "getLOGGER" && !m.flags.is_static()));
+        assert!(!data
+            .methods
+            .iter()
+            .any(|m| m.name == "setLOGGER" || m.name == "withLOGGER"));
+        assert!(data
+            .methods
+            .iter()
+            .any(|m| m.is_constructor && m.params.len() == 1));
+        assert!(!data
+            .methods
+            .iter()
+            .any(|m| m.is_constructor && m.params.len() != 1));
+
+        config.apply_file("lombok.log.fieldIsStatic = TRUE");
+        assert!(flags(&lower(text, &config), "LOGGER").is_static());
+        config.apply_file("lombok.log.fieldIsStatic = false");
+        config.apply_file("clear LoMbOk.Log.FieldIsStatic");
+        assert!(flags(&lower(text, &config), "LOGGER").is_static());
+
+        // An unmodelled imported config can restore the static default.
+        config.apply_file("lombok.log.fieldIsStatic = false");
+        config.apply_file("import settings.config");
+        assert!(flags(&lower(text, &config), "LOGGER").is_static());
+
+        // Local explicit values override imports and inherited values.
+        config.apply_file("import settings.config\nlombok.log.fieldIsStatic = false");
+        let declared = lower(
+            "@lombok.extern.java.Log class A { static int LOGGER; }",
+            &config,
+        );
+        assert!(flags(&declared, "LOGGER").is_static());
+        assert_eq!(declared.fields.len(), 1);
+        let enumeration = lower("@lombok.extern.java.Log enum A { INSTANCE }", &config);
+        assert!(!flags(&enumeration, "LOGGER").is_static());
+        let record = lower("@lombok.extern.java.Log record A(int x) {}", &config);
+        assert!(flags(&record, "LOGGER").is_static());
+
+        let parsed = CompilationUnit::parse(
+            "@lombok.extern.java.Log @lombok.Builder class A { final String name; }",
+        )
+        .tree();
+        let (tree, _) = crate::lower::lower_file_with(&parsed, || "A.java".into(), &config);
+        let builder = tree.classes.iter().find(|c| c.name == "ABuilder").unwrap();
+        assert!(builder.field_named("name").is_some());
+        assert!(builder.field_named("LOGGER").is_none());
+    }
+
+    #[test]
+    fn logger_config_line_boundaries() {
+        let parse = |text: &str| {
+            let mut config = super::LombokConfig::default();
+            config.apply_file(text);
+            let root = CompilationUnit::parse("@lombok.extern.java.Log class A {}").tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), &config);
+            tree.classes[0]
+                .field_named("log")
+                .unwrap()
+                .1
+                .flags
+                .is_static()
+        };
+        for sep in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            assert!(!parse(&format!(
+                "lombok.log.fieldIsStatic = true{sep}lombok.log.fieldIsStatic = false"
+            )));
+            assert!(parse(&format!(
+                "lombok.log.fieldIsStatic = false{sep}lombok.log.fieldIsStatic = true"
+            )));
+            assert!(super::LombokConfig::stops_bubbling(&format!(
+                "lombok.log.fieldIsStatic = false{sep}config.stopBubbling = true"
+            )));
+        }
+    }
+
+    #[test]
     fn custom_log_declaration_gives_logger_type() {
         let declaration = "com.foo.Log com.foo.LogFactory.create(TOPIC)";
         let mut config = super::LombokConfig::default();
