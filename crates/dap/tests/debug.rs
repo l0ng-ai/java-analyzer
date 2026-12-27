@@ -5348,6 +5348,7 @@ public class Main {
     static Main absent = null, live = new Main();
     static Child child = null, liveChild = new Child();
     static int[] absentArray = null;
+    static Face absentFace = null, liveFace = new Face() {};
     static int reset() { trace = ""; return 0; }
     static int argument() { trace += "a"; return 4; }
     static Object objectArgument() { trace += "o"; return new Object(); }
@@ -5364,6 +5365,10 @@ public class Main {
     }
 }
 class Child extends Main {}
+interface Face {
+    default int method(int n) { Main.trace += "m"; return n + 4; }
+    static int forbidden(int n) { Main.trace += "s"; return n; }
+}
 "#;
     write(&source, text);
     let out = dir.join("out");
@@ -5423,6 +5428,13 @@ class Child extends Main {}
         ("live.instance(argument())", true, "5", "am"),
         ("liveChild.stat(argument())", true, "6", "as"),
         ("Main.stat(argument())", true, "6", "as"),
+        (
+            "absentFace.method(argument())",
+            false,
+            "NullPointerException",
+            "a",
+        ),
+        ("liveFace.method(argument())", true, "8", "am"),
     ];
     let mut failures = Vec::new();
     for (expression, success, expected, trace) in cases {
@@ -5449,6 +5461,16 @@ class Child extends Main {}
         {
             failures.push(format!("{expression}: {response}, trace={observed_trace}; expected {expected}, trace={trace}"));
         }
+    }
+    // Java does not allow a static interface method through an instance
+    // expression. Do not invoke it just because a null type now resolves.
+    assert_eq!(client.evaluate(frame, "reset()"), "0");
+    let response = client.response("evaluate", json!({"expression": "absentFace.forbidden(argument())", "frameId": frame, "context": "watch"}));
+    let trace = client.evaluate(frame, "trace");
+    if response["success"] != json!(false) || trace.contains('s') {
+        failures.push(format!(
+            "Static interface method accepted through instance: {response}, trace={trace}"
+        ));
     }
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
