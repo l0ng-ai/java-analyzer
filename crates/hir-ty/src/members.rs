@@ -299,12 +299,12 @@ fn same_signature(
     if other_params == params {
         return true;
     }
+    // Overloads of one name are compared pairwise: most pairs end here, without a `method_sig` lookup
+    if other.class == id.class || other_params.len() != params.len() {
+        return false;
+    }
     let n_type_params = method_sig(db, id).n_type_params;
-    if n_type_params == 0
-        || other_params.len() != params.len()
-        || other.class == id.class
-        || method_sig(db, other).n_type_params != n_type_params
-    {
+    if n_type_params == 0 || method_sig(db, other).n_type_params != n_type_params {
         return false;
     }
     let renamed = renamed_type_params(db, id, other);
