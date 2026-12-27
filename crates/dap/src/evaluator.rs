@@ -124,7 +124,18 @@ pub(crate) struct Imports {
 enum ArgType {
     Primitive(u8),
     Null,
-    Ref { class: u64, signature: String },
+    Ref {
+        class: Option<u64>,
+        signature: String,
+    },
+}
+
+/// Keep an explicit cast's reference type separately from the value. Runtime
+/// class tags are useful for ordinary debugger expressions with erased or
+/// missing source types, but must not override a cast written by the user.
+struct Argument {
+    value: Val,
+    explicit_reference: Option<String>,
 }
 
 impl ArgType {
@@ -1220,6 +1231,14 @@ impl Session {
     }
 
     fn eval_cast(&mut self, cx: &mut Cx, cast: &ast::CastExpr) -> anyhow::Result<Val> {
+        self.eval_cast_with_type(cx, cast).map(|(value, _)| value)
+    }
+
+    fn eval_cast_with_type(
+        &mut self,
+        cx: &mut Cx,
+        cast: &ast::CastExpr,
+    ) -> anyhow::Result<(Val, String)> {
         let ty = cast.ty().context(incomplete())?;
         let signature = self.with_passive_type_lookup(cx, |this, cx| this.resolve_type(cx, &ty))?;
         let value = self.eval(cx, &operand(cast.expr())?)?;
@@ -1233,10 +1252,10 @@ impl Session {
             })?;
             let converted = eval::convert_primitive(primitive, signature.as_bytes()[0])
                 .map_err(anyhow::Error::msg)?;
-            return Ok(Val::Jdwp(converted, Some(signature)));
+            return Ok((Val::Jdwp(converted, Some(signature.clone())), signature));
         }
         let vm = cx.vm.clone();
-        match value {
+        let value = match value {
             Val::Str(text) => {
                 anyhow::ensure!(
                     self.signature_is_subtype(cx, STRING, &signature)?,
@@ -1246,7 +1265,7 @@ impl Session {
                         signature_to_type_name(&signature)
                     )
                 );
-                Ok(Val::Str(text))
+                Val::Str(text)
             }
             Val::Jdwp(value, _) if eval::primitive_tag(&value).is_some() => {
                 // Casting from a primitive to a reference permits boxing
@@ -1266,10 +1285,10 @@ impl Session {
                     )
                 );
                 let boxed = self.box_value(cx, value)?;
-                Ok(Val::Jdwp(boxed, Some(signature)))
+                Val::Jdwp(boxed, Some(signature.clone()))
             }
             Val::Jdwp(value @ Value::Object { id: 0, .. }, _) => {
-                Ok(Val::Jdwp(value, Some(signature)))
+                Val::Jdwp(value, Some(signature.clone()))
             }
             Val::Jdwp(value @ Value::Object { id, .. }, _) => {
                 let class = vm.object_type(id)?;
@@ -1283,14 +1302,15 @@ impl Session {
                         signature_to_type_name(&signature)
                     )
                 );
-                Ok(Val::Jdwp(value, Some(signature)))
+                Val::Jdwp(value, Some(signature.clone()))
             }
             _ => bail!(tr!(
                 "`{}` 不是值",
                 "`{}` is not a value",
                 cast.syntax().text()
             )),
-        }
+        };
+        Ok((value, signature))
     }
 
     // ---------------------------------------------------------------
@@ -1648,6 +1668,26 @@ impl Session {
     // 方法调用和新建对象
     // ---------------------------------------------------------------
 
+    fn eval_argument(&mut self, cx: &mut Cx, mut expr: ast::Expr) -> anyhow::Result<Argument> {
+        while let ast::Expr::ParenExpr(paren) = expr {
+            expr = operand(paren.expr())?;
+        }
+        if let ast::Expr::CastExpr(cast) = expr {
+            let (value, signature) = self.eval_cast_with_type(cx, &cast)?;
+            let explicit_reference =
+                (signature.starts_with('L') || signature.starts_with('[')).then_some(signature);
+            Ok(Argument {
+                value,
+                explicit_reference,
+            })
+        } else {
+            Ok(Argument {
+                value: self.eval(cx, &expr)?,
+                explicit_reference: None,
+            })
+        }
+    }
+
     fn eval_call(&mut self, cx: &mut Cx, call: &ast::MethodCall) -> anyhow::Result<Val> {
         let name = call.name_ref().context(incomplete())?.text().to_string();
         anyhow::ensure!(
@@ -1734,7 +1774,7 @@ impl Session {
         let mut args = Vec::new();
         if let Some(list) = call.arg_list() {
             for arg in list.args() {
-                args.push(self.eval(cx, &arg)?);
+                args.push(self.eval_argument(cx, arg)?);
             }
         }
 
@@ -1896,7 +1936,7 @@ impl Session {
         let mut args = Vec::new();
         if let Some(list) = new.arg_list() {
             for arg in list.args() {
-                args.push(self.eval(cx, &arg)?);
+                args.push(self.eval_argument(cx, arg)?);
             }
         }
         let constructors: Vec<(u64, MethodInfo)> = vm
@@ -2092,7 +2132,7 @@ impl Session {
         target: Target,
         name: &str,
         candidates: &[(u64, MethodInfo)],
-        args: Vec<Val>,
+        args: Vec<Argument>,
     ) -> anyhow::Result<Val> {
         let (method, values) = self.prepare_call(cx, name, candidates, args)?;
         let declaring = candidates
@@ -2148,7 +2188,7 @@ impl Session {
         cx: &mut Cx,
         name: &str,
         candidates: &[(u64, MethodInfo)],
-        args: Vec<Val>,
+        args: Vec<Argument>,
     ) -> anyhow::Result<(MethodInfo, Vec<Value>)> {
         let mut types = Vec::with_capacity(args.len());
         for arg in &args {
@@ -2206,9 +2246,26 @@ impl Session {
         ))
     }
 
-    fn arg_type(&mut self, cx: &mut Cx, arg: &Val) -> anyhow::Result<ArgType> {
+    fn arg_type(&mut self, cx: &mut Cx, arg: &Argument) -> anyhow::Result<ArgType> {
+        if let Some(signature) = &arg.explicit_reference {
+            let object = match &arg.value {
+                Val::Jdwp(value, _) => value.object_id().unwrap_or(0),
+                _ => 0,
+            };
+            // Array assignability follows the declared component type, even
+            // if that exact array class has never been instantiated.
+            let class = if signature.starts_with('[') {
+                None
+            } else {
+                self.declared_class(cx, object, signature)?
+            };
+            return Ok(ArgType::Ref {
+                class,
+                signature: signature.clone(),
+            });
+        }
         let vm = cx.vm.clone();
-        Ok(match arg {
+        Ok(match &arg.value {
             Val::Jdwp(value, _) => match eval::primitive_tag(value) {
                 Some(tag) => ArgType::Primitive(tag),
                 None => match value.object_id() {
@@ -2216,17 +2273,17 @@ impl Session {
                     Some(id) => {
                         let class = vm.object_type(id)?;
                         ArgType::Ref {
-                            class,
+                            class: Some(class),
                             signature: vm.class_signature(class)?,
                         }
                     }
                 },
             },
             Val::Str(_) => ArgType::Ref {
-                class: loaded_class(&vm, STRING)?.context(trs!(
+                class: Some(loaded_class(&vm, STRING)?.context(trs!(
                     "找不到 java.lang.String",
                     "Cannot find java.lang.String"
-                ))?,
+                ))?),
                 signature: STRING.to_owned(),
             },
             Val::Type { signature, .. } => {
@@ -2263,7 +2320,19 @@ impl Session {
                 self.signature_is_subtype(cx, boxed, param)
             }
             ArgType::Primitive(_) => Ok(false),
-            ArgType::Ref { class, signature } => is_subtype(&vm, *class, signature, param),
+            ArgType::Ref { class, signature } => {
+                if signature == param || param == OBJECT {
+                    Ok(true)
+                } else if let Some(class) = class {
+                    is_subtype(&vm, *class, signature, param)
+                } else if let Some(component) = signature.strip_prefix('[') {
+                    array_component_is_subtype(&vm, component, param)
+                } else {
+                    // A null reference with multiple same-name loaded
+                    // classes has no reliable loader identity. Do not guess.
+                    Ok(false)
+                }
+            }
         }
     }
 
@@ -2327,12 +2396,12 @@ impl Session {
     fn convert_args(
         &mut self,
         cx: &mut Cx,
-        args: Vec<Val>,
+        args: Vec<Argument>,
         params: &[String],
         varargs: bool,
     ) -> anyhow::Result<Vec<Value>> {
         let mut values = Vec::with_capacity(params.len());
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().map(|arg| arg.value);
         let fixed = if varargs {
             params.len() - 1
         } else {
@@ -2834,19 +2903,7 @@ pub(crate) fn is_subtype(
         return Ok(true);
     }
     if let Some(component) = signature.strip_prefix('[') {
-        if matches!(target, "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;") {
-            return Ok(true);
-        }
-        let Some(target_component) = target.strip_prefix('[') else {
-            return Ok(false);
-        };
-        if is_primitive_signature(component) || is_primitive_signature(target_component) {
-            return Ok(false);
-        }
-        return match loaded_class(vm, component)? {
-            Some(component_class) => is_subtype(vm, component_class, component, target_component),
-            None => Ok(false),
-        };
+        return array_component_is_subtype(vm, component, target);
     }
     let mut types = vm.class_chain(class)?;
     let mut seen: HashSet<u64> = types.iter().copied().collect();
@@ -2863,6 +2920,38 @@ pub(crate) fn is_subtype(
         i += 1;
     }
     Ok(false)
+}
+
+/// Array subtyping depends on the component descriptor, not whether this
+/// particular array class has been loaded. A typed null can therefore use
+/// the same covariance rules as a materialized array, including nested
+/// primitive arrays.
+fn array_component_is_subtype(vm: &Vm, component: &str, target: &str) -> anyhow::Result<bool> {
+    if matches!(
+        target,
+        OBJECT | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
+    ) {
+        return Ok(true);
+    }
+    let Some(target_component) = target.strip_prefix('[') else {
+        return Ok(false);
+    };
+    if component == target_component {
+        return Ok(true);
+    }
+    if is_primitive_signature(component) || is_primitive_signature(target_component) {
+        return Ok(false);
+    }
+    if let Some(nested) = component.strip_prefix('[') {
+        return array_component_is_subtype(vm, nested, target_component);
+    }
+    if target_component == OBJECT {
+        return Ok(true);
+    }
+    match loaded_class(vm, component)? {
+        Some(component_class) => is_subtype(vm, component_class, component, target_component),
+        None => Ok(false),
+    }
 }
 
 /// 内部类实例的外层实例链（`this$0` 字段）。
