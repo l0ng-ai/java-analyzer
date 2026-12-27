@@ -456,7 +456,7 @@ impl<'a> Eval<'a> {
         let declarator = self
             .root
             .as_ref()?
-            .covering_element(data.decl_range)
+            .covering_element(self.result.local_decl_range(id))
             .ancestors()
             .find_map(ast::VariableDeclarator::cast)?;
         let decl = declarator.syntax().parent()?;

@@ -451,12 +451,13 @@ fn roots_in_scope(ctx: &CompletionContext<'_>, scope: &ExprScope) -> Vec<Root> {
     let db = ctx.db;
     let mut roots = Vec::new();
     let mut hidden: FxHashSet<SmolStr> = ctx.lambda_params.iter().cloned().collect();
-    for local in &scope.locals {
+    for visible in &scope.locals {
+        let local = &visible.local;
         if local.kind == LocalKind::LocalClassMethod {
             continue;
         }
         hidden.insert(local.name.clone());
-        if Some(local.decl_range) != scope.declaring && is_root_local(ctx, local) {
+        if Some(visible.decl_range) != scope.declaring && is_root_local(ctx, local) {
             roots.push(Root {
                 name: local.name.clone(),
                 ty: local.ty.clone(),

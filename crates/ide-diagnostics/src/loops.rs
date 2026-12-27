@@ -175,7 +175,7 @@ fn check_concat(
     let Some(local) = concatenated_local(db, result, assign) else {
         return;
     };
-    let decl = result.local(local).decl_range;
+    let decl = result.local_decl_range(local);
     // 最近的循环（不跨过 lambda / 类体）在变量的声明之外
     let Some(lp) = assign
         .syntax()

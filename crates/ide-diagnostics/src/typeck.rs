@@ -233,10 +233,11 @@ fn final_assignments(
         let Some(targets) = local_targets.get(&idx) else {
             continue;
         };
-        if !body.text_range().contains_range(local.decl_range) {
+        let decl_range = result.local_decl_range(idx as u32);
+        if !body.text_range().contains_range(decl_range) {
             continue;
         }
-        let decl = match body.covering_element(local.decl_range) {
+        let decl = match body.covering_element(decl_range) {
             syntax::NodeOrToken::Node(node) => Some(node),
             syntax::NodeOrToken::Token(token) => token.parent(),
         };
@@ -729,13 +730,14 @@ fn not_effectively_final(
             };
             let id = local_of(&name)?;
             let local = result.local(id);
-            if boundary(&name, local.decl_range).is_some() {
+            let decl_range = result.local_decl_range(id);
+            if boundary(&name, decl_range).is_some() {
                 captured_writes.insert(name.text_range());
             } else if !reassigned.contains(&id) {
                 return None;
             }
-            (resolved_between(&name, local.decl_range)
-                && is_non_final_local(db, platform, body, local))
+            (resolved_between(&name, decl_range)
+                && is_non_final_local(db, platform, body, local, decl_range))
             .then_some(id)
         })
         .collect();
@@ -772,11 +774,12 @@ fn not_effectively_final(
             continue;
         };
         let local = result.local(id);
+        let decl_range = result.local_decl_range(id);
         if in_case_label(&name)
             || in_type_position(&name)
             || unassigned.contains(&name.text_range())
             || !(reassigned.contains(&id) || captured_writes.contains(&name.text_range()))
-            || !resolved_between(&name, local.decl_range)
+            || !resolved_between(&name, decl_range)
         {
             continue;
         }
@@ -792,10 +795,10 @@ fn not_effectively_final(
             ));
             continue;
         }
-        if declared_in_field_initializer(body, local.decl_range) {
+        if declared_in_field_initializer(body, decl_range) {
             continue;
         }
-        let Some(boundary) = boundary(&name, local.decl_range) else {
+        let Some(boundary) = boundary(&name, decl_range) else {
             continue;
         };
         let message = match boundary.kind() {
@@ -941,12 +944,13 @@ fn is_non_final_local(
     platform: hir::Platform,
     body: &SyntaxNode,
     local: &hir::LocalData,
+    decl_range: TextRange,
 ) -> bool {
     // 记录紧凑构造器的形参声明在体外
-    if !body.text_range().contains_range(local.decl_range) {
+    if !body.text_range().contains_range(decl_range) {
         return false;
     }
-    let node = match body.covering_element(local.decl_range) {
+    let node = match body.covering_element(decl_range) {
         syntax::NodeOrToken::Node(node) => Some(node),
         syntax::NodeOrToken::Token(token) => token.parent(),
     };
@@ -977,7 +981,7 @@ fn is_non_final_local(
         && owner
             .children()
             .find_map(ast::Name::cast)
-            .is_some_and(|n| n.syntax().text_range() == local.decl_range)
+            .is_some_and(|n| n.syntax().text_range() == decl_range)
 }
 
 /// 访问发生处最内层的类：体内的局部类、匿名类优先，否则是包含它的具名类。
@@ -1553,13 +1557,14 @@ fn static_context(
         }
         if let Some(Resolution::Local(id)) = result.resolution(name.text_range()) {
             let local = result.local(*id);
+            let decl_range = result.local_decl_range(*id);
             if parent.kind() == SyntaxKind::NAME_EXPR
                 && !matches!(
                     local.kind,
                     LocalKind::LocalClassField | LocalKind::LocalClassMethod
                 )
-                && !local.decl_range.is_empty()
-                && static_capture_barrier(db, sema, file, &name, local.decl_range)
+                && !decl_range.is_empty()
+                && static_capture_barrier(db, sema, file, &name, decl_range)
             {
                 out.push(error(
                     name.text_range(),
@@ -1906,9 +1911,9 @@ fn check_constructor_access(
         return;
     }
     // 实参不适用时 javac 报的是 "no suitable constructor"，不是访问错误
-    if result.diagnostics().iter().any(|diag| {
-        matches!(diag.kind, hir::InferDiagnosticKind::ArgumentMismatch { .. })
-            && (diag.range == name_range || diag.range == args.syntax().text_range())
+    if result.diagnostics().any(|(range, kind)| {
+        matches!(kind, hir::InferDiagnosticKind::ArgumentMismatch { .. })
+            && (range == name_range || range == args.syntax().text_range())
     }) {
         return;
     }
@@ -5119,10 +5124,11 @@ fn selector_type_declared(
         return false;
     };
     let local = result.local(*id);
+    let decl_range = result.local_decl_range(*id);
     match local.kind {
         LocalKind::Param => true,
-        LocalKind::Local if body.text_range().contains_range(local.decl_range) => {
-            let decl = match body.covering_element(local.decl_range) {
+        LocalKind::Local if body.text_range().contains_range(decl_range) => {
+            let decl = match body.covering_element(decl_range) {
                 syntax::NodeOrToken::Node(node) => Some(node),
                 syntax::NodeOrToken::Token(token) => token.parent(),
             };
@@ -7828,10 +7834,7 @@ fn qualified_super_constructor_receiver(
     // Do not derive another error from a failed or ambiguous expression.
     // In particular, the inferred result of an unresolved method invocation
     // can be a tentative overload result rather than the actual receiver type.
-    if result
-        .diagnostics()
-        .iter()
-        .any(|d| range.contains_range(d.range))
+    if result.diagnostics().any(|(r, _)| range.contains_range(r))
         || qualifier
             .syntax()
             .descendants()
@@ -11896,10 +11899,11 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if features.writes
             && (features.capture
                 || features.resource
-                || result
-                    .locals()
-                    .iter()
-                    .any(|local| !node.text_range().contains_range(local.decl_range)))
+                || result.locals().iter().enumerate().any(|(idx, _local)| {
+                    !node
+                        .text_range()
+                        .contains_range(result.local_decl_range(idx as u32))
+                }))
         {
             not_effectively_final(db, sema, file, &node, &result, &reassigned, out);
         }

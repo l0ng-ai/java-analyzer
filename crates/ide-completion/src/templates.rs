@@ -159,26 +159,26 @@ pub(crate) fn statement_templates(acc: &mut Completions, ctx: &CompletionContext
     }
     let db = ctx.db;
     // 离光标最近的在前
-    let locals: Vec<LocalData> = crate::completions::visible_locals(ctx)
+    let locals = crate::completions::visible_locals(ctx)
         .into_iter()
         .filter(|l| {
             !matches!(
-                l.kind,
+                l.local.kind,
                 LocalKind::LocalClassField | LocalKind::LocalClassMethod
             )
         })
-        .collect();
-    let taken: Vec<String> = locals.iter().map(|l| l.name.to_string()).collect();
+        .collect::<Vec<_>>();
+    let taken: Vec<String> = locals.iter().map(|l| l.local.name.to_string()).collect();
     let add = |acc: &mut Completions, label: &str, detail: &str, body: String| {
         acc.add_snippet(ctx, label, detail, &body, score::SNIPPET);
     };
 
     if let Some(nearest) = locals.first() {
-        let name = esc(&nearest.name);
+        let name = esc(&nearest.local.name);
         add(
             acc,
             "soutv",
-            &format!("System.out.println(\"{0} = \" + {0})", nearest.name),
+            &format!("System.out.println(\"{0} = \" + {0})", nearest.local.name),
             format!("System.out.println(\"{name} = \" + {name});$0"),
         );
     }
@@ -191,18 +191,18 @@ pub(crate) fn statement_templates(acc: &mut Completions, ctx: &CompletionContext
         .and_then(|t| t.parent_ancestors().find_map(ast::MethodDecl::cast));
     if let Some(method) = &method {
         let params_range = method.param_list().map(|p| p.syntax().text_range());
-        let mut params: Vec<&LocalData> = locals
+        let mut params = locals
             .iter()
             .filter(|l| {
-                l.kind == LocalKind::Param
+                l.local.kind == LocalKind::Param
                     && params_range.is_some_and(|r| r.contains_range(l.decl_range))
             })
-            .collect();
+            .collect::<Vec<_>>();
         params.sort_by_key(|l| l.decl_range.start());
         if !params.is_empty() {
             let parts: Vec<String> = params
                 .iter()
-                .map(|p| format!("\"{0} = \" + {0}", esc(&p.name)))
+                .map(|p| format!("\"{0} = \" + {0}", esc(&p.local.name)))
                 .collect();
             add(
                 acc,
@@ -235,28 +235,28 @@ pub(crate) fn statement_templates(acc: &mut Completions, ctx: &CompletionContext
     add(acc, "thr", "throw new", "throw new $0".to_owned());
 
     // 遍历最近的可迭代变量 / 数组变量
-    if let Some(collection) = locals.iter().find(|l| is_iterable(ctx, l)) {
-        if let Some(element) = element_type(ctx, &collection.ty) {
-            let elem_name = element_name(ctx, &collection.name, &element, &taken);
+    if let Some(collection) = locals.iter().find(|l| is_iterable(ctx, &l.local)) {
+        if let Some(element) = element_type(ctx, &collection.local.ty) {
+            let elem_name = element_name(ctx, &collection.local.name, &element, &taken);
             let ty = type_text(ctx, &element);
             add(
                 acc,
                 "iter",
-                &format!("for ({ty} {elem_name} : {})", collection.name),
+                &format!("for ({ty} {elem_name} : {})", collection.local.name),
                 format!(
                     "for (${{1:{}}} ${{2:{}}} : {}) {{\n    $0\n}}",
                     esc(&ty),
                     esc(&elem_name),
-                    esc(&collection.name)
+                    esc(&collection.local.name)
                 ),
             );
         }
     }
-    if let Some(array) = locals.iter().find(|l| matches!(l.ty, Ty::Array(_))) {
-        if let Ty::Array(element) = &array.ty {
-            let elem_name = element_name(ctx, &array.name, element, &taken);
+    if let Some(array) = locals.iter().find(|l| matches!(l.local.ty, Ty::Array(_))) {
+        if let Ty::Array(element) = &array.local.ty {
+            let elem_name = element_name(ctx, &array.local.name, element, &taken);
             let ty = esc(&type_text(ctx, element));
-            let arr = esc(&array.name);
+            let arr = esc(&array.local.name);
             let elem = esc(&elem_name);
             let index = if taken.iter().any(|t| t == "i") {
                 "j"
@@ -266,7 +266,10 @@ pub(crate) fn statement_templates(acc: &mut Completions, ctx: &CompletionContext
             add(
                 acc,
                 "itar",
-                &format!("for (int {index} = 0; {index} < {}.length; {index}++)", array.name),
+                &format!(
+                    "for (int {index} = 0; {index} < {}.length; {index}++)",
+                    array.local.name
+                ),
                 format!(
                     "for (int ${{1:{index}}} = 0; $1 < {arr}.length; $1++) {{\n    {ty} ${{2:{elem}}} = {arr}[$1];\n    $0\n}}"
                 ),
@@ -274,7 +277,10 @@ pub(crate) fn statement_templates(acc: &mut Completions, ctx: &CompletionContext
             add(
                 acc,
                 "ritar",
-                &format!("for (int {index} = {}.length - 1; {index} >= 0; {index}--)", array.name),
+                &format!(
+                    "for (int {index} = {}.length - 1; {index} >= 0; {index}--)",
+                    array.local.name
+                ),
                 format!(
                     "for (int ${{1:{index}}} = {arr}.length - 1; $1 >= 0; $1--) {{\n    {ty} ${{2:{elem}}} = {arr}[$1];\n    $0\n}}"
                 ),

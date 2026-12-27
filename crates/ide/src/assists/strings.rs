@@ -160,7 +160,7 @@ fn definitely_runtime(
                             return false;
                         }
                         let Some(declarator) = body
-                            .covering_element(data.decl_range)
+                            .covering_element(inference.local_decl_range(local.id))
                             .parent()
                             .and_then(|node| {
                                 node.ancestors().find_map(ast::VariableDeclarator::cast)
@@ -577,10 +577,12 @@ pub(super) fn concat_loop_to_builder(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>)
     else {
         return;
     };
-    let data = hir::infer(db, local.body).local(local.id).clone();
+    let result = hir::infer(db, local.body);
+    let data = result.local(local.id);
     let name = data.name.to_string();
     // 声明：`String s = …;`，只有一个变量
-    let Some(decl_name) = syntax::algo::find_node_at_range::<ast::Name>(&ctx.root, data.decl_range)
+    let Some(decl_name) =
+        syntax::algo::find_node_at_range::<ast::Name>(&ctx.root, result.local_decl_range(local.id))
     else {
         return;
     };

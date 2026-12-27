@@ -491,7 +491,7 @@ fn loses_boolean_flow(ctx: &AssistCtx<'_>, expr: &ast::Expr, member: &SyntaxNode
         else {
             continue;
         };
-        let decl_range = hir::infer(ctx.db, local.body).local(local.id).decl_range;
+        let decl_range = hir::infer(ctx.db, local.body).local_decl_range(local.id);
         if node_at(&ctx.root, decl_range)
             .and_then(|n| n.ancestors().find_map(ast::VariableDeclarator::cast))
             .is_some_and(|decl| decl.initializer().is_none())

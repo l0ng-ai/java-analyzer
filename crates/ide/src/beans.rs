@@ -549,7 +549,7 @@ fn qualifier_enum_value(
         return qualifier_enum_field(db, field);
     }
     let inference = hir::infer_annotation_value(db, file, class, expr);
-    if !inference.diagnostics().is_empty() {
+    if inference.diagnostics().next().is_some() {
         return None;
     }
     let &hir::Resolution::Field(field) = inference.resolution(name.syntax().text_range())? else {

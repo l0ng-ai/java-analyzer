@@ -177,12 +177,13 @@ fn check_body(
         if local.kind != LocalKind::Local || !is_collection(db, platform, &local.ty) {
             continue;
         }
+        let decl_range = result.local_decl_range(index as u32);
         let Some(name) = node
-            .covering_element(local.decl_range)
+            .covering_element(decl_range)
             .into_node()
             .and_then(ast::Name::cast)
             .or_else(|| {
-                node.covering_element(local.decl_range)
+                node.covering_element(decl_range)
                     .parent()
                     .and_then(ast::Name::cast)
             })

@@ -681,7 +681,7 @@ impl Checker<'_> {
             | LocalKind::ForeachVar => {}
             _ => return None,
         }
-        let start = match self.root.covering_element(local.decl_range) {
+        let start = match self.root.covering_element(self.result.local_decl_range(id)) {
             syntax::NodeOrToken::Node(node) => node,
             syntax::NodeOrToken::Token(token) => token.parent()?,
         };
@@ -692,7 +692,7 @@ impl Checker<'_> {
             // than accidentally finding an enclosing type on an implicit
             // or var lambda parameter.
             let param = start.ancestors().find_map(ast::Param::cast)?;
-            if param.name()?.syntax().text_range() != local.decl_range
+            if param.name()?.syntax().text_range() != self.result.local_decl_range(id)
                 || param.extra_dims() != 0
                 || param.is_varargs()
                 || param.syntax().parent()?.parent()?.kind() != SyntaxKind::LAMBDA_EXPR

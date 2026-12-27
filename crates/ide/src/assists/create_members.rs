@@ -336,13 +336,13 @@ pub(super) fn create_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let result = hir::infer(ctx.db, body);
     let new_range = new.syntax().text_range();
     let arg_ranges: Vec<_> = args.args().map(|a| a.syntax().text_range()).collect();
-    let mismatch = result.diagnostics().iter().any(|d| {
+    let mismatch = result.diagnostics().any(|(range, kind)| {
         matches!(
-            d.kind,
+            kind,
             InferDiagnosticKind::ArgumentMismatch { .. }
                 | InferDiagnosticKind::UnresolvedMethod { .. }
-        ) && new_range.contains_range(d.range)
-            && !arg_ranges.iter().any(|a| a.contains_range(d.range))
+        ) && new_range.contains_range(range)
+            && !arg_ranges.iter().any(|a| a.contains_range(range))
     });
     if !mismatch {
         return;
@@ -424,12 +424,12 @@ fn mismatched_call(
         let arg_list = call.arg_list()?;
         let name_range = call.name_ref()?.syntax().text_range();
         let arg_ranges: Vec<TextRange> = arg_list.args().map(|a| a.syntax().text_range()).collect();
-        let mismatch = result.diagnostics().iter().any(|d| match d.kind {
+        let mismatch = result.diagnostics().any(|(range, kind)| match kind {
             InferDiagnosticKind::ArgumentMismatch { .. } => {
-                d.range == name_range || d.range == arg_list.syntax().text_range()
+                range == name_range || range == arg_list.syntax().text_range()
             }
             // 只有一个候选时报在实参上
-            InferDiagnosticKind::TypeMismatch { .. } => arg_ranges.contains(&d.range),
+            InferDiagnosticKind::TypeMismatch { .. } => arg_ranges.contains(&range),
             _ => false,
         });
         mismatch.then_some((call, arg_list))

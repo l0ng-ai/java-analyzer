@@ -690,10 +690,10 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for body in &view.bodies {
         view.db.unwind_if_revision_cancelled();
         let result = body.result(view);
-        for diag in result.diagnostics() {
-            let (message, code) = match &diag.kind {
+        for (range, kind) in result.diagnostics() {
+            let (message, code) = match kind {
                 InferDiagnosticKind::UnresolvedName { name }
-                    if names_class_in_replaced_jar(view, name, diag.range) =>
+                    if names_class_in_replaced_jar(view, name, range) =>
                 {
                     continue
                 }
@@ -1001,7 +1001,7 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 ),
             };
             out.push(Diagnostic {
-                range: diag.range,
+                range,
                 message,
                 severity: Severity::Error,
                 code,
@@ -2167,7 +2167,7 @@ fn unused_locals(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
         }
-        for (local, used) in result.locals().iter().zip(used) {
+        for (id, (local, used)) in result.locals().iter().zip(used).enumerate() {
             // 形参、catch 参数、lambda 参数、模式变量没用到很常见，不提示；
             // `for (E e : xs) n++;` 这种只为计数的遍历也一样
             let reportable = local.kind == hir::LocalKind::Local;
@@ -2178,7 +2178,7 @@ fn unused_locals(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 continue;
             }
             out.push(Diagnostic {
-                range: local.decl_range,
+                range: result.local_decl_range(id as u32),
                 message: base_db::tr!(
                     "局部变量 `{}` 从未被使用",
                     "Local variable `{}` is never used",
@@ -2242,18 +2242,19 @@ fn unused_parameters(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
             }
         }
-        for (local, used) in result.locals().iter().zip(used) {
+        for (id, (local, used)) in result.locals().iter().zip(used).enumerate() {
+            let decl_range = result.local_decl_range(id as u32);
             let intentionally_unused = local.name.starts_with('_')
                 || matches!(&*local.name, "ignored" | "ignore" | "unused");
             if used
                 || local.kind != hir::LocalKind::Param
-                || !params_range.contains_range(local.decl_range)
+                || !params_range.contains_range(decl_range)
                 || intentionally_unused
             {
                 continue;
             }
             out.push(Diagnostic {
-                range: local.decl_range,
+                range: decl_range,
                 message: base_db::tr!(
                     "形参 `{}` 从未被使用",
                     "Parameter `{}` is never used",

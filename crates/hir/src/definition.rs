@@ -110,7 +110,7 @@ impl Definition {
             }
             Definition::Local(local) => {
                 let (file, _) = body_syntax(db, local.body)?;
-                let range = infer(db, local.body).local(local.id).decl_range;
+                let range = infer(db, local.body).local_decl_range(local.id);
                 Some(DeclSource {
                     file,
                     full_range: range,

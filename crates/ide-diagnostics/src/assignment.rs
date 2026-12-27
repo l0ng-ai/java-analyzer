@@ -1771,7 +1771,7 @@ fn captured_and_assigned(body: &SyntaxNode, result: &InferenceResult) -> FxHashS
                 continue;
             }
             captured.extend(local(&node).filter(|&id| {
-                let decl = result.local(id).decl_range;
+                let decl = result.local_decl_range(id);
                 resource || regions.last().is_some_and(|r| !r.contains_range(decl))
             }));
         }
