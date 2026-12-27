@@ -14,6 +14,8 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
+mod receiver;
+
 use crate::overrides::overridden_methods;
 use crate::{definition_flags, doc_links};
 
@@ -739,6 +741,7 @@ fn search_file(
 
     let code_start = res.len();
     let sema = Semantics::new(db);
+    let mut receivers = None;
     let file_id = file.file_id(db);
     let mut docs = Vec::new();
     let mut last_doc_end = TextSize::default();
@@ -783,6 +786,23 @@ fn search_file(
         let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
             continue;
         };
+        let called = name_ref.syntax().parent().is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                SyntaxKind::METHOD_CALL | SyntaxKind::METHOD_REF
+            )
+        });
+        if called {
+            let receivers = receivers.get_or_insert_with(|| {
+                let name = std::str::from_utf8(name).ok()?;
+                receiver::ReceiverFilter::new(&sema, db, file, target, name)
+            });
+            if let Some(receivers) = receivers {
+                if !receivers.may_refer(&sema, &name_ref) {
+                    continue;
+                }
+            }
+        }
         let Some(found) = sema.classify_name_ref(file, &name_ref) else {
             continue;
         };

@@ -39,6 +39,8 @@ mod move_refactoring;
 #[cfg(test)]
 mod move_refactoring_tests;
 mod navigation;
+#[cfg(test)]
+mod reference_receiver_tests;
 mod references;
 mod rename;
 mod signature_help;
