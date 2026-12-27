@@ -4198,6 +4198,29 @@ fn unsupported_fragments_are_rejected_before_running() {
 
 /// 执行到一半出错就停下：后面的语句不执行，之前调用的方法不撤销，会话照常。
 #[test]
+fn negative_array_dimensions_still_evaluate_later_expressions() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "array_dimension_order");
+    let before: i32 = client.evaluate(frame, "calls").parse().unwrap();
+    let error = evaluate_error(&mut client, frame, "new int[-1][touch()]");
+    assert!(error.contains("NegativeArraySizeException"), "{error}");
+    assert_eq!(client.evaluate(frame, "calls"), (before + 1).to_string());
+    let error = evaluate_error(&mut client, frame, "new int[-1][boom()]");
+    assert!(
+        error.contains("IllegalStateException") && error.contains("bad fragment"),
+        "{error}"
+    );
+    assert_eq!(client.evaluate(frame, "calls"), (before + 1).to_string());
+
+    let error = evaluate_error(&mut client, frame, "new int[touch()][-1][touch()]");
+    assert!(error.contains("NegativeArraySizeException"), "{error}");
+    assert_eq!(client.evaluate(frame, "calls"), (before + 3).to_string());
+    assert_eq!(client.evaluate(frame, "(new int[0][touch()]).length"), "0");
+    assert_eq!(client.evaluate(frame, "calls"), (before + 4).to_string());
+    finish_fragments(client, &dir, thread);
+}
+
+#[test]
 fn failing_fragments_stop_and_report() {
     let jdk = require_jdk!();
     let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "fragments_failing");
