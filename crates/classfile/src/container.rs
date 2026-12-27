@@ -62,6 +62,10 @@ pub trait ClassContainer: Send + Sync {
     fn read_resource(&self, _entry: &str) -> Option<Vec<u8>> {
         None
     }
+    /// `false` only when [`Self::read_resource`] finds none of `entries`; cheaper than trying them.
+    fn may_have_resource(&self, _entries: &[&str]) -> bool {
+        true
+    }
     /// 是不是 JDK 自带的类（运行时镜像、`ct.sym`、JDK 8 的 `rt.jar` 等）。
     fn is_jdk(&self) -> bool {
         false
@@ -285,6 +289,10 @@ impl ClassContainer for JarContainer {
             return None;
         }
         self.read_entry(entry)
+    }
+
+    fn may_have_resource(&self, entries: &[&str]) -> bool {
+        !self.is_repackaged() && zip_file::may_contain(&self.path, entries)
     }
 
     fn modules(&self) -> Vec<ModuleDescriptor> {

@@ -258,6 +258,71 @@ impl Directories {
 
 static DIRECTORIES: LazyLock<Mutex<Directories>> = LazyLock::new(Default::default);
 
+/// Whether one of `names` may be in the archive, without parsing its directory. A name that is not in the raw
+/// directory is not an entry. Whatever [`plain_directory`] does not understand counts as "may be".
+pub(crate) fn may_contain(path: &Path, names: &[&str]) -> bool {
+    // Other names may be stored as CP437
+    if !names.iter().all(|name| name.is_ascii()) {
+        return true;
+    }
+    plain_directory(path).is_none_or(|directory| {
+        names
+            .iter()
+            .any(|name| memchr::memmem::find(&directory, name.as_bytes()).is_some())
+    })
+}
+
+/// The bytes of the directory, if it is where the end record says, right before that record, and its
+/// records fill it. `None` for everything else (ZIP64, bytes in front of the archive or after the comment, a
+/// damaged file, a directory over the limit).
+fn plain_directory(path: &Path) -> Option<Vec<u8>> {
+    const END: usize = 22;
+    /// Holds the end record and, for two out of three jars, the whole directory
+    const TAIL: u64 = 16 * 1024;
+    /// Far above real jars without ZIP64; bounds what is read into memory here
+    const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
+
+    let mut file = File::open(path).ok()?;
+    let tail_start = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail = Vec::with_capacity(TAIL as usize);
+    (&mut file).take(TAIL).read_to_end(&mut tail).ok()?;
+
+    let end = memchr::memmem::rfind(&tail, b"PK\x05\x06")?;
+    let record = tail.get(end..end + END)?;
+    let short = |at: usize| u16::from_le_bytes([record[at], record[at + 1]]);
+    let long = |at: usize| u64::from(short(at)) | u64::from(short(at + 2)) << 16;
+    let (entries, size, start) = (short(10), long(12), long(16));
+    let comment = usize::from(short(20));
+    // One disk, and none of the values that stand for a ZIP64 record
+    let plain = short(4) == 0 && short(6) == 0 && short(8) == entries;
+    if !plain
+        || entries == u16::MAX
+        || start == u64::from(u32::MAX)
+        || end + END + comment != tail.len()
+        || start + size != tail_start + end as u64
+        || size > MAX_DIRECTORY
+    {
+        return None;
+    }
+
+    let directory = if start >= tail_start {
+        tail[(start - tail_start) as usize..end].to_vec()
+    } else {
+        let mut directory = vec![0; size as usize];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut directory).ok()?;
+        directory
+    };
+    let mut rest = &directory[..];
+    let mut header = [0; HEADER];
+    for _ in 0..entries {
+        let (name, after_name) = read_header(&mut rest, &mut header)?;
+        rest = rest.get(name + after_name..)?;
+    }
+    rest.is_empty().then_some(directory)
+}
+
 /// 条目 `name` 的内容；没有这个条目或读不出时返回 `None`。
 pub(crate) fn read_entry(zip: &mut zip::ZipArchive<Reopening>, name: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(name).ok()?;
@@ -389,6 +454,143 @@ mod tests {
     fn read(zip: &CachedZip, name: &str) -> Option<String> {
         let bytes = zip.with_entry(name, |archive, _| read_entry(archive, name));
         String::from_utf8(bytes.flatten()?).ok()
+    }
+
+    const WANTED: &str = "META-INF/wanted.json";
+
+    fn plain_jar(entries: &[(&str, &str)], comment: &str) -> Vec<u8> {
+        let options = zip::write::SimpleFileOptions::default();
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, text) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.set_comment(comment).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// Every jar is written with and without the wanted entry. "No" is only allowed without it, and is
+    /// expected for the plain ones.
+    #[test]
+    fn a_name_is_ruled_out_only_in_a_directory_that_is_understood() {
+        let dir = std::env::temp_dir().join(format!("ja-zip-may-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("a.jar");
+        let many: Vec<_> = (0..400)
+            .map(|i| format!("a/long/package/name/to/fill/the/directory/C{i}.class"))
+            .collect();
+        let long: Vec<_> = (0..260)
+            .map(|i| format!("{i}{}", "x".repeat(65_000)))
+            .collect();
+        let few = vec!["META-INF/MANIFEST.MF", "p/A.class"];
+        let large = many.iter().map(String::as_str).collect();
+        let huge = long.iter().map(String::as_str).collect();
+        // Only a part of the wanted name
+        let similar = vec!["META-INF/wanted.jso", "META-INF/wanted", "wanted.json"];
+
+        let prefixed = |jar: Vec<u8>| [b"#!/bin/sh\nexit\n".to_vec(), jar].concat();
+        let truncated = |mut jar: Vec<u8>| {
+            jar.truncate(jar.len() - 30);
+            jar
+        };
+        // The end record is intact, the last record of the directory is not
+        let damaged = |mut jar: Vec<u8>| {
+            let last = memchr::memmem::rfind(&jar, b"PK\x01\x02").unwrap();
+            jar[last] = 0;
+            jar
+        };
+        // The end record claims a directory of almost 4 GB
+        let oversized = |mut jar: Vec<u8>| {
+            let end = memchr::memmem::rfind(&jar, b"PK\x05\x06").unwrap();
+            jar[end + 12..end + 16].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+            jar
+        };
+        // The end record puts the directory behind itself
+        let misplaced = |mut jar: Vec<u8>| {
+            let end = memchr::memmem::rfind(&jar, b"PK\x05\x06").unwrap();
+            jar[end + 16..end + 20].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+            jar
+        };
+        // The comment is an end record of its own, for another disk
+        let second_end = |mut jar: Vec<u8>| {
+            let at = jar.len();
+            jar[at - 2..].copy_from_slice(&22u16.to_le_bytes());
+            jar.extend(b"PK\x05\x06\x01\0");
+            jar.resize(at + 16, 0);
+            jar.extend((at as u32).to_le_bytes());
+            jar.extend([0, 0]);
+            jar
+        };
+        // What ZIP64 writers put between the directory and the end record
+        let zip64 = |mut jar: Vec<u8>| {
+            let end = memchr::memmem::rfind(&jar, b"PK\x05\x06").unwrap();
+            let count = u64::from(u16::from_le_bytes([jar[end + 10], jar[end + 11]]));
+            let long = |at: usize| u32::from_le_bytes(jar[at..at + 4].try_into().unwrap());
+            let mut record = b"PK\x06\x06".to_vec();
+            record.extend(44u64.to_le_bytes());
+            record.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for field in [count, count, long(end + 12).into(), long(end + 16).into()] {
+                record.extend(field.to_le_bytes());
+            }
+            record.extend(b"PK\x06\x07\0\0\0\0");
+            record.extend((end as u64).to_le_bytes());
+            record.extend(1u32.to_le_bytes());
+            jar[end + 8..end + 20].fill(0xff);
+            jar.splice(end..end, record);
+            jar
+        };
+        let same = |jar: Vec<u8>| jar;
+        type Change<'a> = &'a dyn Fn(Vec<u8>) -> Vec<u8>;
+        let cases: [(&str, &Vec<&str>, &str, Change, bool); 15] = [
+            ("plain", &few, "", &same, true),
+            ("large directory", &large, "", &same, true),
+            ("similar names", &similar, "", &same, true),
+            ("no entries", &vec![], "", &same, true),
+            ("comment", &few, "built by hand", &same, true),
+            (
+                "signature in the comment",
+                &few,
+                "PK\x05\x06 is the end",
+                &same,
+                false,
+            ),
+            ("end record in the comment", &few, "", &second_end, false),
+            ("over the size limit", &huge, "", &same, false),
+            ("prefix", &few, "", &prefixed, false),
+            ("zip64", &few, "", &zip64, false),
+            ("truncated", &few, "", &truncated, false),
+            (
+                "truncated comment",
+                &few,
+                "longer than the thirty bytes cut off",
+                &truncated,
+                false,
+            ),
+            ("misplaced", &few, "", &misplaced, false),
+            ("damaged", &few, "", &damaged, false),
+            ("oversized", &few, "", &oversized, false),
+        ];
+        for (case, names, comment, change, understood) in cases {
+            let mut entries: Vec<_> = names.iter().map(|name| (*name, "text")).collect();
+            fs::write(&jar, change(plain_jar(&entries, comment))).unwrap();
+            assert_eq!(!may_contain(&jar, &[WANTED]), understood, "{case}");
+            assert_eq!(read(&CachedZip::new(jar.clone()), WANTED), None, "{case}");
+            for at in [0, entries.len()] {
+                entries.insert(at, (WANTED, "wanted"));
+                fs::write(&jar, change(plain_jar(&entries, comment))).unwrap();
+                assert!(may_contain(&jar, &["missing", WANTED]), "{case} at {at}");
+                entries.remove(at);
+            }
+        }
+
+        for bytes in [&b""[..], b"not a jar"] {
+            fs::write(&jar, bytes).unwrap();
+            assert!(may_contain(&jar, &[WANTED]));
+        }
+        assert!(may_contain(&dir.join("missing.jar"), &[WANTED]));
+        fs::write(&jar, plain_jar(&[("p/A.class", "")], "")).unwrap();
+        assert!(may_contain(&jar, &["p/caf\u{e9}"]));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 换上大小和修改时间都相同的包（例如还原时间戳的复制工具）也要重新读目录。

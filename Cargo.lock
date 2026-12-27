@@ -208,6 +208,7 @@ version = "0.3.36"
 dependencies = [
  "dirs",
  "hashlink 0.10.0",
+ "memchr",
  "memmap2",
  "miniz_oxide",
  "rayon",
