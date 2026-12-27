@@ -1845,3 +1845,44 @@ fn unused_class_names_are_not_interned() {
         assert_eq!(names.get(&format!("p/Outer$G{round}")), None);
     }
 }
+
+/// 别处增减一个类：Bean 和注入点只重新解析名字，不重新解析没有变过的文件。
+#[test]
+fn new_class_does_not_reparse_bean_files() {
+    let mut text = String::from(
+        "//- /p/Plain.java\npackage p;\nclass Plain {}\n\
+         //- /p/Annotations.java\npackage p;\n@interface Service {}\n@interface Bean {}\n@interface Autowired {}\n",
+    );
+    // 多于 `parse` 保留的语法树份数，不然旧的树还在，看不出要不要重新解析
+    for i in 0..300 {
+        text.push_str(&format!(
+            "//- /p/S{i}.java\npackage p;\n@Service class S{i} {{ @Autowired T{i} t; @Bean T{i} make() {{ return null; }} }}\nclass T{i} {{}}\n"
+        ));
+    }
+    let mut fx = fixture(&text);
+    let plain = source(&fx, "/p/Plain.java");
+    let first = source(&fx, "/p/S0.java");
+    let before = crate::beans::bean_markers(&fx.db, first);
+    assert!(!before.is_empty());
+
+    replace(
+        &mut fx.db,
+        plain,
+        "class Plain {}",
+        "class Plain {}\nclass Fresh {}",
+    );
+    let (after, executions) =
+        record_executions(&fx.db, || crate::beans::bean_markers(&fx.db, first));
+    assert_eq!(after, before);
+    assert!(executions.count("file_beans") >= 300, "{executions:?}");
+    assert!(executions.count("parse") <= 1, "{executions:?}");
+    assert!(executions.count("file_bean_syntax") <= 1, "{executions:?}");
+    assert!(executions.count("file_point_syntax") <= 1, "{executions:?}");
+
+    // 新增的类正好是缺的那个类型：结果要跟着变
+    replace(&mut fx.db, first, "class T0 {}", "");
+    assert_ne!(crate::beans::bean_markers(&fx.db, first), before);
+    replace(&mut fx.db, plain, "class Fresh {}", "class T0 {}");
+    let moved = crate::beans::bean_markers(&fx.db, first);
+    assert_eq!(moved.len(), before.len());
+}

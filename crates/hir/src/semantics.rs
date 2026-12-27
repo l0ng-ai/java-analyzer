@@ -155,6 +155,12 @@ impl<'db> Semantics<'db> {
     }
 
     fn compute_class_of_decl(&self, file: SourceFile, decl: &ast::TypeDecl) -> Option<ClassId> {
+        let binary_name = self.binary_name_of_decl(file, decl)?;
+        Some(hir_def::class_in_file(self.db, file, &binary_name))
+    }
+
+    /// [`Self::class_of_decl`] 的二进制名。只看这个文件：别的文件里增减类时结果不变。
+    pub fn binary_name_of_decl(&self, file: SourceFile, decl: &ast::TypeDecl) -> Option<String> {
         // 自内向外收集名字；中途遇到不是"类体里的成员类"的情况说明是局部类
         let mut names: Vec<Name> = vec![decl.name()?.text()];
         let mut node = decl.syntax().clone();
@@ -170,22 +176,19 @@ impl<'db> Semantics<'db> {
                 _ => return None,
             }
         }
+        let classes = file_scope(self.db, file);
         // 紧凑源文件里的顶层类型是隐式类的成员
-        if let Some(implicit) = self.implicit_class(file) {
-            names.push(Name::new(implicit.binary_name(self.db)));
+        if let Some(implicit) = classes.implicit() {
+            names.push(Name::new(implicit));
         }
         names.reverse();
-        let classes = file_scope(self.db, file);
         let mut binary_name = String::new();
         if !classes.package().is_empty() {
             binary_name.push_str(classes.package());
             binary_name.push('/');
         }
         binary_name.push_str(&names.join("$"));
-        if !classes.contains(&binary_name) {
-            return None;
-        }
-        Some(hir_def::class_in_file(self.db, file, &binary_name))
+        classes.contains(&binary_name).then_some(binary_name)
     }
 
     /// 方法体里声明的类型（局部类，以及局部类的成员类）对应的类。

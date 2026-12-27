@@ -16,7 +16,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, SourceRootKind};
-use hir::{class_data, ClassId, Definition, Semantics, Ty};
+use hir::{
+    class_data, lower_type, lower_type_ref, source_map, ClassId, Definition, MethodId, Semantics,
+    Ty, TypeRef, TypeScope,
+};
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
@@ -245,15 +248,8 @@ fn is_spring_data(db: &dyn Db, class: ClassId) -> bool {
         .any(|sup| sup.binary_name(db) == "org/springframework/data/repository/Repository")
 }
 
-/// `@Qualifier` 按 Java 的 `@Inherited` 规则只沿父类链找，最近的声明优先。
-fn class_qualifier(
-    db: &dyn Db,
-    class: ClassId,
-    list: &[(String, ast::Annotation)],
-) -> Option<SmolStr> {
-    if let Some(annotation) = find(list, &["Qualifier"]) {
-        return first_string(annotation, &["value"]);
-    }
+/// `@Qualifier` 按 Java 的 `@Inherited` 规则只沿父类链找，最近的声明优先。`class` 自己没有写。
+fn inherited_qualifier(db: &dyn Db, class: ClassId) -> Option<SmolStr> {
     let mut current = class;
     let mut seen = vec![class];
     loop {
@@ -281,42 +277,188 @@ fn class_qualifier(
     }
 }
 
+/// 一个类型声明里和 Bean 有关的写法，还没有解析名字。
+///
+/// 解析名字要读整个工作区的类名，别处增减一个类就得重来；从语法里取的这部分只依赖本文件和
+/// [`stereotypes`]，不必跟着重新解析文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BeanSyntax {
+    binary_name: SmolStr,
+    class: Option<ClassSyntax>,
+    methods: Vec<MethodSyntax>,
+}
+
+/// 本身可能是 Bean 的类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClassSyntax {
+    focus_range: TextRange,
+    names: Vec<SmolStr>,
+    /// `None` 表示自己没有写 `@Qualifier`，要看父类
+    qualifiers: Option<Vec<SmolStr>>,
+    primary: bool,
+    /// 没有注解的接口：继承了 Spring Data 的 `Repository` 才是 Bean
+    only_spring_data: bool,
+}
+
+/// `@Bean` 方法。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MethodSyntax {
+    focus_range: TextRange,
+    names: Vec<SmolStr>,
+    qualifiers: Vec<SmolStr>,
+    primary: bool,
+    ty: TypeSyntax,
+}
+
+/// 可能的注入点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PointSyntax {
+    name_range: TextRange,
+    name: SmolStr,
+    ty: TypeSyntax,
+    qualifier: Option<SmolStr>,
+    by_name: bool,
+    resource_name: Option<SmolStr>,
+    derived: bool,
+    /// Lombok 生成的构造器收不收这个字段，还要看它是不是 `final`
+    if_final: Option<bool>,
+}
+
+/// 声明里写的类型和它所在的位置，足够还原 [`Semantics::type_scope`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TypeSyntax {
+    ty: TypeRef,
+    owner: TypeOwner,
+    decl_limit: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeOwner {
+    /// 记录的组件
+    Header,
+    Field,
+    /// 方法或构造器的声明下标
+    Method(Option<u32>),
+}
+
+impl TypeSyntax {
+    fn new(db: &dyn Db, file: SourceFile, ty: &ast::Type) -> TypeSyntax {
+        let map = source_map(db, file);
+        let owner = ty
+            .syntax()
+            .ancestors()
+            .find_map(|node| match node.kind() {
+                SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {
+                    Some(TypeOwner::Method(map.find(&node)))
+                }
+                SyntaxKind::CLASS_BODY => Some(TypeOwner::Field),
+                kind if ast::TypeDecl::can_cast(kind) => Some(TypeOwner::Header),
+                _ => None,
+            })
+            .unwrap_or(TypeOwner::Header);
+        TypeSyntax {
+            ty: lower_type(ty),
+            owner,
+            decl_limit: map.decl_limit(ty.syntax().text_range().start()),
+        }
+    }
+
+    fn method(&self, db: &dyn Db, class: ClassId) -> Option<MethodId> {
+        let TypeOwner::Method(Some(decl)) = self.owner else {
+            return None;
+        };
+        let idx = class_data(db, class)?
+            .methods
+            .iter()
+            .position(|m| m.decl == Some(decl))?;
+        Some(MethodId {
+            class,
+            idx: idx as u32,
+        })
+    }
+
+    fn resolve(&self, db: &dyn Db, file: SourceFile, class: ClassId) -> Ty {
+        let scope = TypeScope {
+            class: Some(class),
+            method: self.method(db, class),
+            in_class_header: self.owner == TypeOwner::Header,
+            decl_limit: Some(self.decl_limit),
+            ..TypeScope::file(file)
+        };
+        lower_type_ref(db, &scope, &self.ty)
+    }
+}
+
 /// 类本身是不是 Bean（不含 `@Bean` 方法）。
-fn class_bean(
-    db: &dyn Db,
+fn class_syntax(
     decl: &ast::TypeDecl,
-    class: ClassId,
     list: &[(String, ast::Annotation)],
     stereotypes: &[SmolStr],
-) -> Option<(Vec<SmolStr>, Vec<SmolStr>, bool)> {
-    let is_bean = match decl.syntax().kind() {
+) -> Option<ClassSyntax> {
+    let mut only_spring_data = false;
+    match decl.syntax().kind() {
         SyntaxKind::CLASS_DECL | SyntaxKind::RECORD_DECL => {
-            !has_modifier(decl.syntax(), SyntaxKind::ABSTRACT_KW)
-                && is_stereotyped(list, stereotypes)
+            if has_modifier(decl.syntax(), SyntaxKind::ABSTRACT_KW)
+                || !is_stereotyped(list, stereotypes)
+            {
+                return None;
+            }
         }
-        SyntaxKind::INTERFACE_DECL => {
-            find(list, INTERFACE_BEANS).is_some() || is_spring_data(db, class)
-        }
-        _ => false,
-    };
-    if !is_bean {
-        return None;
+        SyntaxKind::INTERFACE_DECL => only_spring_data = find(list, INTERFACE_BEANS).is_none(),
+        _ => return None,
     }
     let explicit = list
         .iter()
         .filter(|(name, _)| NAMING.contains(&name.as_str()))
         .find_map(|(_, a)| first_string(a, &["value"]));
-    let name = match explicit {
-        Some(name) => name,
-        None => decapitalize(&decl.name()?.text()),
-    };
-    let qualifiers = class_qualifier(db, class, list).into_iter().collect();
-    Some((vec![name], qualifiers, find(list, &["Primary"]).is_some()))
+    let name = decl.name()?;
+    Some(ClassSyntax {
+        focus_range: name.syntax().text_range(),
+        names: vec![explicit.unwrap_or_else(|| decapitalize(&name.text()))],
+        qualifiers: find(list, &["Qualifier"])
+            .map(|a| first_string(a, &["value"]).into_iter().collect()),
+        primary: find(list, &["Primary"]).is_some(),
+        only_spring_data,
+    })
 }
 
-/// 文件里的 Bean 定义（`module` / `test` 还没有填）。
+fn bean_methods(db: &dyn Db, file: SourceFile, decl: &ast::TypeDecl) -> Vec<MethodSyntax> {
+    let mut res = Vec::new();
+    let Some(body) = decl.body() else { return res };
+    for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
+        let method_annotations = annotations(method.syntax());
+        let Some(bean) = find(&method_annotations, &["Bean"]) else {
+            continue;
+        };
+        let (Some(name), Some(ret)) = (method.name(), method.return_type()) else {
+            continue;
+        };
+        let mut names: Vec<SmolStr> = attribute_strings(bean, &["value", "name"])
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::from)
+            .collect();
+        if names.is_empty() {
+            names.push(name.text());
+        }
+        let qualifiers = find(&method_annotations, &["Qualifier"])
+            .and_then(|a| first_string(a, &["value"]))
+            .into_iter()
+            .collect();
+        res.push(MethodSyntax {
+            focus_range: name.syntax().text_range(),
+            names,
+            qualifiers,
+            primary: find(&method_annotations, &["Primary"]).is_some(),
+            ty: TypeSyntax::new(db, file, &ret),
+        });
+    }
+    res
+}
+
+/// 文件里声明 Bean 的类型（含 `@Bean` 方法所在的类型）。
 #[salsa::tracked(returns(clone))]
-fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
+fn file_bean_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<BeanSyntax>> {
     let text: &str = file.text(db);
     let stereotypes = stereotypes(db);
     let maybe = text.contains("@Bean")
@@ -325,68 +467,68 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
         || (text.contains("interface") && text.contains("Repository"))
         || has_annotation_text(text, &stereotypes);
     if !maybe {
-        return Arc::new(Vec::new());
+        return Arc::default();
     }
-    let file_id = file.file_id(db);
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     let mut res = Vec::new();
     for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
-        let Some(class) = sema.class_of_decl(file, &decl) else {
+        let Some(binary_name) = sema.binary_name_of_decl(file, &decl) else {
             continue;
         };
-        let list = annotations(decl.syntax());
-        if let (Some((names, qualifiers, primary)), Some(name)) = (
-            class_bean(db, &decl, class, &list, &stereotypes),
-            decl.name(),
-        ) {
-            res.push(Bean {
-                def: Definition::Class(class),
-                file_id,
-                focus_range: name.syntax().text_range(),
-                names,
-                qualifiers,
-                primary,
-                ty: Ty::class(class),
-                module: None,
-                test: false,
+        let class = class_syntax(&decl, &annotations(decl.syntax()), &stereotypes);
+        let methods = bean_methods(db, file, &decl);
+        if class.is_some() || !methods.is_empty() {
+            res.push(BeanSyntax {
+                binary_name: binary_name.into(),
+                class,
+                methods,
             });
         }
-        let Some(body) = decl.body() else { continue };
-        for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
-            let method_annotations = annotations(method.syntax());
-            let Some(bean) = find(&method_annotations, &["Bean"]) else {
-                continue;
-            };
-            let (Some(name), Some(ret)) = (method.name(), method.return_type()) else {
-                continue;
-            };
-            let ty = sema.resolve_type(file, &ret);
-            if !matches!(ty, Ty::Class(..)) {
+    }
+    Arc::new(res)
+}
+
+/// 文件里的 Bean 定义（`module` / `test` 还没有填）。
+#[salsa::tracked(returns(clone))]
+fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
+    let file_id = file.file_id(db);
+    let mut res = Vec::new();
+    for decl in file_bean_syntax(db, file).iter() {
+        let class = hir::class_in_file(db, file, &decl.binary_name);
+        if let Some(syntax) = &decl.class {
+            if !syntax.only_spring_data || is_spring_data(db, class) {
+                res.push(Bean {
+                    def: Definition::Class(class),
+                    file_id,
+                    focus_range: syntax.focus_range,
+                    names: syntax.names.clone(),
+                    qualifiers: match &syntax.qualifiers {
+                        Some(own) => own.clone(),
+                        None => inherited_qualifier(db, class).into_iter().collect(),
+                    },
+                    primary: syntax.primary,
+                    ty: Ty::class(class),
+                    module: None,
+                    test: false,
+                });
+            }
+        }
+        for method in &decl.methods {
+            let ty = method.ty.resolve(db, file, class);
+            if !matches!(ty, Ty::Class(..)) || hir::class_decl_file(db, class) != Some(file) {
                 continue;
             }
-            let Some(method_id) = sema.method_of_decl(file, method.syntax()) else {
+            let Some(method_id) = method.ty.method(db, class) else {
                 continue;
             };
-            let mut names: Vec<SmolStr> = attribute_strings(bean, &["value", "name"])
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .map(SmolStr::from)
-                .collect();
-            if names.is_empty() {
-                names.push(name.text());
-            }
-            let qualifiers = find(&method_annotations, &["Qualifier"])
-                .and_then(|a| first_string(a, &["value"]))
-                .into_iter()
-                .collect();
             res.push(Bean {
                 def: Definition::Method(method_id),
                 file_id,
-                focus_range: name.syntax().text_range(),
-                names,
-                qualifiers,
-                primary: find(&method_annotations, &["Primary"]).is_some(),
+                focus_range: method.focus_range,
+                names: method.names.clone(),
+                qualifiers: method.qualifiers.clone(),
+                primary: method.primary,
                 ty,
                 module: None,
                 test: false,
@@ -443,47 +585,34 @@ enum LombokConstructor {
 
 struct PointCollector<'a> {
     db: &'a dyn Db,
-    sema: Semantics<'a>,
     file: SourceFile,
-    file_id: FileId,
-    out: Vec<InjectionPoint>,
+    out: Vec<PointSyntax>,
 }
 
 impl PointCollector<'_> {
     fn push(
         &mut self,
-        owner: ClassId,
         name: &ast::Name,
         ty: &ast::Type,
         list: &[(String, ast::Annotation)],
         derived: bool,
+        if_final: Option<bool>,
     ) {
-        let name_range = name.syntax().text_range();
-        if self.out.iter().any(|p| p.name_range == name_range) {
-            return;
-        }
-        let ty = self.sema.resolve_type(self.file, ty);
-        if target_of(self.db, hir::Platform::of_file(self.db, self.file), &ty).is_none() {
-            return;
-        }
         let resource = find(list, &["Resource"]);
-        self.out.push(InjectionPoint {
-            file_id: self.file_id,
-            name_range,
+        self.out.push(PointSyntax {
+            name_range: name.syntax().text_range(),
             name: name.text(),
-            ty,
+            ty: TypeSyntax::new(self.db, self.file, ty),
             qualifier: find(list, &["Qualifier", "Named"])
                 .and_then(|a| first_string(a, &["value"])),
             by_name: resource.is_some(),
             resource_name: resource.and_then(|a| first_string(a, &["name"])),
-            owner,
             derived,
-            module: None,
-            test: false,
+            if_final,
         });
     }
 
-    fn params(&mut self, owner: ClassId, params: Option<ast::ParamList>) {
+    fn params(&mut self, params: Option<ast::ParamList>) {
         for param in params.iter().flat_map(|l| l.params()) {
             let list = annotations(param.syntax());
             // `@Value("${...}")` 注入的是配置值
@@ -491,18 +620,13 @@ impl PointCollector<'_> {
                 continue;
             }
             if let (Some(name), Some(ty)) = (param.name(), param.ty()) {
-                self.push(owner, &name, &ty, &list, false);
+                self.push(&name, &ty, &list, false, None);
             }
         }
     }
 
     /// 构造器里 `this.field = param` / `field = param` 赋值的字段：和形参收到同样的 Bean。
-    fn assigned_fields(
-        &mut self,
-        owner: ClassId,
-        body: &ast::ClassBody,
-        ctor: &ast::ConstructorDecl,
-    ) {
+    fn assigned_fields(&mut self, body: &ast::ClassBody, ctor: &ast::ConstructorDecl) {
         let params: Vec<(SmolStr, Vec<(String, ast::Annotation)>)> = ctor
             .param_list()
             .iter()
@@ -552,7 +676,7 @@ impl PointCollector<'_> {
                 let Some(ty) = decl.ty() else { continue };
                 for declarator in decl.declarators() {
                     if let Some(name) = declarator.name().filter(|n| n.text() == field) {
-                        self.push(owner, &name, &ty, list, true);
+                        self.push(&name, &ty, list, true, None);
                     }
                 }
             }
@@ -560,16 +684,12 @@ impl PointCollector<'_> {
     }
 
     fn type_decl(&mut self, decl: &ast::TypeDecl, stereotypes: &[SmolStr]) {
-        let Some(class) = self.sema.class_of_decl(self.file, decl) else {
-            return;
-        };
         let class_annotations = annotations(decl.syntax());
         let is_bean_class = matches!(
             decl.syntax().kind(),
             SyntaxKind::CLASS_DECL | SyntaxKind::RECORD_DECL
         ) && is_stereotyped(&class_annotations, stereotypes);
         let Some(body) = decl.body() else { return };
-        let data = class_data(self.db, class);
         let ctors: Vec<ast::ConstructorDecl> = body
             .syntax()
             .children()
@@ -598,27 +718,23 @@ impl PointCollector<'_> {
             for declarator in field.declarators() {
                 let initialized = declarator.initializer().is_some();
                 // 不只看写出来的 `final`：`@FieldDefaults` 和 `lombok.config` 也能让字段变成 final
-                let is_final = declarator.name().is_some_and(|name| {
-                    data.as_ref()
-                        .and_then(|data| data.field_named(&name.text()))
-                        .is_some_and(|(_, field)| field.flags.is_final())
-                });
-                let generated = match lombok {
-                    Some(LombokConstructor::All) => !(is_final && initialized),
-                    Some(LombokConstructor::Required) => !initialized && (is_final || non_null),
-                    None => false,
+                let if_final = match lombok {
+                    _ if injected => None,
+                    Some(LombokConstructor::All) if initialized => Some(false),
+                    Some(LombokConstructor::All) => None,
+                    Some(LombokConstructor::Required) if initialized => continue,
+                    Some(LombokConstructor::Required) if non_null => None,
+                    Some(LombokConstructor::Required) => Some(true),
+                    None => continue,
                 };
-                if !injected && !generated {
-                    continue;
-                }
                 if let Some(name) = declarator.name() {
-                    self.push(class, &name, &ty, &list, false);
+                    self.push(&name, &ty, &list, false, if_final);
                 }
             }
         }
         if is_bean_class {
             if decl.syntax().kind() == SyntaxKind::RECORD_DECL && ctors.is_empty() {
-                self.params(class, decl.record_components());
+                self.params(decl.record_components());
             }
             let marked: Vec<&ast::ConstructorDecl> = ctors
                 .iter()
@@ -630,22 +746,23 @@ impl PointCollector<'_> {
                 marked
             };
             for ctor in chosen {
-                self.params(class, ctor.param_list());
-                self.assigned_fields(class, &body, ctor);
+                self.params(ctor.param_list());
+                self.assigned_fields(&body, ctor);
             }
         }
         for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
             let list = annotations(method.syntax());
             if find(&list, METHOD_INJECT).is_some() || find(&list, &["Bean"]).is_some() {
-                self.params(class, method.param_list());
+                self.params(method.param_list());
             }
         }
     }
 }
 
-/// 文件里的注入点（`module` / `test` 还没有填）。
+/// 文件里可能的注入点，按所在类型的二进制名分组。和 [`file_bean_syntax`] 分开：只要 Bean 时不必解析
+/// 只有注入点的文件。
 #[salsa::tracked(returns(clone))]
-fn file_injection_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<InjectionPoint>> {
+fn file_point_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec<PointSyntax>)>> {
     let text: &str = file.text(db);
     let stereotypes = stereotypes(db);
     let maybe = ["@Autowired", "@Inject", "@Resource", "@Bean"]
@@ -653,20 +770,72 @@ fn file_injection_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<InjectionPoin
         .any(|a| text.contains(a))
         || has_annotation_text(text, &stereotypes);
     if !maybe {
-        return Arc::new(Vec::new());
+        return Arc::default();
     }
-    let mut collector = PointCollector {
-        db,
-        sema: Semantics::new(db),
-        file,
-        file_id: file.file_id(db),
-        out: Vec::new(),
-    };
+    let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
+    let mut res = Vec::new();
     for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+        let Some(binary_name) = sema.binary_name_of_decl(file, &decl) else {
+            continue;
+        };
+        let mut collector = PointCollector {
+            db,
+            file,
+            out: Vec::new(),
+        };
         collector.type_decl(&decl, &stereotypes);
+        if !collector.out.is_empty() {
+            res.push((binary_name.into(), collector.out));
+        }
     }
-    Arc::new(collector.out)
+    Arc::new(res)
+}
+
+/// 文件里的注入点（`module` / `test` 还没有填）。
+#[salsa::tracked(returns(clone))]
+fn file_injection_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<InjectionPoint>> {
+    let syntax = file_point_syntax(db, file);
+    if syntax.is_empty() {
+        return Arc::default();
+    }
+    let file_id = file.file_id(db);
+    let platform = hir::Platform::of_file(db, file);
+    let mut res: Vec<InjectionPoint> = Vec::new();
+    for (binary_name, points) in syntax.iter() {
+        let owner = hir::class_in_file(db, file, binary_name);
+        let data = class_data(db, owner);
+        for point in points {
+            let is_final = || {
+                data.as_ref()
+                    .and_then(|data| data.field_named(&point.name))
+                    .is_some_and(|(_, field)| field.flags.is_final())
+            };
+            if point.if_final.is_some_and(|wanted| wanted != is_final())
+                || res.iter().any(|p| p.name_range == point.name_range)
+            {
+                continue;
+            }
+            let ty = point.ty.resolve(db, file, owner);
+            if target_of(db, platform, &ty).is_none() {
+                continue;
+            }
+            res.push(InjectionPoint {
+                file_id,
+                name_range: point.name_range,
+                name: point.name.clone(),
+                ty,
+                qualifier: point.qualifier.clone(),
+                by_name: point.by_name,
+                resource_name: point.resource_name.clone(),
+                owner,
+                derived: point.derived,
+                module: None,
+                test: false,
+            });
+        }
+    }
+    Arc::new(res)
 }
 
 /// 工作区里的全部注入点。
