@@ -2175,16 +2175,46 @@ impl Session {
             if applicable.iter().any(|&i| !parsed[i].0.is_bridge()) {
                 applicable.retain(|&i| !parsed[i].0.is_bridge());
             }
-            let mut chosen = applicable[0];
+            let mut chosen: Option<usize> = None;
+            let mut ambiguous = false;
             'outer: for &i in &applicable {
                 for &j in &applicable {
-                    if i != j && !self.more_specific(cx, &parsed[i].1, &parsed[j].1)? {
+                    if i != j
+                        && !self.more_specific(
+                            cx,
+                            &parsed[i].1,
+                            &parsed[j].1,
+                            phase,
+                            types.len(),
+                        )?
+                    {
                         continue 'outer;
                     }
                 }
-                chosen = i;
-                break;
+                // Same parameter signatures can include covariant returns or
+                // inherited declarations. Preserve the existing preference.
+                if let Some(previous) = chosen {
+                    if parsed[i].1 != parsed[previous].1 {
+                        ambiguous = true;
+                        break;
+                    }
+                } else {
+                    chosen = Some(i);
+                }
+                if phase != 3 {
+                    break;
+                }
             }
+            // Variable-arity candidates must have a unique most-specific
+            // parameter list. Do not invoke an arbitrary overload of an
+            // ambiguous call (e.g. f(int...) vs f(int, int...)).
+            if phase == 3 && (chosen.is_none() || ambiguous) {
+                bail!(tr!(
+                    "`{name}` 的变长参数重载不明确",
+                    "Variable-arity overload of `{name}` is ambiguous"
+                ));
+            }
+            let chosen = chosen.unwrap_or(applicable[0]);
             let (method, params) = parsed[chosen].clone();
             let values = self.convert_args(cx, args, &params, phase == 3)?;
             return Ok((method, values));
@@ -2307,8 +2337,36 @@ impl Session {
     }
 
     /// 形参列表 `a` 是否比 `b` 更具体（逐个形参都能传给对方）。
-    fn more_specific(&mut self, cx: &mut Cx, a: &[String], b: &[String]) -> anyhow::Result<bool> {
-        for (x, y) in a.iter().zip(b) {
+    fn more_specific(
+        &mut self,
+        cx: &mut Cx,
+        a: &[String],
+        b: &[String],
+        phase: u8,
+        arity: usize,
+    ) -> anyhow::Result<bool> {
+        // JLS 15.12.2.5: variable-arity applicability compares the
+        // expanded parameter types, not their array types. Also compare
+        // the next component when the second method has arity + 1
+        // declared parameters (including a call with no trailing args).
+        fn parameter(params: &[String], index: usize, varargs: bool) -> &str {
+            if varargs && index >= params.len() - 1 {
+                &params[params.len() - 1][1..]
+            } else {
+                &params[index]
+            }
+        }
+        let varargs = phase == 3;
+        let count = if varargs {
+            // Once both sides reach the repeated component the remaining
+            // positions cannot change the relation.
+            arity.max(b.len()).min(a.len().max(b.len()))
+        } else {
+            a.len()
+        };
+        for i in 0..count {
+            let x = parameter(a, i, varargs);
+            let y = parameter(b, i, varargs);
             if x == y {
                 continue;
             }
