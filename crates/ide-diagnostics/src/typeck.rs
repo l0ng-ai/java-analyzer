@@ -2796,7 +2796,7 @@ fn case_label_type(
 }
 
 /// 常量标签的类型能否转换成 switch 选择器的类型（JLS 14.11），和 javac 的检查一致。
-/// `None` 表示拿不准（类型参数、数组、选择器类型未知等），不报。
+/// `None` 表示拿不准（类型参数、选择器类型未知等），不报。
 fn case_label_compatible(
     db: &dyn Db,
     platform: hir::Platform,
@@ -2840,6 +2840,7 @@ fn case_label_compatible(
                 Ty::Class(..) | Ty::Array(_) => Some(false),
                 _ => None,
             },
+            Ty::Array(_) if constant.is_primitive() || is_string(db, constant) => Some(false),
             _ => None,
         },
     }
@@ -3589,7 +3590,7 @@ fn abstract_erasure_groups(db: &dyn Db, platform: hir::Platform, class: ClassId)
             if ty.contains_unknown() {
                 return None;
             }
-            erased.push(ty.display_qualified(db));
+            erased.push(erased_key(db, &ty));
         }
         let key = (name.clone(), erased.join(","));
         if !keys.contains(&key) {
@@ -3854,9 +3855,18 @@ fn declared_erased_param_keys(
                 return None;
             }
             let erased = param.erasure(db, platform);
-            (!erased.contains_unknown()).then(|| erased.display_qualified(db))
+            (!erased.contains_unknown()).then(|| erased_key(db, &erased))
         })
         .collect()
+}
+
+/// 擦除后的类型用来比较的键。类按二进制名：方法里的局部类和同名的成员类显示出来一样，但不是同一个。
+fn erased_key(db: &dyn Db, ty: &Ty) -> String {
+    match ty {
+        Ty::Class(class, _) => class.binary_name(db).to_string(),
+        Ty::Array(element) => erased_key(db, element) + "[]",
+        _ => ty.display_qualified(db),
+    }
 }
 
 /// 两组擦除后的形参是否完全相同（每项都已知）。
@@ -3877,7 +3887,7 @@ fn erased_param_key(
     if mentions_class_param || ty.contains_unknown() || erased.contains_unknown() {
         return None;
     }
-    Some(erased.display_qualified(db))
+    Some(erased_key(db, &erased))
 }
 
 /// 方法自己的类型参数擦除成第一个上界，上界先做父类型的代换：`<O extends T>` 在
@@ -4041,7 +4051,7 @@ fn same_declared_erasure(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
         method_sig(db, method)
             .params
             .iter()
-            .map(|param| param.erasure(db, platform).display_qualified(db))
+            .map(|param| erased_key(db, &param.erasure(db, platform)))
             .collect::<Vec<_>>()
     };
     erased(a) == erased(b)
@@ -4952,12 +4962,8 @@ fn override_checks_of(
     if let Some(range) = unmatched_annotation.filter(|_| {
         hierarchy_is_resolved(db, own.hierarchy)
             && hir::lookup_class(db, platform, "java/lang/Object").is_some()
-            && !(!own.root_is_self && lombok_involved(db, own.hierarchy))
-            && !hir::all_supers(db, own.hierarchy)
-                .iter()
-                .any(|class| *class != own.hierarchy && lombok_involved(db, *class))
-            && (!(annotation_only || lombok_involved(db, own.hierarchy))
-                || certainly_overrides_nothing(db, own))
+            && !((annotation_only || lombok_in_hierarchy(db, own.hierarchy))
+                && lombok_may_add_overridden(db, own))
             // JLS 9.6.4.4 也允许显式声明的记录组件访问器标注 @Override。
             && !(own.kind == ClassKind::Record
                 && own.params.is_empty()
@@ -7527,19 +7533,63 @@ fn static_type_param(
     }
 }
 
-/// 用了 Lombok 的类里，`@Override` 的方法肯定没有覆写任何方法：父类型里没有同名的方法，也没有哪个父类型
-/// 所在的文件提到 Lombok（字段、方法上写全名的注解和补全手写的 builder 都会生成方法，类头上看不出来）。
-fn certainly_overrides_nothing(db: &dyn Db, own: &OwnMethod) -> bool {
-    std::iter::once(own.hierarchy)
-        .chain(hir::all_supers(db, own.hierarchy).iter().copied())
-        .filter(|class| !(own.root_is_self && *class == own.hierarchy))
-        .all(|class| {
-            let same_name = class_data(db, class)
-                .is_none_or(|data| data.methods.iter().any(|m| m.name == own.name));
-            let mentions_lombok = hir::class_source_file(db, class)
-                .is_some_and(|file| file.text(db).contains("lombok"));
-            !same_name && !mentions_lombok
+fn lombok_in_hierarchy(db: &dyn Db, class: ClassId) -> bool {
+    lombok_involved(db, class)
+        || hir::all_supers(db, class)
+            .iter()
+            .any(|class| lombok_involved(db, *class))
+}
+
+/// `class` 声明里的父类型名可能指向 Lombok 生成、没有合成的成员类型，查到的是别处的同名类型。
+fn lombok_may_hide_supertype(db: &dyn Db, class: ClassId) -> bool {
+    let uncertain = |class: ClassId| {
+        std::iter::once(class)
+            .chain(hir::all_supers(db, class).iter().copied())
+            .any(|class| hir::lombok_may_add_static(db, class, ""))
+    };
+    std::iter::successors(hir::outer_class(db, class), |class| {
+        hir::outer_class(db, *class)
+    })
+    .any(uncertain)
+        || hir::class_source_file(db, class).is_some_and(|file| {
+            hir::file_scope(db, file).imports().iter().any(|import| {
+                let end = import.segments.len() - usize::from(!import.is_on_demand);
+                hir::resolve_qualified_class_visible(db, file, &import.segments[..end])
+                    .is_some_and(uncertain)
+            })
         })
+}
+
+/// Lombok 可能让 `@Override` 的方法有得覆写：某个父类型多出了没有合成的同名方法，或者合成的同名方法签名不全。
+fn lombok_may_add_overridden(db: &dyn Db, own: &OwnMethod) -> bool {
+    let supers = hir::all_supers(db, own.hierarchy);
+    let hierarchy = || std::iter::once(own.hierarchy).chain(supers.iter().copied());
+    let overridable = || hierarchy().filter(|class| !(own.root_is_self && *class == own.hierarchy));
+    let same_name = |class: ClassId, matches: &dyn Fn(&hir::MethodData) -> bool| {
+        class_data(db, class).is_none_or(|data| {
+            data.methods
+                .iter()
+                .any(|m| m.name == own.name && matches(m))
+        })
+    };
+    // 导入可以写成 Unicode 转义，光看文本不够
+    let mentions_lombok = |class: ClassId| {
+        lombok_involved(db, class)
+            || hir::class_source_file(db, class)
+                .is_some_and(|file| file.text(db).contains("lombok"))
+    };
+    // 父类型的文件都没提到 Lombok，也没有同名的方法：肯定没有
+    let plain = overridable().all(|class| !same_name(class, &|_| true) && !mentions_lombok(class));
+    !plain
+        && (hierarchy().any(|class| lombok_may_hide_supertype(db, class))
+            || overridable().any(|class| {
+                mentions_lombok(class) && hir::lombok_may_add_method(db, class, &own.name)
+                    || hir::class_source_file(db, class).is_some()
+                        && same_name(class, &|m| {
+                            m.params.len() == own.params.len()
+                                && m.flags.contains(hir::Modifiers::SYNTHETIC)
+                        })
+            }))
 }
 
 /// 类或它所在的文件用了 Lombok（可能生成构造器）。
@@ -7547,33 +7597,6 @@ pub(crate) fn lombok_involved(db: &dyn Db, class: ClassId) -> bool {
     uses_lombok(db, class)
         || hir::class_source_file(db, class)
             .is_some_and(|file| hir::file_scope(db, file).imports_lombok())
-}
-
-/// Lombok 只靠类型上的这些注解生成构造器；`@Delegate`、`@Getter` 等不改变构造器。
-const LOMBOK_CONSTRUCTOR_ANNOTATIONS: &[&str] = &[
-    "NoArgsConstructor",
-    "AllArgsConstructor",
-    "RequiredArgsConstructor",
-    "Data",
-    "Value",
-    "Builder",
-    "SuperBuilder",
-    "StandardException",
-    "UtilityClass",
-    "Jacksonized",
-];
-
-/// 类型上有可能生成构造器的注解（按简单名匹配，拿不准时宁可放过）。
-fn lombok_may_add_constructors(db: &dyn Db, class: ClassId) -> bool {
-    class_header(db, class).is_some_and(|data| {
-        data.annotations.iter().any(|annotation| {
-            let path = annotation.strip_prefix('@').unwrap_or(annotation);
-            let path = path.split('(').next().unwrap_or(path);
-            path.rsplit(['.', '/', '$'])
-                .next()
-                .is_some_and(|name| LOMBOK_CONSTRUCTOR_ANNOTATIONS.contains(&name))
-        })
-    })
 }
 
 /// 继承关系成环：沿着已解析的直接父类型能从 `class` 回到它自己。
@@ -7732,8 +7755,8 @@ fn lombok_hides_constructors(
     if !lombok_involved(db, class) && !lombok_involved(db, sup) {
         return false;
     }
-    lombok_may_add_constructors(db, class)
-        || lombok_may_add_constructors(db, sup)
+    hir::lombok_adds_constructors(db, class)
+        || hir::lombok_adds_constructors(db, sup)
         || !superclass_name_is_certain(db, class, sup, sup_data, decl)
 }
 

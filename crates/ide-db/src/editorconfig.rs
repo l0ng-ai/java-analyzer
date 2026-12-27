@@ -102,7 +102,7 @@ pub fn java_editorconfig_in(db: &dyn Db, dir: smol_str::SmolStr) -> &EditorConfi
     java_editorconfig_tracked(db, base_db::workspace(db), dir)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn editorconfig_files(
     db: &dyn Db,
     _ws: base_db::Workspace,
