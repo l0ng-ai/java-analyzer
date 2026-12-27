@@ -215,6 +215,9 @@ enum Target {
     Static,
     /// 实例方法：对象；`nonvirtual` 时不按运行时类型分派
     Object { id: u64, nonvirtual: bool },
+    /// A null receiver with a reliably resolved declared type. Keep it
+    /// until argument evaluation and method selection have finished.
+    NullObject { expression: String },
 }
 
 impl Session {
@@ -1586,8 +1589,25 @@ impl Session {
                             vm.object_type(id)?,
                         )
                     }
-                    Val::Jdwp(Value::Object { id: 0, .. }, _) => {
-                        bail!(null_pointer(expr.syntax().text()))
+                    Val::Jdwp(Value::Object { id: 0, .. }, signature) => {
+                        let class = match signature.as_deref() {
+                            // Arrays use Object for method lookup even when
+                            // their own array class has not been loaded.
+                            Some(signature) if signature.starts_with('[') => {
+                                loaded_class(&vm, OBJECT)?
+                            }
+                            Some(signature) if signature.starts_with('L') => {
+                                self.declared_class(cx, 0, signature)?
+                            }
+                            _ => None,
+                        }
+                        .with_context(|| null_pointer(expr.syntax().text()))?;
+                        (
+                            Target::NullObject {
+                                expression: expr.syntax().text().to_string(),
+                            },
+                            class,
+                        )
                     }
                     Val::Jdwp(Value::Object { id, .. }, _) => (
                         Target::Object {
@@ -1971,6 +1991,11 @@ impl Session {
             ))?;
         let thread = cx.frame.thread;
         let invoke = match target {
+            // Java checks the null receiver only after evaluating and
+            // converting the arguments, and only for an instance call.
+            Target::NullObject { expression } if !method.is_static() => {
+                bail!(null_pointer(expression));
+            }
             Target::Object { id, nonvirtual } if !method.is_static() => Invoke::Instance {
                 object: id,
                 class: declaring,
