@@ -823,6 +823,42 @@ mod tests {
     }
 
     #[test]
+    fn scientific_float_strings_use_java_two_significant_digits() {
+        let floats = [
+            "1.4E-45", "2.8E-45", "4.2E-45", "5.6E-45", "7.0E-45", "8.4E-45", "9.8E-45", "1.1E-44",
+            "1.3E-44", "1.4E-44", "1.5E-44", "1.7E-44", "1.8E-44", "2.0E-44", "2.1E-44", "2.2E-44",
+            "2.4E-44", "2.5E-44", "2.7E-44", "2.8E-44",
+        ];
+        let doubles = [
+            "4.9E-324", "9.9E-324", "1.5E-323", "2.0E-323", "2.5E-323", "3.0E-323", "3.5E-323",
+            "4.0E-323", "4.4E-323", "4.9E-323", "5.4E-323", "5.9E-323", "6.4E-323", "6.9E-323",
+            "7.4E-323", "7.9E-323", "8.4E-323", "8.9E-323", "9.4E-323", "9.9E-323",
+        ];
+        let mut wrong = Vec::new();
+        for (idx, expected) in floats.into_iter().enumerate() {
+            let bits = idx as u32 + 1;
+            let actual = primitive_to_string(&Value::Float(f32::from_bits(bits)));
+            if actual != expected {
+                wrong.push(("float", bits as u64, actual, expected));
+            }
+        }
+        for (idx, expected) in doubles.into_iter().enumerate() {
+            let bits = idx as u64 + 1;
+            let actual = primitive_to_string(&Value::Double(f64::from_bits(bits)));
+            if actual != expected {
+                wrong.push(("double", bits, actual, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{} mismatches: {wrong:?}", wrong.len());
+        assert_eq!(primitive_to_string(&Value::Float(1e7)), "1.0E7");
+        assert_eq!(primitive_to_string(&Value::Double(-0.0)), "-0.0");
+        assert_eq!(
+            primitive_to_string(&Value::Float(-f32::from_bits(1))),
+            "-1.4E-45"
+        );
+    }
+
+    #[test]
     fn conversions_and_formatting() {
         assert_eq!(
             convert_primitive(Value::Double(3.9), b'I').unwrap(),

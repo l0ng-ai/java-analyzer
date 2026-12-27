@@ -729,6 +729,31 @@ fn hover_shows_annotation_element_default_value() {
 /// 字段的文档注释挂在 FIELD_DECL 上：没有初始值、`final`、注解、数组、一行声明多个变量
 /// 和 Lombok 访问器都要找得到。
 #[test]
+fn hover_scientific_float_strings_match_java() {
+    let fx = fixture(
+        r#"
+class FloatStringsHover {
+    static final String FLOAT_TEXT = "" + 1.4e-45f;
+    static final String DOUBLE_TEXT = "" + 4.9e-324;
+    static final String NORMAL_TEXT = "" + 1e7f + ":" + 1.5f;
+}
+"#,
+    );
+    for (name, expected) in [
+        ("FLOAT_TEXT", r#"= "1.4E-45""#),
+        ("DOUBLE_TEXT", r#"= "4.9E-324""#),
+        ("NORMAL_TEXT", r#"= "1.0E7:1.5""#),
+    ] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert!(
+            result.info.signature.ends_with(expected),
+            "{}",
+            result.info.signature
+        );
+    }
+}
+
+#[test]
 fn hover_shows_field_docs_without_initializer() {
     let cases = [
         ("int count;", "this.cou$0nt"),

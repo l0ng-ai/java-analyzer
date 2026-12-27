@@ -3436,6 +3436,55 @@ fn forward_events(
     let _ = adapter.shutdown(std::net::Shutdown::Both);
 }
 
+const FLOAT_STRING_JAVA: &str = r#"package demo;
+public class FloatString {
+    public static void main(String[] args) {
+        System.out.println("stop");
+    }
+}
+"#;
+
+#[test]
+fn evaluate_scientific_float_string_concatenation_matches_java() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("scientific-float-strings");
+    let source = dir.join("src/demo/FloatString.java");
+    write(&source, FLOAT_STRING_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = FLOAT_STRING_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.FloatString", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    for (expression, expected) in [
+        (r#""" + 1.4e-45f"#, r#""1.4E-45""#),
+        (r#""" + 4.9e-324"#, r#""4.9E-324""#),
+        (r#""" + -1.4e-45f"#, r#""-1.4E-45""#),
+        (r#""" + 1e7f"#, r#""1.0E7""#),
+        (r#""" + 1.5f"#, r#""1.5""#),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const EXCEPTION_FILTER_JAVA: &str = r#"package demo;
 
 public class ExceptionFilter {
