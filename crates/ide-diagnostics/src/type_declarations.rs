@@ -2,6 +2,7 @@
 //! （Java 21 起是错误）、`implements` / 接口 `extends` 里重复写同一个接口、接口的 default 方法覆盖
 //! `Object` 的 `toString()` / `hashCode()`。
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
@@ -32,6 +33,7 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
             unused: false,
         })
     };
+    let mut local_names = FxHashMap::default();
     for node in view.nodes() {
         match node.kind() {
             SyntaxKind::COMPILATION_UNIT => {
@@ -95,8 +97,71 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
                     );
                 }
             }
+            kind if ast::TypeDecl::can_cast(kind) => {
+                if let Some((range, name)) = local_type_redeclaration(&node, &mut local_names) {
+                    push(
+                        range,
+                        DiagnosticCode::DuplicateClass,
+                        base_db::tr!(
+                            "局部类型 `{name}` 已在局部作用域中定义",
+                            "Local type `{name}` is already defined in this scope"
+                        ),
+                    );
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// JLS 6.3 / 6.4.1: a local type cannot redeclare another local type
+/// while its scope is active, except across a nested class declaration.
+/// Each switch statement group is its own local type scope.
+fn local_type_redeclaration(
+    node: &SyntaxNode,
+    seen: &mut FxHashMap<TextRange, FxHashSet<hir::Name>>,
+) -> Option<(TextRange, hir::Name)> {
+    let parent = node.parent()?;
+    if !matches!(parent.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE) {
+        return None;
+    }
+    let name = ast::TypeDecl::cast(node.clone())?.name()?;
+    let text = name.text();
+    if text.is_empty() {
+        return None;
+    }
+
+    // Visit declarations in source order. Only scopes enclosing the declaration
+    // can contain an earlier visible local type; sibling/finished blocks cannot.
+    let duplicate = node
+        .ancestors()
+        .skip(1)
+        .take_while(|ancestor| ancestor.kind() != SyntaxKind::CLASS_BODY)
+        .any(|ancestor| {
+            matches!(ancestor.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE)
+                && seen
+                    .get(&ancestor.text_range())
+                    .is_some_and(|names| names.contains(&text))
+        });
+    seen.entry(parent.text_range())
+        .or_default()
+        .insert(text.clone());
+
+    // The enclosing-type name diagnostic already covers this declaration.
+    if duplicate
+        && !node
+            .ancestors()
+            .skip(1)
+            .filter_map(ast::TypeDecl::cast)
+            .any(|outer| {
+                outer
+                    .name()
+                    .is_some_and(|outer_name| outer_name.text() == text)
+            })
+    {
+        Some((name.syntax().text_range(), text))
+    } else {
+        None
     }
 }
 
