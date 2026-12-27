@@ -149,14 +149,21 @@ fn escape(s: &str, quote: char) -> String {
 
 /// `Double.toString` 的格式：`1.0`、`0.001`、`1.0E7`、`1.0E-4`、`NaN`、`Infinity`。
 fn java_double(v: f64) -> String {
-    java_floating(v, format!("{v:?}"), format!("{v:e}"))
+    java_floating(v, format!("{v:?}"), format!("{v:e}"), || format!("{v:.1e}"))
 }
 
 fn java_float(v: f32) -> String {
-    java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}"))
+    java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}"), || {
+        format!("{v:.1e}")
+    })
 }
 
-fn java_floating(v: f64, plain: String, sci: String) -> String {
+fn java_floating(
+    v: f64,
+    plain: String,
+    sci: String,
+    two_digit_sci: impl FnOnce() -> String,
+) -> String {
     if v.is_nan() {
         return "NaN".to_owned();
     }
@@ -164,13 +171,17 @@ fn java_floating(v: f64, plain: String, sci: String) -> String {
         return if v > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
     }
     let abs = v.abs();
-    if abs == 0.0 || (1e-3..1e7).contains(&abs) {
-        // Rust 的 Debug 格式在这个范围里就是最短的十进制写法，整数也带 `.0`
-        if plain.contains('e') {
-            return sci_to_java(&sci);
-        }
+    if (abs == 0.0 || (1e-3..1e7).contains(&abs)) && !plain.contains('e') {
         return plain;
     }
+    // Java scientific notation requires at least two significant digits.
+    // If the shortest Rust representation has only one, choose the nearest
+    // two-digit decimal, rather than simply appending a zero.
+    let sci = if sci.split_once('e').is_some_and(|(m, _)| !m.contains('.')) {
+        two_digit_sci()
+    } else {
+        sci
+    };
     sci_to_java(&sci)
 }
 

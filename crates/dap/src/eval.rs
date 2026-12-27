@@ -530,15 +530,24 @@ pub fn primitive_to_string(value: &Value) -> String {
         Value::Char(v) => char::decode_utf16([v])
             .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect(),
-        Value::Float(v) => java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}")),
-        Value::Double(v) => java_floating(v, format!("{v:?}"), format!("{v:e}")),
+        Value::Float(v) => java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}"), || {
+            format!("{v:.1e}")
+        }),
+        Value::Double(v) => {
+            java_floating(v, format!("{v:?}"), format!("{v:e}"), || format!("{v:.1e}"))
+        }
         Value::Void => "void".to_owned(),
         ref other => as_i64(other).map(|v| v.to_string()).unwrap_or_default(),
     }
 }
 
 /// `Double.toString` 的格式：`1.0`、`0.001`、`1.0E7`、`1.0E-4`、`NaN`、`Infinity`。
-fn java_floating(v: f64, plain: String, sci: String) -> String {
+fn java_floating(
+    v: f64,
+    plain: String,
+    sci: String,
+    two_digit_sci: impl FnOnce() -> String,
+) -> String {
     if v.is_nan() {
         return "NaN".to_owned();
     }
@@ -549,6 +558,14 @@ fn java_floating(v: f64, plain: String, sci: String) -> String {
     if (abs == 0.0 || (1e-3..1e7).contains(&abs)) && !plain.contains('e') {
         return plain;
     }
+    // Java scientific notation requires at least two significant digits.
+    // Re-round the one-digit shortest representation at two digits, rather
+    // than adding a trailing zero to a potentially incorrect decimal.
+    let sci = if sci.split_once('e').is_some_and(|(m, _)| !m.contains('.')) {
+        two_digit_sci()
+    } else {
+        sci
+    };
     let Some((mantissa, exp)) = sci.split_once('e') else {
         return sci;
     };
