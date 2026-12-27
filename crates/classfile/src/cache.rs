@@ -1,6 +1,6 @@
 //! 容器索引的磁盘缓存。
 //!
-//! 缓存键 = 容器路径 + 文件大小 + 修改时间 + 变体 + 格式版本。任何一项变化都会得到不同的
+//! 缓存键 = 容器路径 + 文件的标记（[`FileStamp`]）+ 变体 + 格式版本。任何一项变化都会得到不同的
 //! 缓存文件名，旧文件自然失效。读缓存失败（损坏、版本不符）时静默回退到重新索引。
 //! 从校验过的归档直接构造摘要，避免反序列化成临时的 String 和 Vec。
 
@@ -8,8 +8,8 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
-    path::PathBuf,
-    time::UNIX_EPOCH,
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use rkyv::{rancor, Archive, Deserialize, Serialize};
@@ -37,11 +37,17 @@ struct CachedIndex {
     classes: Vec<CachedSummary>,
 }
 
-pub(crate) fn load_or_index(container: &dyn ClassContainer) -> Vec<ClassSummary> {
+/// 容器里的类，和容器的内容标记（见 [`content_key`]）。
+///
+/// 索引是这次刚建的时没有标记：解析 class 文件会让进程多占几十 MB，整份类路径换掉才还得回去。
+/// 没有标记的在下次重新导入时会换成从磁盘缓存读出的一份。
+pub(crate) fn load_or_index(container: &dyn ClassContainer) -> (Option<u64>, Vec<ClassSummary>) {
+    // 标记在读内容之前取：之后文件再变，下次比较会不同
+    let key = content_key(container);
     let cache_path = cache_path(container);
     if let Some(path) = &cache_path {
         if let Some(summaries) = read_cache(path) {
-            return summaries;
+            return (key, summaries);
         }
     }
     let start = std::time::Instant::now();
@@ -57,7 +63,54 @@ pub(crate) fn load_or_index(container: &dyn ClassContainer) -> Vec<ClassSummary>
             tracing::debug!("写索引缓存 {} 失败: {err}", path.display());
         }
     }
-    summaries
+    (key.filter(|_| cache_path.is_none()), summaries)
+}
+
+/// 容器和它在磁盘上的文件的标记，见 [`file_key`]。
+fn content_key(container: &dyn ClassContainer) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    file_key(container.path())?.hash(&mut hasher);
+    container.variant().hash(&mut hasher);
+    container.is_jdk().hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// 判断磁盘上的文件有没有被替换的依据。Unix 上看得出大小、修改时间都不变的替换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    /// inode 和 ctime
+    #[cfg(unix)]
+    identity: (u64, i64, i64),
+}
+
+impl FileStamp {
+    pub fn new(meta: &fs::Metadata) -> Option<FileStamp> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            identity: (meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+/// 路径和它的文件的标记（见 [`FileStamp`]），相同就表示内容没有变。文件不存在也有标记；看不出内容
+/// 有没有变时为 `None`。
+pub fn file_key(path: &Path) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    match fs::metadata(path) {
+        // 目录的 mtime 只在增删条目时变化，替换同名 class 文件不会
+        Ok(meta) if meta.is_dir() => return None,
+        Ok(meta) => FileStamp::new(&meta)?.hash(&mut hasher),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(hasher.finish())
 }
 
 fn cache_path(container: &dyn ClassContainer) -> Option<PathBuf> {
@@ -66,13 +119,11 @@ fn cache_path(container: &dyn ClassContainer) -> Option<PathBuf> {
     if path.is_dir() {
         return None;
     }
-    let meta = fs::metadata(path).ok()?;
-    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let stamp = FileStamp::new(&fs::metadata(path).ok()?)?;
 
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
-    meta.len().hash(&mut hasher);
-    mtime.as_nanos().hash(&mut hasher);
+    stamp.hash(&mut hasher);
     container.variant().hash(&mut hasher);
     FORMAT_VERSION.hash(&mut hasher);
     let key = hasher.finish();

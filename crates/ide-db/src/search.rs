@@ -619,7 +619,7 @@ fn potential_escape(text: &[u8], offset: usize) -> Option<(char, usize)> {
 /// parsing or lexing every file containing an escape, this cheap index does not
 /// construct syntax trees for large escaped string tables (e.g. the JDK's
 /// GB18030 charset tables). Files with no escapes allocate nothing.
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn potential_escapes(
     db: &dyn Db,
     file: SourceFile,

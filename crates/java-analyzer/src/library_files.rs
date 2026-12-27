@@ -148,8 +148,9 @@ fn find_source_entry<R: Read + std::io::Seek>(
     let suffix = format!("/{entry}");
     archive
         .file_names()
-        .find(|name| *name == entry || name.ends_with(&suffix))
-        .map(str::to_owned)
+        .filter_map(Result::ok)
+        .find(|name| name.as_ref() == entry || name.ends_with(&suffix))
+        .map(|name| name.into_owned())
 }
 
 fn source_entry_name(archive_path: &Path, entry: &str) -> Option<String> {
