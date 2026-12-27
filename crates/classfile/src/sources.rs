@@ -62,7 +62,10 @@ pub fn read_source(archive_path: &Path, relative: &str) -> Option<String> {
             let index = index.get_or_insert_with(|| source_index(zip));
             read_entry(zip, index.get(relative)?)
         })?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        )
     };
     archive
         .zip
