@@ -17,6 +17,22 @@ use crate::{
 /// `ty` 自身（如果是类类型）及其全部父类型，类型实参已按继承链代换。
 /// 广度优先，`Object` 在最后。
 pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
+    all_super_tys_impl(db, platform, ty, false)
+}
+
+/// Instance member lookup follows erased supertypes of a raw receiver (JLS 4.8),
+/// rather than substituting its missing arguments with Object. Keep the more
+/// permissive existing subtype traversal independent of member signatures.
+pub(crate) fn member_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
+    all_super_tys_impl(db, platform, ty, true)
+}
+
+fn all_super_tys_impl(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    ty: &Ty,
+    erase_raw: bool,
+) -> Vec<Ty> {
     let mut res = Vec::new();
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     // 上界可以互相引用（`<T extends U, U extends T>`，已报循环继承），每个类型参数只展开一次
@@ -30,9 +46,15 @@ pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<T
                 if !seen.insert(*class) {
                     continue;
                 }
-                let subst = Subst::for_class(db, platform, *class, args);
-                for sup in class_supertypes(db, *class).iter() {
-                    queue.push_back(sup.subst(&subst));
+                if erase_raw && is_raw(db, *class, args) {
+                    for sup in class_supertypes(db, *class).iter() {
+                        queue.push_back(sup.erasure(db, platform));
+                    }
+                } else {
+                    let subst = Subst::for_class(db, platform, *class, args);
+                    for sup in class_supertypes(db, *class).iter() {
+                        queue.push_back(sup.subst(&subst));
+                    }
                 }
                 res.push(current);
             }

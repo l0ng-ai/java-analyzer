@@ -669,6 +669,9 @@ pub(crate) struct DefiniteAssignment<'a> {
     /// 只有这些名字引用处的读取才记进 `bad_reads`（`None` 表示 `refs` 里的都算）。别的引用处的
     /// 读取照样让变量算作已赋值
     pub(crate) reportable: Option<&'a FxHashSet<TextRange>>,
+    /// Local-variable capture requires definite assignment at the declaration
+    /// or creation of the deferred body, not when that body later executes.
+    pub(crate) check_local_captures: bool,
     /// 未赋值就读取的位置。和 javac 一样，报过一次之后把变量当作已赋值，避免同一条路径上连串重复
     pub(crate) bad_reads: Vec<TextRange>,
     /// 走过的 `return`：(位置, 跳转时是否已赋值)。构造器要在每条正常返回的路径上都完成赋值
@@ -726,9 +729,59 @@ impl DefiniteAssignment<'_> {
         }
     }
 
+    fn capture_reads(&mut self, node: &SyntaxNode) {
+        if self.assigned {
+            return;
+        }
+        // References are resolved to the outer local's identity by inference.
+        // Do not execute nested bodies or count their assignments as outer
+        // assignments. Report the first captured read at its own location.
+        let mut first_read = None;
+        for name in node.descendants() {
+            if name.kind() != SyntaxKind::NAME_REF || !self.refs.contains(&name.text_range()) {
+                continue;
+            }
+            let mut target = name.parent();
+            while let Some(paren) = target
+                .as_ref()
+                .and_then(SyntaxNode::parent)
+                .filter(|p| p.kind() == SyntaxKind::PAREN_EXPR)
+            {
+                target = Some(paren);
+            }
+            let assigned = target.is_some_and(|target| {
+                target
+                    .parent()
+                    .and_then(ast::AssignExpr::cast)
+                    .is_some_and(|assign| {
+                        assign
+                            .op_token()
+                            .is_some_and(|op| op.kind() == SyntaxKind::EQ)
+                            && assign.lhs().is_some_and(|lhs| *lhs.syntax() == target)
+                    })
+            });
+            if assigned {
+                // The effectively-final rule already reports a body that
+                // assigns the captured local, its reads included.
+                return;
+            }
+            first_read.get_or_insert(name);
+        }
+        if let Some(name) = first_read {
+            self.read(name.text_range());
+            // Creating a lambda/class does not assign the outer variable.
+            self.assigned = false;
+        }
+    }
+
     /// 按求值顺序走一遍表达式（或任何不含需要单独处理的语句的节点）。
     pub(crate) fn expr(&mut self, node: &SyntaxNode) {
         match node.kind() {
+            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY | SyntaxKind::CLASS_DECL
+                if self.check_local_captures =>
+            {
+                self.capture_reads(node);
+            }
             // lambda 体在声明处不执行，里面的赋值不算到外面；但 javac 仍然检查字段在
             // lambda 体里的读取（外层此刻是否一定已赋值），所以按当前状态走一遍再还原。
             SyntaxKind::LAMBDA_EXPR if self.reportable.is_some() => {
@@ -1386,6 +1439,7 @@ fn uninitialized_reads(
             bool_constants: &bool_constants,
             assigned: false,
             reportable: None,
+            check_local_captures: true,
             bad_reads: Vec::new(),
             returns: Vec::new(),
             labeled_breaks: Vec::new(),

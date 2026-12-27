@@ -34,7 +34,7 @@ pub struct DiamondAnonymous {
 }
 
 /// 文件里的菱形匿名类。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn diamond_anonymous_classes(db: &dyn Db, file: SourceFile) -> Arc<Vec<DiamondAnonymous>> {
     let text = file.text(db);
     if !text.contains("<>") {

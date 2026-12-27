@@ -430,10 +430,23 @@ impl AnalysisHost {
                 .with_durability(salsa::Durability::MEDIUM)
                 .to(files);
         }
+        // 重新导入时工程结构、类路径常常和原来一样：写入一样的值，salsa 也当作变了，全部结果都要重算。
+        // 不写时照样开一个新版本：正在进行的查询用的可能是旧的设置，要取消
+        let mut unchanged = false;
+        // 只换工程结构（挂上源码包）时照旧写入：源码包的内容变没变，只有连类路径一起重新导入时比较过
+        let reimported = change.class_paths.is_some();
         if let Some(project) = change.project {
-            ws.set_project(&mut self.db)
-                .with_durability(salsa::Durability::HIGH)
-                .to(project);
+            // 编译别的模块的目录时，解析还看过磁盘上的 class 文件目录和清单里的 jar，重新导入时要重看
+            if reimported
+                && **ws.project(&self.db) == *project
+                && !hir::borrows_sources(&self.db, ws)
+            {
+                unchanged = true;
+            } else {
+                ws.set_project(&mut self.db)
+                    .with_durability(salsa::Durability::HIGH)
+                    .to(project);
+            }
         }
         if let Some(class_paths) = change.class_paths {
             let platforms = class_paths.plan().modules();
@@ -442,9 +455,17 @@ impl AnalysisHost {
                     .with_durability(salsa::Durability::HIGH)
                     .to(platforms);
             }
-            ws.set_class_paths(&mut self.db)
-                .with_durability(salsa::Durability::HIGH)
-                .to(class_paths);
+            // 内容没变时宿主传回同一份（见 [`ClassPaths::same_files`]）
+            if Arc::ptr_eq(ws.class_paths(&self.db), &class_paths) {
+                unchanged = true;
+            } else {
+                ws.set_class_paths(&mut self.db)
+                    .with_durability(salsa::Durability::HIGH)
+                    .to(class_paths);
+            }
+        }
+        if unchanged {
+            salsa::Database::synthetic_write(&mut self.db, salsa::Durability::LOW);
         }
         if let Some(resources) = change.resources {
             if **ws.resources(&self.db) != *resources {

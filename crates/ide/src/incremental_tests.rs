@@ -518,27 +518,30 @@ fn deleted_field_of_a_builder_class_reaches_other_files() {
     }
 }
 
-/// 工程外面的 `lombok.config` 只决定构造器是否确定，不改变生成的成员。
+/// 工程外面的 `lombok.config` 只决定构造器和成员是否确定，不改变生成的成员。
 #[test]
-fn outer_lombok_configs_only_affect_known_constructors() {
+fn outer_lombok_configs_only_affect_what_is_known() {
     let mut fx = fixture("//- /a/A.java\npackage a; @lombok.Data class A { String name; }\n");
     let a = source(&fx, "/a/A.java");
     let class = |db: &RootDatabase| {
         let mut class = (*hir::item_tree(db, a).classes[0]).clone();
-        let known = class
-            .flags
-            .contains(hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+        let known = [
+            hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS,
+            hir::Modifiers::LOMBOK_KNOWN_MEMBERS,
+        ]
+        .map(|flag| class.flags.contains(flag));
         class.flags.remove(
             hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | hir::Modifiers::LOMBOK_KNOWN_MEMBERS,
         );
         (class, known)
     };
     let (before, known) = class(&fx.db);
-    assert!(known);
+    assert_eq!(known, [true, true]);
     for (text, expected) in [
-        ("lombok.accessors.fluent = true", true),
-        ("lombok.fieldDefaults.defaultFinal = true", false),
-        ("", true),
+        ("lombok.accessors.fluent = true", [true, true]),
+        ("lombok.builder.className = *Maker", [true, false]),
+        ("lombok.fieldDefaults.defaultFinal = true", [false, false]),
+        ("", [true, true]),
     ] {
         base_db::workspace(&fx.db)
             .set_lombok_configs(&mut fx.db)
@@ -1392,4 +1395,78 @@ fn class_paths_of_removed_platforms_are_released() {
     host.analysis().prime_caches().unwrap();
     assert!(host.release_replaced_results());
     assert!(removed.upgrade().is_none());
+}
+
+/// Exercise repeated revision invalidation and parallel readers through a
+/// potentially cyclic static-import resolution path. Both snapshots must see
+/// the current supertype, not a cached provisional result from an older edit.
+#[test]
+fn parallel_readers_observe_repeated_supertype_revisions() {
+    let mut fx = fixture(
+        r#"
+//- /p/Tree.java
+package p;
+import q.*;
+import static p.Tree.*;
+public interface Tree extends Left {}
+//- /q/Left.java
+package q;
+public interface Left {}
+//- /q/Right.java
+package q;
+public interface Right {}
+"#,
+    );
+    let file = source(&fx, "/p/Tree.java");
+    let platform = hir::Platform::of_workspace(&fx.db);
+    let tree = hir::lookup_class(&fx.db, platform, "p/Tree").unwrap();
+    let left = hir::lookup_class(&fx.db, platform, "q/Left").unwrap();
+    let right = hir::lookup_class(&fx.db, platform, "q/Right").unwrap();
+    for revision in 0..32 {
+        let (present, absent, from, to) = if revision % 2 == 0 {
+            (left, right, "extends Left", "extends Right")
+        } else {
+            (right, left, "extends Right", "extends Left")
+        };
+        std::thread::scope(|scope| {
+            let first = fx.db.clone();
+            let second = fx.db.clone();
+            for db in [first, second] {
+                scope.spawn(move || {
+                    let supers = hir::all_supers(&db, tree);
+                    assert!(supers.contains(&present), "revision {revision}: {supers:?}");
+                    assert!(!supers.contains(&absent), "revision {revision}: {supers:?}");
+                });
+            }
+        });
+        replace(&mut fx.db, file, from, to);
+    }
+}
+
+/// 重新导入常常得到一样的工程结构和类路径：不能让推断过的结果全部作废。
+#[test]
+fn unchanged_reimport_keeps_every_result() {
+    let mut fx = fixture(MAIN);
+    warm(&fx);
+    let main = source(&fx, "/p/Main.java");
+    let ws = base_db::workspace(&fx.db);
+    let project = (**ws.project(&fx.db)).clone();
+    let class_paths = ws.class_paths(&fx.db).clone();
+    let mut host = AnalysisHost::new();
+    std::mem::swap(&mut host.db, &mut fx.db);
+    host.apply_change(Change {
+        project: Some(Arc::new(project.clone())),
+        class_paths: Some(class_paths),
+        ..Change::default()
+    });
+    let (_, executions) = diagnostics_of(&host.db, main);
+    assert_eq!(executions.0.values().sum::<usize>(), 0, "{executions:?}");
+
+    // 只给工程结构（重新挂上同一路径的源码包）：没有比较过文件，照旧重算
+    host.apply_change(Change {
+        project: Some(Arc::new(project)),
+        ..Change::default()
+    });
+    let (_, executions) = diagnostics_of(&host.db, main);
+    assert!(executions.0.values().sum::<usize>() > 0, "{executions:?}");
 }
