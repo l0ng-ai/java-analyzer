@@ -1087,6 +1087,22 @@ impl Session {
                 Ok(Val::Str(text))
             }
             Val::Jdwp(value, _) if eval::primitive_tag(&value).is_some() => {
+                // Casting from a primitive to a reference permits boxing
+                // followed by widening reference conversion, not an arbitrary
+                // reference cast (or primitive widening followed by boxing).
+                let tag = eval::primitive_tag(&value)
+                    .context(trs!("不是基本类型", "Not a primitive type"))?;
+                let boxed_signature = eval::box_signature(tag)
+                    .context(trs!("未知的基本类型", "Unknown primitive type"))?;
+                anyhow::ensure!(
+                    self.signature_is_subtype(cx, boxed_signature, &signature)?,
+                    tr!(
+                        "{} 不能转换成 {}",
+                        "{} cannot be cast to {}",
+                        signature_to_type_name(boxed_signature),
+                        signature_to_type_name(&signature)
+                    )
+                );
                 let boxed = self.box_value(cx, value)?;
                 Ok(Val::Jdwp(boxed, Some(signature)))
             }
