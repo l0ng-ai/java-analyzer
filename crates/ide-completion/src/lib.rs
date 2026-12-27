@@ -477,6 +477,29 @@ fn direct_type_position_usage(
     counts
 }
 
+/// 把延迟解析数据还原成定义（用于取文档和完整签名）。
+/// `from` 见 [`hir::class_by_key`]。
+pub fn resolve_definition(
+    db: &dyn Db,
+    from: hir::Platform,
+    resolve: &CompletionResolve,
+) -> Option<Definition> {
+    match resolve {
+        CompletionResolve::Class { binary_name } => hir::class_by_key(db, from, binary_name)
+            .or_else(|| hir::jdk_class_by_key(db, from, binary_name))
+            .map(Definition::Class),
+        CompletionResolve::Method { class, idx } => {
+            let class = hir::class_by_key(db, from, class)?;
+            Some(Definition::Method(MethodId { class, idx: *idx }))
+        }
+        CompletionResolve::Field { class, idx } => {
+            let class = hir::class_by_key(db, from, class)?;
+            Some(Definition::Field(FieldId { class, idx: *idx }))
+        }
+        CompletionResolve::ConfigKey { .. } => None,
+    }
+}
+
 #[cfg(test)]
 mod type_usage_tests {
     use super::*;
@@ -563,28 +586,5 @@ mod type_usage_tests {
                 );
             }
         }
-    }
-}
-
-/// 把延迟解析数据还原成定义（用于取文档和完整签名）。
-/// `from` 见 [`hir::class_by_key`]。
-pub fn resolve_definition(
-    db: &dyn Db,
-    from: hir::Platform,
-    resolve: &CompletionResolve,
-) -> Option<Definition> {
-    match resolve {
-        CompletionResolve::Class { binary_name } => hir::class_by_key(db, from, binary_name)
-            .or_else(|| hir::jdk_class_by_key(db, from, binary_name))
-            .map(Definition::Class),
-        CompletionResolve::Method { class, idx } => {
-            let class = hir::class_by_key(db, from, class)?;
-            Some(Definition::Method(MethodId { class, idx: *idx }))
-        }
-        CompletionResolve::Field { class, idx } => {
-            let class = hir::class_by_key(db, from, class)?;
-            Some(Definition::Field(FieldId { class, idx: *idx }))
-        }
-        CompletionResolve::ConfigKey { .. } => None,
     }
 }
