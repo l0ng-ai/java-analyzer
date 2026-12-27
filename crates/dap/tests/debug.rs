@@ -5885,6 +5885,11 @@ fn evaluate_variable_arity_overload_specificity() {
         "new Choice(1L).value",
         "cold()",
         "initializations",
+        "matrix()",
+        "matrix(new String[] {\"a\"}, new String[] {\"b\"})",
+        "matrix(new Object[] {new Object()})",
+        "primitiveArrays()",
+        "primitiveArrays(new int[] {1}, new int[] {2})",
     ];
     let declarations = r#"package demo;
 public class Main {
@@ -5901,6 +5906,10 @@ public class Main {
     static int prefixReverse(long... x) { calls++; return 30 + x.length; }
     static int reference(Object... x) { calls++; return 50 + x.length; }
     static int reference(String... x) { calls++; return 60 + x.length; }
+    static int matrix(Object[]... x) { calls++; return 150 + x.length; }
+    static int matrix(String[]... x) { calls++; return 160 + x.length; }
+    static int primitiveArrays(Object... x) { calls++; return 170 + x.length; }
+    static int primitiveArrays(int[]... x) { calls++; return 180 + x.length; }
     static int phase(Integer n) { calls++; return 70; }
     static int phase(int... x) { calls++; return 80 + x.length; }
     static int ambiguous(int... x) { calls++; return 90; }
