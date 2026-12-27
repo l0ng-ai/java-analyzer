@@ -1491,6 +1491,7 @@ fn compilation(
         let dir_filters = dir.filters.iter().map(|idx| filters.get(*idx).cloned());
         Some(CompiledDir {
             path: dir.path.clone(),
+            links: Vec::new(),
             filters: dir_filters.collect::<Option<_>>()?,
         })
     });
@@ -1528,6 +1529,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
         let mut source_roots = Vec::new();
         let mut output_dirs: Vec<SourceRoot> = Vec::new();
         let mut dependencies: Vec<Dependency> = Vec::new();
+        let mut repackaged_jars = Vec::new();
 
         for set in &project.source_sets {
             let is_test = set.name.to_lowercase().contains("test");
@@ -1563,7 +1565,11 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 if set.output_dirs.contains(entry) {
                     continue;
                 }
-                let targets: Vec<DependencyTarget> = match owner_of(entry) {
+                let owner = owner_of(entry);
+                if owner.is_some() && entry.extension().is_some_and(|ext| ext == "jar") {
+                    repackaged_jars.push((entry.clone(), scope));
+                }
+                let targets: Vec<DependencyTarget> = match owner {
                     Some(module) if module == project_ids[idx] => continue,
                     Some(module) => match test_output(&projects[module.0 as usize], entry) {
                         TestOutput::No => vec![DependencyTarget::Module(module)],
@@ -1694,6 +1700,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             output_dirs,
             encoding: project.encoding.clone().filter(|e| !e.trim().is_empty()),
             replaced_jars: Vec::new(),
+            repackaged_jars,
             transitive_dependencies: false,
         });
     }
@@ -2927,6 +2934,77 @@ fi
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"").unwrap();
         path
+    }
+
+    /// A jar in a build directory stays the module it belongs to, or no dependency in its own project.
+    #[test]
+    fn jars_in_build_directories_are_listed_without_being_dependencies() {
+        let json = r#"[
+            {"name":"lib","dir":"/w/lib","buildDir":"/w/lib/build","sourceSets":[
+                {"name":"main","classpath":["/w/lib/build/repack.jar","/w/lib/build/generated"]}]},
+            {"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+                {"name":"test","classpath":["/w/lib/build/libs/lib.jar"]}]}
+        ]"#;
+        let import = convert(serde_json::from_str(json).unwrap());
+        assert!(import.libraries.is_empty());
+        assert!(import.modules[0].dependencies.is_empty());
+        assert_eq!(
+            import.modules[1].dependencies,
+            [Dependency {
+                target: DependencyTarget::Module(ModuleId(0)),
+                scope: Scope::Test
+            }]
+        );
+        assert_eq!(
+            import.modules[0].repackaged_jars,
+            [(PathBuf::from("/w/lib/build/repack.jar"), Scope::Compile)]
+        );
+        assert_eq!(
+            import.modules[1].repackaged_jars,
+            [(PathBuf::from("/w/lib/build/libs/lib.jar"), Scope::Test)]
+        );
+    }
+
+    /// Two roots use the jar that `sdk` writes: `sample` by its path, `client` by its coordinates.
+    #[test]
+    fn repackaged_jar_does_not_hide_the_coordinates_another_root_has() {
+        let dir = temp_dir("repackaged-coordinates");
+        let jar = touch_jar(&dir, "sdk/build/repo/sdk-1.jar");
+        let import = |json: serde_json::Value| {
+            let import = convert(serde_json::from_value(json).unwrap());
+            base_db::ProjectGraph {
+                modules: import.modules,
+                libraries: import.libraries,
+                ..base_db::ProjectGraph::default()
+            }
+        };
+        let mut graph = import(serde_json::json!([
+            {"name": "sdk", "dir": dir.join("sdk"), "buildDir": dir.join("sdk/build"), "sourceSets": []},
+            {"name": "sample", "dir": dir.join("sample"), "buildDir": dir.join("sample/build"),
+             "sourceSets": [{"name": "main", "classpath": [jar]}]}
+        ]));
+        let client = import(serde_json::json!([
+            {"name": "client", "dir": dir.join("client"), "buildDir": dir.join("client/build"),
+             "sourceSets": [{"name": "main", "classpath": [jar],
+                             "coordinates": {jar.display().to_string(): "demo:sdk:1"}}]}
+        ]));
+        let mut paths = crate::MergedPaths::new(&graph);
+        crate::merge_graph(&mut graph, &mut paths, client);
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<&str> = graph
+            .libraries
+            .iter()
+            .map(|lib| lib.name.as_str())
+            .collect();
+        assert_eq!(names, ["demo:sdk:1"]);
+        assert_eq!(
+            graph.modules[1].dependencies[0].target,
+            DependencyTarget::Module(ModuleId(0))
+        );
+        assert_eq!(
+            graph.modules[2].dependencies[0].target,
+            DependencyTarget::Library(LibraryId(0))
+        );
     }
 
     /// 版本是 Gradle 变量、依赖是 changing/SNAPSHOT 时，导出的是解析后的字面坐标，

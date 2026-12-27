@@ -122,7 +122,7 @@ pub fn open_library_source(db: &dyn Db, class: ClassId) -> Option<(SourceFile, u
     open_library_source_tracked(db, workspace(db), class)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn open_library_source_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,

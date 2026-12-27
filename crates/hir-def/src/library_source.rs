@@ -140,7 +140,7 @@ fn outermost_name(binary_name: &str) -> &str {
 }
 
 /// 最外层类 `outermost` 所在的源文件里声明的全部类。没有源码包时为 `None`。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn library_source_file(
     db: &dyn Db,
     ws: Workspace,
