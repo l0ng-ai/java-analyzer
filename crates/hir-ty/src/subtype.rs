@@ -17,30 +17,59 @@ use crate::{
 /// `ty` 自身（如果是类类型）及其全部父类型，类型实参已按继承链代换。
 /// 广度优先，`Object` 在最后。
 pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
-    all_super_tys_impl(db, platform, ty, false)
+    all_super_tys_impl::<Ty>(db, platform, ty)
 }
 
 /// Instance member lookup follows erased supertypes of a raw receiver (JLS 4.8),
 /// rather than substituting its missing arguments with Object. Keep the more
 /// permissive existing subtype traversal independent of member signatures.
 pub(crate) fn member_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
-    all_super_tys_impl(db, platform, ty, true)
+    all_super_tys_impl::<(Ty, bool)>(db, platform, ty)
 }
 
-fn all_super_tys_impl(
-    db: &dyn Db,
-    platform: hir_def::Platform,
-    ty: &Ty,
-    erase_raw: bool,
-) -> Vec<Ty> {
+/// The ordinary subtype traversal carries just a type; the raw-aware member
+/// traversal additionally remembers whether the path has crossed a raw type.
+/// Keep the normal traversal's queue layout unchanged.
+trait SuperEntry: Sized {
+    const ERASE_RAW: bool;
+    fn new(ty: Ty, erased: bool) -> Self;
+    fn into_parts(self) -> (Ty, bool);
+}
+
+impl SuperEntry for Ty {
+    const ERASE_RAW: bool = false;
+
+    fn new(ty: Ty, _erased: bool) -> Self {
+        ty
+    }
+
+    fn into_parts(self) -> (Ty, bool) {
+        (self, false)
+    }
+}
+
+impl SuperEntry for (Ty, bool) {
+    const ERASE_RAW: bool = true;
+
+    fn new(ty: Ty, erased: bool) -> Self {
+        (ty, erased)
+    }
+
+    fn into_parts(self) -> (Ty, bool) {
+        self
+    }
+}
+
+fn all_super_tys_impl<E: SuperEntry>(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
     let mut res = Vec::new();
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     // 上界可以互相引用（`<T extends U, U extends T>`，已报循环继承），每个类型参数只展开一次
     let mut seen_params = FxHashSet::default();
-    let mut queue: VecDeque<Ty> = VecDeque::new();
-    queue.push_back(ty.clone());
+    let mut queue: VecDeque<E> = VecDeque::new();
+    queue.push_back(E::new(ty.clone(), false));
 
-    while let Some(current) = queue.pop_front() {
+    while let Some(entry) = queue.pop_front() {
+        let (current, erased) = entry.into_parts();
         match &current {
             Ty::Class(class, args) => {
                 if !seen.insert(*class) {
@@ -49,17 +78,19 @@ fn all_super_tys_impl(
                 let key = ClassKey::new(db, *class);
                 let n = own_type_params(db, key);
                 let supertypes = class_supertypes_tracked(db, key);
-                if erase_raw && args.len() < n {
+                // An erased path stays erased beyond a non-generic bridge:
+                // Raw<T> extends Fixed, Fixed extends Box<String>.
+                if E::ERASE_RAW && (erased || args.len() < n) {
                     for sup in supertypes.iter() {
-                        queue.push_back(sup.erasure(db, platform));
+                        queue.push_back(E::new(sup.erasure(db, platform), true));
                     }
-                } else if erase_raw && args.is_empty() {
+                } else if E::ERASE_RAW && args.is_empty() {
                     // 不是泛型类，没有要替换的
-                    queue.extend(supertypes.iter().cloned());
+                    queue.extend(supertypes.iter().cloned().map(|sup| E::new(sup, false)));
                 } else {
                     let subst = Subst::for_class_with(db, platform, *class, n, args);
                     for sup in supertypes.iter() {
-                        queue.push_back(sup.subst(&subst));
+                        queue.push_back(E::new(sup.subst(&subst), false));
                     }
                 }
                 res.push(current);
@@ -69,14 +100,25 @@ fn all_super_tys_impl(
                     continue;
                 }
                 for bound in type_param_bounds(db, *param).iter() {
-                    queue.push_back(bound.clone());
+                    queue.push_back(E::new(bound.clone(), false));
                 }
             }
-            Ty::Intersection(parts) => queue.extend(parts.iter().cloned()),
-            Ty::Wildcard(_) => queue.push_back(Subst::capture_receiver(db, platform, &current)),
+            Ty::Intersection(parts) => {
+                queue.extend(parts.iter().cloned().map(|part| E::new(part, false)))
+            }
+            Ty::Wildcard(_) => queue.push_back(E::new(
+                Subst::capture_receiver(db, platform, &current),
+                false,
+            )),
             Ty::Array(_) => {
-                queue.push_back(Ty::well_known(db, platform, "java/lang/Cloneable"));
-                queue.push_back(Ty::well_known(db, platform, "java/io/Serializable"));
+                queue.push_back(E::new(
+                    Ty::well_known(db, platform, "java/lang/Cloneable"),
+                    false,
+                ));
+                queue.push_back(E::new(
+                    Ty::well_known(db, platform, "java/io/Serializable"),
+                    false,
+                ));
             }
             _ => {}
         }
@@ -159,11 +201,17 @@ pub fn find_super_keeping_raw(
     ty: &Ty,
     target: ClassId,
 ) -> Option<Ty> {
+    if ty
+        .as_class()
+        .is_some_and(|class| same_class(db, class, target))
+    {
+        return Some(ty.clone());
+    }
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     let mut seen_params = FxHashSet::default();
-    let mut queue: VecDeque<Ty> = VecDeque::new();
-    queue.push_back(ty.clone());
-    while let Some(current) = queue.pop_front() {
+    let mut queue: VecDeque<(Ty, bool)> = VecDeque::new();
+    queue.push_back((ty.clone(), false));
+    while let Some((current, erased)) = queue.pop_front() {
         match &current {
             Ty::Class(class, args) => {
                 if same_class(db, *class, target) {
@@ -174,18 +222,19 @@ pub fn find_super_keeping_raw(
                 }
                 let key = ClassKey::new(db, *class);
                 let n = own_type_params(db, key);
-                let raw = args.len() < n;
-                // 没有实参的类要么是原始类型，要么不是泛型类，都没有要替换的
-                let subst = if args.is_empty() {
-                    Subst::empty()
+                let raw = erased || args.len() < n;
+                let supers = class_supertypes_tracked(db, key);
+                if raw {
+                    for sup in supers.iter() {
+                        queue.push_back((sup.erasure(db, platform), true));
+                    }
+                } else if args.is_empty() {
+                    queue.extend(supers.iter().cloned().map(|sup| (sup, false)));
                 } else {
-                    Subst::for_class_with(db, platform, *class, n, args)
-                };
-                for sup in class_supertypes_tracked(db, key).iter() {
-                    queue.push_back(match sup {
-                        Ty::Class(sup_class, _) if raw => Ty::class(*sup_class),
-                        _ => sup.subst(&subst),
-                    });
+                    let subst = Subst::for_class_with(db, platform, *class, n, args);
+                    for sup in supers.iter() {
+                        queue.push_back((sup.subst(&subst), false));
+                    }
                 }
             }
             Ty::TypeParam(param) => {
@@ -193,11 +242,15 @@ pub fn find_super_keeping_raw(
                     continue;
                 }
                 for bound in type_param_bounds(db, *param).iter() {
-                    queue.push_back(bound.clone());
+                    queue.push_back((bound.clone(), false));
                 }
             }
-            Ty::Intersection(parts) => queue.extend(parts.iter().cloned()),
-            Ty::Wildcard(_) => queue.push_back(Subst::capture_receiver(db, platform, &current)),
+            Ty::Intersection(parts) => {
+                queue.extend(parts.iter().cloned().map(|part| (part, false)))
+            }
+            Ty::Wildcard(_) => {
+                queue.push_back((Subst::capture_receiver(db, platform, &current), false))
+            }
             _ => {}
         }
     }

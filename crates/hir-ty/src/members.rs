@@ -145,13 +145,13 @@ pub fn inherited_field(
             .map_or(InheritedField::None, InheritedField::One);
     };
     let class = *class;
-    // (类型, 路径上的类是否都和 `class` 同包)
-    let mut queue: VecDeque<(Ty, bool)> = VecDeque::new();
-    queue.push_back((Subst::capture_receiver(db, platform, receiver), true));
+    // (类型, 路径上的类是否都和 `class` 同包, 路径是否经过原始类型)
+    let mut queue: VecDeque<(Ty, bool, bool)> = VecDeque::new();
+    queue.push_back((Subst::capture_receiver(db, platform, receiver), true, false));
     let mut seen: FxHashSet<(ClassId, bool)> = FxHashSet::default();
     // 找到的声明；同一声明经多条路径到达时只算一个
     let mut found: Vec<FieldCandidate> = Vec::new();
-    while let Some((ty, same_path)) = queue.pop_front() {
+    while let Some((ty, same_path, erased)) = queue.pop_front() {
         let Ty::Class(current, args) = &ty else {
             continue;
         };
@@ -187,14 +187,14 @@ pub fn inherited_field(
         let same_path = same_path && same_package(db, *current, class);
         // The superclass of a raw generic receiver is erased even if its
         // declaration fixes a concrete argument, e.g. Raw<T> extends Box<String>.
-        if raw_receiver(db, *current, args) {
+        if erased || raw_receiver(db, *current, args) {
             for sup in crate::lower::class_supertypes(db, *current).iter() {
-                queue.push_back((sup.erasure(db, platform), same_path));
+                queue.push_back((sup.erasure(db, platform), same_path, true));
             }
         } else {
             let subst = Subst::for_class(db, platform, *current, args);
             for sup in crate::lower::class_supertypes(db, *current).iter() {
-                queue.push_back((sup.subst(&subst), same_path));
+                queue.push_back((sup.subst(&subst), same_path, false));
             }
         }
     }
