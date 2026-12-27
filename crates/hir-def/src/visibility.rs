@@ -99,7 +99,7 @@ pub struct VisibilityIndex {
 
 /// 每个模块能看到什么。取决于工程图、类路径和哪些模块里有文件；文件增删后结果通常不变，
 /// 依赖它的查询不会失效。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     let project = ws.project(db);
     let class_path = ws.class_paths(db);
@@ -239,7 +239,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
 }
 
 /// 文件在工程里的角色。单独做成查询：文件集合变化时只要这个文件的角色没变，依赖它的结果就不失效。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn file_kind_of(db: &dyn Db, file: SourceFile) -> Option<FileKind> {
     workspace(db)
         .files(db)
@@ -249,7 +249,7 @@ pub(crate) fn file_kind_of(db: &dyn Db, file: SourceFile) -> Option<FileKind> {
 
 /// 文件能看到的范围：模块号和是不是测试代码。散落文件、库源码文件，以及能看到全部类的文件为 `None`。
 /// 按文件缓存：最常见的"什么都看得到"只要一次查询就能确定。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_sight(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
     let (module, test) = match file_kind_of(db, file)? {
         FileKind::Workspace {
@@ -458,7 +458,7 @@ pub(crate) fn sees_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> bo
 }
 
 /// 有没有模块编译别的模块的目录。大多数工程没有，不必为解析不了的名字再找一遍。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn borrows_sources(db: &dyn Db, ws: Workspace) -> bool {
     let modules = &ws.project(db).modules;
     let mut roots: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
@@ -485,7 +485,7 @@ pub fn borrows_sources(db: &dyn Db, ws: Workspace) -> bool {
 
 type UnlistedClasses = (FxHashSet<String>, Vec<std::path::PathBuf>);
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn unlisted_library_classes(db: &dyn Db, ws: Workspace, library: u32) -> Arc<UnlistedClasses> {
     let libraries = &ws.project(db).libraries;
     let library = libraries.get(library as usize);

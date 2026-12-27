@@ -2941,7 +2941,8 @@ fi
              "sourceSets": [{"name": "main", "classpath": [jar],
                              "coordinates": {jar.display().to_string(): "demo:sdk:1"}}]}
         ]));
-        crate::merge_graph(&mut graph, client);
+        let mut paths = crate::MergedPaths::new(&graph);
+        crate::merge_graph(&mut graph, &mut paths, client);
         let _ = std::fs::remove_dir_all(&dir);
         let names: Vec<&str> = graph
             .libraries

@@ -1477,7 +1477,7 @@ fn only_builder_adds_static_members(db: &dyn base_db::Db, class: ClassId, by_val
 
 /// 类及其所有祖先的声明父类型是否都解析成功。
 /// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 和 `members::exception_is_known` 读它）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn hierarchy_resolved(
     db: &dyn base_db::Db,
     _ws: base_db::Workspace,
@@ -1497,7 +1497,7 @@ pub(crate) fn hierarchy_resolved(
 /// 类及其所有祖先是否都解析成功，并且都不依赖会凭空生成成员的工具。
 /// 按类缓存：每次构造、每个解析不了的方法调用、每次重载决议的排除检查都要问一遍。
 /// 只读追踪查询，可以放心缓存（[`InferCtx::hierarchy_is_reliable`] 读它）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: ClassId) -> bool {
     std::iter::once(class)
         .chain(all_supers(db, class).iter().copied())
@@ -1513,7 +1513,7 @@ fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: Clas
 /// 类及其所有祖先的父类型是否都确定。Lombok 不加父类型，所以别的 Lombok 注解都不影响；
 /// `@SuperBuilder` 除外：它的构建器 `KidBuilder<?, ?>` 上连着调用两个继承来的方法之后，`build()` 的类型
 /// 会退回父类（返回的捕获变量只剩父类构建器的上界），拿它下结论会误报。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn supertypes_certain(db: &dyn base_db::Db, ws: base_db::Workspace, class: ClassId) -> bool {
     hierarchy_resolved(db, ws, class)
         && std::iter::once(class)

@@ -351,7 +351,7 @@ impl Ctx<'_> {
         }
 
         // 记录组件：私有 final 字段 + 同名访问器 + 规范构造器
-        let mut record_components: Vec<(Name, TypeRef, DeclIdx, bool)> = Vec::new();
+        let mut record_components: Vec<RecordComponent> = Vec::new();
         if let Some(components) = decl.record_components() {
             for param in components.params() {
                 let Some(pname) = param.name().map(|n| n.text()) else {
@@ -362,15 +362,23 @@ impl Ctx<'_> {
                 }
                 let ty = lower_param_type(&param);
                 let idx = self.alloc_decl(param.syntax());
-                record_components.push((pname, ty, idx, param.is_varargs()));
+                record_components.push(RecordComponent {
+                    name: pname,
+                    ty,
+                    decl: idx,
+                    varargs: param.is_varargs(),
+                    nullness: param_null_annotation(&param),
+                });
             }
         }
-        for (pname, ty, idx, _) in &record_components {
+        for component in &record_components {
+            let mut flags = Modifiers(Modifiers::PRIVATE | Modifiers::FINAL);
+            flags.insert_null_annotation(component.nullness);
             data.fields.push(FieldData {
-                name: pname.clone(),
-                ty: ty.clone(),
-                flags: Modifiers(Modifiers::PRIVATE | Modifiers::FINAL),
-                decl: Some(*idx),
+                name: component.name.clone(),
+                ty: component.ty.clone(),
+                flags,
+                decl: Some(component.decl),
                 constant: None,
             });
         }
@@ -476,7 +484,7 @@ impl Ctx<'_> {
         members: impl Iterator<Item = ast::Member>,
         kind: ClassKind,
         binary_name: &SmolStr,
-        record_components: &[(Name, TypeRef, DeclIdx, bool)],
+        record_components: &[RecordComponent],
         data: &mut ClassData,
         lombok: &mut crate::lombok::LombokInput,
     ) {
@@ -806,29 +814,31 @@ fn anonymous_superclass(body: &SyntaxNode, enum_binary_name: &str) -> Option<Typ
 
 fn add_synthetic_members(
     data: &mut ClassData,
-    record_components: &[(Name, TypeRef, DeclIdx, bool)],
+    record_components: &[RecordComponent],
     self_ty: &TypeRef,
 ) {
     let synthetic_public = Modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC);
     match data.kind {
         ClassKind::Record => {
-            for (name, ty, idx, _) in record_components {
+            for component in record_components {
                 let declared = data
                     .methods
                     .iter()
-                    .any(|m| !m.is_constructor && m.name == *name && m.params.is_empty());
+                    .any(|m| !m.is_constructor && m.name == component.name && m.params.is_empty());
                 if !declared {
+                    let mut flags = synthetic_public;
+                    flags.insert_null_annotation(component.nullness);
                     data.methods.push(MethodData {
-                        name: name.clone(),
+                        name: component.name.clone(),
                         is_constructor: false,
                         type_params: Vec::new(),
                         params: Vec::new(),
-                        ret: ty.clone(),
+                        ret: component.ty.clone(),
                         throws: Vec::new(),
-                        flags: synthetic_public,
+                        flags,
                         has_body: true,
                         has_default: false,
-                        decl: Some(*idx),
+                        decl: Some(component.decl),
                     });
                 }
             }
@@ -838,11 +848,11 @@ fn add_synthetic_members(
                     && m.params
                         .iter()
                         .zip(record_components)
-                        .all(|(p, (_, ty, _, _))| p.ty == *ty)
+                        .all(|(p, component)| p.ty == component.ty)
             });
             if !has_canonical {
                 let mut flags = synthetic_public;
-                if record_components.last().is_some_and(|c| c.3) {
+                if record_components.last().is_some_and(|c| c.varargs) {
                     flags.insert(Modifiers::VARARGS);
                 }
                 data.methods.push(MethodData {
@@ -851,11 +861,7 @@ fn add_synthetic_members(
                     type_params: Vec::new(),
                     params: record_components
                         .iter()
-                        .map(|(name, ty, _, _)| ParamData {
-                            name: Some(name.clone()),
-                            ty: ty.clone(),
-                            nullness: Default::default(),
-                        })
+                        .map(RecordComponent::to_param)
                         .collect(),
                     ret: TypeRef::Void,
                     throws: Vec::new(),
@@ -1107,6 +1113,26 @@ fn builder_method(
     })
 }
 
+/// 记录头里的一个组件。写在组件上的空值注解也修饰由它生成的字段、访问器和规范构造器的
+/// 形参（JLS 8.10.3）。
+struct RecordComponent {
+    name: Name,
+    ty: TypeRef,
+    decl: DeclIdx,
+    varargs: bool,
+    nullness: NullAnnotation,
+}
+
+impl RecordComponent {
+    fn to_param(&self) -> ParamData {
+        ParamData {
+            name: Some(self.name.clone()),
+            ty: self.ty.clone(),
+            nullness: self.nullness,
+        }
+    }
+}
+
 /// 节点上直接写的注解里的空值注解。
 fn direct_null_annotation(node: &syntax::SyntaxNode) -> NullAnnotation {
     let names: Vec<String> = node
@@ -1237,7 +1263,7 @@ fn lower_method(method: &ast::MethodDecl, class_kind: ClassKind, decl: DeclIdx) 
 fn lower_constructor(
     ctor: &ast::ConstructorDecl,
     class_name: &Name,
-    record_components: &[(Name, TypeRef, DeclIdx, bool)],
+    record_components: &[RecordComponent],
     decl: DeclIdx,
 ) -> MethodData {
     let (mut flags, _) = lower_modifiers(ctor.modifier_list());
@@ -1251,16 +1277,12 @@ fn lower_constructor(
         }
         // 记录的紧凑构造器：形参就是全部组件，最后一个组件是可变参数时它也是（JLS 8.10.4.2）
         None => {
-            if record_components.last().is_some_and(|c| c.3) {
+            if record_components.last().is_some_and(|c| c.varargs) {
                 flags.insert(Modifiers::VARARGS);
             }
             record_components
                 .iter()
-                .map(|(name, ty, _, _)| ParamData {
-                    name: Some(name.clone()),
-                    ty: ty.clone(),
-                    nullness: Default::default(),
-                })
+                .map(RecordComponent::to_param)
                 .collect()
         }
     };

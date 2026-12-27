@@ -239,6 +239,21 @@ impl ProjectGraph {
         )
     }
 
+    /// 给很多文件找源码根时用，结果同 [`Self::source_root_of`]。
+    pub fn source_root_index(&self) -> vfs::SourceRootIndex<(ModuleId, SourceRootKind)> {
+        vfs::SourceRootIndex::new(self.modules.iter().enumerate().flat_map(|(index, module)| {
+            module
+                .source_root_candidates()
+                .map(move |(path, internal, root)| {
+                    (
+                        path.to_path_buf(),
+                        internal,
+                        (ModuleId(index as u32), root.kind),
+                    )
+                })
+        }))
+    }
+
     pub fn all_source_roots(&self) -> Vec<PathBuf> {
         let mut roots: Vec<PathBuf> = self
             .modules

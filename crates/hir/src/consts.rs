@@ -642,7 +642,7 @@ pub fn field_certainly_not_constant(db: &dyn Db, field: FieldId) -> bool {
 }
 
 // 和 `field_constant_tracked` 一样：别的文件只依赖这个结论，字段所在文件的其它编辑不会让它们失效
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn field_not_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: FieldId) -> bool {
     let Some(f) = field_data(db, field) else {
         return false;
@@ -677,7 +677,7 @@ pub fn field_constant(db: &dyn Db, field: FieldId) -> Option<Constant> {
 
 // 别的文件里用到这个常量时只依赖算出来的值：字段所在文件的其它编辑（包括让初值挪动位置的
 // 编辑）不会让它们失效。引用链在内部按深度展开（不经过这个查询），循环定义不会成为查询的环。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn field_constant_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,

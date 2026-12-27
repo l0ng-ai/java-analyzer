@@ -4699,6 +4699,8 @@ class Sub extends Main {
     );
     client.request("configurationDone", json!({}));
     client.wait_event("terminated");
+    // Windows 上 println 输出的是 \r\n
+    let output = client.output.replace("\r\n", "\n");
     for expected in [
         "500 600 7 5\n",
         "11 2 3 calls 2\n",
@@ -4708,11 +4710,7 @@ class Sub extends Main {
         "Assignment is not supported",
         "ArrayIndexOutOfBoundsException",
     ] {
-        assert!(
-            client.output.contains(expected),
-            "{expected}: {}",
-            client.output
-        );
+        assert!(output.contains(expected), "{expected}: {output}");
     }
     client.finish();
     std::fs::remove_dir_all(&dir).ok();

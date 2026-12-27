@@ -1340,6 +1340,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
         return (empty, Vec::new());
     };
     let mut imports = vec![RootImport::new(&merged)];
+    // 只有一个根时不用建
+    let mut paths = None;
     for project in loaded {
         let mut import = RootImport::new(&project);
         let module_offset = merged.graph.modules.len();
@@ -1349,7 +1351,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
             .iter()
             .map(|m| m.root.clone())
             .collect();
-        merge_graph(&mut merged.graph, project.graph);
+        let paths = paths.get_or_insert_with(|| MergedPaths::new(&merged.graph));
+        merge_graph(&mut merged.graph, paths, project.graph);
         import.modules = module_offset..merged.graph.modules.len();
         imports.push(import);
         // 模块编号顺延；嵌套的根里被跳过的重复模块不再记
@@ -1402,24 +1405,47 @@ fn is_imported(
     imported
 }
 
-fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
+/// 合并后的图里每个库、每个模块的编号，按路径查。逐个比较路径的话，次数是库数的平方
+struct MergedPaths {
+    libraries: FxHashMap<PathBuf, u32>,
+    modules: FxHashMap<PathBuf, u32>,
+}
+
+impl MergedPaths {
+    fn new(graph: &ProjectGraph) -> Self {
+        let mut paths = Self {
+            libraries: FxHashMap::default(),
+            modules: FxHashMap::default(),
+        };
+        // 路径重复时取第一个
+        for (idx, lib) in graph.libraries.iter().enumerate() {
+            paths.libraries.entry(lib.jar.clone()).or_insert(idx as u32);
+        }
+        for (idx, module) in graph.modules.iter().enumerate() {
+            paths
+                .modules
+                .entry(module.root.clone())
+                .or_insert(idx as u32);
+        }
+        paths
+    }
+}
+
+/// `paths` 是 `into` 的编号，合并时一起更新
+fn merge_graph(into: &mut ProjectGraph, paths: &mut MergedPaths, other: ProjectGraph) {
     let module_offset = into.modules.len();
     // 另一张图里的库编号 → 合并后的编号
     let library_map: Vec<LibraryId> = other
         .libraries
         .into_iter()
         .map(|lib| {
-            match into
-                .libraries
-                .iter()
-                .position(|existing| existing.jar == lib.jar)
-            {
-                Some(idx) => LibraryId(idx as u32),
-                None => {
-                    into.libraries.push(lib);
-                    LibraryId((into.libraries.len() - 1) as u32)
-                }
+            if let Some(&idx) = paths.libraries.get(&lib.jar) {
+                return LibraryId(idx);
             }
+            let idx = into.libraries.len() as u32;
+            paths.libraries.insert(lib.jar.clone(), idx);
+            into.libraries.push(lib);
+            LibraryId(idx)
         })
         .collect();
     // 另一张图里的模块编号 → 合并后的编号。嵌套的工作区根（一个根在另一个根里面）会把同一个模块
@@ -1428,15 +1454,13 @@ fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
         .modules
         .into_iter()
         .map(|module| {
-            let idx = into
-                .modules
-                .iter()
-                .position(|existing| existing.root == module.root)
-                .unwrap_or_else(|| {
-                    into.modules.push(module);
-                    into.modules.len() - 1
-                });
-            base_db::ModuleId(idx as u32)
+            if let Some(&idx) = paths.modules.get(&module.root) {
+                return base_db::ModuleId(idx);
+            }
+            let idx = into.modules.len() as u32;
+            paths.modules.insert(module.root.clone(), idx);
+            into.modules.push(module);
+            base_db::ModuleId(idx)
         })
         .collect();
     for module in &mut into.modules[module_offset..] {
@@ -2125,7 +2149,8 @@ mod tests {
             libraries: vec![lib("/m2/slf4j.jar"), lib("/m2/guava.jar")],
             jdk: None,
         };
-        merge_graph(&mut first, second);
+        let mut paths = MergedPaths::new(&first);
+        merge_graph(&mut first, &mut paths, second);
 
         assert_eq!(first.modules.len(), 3);
         assert_eq!(first.libraries.len(), 2, "guava 只保留一份");
@@ -2160,7 +2185,7 @@ mod tests {
             libraries: Vec::new(),
             jdk: None,
         };
-        merge_graph(&mut first, nested);
+        merge_graph(&mut first, &mut paths, nested);
 
         assert_eq!(first.modules.len(), 5);
         assert_eq!(
