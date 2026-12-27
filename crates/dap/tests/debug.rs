@@ -5336,3 +5336,123 @@ fn evaluate_long_float_promotion_without_double_rounding() {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn evaluate_null_method_receiver_after_arguments_and_allow_static_calls() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("null-call-order");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace = "";
+    static Main absent = null, live = new Main();
+    static Child child = null, liveChild = new Child();
+    static int[] absentArray = null;
+    static int reset() { trace = ""; return 0; }
+    static int argument() { trace += "a"; return 4; }
+    static Object objectArgument() { trace += "o"; return new Object(); }
+    static int boom() { trace += "b"; throw new IllegalStateException(); }
+    static Main nullReceiver() { trace += "n"; return null; }
+    static Main badReceiver() { trace += "x"; throw new IllegalArgumentException(); }
+    int instance(int number) { trace += "m"; return number + 1; }
+    static int stat(int number) { trace += "s"; return number + 2; }
+    static int pick(int number) { trace += "p"; return number + 3; }
+    int pick(String text) { trace += "q"; return text.length(); }
+    public static void main(String[] args) {
+        System.out.println("breakpoint"); // stop
+        System.out.println("done");
+    }
+}
+class Child extends Main {}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request("launch", json!({"mainClass": "demo.Main", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}));
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line_of(text, "// stop")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let cases = [
+        (
+            "absent.instance(argument())",
+            false,
+            "NullPointerException",
+            "a",
+        ),
+        (
+            "absent.instance(boom())",
+            false,
+            "IllegalStateException",
+            "b",
+        ),
+        (
+            "nullReceiver().instance(argument())",
+            false,
+            "NullPointerException",
+            "na",
+        ),
+        ("nullReceiver().stat(argument())", true, "6", "nas"),
+        ("absent.stat(argument())", true, "6", "as"),
+        ("absent.stat(boom())", false, "IllegalStateException", "b"),
+        ("child.stat(argument())", true, "6", "as"),
+        (
+            "child.instance(argument())",
+            false,
+            "NullPointerException",
+            "a",
+        ),
+        (
+            "absentArray.equals(objectArgument())",
+            false,
+            "NullPointerException",
+            "o",
+        ),
+        ("absent.pick(argument())", true, "7", "ap"),
+        (
+            "badReceiver().instance(argument())",
+            false,
+            "IllegalArgumentException",
+            "x",
+        ),
+        ("live.instance(argument())", true, "5", "am"),
+        ("liveChild.stat(argument())", true, "6", "as"),
+        ("Main.stat(argument())", true, "6", "as"),
+    ];
+    let mut failures = Vec::new();
+    for (expression, success, expected, trace) in cases {
+        assert_eq!(client.evaluate(frame, "reset()"), "0");
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        let actual = if response["success"] == json!(true) {
+            &response["body"]["result"]
+        } else {
+            &response["message"]
+        };
+        let observed_trace = client.evaluate(frame, "trace");
+        if response["success"] != json!(success)
+            || !actual.as_str().is_some_and(|s| {
+                if success {
+                    s == expected
+                } else {
+                    s.contains(expected)
+                }
+            })
+            || observed_trace != format!("\"{trace}\"")
+        {
+            failures.push(format!("{expression}: {response}, trace={observed_trace}; expected {expected}, trace={trace}"));
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
