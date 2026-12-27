@@ -149,14 +149,21 @@ fn escape(s: &str, quote: char) -> String {
 
 /// `Double.toString` 的格式：`1.0`、`0.001`、`1.0E7`、`1.0E-4`、`NaN`、`Infinity`。
 fn java_double(v: f64) -> String {
-    java_floating(v, format!("{v:?}"), format!("{v:e}"))
+    java_floating(v, format!("{v:?}"), format!("{v:e}"), || format!("{v:.1e}"))
 }
 
 fn java_float(v: f32) -> String {
-    java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}"))
+    java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}"), || {
+        format!("{v:.1e}")
+    })
 }
 
-fn java_floating(v: f64, plain: String, sci: String) -> String {
+fn java_floating(
+    v: f64,
+    plain: String,
+    sci: String,
+    two_digit_sci: impl FnOnce() -> String,
+) -> String {
     if v.is_nan() {
         return "NaN".to_owned();
     }
@@ -164,13 +171,17 @@ fn java_floating(v: f64, plain: String, sci: String) -> String {
         return if v > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
     }
     let abs = v.abs();
-    if abs == 0.0 || (1e-3..1e7).contains(&abs) {
-        // Rust 的 Debug 格式在这个范围里就是最短的十进制写法，整数也带 `.0`
-        if plain.contains('e') {
-            return sci_to_java(&sci);
-        }
+    if (abs == 0.0 || (1e-3..1e7).contains(&abs)) && !plain.contains('e') {
         return plain;
     }
+    // Java scientific notation requires at least two significant digits.
+    // If the shortest Rust representation has only one, choose the nearest
+    // two-digit decimal, rather than simply appending a zero.
+    let sci = if sci.split_once('e').is_some_and(|(m, _)| !m.contains('.')) {
+        two_digit_sci()
+    } else {
+        sci
+    };
     sci_to_java(&sci)
 }
 
@@ -197,11 +208,10 @@ fn literal(token: &syntax::SyntaxToken) -> Option<Constant> {
         SyntaxKind::LONG_LITERAL => {
             parse_integer(text.trim_end_matches(['l', 'L']), true).map(|v| Constant::Long(v as i64))
         }
-        SyntaxKind::FLOAT_LITERAL => {
-            parse_floating(text.trim_end_matches(['f', 'F'])).map(|v| Constant::Float(v as f32))
-        }
+        SyntaxKind::FLOAT_LITERAL => parse_floating(text.trim_end_matches(['f', 'F']), true)
+            .map(|v| Constant::Float(v as f32)),
         SyntaxKind::DOUBLE_LITERAL => {
-            parse_floating(text.trim_end_matches(['d', 'D'])).map(Constant::Double)
+            parse_floating(text.trim_end_matches(['d', 'D']), false).map(Constant::Double)
         }
         SyntaxKind::CHAR_LITERAL => {
             let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
@@ -242,13 +252,19 @@ fn parse_integer(text: &str, long: bool) -> Option<u64> {
     (value <= limit).then_some(value)
 }
 
-fn parse_floating(text: &str) -> Option<f64> {
+fn parse_floating(text: &str, float: bool) -> Option<f64> {
     let text = text.replace('_', "");
     if text.starts_with("0x") || text.starts_with("0X") {
         // 十六进制浮点很少见，不求值
         return None;
     }
-    text.parse().ok()
+    // Decimal float literals must round directly to binary32, not first to
+    // binary64 and then to binary32.
+    if float {
+        text.parse::<f32>().ok().map(f64::from)
+    } else {
+        text.parse().ok()
+    }
 }
 
 /// 字符 / 字符串字面量里的转义。
@@ -526,23 +542,38 @@ fn binary(op: SyntaxKind, lhs: Constant, rhs: Constant) -> Option<Constant> {
                 _ => return None,
             })
         }
-        Numeric::Float | Numeric::Double => {
-            let (a, b) = (lhs.as_f64()?, rhs.as_f64()?);
-            let (a, b) = if kind == Numeric::Float {
-                (f64::from(a as f32), f64::from(b as f32))
-            } else {
-                (a, b)
+        Numeric::Float => {
+            // Java promotes integral operands directly to binary32. An
+            // intermediate f64 can erase which side of a midpoint a long
+            // occupies. Keep both the conversion and operation in f32.
+            let as_float = |value: &Constant| match value {
+                Constant::Float(v) => Some(*v),
+                other => other.as_i64().map(|v| v as f32),
             };
-            let wrap = |v: f64| match kind {
-                Numeric::Float => Constant::Float(v as f32),
-                _ => Constant::Double(v),
-            };
+            let (a, b) = (as_float(&lhs)?, as_float(&rhs)?);
             Some(match op {
-                PLUS => wrap(a + b),
-                MINUS => wrap(a - b),
-                STAR => wrap(a * b),
-                SLASH => wrap(a / b),
-                PERCENT => wrap(a % b),
+                PLUS => Constant::Float(a + b),
+                MINUS => Constant::Float(a - b),
+                STAR => Constant::Float(a * b),
+                SLASH => Constant::Float(a / b),
+                PERCENT => Constant::Float(a % b),
+                LT => Constant::Bool(a < b),
+                GT => Constant::Bool(a > b),
+                LT_EQ => Constant::Bool(a <= b),
+                GT_EQ => Constant::Bool(a >= b),
+                EQ_EQ => Constant::Bool(a == b),
+                NEQ => Constant::Bool(a != b),
+                _ => return None,
+            })
+        }
+        Numeric::Double => {
+            let (a, b) = (lhs.as_f64()?, rhs.as_f64()?);
+            Some(match op {
+                PLUS => Constant::Double(a + b),
+                MINUS => Constant::Double(a - b),
+                STAR => Constant::Double(a * b),
+                SLASH => Constant::Double(a / b),
+                PERCENT => Constant::Double(a % b),
                 LT => Constant::Bool(a < b),
                 GT => Constant::Bool(a > b),
                 LT_EQ => Constant::Bool(a <= b),
@@ -642,7 +673,7 @@ pub fn field_certainly_not_constant(db: &dyn Db, field: FieldId) -> bool {
 }
 
 // 和 `field_constant_tracked` 一样：别的文件只依赖这个结论，字段所在文件的其它编辑不会让它们失效
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn field_not_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: FieldId) -> bool {
     let Some(f) = field_data(db, field) else {
         return false;
@@ -677,7 +708,7 @@ pub fn field_constant(db: &dyn Db, field: FieldId) -> Option<Constant> {
 
 // 别的文件里用到这个常量时只依赖算出来的值：字段所在文件的其它编辑（包括让初值挪动位置的
 // 编辑）不会让它们失效。引用链在内部按深度展开（不经过这个查询），循环定义不会成为查询的环。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn field_constant_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -725,6 +756,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scientific_float_strings_match_java_subnormal_values() {
+        let floats = [
+            "1.4E-45", "2.8E-45", "4.2E-45", "5.6E-45", "7.0E-45", "8.4E-45", "9.8E-45", "1.1E-44",
+            "1.3E-44", "1.4E-44", "1.5E-44", "1.7E-44", "1.8E-44", "2.0E-44", "2.1E-44", "2.2E-44",
+            "2.4E-44", "2.5E-44", "2.7E-44", "2.8E-44",
+        ];
+        let doubles = [
+            "4.9E-324", "9.9E-324", "1.5E-323", "2.0E-323", "2.5E-323", "3.0E-323", "3.5E-323",
+            "4.0E-323", "4.4E-323", "4.9E-323", "5.4E-323", "5.9E-323", "6.4E-323", "6.9E-323",
+            "7.4E-323", "7.9E-323", "8.4E-323", "8.9E-323", "9.4E-323", "9.9E-323",
+        ];
+        let mut wrong = Vec::new();
+        for (idx, expected) in floats.into_iter().enumerate() {
+            let bits = idx as u32 + 1;
+            let actual = java_float(f32::from_bits(bits));
+            if actual != expected {
+                wrong.push(("float", bits as u64, actual, expected));
+            }
+        }
+        for (idx, expected) in doubles.into_iter().enumerate() {
+            let bits = idx as u64 + 1;
+            let actual = java_double(f64::from_bits(bits));
+            if actual != expected {
+                wrong.push(("double", bits, actual, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{} mismatches: {wrong:?}", wrong.len());
+        assert_eq!(java_float(1e7), "1.0E7");
+        assert_eq!(java_double(-0.0), "-0.0");
+        assert_eq!(java_float(-f32::from_bits(1)), "-1.4E-45");
+    }
+
+    #[test]
     fn formats_like_java() {
         assert_eq!(java_double(1.0), "1.0");
         assert_eq!(java_double(0.1), "0.1");
@@ -767,6 +831,92 @@ mod tests {
         );
         assert_eq!(parse_integer("2147483648", false), Some(1 << 31));
         assert_eq!(parse_integer("017", false), Some(15));
+    }
+
+    #[test]
+    fn long_float_binary_promotion_rounds_directly() {
+        // Real javac/JVM verified all 24 expected binary32 values.
+        let cases = [
+            (18014399583223809i64, 1518338049u32),
+            (18014401730707455i64, 1518338049u32),
+            (18014489777537025i64, 1518338091u32),
+            (18014491925020671i64, 1518338091u32),
+            (72057598332895233i64, 1535115265u32),
+            (72057606922829823i64, 1535115265u32),
+            (72057959110148097i64, 1535115307u32),
+            (72057967700082687i64, 1535115307u32),
+            (288230393331580929i64, 1551892481u32),
+            (288230427691319295i64, 1551892481u32),
+            (288231836440592385i64, 1551892523u32),
+            (288231870800330751i64, 1551892523u32),
+            (1152921573326323713i64, 1568669697u32),
+            (1152921710765277183i64, 1568669697u32),
+            (1152927345762369537i64, 1568669739u32),
+            (1152927483201323007i64, 1568669739u32),
+            (4611686293305294849i64, 1585446913u32),
+            (4611686843061108735i64, 1585446913u32),
+            (4611709383049478145i64, 1585446955u32),
+            (4611709932805292031i64, 1585446955u32),
+            (-18014399583223809i64, 3665821697u32),
+            (-18014401730707455i64, 3665821697u32),
+            (-18014489777537025i64, 3665821739u32),
+            (-18014491925020671i64, 3665821739u32),
+        ];
+        let mut failures = Vec::new();
+        for (integer, bits) in cases {
+            let left = Constant::Long(integer);
+            let right = Constant::Float(f32::from_bits(bits));
+            let equal = binary(SyntaxKind::EQ_EQ, left.clone(), right.clone());
+            let reverse_equal = binary(SyntaxKind::EQ_EQ, right.clone(), left.clone());
+            let delta = binary(SyntaxKind::MINUS, left, right);
+            if equal != Some(Constant::Bool(true))
+                || reverse_equal != Some(Constant::Bool(true))
+                || delta != Some(Constant::Float(0.0))
+            {
+                failures.push((integer, bits, equal, reverse_equal, delta));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches: {failures:?}",
+            failures.len()
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Int(16_777_217),
+                Constant::Float(16_777_216.0)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Long(16_777_217),
+                Constant::Double(16_777_216.0)
+            ),
+            Some(Constant::Bool(false))
+        );
+        assert_eq!(
+            binary(SyntaxKind::STAR, Constant::Float(1.5), Constant::Float(2.5)),
+            Some(Constant::Float(3.75))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::NEQ,
+                Constant::Float(f32::NAN),
+                Constant::Float(f32::NAN)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::SLASH,
+                Constant::Float(1.0),
+                Constant::Float(0.0)
+            ),
+            Some(Constant::Float(f32::INFINITY))
+        );
     }
 
     fn literal_int(text: &str) -> Option<Constant> {

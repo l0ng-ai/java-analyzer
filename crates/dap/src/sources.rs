@@ -484,7 +484,11 @@ fn index_archive(index: &mut Index, archives: &[PathBuf], i: usize) {
         Ok(names) => names,
         // 读不懂的目录结构交给 zip 库
         Err(_) => match File::open(path).map(zip::ZipArchive::new) {
-            Ok(Ok(zip)) => zip.file_names().map(str::to_owned).collect(),
+            Ok(Ok(zip)) => zip
+                .file_names()
+                .filter_map(Result::ok)
+                .map(|name| name.into_owned())
+                .collect(),
             _ => return,
         },
     };
@@ -724,7 +728,7 @@ mod tests {
         let write = |name: &str, count: usize| {
             let path = dir.join(name);
             let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
-            zip.set_comment("a comment after the directory");
+            zip.set_comment("a comment after the directory").unwrap();
             for i in 0..count {
                 zip.start_file(
                     format!("demo/C{i}.java"),

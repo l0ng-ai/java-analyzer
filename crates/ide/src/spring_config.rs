@@ -342,7 +342,7 @@ fn workspace_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId> {
 }
 
 /// 一个文件里引用配置键的地方。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_property_uses(db: &dyn Db, file: SourceFile) -> Arc<Vec<ConfigUseSite>> {
     let text = file.text(db);
     if !text.contains("Value") && !text.contains("Property") {
@@ -404,7 +404,7 @@ fn file_property_uses(db: &dyn Db, file: SourceFile) -> Arc<Vec<ConfigUseSite>> 
 }
 
 /// 工作区 Java 源码里引用配置键的全部位置。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn workspace_property_uses(db: &dyn Db) -> Arc<Vec<ConfigUseSite>> {
     let files = workspace(db).files(db);
     let mut out = Vec::new();
