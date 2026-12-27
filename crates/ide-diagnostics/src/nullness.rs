@@ -2021,6 +2021,121 @@ mod tests {
     }
 
     #[test]
+    fn local_variable_annotations_are_flow_contracts() {
+        let diags = nullness(
+            r#"
+import java.lang.annotation.*;
+import java.util.List;
+import java.util.Objects;
+
+@Target({ElementType.LOCAL_VARIABLE, ElementType.TYPE_USE, ElementType.METHOD, ElementType.PARAMETER})
+@interface Nullable {}
+@Target({ElementType.LOCAL_VARIABLE, ElementType.TYPE_USE, ElementType.METHOD, ElementType.PARAMETER})
+@interface NotNull {}
+
+class Main {
+    String unknown() { return null; }
+    String[] unknownArray() { return null; }
+    List<String> unknownList() { return null; }
+    @NotNull String known() { return ""; }
+    @Nullable String maybe() { return null; }
+
+    void nullable() {
+        @Nullable String a = unknown();
+        a.trim();
+        a = "";
+        a.trim();
+        a = unknown();
+        a.trim();
+        @Nullable var inferred = unknown();
+        inferred.trim();
+        @Nullable String uninitialized;
+        uninitialized = unknown();
+        uninitialized.trim();
+    }
+
+    void refinements(boolean flag) {
+        @Nullable String guarded = unknown();
+        if (guarded == null) return;
+        guarded.trim();
+        @Nullable String asserted = unknown();
+        Objects.requireNonNull(asserted);
+        asserted.trim();
+        @Nullable String joined = unknown();
+        if (joined != null) { joined.trim(); }
+        joined.trim();
+        @Nullable String merged = unknown();
+        if (flag) { merged = ""; } else { merged = ""; }
+        merged.trim();
+        @Nullable String literal = "";
+        literal.trim();
+        @Nullable String declaredNonNull = known();
+        declaredNonNull.trim();
+    }
+
+    void notNull() {
+        @NotNull String a = null;
+        @NotNull String b = maybe();
+        @NotNull String c;
+        c = null;
+        c = "";
+        c = maybe();
+        @NotNull String ok = unknown();
+        ok = known();
+    }
+
+    void typeUse() {
+        @Nullable String[] element = unknownArray();
+        int n = element.length;
+        String @Nullable [] container = unknownArray();
+        int m = container.length;
+        List<@Nullable String> values = unknownList();
+        int count = values.size();
+        @Nullable String normal = unknown(), suffix[];
+        normal.trim();
+        suffix = unknownArray();
+        int len = suffix.length;
+    }
+
+    void shadow() {
+        { @Nullable String x = unknown(); x.trim(); }
+        { String x = unknown(); x.trim(); }
+    }
+}
+"#,
+        );
+        let derefs: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NullableDereference)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        let violations: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NullabilityViolation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            derefs,
+            [
+                "a",
+                "a",
+                "inferred",
+                "uninitialized",
+                "joined",
+                "container",
+                "normal",
+                "x"
+            ],
+            "{diags:?}"
+        );
+        assert_eq!(
+            violations,
+            ["null", "maybe()", "null", "maybe()"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn record_component_annotations_reach_the_generated_members() {
         for annotation in [
             "jakarta.annotation.Nullable",
