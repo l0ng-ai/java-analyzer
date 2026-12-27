@@ -15189,6 +15189,102 @@ class Main {
         assert_eq!(types, ["Object", "Box", "Object"], "{types:?}");
     }
 
+    #[test]
+    fn raw_member_erasure_survives_nongeneric_bridges() {
+        let fx = fixture(
+            r#"
+import java.util.List;
+import java.util.function.Supplier;
+class G<T> {
+    public T value;
+    public T[] array;
+    public T get() { return value; }
+    public void take(T t) {}
+    public <U> U id(U x) { return x; }
+    public static List<String> names;
+}
+class Fixed extends G<String> {
+    public List<String> fixed() { return null; }
+    public <U> U bridgeId(U x) { return x; }
+    public String own;
+}
+class Raw<T> extends Fixed {}
+class RawChild extends Raw {
+    String badSimple() { return value; }
+    void goodSimple() { value = 1; take(1); }
+}
+class Main {
+    void f(Raw r, Raw<Integer> typed, Fixed fixed, RawChild child) {
+        String bad = r.get();
+        String badField = r.value;
+        String[] badArray = r.array;
+        String badId = r.id("x");
+        r.take(123);
+        r.value = 123;
+        Object v = r.get();
+        Object[] a = r.array;
+        String goodFixed = r.fixed().get(0);
+        String goodBridge = r.bridgeId("x");
+        String goodOwn = r.own;
+        String goodStatic = r.names.get(0);
+        String goodTyped = typed.get();
+        String goodPlain = fixed.get();
+        String badChild = child.get();
+        Object childGood = child.get();
+        G<Integer> unchecked = r;
+        Supplier<Object> goodRef = r::get;
+        Supplier<String> badRef = r::get;
+    }
+}
+interface I<T> { T apply(T t); }
+interface IFixed extends I<String> {}
+interface IRaw<T> extends IFixed {}
+class LambdaControl {
+    IRaw raw = x -> 123;
+    IRaw<Integer> typed = x -> x;
+}
+"#,
+        );
+        let types = expr_types_at(
+            &fx,
+            &[
+                "r.get()",
+                "r.value",
+                "r.array",
+                "r.id(\"x\")",
+                "r.fixed().get(0)",
+                "r.bridgeId(\"x\")",
+                "r.own",
+                "r.names.get(0)",
+                "typed.get()",
+                "fixed.get()",
+                "child.get()",
+            ],
+        );
+        assert_eq!(
+            types,
+            [
+                "Object", "Object", "Object[]", "Object", "String", "String", "String", "String",
+                "String", "String", "Object"
+            ],
+            "{types:?}"
+        );
+        let diags = type_diags(check_fixture(fx));
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::TypeMismatch, "value".into()),
+                (DiagnosticCode::TypeMismatch, "r.get()".into()),
+                (DiagnosticCode::TypeMismatch, "r.value".into()),
+                (DiagnosticCode::TypeMismatch, "r.array".into()),
+                (DiagnosticCode::TypeMismatch, "r.id(\"x\")".into()),
+                (DiagnosticCode::TypeMismatch, "child.get()".into()),
+                (DiagnosticCode::TypeMismatch, "r::get".into()),
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// #598：`void.class` 的类型是 `Class<Void>`（`void` 在类字面量里装箱），其它基本类型
     /// 的类字面量照旧是包装类。
     #[test]
