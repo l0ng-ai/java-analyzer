@@ -2890,14 +2890,19 @@ impl GlobalState {
             .and_then(|client| self.client_langs.get(&client).copied())
             .unwrap_or_else(base_db::lang);
         let tx = self.task_tx.clone();
+        let previous = self.class_path.clone();
         let spawned = std::thread::Builder::new()
             .name("ja-project-load".to_owned())
             .spawn(move || {
                 base_db::set_lang(load_lang);
                 let mut project = project_model::load_window_projects(&windows, &options);
                 let archive_stamps = archive_stamps(&project.graph);
-                let class_path =
-                    project_model::build_class_paths(&project.graph, &project.platforms);
+                let class_path = project_model::rebuild_class_paths(
+                    Some(&previous),
+                    &project.graph,
+                    &project.platforms,
+                );
+                drop(previous);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
                     .with_fallback(fallback_encoding);
                 let (mut files, linked_dirs) =
@@ -3177,7 +3182,11 @@ impl GlobalState {
             self.managed_fingerprint = None;
         } else {
             archive_stamps = self::archive_stamps(&self.project);
-            let class_path = project_model::build_class_paths(&self.project, class_path.plan());
+            let class_path = project_model::rebuild_class_paths(
+                Some(&self.class_path),
+                &self.project,
+                class_path.plan(),
+            );
             self.replace_class_path(class_path);
             let managed =
                 library_snapshot::managed_library_ids(&self.project, &self.library_snapshot);
@@ -3865,7 +3874,8 @@ mod tests {
         });
         let mut reimport = || {
             let plan = base_db::PlatformPlan::default();
-            let class_path = project_model::build_class_paths(&state.project, &plan);
+            let class_path =
+                project_model::rebuild_class_paths(Some(&state.class_path), &state.project, &plan);
             state.replace_class_path(class_path);
             state.class_path.clone()
         };
@@ -3911,7 +3921,8 @@ mod tests {
         state.project = graph(Some(sources.clone()));
         let reimport = |state: &mut GlobalState| {
             let plan = base_db::PlatformPlan::default();
-            let class_path = project_model::build_class_paths(&state.project, &plan);
+            let class_path =
+                project_model::rebuild_class_paths(Some(&state.class_path), &state.project, &plan);
             state.replace_class_path(class_path);
             state.class_path.clone()
         };

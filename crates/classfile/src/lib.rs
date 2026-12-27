@@ -203,6 +203,16 @@ impl ClassPath {
         self.content_keys == other.content_keys && self.content_keys.iter().all(Option::is_some)
     }
 
+    /// Whether this class path was built from the same containers and their files have not changed since.
+    /// Compares the stamps that [`same_files`](ClassPath::same_files) compares, before anything is built.
+    pub fn is_built_from(&self, containers: &[Arc<dyn ClassContainer>]) -> bool {
+        let same = |(key, container): (&Option<u64>, &Arc<dyn ClassContainer>)| {
+            key.is_some() && *key == cache::content_key(container.as_ref())
+        };
+        self.content_keys.len() == containers.len()
+            && self.content_keys.iter().zip(containers).all(same)
+    }
+
     // 同一个父类型名、同一个被遮蔽的类名在各个容器里各读出一份字符串；改用表里已有的键
     // （`SmolStr` 克隆只增加引用计数），重复的那份随即释放。查表本来就要做，不多查一次。
     fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {

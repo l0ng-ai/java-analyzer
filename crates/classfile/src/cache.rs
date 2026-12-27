@@ -67,7 +67,7 @@ pub(crate) fn load_or_index(container: &dyn ClassContainer) -> (Option<u64>, Vec
 }
 
 /// 容器和它在磁盘上的文件的标记，见 [`file_key`]。
-fn content_key(container: &dyn ClassContainer) -> Option<u64> {
+pub(crate) fn content_key(container: &dyn ClassContainer) -> Option<u64> {
     let mut hasher = DefaultHasher::new();
     file_key(container.path())?.hash(&mut hasher);
     container.variant().hash(&mut hasher);

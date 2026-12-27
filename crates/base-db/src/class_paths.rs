@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use classfile::{ClassFile, ClassPath};
+use classfile::{ClassContainer, ClassFile, ClassPath};
 
 use crate::{JdkInfo, ModuleId, ProjectGraph};
 
@@ -80,6 +80,13 @@ pub struct ClassPaths {
     same_file: Vec<u32>,
 }
 
+/// See [`ClassPaths::tag`].
+fn jdk_tag(jdk: &JdkInfo) -> String {
+    let mut hasher = DefaultHasher::new();
+    jdk.home.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 impl Default for ClassPaths {
     fn default() -> Self {
         ClassPaths::single(ClassPath::default())
@@ -110,11 +117,7 @@ impl ClassPaths {
                 let platform = PlatformPath {
                     offset,
                     class_path: Arc::new(class_path),
-                    tag: jdk.map(|jdk| {
-                        let mut hasher = DefaultHasher::new();
-                        jdk.home.hash(&mut hasher);
-                        format!("{:016x}", hasher.finish())
-                    }),
+                    tag: jdk.map(jdk_tag),
                 };
                 offset += platform.class_path.container_count() as u32;
                 platform
@@ -137,6 +140,27 @@ impl ClassPaths {
                 .iter()
                 .zip(&other.platforms)
                 .all(|(a, b)| a.tag == b.tag && a.class_path.same_files(&b.class_path))
+    }
+
+    /// Like [`same_files`](ClassPaths::same_files), for class paths that are not built yet: the containers
+    /// of each platform and the other arguments of [`ClassPaths::new`].
+    pub fn is_built_from(
+        &self,
+        containers: &[Vec<Arc<dyn ClassContainer>>],
+        jdk: Option<&JdkInfo>,
+        plan: &PlatformPlan,
+        same_file: &[u32],
+    ) -> bool {
+        // The plan has the JDKs of the other platforms
+        self.plan == *plan
+            && self.platforms[0].tag == jdk.map(jdk_tag)
+            && self.same_file == same_file
+            && self.platforms.len() == containers.len()
+            && self
+                .platforms
+                .iter()
+                .zip(containers)
+                .all(|(platform, containers)| platform.class_path.is_built_from(containers))
     }
 
     pub fn plan(&self) -> &PlatformPlan {
