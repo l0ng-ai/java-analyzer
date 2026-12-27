@@ -2372,7 +2372,10 @@ impl Session {
             }
             let fits = match (is_primitive_signature(x), is_primitive_signature(y)) {
                 (true, true) => eval::widens_to(x.as_bytes()[0], y.as_bytes()[0]),
+                (false, false) if varargs => self
+                    .with_passive_type_lookup(cx, |this, cx| this.signature_is_subtype(cx, x, y))?,
                 (false, false) => self.signature_is_subtype(cx, x, y)?,
+
                 _ => false,
             };
             if !fits {
@@ -2409,7 +2412,11 @@ impl Session {
             for arg in args {
                 elements.push(self.convert_arg(cx, arg, component)?);
             }
-            let array = self.new_array(cx, array_signature, elements.len() as i32)?;
+            // Creating the implicit varargs array is not an active use of
+            // a reference component class (JLS 12.4.1).
+            let array = self.with_passive_type_lookup(cx, |this, cx| {
+                this.new_array(cx, array_signature, elements.len() as i32)
+            })?;
             if let (Some(id), false) = (array.object_id(), elements.is_empty()) {
                 cx.vm.set_array_values(id, 0, &elements)?;
             }
