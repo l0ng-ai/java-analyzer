@@ -3326,4 +3326,33 @@ mod tests {
             "发给已断开客户端的消息不能回退给 0 号主客户端"
         );
     }
+
+    /// 类路径上的 jar 按客户端给的路径找，找不到再按解析符号链接之后的路径找。
+    #[test]
+    #[cfg(unix)]
+    fn class_path_entries_are_found_through_symlinks() {
+        // 用目录代替 jar：目录不写索引缓存
+        let project = crate::tests::TempProject::new(&[
+            ("real/a.jar/entry", ""),
+            ("real/other.jar/entry", ""),
+        ]);
+        std::os::unix::fs::symlink(project.path("real"), project.path("link")).unwrap();
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let entries = |on_class_path: &str| {
+            let mut state = GlobalState::empty(config.clone(), Default::default());
+            let container = classfile::DirContainer::new(project.path(on_class_path));
+            state.class_path = Arc::new(base_db::ClassPaths::single(classfile::ClassPath::build(
+                vec![Arc::new(container)],
+            )));
+            ["real/a.jar", "link/a.jar", "link/other.jar"]
+                .map(|path| state.is_class_path_entry(&project.path(path)))
+        };
+        assert_eq!(entries("real/a.jar"), [true, true, false]);
+        // 类路径本身写的是链接时，只有原样的路径对得上
+        assert_eq!(entries("link/a.jar"), [false, true, false]);
+    }
 }

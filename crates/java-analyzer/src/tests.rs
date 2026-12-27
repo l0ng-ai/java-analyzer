@@ -26,12 +26,12 @@ fn polling() -> impl Iterator<Item = ()> {
 }
 
 /// 每个测试一个独立的临时工程目录，结束时删除。
-struct TempProject {
+pub(crate) struct TempProject {
     root: PathBuf,
 }
 
 impl TempProject {
-    fn new(files: &[(&str, &str)]) -> TempProject {
+    pub(crate) fn new(files: &[(&str, &str)]) -> TempProject {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
             "java-analyzer-test-{}-{}",
@@ -50,7 +50,7 @@ impl TempProject {
     }
 
     /// `relative` 用 `/` 分隔；拼出来的路径用平台的分隔符，和服务器给出的路径逐字一致
-    fn path(&self, relative: &str) -> PathBuf {
+    pub(crate) fn path(&self, relative: &str) -> PathBuf {
         relative
             .split('/')
             .fold(self.root.clone(), |path, part| path.join(part))
