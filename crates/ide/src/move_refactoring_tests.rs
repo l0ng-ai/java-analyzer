@@ -251,7 +251,7 @@ fn file_moves_to_another_package() {
 //- /app/Dog.java
 package app;
 public class Dog {
-    int bark() { return 1; }
+    public int bark() { return 1; }
 }
 //- /app/Main.java
 package app;
@@ -639,6 +639,203 @@ class Main {
             .any(|m| m.contains("package-private") || m.contains("包")),
         "{error:?}"
     );
+}
+
+#[test]
+fn package_move_rejects_access_to_members_left_in_old_package() {
+    for (subject, helper) in [
+        ("public class Subject { int run() { return Helper.value(); } }", "class Helper { public static int value() { return 7; } }"),
+        ("public class Subject { int run() { return Helper.value(); } }", "public class Helper { static int value() { return 7; } }"),
+        ("public class Subject { int run() { return Helper.value; } }", "public class Helper { static int value = 7; }"),
+        ("public class Subject { Helper run() { return new Helper(); } }", "public class Helper { Helper() {} }"),
+        ("public class Subject extends Helper {}", "public class Helper { Helper() {} }"),
+        ("public class Subject extends Helper { @Override int value() { return 2; } }", "public class Helper { int value() { return 1; } }"),
+        ("public class Subject extends Helper { int value() { return 2; } }", "public class Helper { int value() { return 1; } }"),
+        ("public class Subject extends Helper { Subject() { super(7); } }", "public class Helper { Helper(int n) {} }"),
+        ("public class Subject { java.util.function.Supplier<Helper> run() { return Helper::new; } }", "public class Helper { Helper() {} }"),
+    ] {
+        let fx = fixture(&format!("//- /a/Subject.java\npackage a;\n{subject}\n//- /a/Helper.java\npackage a;\n{helper}\n//- /b/Anchor.java\npackage b; public class Anchor {{}}\n"));
+        let err = crate::move_refactoring::move_edit(&fx.db, at(&fx, "class Subject"), &choice("package", "b"), crate::MoveKind::Type);
+        assert!(err.is_err(), "unsafe outgoing access: {subject}");
+    }
+}
+
+#[test]
+fn package_move_rejects_incoming_package_access_without_blocking_public_members() {
+    for (subject, user, safe) in [
+        (
+            "public class Subject { Subject() {} }",
+            "class User { Subject value = new Subject(); }",
+            false,
+        ),
+        (
+            "public class Subject { static int value() { return 7; } }",
+            "class User { int value = Subject.value(); }",
+            false,
+        ),
+        (
+            "public class Subject { int value() { return 7; } }",
+            "class User { int value(Subject x) { return x.value(); } }",
+            false,
+        ),
+        (
+            "public class Subject { int value = 7; }",
+            "class User { int value(Subject x) { return x.value; } }",
+            false,
+        ),
+        (
+            "public class Subject { Subject() {} }",
+            "class User extends Subject {}",
+            false,
+        ),
+        (
+            "public class Subject { int value() { return 1; } }",
+            "class User extends Subject { @Override int value() { return 2; } }",
+            false,
+        ),
+        (
+            "public class Subject { int value() { return 1; } }",
+            "class User extends Subject { int value() { return 2; } }",
+            false,
+        ),
+        (
+            "public class Subject { public int value() { return 1; } }",
+            "class User extends Subject { @Override public int value() { return 2; } }",
+            true,
+        ),
+        (
+            "public class Subject { Subject(int n) {} }",
+            "class User extends Subject { User() { super(7); } }",
+            false,
+        ),
+        (
+            "public class Subject { Subject() {} }",
+            "class User { java.util.function.Supplier<Subject> s = Subject::new; }",
+            false,
+        ),
+        (
+            "public class Subject { public Subject() {} public static int value() { return 7; } }",
+            "class User { int value = Subject.value(); Subject s = new Subject(); }",
+            true,
+        ),
+        (
+            "public interface Subject { int VALUE = 7; int value(); }",
+            "class User { int call(Subject x) { return x.value() + Subject.VALUE; } }",
+            true,
+        ),
+        (
+            "public class Subject { protected int value() { return 7; } }",
+            "class User extends Subject { int call() { return value(); } }",
+            true,
+        ),
+    ] {
+        let fx = fixture(&format!("//- /a/Subject.java\npackage a;\n{subject}\n//- /a/User.java\npackage a;\n{user}\n//- /b/Anchor.java\npackage b; public class Anchor {{}}\n"));
+        let needle = if subject.contains("interface") {
+            "interface Subject"
+        } else {
+            "class Subject"
+        };
+        let res = crate::move_refactoring::move_edit(
+            &fx.db,
+            at(&fx, needle),
+            &choice("package", "b"),
+            crate::MoveKind::Type,
+        );
+        assert_eq!(res.is_ok(), safe, "incoming {subject} / {user}");
+    }
+}
+
+#[test]
+fn package_move_preserves_explicit_public_constructor_and_interface_class_access() {
+    for (subject, other) in [
+        (
+            "public class Subject extends Helper { Subject() { super(7); } }",
+            "public class Helper { Helper() {} public Helper(int n) {} }",
+        ),
+        (
+            "public class Subject { Subject() {} public Subject(int n) {} }",
+            "class Helper extends Subject { Helper() { super(7); } }",
+        ),
+        (
+            "public interface Subject { class Nested {} }",
+            "class Helper { Subject.Nested field; }",
+        ),
+        (
+            "public class Subject { Helper.Nested field; }",
+            "public interface Helper { class Nested {} }",
+        ),
+    ] {
+        let fx = fixture(&format!("//- /a/Subject.java\npackage a;\n{subject}\n//- /a/Helper.java\npackage a;\n{other}\n//- /b/Anchor.java\npackage b; public class Anchor {{}}\n"));
+        let needle = if subject.contains("interface") {
+            "interface Subject"
+        } else {
+            "class Subject"
+        };
+        let res = crate::move_refactoring::move_edit(
+            &fx.db,
+            at(&fx, needle),
+            &choice("package", "b"),
+            crate::MoveKind::Type,
+        );
+        assert!(
+            res.is_ok(),
+            "safe package move was refused: {subject} / {other}: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn package_move_preserves_public_members_inherited_from_package_private_class() {
+    let fx = fixture(
+        r#"
+//- /a/Base.java
+package a;
+class Base { public int value() { return 7; } public static int FIELD = 8; public static class Nested {} }
+//- /a/Public.java
+package a;
+public class Public extends Base {}
+//- /a/Subject.java
+package a;
+public class Subject { int f(Public p) { return p.value() + Public.FIELD; } Public.Nested n; }
+//- /b/Anchor.java
+package b;
+public class Anchor {}
+"#,
+    );
+    let res = crate::move_refactoring::move_edit(
+        &fx.db,
+        at(&fx, "class Subject"),
+        &choice("package", "b"),
+        crate::MoveKind::Type,
+    );
+    assert!(
+        res.is_ok(),
+        "public inheritance remains accessible through subclass: {res:?}"
+    );
+}
+
+#[test]
+fn package_move_keeps_package_access_when_both_files_move_together() {
+    let fx = fixture(
+        r#"
+//- /a/Subject.java
+package a;
+public class Subject { int n = Helper.value(); }
+//- /a/Helper.java
+package a;
+class Helper { static int value() { return 7; } }
+//- /b/Anchor.java
+package b;
+public class Anchor {}
+"#,
+    );
+    let subject = fx.file_by_path("/a/Subject.java").file_id;
+    let helper = fx.file_by_path("/a/Helper.java").file_id;
+    assert!(crate::move_class::move_files_checked(
+        &fx.db,
+        &[(subject, "b".into()), (helper, "b".into())]
+    )
+    .is_ok());
 }
 
 #[test]

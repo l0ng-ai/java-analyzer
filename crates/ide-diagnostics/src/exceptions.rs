@@ -255,7 +255,7 @@ impl<'a> Checker<'a> {
             .finally_completes
             .borrow_mut()
             .entry(finally.syntax().clone())
-            .or_insert_with(|| block_completes(&block))
+            .or_insert_with(|| block_completes(Some(self.view), &block))
     }
 
     /// `try_stmt` 能否处理从它的子节点 `inner` 里抛出的 `thrown`：被某个 catch 接住，或者

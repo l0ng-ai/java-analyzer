@@ -67,6 +67,8 @@ pub(crate) struct View<'db> {
     skip_ranges: Vec<TextRange>,
     /// 多项检查反复按先序遍历同一部分，只在本次检查期间保留节点。
     nodes: OnceCell<Vec<SyntaxNode>>,
+    /// `bodies` 的下标，按起点排序
+    body_order: OnceCell<Vec<usize>>,
 }
 
 impl<'db> View<'db> {
@@ -86,6 +88,7 @@ impl<'db> View<'db> {
             bodies,
             part: Part::File,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip: FxHashSet::default(),
             skip_ranges: Vec::new(),
         }
@@ -119,6 +122,7 @@ impl<'db> View<'db> {
                 .collect(),
             part: Part::Rest,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip,
             skip_ranges,
         }
@@ -141,9 +145,23 @@ impl<'db> View<'db> {
             bodies: vec![FileBody::new(body, node)],
             part: Part::Body,
             nodes: OnceCell::new(),
+            body_order: OnceCell::new(),
             skip: FxHashSet::default(),
             skip_ranges: Vec::new(),
         })
+    }
+
+    /// `range` 所在的体（体互不重叠）。
+    pub(crate) fn body_at(&self, range: TextRange) -> Option<&FileBody> {
+        let start = |i: &usize| self.bodies[*i].node.text_range().start();
+        let order = self.body_order.get_or_init(|| {
+            let mut order: Vec<usize> = (0..self.bodies.len()).collect();
+            order.sort_by_key(start);
+            order
+        });
+        let before = order.partition_point(|i| start(i) <= range.start());
+        let body = &self.bodies[order[before.checked_sub(1)?]];
+        body.node.text_range().contains_range(range).then_some(body)
     }
 
     /// `root` 的文本，按树里的范围取。
@@ -280,7 +298,7 @@ impl<'db> View<'db> {
 
 /// 文件的文本里有没有 `needle`。每次编辑后都重新计算，但结果通常不变，依赖它的查询
 /// 也就不会重新执行。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_contains(db: &dyn Db, file: SourceFile, needle: String) -> bool {
     file.text(db).contains(needle.as_str())
 }
@@ -289,7 +307,7 @@ fn file_contains(db: &dyn Db, file: SourceFile, needle: String) -> bool {
 /// `\` 能不能再开启转义）、代理区码点、不是 ASCII 的十六进制位。这时注释、字符串的一部分可能被
 /// 当成代码，只看语法的检查在这样的文件里不报（宁可多跳过，比如 `\u` 后面不是四位十六进制）。
 /// 按整个文件算：转义可能在单独缓存的体外面。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn has_unusual_escape(db: &dyn Db, file: SourceFile) -> bool {
     let text = file.text(db);
     text.match_indices('\\').any(|(i, _)| {
@@ -315,7 +333,7 @@ pub(crate) fn has_unusual_escape(db: &dyn Db, file: SourceFile) -> bool {
 /// 声明的编码或者有损解码，构建配置里的编码（`-encoding`、IDE 设置）不一定读得到：模块声明了别的编码；
 /// GBK、Big5、Shift_JIS 的第二个字节可以是 `\`，按 UTF-8 读时它紧跟在一个非 ASCII 字符后面；有损解码
 /// 留下 U+FFFD；ISO-2022 系列带 ESC 等控制字符。只看语法的检查在这样的文件里不报。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn may_be_misdecoded(db: &dyn Db, file: SourceFile) -> bool {
     let ws = base_db::workspace(db);
     let declared = ws

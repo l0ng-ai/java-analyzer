@@ -8,20 +8,20 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use crate::zip_file::{read_entry, CachedZip, Reopening};
+use crate::zip_file::{file_names, read_entry, CachedZip, Reopening};
 
 /// 去掉第一段之后的路径 → 压缩包里的条目名：JDK 9+ 的 `src.zip` 多一层模块目录
 /// （`java.base/java/util/List.java`）。
 fn source_index(zip: &zip::ZipArchive<Reopening>) -> HashMap<String, String> {
     let mut index = HashMap::new();
-    for name in zip.file_names() {
+    for name in file_names(zip) {
         if !name.ends_with(".java") {
             continue;
         }
         if let Some((_, rest)) = name.split_once('/') {
             index
                 .entry(rest.to_owned())
-                .or_insert_with(|| name.to_owned());
+                .or_insert_with(|| name.into_owned());
         }
     }
     index
@@ -62,11 +62,50 @@ pub fn read_source(archive_path: &Path, relative: &str) -> Option<String> {
             let index = index.get_or_insert_with(|| source_index(zip));
             read_entry(zip, index.get(relative)?)
         })?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        )
     };
     archive
         .zip
         .with_entry(relative, read)
         .or_else(|| archive.zip.with(read))
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_source;
+    use std::{fs, io::Write};
+
+    #[test]
+    fn source_text_preserves_unicode_and_lossy_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!("ja-source-utf8-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sources.jar");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in [
+            (
+                "p/Valid.java",
+                "class Valid { String s = \"é😀\"; }".as_bytes(),
+            ),
+            ("p/Invalid.java", b"class Invalid { // \xff\xc3\n}" as &[u8]),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        assert_eq!(
+            read_source(&path, "p/Valid.java").as_deref(),
+            Some("class Valid { String s = \"é😀\"; }")
+        );
+        assert_eq!(
+            read_source(&path, "p/Invalid.java").as_deref(),
+            Some("class Invalid { // ��\n}")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

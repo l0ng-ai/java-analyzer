@@ -845,7 +845,7 @@ pub(crate) fn types_in_scope(
             if !Completions::matches(ctx, &name) {
                 continue;
             }
-            let used = ctx.usage.get(name.as_str()).is_some_and(|n| *n > 0);
+            let used = ctx.usage.get(name.as_str()).is_some_and(|n| n > 0);
             let common = is_lang && COMMON_LANG_TYPES.contains(&name.as_str());
             // 表达式里 `java.lang` 也只给最常用的几个：别的没用过的类排在关键字后面，几乎用不上
             let listed = (is_lang && (in_type_position || common))
@@ -937,7 +937,7 @@ fn unresolved_import(
     let text: &str = ctx.file.text(ctx.db);
     let is_annotation = text.contains(&format!("@{name}"));
     // 除了 import 本身文件里再没用到它（唯一的用处正在改）时，哪种位置都可能
-    let unused = ctx.usage.get(name.as_str()).is_none_or(|n| *n <= 1);
+    let unused = ctx.usage.get(name.as_str()).is_none_or(|n| n <= 1);
     if !unused && is_annotation != (location == TypeLocation::Annotation) {
         return;
     }

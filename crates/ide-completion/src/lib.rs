@@ -408,7 +408,7 @@ fn merge_overloads(items: &mut Vec<CompletionItem>) {
 /// 作用域里的类型都在同一档（导入的、同包的、成员类型），使用次数是区分它们的主要依据，上限更高。
 fn apply_usage_frequency(
     items: &mut [CompletionItem],
-    usage: &rustc_hash::FxHashMap<&str, i32>,
+    usage: &context::UsageCounts<'_>,
     type_usage: Option<&rustc_hash::FxHashMap<String, i32>>,
 ) {
     const MAX_BONUS: i32 = 6;
@@ -428,7 +428,7 @@ fn apply_usage_frequency(
         let cap = if is_type { MAX_TYPE_BONUS } else { MAX_BONUS };
         let count = match type_usage {
             Some(type_usage) if is_type => type_usage.get(item.lookup.as_str()).copied(),
-            _ => usage.get(item.lookup.as_str()).copied(),
+            _ => usage.get(item.lookup.as_str()),
         };
         if let Some(count) = count {
             item.score += count.clamp(0, cap);

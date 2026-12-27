@@ -285,6 +285,116 @@ fn cannot_fail(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
     })
 }
 
+/// Only flip calls to the conventional instance `equals(Object)`, not an
+/// overload with a different declared parameter (even after substitution).
+fn is_object_equals(db: &dyn base_db::Db, method: hir::MethodId) -> bool {
+    let sig = hir::method_sig(db, method);
+    hir::method_flags(db, method).is_some_and(|flags| !flags.is_static())
+        && sig.n_type_params == 0
+        && !sig.varargs
+        && sig.ret == Ty::BOOLEAN
+        && matches!(sig.params.as_slice(), [Ty::Class(class, args)]
+            if args.is_empty() && class.binary_name(db) == "java/lang/Object")
+}
+
+/// A flipped equals is allowed to change null behavior and evaluation order
+/// (that is often why a user requests it), but must still be a valid call to
+/// equals(Object). In particular, a bare super cannot become an argument.
+fn can_flip_equals(
+    ctx: &AssistCtx<'_>,
+    call: &ast::MethodCall,
+    receiver: &ast::Expr,
+    arg: &ast::Expr,
+) -> bool {
+    if call.type_arg_list().is_some() || matches!(receiver, ast::Expr::SuperExpr(_)) {
+        return false;
+    }
+    // The former argument becomes a standalone receiver expression. The type
+    // inferred under the Object invocation target can hide a narrower type
+    // for a poly conditional/switch, or an anonymous class's own overload.
+    let mut flipped_receiver = arg.clone();
+    while let ast::Expr::ParenExpr(paren) = &flipped_receiver {
+        let Some(inner) = paren.expr() else {
+            return false;
+        };
+        flipped_receiver = inner;
+    }
+    if matches!(
+        &flipped_receiver,
+        ast::Expr::ConditionalExpr(_) | ast::Expr::SwitchExpr(_)
+    ) || matches!(&flipped_receiver, ast::Expr::NewExpr(new) if new.body().is_some())
+    {
+        return false;
+    }
+    let (Some(receiver_ty), Some(arg_ty)) = (
+        ctx.sema.type_of_expr(ctx.file, receiver),
+        ctx.sema.type_of_expr(ctx.file, arg),
+    ) else {
+        return false;
+    };
+    let reference =
+        |ty: &Ty| ty.is_reference() && !ty.contains_unknown() && !matches!(ty, Ty::Null);
+    if !reference(&receiver_ty) || !reference(&arg_ty) {
+        return false;
+    }
+    let Some(body) = ctx.sema.body_of(ctx.file, call.syntax()) else {
+        return false;
+    };
+    let infer = ctx.sema.infer(body);
+    let Some(info) = call
+        .arg_list()
+        .and_then(|args| infer.call_info(args.syntax().text_range()))
+    else {
+        return false;
+    };
+    if !info.choice_certain || !info.chosen.is_some_and(|m| is_object_equals(ctx.db, m)) {
+        return false;
+    }
+    let platform = hir::Platform::of_file(ctx.db, ctx.file);
+    let candidates = hir::lookup_methods(ctx.db, platform, &arg_ty, "equals");
+    // The old receiver was typed without an invocation target. In the flipped
+    // call, a generic call, diamond creation, or conditional argument can be
+    // target-typed by an overload. Don't use its old type to prove that such a
+    // one-argument overload cannot win. With no competing overload, the
+    // expected Object type imposes no additional type constraint.
+    let competes = |candidate: &hir::MethodCandidate| {
+        let sig = hir::method_sig(ctx.db, candidate.id);
+        !is_object_equals(ctx.db, candidate.id)
+            && (sig.params.len() == 1 || (sig.varargs && sig.params.len() == 2))
+    };
+    if info.candidates.iter().any(competes) || candidates.iter().any(competes) {
+        return false;
+    }
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            hir::method_flags(ctx.db, candidate.id).is_some_and(|flags| {
+                hir::is_accessible_via(
+                    ctx.db,
+                    flags,
+                    candidate.id.class,
+                    Some(body.class()),
+                    &arg_ty,
+                )
+            })
+        })
+        .collect();
+    hir::resolve_call(
+        ctx.db,
+        platform,
+        &candidates,
+        &[hir::Arg::Ty(receiver_ty)],
+        &[],
+        &[],
+    )
+    .is_some_and(|resolved| {
+        resolved.applicable
+            && resolved.ambiguous.is_none()
+            && !resolved.tentative
+            && is_object_equals(ctx.db, resolved.method)
+    })
+}
+
 /// 翻转比较：`a == b` → `b == a`，`a < b` → `b > a`；`a.equals(b)` → `b.equals(a)`。
 pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = cursor_token(ctx) else {
@@ -355,10 +465,8 @@ pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let (Some(arg), None) = (args.next(), args.next()) else {
         return;
     };
-    // 实参是基本类型或者 null 时翻过来就编不过了
-    match ctx.sema.type_of_expr(ctx.file, &arg) {
-        Some(Ty::Class(..)) => {}
-        _ => return,
+    if !can_flip_equals(ctx, &call, &receiver, &arg) {
+        return;
     }
     let arg_text = match &arg {
         ast::Expr::NameExpr(_)
@@ -391,6 +499,310 @@ fn single_statement(stmt: &ast::Stmt) -> Option<ast::Stmt> {
             }
         }
         other => Some(other.clone()),
+    }
+}
+
+/// The conditional operator may promote differing numeric or boxed operands
+/// before the surrounding assignment/return conversion (JLS 15.25). Preserve
+/// those conversions by requiring equal known types or ordinary reference
+/// operands, including null with a non-unboxable reference.
+fn conditional_branches_safe(ctx: &AssistCtx<'_>, a: &ast::Expr, b: &ast::Expr) -> bool {
+    let (Some(a), Some(b)) = (
+        ctx.sema.type_of_expr(ctx.file, a),
+        ctx.sema.type_of_expr(ctx.file, b),
+    ) else {
+        return false;
+    };
+    if a.contains_unknown()
+        || b.contains_unknown()
+        || matches!(a, Ty::Void)
+        || matches!(b, Ty::Void)
+    {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let ordinary_reference =
+        |ty: &Ty| matches!(ty, Ty::Class(..) | Ty::Array(_)) && ty.unboxed(ctx.db).is_none();
+    (ordinary_reference(&a) && ordinary_reference(&b))
+        || (matches!(a, Ty::Null) && ordinary_reference(&b))
+        || (ordinary_reference(&a) && matches!(b, Ty::Null))
+}
+
+/// A movable receiver must be a name or a chain of plain field reads.
+/// Collect every binding along the chain, and return whether evaluating the
+/// chain can throw; evaluating the final field assignment is handled separately.
+fn conditional_receiver_bindings(
+    ctx: &AssistCtx<'_>,
+    receiver: &ast::Expr,
+    bindings: &mut Vec<Definition>,
+) -> Option<bool> {
+    let (def, mut may_throw, dereference) = match receiver {
+        ast::Expr::ParenExpr(paren) => {
+            return conditional_receiver_bindings(ctx, &paren.expr()?, bindings);
+        }
+        ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) => return Some(false),
+        ast::Expr::NameExpr(name) => (
+            ctx.sema.classify_name_ref(ctx.file, &name.name_ref()?)?,
+            false,
+            false,
+        ),
+        ast::Expr::FieldAccess(access) => {
+            let may_throw = conditional_receiver_bindings(ctx, &access.receiver()?, bindings)?;
+            // An empty path means this/super; a class qualifier does not
+            // evaluate an instance either.
+            let dereference = bindings
+                .last()
+                .is_some_and(|def| !matches!(def, Definition::Class(_)));
+            (
+                ctx.sema.classify_name_ref(ctx.file, &access.name_ref()?)?,
+                may_throw,
+                dereference,
+            )
+        }
+        _ => return None,
+    };
+    match &def {
+        Definition::Field(field) => {
+            let flags = hir::field_flags(ctx.db, *field)?;
+            // A volatile read or a static read that triggers another class's
+            // initialization is not an ordinary field snapshot.
+            if flags.contains(hir::Modifiers::VOLATILE)
+                || (flags.is_static()
+                    && ctx
+                        .sema
+                        .body_of(ctx.file, receiver.syntax())
+                        .is_none_or(|body| body.class() != field.class))
+            {
+                return None;
+            }
+            may_throw |= dereference && !flags.is_static();
+        }
+        Definition::Local(local) => {
+            let inference = hir::infer(ctx.db, local.body);
+            if matches!(
+                inference.local(local.id).kind,
+                hir::LocalKind::LocalClassField | hir::LocalKind::LocalClassMethod
+            ) {
+                // These are not ordinary local slots, and do not expose the
+                // field modifiers needed to rule out a volatile read.
+                return None;
+            }
+        }
+        Definition::Class(_) | Definition::Package(_) => {}
+        _ => return None,
+    }
+    bindings.push(def);
+    Some(may_throw)
+}
+
+fn unparenthesized(mut expr: ast::Expr) -> Option<ast::Expr> {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        expr = paren.expr()?;
+    }
+    Some(expr)
+}
+
+/// The condition can affect a field receiver through explicit effects or
+/// implicit calls (class initialization, converting an object to a string).
+fn conditional_changes_receiver(ctx: &AssistCtx<'_>, condition: &ast::Expr) -> bool {
+    condition.syntax().descendants().any(|node| {
+        if matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+            || super::refactor::write_target(&node).is_some()
+        {
+            return true;
+        }
+        let synchronizes_or_initializes = ast::NameRef::cast(node.clone())
+            .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+            .is_some_and(|def| match def {
+                Definition::Field(field) => hir::field_flags(ctx.db, field).is_some_and(|flags| {
+                    // A volatile acquire can publish a different field receiver.
+                    flags.contains(hir::Modifiers::VOLATILE)
+                        || (flags.is_static()
+                            && ctx
+                                .sema
+                                .body_of(ctx.file, &node)
+                                .is_none_or(|body| body.class() != field.class)
+                            && hir::field_constant(ctx.db, field).is_none())
+                }),
+                Definition::Local(local) => {
+                    let inference = hir::infer(ctx.db, local.body);
+                    matches!(
+                        inference.local(local.id).kind,
+                        hir::LocalKind::LocalClassField | hir::LocalKind::LocalClassMethod
+                    )
+                }
+                _ => false,
+            });
+        if synchronizes_or_initializes {
+            return true;
+        }
+        if let Some(binary) = ast::BinaryExpr::cast(node) {
+            let is_string = |ty: &Ty| {
+                matches!(ty, Ty::Class(class, _) if class.binary_name(ctx.db) == "java/lang/String")
+            };
+            if binary.op_kind() == Some(SyntaxKind::PLUS)
+                && ctx
+                    .sema
+                    .type_of_expr(ctx.file, &ast::Expr::BinaryExpr(binary.clone()))
+                    .is_some_and(|ty| is_string(&ty))
+            {
+                return [binary.lhs(), binary.rhs()].into_iter().any(|operand| {
+                    operand
+                        .and_then(|expr| ctx.sema.type_of_expr(ctx.file, &expr))
+                        .is_none_or(|ty| {
+                            !matches!(ty, Ty::Primitive(_) | Ty::Null)
+                                && !is_string(&ty)
+                                && ty.unboxed(ctx.db).is_none()
+                        })
+                });
+            }
+        }
+        false
+    })
+}
+
+/// In addition to the ordinary non-throwing primitive conditions, allow
+/// comparisons of plain reference names (including null checks). A reference
+/// equality does not unbox or dereference either operand.
+fn conditional_condition_cannot_fail(ctx: &AssistCtx<'_>, condition: &ast::Expr) -> bool {
+    if cannot_fail(ctx, condition) {
+        return true;
+    }
+    let Some(ast::Expr::BinaryExpr(binary)) = unparenthesized(condition.clone()) else {
+        return false;
+    };
+    let (Some(lhs), Some(rhs)) = (binary.lhs(), binary.rhs()) else {
+        return false;
+    };
+    if matches!(
+        binary.op_kind(),
+        Some(SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE)
+    ) {
+        return conditional_condition_cannot_fail(ctx, &lhs)
+            && conditional_condition_cannot_fail(ctx, &rhs);
+    }
+    if !matches!(binary.op_kind(), Some(SyntaxKind::EQ_EQ | SyntaxKind::NEQ)) {
+        return false;
+    }
+    [lhs, rhs].into_iter().all(|expr| {
+        ctx.sema
+            .type_of_expr(ctx.file, &expr)
+            .is_some_and(|ty| {
+                matches!(
+                    ty,
+                    Ty::Null | Ty::Class(..) | Ty::Array(_) | Ty::TypeParam(_)
+                )
+            })
+            && conditional_receiver_bindings(ctx, &expr, &mut Vec::new())
+                .is_some_and(|may_throw| !may_throw)
+            || matches!(unparenthesized(expr), Some(ast::Expr::Literal(l)) if l.syntax().text() == "null")
+    })
+}
+
+fn conditional_receiver_stable(
+    ctx: &AssistCtx<'_>,
+    receiver: &ast::Expr,
+    bindings: &[Definition],
+    may_throw: bool,
+    condition: &ast::Expr,
+) -> bool {
+    let Some(receiver) = unparenthesized(receiver.clone()) else {
+        return false;
+    };
+    if matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+        || matches!(bindings.last(), Some(Definition::Class(_)))
+    {
+        return true;
+    }
+
+    // Calls can change fields, but not the reference stored in a local or
+    // parameter. A direct local receiver is movable even across an effectful
+    // condition, provided the condition never writes that same local.
+    if let (ast::Expr::NameExpr(_), [Definition::Local(local)]) = (&receiver, bindings) {
+        return !condition.syntax().descendants().any(|node| {
+            let Some(target) = super::refactor::write_target(&node) else {
+                return false;
+            };
+            let Some(target) = target.and_then(unparenthesized) else {
+                return true;
+            };
+            let ast::Expr::NameExpr(name) = target else {
+                return false;
+            };
+            name.name_ref()
+                .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+                .is_none_or(|def| def == Definition::Local(*local))
+        });
+    }
+
+    if conditional_changes_receiver(ctx, condition) {
+        return false;
+    }
+
+    // For a chain such as user.child.name, reading child may throw when
+    // user is null. Do not move that dereference across another condition
+    // that may throw, even when the condition has no explicit effects.
+    !may_throw || conditional_condition_cannot_fail(ctx, condition)
+}
+
+/// Moving a conditional across the LHS of an assignment must not change
+/// receiver/index evaluation, or when a compound assignment reads its value.
+/// Return the bindings of both the receiver and target so identical branch text
+/// cannot hide distinct locals (including pattern variables shadowing a field).
+fn conditional_assignment_target(
+    ctx: &AssistCtx<'_>,
+    lhs: &ast::Expr,
+    op: SyntaxKind,
+    condition: &ast::Expr,
+) -> Option<Vec<Definition>> {
+    // A pattern introduced by the condition may shadow a simple name from the
+    // old LHS in just one of the branches. It also may not be in scope at all
+    // when the original branch LHS is moved before the condition.
+    if condition
+        .syntax()
+        .descendants()
+        .filter_map(ast::Name::cast)
+        .any(|decl| {
+            lhs.syntax()
+                .descendants()
+                .filter_map(ast::NameExpr::cast)
+                .filter_map(|name| name.name_ref())
+                .any(|name| name.text() == decl.text())
+        })
+    {
+        return None;
+    }
+    match lhs {
+        ast::Expr::ParenExpr(paren) => {
+            conditional_assignment_target(ctx, &paren.expr()?, op, condition)
+        }
+        ast::Expr::NameExpr(name) => {
+            let def = ctx.sema.classify_name_ref(ctx.file, &name.name_ref()?)?;
+            match &def {
+                Definition::Local(_) if op == SyntaxKind::EQ || cannot_fail(ctx, condition) => {
+                    Some(vec![def])
+                }
+                Definition::Field(_) if op == SyntaxKind::EQ => Some(vec![def]),
+                _ => None,
+            }
+        }
+        ast::Expr::FieldAccess(access) if op == SyntaxKind::EQ => {
+            let receiver = access.receiver()?;
+            let mut bindings = Vec::new();
+            let may_throw = conditional_receiver_bindings(ctx, &receiver, &mut bindings)?;
+            if !conditional_receiver_stable(ctx, &receiver, &bindings, may_throw, condition) {
+                return None;
+            }
+            let def = ctx.sema.classify_name_ref(ctx.file, &access.name_ref()?)?;
+            if !matches!(def, Definition::Field(_)) {
+                return None;
+            }
+            bindings.push(def);
+            Some(bindings)
+        }
+        _ => None,
     }
 }
 
@@ -435,6 +847,9 @@ pub(super) fn ternary_to_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let (Some(c), Some(a), Some(b)) = (cond.condition(), cond.then_expr(), cond.else_expr()) else {
         return;
     };
+    if !conditional_branches_safe(ctx, &a, &b) {
+        return;
+    }
     let parent = cond.syntax().parent();
     let Some(parent) = parent else {
         return;
@@ -462,6 +877,9 @@ pub(super) fn ternary_to_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 return;
             };
             if assign.rhs().map(|r| r.syntax().clone()) != Some(cond.syntax().clone()) {
+                return;
+            }
+            if conditional_assignment_target(ctx, &lhs, op.kind(), &c).is_none() {
                 return;
             }
             indent = ctx.indent_at(stmt.text_range().start());
@@ -493,8 +911,18 @@ pub(super) fn ternary_to_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 return;
             }
             indent = ctx.indent_at(decl.syntax().text_range().start());
+            let Some(eq) = declarator
+                .syntax()
+                .children_with_tokens()
+                .filter_map(|element| element.into_token())
+                .find(|token| token.kind() == SyntaxKind::EQ)
+            else {
+                return;
+            };
+            // Retain post-name array dimensions and any annotations/comments.
             let head = ctx.text[usize::from(decl.syntax().text_range().start())
-                ..usize::from(name.syntax().text_range().end())]
+                ..usize::from(eq.text_range().start())]
+                .trim_end_matches([' ', '\t'])
                 .to_owned();
             let name = name.text().to_string();
             (
@@ -554,6 +982,9 @@ pub(super) fn if_to_ternary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             let (Some(a), Some(b)) = (a.expr(), b.expr()) else {
                 return;
             };
+            if !conditional_branches_safe(ctx, &a, &b) {
+                return;
+            }
             format!("return {cond_text} ? {} : {};", wrap(&a), wrap(&b))
         }
         (ast::Stmt::ExprStmt(a), ast::Stmt::ExprStmt(b)) => {
@@ -572,7 +1003,16 @@ pub(super) fn if_to_ternary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             ) else {
                 return;
             };
-            if la.syntax().text() != lb.syntax().text() || oa.text() != ob.text() {
+            if la.syntax().text() != lb.syntax().text()
+                || oa.text() != ob.text()
+                || !conditional_branches_safe(ctx, &ra, &rb)
+            {
+                return;
+            }
+            let Some(target) = conditional_assignment_target(ctx, &la, oa.kind(), &c) else {
+                return;
+            };
+            if conditional_assignment_target(ctx, &lb, ob.kind(), &c) != Some(target) {
                 return;
             }
             format!(
@@ -1650,6 +2090,83 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(class_body) = class_decl.body() else {
         return;
     };
+    // A final field must be initialized on every normal constructor exit.
+    // Multiple constructors and early returns still allow a mutable field.
+    let has_early_return = body
+        .syntax()
+        .descendants()
+        .filter_map(ast::ReturnStmt::cast)
+        .any(|ret| {
+            !ret.syntax()
+                .ancestors()
+                .skip(1)
+                .take_while(|node| node != body.syntax())
+                .any(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
+                    )
+                })
+        });
+    let completion = hir::can_complete_normally(&ast::Stmt::Block(body.clone()));
+    if completion == Some(false) && !has_early_return {
+        return;
+    }
+    let is_final = !has_early_return
+        && class_body
+            .members()
+            .filter(|member| matches!(member, ast::Member::ConstructorDecl(_)))
+            .count()
+            == 1;
+    // A constructor's own type parameters are not in scope on a field.
+    if let Some(params) = ctor.type_param_list() {
+        for type_param in params.type_params() {
+            let Some(param_name) = type_param.name() else {
+                return;
+            };
+            let def = ctx.sema.classify_name(ctx.file, &param_name);
+            if ty
+                .syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .any(|reference| {
+                    reference.text() == param_name.text()
+                        && (ctx.sema.classify_name_ref(ctx.file, &reference).is_none()
+                            || ctx.sema.classify_name_ref(ctx.file, &reference) == def)
+                })
+            {
+                return;
+            }
+        }
+    }
+    // Adding a field must not hide a field visible through the existing
+    // hierarchy, or redirect a known unqualified field reference.
+    let Some(class) = ctx.sema.enclosing_class(ctx.file, ctor.syntax()) else {
+        return;
+    };
+    if !hir::all_fields_matching(
+        ctx.db,
+        ctx.platform(),
+        &hir::this_ty(ctx.db, class),
+        |field| field == name,
+    )
+    .is_empty()
+        || class_body
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameExpr::cast)
+            .any(|expr| {
+                expr.name_ref().is_some_and(|reference| {
+                    reference.text() == name.as_str()
+                        && matches!(
+                            ctx.sema.classify_name_ref(ctx.file, &reference),
+                            Some(Definition::Field(_))
+                        )
+                })
+            })
+    {
+        return;
+    }
     let class_indent = ctx.indent_at(class_decl.syntax().text_range().start());
     let member_indent = format!("{class_indent}    ");
     // 字段放在已有字段的后面；没有字段时放在类体开头
@@ -1657,7 +2174,18 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .members()
         .filter(|m| matches!(m, ast::Member::FieldDecl(_)))
         .last();
-    let field_line = format!("private final {ty_text} {name};");
+    // Post-name array dimensions belong to the parameter's declared type.
+    let dims = if param.extra_dims() > 0 {
+        let Some(param_name) = param.name() else {
+            return;
+        };
+        &ctx.text[usize::from(param_name.syntax().text_range().end())
+            ..usize::from(param.syntax().text_range().end())]
+    } else {
+        ""
+    };
+    let final_modifier = if is_final { "final " } else { "" };
+    let field_line = format!("private {final_modifier}{ty_text} {name}{dims};");
     let field_edit = match last_field {
         Some(field) => TextEdit::insert(
             field.syntax().text_range().end(),
@@ -1686,7 +2214,32 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let close_start = usize::from(close.text_range().start());
     let line_start = ctx.text[..close_start].rfind('\n').map_or(0, |i| i + 1);
     let assign = format!("this.{name} = {name};");
-    let assign_edit = if ctx.text[line_start..close_start].trim().is_empty() && line_start > 0 {
+    let assign_edit = if has_early_return || completion.is_none() {
+        // Any constructor return may bypass an appended assignment, and
+        // completion analysis is intentionally conservative for complex bodies.
+        // Initialize before the body, but after any explicit this()/super().
+        let statements: Vec<_> = body.statements().collect();
+        let after_invocation = statements
+            .iter()
+            .position(|stmt| {
+                matches!(stmt, ast::Stmt::ExprStmt(expr)
+                    if matches!(expr.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
+            })
+            .map_or(0, |idx| idx + 1);
+        let Some(first) = statements.get(after_invocation) else {
+            return;
+        };
+        let start = usize::from(first.syntax().text_range().start());
+        let line = ctx.text[..start].rfind('\n').map_or(0, |i| i + 1);
+        if line > 0 && ctx.text[line..start].trim().is_empty() {
+            TextEdit::insert(
+                TextSize::from(line as u32),
+                format!("{stmt_indent}{assign}\n"),
+            )
+        } else {
+            TextEdit::insert(first.syntax().text_range().start(), format!("{assign} "))
+        }
+    } else if ctx.text[line_start..close_start].trim().is_empty() && line_start > 0 {
         TextEdit::insert(
             TextSize::from(line_start as u32),
             format!("{stmt_indent}{assign}\n"),
@@ -2012,9 +2565,14 @@ fn initializer_is_standalone(ctx: &AssistCtx<'_>, init: &ast::Expr) -> bool {
                 return false;
             };
             new.body().is_none()
-                && new
-                    .ty()
-                    .is_some_and(|t| !t.syntax().text().to_string().contains("<>"))
+                && new.ty().is_some_and(|t| {
+                    // The diamond is an empty type argument list, even
+                    // when its delimiters contain whitespace or comments.
+                    !t.syntax()
+                        .descendants()
+                        .filter_map(ast::TypeArgList::cast)
+                        .any(|args| args.args().next().is_none())
+                })
         }
         SyntaxKind::METHOD_CALL => {
             let Some(call) = ast::MethodCall::cast(init.syntax().clone()) else {
@@ -2077,6 +2635,32 @@ pub(super) fn replace_type_with_var(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         return;
     }
     if !initializer_is_standalone(ctx, &init) {
+        return;
+    }
+    // Replacing the explicit type would delete nested type annotations.
+    // A leading type-use annotation is also not necessarily a legal
+    // declaration annotation on var. Preserve known local-only annotations.
+    if ty
+        .syntax()
+        .descendants()
+        .any(|node| ast::Annotation::cast(node).is_some())
+        || decl.modifier_list().is_some_and(|mods| {
+            mods.annotations().any(|annotation| {
+                let Some(name) = annotation.name().and_then(|name| name.name_ref()) else {
+                    return true;
+                };
+                let Some(Definition::Class(class)) = ctx.sema.classify_name_ref(ctx.file, &name)
+                else {
+                    return true;
+                };
+                class_data(ctx.db, class).is_none_or(|data| {
+                    let targets = data.annotation_targets();
+                    targets.intersects(hir::AnnotationTargets::TYPE_USE)
+                        || !targets.intersects(hir::AnnotationTargets::LOCAL_VARIABLE)
+                })
+            })
+        })
+    {
         return;
     }
     let declared = ctx.sema.resolve_type(ctx.file, &ty);

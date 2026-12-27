@@ -3,14 +3,16 @@
 //!
 //! 依赖库字段的常量值来自 class 文件的 `ConstantValue` 属性。
 
+use std::cell::{Cell, RefCell};
+
 use base_db::Db;
 use hir_def::{FieldConstant, FieldId, PrimitiveType, TypeRef};
 use hir_ty::{
-    body_syntax, field_data, infer, never_in_constant, BodyId, InferenceResult, LocalKind,
-    Resolution, Ty,
+    body_syntax, field_data, infer, BodyId, InferenceResult, LocalId, LocalKind, Resolution, Ty,
 };
 
 use crate::LocalDef;
+use rustc_hash::FxHashMap;
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode,
@@ -26,6 +28,20 @@ pub enum Constant {
     Double(f64),
     Str(String),
 }
+
+/// 表达式没有常量值的原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoConstant {
+    /// 确定不是常量表达式（JLS §15.29）
+    Never,
+    /// 不知道是不是：引用没有解析、类型有错、引用链太深，或者求值器不认识的写法
+    Unknown,
+}
+
+type Value = Result<Constant, NoConstant>;
+
+/// 求过的常量变量，每个只展开一次；正在求的先记成不知道，挡住循环定义。
+type Seen<K> = RefCell<FxHashMap<K, Value>>;
 
 /// 常量变量互相引用的最大深度（防止循环定义）。
 const MAX_DEPTH: u32 = 16;
@@ -149,11 +165,22 @@ fn escape(s: &str, quote: char) -> String {
 
 /// `Double.toString` 的格式：`1.0`、`0.001`、`1.0E7`、`1.0E-4`、`NaN`、`Infinity`。
 fn java_double(v: f64) -> String {
-    java_floating(v, format!("{v:?}"), format!("{v:e}"))
+    java_floating(v, format!("{v:?}"), scientific(v))
 }
 
 fn java_float(v: f32) -> String {
-    java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}"))
+    java_floating(f64::from(v), format!("{v:?}"), scientific(v))
+}
+
+/// 能还原出原值的最短写法。Java 至少写两位有效数字，只需一位时取最接近的两位：
+/// `Double.MIN_VALUE` 是 `4.9E-324`，不是 `5E-324`。
+fn scientific<T: std::fmt::LowerExp + std::str::FromStr + PartialEq>(v: T) -> String {
+    let shortest = format!("{v:e}");
+    let two_digits = format!("{v:.1e}");
+    if !shortest.contains('.') && two_digits.parse().is_ok_and(|parsed: T| parsed == v) {
+        return two_digits;
+    }
+    shortest
 }
 
 fn java_floating(v: f64, plain: String, sci: String) -> String {
@@ -197,23 +224,31 @@ fn literal(token: &syntax::SyntaxToken) -> Option<Constant> {
         SyntaxKind::LONG_LITERAL => {
             parse_integer(text.trim_end_matches(['l', 'L']), true).map(|v| Constant::Long(v as i64))
         }
-        SyntaxKind::FLOAT_LITERAL => {
-            parse_floating(text.trim_end_matches(['f', 'F'])).map(|v| Constant::Float(v as f32))
-        }
+        SyntaxKind::FLOAT_LITERAL => parse_floating(text.trim_end_matches(['f', 'F']), true)
+            .map(|v| Constant::Float(v as f32)),
         SyntaxKind::DOUBLE_LITERAL => {
-            parse_floating(text.trim_end_matches(['d', 'D'])).map(Constant::Double)
+            parse_floating(text.trim_end_matches(['d', 'D']), false).map(Constant::Double)
         }
         SyntaxKind::CHAR_LITERAL => {
-            let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
-            let units: Vec<u16> = unescape(inner)?.encode_utf16().collect();
-            match units.as_slice() {
-                [unit] => Some(Constant::Char(*unit)),
+            match unescape(
+                translate_unicode(text)?
+                    .strip_prefix(&[QUOTE])?
+                    .strip_suffix(&[QUOTE])?,
+            )?[..]
+            {
+                [unit] => Some(Constant::Char(unit)),
                 _ => None,
             }
         }
-        SyntaxKind::STRING_LITERAL => {
-            let inner = text.strip_prefix('"')?.strip_suffix('"')?;
-            unescape(inner).map(Constant::Str)
+        SyntaxKind::STRING_LITERAL => string(
+            translate_unicode(text)?
+                .strip_prefix(&[DOUBLE_QUOTE])?
+                .strip_suffix(&[DOUBLE_QUOTE])?,
+        ),
+        SyntaxKind::TEXT_BLOCK => {
+            let text = String::from_utf16(&translate_unicode(text)?).ok()?;
+            let units: Vec<u16> = syntax::strip_text_block(&text)?.encode_utf16().collect();
+            string(&units)
         }
         _ => None,
     }
@@ -242,56 +277,87 @@ fn parse_integer(text: &str, long: bool) -> Option<u64> {
     (value <= limit).then_some(value)
 }
 
-fn parse_floating(text: &str) -> Option<f64> {
+/// `float` 是 float 字面量，直接按 float 的精度舍入。
+fn parse_floating(text: &str, float: bool) -> Option<f64> {
     let text = text.replace('_', "");
-    if text.starts_with("0x") || text.starts_with("0X") {
-        // 十六进制浮点很少见，不求值
-        return None;
+    match text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        Some(hex) if float => syntax::parse_hex_floating(hex, 24, -126, 127),
+        Some(hex) => syntax::parse_hex_floating(hex, 53, -1022, 1023),
+        None if float => text.parse::<f32>().ok().map(f64::from),
+        None => text.parse().ok(),
     }
-    text.parse().ok()
+}
+
+const QUOTE: u16 = b'\'' as u16;
+const DOUBLE_QUOTE: u16 = b'"' as u16;
+const BACKSLASH: u16 = b'\\' as u16;
+
+fn string(units: &[u16]) -> Option<Constant> {
+    String::from_utf16(&unescape(units)?)
+        .ok()
+        .map(Constant::Str)
+}
+
+/// Unicode 转义（JLS §3.3）先于别的一切处理：`\u005cn` 就是 `\n`。
+fn translate_unicode(text: &str) -> Option<Vec<u16>> {
+    let mut out = Vec::new();
+    let mut units = text.encode_utf16().peekable();
+    while let Some(unit) = units.next() {
+        if unit != BACKSLASH {
+            out.push(unit);
+            continue;
+        }
+        if units.peek() != Some(&u16::from(b'u')) {
+            // 成对的反斜杠后面的 `u` 不是转义
+            out.push(unit);
+            out.extend(units.next());
+            continue;
+        }
+        while units.next_if_eq(&u16::from(b'u')).is_some() {}
+        let mut value = 0;
+        for _ in 0..4 {
+            value = value * 16 + char::from_u32(units.next()?.into())?.to_digit(16)? as u16;
+        }
+        out.push(value);
+    }
+    Some(out)
 }
 
 /// 字符 / 字符串字面量里的转义。
-fn unescape(s: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
+fn unescape(units: &[u16]) -> Option<Vec<u16>> {
+    let digit = |unit: &u16| char::from_u32(u32::from(*unit)).and_then(|c| c.to_digit(8));
+    let mut out = Vec::new();
+    let mut units = units.iter().copied().peekable();
+    while let Some(unit) = units.next() {
+        if unit != BACKSLASH {
+            out.push(unit);
             continue;
         }
-        match chars.next()? {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            'b' => out.push('\u{8}'),
-            'f' => out.push('\u{c}'),
-            's' => out.push(' '),
+        let escaped = units.next()?;
+        out.push(match u8::try_from(escaped).ok()? {
+            b'n' => 10,
+            b't' => 9,
+            b'r' => 13,
+            b'b' => 8,
+            b'f' => 12,
+            b's' => 32,
+            // 文本块里的续行
+            b'\n' => continue,
             // 八进制转义：`\0`、`\12`、`\377`（三位时第一位只能是 0-3）
-            first @ '0'..='7' => {
-                let mut value = first.to_digit(8)?;
-                let max_digits = if first <= '3' { 3 } else { 2 };
+            first @ b'0'..=b'7' => {
+                let mut value = u16::from(first - b'0');
+                let max_digits = if first <= b'3' { 3 } else { 2 };
                 for _ in 1..max_digits {
-                    match chars.peek().and_then(|c| c.to_digit(8)) {
-                        Some(digit) => {
-                            value = value * 8 + digit;
-                            chars.next();
-                        }
-                        None => break,
-                    }
+                    let Some(next) = units.peek().and_then(digit) else {
+                        break;
+                    };
+                    value = value * 8 + next as u16;
+                    units.next();
                 }
-                out.push(char::from_u32(value)?);
+                value
             }
-            'u' => {
-                while chars.peek() == Some(&'u') {
-                    chars.next();
-                }
-                let hex: String = (0..4).filter_map(|_| chars.next()).collect();
-                let unit = u16::from_str_radix(&hex, 16).ok()?;
-                out.push(char::from_u32(u32::from(unit))?);
-            }
-            other => out.push(other),
-        }
+            _ => escaped,
+        });
     }
     Some(out)
 }
@@ -299,12 +365,142 @@ fn unescape(s: &str) -> Option<String> {
 struct Eval<'a> {
     db: &'a dyn Db,
     result: &'a InferenceResult,
-    depth: u32,
-    /// 引用到的字段的常量值走缓存的查询（不在常量字段的查询内部时）
-    cached_fields: bool,
+    depth: Cell<u32>,
+    /// 在常量字段的查询内部时，这次求过的字段；不在时引用到的字段走缓存的查询
+    fields: Option<&'a Seen<FieldId>>,
+    /// 像 javac 那样只接受简单名和 `TypeName.x`，不接受 `this.F`、`g().F`
+    strict: bool,
+    /// 表达式所在的语法树：给出时也对 final 局部变量求值
+    root: Option<SyntaxNode>,
+    locals: Seen<LocalId>,
 }
 
-impl Eval<'_> {
+impl<'a> Eval<'a> {
+    fn new(db: &'a dyn Db, result: &'a InferenceResult) -> Self {
+        Eval {
+            db,
+            result,
+            depth: Cell::new(0),
+            fields: None,
+            strict: false,
+            root: None,
+            locals: RefCell::default(),
+        }
+    }
+
+    /// `this.F`、`g().F`、`v.F`：不是常量表达式。
+    fn has_value_receiver(&self, node: &SyntaxNode) -> bool {
+        if node.kind() != SyntaxKind::FIELD_ACCESS {
+            return false;
+        }
+        let Some(receiver) = Self::children(node).into_iter().next() else {
+            return false;
+        };
+        match receiver.kind() {
+            SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS => receiver
+                .children()
+                .filter(|c| c.kind() == SyntaxKind::NAME_REF)
+                .last()
+                .is_some_and(|name| {
+                    matches!(
+                        self.result.resolution(name.text_range()),
+                        Some(Resolution::Local(_) | Resolution::Field(_) | Resolution::ArrayLength)
+                    )
+                }),
+            _ => true,
+        }
+    }
+
+    /// 局部变量（或局部类的字段）的声明，是 final 的才有。
+    fn final_local(&self, id: LocalId) -> Option<ast::VariableDeclarator> {
+        let data = self.result.local(id);
+        // 别的种类没有初值；紧凑构造器的隐含形参还声明在体的语法树外面
+        if !matches!(data.kind, LocalKind::Local | LocalKind::LocalClassField) {
+            return None;
+        }
+        let declarator = self
+            .root
+            .as_ref()?
+            .covering_element(data.decl_range)
+            .ancestors()
+            .find_map(ast::VariableDeclarator::cast)?;
+        let decl = declarator.syntax().parent()?;
+        let written = decl
+            .children()
+            .find_map(ast::ModifierList::cast)
+            .is_some_and(|m| m.has(SyntaxKind::FINAL_KW));
+        // 接口的字段隐含 final；Lombok 的 val 声明的也是 final 变量
+        let implied = decl
+            .ancestors()
+            .find(|a| a.kind() == SyntaxKind::CLASS_BODY)
+            .and_then(|body| body.parent())
+            .is_some_and(|owner| {
+                decl.kind() == SyntaxKind::FIELD_DECL && owner.kind() == SyntaxKind::INTERFACE_DECL
+            })
+            || decl.children().find_map(ast::Type::cast).is_some_and(|ty| {
+                let text = ty.syntax().text().to_string();
+                text == "val" || text == "lombok.val"
+            });
+        (written || implied).then_some(declarator)
+    }
+
+    fn local(&self, id: LocalId) -> Value {
+        let ty = &self.result.local(id).ty;
+        if self.never_constant_type(ty) {
+            return Err(NoConstant::Never);
+        }
+        if self.root.is_none() {
+            return Err(NoConstant::Unknown);
+        }
+        if let Some(value) = self.locals.borrow().get(&id) {
+            return value.clone();
+        }
+        let Some(initializer) = self.final_local(id).and_then(|d| d.initializer()) else {
+            return Err(NoConstant::Never);
+        };
+        let depth = self.depth.get();
+        if depth > MAX_DEPTH {
+            return Err(NoConstant::Unknown);
+        }
+        self.locals
+            .borrow_mut()
+            .insert(id, Err(NoConstant::Unknown));
+        self.depth.set(depth + 1);
+        let value = self.expr(initializer.syntax()).and_then(|value| {
+            match ty {
+                Ty::Primitive(p) => value.cast_to(*p),
+                ty if is_string(self.db, ty) => matches!(value, Constant::Str(_)).then_some(value),
+                _ => None,
+            }
+            .ok_or(NoConstant::Unknown)
+        });
+        self.depth.set(depth);
+        self.locals.borrow_mut().insert(id, value.clone());
+        value
+    }
+
+    /// 类型是已知的、又不是基本类型和 String：这样的变量和转换都不是常量。
+    fn never_constant_type(&self, ty: &Ty) -> bool {
+        !matches!(ty, Ty::Primitive(_) | Ty::Unknown) && !is_string(self.db, ty)
+    }
+
+    /// 各个子表达式的值。有一个确定不是常量，整个表达式就不是。
+    fn operands(&self, node: &SyntaxNode) -> Result<Vec<Constant>, NoConstant> {
+        let mut values = Vec::new();
+        let mut unknown = false;
+        for child in Self::children(node) {
+            match self.expr(&child) {
+                Ok(value) => values.push(value),
+                Err(NoConstant::Never) => return Err(NoConstant::Never),
+                Err(NoConstant::Unknown) => unknown = true,
+            }
+        }
+        if unknown {
+            return Err(NoConstant::Unknown);
+        }
+        Ok(values)
+    }
+
     fn children(node: &SyntaxNode) -> Vec<SyntaxNode> {
         node.children()
             .filter(|c| ast::Expr::can_cast(c.kind()))
@@ -318,58 +514,97 @@ impl Eval<'_> {
             .find(|k| !k.is_trivia())
     }
 
-    fn expr(&self, node: &SyntaxNode) -> Option<Constant> {
+    fn expr(&self, node: &SyntaxNode) -> Value {
+        use NoConstant::{Never, Unknown};
         match node.kind() {
-            SyntaxKind::LITERAL => literal(&ast::Literal::cast(node.clone())?.token()?),
-            SyntaxKind::PAREN_EXPR => self.expr(Self::children(node).first()?),
+            SyntaxKind::LITERAL => {
+                let token = ast::Literal::cast(node.clone()).and_then(|l| l.token());
+                match token {
+                    Some(token) if token.kind() == SyntaxKind::NULL_KW => Err(Never),
+                    token => token.and_then(|t| literal(&t)).ok_or(Unknown),
+                }
+            }
+            SyntaxKind::PAREN_EXPR => self.operands(node)?.pop().ok_or(Unknown),
             SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS => {
+                if self.strict && self.has_value_receiver(node) {
+                    return Err(Never);
+                }
                 let name = node
                     .children()
                     .filter(|c| c.kind() == SyntaxKind::NAME_REF)
-                    .last()?;
-                match self.result.resolution(name.text_range())? {
-                    Resolution::Field(field) if self.cached_fields => {
-                        field_constant(self.db, *field)
-                    }
-                    Resolution::Field(field) => constant_of_field(self.db, *field, self.depth + 1),
-                    _ => None,
+                    .last();
+                match name.and_then(|name| self.result.resolution(name.text_range())) {
+                    Some(Resolution::Local(id)) => self.local(*id),
+                    Some(Resolution::Field(field)) => match self.fields {
+                        Some(seen) => {
+                            constant_of_field(self.db, *field, self.depth.get() + 1, seen)
+                        }
+                        None => {
+                            field_constant_tracked(self.db, base_db::workspace(self.db), *field)
+                        }
+                    },
+                    Some(Resolution::ArrayLength) => Err(Never),
+                    _ => Err(Unknown),
                 }
             }
             SyntaxKind::CAST_EXPR => {
-                let operand = self.expr(Self::children(node).last()?)?;
-                match self.result.type_of(node.text_range())? {
-                    Ty::Primitive(p) => operand.cast_to(*p),
-                    ty if is_string(self.db, ty) => {
+                let ty = self.result.type_of(node.text_range());
+                if ty.is_some_and(|ty| self.never_constant_type(ty)) {
+                    return Err(Never);
+                }
+                let operand = self.operands(node)?.pop().ok_or(Unknown)?;
+                match ty {
+                    Some(Ty::Primitive(p)) => operand.cast_to(*p),
+                    Some(ty) if is_string(self.db, ty) => {
                         matches!(operand, Constant::Str(_)).then_some(operand)
                     }
                     _ => None,
                 }
+                .ok_or(Unknown)
             }
             SyntaxKind::UNARY_EXPR => {
-                let operand = self.expr(Self::children(node).first()?)?;
-                unary(Self::operator(node)?, operand)
+                let op = Self::operator(node);
+                if matches!(op, Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)) {
+                    return Err(Never);
+                }
+                let operand = self.operands(node)?.pop();
+                op.zip(operand)
+                    .and_then(|(op, operand)| unary(op, operand))
+                    .ok_or(Unknown)
             }
             SyntaxKind::BINARY_EXPR => {
-                let op = ast::BinaryExpr::cast(node.clone())?.op_kind()?;
-                let parts = Self::children(node);
-                let [lhs, rhs] = parts.as_slice() else {
-                    return None;
+                let op = ast::BinaryExpr::cast(node.clone()).and_then(|b| b.op_kind());
+                let values = self.operands(node)?;
+                let (Some(op), Ok([lhs, rhs])) = (op, <[Constant; 2]>::try_from(values)) else {
+                    return Err(Unknown);
                 };
-                binary(op, self.expr(lhs)?, self.expr(rhs)?)
+                // 整数除以 0 不能正常结束，不是常量表达式
+                if matches!(op, SyntaxKind::SLASH | SyntaxKind::PERCENT)
+                    && lhs.as_i64().is_some()
+                    && rhs.as_i64() == Some(0)
+                {
+                    return Err(Never);
+                }
+                binary(op, lhs, rhs).ok_or(Unknown)
             }
             SyntaxKind::CONDITIONAL_EXPR => {
-                let parts = Self::children(node);
-                let [cond, then, otherwise] = parts.as_slice() else {
-                    return None;
+                let Ok([cond, then, otherwise]) = <[Constant; 3]>::try_from(self.operands(node)?)
+                else {
+                    return Err(Unknown);
                 };
-                let (then, otherwise) = (self.expr(then)?, self.expr(otherwise)?);
-                match self.expr(cond)? {
-                    Constant::Bool(true) => Some(then),
-                    Constant::Bool(false) => Some(otherwise),
-                    _ => None,
+                let value = match cond {
+                    Constant::Bool(true) => then,
+                    Constant::Bool(false) => otherwise,
+                    _ => return Err(Unknown),
+                };
+                // `true ? 1 : 1.0` 是 `1.0`
+                match self.result.type_of(node.text_range()) {
+                    Some(Ty::Primitive(p)) => value.cast_to(*p).ok_or(Unknown),
+                    _ => Ok(value),
                 }
             }
-            _ => None,
+            kind if ast::Expr::can_cast(kind) => Err(Never),
+            _ => Err(Unknown),
         }
     }
 }
@@ -527,12 +762,12 @@ fn binary(op: SyntaxKind, lhs: Constant, rhs: Constant) -> Option<Constant> {
             })
         }
         Numeric::Float | Numeric::Double => {
-            let (a, b) = (lhs.as_f64()?, rhs.as_f64()?);
-            let (a, b) = if kind == Numeric::Float {
-                (f64::from(a as f32), f64::from(b as f32))
-            } else {
-                (a, b)
+            // `long` 直接转成 `float`，不经过 `double` 舍入两次
+            let promote = |c: &Constant| match kind {
+                Numeric::Float => c.cast_to(PrimitiveType::Float)?.as_f64(),
+                _ => c.as_f64(),
             };
+            let (a, b) = (promote(&lhs)?, promote(&rhs)?);
             let wrap = |v: f64| match kind {
                 Numeric::Float => Constant::Float(v as f32),
                 _ => Constant::Double(v),
@@ -595,134 +830,144 @@ fn from_class_file(value: &FieldConstant, ty: &TypeRef) -> Option<Constant> {
     }
 }
 
-fn constant_of_field(db: &dyn Db, field: FieldId, depth: u32) -> Option<Constant> {
+fn constant_of_field(db: &dyn Db, field: FieldId, depth: u32, seen: &Seen<FieldId>) -> Value {
     if depth > MAX_DEPTH {
-        return None;
+        return Err(NoConstant::Unknown);
     }
-    let f = field_data(db, field)?;
+    if let Some(value) = seen.borrow().get(&field) {
+        return value.clone();
+    }
+    seen.borrow_mut().insert(field, Err(NoConstant::Unknown));
+    let value = evaluate_field(db, field, depth, seen);
+    seen.borrow_mut().insert(field, value.clone());
+    value
+}
+
+fn evaluate_field(db: &dyn Db, field: FieldId, depth: u32, seen: &Seen<FieldId>) -> Value {
+    let f = field_data(db, field).ok_or(NoConstant::Unknown)?;
     if !f.flags.is_final() || f.is_enum_constant() {
-        return None;
+        return Err(NoConstant::Never);
     }
     if let Some(value) = &f.constant {
-        return from_class_file(value, &f.ty);
+        return from_class_file(value, &f.ty).ok_or(NoConstant::Unknown);
     }
     if !matches!(f.ty, TypeRef::Primitive(_)) && !is_string_ref(&f.ty) {
-        return None;
+        return Err(NoConstant::Never);
     }
     let body = BodyId::Field(field);
-    let (_, node) = body_syntax(db, body)?;
-    let initializer = ast::VariableDeclarator::cast(node)?.initializer()?;
+    let Some((_, node)) = body_syntax(db, body) else {
+        // class 文件里的 final 字段没有 `ConstantValue`
+        return Err(match hir_def::class_source_file(db, field.class) {
+            None => NoConstant::Never,
+            Some(_) => NoConstant::Unknown,
+        });
+    };
+    let initializer = ast::VariableDeclarator::cast(node)
+        .and_then(|d| d.initializer())
+        .ok_or(NoConstant::Never)?;
     let result = infer(db, body);
-    let value = Eval {
-        db,
-        result: &result,
-        depth,
-        cached_fields: false,
-    }
-    .expr(initializer.syntax())?;
-    coerce(value, &f.ty)
+    let eval = Eval {
+        depth: Cell::new(depth),
+        fields: Some(seen),
+        strict: true,
+        ..Eval::new(db, &result)
+    };
+    coerce(eval.expr(initializer.syntax())?, &f.ty).ok_or(NoConstant::Unknown)
 }
 
 /// 表达式的常量值（不是常量表达式时为 `None`）。
 pub fn expr_constant(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode) -> Option<Constant> {
-    Eval {
-        db,
-        result,
-        depth: 0,
-        cached_fields: true,
-    }
-    .expr(expr)
+    Eval::new(db, result).expr(expr).ok()
 }
 
-/// 字段确定不是常量变量（JLS §4.12.4）：不是 `final`、类型不是基本类型或 `String`、
-/// class 文件里没有 `ConstantValue`，或者源码初值里有方法调用、`new` 这类不可能出现在
-/// 常量表达式里的写法。求值器求不出值（引用链太深等）不算。
+/// 条件的值。和 [`expr_constant`] 不同，final 局部变量也求值，并且像 javac 那样不接受 `this.F`、`g().F`。
+pub fn condition_constant(
+    db: &dyn Db,
+    result: &InferenceResult,
+    expr: &SyntaxNode,
+) -> Result<bool, NoConstant> {
+    let eval = Eval {
+        strict: true,
+        root: expr.ancestors().last(),
+        ..Eval::new(db, result)
+    };
+    match eval.expr(expr)? {
+        Constant::Bool(value) => Ok(value),
+        // `?:` 的分支可以是别的类型的常量
+        _ => Err(NoConstant::Never),
+    }
+}
+
+/// 字段确定不是常量变量（JLS §4.12.4）。求值器求不出值（引用没有解析、引用链太深等）不算，枚举常量也不算。
 pub fn field_certainly_not_constant(db: &dyn Db, field: FieldId) -> bool {
-    field_not_constant_tracked(db, base_db::workspace(db), field)
-}
-
-// 和 `field_constant_tracked` 一样：别的文件只依赖这个结论，字段所在文件的其它编辑不会让它们失效
-#[salsa::tracked]
-fn field_not_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: FieldId) -> bool {
-    let Some(f) = field_data(db, field) else {
-        return false;
-    };
-    if f.is_enum_constant() {
-        return false;
-    }
-    if !f.flags.is_final() || (!matches!(f.ty, TypeRef::Primitive(_)) && !is_string_ref(&f.ty)) {
-        return true;
-    }
-    if f.constant.is_some() {
-        return false;
-    }
-    let Some((_, node)) = body_syntax(db, BodyId::Field(field)) else {
-        // class 文件里的 final 字段没有 `ConstantValue`
-        return hir_def::class_source_file(db, field.class).is_none();
-    };
-    let Some(initializer) = ast::VariableDeclarator::cast(node).and_then(|d| d.initializer())
-    else {
-        return true;
-    };
-    initializer
-        .syntax()
-        .descendants()
-        .any(|node| never_in_constant(node.kind()))
+    field_data(db, field).is_some_and(|f| !f.is_enum_constant())
+        && field_constant_tracked(db, base_db::workspace(db), field) == Err(NoConstant::Never)
 }
 
 /// 字段的常量值：带常量初值的 `final` 字段，或者 class 文件里带 `ConstantValue` 的字段。
 pub fn field_constant(db: &dyn Db, field: FieldId) -> Option<Constant> {
-    field_constant_tracked(db, base_db::workspace(db), field)
+    field_constant_tracked(db, base_db::workspace(db), field).ok()
 }
 
 // 别的文件里用到这个常量时只依赖算出来的值：字段所在文件的其它编辑（包括让初值挪动位置的
 // 编辑）不会让它们失效。引用链在内部按深度展开（不经过这个查询），循环定义不会成为查询的环。
-#[salsa::tracked]
-fn field_constant_tracked(
-    db: &dyn Db,
-    _ws: base_db::Workspace,
-    field: FieldId,
-) -> Option<Constant> {
-    constant_of_field(db, field, 0)
+#[salsa::tracked(returns(clone))]
+fn field_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: FieldId) -> Value {
+    constant_of_field(db, field, 0, &Seen::default())
 }
 
 /// `final` 局部变量的常量值。
 pub fn local_constant(db: &dyn Db, local: &LocalDef) -> Option<Constant> {
     let result = infer(db, local.body);
-    let data = result.local(local.id);
-    if data.kind != LocalKind::Local {
+    if result.local(local.id).kind != LocalKind::Local {
         return None;
     }
     let (_, node) = body_syntax(db, local.body)?;
-    let name = node.covering_element(data.decl_range);
-    let declarator = name
-        .parent()?
-        .ancestors()
-        .find_map(ast::VariableDeclarator::cast)?;
-    let decl = ast::LocalVarDecl::cast(declarator.syntax().parent()?)?;
-    let is_final = decl
-        .modifier_list()
-        .is_some_and(|m| m.keywords().any(|k| k.kind() == SyntaxKind::FINAL_KW));
-    if !is_final {
-        return None;
+    Eval {
+        strict: true,
+        root: Some(node),
+        ..Eval::new(db, &result)
     }
-    let value = Eval {
-        db,
-        result: &result,
-        depth: 0,
-        cached_fields: true,
-    }
-    .expr(declarator.initializer()?.syntax())?;
-    match &data.ty {
-        Ty::Primitive(p) => value.cast_to(*p),
-        ty if is_string(db, ty) => matches!(value, Constant::Str(_)).then_some(value),
-        _ => None,
-    }
+    .local(local.id)
+    .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scientific_float_strings_match_java_subnormal_values() {
+        let floats = [
+            "1.4E-45", "2.8E-45", "4.2E-45", "5.6E-45", "7.0E-45", "8.4E-45", "9.8E-45", "1.1E-44",
+            "1.3E-44", "1.4E-44", "1.5E-44", "1.7E-44", "1.8E-44", "2.0E-44", "2.1E-44", "2.2E-44",
+            "2.4E-44", "2.5E-44", "2.7E-44", "2.8E-44",
+        ];
+        let doubles = [
+            "4.9E-324", "9.9E-324", "1.5E-323", "2.0E-323", "2.5E-323", "3.0E-323", "3.5E-323",
+            "4.0E-323", "4.4E-323", "4.9E-323", "5.4E-323", "5.9E-323", "6.4E-323", "6.9E-323",
+            "7.4E-323", "7.9E-323", "8.4E-323", "8.9E-323", "9.4E-323", "9.9E-323",
+        ];
+        let mut wrong = Vec::new();
+        for (idx, expected) in floats.into_iter().enumerate() {
+            let bits = idx as u32 + 1;
+            let actual = java_float(f32::from_bits(bits));
+            if actual != expected {
+                wrong.push(("float", bits as u64, actual, expected));
+            }
+        }
+        for (idx, expected) in doubles.into_iter().enumerate() {
+            let bits = idx as u64 + 1;
+            let actual = java_double(f64::from_bits(bits));
+            if actual != expected {
+                wrong.push(("double", bits, actual, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{} mismatches: {wrong:?}", wrong.len());
+        assert_eq!(java_float(1e7), "1.0E7");
+        assert_eq!(java_double(-0.0), "-0.0");
+        assert_eq!(java_float(-f32::from_bits(1)), "-1.4E-45");
+    }
 
     #[test]
     fn formats_like_java() {
@@ -731,6 +976,9 @@ mod tests {
         assert_eq!(java_double(1e7), "1.0E7");
         assert_eq!(java_double(1.5e-5), "1.5E-5");
         assert_eq!(java_double(123456.5), "123456.5");
+        assert_eq!(java_double(f64::from_bits(1)), "4.9E-324");
+        assert_eq!(java_double(1e23), "1.0E23");
+        assert_eq!(java_float(f32::from_bits(1)), "1.4E-45");
         assert_eq!(java_float(1.5), "1.5");
         assert_eq!(Constant::Long(3).render(), "3L");
         assert_eq!(Constant::Char(u16::from(b'\n')).render(), "'\\n'");
@@ -767,6 +1015,107 @@ mod tests {
         );
         assert_eq!(parse_integer("2147483648", false), Some(1 << 31));
         assert_eq!(parse_integer("017", false), Some(15));
+        assert_eq!(parse_floating("0x1p3", false), Some(8.0));
+    }
+
+    #[test]
+    fn translates_unicode_escapes_first() {
+        let text = |text: &str| {
+            let units = translate_unicode(text)?;
+            Some(String::from_utf16_lossy(&unescape(&units)?))
+        };
+        assert_eq!(text(r"\u005cn").as_deref(), Some("\n"));
+        assert_eq!(text(r"\\u0041").as_deref(), Some(r"\u0041"));
+        assert_eq!(text(r"\uuu0041\101").as_deref(), Some("AA"));
+        assert_eq!(text(r"\ud83d\ude00").as_deref(), Some("\u{1f600}"));
+        assert_eq!(translate_unicode(r"\ud800"), Some(vec![0xd800]));
+        assert_eq!(translate_unicode(r"\u12"), None);
+    }
+
+    #[test]
+    fn long_float_binary_promotion_rounds_directly() {
+        // Real javac/JVM verified all 24 expected binary32 values.
+        let cases = [
+            (18014399583223809i64, 1518338049u32),
+            (18014401730707455i64, 1518338049u32),
+            (18014489777537025i64, 1518338091u32),
+            (18014491925020671i64, 1518338091u32),
+            (72057598332895233i64, 1535115265u32),
+            (72057606922829823i64, 1535115265u32),
+            (72057959110148097i64, 1535115307u32),
+            (72057967700082687i64, 1535115307u32),
+            (288230393331580929i64, 1551892481u32),
+            (288230427691319295i64, 1551892481u32),
+            (288231836440592385i64, 1551892523u32),
+            (288231870800330751i64, 1551892523u32),
+            (1152921573326323713i64, 1568669697u32),
+            (1152921710765277183i64, 1568669697u32),
+            (1152927345762369537i64, 1568669739u32),
+            (1152927483201323007i64, 1568669739u32),
+            (4611686293305294849i64, 1585446913u32),
+            (4611686843061108735i64, 1585446913u32),
+            (4611709383049478145i64, 1585446955u32),
+            (4611709932805292031i64, 1585446955u32),
+            (-18014399583223809i64, 3665821697u32),
+            (-18014401730707455i64, 3665821697u32),
+            (-18014489777537025i64, 3665821739u32),
+            (-18014491925020671i64, 3665821739u32),
+        ];
+        let mut failures = Vec::new();
+        for (integer, bits) in cases {
+            let left = Constant::Long(integer);
+            let right = Constant::Float(f32::from_bits(bits));
+            let equal = binary(SyntaxKind::EQ_EQ, left.clone(), right.clone());
+            let reverse_equal = binary(SyntaxKind::EQ_EQ, right.clone(), left.clone());
+            let delta = binary(SyntaxKind::MINUS, left, right);
+            if equal != Some(Constant::Bool(true))
+                || reverse_equal != Some(Constant::Bool(true))
+                || delta != Some(Constant::Float(0.0))
+            {
+                failures.push((integer, bits, equal, reverse_equal, delta));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches: {failures:?}",
+            failures.len()
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Int(16_777_217),
+                Constant::Float(16_777_216.0)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Long(16_777_217),
+                Constant::Double(16_777_216.0)
+            ),
+            Some(Constant::Bool(false))
+        );
+        assert_eq!(
+            binary(SyntaxKind::STAR, Constant::Float(1.5), Constant::Float(2.5)),
+            Some(Constant::Float(3.75))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::NEQ,
+                Constant::Float(f32::NAN),
+                Constant::Float(f32::NAN)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::SLASH,
+                Constant::Float(1.0),
+                Constant::Float(0.0)
+            ),
+            Some(Constant::Float(f32::INFINITY))
+        );
     }
 
     fn literal_int(text: &str) -> Option<Constant> {

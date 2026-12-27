@@ -183,7 +183,7 @@ fn find<'a>(list: &'a [(String, ast::Annotation)], names: &[&str]) -> Option<&'a
 }
 
 /// 文件里的注解类型：名字和它身上注解的简单名。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_annotation_types(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec<SmolStr>)>> {
     let text: &str = file.text(db);
     if !text.contains("@interface") {
@@ -228,7 +228,7 @@ pub(crate) fn composed_annotations(db: &dyn Db, seeds: &[&str]) -> Vec<SmolStr> 
 }
 
 /// 让类成为 Bean 的注解：[`STEREOTYPES`]，加上工作区里（直接或间接）被它们标注的注解。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn stereotypes(db: &dyn Db) -> Arc<Vec<SmolStr>> {
     Arc::new(composed_annotations(db, STEREOTYPES))
 }
@@ -315,7 +315,7 @@ fn class_bean(
 }
 
 /// 文件里的 Bean 定义（`module` / `test` 还没有填）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
     let text: &str = file.text(db);
     let stereotypes = stereotypes(db);
@@ -397,7 +397,7 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
 }
 
 /// 工作区里的全部 Bean 定义。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_beans(db: &dyn Db) -> Arc<Vec<Bean>> {
     let files = workspace(db).files(db);
     let mut res = Vec::new();
@@ -419,7 +419,7 @@ fn workspace_beans(db: &dyn Db) -> Arc<Vec<Bean>> {
 
 /// 作为 Bean 实例化的类：带 stereotype 的类，以及 `@Bean` 方法声明的返回类型正好是的类。
 /// `@Bean` 方法返回接口时不知道实际的实现类，实现类不算。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn bean_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
     let mut classes: Vec<ClassId> = workspace_beans(db)
         .iter()
@@ -644,7 +644,7 @@ impl PointCollector<'_> {
 }
 
 /// 文件里的注入点（`module` / `test` 还没有填）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_injection_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<InjectionPoint>> {
     let text: &str = file.text(db);
     let stereotypes = stereotypes(db);
@@ -670,7 +670,7 @@ fn file_injection_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<InjectionPoin
 }
 
 /// 工作区里的全部注入点。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_injection_points(db: &dyn Db) -> Arc<Vec<InjectionPoint>> {
     let files = workspace(db).files(db);
     let mut res = Vec::new();
@@ -691,7 +691,7 @@ fn workspace_injection_points(db: &dyn Db) -> Arc<Vec<InjectionPoint>> {
 }
 
 /// 每个模块（按编号）能看到的模块：自己和（间接）依赖的模块。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn module_visibility(db: &dyn Db) -> Arc<Vec<Vec<ModuleId>>> {
     let project = workspace(db).project(db);
     let mut res = Vec::new();

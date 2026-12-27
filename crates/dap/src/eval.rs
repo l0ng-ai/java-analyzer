@@ -78,7 +78,7 @@ pub fn literal(token: &SyntaxToken) -> Result<Lit, String> {
                 .strip_prefix('\'')
                 .and_then(|t| t.strip_suffix('\''))
                 .ok_or_else(bad)?;
-            let units: Vec<u16> = unescape(inner).ok_or_else(bad)?.encode_utf16().collect();
+            let units = unescape_units(inner).ok_or_else(bad)?;
             match units.as_slice() {
                 [unit] => Lit::Value(Value::Char(*unit)),
                 _ => return Err(bad()),
@@ -91,7 +91,11 @@ pub fn literal(token: &SyntaxToken) -> Result<Lit, String> {
                 .ok_or_else(bad)?;
             Lit::Str(unescape(inner).ok_or_else(bad)?)
         }
-        SyntaxKind::TEXT_BLOCK => Lit::Str(text_block(text).ok_or_else(bad)?),
+        SyntaxKind::TEXT_BLOCK => Lit::Str(
+            syntax::strip_text_block(text)
+                .and_then(|text| unescape(&text))
+                .ok_or_else(bad)?,
+        ),
         _ => return Err(bad()),
     })
 }
@@ -124,26 +128,38 @@ fn parse_floating(text: &str, float: bool) -> Option<f64> {
     match text.strip_prefix("0x").or(text.strip_prefix("0X")) {
         Some(hex) if float => syntax::parse_hex_floating(hex, 24, -126, 127),
         Some(hex) => syntax::parse_hex_floating(hex, 53, -1022, 1023),
+        // Round directly to the literal's precision; parsing via f64 can
+        // move a decimal across the midpoint of two adjacent f32 values.
+        None if float => text.parse::<f32>().ok().map(f64::from),
         None => text.parse().ok(),
     }
 }
 
 /// 字符 / 字符串字面量里的转义。
-fn unescape(s: &str) -> Option<String> {
-    let mut out = String::new();
+pub(crate) fn unescape(s: &str) -> Option<String> {
+    if !s.contains('\\') {
+        return Some(s.to_owned());
+    }
+    String::from_utf16(&unescape_units(s)?).ok()
+}
+
+// Decode Java escapes as UTF-16 code units, not Unicode scalar values.
+// A Java char may be an isolated surrogate; a String can contain a pair.
+fn unescape_units(s: &str) -> Option<Vec<u16>> {
+    let mut out = Vec::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
             continue;
         }
         match chars.next()? {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            'b' => out.push('\u{8}'),
-            'f' => out.push('\u{c}'),
-            's' => out.push(' '),
+            'n' => out.push(b'\n' as u16),
+            't' => out.push(b'\t' as u16),
+            'r' => out.push(b'\r' as u16),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            's' => out.push(b' ' as u16),
             '\n' => {}
             c @ '0'..='7' => {
                 // 八进制转义：最多三位，值不超过 0o377
@@ -157,39 +173,22 @@ fn unescape(s: &str) -> Option<String> {
                         _ => break,
                     }
                 }
-                out.push(char::from_u32(value)?);
+                out.push(value as u16);
             }
             'u' => {
                 while chars.peek() == Some(&'u') {
                     chars.next();
                 }
-                let hex: String = (0..4).filter_map(|_| chars.next()).collect();
-                let unit = u16::from_str_radix(&hex, 16).ok()?;
-                out.push(char::from_u32(u32::from(unit))?);
+                let mut unit = 0u16;
+                for _ in 0..4 {
+                    unit = (unit << 4) | chars.next()?.to_digit(16)? as u16;
+                }
+                out.push(unit);
             }
-            other => out.push(other),
+            other => out.extend_from_slice(other.encode_utf16(&mut [0; 2])),
         }
     }
     Some(out)
-}
-
-/// 文本块：去掉开头的 `"""` 和换行、结尾的 `"""`，按最小缩进去掉每行的公共前导空白。
-fn text_block(text: &str) -> Option<String> {
-    let body = text.strip_prefix("\"\"\"")?.strip_suffix("\"\"\"")?;
-    let body = body.split_once('\n')?.1;
-    let lines: Vec<&str> = body.split('\n').collect();
-    let indent = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, line)| !line.trim().is_empty() || *i == lines.len() - 1)
-        .map(|(_, line)| line.len() - line.trim_start().len())
-        .min()
-        .unwrap_or(0);
-    let stripped: Vec<&str> = lines
-        .iter()
-        .map(|line| line.get(indent..).unwrap_or("").trim_end())
-        .collect();
-    unescape(&stripped.join("\n"))
 }
 
 // ---------------------------------------------------------------
@@ -387,27 +386,38 @@ pub fn binary(op: SyntaxKind, lhs: Value, rhs: Value) -> Result<Value, String> {
                 _ => return Err(bad()),
             })
         }
-        Numeric::Float | Numeric::Double => {
-            let (a, b) = (as_f64(&lhs).unwrap_or(0.0), as_f64(&rhs).unwrap_or(0.0));
-            let float = kind == Numeric::Float;
-            let (a, b) = if float {
-                (f64::from(a as f32), f64::from(b as f32))
-            } else {
-                (a, b)
+        Numeric::Float => {
+            // Java promotes integral operands directly to float before the
+            // operation. Passing a long through double can round twice at a
+            // float midpoint and change arithmetic and comparisons.
+            let to_float = |value: &Value| match value {
+                Value::Float(value) => *value,
+                _ => as_i64(value).unwrap_or(0) as f32,
             };
-            let wrap = |v: f64| {
-                if float {
-                    Value::Float(v as f32)
-                } else {
-                    Value::Double(v)
-                }
-            };
+            let (a, b) = (to_float(&lhs), to_float(&rhs));
             Ok(match op {
-                PLUS => wrap(a + b),
-                MINUS => wrap(a - b),
-                STAR => wrap(a * b),
-                SLASH => wrap(a / b),
-                PERCENT => wrap(a % b),
+                PLUS => Value::Float(a + b),
+                MINUS => Value::Float(a - b),
+                STAR => Value::Float(a * b),
+                SLASH => Value::Float(a / b),
+                PERCENT => Value::Float(a % b),
+                LT => Value::Boolean(a < b),
+                GT => Value::Boolean(a > b),
+                LT_EQ => Value::Boolean(a <= b),
+                GT_EQ => Value::Boolean(a >= b),
+                EQ_EQ => Value::Boolean(a == b),
+                NEQ => Value::Boolean(a != b),
+                _ => return Err(bad()),
+            })
+        }
+        Numeric::Double => {
+            let (a, b) = (as_f64(&lhs).unwrap_or(0.0), as_f64(&rhs).unwrap_or(0.0));
+            Ok(match op {
+                PLUS => Value::Double(a + b),
+                MINUS => Value::Double(a - b),
+                STAR => Value::Double(a * b),
+                SLASH => Value::Double(a / b),
+                PERCENT => Value::Double(a % b),
                 LT => Value::Boolean(a < b),
                 GT => Value::Boolean(a > b),
                 LT_EQ => Value::Boolean(a <= b),
@@ -530,15 +540,24 @@ pub fn primitive_to_string(value: &Value) -> String {
         Value::Char(v) => char::decode_utf16([v])
             .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect(),
-        Value::Float(v) => java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}")),
-        Value::Double(v) => java_floating(v, format!("{v:?}"), format!("{v:e}")),
+        Value::Float(v) => java_floating(f64::from(v), format!("{v:?}"), format!("{v:e}"), || {
+            format!("{v:.1e}")
+        }),
+        Value::Double(v) => {
+            java_floating(v, format!("{v:?}"), format!("{v:e}"), || format!("{v:.1e}"))
+        }
         Value::Void => "void".to_owned(),
         ref other => as_i64(other).map(|v| v.to_string()).unwrap_or_default(),
     }
 }
 
 /// `Double.toString` 的格式：`1.0`、`0.001`、`1.0E7`、`1.0E-4`、`NaN`、`Infinity`。
-fn java_floating(v: f64, plain: String, sci: String) -> String {
+fn java_floating(
+    v: f64,
+    plain: String,
+    sci: String,
+    two_digit_sci: impl FnOnce() -> String,
+) -> String {
     if v.is_nan() {
         return "NaN".to_owned();
     }
@@ -549,6 +568,14 @@ fn java_floating(v: f64, plain: String, sci: String) -> String {
     if (abs == 0.0 || (1e-3..1e7).contains(&abs)) && !plain.contains('e') {
         return plain;
     }
+    // Java scientific notation requires at least two significant digits.
+    // Re-round the one-digit shortest representation at two digits, rather
+    // than adding a trailing zero to a potentially incorrect decimal.
+    let sci = if sci.split_once('e').is_some_and(|(m, _)| !m.contains('.')) {
+        two_digit_sci()
+    } else {
+        sci
+    };
     let Some((mantissa, exp)) = sci.split_once('e') else {
         return sci;
     };
@@ -698,6 +725,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn java_utf16_literal_units_and_surrogate_pairs() {
+        assert_eq!(lit(r"'\uD800'"), Lit::Value(Value::Char(0xd800)));
+        assert_eq!(lit(r"'\uDC00'"), Lit::Value(Value::Char(0xdc00)));
+        assert_eq!(lit(r"'\uuuuD800'"), Lit::Value(Value::Char(0xd800)));
+        assert_eq!(lit(r#""\uD83D\uDE00""#), Lit::Str("😀".to_owned()));
+        assert_eq!(lit(r#""a\uD83D\uDE00b""#), Lit::Str("a😀b".to_owned()));
+        assert_eq!(lit(r#""\141\n\u0041""#), Lit::Str("a\nA".to_owned()));
+    }
+
     fn double_bits(text: &str) -> u64 {
         match lit(text) {
             Lit::Value(Value::Double(d)) => d.to_bits(),
@@ -710,6 +747,49 @@ mod tests {
             Lit::Value(Value::Float(f)) => f.to_bits(),
             other => panic!("{text}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn decimal_float_literals_round_directly_to_binary32() {
+        // Expected bit patterns were checked with OpenJDK 21 javac.
+        let cases = [
+            ("0.0000000000000000000000000000007888609522407858383032497650065453138415190207967948966059580347397565718296432058257444171768827119559271132676059323785011656582355499267578125f", 226492417u32),
+            ("0.0000000000000000000000000000007888610462803339040862086405568731010642023004077401964686032679886414327171183069306032390731172880440728867323940676214988343417644500732421875f", 226492417u32),
+            ("0.0000000000000000000000000000007888649019018046011892765399613103805869964915130656508200303041454896673116349737090451984268827119559271132676059323785011656582355499267578125f", 226492459u32),
+            ("0.0000000000000000000000000000007888649959413526669722354155116381678096797711240109506826755373943745281991100748139040203231172880440728867323940676214988343417644500732421875f", 226492459u32),
+            ("0.00000095367437324966886080804011323890847862777317531408904915934954260592348873615264892578125f", 897581057u32),
+            ("0.00000095367448693650658242401936552085714637222682468591095084065045739407651126384735107421875f", 897581057u32),
+            ("0.00000095367914809685316868128916719398660362777317531408904915934954260592348873615264892578125f", 897581099u32),
+            ("0.00000095367926178369089029726841947593527137222682468591095084065045739407651126384735107421875f", 897581099u32),
+            ("1.000000059604644775390651469779601696885595885078146238811314105987548828125f", 1065353217u32),
+            ("1.000000178813934326171848530220398303114404114921853761188685894012451171875f", 1065353217u32),
+            ("1.000005066394805908203151469779601696885595885078146238811314105987548828125f", 1065353259u32),
+            ("1.000005185604095458984348530220398303114404114921853761188685894012451171875f", 1065353259u32),
+            ("1048576.0625000000000000277555756156289135105907917022705078125f", 1233125377u32),
+            ("1048576.1874999999999999722444243843710864894092082977294921875f", 1233125377u32),
+            ("1048581.3125000000000000277555756156289135105907917022705078125f", 1233125419u32),
+            ("1048581.4374999999999999722444243843710864894092082977294921875f", 1233125419u32),
+            ("1267650675786093127411060178944.0f", 1904214017u32),
+            ("1267650826901820579239639908352.0f", 1904214017u32),
+            ("1267657022646646104214227386368.0f", 1904214059u32),
+            ("1267657173762373556042807115776.0f", 1904214059u32),
+            ("1.0f", 1065353216u32),
+            ("16777217f", 1266679808u32),
+            ("0.0f", 0u32),
+            ("3.4028234663852886e38f", 2139095039u32),
+        ];
+        let failures: Vec<_> = cases
+            .into_iter()
+            .filter_map(|(text, expected)| {
+                let actual = float_bits(text);
+                (actual != expected).then_some((text, actual, expected))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} mismatches: {failures:?}",
+            failures.len()
+        );
     }
 
     /// 整个文本不是一个能求值的字面量。
@@ -772,6 +852,99 @@ mod tests {
     }
 
     #[test]
+    fn long_to_float_binary_promotion_rounds_directly() {
+        use SyntaxKind::*;
+        // At 2^54, the adjacent float values are 2^31 apart. One either
+        // side of their midpoint must round differently, even though both
+        // longs round to the same intermediate double. Expected IEEE bits
+        // were obtained from actual javac / Java 21.
+        let hi = Value::Long(18_014_399_583_223_809);
+        let lo = Value::Long(18_014_399_583_223_807);
+        let neg_hi = Value::Long(-18_014_399_583_223_809);
+        let neg_lo = Value::Long(-18_014_399_583_223_807);
+        for (value, bits) in [
+            (hi, 0x5a80_0001),
+            (lo, 0x5a80_0000),
+            (neg_hi, 0xda80_0001),
+            (neg_lo, 0xda80_0000),
+        ] {
+            let Value::Float(result) = binary(PLUS, value, Value::Float(0.0)).unwrap() else {
+                panic!("expected float");
+            };
+            assert_eq!(result.to_bits(), bits);
+        }
+        let upper = Value::Float(f32::from_bits(0x5a80_0001));
+        let lower = Value::Float(f32::from_bits(0x5a80_0000));
+        assert_eq!(binary(EQ_EQ, hi, upper).unwrap(), Value::Boolean(true));
+        assert_eq!(binary(LT, hi, upper).unwrap(), Value::Boolean(false));
+        assert_eq!(binary(GT, hi, lower).unwrap(), Value::Boolean(true));
+        assert_eq!(binary(MINUS, hi, upper).unwrap(), Value::Float(0.0));
+        // Double promotion still uses double precision.
+        assert_eq!(
+            binary(PLUS, hi, Value::Double(0.0)).unwrap(),
+            Value::Double(18_014_399_583_223_808.0)
+        );
+    }
+
+    #[test]
+    fn long_float_promotion_matches_java_midpoint_matrix() {
+        use SyntaxKind::*;
+        // Formula checked against 280 real JVM cases: the two adjacent
+        // floats for each tested exponent and low significand bit. Values
+        // immediately around their midpoint round toward the nearest value,
+        // with ties to even. Both signs expose asymmetric double rounding.
+        let mut cases = Vec::new();
+        for exponent in 53..=62 {
+            let base = 1i64 << exponent;
+            let ulp = 1i64 << (exponent - 23);
+            for bin in 0..2 {
+                let midpoint = base + i64::from(bin) * ulp + ulp / 2;
+                for offset in -3..=3 {
+                    let upper = offset > 0 || (offset == 0 && bin == 1);
+                    let bits = ((exponent + 127) as u32) << 23;
+                    let expected = bits + bin as u32 + u32::from(upper);
+                    cases.push((midpoint + offset, expected));
+                    cases.push((-(midpoint + offset), expected | 0x8000_0000));
+                }
+            }
+        }
+        // Ordinary and boundary controls also checked by javac / Java 21.
+        cases.extend([
+            (0, 0x0000_0000),
+            (1, 0x3f80_0000),
+            (-1, 0xbf80_0000),
+            (16_777_215, 0x4b7f_ffff),
+            (16_777_216, 0x4b80_0000),
+            (16_777_217, 0x4b80_0000),
+            (i64::MIN, 0xdf00_0000),
+            (i64::MAX, 0x5f00_0000),
+        ]);
+        let mut bit_misses = 0;
+        let mut comparison_misses = 0;
+        let mut subtraction_misses = 0;
+        for (n, bits) in cases {
+            let value = Value::Long(n);
+            let expected = Value::Float(f32::from_bits(bits));
+            let Value::Float(actual) = binary(PLUS, value, Value::Float(0.0)).unwrap() else {
+                panic!("expected float");
+            };
+            bit_misses += usize::from(actual.to_bits() != bits);
+            comparison_misses +=
+                usize::from(binary(EQ_EQ, value, expected).unwrap() != Value::Boolean(true));
+            comparison_misses +=
+                usize::from(binary(GT, value, expected).unwrap() != Value::Boolean(false));
+            let Value::Float(diff) = binary(MINUS, value, expected).unwrap() else {
+                panic!("expected float");
+            };
+            subtraction_misses += usize::from(diff.to_bits() != 0);
+        }
+        assert_eq!(
+            (bit_misses, comparison_misses, subtraction_misses),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
     fn arithmetic() {
         use SyntaxKind::*;
         assert_eq!(
@@ -819,6 +992,42 @@ mod tests {
         assert_eq!(
             unary(BANG, Value::Boolean(false)).unwrap(),
             Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn scientific_float_strings_use_java_two_significant_digits() {
+        let floats = [
+            "1.4E-45", "2.8E-45", "4.2E-45", "5.6E-45", "7.0E-45", "8.4E-45", "9.8E-45", "1.1E-44",
+            "1.3E-44", "1.4E-44", "1.5E-44", "1.7E-44", "1.8E-44", "2.0E-44", "2.1E-44", "2.2E-44",
+            "2.4E-44", "2.5E-44", "2.7E-44", "2.8E-44",
+        ];
+        let doubles = [
+            "4.9E-324", "9.9E-324", "1.5E-323", "2.0E-323", "2.5E-323", "3.0E-323", "3.5E-323",
+            "4.0E-323", "4.4E-323", "4.9E-323", "5.4E-323", "5.9E-323", "6.4E-323", "6.9E-323",
+            "7.4E-323", "7.9E-323", "8.4E-323", "8.9E-323", "9.4E-323", "9.9E-323",
+        ];
+        let mut wrong = Vec::new();
+        for (idx, expected) in floats.into_iter().enumerate() {
+            let bits = idx as u32 + 1;
+            let actual = primitive_to_string(&Value::Float(f32::from_bits(bits)));
+            if actual != expected {
+                wrong.push(("float", bits as u64, actual, expected));
+            }
+        }
+        for (idx, expected) in doubles.into_iter().enumerate() {
+            let bits = idx as u64 + 1;
+            let actual = primitive_to_string(&Value::Double(f64::from_bits(bits)));
+            if actual != expected {
+                wrong.push(("double", bits, actual, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{} mismatches: {wrong:?}", wrong.len());
+        assert_eq!(primitive_to_string(&Value::Float(1e7)), "1.0E7");
+        assert_eq!(primitive_to_string(&Value::Double(-0.0)), "-0.0");
+        assert_eq!(
+            primitive_to_string(&Value::Float(-f32::from_bits(1))),
+            "-1.4E-45"
         );
     }
 

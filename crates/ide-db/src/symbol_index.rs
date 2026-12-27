@@ -31,7 +31,7 @@ impl<T> NameIndex<T> {
     pub fn build(items: Vec<(SmolStr, T)>) -> NameIndex<T> {
         let mut keyed: Vec<(String, SmolStr, T)> = items
             .into_iter()
-            .map(|(name, item)| (name.to_lowercase(), name, item))
+            .map(|(name, item)| (fold_symbol_name(&name), name, item))
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -74,7 +74,7 @@ impl<T> NameIndex<T> {
 
     /// 名字恰好是 `name`（区分大小写）的全部条目，按索引里的顺序。不像 [`Self::search`] 那样截断。
     pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a SmolStr, &'a T)> + 'a {
-        let lower = name.to_lowercase();
+        let lower = fold_symbol_name(name);
         let (mut lo, mut hi) = (0, self.entries.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -108,7 +108,7 @@ impl<T> NameIndex<T> {
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let lower = query.to_lowercase().into_bytes();
+        let lower = fold_symbol_name(query).into_bytes();
         let required = byte_mask(&lower);
         // 同分同名时按原下标（先组号再组内位置）维持稳定顺序。
         let rank = |a: &(i32, &SmolStr, usize, &T), b: &(i32, &SmolStr, usize, &T)| {
@@ -147,6 +147,18 @@ impl<T> NameIndex<T> {
         res.into_iter()
             .map(|(score, name, _, item)| (score, name, item))
             .collect()
+    }
+}
+
+// The prefilter must use the same context-independent character mapping
+// as fuzzy_score. String::to_lowercase maps a word-final capital Σ to ς,
+// even though char::to_lowercase maps Σ to σ. Mixing them can discard
+// candidates before the true scorer is called.
+fn fold_symbol_name(name: &str) -> String {
+    if name.is_ascii() {
+        name.to_ascii_lowercase()
+    } else {
+        name.chars().flat_map(char::to_lowercase).collect()
     }
 }
 
@@ -293,7 +305,7 @@ type FileSymbols = Arc<Vec<(SmolStr, SymbolEntry)>>;
 /// 按文件缓存：编辑一个文件时只重算这个文件的条目；改动没有影响名字（方法体、形参类型）时
 /// 结果不变，salsa 不会让下面的全局索引失效，补全时也就不用重建整个索引。只依赖这个文件：
 /// 类按二进制名取主副本，重复声明的类在检索时改正（见 [`class_fixups`]）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_symbols(db: &dyn Db, file: SourceFile) -> FileSymbols {
     let platform = hir::Platform::of_file(db, file);
     let tree = item_tree(db, file);
@@ -386,7 +398,7 @@ fn static_member_names(data: &hir::ClassData) -> Vec<(SmolStr, bool)> {
 }
 
 /// 一个工作区文件里可以静态导入的成员，见 [`static_member_names`]。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_static_members(db: &dyn Db, file: SourceFile) -> FileSymbols {
     let platform = hir::Platform::of_file(db, file);
     let tree = item_tree(db, file);
@@ -426,7 +438,7 @@ fn file_static_members(db: &dyn Db, file: SourceFile) -> FileSymbols {
 
 /// 平台 `platform` 的工作区源码文件，按文件号排序（索引里同名条目的先后因此是确定的）。
 /// 只有文件的增删会改变它。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_source_files(
     db: &dyn Db,
     ws: base_db::Workspace,
@@ -539,7 +551,7 @@ type ClassFixups = FxHashMap<(SourceFile, ClassId), ClassId>;
 
 /// 条目按文件建立，不读全局的类索引（读了就要在任何文件编辑之后逐个核对）；重复声明的类在
 /// 检索时按这张表改正。通常是空的。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn class_fixups(db: &dyn Db) -> Arc<ClassFixups> {
     let mut res = ClassFixups::default();
     for platform in hir::Platform::all(db) {
@@ -583,7 +595,7 @@ fn build_chunk(
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn symbol_chunk(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -594,7 +606,7 @@ fn symbol_chunk(
 }
 
 // 只有类的增删、改名、过时标记的变化会改变它：改方法签名、加方法都不会让它重建
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn type_chunk(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -607,7 +619,7 @@ fn type_chunk(
 }
 
 // 只依赖各文件的静态成员名：方法体、非静态成员的改动不会让它重建
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn static_member_chunk(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -764,7 +776,7 @@ impl std::fmt::Debug for LibraryStaticMembers {
 
 /// 一个文件 import 的类的路径（`import a.B`、`import static a.B.x` 的 `a.B`、`import static a.B.*` 的
 /// `a.B`），去重排序。按文件缓存：别的签名变了而 import 没变时结果不变，下游不用重新解析路径。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_imported_class_paths(db: &dyn Db, file: SourceFile) -> Arc<Vec<Vec<SmolStr>>> {
     let mut paths: Vec<Vec<SmolStr>> = item_tree(db, file)
         .imports
@@ -786,7 +798,7 @@ fn file_imported_class_paths(db: &dyn Db, file: SourceFile) -> Arc<Vec<Vec<SmolS
 /// 平台 `platform` 上要收录静态成员的库类：工作区文件 import 过的类（含 `import static` 的所属类）加上常用类，
 /// 不含工作区自己的类。每条不同的路径只解析一次。结果是排好序的类集合：改的不是 import 时它不变，
 /// 下游的索引也就不会重建。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn static_member_library_classes(
     db: &dyn Db,
     ws: base_db::Workspace,
@@ -822,7 +834,7 @@ fn static_member_library_classes(
 }
 
 /// 一个库类的可静态导入成员名。按类缓存：多一条 import 只多读一个类。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn library_class_static_names(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -840,7 +852,7 @@ fn library_class_static_names(
     Arc::new(names)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn library_static_members(
     db: &dyn Db,
     ws: base_db::Workspace,
@@ -1050,6 +1062,89 @@ mod tests {
             .collect();
         assert_eq!(hits, vec![1, 3]);
         assert!(index.search("", 10).is_empty());
+    }
+
+    #[test]
+    fn unicode_symbol_prefilter_agrees_with_characterwise_scoring() {
+        // String::to_lowercase applies contextual final-sigma mapping,
+        // whereas fuzzy_score compares individual characters.
+        let names = [
+            "ΑΣ",
+            "ΑΣX",
+            "ΧΣName",
+            "ΟΣ",
+            "ος",
+            "οσ",
+            "getΑΣ",
+            "getΑΣValue",
+            "ASCIIName",
+            "Σ",
+            "σ",
+            "ς",
+            "AΣ",
+            "AΣB",
+            "İ",
+            "i",
+            "Key",
+            "Key",
+            "École",
+            "école",
+            "水Σ",
+            "Σ水",
+        ];
+        let items: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| (SmolStr::new(*name), id))
+            .collect();
+        let index = NameIndex::build(items);
+        for query in [
+            "σ",
+            "ς",
+            "Σ",
+            "ΑΣ",
+            "ασ",
+            "ας",
+            "ΟΣ",
+            "οσ",
+            "ος",
+            "getΑΣ",
+            "aσ",
+            "ASCIIName",
+            "i",
+            "İ",
+            "k",
+            "K",
+            "é",
+            "É",
+            "水σ",
+            "Σ水",
+            "XΣ",
+            "ΣX",
+        ] {
+            let mut expected: Vec<_> = names
+                .iter()
+                .enumerate()
+                .filter_map(|(id, name)| fuzzy_score(query, name).map(|score| (score, *name, id)))
+                .collect();
+            expected.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let got: Vec<_> = index
+                .search(query, names.len())
+                .into_iter()
+                .map(|(score, name, id)| (score, name.as_str(), *id))
+                .collect();
+            assert_eq!(got, expected, "query {query:?}");
+        }
+        for (id, name) in names.iter().enumerate() {
+            assert_eq!(
+                index.exact(name).map(|(_, id)| *id).collect::<Vec<_>>(),
+                [id]
+            );
+        }
     }
 
     #[test]

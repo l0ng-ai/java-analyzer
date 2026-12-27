@@ -6,6 +6,8 @@
 
 use std::{
     ffi::OsString,
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Output, Stdio},
     sync::RwLock,
@@ -13,7 +15,10 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::xml::{self, XmlNode};
+use crate::{
+    maven_output::{launcher_error, reported_error, LINE_LIMIT},
+    xml::{self, XmlNode},
+};
 
 /// 显式指定的 Maven 设置：编辑器配置里的 `maven.home` / `maven.settings` 等，
 /// 或者 `java-analyzer.toml` 的 `[maven]` 节。
@@ -558,6 +563,66 @@ pub(crate) fn run_maven_for_output(command: &mut Command, reason: &str) -> Strin
     })
 }
 
+/// 和 [`run_maven`] 一样，返回失败的原因。
+pub(crate) fn run_maven_for_reason(command: &mut Command, reason: &str) -> Option<String> {
+    with_reason(command, |command| run_maven_now(command, reason))
+}
+
+/// 输出写进文件而不是管道：Maven 留下的后台进程占着管道时会一直等下去。建不了文件时照
+/// [`maven_command`] 设的丢弃，没有原因。
+fn with_reason(
+    command: &mut Command,
+    run: impl FnOnce(&mut Command) -> Option<Output>,
+) -> Option<String> {
+    let mut files = output_file().zip(output_file());
+    match files
+        .as_ref()
+        .map(|(out, err)| (out.try_clone(), err.try_clone()))
+    {
+        Some((Ok(out), Ok(err))) => {
+            command.stdout(out).stderr(err);
+        }
+        _ => files = None,
+    }
+    let Some(output) = run(command) else {
+        let program = command.get_program().to_string_lossy();
+        return Some(base_db::tr!("无法运行 {program}", "Cannot run {program}"));
+    };
+    let (mut out, mut err) = files?;
+    // 只有测试里的替身在这里才有输出
+    let _ = out.write_all(&output.stdout);
+    // Maven 的错误都在标准输出；标准错误里是启动脚本和 JVM 的，可能带着整条命令，不引用原文
+    reported_error(lines(&mut out)).or_else(|| launcher_error(lines(&mut err)).map(str::to_owned))
+}
+
+fn output_file() -> Option<File> {
+    let path = crate::maven::temporary_dir("mvn");
+    let mut options = File::options();
+    options.read(true).write(true).create_new(true);
+    // 输出里可能有密码
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&path).ok()?;
+    // 打开之后就删掉，中途退出也不会留下
+    let _ = std::fs::remove_file(&path);
+    Some(file)
+}
+
+/// 从头开始的各行，每行只留开头的 [`LINE_LIMIT`] 字节。
+fn lines(file: &mut File) -> impl Iterator<Item = String> + '_ {
+    let _ = file.rewind();
+    let mut reader = BufReader::new(file);
+    std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        let mut start = reader.by_ref().take(LINE_LIMIT as u64);
+        let read = start.read_until(b'\n', &mut line).ok()?;
+        if read == LINE_LIMIT && !line.ends_with(b"\n") {
+            reader.skip_until(b'\n').ok()?;
+        }
+        (read > 0).then(|| String::from_utf8_lossy(&line).into_owned())
+    })
+}
+
 #[cfg(test)]
 fn run_maven_now(command: &mut Command, _reason: &str) -> Option<Output> {
     MAVEN_RUNS.with(|runs| runs.set(runs.get() + 1));
@@ -722,6 +787,78 @@ fn installation_of(exe: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_run_says_why_without_quoting_the_launcher() {
+        let why = |unix: &str, windows: &str| {
+            let (shell, option, script) = if cfg!(windows) {
+                ("cmd", "/C", windows)
+            } else {
+                ("sh", "-c", unix)
+            };
+            with_reason(Command::new(shell).args([option, script]), |command| {
+                command.output().ok()
+            })
+        };
+        let error = why(
+            "echo '[ERROR] s3cr3t' >&2; echo '[ERROR] no such parent'; exit 1",
+            "echo [ERROR] s3cr3t>&2& echo [ERROR] no such parent& exit 1",
+        );
+        assert_eq!(
+            error.as_deref(),
+            Some("Maven 报告的第一个错误：no such parent")
+        );
+        let no_java = why(
+            "echo 'The JAVA_HOME environment variable is not defined correctly, s3cr3t' >&2; exit 1",
+            "echo The JAVA_HOME environment variable is not defined correctly, s3cr3t>&2& exit 1",
+        );
+        let expected = "JAVA_HOME environment variable is not defined correctly";
+        assert_eq!(no_java.as_deref(), Some(expected));
+        let options = why(
+            "echo 'Picked up JAVA_TOOL_OPTIONS: -Dp=s3cr3t' >&2; echo '[DEBUG] s3cr3t'; exit 1",
+            "echo Picked up JAVA_TOOL_OPTIONS: -Dp=s3cr3t>&2& echo [DEBUG] s3cr3t& exit 1",
+        );
+        assert_eq!(options, None);
+        if cfg!(unix) {
+            let start = std::time::Instant::now();
+            let late = "yes 'a line' | head -n 900000; head -c 16000000 /dev/zero; echo; \
+                        echo '[ERROR] late'; sleep 60 & exit 1";
+            assert_eq!(
+                why(late, "").as_deref(),
+                Some("Maven 报告的第一个错误：late")
+            );
+            assert!(
+                start.elapsed().as_secs() < 50,
+                "waited for a background process"
+            );
+        }
+        let mut absent = Command::new("/nonexistent/mvn");
+        let absent = with_reason(&mut absent, |command| command.output().ok());
+        assert_eq!(absent.as_deref(), Some("无法运行 /nonexistent/mvn"));
+
+        // The files are gone; other tests may have one open for a moment
+        let prefix = format!("java-analyzer-mvn-{}-", std::process::id());
+        let left = || {
+            let mut entries = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten();
+            entries.any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        };
+        assert!((0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            !left()
+        }));
+    }
+
+    /// Scripts and profiles may depend on them.
+    #[test]
+    fn maven_sees_the_whole_environment() {
+        let setup = ResolvedSetup {
+            repo: PathBuf::new(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let command = maven_command(Path::new("/"), &setup);
+        assert!(command.get_envs().all(|(_, value)| value.is_some()));
+    }
 
     #[test]
     fn reads_local_repository_element() {
