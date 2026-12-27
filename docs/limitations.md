@@ -121,6 +121,14 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Spring configuration files, `lombok.config` and `.editorconfig` are read as UTF-8 (invalid bytes
   become U+FFFD). The server never writes workspace files itself, so edits to closed files are
   saved by the editor in the encoding it uses for them.
+- **Directories only the Gradle compile task knows about** (`compileJava { source generated }`, as
+  the protobuf plugin 0.8 does) are imported for the `main` and `test` source sets when they are
+  plain paths, or a `SourceDirectorySet` of plain paths, the task compiles every Java file in them
+  and in the source set's own directories, and no source set has, contains or lies inside them. They
+  must exist during the import: import again after the first build generates them. The output of a
+  task (`source generateTask`) and lazy paths are not imported. Nothing extra is imported when the
+  source set also has a lazy or a Groovy directory, or before Gradle 6.3. A directory that two
+  modules compile this way belongs to one of them and is resolved with that module's libraries.
 - **Directories compiled by several modules**: a Gradle module can compile source directories that
   belong to another module (`compileJava { source "../new/src/main/java" }`,
   `srcDir "../new/src/main/java"`). In that module, and in modules that depend on it, uses of

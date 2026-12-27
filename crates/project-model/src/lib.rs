@@ -156,6 +156,8 @@ pub struct LoadedProject {
     unresolved: Vec<UnresolvedDep>,
     /// 导入器报告的模块坐标（Gradle 的 `group` 和 `name`）；Maven 模块的坐标合并时从 pom 读
     coordinates: Vec<(base_db::ModuleId, String, String)>,
+    /// 见 [`gradle::GradleImport::task_roots`]，合并时用掉
+    task_roots: Vec<(base_db::ModuleId, SourceRoot)>,
     /// Maven 模块的目录 → 版本
     versions: FxHashMap<PathBuf, String>,
     /// 没有显式配置 JDK 时工程要求的 JDK 版本（见 [`requested_jdk_version`]）；显式配置了时为 `None`
@@ -681,6 +683,7 @@ fn load_root(
     let pom = root.join("pom.xml");
     let mut unresolved = Vec::new();
     let mut coordinates = Vec::new();
+    let mut task_roots = Vec::new();
     let mut versions = FxHashMap::default();
     let mut toolchain_jdk = None;
     let mut maven_notes = maven::MavenNotes::default();
@@ -724,6 +727,7 @@ fn load_root(
                 messages.extend(import.messages);
                 unresolved = import.unresolved;
                 coordinates = import.coordinates;
+                task_roots = import.task_roots;
                 let graph = ProjectGraph {
                     modules: import.modules,
                     libraries: import.libraries,
@@ -772,6 +776,7 @@ fn load_root(
         build_files,
         unresolved,
         coordinates,
+        task_roots,
         versions,
         requested_jdk,
         platforms: PlatformPlan::default(),
@@ -1431,6 +1436,7 @@ fn load_and_merge(
             build_files: Vec::new(),
             unresolved: Vec::new(),
             coordinates: Vec::new(),
+            task_roots: Vec::new(),
             versions: FxHashMap::default(),
             requested_jdk: None,
             platforms: PlatformPlan::default(),
@@ -1472,11 +1478,28 @@ fn load_and_merge(
                 merged.coordinates.push((module, group, artifact));
             }
         }
+        for (module, root) in project.task_roots {
+            if let Some(module) = renumber(module, &merged.graph) {
+                merged.task_roots.push((module, root));
+            }
+        }
         merged.messages.extend(project.messages);
         merged.maven_notes.merge(project.maven_notes);
         merged.versions.extend(project.versions);
         merged.build_files.extend(project.build_files);
         merged.requested_jdk = merged.requested_jdk.max(project.requested_jdk);
+    }
+    let task_roots = std::mem::take(&mut merged.task_roots);
+    if !task_roots.is_empty() {
+        // 已有的源码根加载的目录不换模块，经链接到达的也一样
+        let loaded = vfs::source_dirs(&merged.graph.all_source_roots());
+        for (module, root) in task_roots {
+            if vfs::source_dirs(std::slice::from_ref(&root.path)).is_disjoint(&loaded) {
+                merged.graph.modules[module.0 as usize]
+                    .source_roots
+                    .push(root);
+            }
+        }
     }
     merged.build_files.sort();
     merged.build_files.dedup();
@@ -3488,6 +3511,85 @@ mod tests {
         assert_eq!(loaded.kind, ProjectKind::Maven);
         assert_eq!(module_deps(&loaded.graph, "app"), ["lib"]);
         assert!(module_deps(&loaded.graph, "lib").is_empty());
+    }
+
+    /// 只有编译任务知道的目录，已有的源码根（也包括另一个工程的）加载了就不换模块，经链接到达的也一样
+    #[cfg(unix)]
+    #[test]
+    fn directories_only_a_gradle_task_compiles_keep_their_owner() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ja-gradle-task-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for path in [
+            "a/src",
+            "a/gen/pkg",
+            "a/outer",
+            "b/src/pkg",
+            "shared/pkg",
+            "linked",
+        ] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.join(name).join("settings.gradle"), "").unwrap();
+        }
+        // 目录自己是链接，目录里有链接，已有的源码根里有链接
+        symlink(dir.join("b/src"), dir.join("a/alias")).unwrap();
+        symlink(dir.join("b"), dir.join("a/outer/b")).unwrap();
+        symlink(dir.join("linked"), dir.join("b/src/linked")).unwrap();
+        let mut caches = Vec::new();
+        for (name, src_dirs, task_dirs) in [
+            (
+                "a",
+                vec!["a/src"],
+                vec![
+                    "a/src",
+                    "a/gen",
+                    "shared",
+                    "shared/pkg",
+                    "a/alias",
+                    "a/outer",
+                    "linked",
+                ],
+            ),
+            ("b", vec!["b/src", "shared"], vec![]),
+        ] {
+            let task_dirs = task_dirs.iter();
+            let task_dirs =
+                task_dirs.map(|path| serde_json::json!({"path": dir.join(path), "filters": []}));
+            let src_dirs: Vec<_> = src_dirs.iter().map(|path| dir.join(path)).collect();
+            let model = serde_json::json!([
+                {"name": name, "dir": dir.join(name), "buildDir": dir.join(name).join("build"),
+                 "sourceSets": [{"name": "main", "srcDirs": src_dirs,
+                                 "compiledDirs": task_dirs.collect::<Vec<_>>()}]}
+            ]);
+            let cache = gradle::cache_file(&dir.join(name)).expect("没有可用的缓存目录");
+            std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            std::fs::write(&cache, model.to_string()).unwrap();
+            caches.push(cache);
+        }
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..LoadOptions::default()
+        };
+        // 编译任务的工程先导入、后导入都一样
+        let roots = |order: [&str; 2]| {
+            let graph = load_projects(&order.map(|name| dir.join(name)), &options).graph;
+            let module = graph.modules.into_iter().find(|module| module.name == "a");
+            let roots = module.unwrap().source_roots.into_iter();
+            roots.map(|root| root.path).collect::<Vec<_>>()
+        };
+        let expected = ["a/src", "a/gen"].map(|path| dir.join(path));
+        assert_eq!(roots(["a", "b"]), expected);
+        assert_eq!(roots(["b", "a"]), expected);
+        for cache in caches {
+            let _ = std::fs::remove_file(cache);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

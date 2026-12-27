@@ -198,11 +198,7 @@ pub fn load_sources(
     roots: &[PathBuf],
     encodings: &SourceEncodings,
 ) -> (Vec<LoadedFile>, LinkedDirs) {
-    let mut walk = Walk::default();
-    let owned = canonical_roots(roots);
-    for root in roots {
-        collect(root, &owned, &mut walk);
-    }
+    let mut walk = walk(roots);
     let mut paths = std::mem::take(&mut walk.files);
     let linked = LinkedDirs::new(walk);
     paths.sort();
@@ -340,6 +336,20 @@ struct Walk {
     /// 遇到的链接，和换了一个路径又遇到的目录
     links: Vec<PathBuf>,
     files: Vec<PathBuf>,
+}
+
+fn walk(roots: &[PathBuf]) -> Walk {
+    let mut walk = Walk::default();
+    let owned = canonical_roots(roots);
+    for root in roots {
+        collect(root, &owned, &mut walk);
+    }
+    walk
+}
+
+/// 加载 `roots` 时走进去的目录（规范路径），包括经链接到达的。
+pub fn source_dirs(roots: &[PathBuf]) -> HashSet<PathBuf> {
+    walk(roots).seen.into_keys().collect()
 }
 
 fn collect(dir: &Path, owned: &[PathBuf], walk: &mut Walk) {
