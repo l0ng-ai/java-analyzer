@@ -7511,6 +7511,46 @@ class W {
         );
     }
 
+    #[test]
+    fn repeated_direct_interfaces_use_resolved_type_identity() {
+        let diags = check(
+            r#"
+package p;
+interface I<T> {}
+interface A extends I<String>, p.I<String> {}
+interface B extends I<String>, I<Integer> {}
+abstract class C implements I<String>, p.I<String> {}
+class Holder { interface N {} }
+interface D extends Holder.N, Holder./*comment*/N {}
+class Left { interface Choice {} }
+class Right { interface Choice {} }
+interface Both extends Left.Choice, Right.Choice {}
+interface First extends I<String> {}
+interface Valid extends I<String>, First {}
+class NotInterface {}
+interface InvalidKind extends NotInterface, p.NotInterface {}
+"#,
+        );
+        let mut invalid: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidSupertype)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        invalid.sort_unstable();
+        assert_eq!(
+            invalid,
+            [
+                "Holder./*comment*/N",
+                "I<Integer>",
+                "NotInterface",
+                "p.I<String>",
+                "p.I<String>",
+                "p.NotInterface"
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// 只收 `IllegalModifiers` 诊断，按 (名字, 消息) 返回，用来核对报的是哪条规则。
     fn check_illegal_messages(text: &str) -> Vec<(String, String)> {
         let fx = fixture(text);
