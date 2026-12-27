@@ -1,15 +1,12 @@
 //! A class cannot inherit different parameterizations of the same generic
 //! interface (including raw versus parameterized inheritance, JLS 8.1.5 / 9.1.3).
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use base_db::{Db, Workspace};
-use hir::{
-    class_header, class_supertypes, find_super_keeping_raw, ClassId, GenericOwner, Platform, Ty,
-    Wildcard,
-};
+use hir::{class_header, class_supertypes, ClassId, GenericOwner, Platform, Subst, Ty, Wildcard};
 use ide_db::overrides::same_ty;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::TextRange;
 
 use crate::{Diagnostic, DiagnosticCode, Severity};
@@ -84,10 +81,10 @@ fn conflicting_interfaces(
             let Some(second_ty) = supers.iter().find(|ty| ty.as_class() == Some(parent)) else {
                 continue;
             };
-            let Some(left) = find_super_keeping_raw(db, platform, first_ty, target) else {
+            let Some(left) = project_interface(db, platform, first_ty, target) else {
                 continue;
             };
-            let Some(right) = find_super_keeping_raw(db, platform, second_ty, target) else {
+            let Some(right) = project_interface(db, platform, second_ty, target) else {
                 continue;
             };
             if left.as_class() != Some(target)
@@ -105,6 +102,42 @@ fn conflicting_interfaces(
             {
                 return Some((target, left, right));
             }
+        }
+    }
+    None
+}
+
+/// Preserve erasure along the entire superinterface path of a raw type.
+/// Even a non-generic bridge such as `Raw<T> extends Fixed`,
+/// `Fixed extends G<String>`, yields raw `G` when inherited through `Raw`.
+/// The normal member lookup projection does not carry this path property.
+fn project_interface(db: &dyn Db, platform: Platform, parent: &Ty, target: ClassId) -> Option<Ty> {
+    let mut queue = VecDeque::from([(parent.clone(), false)]);
+    let mut seen = FxHashSet::default();
+    while let Some((current, erased)) = queue.pop_front() {
+        let Ty::Class(class, args) = &current else {
+            continue;
+        };
+        let count = class_header(db, *class)?.type_params.len();
+        let erased = erased || (args.is_empty() && count != 0);
+        if *class == target {
+            return Some(if erased { Ty::class(target) } else { current });
+        }
+        if !seen.insert(*class) {
+            continue;
+        }
+        let supers = class_supertypes(db, *class);
+        if erased {
+            queue.extend(
+                supers
+                    .iter()
+                    .filter_map(|ty| ty.as_class().map(|id| (Ty::class(id), true))),
+            );
+        } else if args.is_empty() {
+            queue.extend(supers.iter().cloned().map(|ty| (ty, false)));
+        } else {
+            let subst = Subst::for_class(db, platform, *class, args);
+            queue.extend(supers.iter().map(|ty| (ty.subst(&subst), false)));
         }
     }
     None
