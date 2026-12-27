@@ -23,6 +23,39 @@ pub fn strip_text_block(text: &str) -> Option<String> {
     Some(stripped.join("\n"))
 }
 
+/// Strip the same incidental indentation from a text block whose translated
+/// source contains UTF-16 code units that cannot be represented in UTF-8.
+pub fn strip_text_block_utf16(text: &[u16]) -> Option<Vec<u16>> {
+    const DELIMITER: [u16; 3] = [b'"' as u16; 3];
+    let body = text.strip_prefix(&DELIMITER)?.strip_suffix(&DELIMITER)?;
+    let body = &body[body.iter().position(|&unit| unit == u16::from(b'\n'))? + 1..];
+    let lines: Vec<_> = body.split(|&unit| unit == u16::from(b'\n')).collect();
+    // Every Java whitespace character is in the BMP. A surrogate (paired
+    // or unpaired) is never incidental indentation or trailing whitespace.
+    let white = |unit: &u16| char::from_u32(u32::from(*unit)).is_some_and(is_white_space);
+    let indent = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, line)| !line.iter().all(white) || *i == lines.len() - 1)
+        .map(|(_, line)| line.iter().take_while(|unit| white(unit)).count())
+        .min()
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(body.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push(u16::from(b'\n'));
+        }
+        let start = indent.min(line.len());
+        let end = line
+            .iter()
+            .rposition(|unit| !white(unit))
+            .map_or(start, |i| i + 1)
+            .max(start);
+        out.extend_from_slice(&line[start..end]);
+    }
+    Some(out)
+}
+
 /// `Character.isWhitespace`：不包括不换行的空格。
 fn is_white_space(c: char) -> bool {
     match c {

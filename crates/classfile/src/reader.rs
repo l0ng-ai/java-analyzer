@@ -44,6 +44,17 @@ pub enum ConstValue {
     Float(u32),
     Double(u64),
     Str(String),
+    /// A Java string containing unpaired UTF-16 surrogate code units.
+    StrUtf16(Vec<u16>),
+}
+
+impl ConstValue {
+    pub(crate) fn string_from_utf16(units: &[u16]) -> Self {
+        match String::from_utf16(units) {
+            Ok(text) => Self::Str(text),
+            Err(_) => Self::StrUtf16(units.to_vec()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -298,7 +309,15 @@ impl<'a> ConstPool<'a> {
             Const::Long(v) => ConstValue::Long(v),
             Const::Float(v) => ConstValue::Float(v),
             Const::Double(v) => ConstValue::Double(v),
-            Const::Str(s) => ConstValue::Str(self.utf8(s)?),
+            Const::Str(s) => match self.get(s)? {
+                Const::Utf8(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(text) => ConstValue::Str(text.to_owned()),
+                    Err(_) => ConstValue::string_from_utf16(
+                        &crate::code::decode_modified_utf8_units(bytes),
+                    ),
+                },
+                _ => return Err(ClassFileError("此处应为 Utf8 常量")),
+            },
             _ => return Err(ClassFileError("ConstantValue 指向了不支持的常量")),
         })
     }

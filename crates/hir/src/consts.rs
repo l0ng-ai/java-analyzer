@@ -27,6 +27,8 @@ pub enum Constant {
     Float(f32),
     Double(f64),
     Str(String),
+    /// Only strings with unpaired surrogates need this representation.
+    StrUtf16(Vec<u16>),
 }
 
 /// 表达式没有常量值的原因。
@@ -51,7 +53,10 @@ impl Constant {
     pub fn render(&self) -> String {
         match self {
             Constant::Bool(b) => b.to_string(),
-            Constant::Char(c) => format!("'{}'", escape(&char_string(*c), '\'')),
+            Constant::Char(c) => match char::from_u32(u32::from(*c)) {
+                Some(ch) => format!("'{}'", escape(&ch.to_string(), '\'')),
+                None => format!("'\\u{c:04x}'"),
+            },
             Constant::Int(v) => v.to_string(),
             Constant::Long(v) => format!("{v}L"),
             Constant::Float(v) => format!("{}f", java_float(*v)),
@@ -61,19 +66,41 @@ impl Constant {
                 let more = if s.chars().count() > 200 { "…" } else { "" };
                 format!("\"{}\"{more}", escape(&shown, '"'))
             }
+            Constant::StrUtf16(units) => render_utf16_string(units),
         }
     }
 
-    /// 字符串连接时的字符串形式（`String.valueOf`）。
-    fn to_java_string(&self) -> String {
-        match self {
+    fn is_string_value(&self) -> bool {
+        matches!(self, Constant::Str(_) | Constant::StrUtf16(_))
+    }
+
+    fn string_from_utf16(units: Vec<u16>) -> Self {
+        match String::from_utf16(&units) {
+            Ok(text) => Constant::Str(text),
+            Err(_) => Constant::StrUtf16(units),
+        }
+    }
+
+    /// Java String.valueOf semantics for values representable in UTF-8.
+    fn to_java_string(&self) -> Option<String> {
+        Some(match self {
             Constant::Bool(b) => b.to_string(),
-            Constant::Char(c) => char_string(*c),
+            Constant::Char(c) => char::from_u32(u32::from(*c))?.to_string(),
             Constant::Int(v) => v.to_string(),
             Constant::Long(v) => v.to_string(),
             Constant::Float(v) => java_float(*v),
             Constant::Double(v) => java_double(*v),
             Constant::Str(s) => s.clone(),
+            Constant::StrUtf16(_) => return None,
+        })
+    }
+
+    fn to_java_utf16(&self) -> Option<Vec<u16>> {
+        match self {
+            Constant::Char(c) => Some(vec![*c]),
+            Constant::Str(text) => Some(text.encode_utf16().collect()),
+            Constant::StrUtf16(units) => Some(units.clone()),
+            other => Some(other.to_java_string()?.encode_utf16().collect()),
         }
     }
 
@@ -99,7 +126,7 @@ impl Constant {
         if target == PrimitiveType::Boolean {
             return matches!(self, Constant::Bool(_)).then(|| self.clone());
         }
-        if matches!(self, Constant::Bool(_) | Constant::Str(_)) {
+        if matches!(self, Constant::Bool(_)) || self.is_string_value() {
             return None;
         }
         let float_value = matches!(self, Constant::Float(_) | Constant::Double(_));
@@ -135,13 +162,20 @@ impl Constant {
     }
 }
 
-fn char_string(c: u16) -> String {
-    char::decode_utf16([c])
-        .map(|r| {
-            r.map(String::from)
-                .unwrap_or_else(|_| format!("\\u{c:04x}"))
-        })
-        .collect()
+fn render_utf16_string(units: &[u16]) -> String {
+    let mut out = String::from("\"");
+    let mut chars = char::decode_utf16(units.iter().copied());
+    for unit in chars.by_ref().take(200) {
+        match unit {
+            Ok(ch) => out.push_str(&escape(&ch.to_string(), '"')),
+            Err(err) => out.push_str(&format!("\\u{:04x}", err.unpaired_surrogate())),
+        }
+    }
+    out.push('"');
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 fn escape(s: &str, quote: char) -> String {
@@ -246,9 +280,12 @@ fn literal(token: &syntax::SyntaxToken) -> Option<Constant> {
                 .strip_suffix(&[DOUBLE_QUOTE])?,
         ),
         SyntaxKind::TEXT_BLOCK => {
-            let text = String::from_utf16(&translate_unicode(text)?).ok()?;
-            let units: Vec<u16> = syntax::strip_text_block(&text)?.encode_utf16().collect();
-            string(&units)
+            let units = translate_unicode(text)?;
+            let stripped = match String::from_utf16(&units) {
+                Ok(text) => syntax::strip_text_block(&text)?.encode_utf16().collect(),
+                Err(_) => syntax::strip_text_block_utf16(&units)?,
+            };
+            string(&stripped)
         }
         _ => None,
     }
@@ -293,9 +330,7 @@ const DOUBLE_QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
 
 fn string(units: &[u16]) -> Option<Constant> {
-    String::from_utf16(&unescape(units)?)
-        .ok()
-        .map(Constant::Str)
+    Some(Constant::string_from_utf16(unescape(units)?))
 }
 
 /// Unicode 转义（JLS §3.3）先于别的一切处理：`\u005cn` 就是 `\n`。
@@ -469,7 +504,7 @@ impl<'a> Eval<'a> {
         let value = self.expr(initializer.syntax()).and_then(|value| {
             match ty {
                 Ty::Primitive(p) => value.cast_to(*p),
-                ty if is_string(self.db, ty) => matches!(value, Constant::Str(_)).then_some(value),
+                ty if is_string(self.db, ty) => value.is_string_value().then_some(value),
                 _ => None,
             }
             .ok_or(NoConstant::Unknown)
@@ -556,7 +591,7 @@ impl<'a> Eval<'a> {
                 match ty {
                     Some(Ty::Primitive(p)) => operand.cast_to(*p),
                     Some(ty) if is_string(self.db, ty) => {
-                        matches!(operand, Constant::Str(_)).then_some(operand)
+                        operand.is_string_value().then_some(operand)
                     }
                     _ => None,
                 }
@@ -665,8 +700,13 @@ fn numeric_kind(c: &Constant) -> Option<Numeric> {
 fn binary(op: SyntaxKind, lhs: Constant, rhs: Constant) -> Option<Constant> {
     use SyntaxKind::*;
     // 字符串连接
-    if op == PLUS && (matches!(lhs, Constant::Str(_)) || matches!(rhs, Constant::Str(_))) {
-        return Some(Constant::Str(lhs.to_java_string() + &rhs.to_java_string()));
+    if op == PLUS && (lhs.is_string_value() || rhs.is_string_value()) {
+        if let (Some(a), Some(b)) = (lhs.to_java_string(), rhs.to_java_string()) {
+            return Some(Constant::Str(a + &b));
+        }
+        let mut units = lhs.to_java_utf16()?;
+        units.extend(rhs.to_java_utf16()?);
+        return Some(Constant::string_from_utf16(units));
     }
     if let (Constant::Bool(a), Constant::Bool(b)) = (&lhs, &rhs) {
         let (a, b) = (*a, *b);
@@ -678,11 +718,11 @@ fn binary(op: SyntaxKind, lhs: Constant, rhs: Constant) -> Option<Constant> {
             _ => return None,
         }));
     }
-    if let (Constant::Str(a), Constant::Str(b)) = (&lhs, &rhs) {
+    if lhs.is_string_value() && rhs.is_string_value() {
         // 常量字符串是驻留的：`==` 比较内容
         return match op {
-            EQ_EQ => Some(Constant::Bool(a == b)),
-            NEQ => Some(Constant::Bool(a != b)),
+            EQ_EQ => Some(Constant::Bool(lhs == rhs)),
+            NEQ => Some(Constant::Bool(lhs != rhs)),
             _ => None,
         };
     }
@@ -794,7 +834,7 @@ fn binary(op: SyntaxKind, lhs: Constant, rhs: Constant) -> Option<Constant> {
 fn coerce(value: Constant, ty: &TypeRef) -> Option<Constant> {
     match ty {
         TypeRef::Primitive(p) => value.cast_to(*p),
-        _ if is_string_ref(ty) => matches!(value, Constant::Str(_)).then_some(value),
+        _ if is_string_ref(ty) => value.is_string_value().then_some(value),
         _ => None,
     }
 }
@@ -819,6 +859,7 @@ fn from_class_file(value: &FieldConstant, ty: &TypeRef) -> Option<Constant> {
         FieldConstant::Float(v) => Constant::Float(f32::from_bits(*v)),
         FieldConstant::Double(v) => Constant::Double(f64::from_bits(*v)),
         FieldConstant::Str(s) => Constant::Str(s.to_string()),
+        FieldConstant::StrUtf16(units) => Constant::string_from_utf16(units.clone()),
     };
     // class 文件里 boolean / char / byte / short 都存成 int
     match (ty, &raw) {

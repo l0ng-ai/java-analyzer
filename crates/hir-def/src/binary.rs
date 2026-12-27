@@ -105,6 +105,7 @@ pub fn lower_class_file(class: &ClassFile) -> ClassData {
                 classfile::ConstValue::Float(v) => FieldConstant::Float(*v),
                 classfile::ConstValue::Double(v) => FieldConstant::Double(*v),
                 classfile::ConstValue::Str(v) => FieldConstant::Str(SmolStr::new(v)),
+                classfile::ConstValue::StrUtf16(v) => FieldConstant::StrUtf16(v.clone()),
             });
             FieldData {
                 name: Name::new(&f.name),

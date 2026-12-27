@@ -344,6 +344,7 @@ fn constant_initializer(db: &dyn Db, id: FieldId, field: &hir::FieldData) -> Opt
         FieldConstant::Float(v) => classfile::ConstValue::Float(*v),
         FieldConstant::Double(v) => classfile::ConstValue::Double(*v),
         FieldConstant::Str(s) => classfile::ConstValue::Str(s.to_string()),
+        FieldConstant::StrUtf16(units) => classfile::ConstValue::StrUtf16(units.clone()),
     };
     let descriptor = match field_ty(db, id) {
         Ty::Primitive(p) => match p {

@@ -139,6 +139,7 @@ pub fn constant_value_text(value: &ConstValue, descriptor: &str) -> Option<Strin
         (ConstValue::Str(s), "Ljava/lang/String;") => {
             string_literal(&s.encode_utf16().collect::<Vec<u16>>())
         }
+        (ConstValue::StrUtf16(units), "Ljava/lang/String;") => string_literal(units),
         _ => return None,
     })
 }

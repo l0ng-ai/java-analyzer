@@ -676,9 +676,7 @@ pub fn parse_class_code(data: &[u8]) -> Result<CodeClass> {
                         Some(Constant::Long(v)) => Some(ConstValue::Long(*v)),
                         Some(Constant::Float(v)) => Some(ConstValue::Float(*v)),
                         Some(Constant::Double(v)) => Some(ConstValue::Double(*v)),
-                        Some(Constant::Str(units)) => {
-                            Some(ConstValue::Str(String::from_utf16_lossy(units)))
-                        }
+                        Some(Constant::Str(units)) => Some(ConstValue::string_from_utf16(units)),
                         _ => None,
                     }
                 }

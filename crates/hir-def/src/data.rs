@@ -520,6 +520,7 @@ pub enum FieldConstant {
     Float(u32),
     Double(u64),
     Str(SmolStr),
+    StrUtf16(Vec<u16>),
 }
 
 impl FieldData {

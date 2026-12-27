@@ -23,7 +23,7 @@ pub use crate::{
     ast::AstNode,
     hex_float::parse_hex_floating,
     ptr::{AstPtr, SyntaxNodePtr},
-    text_block::strip_text_block,
+    text_block::{strip_text_block, strip_text_block_utf16},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
