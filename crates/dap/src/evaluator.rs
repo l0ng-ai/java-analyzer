@@ -1636,6 +1636,10 @@ impl Session {
                 let mut candidates = self.methods_named(&vm, class, &name)?;
                 if matches!(target, Target::Static) {
                     candidates.retain(|(_, m)| m.is_static());
+                } else if matches!(target, Target::NullObject { .. }) && vm.is_interface(class)? {
+                    // A static interface method requires a type qualifier,
+                    // not an expression of that interface type.
+                    candidates.retain(|(_, m)| !m.is_static());
                 }
                 (target, candidates)
             }
