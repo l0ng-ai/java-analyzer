@@ -5855,3 +5855,127 @@ interface Face {
     std::fs::remove_dir_all(&dir).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Explicit reference casts determine overload selection even when the JVM
+/// value has a more specific runtime class (or is null).
+#[test]
+fn evaluate_explicit_reference_cast_selects_java_overload() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("cast-overload");
+    let source = dir.join("src/demo/CastOverload.java");
+    let out = dir.join("out");
+    let expressions = [
+        "pick((Object) text)",
+        "pick((CharSequence) text)",
+        "pick((String) text)",
+        "pick(((Object) text))",
+        "pick((Object) \"value\")",
+        "pick((CharSequence) \"value\")",
+        "pick((String) \"value\")",
+        "pick((Object) null)",
+        "pick((CharSequence) null)",
+        "pick((String) null)",
+        "pick(text)",
+        "pick(\"value\")",
+        "pick(null)",
+        "number((Number) integer)",
+        "number((Object) integer)",
+        "number((Integer) integer)",
+        "number((int) integer)",
+        "number(integer)",
+        "array((Object) strings)",
+        "array((Object[]) strings)",
+        "array((Cloneable) strings)",
+        "array((String[]) strings)",
+        "array((Object[]) null)",
+        "array((Cloneable) null)",
+        "array(strings)",
+        "new Choice((Object) text).kind",
+        "new Choice((CharSequence) \"value\").kind",
+        "new Choice((Object) null).kind",
+        "new Choice(text).kind",
+        "pick((Object) next())",
+        "calls",
+    ];
+    let mut program = r#"package demo;
+public class CastOverload {
+    static int calls;
+    static String next() { calls++; return "value"; }
+    static int pick(Object x) { return 1; }
+    static int pick(CharSequence x) { return 2; }
+    static int pick(String x) { return 3; }
+    static int number(Object x) { return 4; }
+    static int number(Number x) { return 5; }
+    static int number(Integer x) { return 6; }
+    static int number(int x) { return 7; }
+    static int array(Object x) { return 8; }
+    static int array(Cloneable x) { return 9; }
+    static int array(Object[] x) { return 10; }
+    static int array(String[] x) { return 11; }
+    static class Choice {
+        int kind;
+        Choice(Object x) { kind = 12; }
+        Choice(CharSequence x) { kind = 13; }
+        Choice(String x) { kind = 14; }
+    }
+    public static void main(String[] args) {
+        String text = "value";
+        Integer integer = 7;
+        String[] strings = {text};
+        System.out.println("stop");
+"#
+    .to_owned();
+    let line = program.lines().count();
+    for expr in expressions {
+        program.push_str(&format!("        System.out.println({expr});\n"));
+    }
+    program.push_str("    }\n}\n");
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.CastOverload"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success());
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(expected.len(), expressions.len());
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.CastOverload", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": source}, "breakpoints": [{"line": line}]
+        }),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut mismatches = Vec::new();
+    for (expression, expected) in expressions.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        let actual = response["body"]["result"].as_str().unwrap_or("<error>");
+        if actual != expected {
+            mismatches.push(format!(
+                "{expression}: JVM {expected}, DAP {actual} ({})",
+                response["message"]
+            ));
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
