@@ -911,7 +911,7 @@ pub fn field_constant(db: &dyn Db, field: FieldId) -> Option<Constant> {
 
 // 别的文件里用到这个常量时只依赖算出来的值：字段所在文件的其它编辑（包括让初值挪动位置的
 // 编辑）不会让它们失效。引用链在内部按深度展开（不经过这个查询），循环定义不会成为查询的环。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn field_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: FieldId) -> Value {
     constant_of_field(db, field, 0, &Seen::default())
 }
@@ -935,6 +935,39 @@ pub fn local_constant(db: &dyn Db, local: &LocalDef) -> Option<Constant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scientific_float_strings_match_java_subnormal_values() {
+        let floats = [
+            "1.4E-45", "2.8E-45", "4.2E-45", "5.6E-45", "7.0E-45", "8.4E-45", "9.8E-45", "1.1E-44",
+            "1.3E-44", "1.4E-44", "1.5E-44", "1.7E-44", "1.8E-44", "2.0E-44", "2.1E-44", "2.2E-44",
+            "2.4E-44", "2.5E-44", "2.7E-44", "2.8E-44",
+        ];
+        let doubles = [
+            "4.9E-324", "9.9E-324", "1.5E-323", "2.0E-323", "2.5E-323", "3.0E-323", "3.5E-323",
+            "4.0E-323", "4.4E-323", "4.9E-323", "5.4E-323", "5.9E-323", "6.4E-323", "6.9E-323",
+            "7.4E-323", "7.9E-323", "8.4E-323", "8.9E-323", "9.4E-323", "9.9E-323",
+        ];
+        let mut wrong = Vec::new();
+        for (idx, expected) in floats.into_iter().enumerate() {
+            let bits = idx as u32 + 1;
+            let actual = java_float(f32::from_bits(bits));
+            if actual != expected {
+                wrong.push(("float", bits as u64, actual, expected));
+            }
+        }
+        for (idx, expected) in doubles.into_iter().enumerate() {
+            let bits = idx as u64 + 1;
+            let actual = java_double(f64::from_bits(bits));
+            if actual != expected {
+                wrong.push(("double", bits, actual, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{} mismatches: {wrong:?}", wrong.len());
+        assert_eq!(java_float(1e7), "1.0E7");
+        assert_eq!(java_double(-0.0), "-0.0");
+        assert_eq!(java_float(-f32::from_bits(1)), "-1.4E-45");
+    }
 
     #[test]
     fn formats_like_java() {
@@ -997,6 +1030,92 @@ mod tests {
         assert_eq!(text(r"\ud83d\ude00").as_deref(), Some("\u{1f600}"));
         assert_eq!(translate_unicode(r"\ud800"), Some(vec![0xd800]));
         assert_eq!(translate_unicode(r"\u12"), None);
+    }
+
+    #[test]
+    fn long_float_binary_promotion_rounds_directly() {
+        // Real javac/JVM verified all 24 expected binary32 values.
+        let cases = [
+            (18014399583223809i64, 1518338049u32),
+            (18014401730707455i64, 1518338049u32),
+            (18014489777537025i64, 1518338091u32),
+            (18014491925020671i64, 1518338091u32),
+            (72057598332895233i64, 1535115265u32),
+            (72057606922829823i64, 1535115265u32),
+            (72057959110148097i64, 1535115307u32),
+            (72057967700082687i64, 1535115307u32),
+            (288230393331580929i64, 1551892481u32),
+            (288230427691319295i64, 1551892481u32),
+            (288231836440592385i64, 1551892523u32),
+            (288231870800330751i64, 1551892523u32),
+            (1152921573326323713i64, 1568669697u32),
+            (1152921710765277183i64, 1568669697u32),
+            (1152927345762369537i64, 1568669739u32),
+            (1152927483201323007i64, 1568669739u32),
+            (4611686293305294849i64, 1585446913u32),
+            (4611686843061108735i64, 1585446913u32),
+            (4611709383049478145i64, 1585446955u32),
+            (4611709932805292031i64, 1585446955u32),
+            (-18014399583223809i64, 3665821697u32),
+            (-18014401730707455i64, 3665821697u32),
+            (-18014489777537025i64, 3665821739u32),
+            (-18014491925020671i64, 3665821739u32),
+        ];
+        let mut failures = Vec::new();
+        for (integer, bits) in cases {
+            let left = Constant::Long(integer);
+            let right = Constant::Float(f32::from_bits(bits));
+            let equal = binary(SyntaxKind::EQ_EQ, left.clone(), right.clone());
+            let reverse_equal = binary(SyntaxKind::EQ_EQ, right.clone(), left.clone());
+            let delta = binary(SyntaxKind::MINUS, left, right);
+            if equal != Some(Constant::Bool(true))
+                || reverse_equal != Some(Constant::Bool(true))
+                || delta != Some(Constant::Float(0.0))
+            {
+                failures.push((integer, bits, equal, reverse_equal, delta));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches: {failures:?}",
+            failures.len()
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Int(16_777_217),
+                Constant::Float(16_777_216.0)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Long(16_777_217),
+                Constant::Double(16_777_216.0)
+            ),
+            Some(Constant::Bool(false))
+        );
+        assert_eq!(
+            binary(SyntaxKind::STAR, Constant::Float(1.5), Constant::Float(2.5)),
+            Some(Constant::Float(3.75))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::NEQ,
+                Constant::Float(f32::NAN),
+                Constant::Float(f32::NAN)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::SLASH,
+                Constant::Float(1.0),
+                Constant::Float(0.0)
+            ),
+            Some(Constant::Float(f32::INFINITY))
+        );
     }
 
     fn literal_int(text: &str) -> Option<Constant> {

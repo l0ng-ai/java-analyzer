@@ -150,6 +150,214 @@ fn outermost_text<N: AstNode>(
     text[usize::from(outer.text_range().start())..usize::from(outer.text_range().end())].to_owned()
 }
 
+/// Whether the resolved declaration itself requires package access. Public
+/// inherited members of an inaccessible superclass may still be accessed
+/// through a public subclass, so do not reject based on the member's owner
+/// alone. A directly named package-private owner is checked separately by
+/// its own reference (or through the constructor when `new` resolves to it).
+fn package_dependent(db: &dyn Db, definition: &Definition, owner: hir::ClassId) -> bool {
+    let class_requires_package = |class| {
+        let implicit_public = hir::outer_class(db, class)
+            .and_then(|outer| hir::class_data(db, outer))
+            .is_some_and(|data| data.is_interface());
+        !implicit_public
+            && hir::class_data(db, class)
+                .is_some_and(|data| data.flags.visibility() == Visibility::Package)
+    };
+    if matches!(definition, Definition::Class(_)) {
+        return class_requires_package(owner);
+    }
+    if matches!(definition, Definition::Method(method) if hir::method_data(db, *method).is_some_and(|data| data.is_constructor))
+        && class_requires_package(owner)
+    {
+        return true;
+    }
+    definition_flags(db, definition).visibility() == Visibility::Package
+        && hir::class_data(db, owner).is_some_and(|data| !data.is_interface())
+}
+
+/// An ordinary class's implicit `super()` has no name reference to visit.
+/// Only use a known zero-parameter constructor; do not guess varargs or
+/// incomplete superclass signatures.
+fn implicit_super_constructor(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    decl: &ast::TypeDecl,
+) -> Option<Definition> {
+    if !matches!(decl, ast::TypeDecl::ClassDecl(_)) || decl.extends_clause().is_none() {
+        return None;
+    }
+    let body = decl.body()?;
+    let mut constructors = body
+        .syntax()
+        .children()
+        .filter_map(ast::ConstructorDecl::cast)
+        .peekable();
+    if constructors.peek().is_some()
+        && !constructors.any(|constructor| {
+            constructor.body().is_some_and(|body| {
+                !body.statements().any(|statement| {
+                    statement
+                        .syntax()
+                        .children()
+                        .any(|child| child.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+                })
+            })
+        })
+    {
+        return None;
+    }
+    let class = sema.class_of_decl(file, decl)?;
+    let sup = hir::direct_supers(db, class)
+        .iter()
+        .copied()
+        .find(|sup| hir::class_data(db, *sup).is_some_and(|data| !data.is_interface()))?;
+    let data = hir::class_data(db, sup)?;
+    let mut constructors = data
+        .constructors()
+        .filter(|(_, ctor)| ctor.params.is_empty());
+    let (idx, _) = constructors.next()?;
+    constructors
+        .next()
+        .is_none()
+        .then_some(Definition::Method(hir::MethodId { class: sup, idx }))
+}
+
+/// A package move changes the accessibility of references in both directions.
+/// Inspect only source files in a package being split by the move, and use
+/// semantic resolutions, not matching spellings (which can refer to unrelated
+/// overloads and classes). A simultaneous move of both sides is still valid.
+fn check_package_access(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    moves: &[(FileId, String)],
+    push: &mut impl FnMut(String),
+) {
+    let destinations: FxHashMap<_, _> = moves
+        .iter()
+        .map(|(file, package)| (*file, package.replace('.', "/")))
+        .collect();
+    let split_packages: FxHashSet<_> = moves
+        .iter()
+        .filter_map(|(id, _)| {
+            let file = base_db::source_file(db, *id)?;
+            let old = hir::item_tree(db, file).package.clone();
+            (old.as_str() != destinations[id]).then_some(old)
+        })
+        .collect();
+    if split_packages.is_empty() {
+        return;
+    }
+    // For files that stay in their original package, only references to a
+    // declaration in a moving file can become invalid. Names are deliberately
+    // a conservative prefilter; binding still comes from semantic resolution.
+    let mut incoming_names = FxHashSet::default();
+    for (id, _) in moves {
+        let Some(file) = base_db::source_file(db, *id) else {
+            continue;
+        };
+        let tree = hir::item_tree(db, file);
+        if tree.package.as_str() == destinations[id] {
+            continue;
+        }
+        for class in &tree.classes {
+            incoming_names.insert(class.name.clone());
+            incoming_names.extend(class.fields.iter().map(|field| field.name.clone()));
+            incoming_names.extend(class.methods.iter().map(|method| method.name.clone()));
+        }
+    }
+    for (id, file) in base_db::workspace(db).files(db).workspace_files() {
+        let package = hir::item_tree(db, file).package.clone();
+        if !split_packages.contains(&package) {
+            continue;
+        }
+        db.unwind_if_revision_cancelled();
+        let after = destinations
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or(package.as_str());
+        let cu = sema.parse(file);
+        let mut check = |definition: Definition| {
+            let owner = match &definition {
+                Definition::Class(class) => *class,
+                Definition::Field(field) => field.class,
+                Definition::Method(method) => method.class,
+                _ => return,
+            };
+            let Some(data) = hir::class_data(db, owner) else {
+                return;
+            };
+            if data.package() != package.as_str() {
+                return;
+            }
+            let owner_after = hir::class_decl_file(db, owner)
+                .and_then(|file| destinations.get(&file.file_id(db)))
+                .map(String::as_str)
+                .unwrap_or(data.package());
+            if owner_after == after || !package_dependent(db, &definition, owner) {
+                return;
+            }
+            let name = definition.name(db).unwrap_or_else(|| data.name.clone());
+            push(base_db::tr!(
+                "移动会使包私有成员或类型 `{}` 不可访问",
+                "Moving would make package-private access to `{}` invalid",
+                name.to_string()
+            ));
+        };
+        // A package-private override can disappear after a move even without
+        // an explicit reference to the overridden method in the body. Check
+        // declarations only when the class or one of its ancestors moves.
+        for decl in cu.syntax().descendants().filter_map(ast::TypeDecl::cast) {
+            let Some(class) = sema.class_of_decl(file, &decl) else {
+                continue;
+            };
+            let moving_ancestor = hir::all_supers(db, class).iter().any(|sup| {
+                hir::class_decl_file(db, *sup)
+                    .and_then(|file| destinations.get(&file.file_id(db)))
+                    .is_some_and(|dest| dest != after)
+            });
+            if after == package.as_str() && !moving_ancestor {
+                continue;
+            }
+            let Some(data) = hir::class_data(db, class) else {
+                continue;
+            };
+            for (idx, method) in data.methods.iter().enumerate() {
+                if method.is_constructor || method.flags.is_static() {
+                    continue;
+                }
+                let method = hir::MethodId {
+                    class,
+                    idx: idx as u32,
+                };
+                for overridden in ide_db::overrides::overridden_methods(db, method).methods {
+                    check(Definition::Method(overridden.method));
+                }
+            }
+        }
+        for node in cu.syntax().descendants() {
+            let resolved = if let Some(name) = ast::NameRef::cast(node.clone()) {
+                if after == package.as_str() && !incoming_names.contains(&name.text()) {
+                    continue;
+                }
+                sema.classify_name_ref(file, &name)
+            } else if matches!(node.kind(), SyntaxKind::THIS_EXPR | SyntaxKind::SUPER_EXPR) {
+                sema.explicit_constructor_target(file, &node)
+            } else if node.kind() == SyntaxKind::METHOD_REF {
+                sema.constructor_ref_target(file, &node)
+            } else if let Some(decl) = ast::TypeDecl::cast(node) {
+                implicit_super_constructor(db, sema, file, &decl)
+            } else {
+                None
+            };
+            if let Some(definition) = resolved {
+                check(definition);
+            }
+        }
+    }
+}
+
 fn check_moves(
     db: &dyn Db,
     sema: &Semantics<'_>,
@@ -226,6 +434,7 @@ fn check_moves(
             }
         }
     }
+    check_package_access(db, sema, moves, &mut push);
     if errors.is_empty() {
         Ok(())
     } else {

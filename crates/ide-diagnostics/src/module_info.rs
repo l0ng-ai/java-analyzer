@@ -246,15 +246,15 @@ pub(crate) fn module_info_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
         }
     }
 
-    let access = ModuleAccess::for_file(db, file, &graph);
+    let access = crate::module_access::module_access(db, file);
     for uses in body.uses() {
         let Some(name) = uses.name() else {
             continue;
         };
-        check_service_use(db, file, &graph, access.as_ref(), &name, out);
+        check_service_use(db, file, &graph, access.as_deref(), &name, out);
     }
     for provides in body.provides() {
-        check_provides(db, file, &graph, access.as_ref(), &provides, out);
+        check_provides(db, file, &graph, access.as_deref(), &provides, out);
     }
 }
 
@@ -285,11 +285,7 @@ pub(crate) fn declared_package_diagnostics(
         if info.name == own || !access.reads(&info.name) {
             continue;
         }
-        let exported = info.exports.iter().any(|(exported, targets)| {
-            exported == &package
-                && (targets.is_empty() || targets.iter().any(|target| target == own))
-        });
-        if exported {
+        if access.is_exported(info, &package) {
             out.push(Diagnostic {
                 range: name.syntax().text_range(),
                 message: base_db::tr!(

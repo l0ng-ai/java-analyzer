@@ -84,16 +84,42 @@ fn is_jdk_class(db: &dyn Db, class: hir::ClassId) -> bool {
 }
 
 pub(crate) fn highlight(db: &dyn Db, file: SourceFile, range: Option<TextRange>) -> Vec<HlRange> {
-    let sema = Semantics::new(db);
+    highlight_impl(db, file, range, None)
+}
+
+fn highlight_impl(
+    db: &dyn Db,
+    file: SourceFile,
+    range: Option<TextRange>,
+    force_sequential: Option<bool>,
+) -> Vec<HlRange> {
     let root = base_db::parse(db, file).syntax_node();
+    // Full-file highlighting visits names in syntax order. Track the
+    // declaration boundaries once rather than walking ancestors from every
+    // identifier. Range highlighting's subtree skips use the old path.
+    let sequential = range.is_none()
+        && force_sequential.unwrap_or_else(|| usize::from(root.text_range().len()) >= 16 * 1024);
+    let sema = if sequential {
+        Semantics::for_sequential_classification(db)
+    } else {
+        Semantics::new(db)
+    };
+    let mut bodies = Vec::new();
     let mut res = Vec::new();
 
     // 范围请求只走可见区域的子树，越过右边界后就不必再看后面的兄弟节点。
     let mut walk = root.preorder_with_tokens();
     let mut count = 0usize;
     while let Some(event) = walk.next() {
-        let WalkEvent::Enter(element) = event else {
-            continue;
+        let element = match event {
+            WalkEvent::Enter(element) => element,
+            WalkEvent::Leave(NodeOrToken::Node(node))
+                if sequential && Semantics::is_body_candidate(node.kind()) =>
+            {
+                bodies.pop();
+                continue;
+            }
+            WalkEvent::Leave(_) => continue,
         };
         count += 1;
         if count.is_multiple_of(1024) {
@@ -111,9 +137,17 @@ pub(crate) fn highlight(db: &dyn Db, file: SourceFile, range: Option<TextRange>)
                 continue;
             }
         }
+        if sequential {
+            if let NodeOrToken::Node(node) = &element {
+                if Semantics::is_body_candidate(node.kind()) {
+                    bodies.push(sema.body_of(file, node));
+                }
+            }
+        }
         let NodeOrToken::Token(token) = element else {
             continue;
         };
+        let body = bodies.last().copied().flatten();
         let kind = token.kind();
         if kind.is_contextual_keyword() {
             res.push(HlRange {
@@ -130,7 +164,14 @@ pub(crate) fn highlight(db: &dyn Db, file: SourceFile, range: Option<TextRange>)
             continue;
         };
         let (def, is_declaration) = if let Some(name) = ast::Name::cast(parent.clone()) {
-            (sema.classify_name(file, &name), true)
+            (
+                if sequential {
+                    sema.classify_name_in_body(file, &name, body)
+                } else {
+                    sema.classify_name(file, &name)
+                },
+                true,
+            )
         } else if let Some(name_ref) = ast::NameRef::cast(parent.clone()) {
             // `var` 在词法上是普通标识符
             let is_var = token.text() == "var"
@@ -145,7 +186,14 @@ pub(crate) fn highlight(db: &dyn Db, file: SourceFile, range: Option<TextRange>)
                 });
                 continue;
             }
-            (sema.classify_name_ref(file, &name_ref), false)
+            (
+                if sequential {
+                    sema.classify_name_ref_in_body(file, &name_ref, body)
+                } else {
+                    sema.classify_name_ref(file, &name_ref)
+                },
+                false,
+            )
         } else {
             continue;
         };
@@ -157,4 +205,52 @@ pub(crate) fn highlight(db: &dyn Db, file: SourceFile, range: Option<TextRange>)
         });
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequential_highlighting_matches_ancestor_classification() {
+        let mut src = String::from(
+            r#"class Main {
+                static final String LABEL = "x";
+                int value = LABEL.length();
+                { value += 1; }
+                static { int x = LABEL.length(); }
+                Main() { this(1); }
+                Main(int n) { value = n; }
+                @Deprecated void old() {}
+                Object nested(int x) {
+                    class Local {
+                        int f = x;
+                        Local() { f += value; }
+                        int method(int p) { return p + f + x; }
+                    }
+                    return new Local() {
+                        @Override int method(int p) { return p + super.method(x); }
+                    };
+                }
+                enum E { A(1), B(2); E(int n) { int v = n; } }
+            "#,
+        );
+        for i in 0..250 {
+            src.push_str(&format!(
+                "int method{i}(int p) {{ var local = value + p; old(); old(); return local + p + value + LABEL.length(); }}"
+            ));
+        }
+        src.push('}');
+        let fx = test_fixture::fixture(&src);
+        let file = fx.file().source;
+        let direct = highlight_impl(&fx.db, file, None, Some(false));
+        assert!(!direct.is_empty());
+        assert_eq!(highlight_impl(&fx.db, file, None, Some(true)), direct);
+        assert_eq!(highlight(&fx.db, file, None), direct);
+        let range = TextRange::new(100u32.into(), 500u32.into());
+        assert_eq!(
+            highlight_impl(&fx.db, file, Some(range), Some(true)),
+            highlight_impl(&fx.db, file, Some(range), Some(false))
+        );
+    }
 }

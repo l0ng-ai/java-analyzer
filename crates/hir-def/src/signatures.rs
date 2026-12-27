@@ -125,7 +125,7 @@ pub fn class_header(db: &dyn Db, id: ClassId) -> Option<ClassHeader> {
 
 // salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
 // 多参数的追踪函数会自动把参数驻留。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn class_header_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Option<ClassHeader> {
     if let Some(data) = delegating_class(db, id) {
         return Some(ClassHeader {
@@ -437,13 +437,13 @@ impl std::fmt::Debug for FileScope {
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
     FileScope(item_tree(db, file))
 }
 
 /// 文件里各个类（含局部类、匿名类）的声明下标和二进制名，按声明下标排序。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn class_decls(db: &dyn Db, file: SourceFile) -> Arc<Vec<(DeclIdx, SmolStr)>> {
     let mut res: Vec<(DeclIdx, SmolStr)> = item_tree(db, file)
         .classes

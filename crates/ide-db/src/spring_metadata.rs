@@ -397,7 +397,7 @@ pub fn simplify_type(ty: &str) -> String {
 }
 
 /// 平台 `platform` 的依赖 jar 里的元数据。只随类路径变化。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn library_metadata(
     db: &dyn Db,
     ws: base_db::Workspace,
@@ -417,7 +417,7 @@ pub fn library_metadata(
 }
 
 /// 工作区里的元数据文件（作为资源文件传入）。生成的文件排在手写的前面。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn resource_metadata(
     db: &dyn Db,
     ws: base_db::Workspace,
@@ -496,7 +496,7 @@ fn decl_node(db: &dyn Db, file: base_db::SourceFile, decl: Option<u32>) -> Optio
 }
 
 /// 工作区里 `@ConfigurationProperties` 绑定的键。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn source_metadata(
     db: &dyn Db,
     ws: base_db::Workspace,

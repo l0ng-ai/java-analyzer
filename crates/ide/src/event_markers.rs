@@ -835,7 +835,7 @@ fn application_listener_event(db: &dyn Db, platform: hir::Platform, ty: &Ty) -> 
 }
 
 /// 工作区里由监听注解组合出来的注解的简单名。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn listener_annotation_names(db: &dyn Db) -> Arc<Vec<SmolStr>> {
     Arc::new(composed_annotations(
         db,
@@ -848,7 +848,7 @@ fn listener_annotation_names(db: &dyn Db) -> Arc<Vec<SmolStr>> {
 }
 
 /// 声明了 `ApplicationListener` 子类型的文件（间接继承的文件里不一定有这个名字）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn application_listener_files(db: &dyn Db) -> Arc<FxHashSet<FileId>> {
     Arc::new(
         hir::Platform::all(db)
@@ -860,7 +860,7 @@ fn application_listener_files(db: &dyn Db) -> Arc<FxHashSet<FileId>> {
 }
 
 /// 文件里的发布处和监听器。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn file_events(db: &dyn Db, file: SourceFile) -> Arc<FileEvents> {
     let text: &str = file.text(db);
     let publishes = text.contains("publishEvent");
@@ -903,7 +903,7 @@ fn file_events(db: &dyn Db, file: SourceFile) -> Arc<FileEvents> {
 }
 
 /// 工作区里有发布处或监听器的文件。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn workspace_events(db: &dyn Db) -> Arc<Vec<(FileId, Arc<FileEvents>)>> {
     let mut res = Vec::new();
     for (file_id, file) in workspace(db).files(db).workspace_files() {
@@ -962,7 +962,7 @@ fn same_application(db: &dyn Db, publisher: FileId, listener: FileId) -> bool {
 /// 一个文件里的全部事件标记，两个方向一次给出（编辑器画行侧图标用）。
 ///
 /// salsa 按文件缓存，两次编辑之间的重复请求直接复用结果。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub(crate) fn event_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<EventMarker>> {
     let platform = hir::Platform::of_file(db, file);
     // 类路径上没有 Spring 的工程不扫描

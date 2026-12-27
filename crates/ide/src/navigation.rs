@@ -499,6 +499,10 @@ pub(crate) fn all_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
     let mut queue = vec![class];
     while let Some(current) = queue.pop() {
         for summary in class_path.direct_subtypes(&current.binary_name(db)) {
+            // Another build output, which must not keep a class of the workspace from being refactored
+            if class_path.is_only_repackaged(&summary.name) {
+                continue;
+            }
             if summary.is_anonymous_or_local() {
                 continue;
             }
