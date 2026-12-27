@@ -3903,13 +3903,19 @@ impl InferCtx<'_> {
             // 形参类型里按接收者代换的部分也要可靠
             // 形参是参数化类型时它把类型变量定成实参里的类型（可能是捕获变量），只要那个类型
             // 在上界之内就行；按等式代换目标类型会误报，这种情形不下结论
+            // An explicitly instantiated method has a fixed result: its own
+            // type arguments cannot be widened by an enclosing target type.
+            let fixed_explicit_result = matches!(formal, Ty::TypeParam(_))
+                && matches!(arg, ast::Expr::MethodCall(inner)
+                    if inner.type_arg_list().is_some_and(|list| list.args().next().is_some()))
+                && self.call_result_is_certain(arg);
             let generic_mismatch = !simple_mismatch
                 && !bare_return
                 && !self.suppress_unresolved
                 && self.choice_is_certain(call.method, arg_list, receiver)
                 && (matches!(formal, Ty::TypeParam(_))
                     || self.candidate_subst_certain(receiver, call.method))
-                && self.type_is_certain(arg)
+                && (fixed_explicit_result || self.type_is_certain(arg))
                 && self.certainly_incompatible(&actual, &required);
             if !simple_mismatch && !generic_mismatch {
                 continue;
