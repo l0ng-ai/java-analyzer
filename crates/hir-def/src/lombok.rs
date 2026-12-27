@@ -469,6 +469,8 @@ pub struct LombokConfig {
     pub no_is_prefix: bool,
     /// `lombok.log.fieldName`
     pub log_field_name: Option<String>,
+    /// An explicitly configured non-static logger. The Lombok default is static.
+    pub log_field_is_instance: bool,
     /// `lombok.log.custom.declaration`（`@CustomLog` 的日志器）：`[日志器类型 ]工厂类型.方法(参数)`
     pub log_custom_declaration: Option<String>,
     /// `lombok.builder.className`：构建器类名的模板，`*` 换成被构建的类型名
@@ -492,7 +494,7 @@ pub struct LombokConfig {
 impl LombokConfig {
     /// 文件里写了 `config.stopBubbling = true`：再往上的目录里的 `lombok.config` 不再生效。
     pub fn stops_bubbling(text: &str) -> bool {
-        text.lines().any(|line| {
+        config_lines(text).any(|line| {
             line.split_once('=').is_some_and(|(key, value)| {
                 config_key(key) == "config.stopbubbling"
                     && value.trim().trim_matches('"').eq_ignore_ascii_case("true")
@@ -502,9 +504,18 @@ impl LombokConfig {
 
     /// 按顺序叠加一个 `lombok.config` 文件的内容。和 Lombok 一样，键不分大小写，值和 `clear` 照原样。
     pub fn apply_file(&mut self, text: &str) {
-        for line in text.lines() {
+        for line in config_lines(text) {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // Imported config files may override inherited values. Until imports
+            // are resolved, do not infer an instance logger from an older file.
+            if line
+                .strip_prefix("import")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            {
+                self.log_field_is_instance = false;
                 continue;
             }
             let cleared = line.strip_prefix("clear");
@@ -515,6 +526,7 @@ impl LombokConfig {
                     "lombok.accessors.prefix" => self.prefixes.clear(),
                     "lombok.getter.noisprefix" => self.no_is_prefix = false,
                     "lombok.log.fieldname" => self.log_field_name = None,
+                    "lombok.log.fieldisstatic" => self.log_field_is_instance = false,
                     "lombok.log.custom.declaration" => self.log_custom_declaration = None,
                     "lombok.builder.classname" => self.builder_class_name = None,
                     "lombok.fieldnameconstants.innertypename" => self.constants_type_name = None,
@@ -551,6 +563,9 @@ impl LombokConfig {
                 ("lombok.log.fieldname", '=') if !value.is_empty() => {
                     self.log_field_name = Some(value.to_owned())
                 }
+                ("lombok.log.fieldisstatic", '=') => {
+                    self.log_field_is_instance = !raw.eq_ignore_ascii_case("true");
+                }
                 ("lombok.log.custom.declaration", '=') if !value.is_empty() => {
                     self.log_custom_declaration = Some(value.to_owned())
                 }
@@ -579,6 +594,11 @@ impl LombokConfig {
     fn builder_template(&self) -> &str {
         self.builder_class_name.as_deref().unwrap_or("*Builder")
     }
+}
+
+// Lombok splits configuration on Java line terminators, not only LF.
+fn config_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
 }
 
 fn is_identifier(name: &str) -> bool {
@@ -1725,6 +1745,31 @@ pub(crate) fn apply(
         data.flags.insert(Modifiers::FINAL);
     }
 
+    // Generate the logger before class-level accessors. Lombok's instance
+    // logger has an initializer, so it never becomes a constructor/builder
+    // parameter or a wither. Records do not support non-static loggers;
+    // keep the existing conservative static placeholder for invalid config.
+    let generated_logger = logger.and_then(|logger| {
+        let log_name = config.log_field_name.as_deref().unwrap_or("log");
+        if data.field_named(log_name).is_some() {
+            return None;
+        }
+        let idx = data.fields.len();
+        let mut flags = Modifiers(Modifiers::PRIVATE | Modifiers::FINAL | Modifiers::SYNTHETIC);
+        if !config.log_field_is_instance || data.kind == ClassKind::Record {
+            flags.insert(Modifiers::STATIC);
+        }
+        data.fields.push(FieldData {
+            name: Name::new(log_name),
+            ty: logger,
+            flags,
+            decl: data.decl,
+            constant: None,
+        });
+        Some(idx)
+    });
+    let initialized = |idx| generated_logger == Some(idx) || input.initialized(idx);
+
     // 访问器
     let class_getter =
         annotated_level(&class_ann, "Getter").or((is_data || is_value).then_some(Level::Public));
@@ -1800,7 +1845,7 @@ pub(crate) fn apply(
             }
         }
         // 有初值的 final 字段没法 with
-        let withable = !is_static && !(field.flags.is_final() && input.initialized(*idx));
+        let withable = !is_static && !(field.flags.is_final() && initialized(*idx));
         if let Some(bits) = wither.and_then(Level::bits).filter(|_| withable) {
             let name = with_name(&property);
             if !declared(data, &name, 1) {
@@ -1812,25 +1857,6 @@ pub(crate) fn apply(
                     field.decl,
                 ));
             }
-        }
-    }
-
-    // 日志器字段
-    if let Some(logger) = logger {
-        let log_name = config.log_field_name.as_deref().unwrap_or("log");
-        if data.field_named(log_name).is_none() {
-            data.fields.push(FieldData {
-                name: Name::new(log_name),
-                ty: logger,
-                flags: Modifiers(
-                    Modifiers::PRIVATE
-                        | Modifiers::STATIC
-                        | Modifiers::FINAL
-                        | Modifiers::SYNTHETIC,
-                ),
-                decl: data.decl,
-                constant: None,
-            });
         }
     }
 
@@ -1896,9 +1922,7 @@ pub(crate) fn apply(
     let all_args: Vec<&(usize, FieldData)> = instance_fields
         .iter()
         .copied()
-        .filter(|(idx, f)| {
-            !(f.flags.is_final() && input.initialized(*idx) && !builder_default(*idx))
-        })
+        .filter(|(idx, f)| !(f.flags.is_final() && initialized(*idx) && !builder_default(*idx)))
         .collect();
     // 构建器设置的字段：`@Value` 的类里有初值的字段除外，`@FieldDefaults` 让它不是 final 时也一样
     let builder_args: Vec<&(usize, FieldData)> = all_args
@@ -1906,7 +1930,7 @@ pub(crate) fn apply(
         .copied()
         .filter(|(idx, _)| {
             !(is_value
-                && input.initialized(*idx)
+                && initialized(*idx)
                 && !builder_default(*idx)
                 && !has(input.annotations(*idx), "NonFinal"))
         })
@@ -1916,8 +1940,7 @@ pub(crate) fn apply(
         .iter()
         .copied()
         .filter(|(idx, f)| {
-            (f.flags.is_final() || has(input.annotations(*idx), "NonNull"))
-                && !input.initialized(*idx)
+            (f.flags.is_final() || has(input.annotations(*idx), "NonNull")) && !initialized(*idx)
         })
         .collect();
     let to_params = |list: &[&(usize, FieldData)]| -> Vec<ParamData> {
