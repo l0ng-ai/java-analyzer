@@ -546,7 +546,7 @@ pub(crate) fn file_bodies_syntax(db: &dyn Db, file: SourceFile) -> Vec<(BodyId, 
         .collect()
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn bodies_tracked(db: &dyn Db, file: SourceFile) -> std::sync::Arc<Vec<BodyId>> {
     std::sync::Arc::new(compute_bodies_in_file(db, file))
 }
@@ -1011,7 +1011,7 @@ pub(crate) fn hierarchy_is_resolved(db: &dyn Db, class: hir::ClassId) -> bool {
 }
 
 /// 按类缓存：每个方法调用、每个带类型实参的名字都要判断一次。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn hierarchy_is_resolved_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -1028,7 +1028,7 @@ fn hierarchy_is_resolved_tracked(
 }
 
 /// 按需 import 和模块导入都解析得了：只有这样，解析不了的简单名才确定是错的。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
     let platform = hir::Platform::of_file(db, file);
     let tree = hir::item_tree(db, file);
@@ -1045,7 +1045,7 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
 /// 单独报过）。每次编辑后重新计算，但方法体里的编辑通常不改变它。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let tree = hir::item_tree(db, file);
     let mut known: FxHashSet<String> = tree
@@ -1404,7 +1404,12 @@ fn unresolved_qualified_names(
             Prefix::Class(class) => match hir::member_type(db, class, &text) {
                 Some(member) => Prefix::Class(member),
                 None => {
-                    if !hierarchy_is_resolved(db, class) || typeck::lombok_involved(db, class) {
+                    let supers = hir::all_supers(db, class);
+                    let mut classes = std::iter::once(class).chain(supers.iter().copied());
+                    if !hierarchy_is_resolved(db, class)
+                        || typeck::lombok_involved(db, class)
+                            && classes.any(|class| hir::lombok_may_add_static(db, class, &text))
+                    {
                         return None;
                     }
                     return Some(unresolved_segment(&names[..idx + 2], name));
@@ -1412,7 +1417,9 @@ fn unresolved_qualified_names(
             },
             Prefix::Package(package, true) => {
                 let qualified = format!("{package}/{text}");
-                if let Some(class) = hir::lookup_class(db, platform, &qualified) {
+                if let Some(class) = hir::lookup_class(db, platform, &qualified)
+                    .or_else(|| hir::lookup_class_from(db, Some(file), &qualified))
+                {
                     Prefix::Class(class)
                 } else if package_exists(db, platform, &qualified) {
                     Prefix::Package(qualified, true)
@@ -1503,7 +1510,7 @@ pub fn suspend_used_identifiers_lru(db: &mut dyn Db, suspend: bool) {
 
 /// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
 /// 在同一次编辑上共用一次遍历。
-#[salsa::tracked(lru = 64)]
+#[salsa::tracked(returns(clone), lru = 64)]
 pub fn used_identifiers_in_file(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     let cu = base_db::parse(db, file).tree();
     Arc::new(used_identifiers(&cu))
@@ -1881,7 +1888,11 @@ fn borrowed_import(
             hir::borrowed_qualified_type(db, file, &[segments, class].concat()).is_some()
         });
         // 别的按需导入也带进同名的类型时，用到它有歧义
-        let unique = |name: &hir::Name| hir::on_demand_import_candidates(db, file, name).is_empty();
+        let used = used_identifiers_in_file(db, file);
+        let unique = |name: &hir::Name| {
+            !used.contains(name.as_str())
+                || hir::on_demand_import_candidates(db, file, name).is_empty()
+        };
         return borrowed.next().is_some_and(unique) && borrowed.all(unique);
     }
     let Some((member, qualifier)) = segments.split_last() else {
@@ -2327,7 +2338,7 @@ pub fn whole_file_diagnostics(
 
 /// 默认配置下的诊断（缓存）。语言是缓存键的一部分：不同窗口的同一文件
 /// 不能互相复用已经按另一种界面语言缓存的文案。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn default_diagnostics(
     db: &dyn Db,
     file: SourceFile,
@@ -2730,7 +2741,7 @@ fn full_groups(view: &View<'_>, groups: &mut Groups) {
 ///
 /// 只依赖体所在的成员、外层的声明头和签名级的查询：别的体里的编辑、让这个体挪动位置的编辑
 /// 都不会让它重新执行。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_basic(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -2741,7 +2752,7 @@ fn body_basic(
 }
 
 /// 同 [`body_basic`]，文件没有语法错误时一个体上的全部检查。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn body_full(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -3447,6 +3458,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let count = roots
@@ -3507,6 +3519,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
 ("/m1/a/Inherits.java", "import demo.Plain; import demo.Holder; class Inherits extends Holder { Plain.OnlyHere a; static class Nested { Plain.OnlyHere b; } }", &[]),
             ("/m1/a/ThisSuper.java", "import demo.*; class ThisSuper { Object a = Shared.Gone.this; String b = demo.Shared.Gone.super.toString(); }", &[UnresolvedName; 2]),
             ("/m1/a/StarClash.java", "import demo.sub.*; import other.*; class StarClash { Deep d; }", &[UnresolvedImport]),
+            ("/m1/a/StarUnused.java", "import demo.sub.*; import other.*; class StarUnused {}", &[]),
             ("/m1/a/Inaccessible.java", "import demo.Hidden; class Inaccessible {}", &[UnresolvedImport]),
             ("/m1/a/Excluded.java", "import demo.skip.Excluded; class Excluded1 {}", &[UnresolvedImport]),
             ("/m1/extra/OtherSet.java", "import demo.Shared; class OtherSet {}", &[UnresolvedImport]),
@@ -3564,6 +3577,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             let mut project = (**ws.project(&fx.db)).clone();
             let dir = |path: String, excludes: &[&str]| base_db::CompiledDir {
                 path: path.into(),
+                links: Vec::new(),
                 filters: vec![Arc::new(base_db::PathFilter {
                     includes: vec!["**/*.java".to_owned()],
                     excludes: excludes.iter().map(|s| s.to_string()).collect(),
@@ -3677,6 +3691,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -5648,7 +5663,7 @@ class Main {
     }
 
     /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；未知类型、
-    /// 类型变量、数组、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
+    /// 类型变量、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
     #[test]
     fn try_resource_accepts_closeable_and_uncertain_types() {
         let diags = check(
@@ -5676,8 +5691,6 @@ class Main {
     void uncertain() {
         try (Missing m = null) { }
         try (var v = missing()) { }
-        String[] arr = {};
-        try (arr) { }
         try (int i = 1) { }
     }
 }
@@ -15793,8 +15806,11 @@ class Worker extends Parent {
 //- /app/Parent.java
 package app;
 class Parent {
-    @lombok.Data Runnable task;
+    @lombok.experimental.Delegate Runnable task;
 }
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
 //- /lombok/Data.java
 package lombok;
 public @interface Data {}
@@ -15806,8 +15822,194 @@ public @interface Data {}
                 (DiagnosticCode::UninitializedFinalField, "UNSET".to_owned()),
                 (DiagnosticCode::InvalidOverride, "Override".to_owned()),
                 (DiagnosticCode::InvalidOverride, "Override".to_owned()),
+                (DiagnosticCode::InvalidOverride, "Override".to_owned()),
             ],
             "{diags:?}"
+        );
+    }
+
+    /// 只有 Lombok 可能加的东西才不报：用了 Lombok 的类里，别的检查照常。
+    #[test]
+    fn lombok_class_is_checked_except_for_what_it_generates() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data { String staticConstructor() default ""; }
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {
+    boolean lazy() default false;
+    AnyAnnotation[] onMethod() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /lombok/experimental/Accessors.java
+package lombok.experimental;
+public @interface Accessors { String[] prefix() default {}; }
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /lombok/experimental/SuperBuilder.java
+package lombok.experimental;
+public @interface SuperBuilder {}
+//- /lombok/experimental/FieldNameConstants.java
+package lombok.experimental;
+public @interface FieldNameConstants { String innerTypeName() default ""; }
+//- /lombok/experimental/WithBy.java
+package lombok.experimental;
+public @interface WithBy {}
+//- /p/Escaped.java
+package p;
+import lo\u006dbok.experimental.WithBy;
+class Escaped {
+    @WithBy int size;
+    static class Child extends Escaped {
+        @Override public Escaped withSizeBy(Object f) { return this; }
+    }
+}
+//- /p/Theme.java
+package p;
+import lombok.Data;
+@Data
+public class Theme {
+    String name;
+    public static class Status {}
+    @Override public void missing() {}
+}
+//- /p/Built.java
+package p;
+import lombok.experimental.SuperBuilder;
+@SuperBuilder
+public class Built {
+    int a;
+    static Built.BuiltBuilderImpl impl() { return null; }
+}
+//- /p/Names.java
+package p;
+import lombok.experimental.FieldNameConstants;
+@FieldNameConstants(innerTypeName = Names.NAME)
+public class Names {
+    static final String NAME = "Keys";
+    int a;
+    static class Child extends Keys { @Override public void hidden() {} }
+    static class Other extends Plain { @Override public void nothing() {} }
+}
+class Keys {}
+//- /p/Plain.java
+package p;
+class Plain {}
+//- /lombok/experimental/FieldDefaults.java
+package lombok.experimental;
+public @interface FieldDefaults {}
+//- /p/Message.java
+package p;
+import lombok.Data;
+@Data
+@lombok.experimental.FieldDefaults
+class Message {
+    String text;
+    static Object send(Message message) { return message.sendNow(); }
+}
+//- /p/Lazy.java
+package p;
+import lombok.Getter;
+class Lazy {
+    private final String host;
+    @Getter(lazy = true)
+    private final int length = host.length();
+    Lazy(String host) { this.host = host; }
+}
+//- /p/Accessor.java
+package p;
+import lombok.Getter;
+class Accessor {
+    @Getter @lombok.experimental.Accessors(prefix = "\155") int mName;
+    static class Child extends Accessor { @Override public int getName() { return 0; } }
+}
+//- /p/OnMethod.java
+package p;
+import lombok.Getter;
+class OnMethod {
+    @Getter(onMethod_ = @lombok.experimental.Delegate) Runnable task;
+    static class Child extends OnMethod { @Override public void run() {} }
+}
+//- /p/AfterTypeParams.java
+package p;
+import lombok.experimental.Delegate;
+class AfterTypeParams {
+    <T> @Delegate Comparable<String> compare() { return null; }
+    static class Child extends AfterTypeParams {
+        @Override public int compareTo(String other) { return 0; }
+    }
+}
+//- /p/ArrayBuilder.java
+package p;
+import lombok.Builder;
+class ArrayBuilder {
+    @Builder static String name(int a)[] { return null; }
+    ArrayBuilder.StringBuilder builder;
+}
+//- /p/LowerCase.java
+package p;
+import lombok.Builder;
+class LowerCase {
+    static class item {}
+    @Builder static item make(int a) { return null; }
+    LowerCase.itemBuilder item;
+}
+//- /p/Final.java
+package p;
+import lombok.Getter;
+class Final {
+    @Getter final int id;
+}
+@lombok.RequiredArgsConstructor
+class Required {
+    final int id;
+}
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {}
+//- /p/Use.java
+package p;
+class Use extends Theme {
+    Theme.Status ok;
+    Theme.StatusZz bad;
+    Built.BuiltBuilderZz none;
+    Names.Keys keys;
+    @Override public void gone() {}
+}
+"#,
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .map(|(path, code, text)| (path.as_str(), *code, text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("/p/Theme.java", DiagnosticCode::InvalidOverride, "Override"),
+                ("/p/Names.java", DiagnosticCode::InvalidOverride, "Override"),
+                (
+                    "/p/Message.java",
+                    DiagnosticCode::UnresolvedMethod,
+                    "sendNow"
+                ),
+                (
+                    "/p/Final.java",
+                    DiagnosticCode::UninitializedFinalField,
+                    "id"
+                ),
+                ("/p/Use.java", DiagnosticCode::UnresolvedType, "StatusZz"),
+                (
+                    "/p/Use.java",
+                    DiagnosticCode::UnresolvedType,
+                    "BuiltBuilderZz"
+                ),
+                ("/p/Use.java", DiagnosticCode::InvalidOverride, "Override"),
+            ]
         );
     }
 

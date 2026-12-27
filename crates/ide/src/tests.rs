@@ -678,6 +678,26 @@ fn hover_lists_annotations_on_the_declaration() {
     }
 }
 
+#[test]
+fn hover_decimal_float_constants_match_java_binary32_rounding() {
+    let fx = fixture(
+        r#"
+class HoverRounding {
+    static final boolean FIRST = 1.000000059604644775390651469779601696885595885078146238811314105987548828125f == 1.0f;
+    static final boolean SECOND = 1.000000178813934326171848530220398303114404114921853761188685894012451171875f == 1.0000002384185791015625f;
+    static final boolean CONTROL = 1.25f == 1.25f;
+}
+"#,
+    );
+    for (name, expected) in [("FIRST", "false"), ("SECOND", "false"), ("CONTROL", "true")] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert_eq!(
+            result.info.signature,
+            format!("static final boolean {name} = {expected}")
+        );
+    }
+}
+
 /// 枚举常量带上构造参数的原文，有类体时加 `{...}`，另起一行显示序数。
 #[test]
 fn hover_shows_enum_constant_arguments_and_ordinal() {
@@ -728,6 +748,31 @@ fn hover_shows_annotation_element_default_value() {
 
 /// 字段的文档注释挂在 FIELD_DECL 上：没有初始值、`final`、注解、数组、一行声明多个变量
 /// 和 Lombok 访问器都要找得到。
+#[test]
+fn hover_scientific_float_strings_match_java() {
+    let fx = fixture(
+        r#"
+class FloatStringsHover {
+    static final String FLOAT_TEXT = "" + 1.4e-45f;
+    static final String DOUBLE_TEXT = "" + 4.9e-324;
+    static final String NORMAL_TEXT = "" + 1e7f + ":" + 1.5f;
+}
+"#,
+    );
+    for (name, expected) in [
+        ("FLOAT_TEXT", r#"= "1.4E-45""#),
+        ("DOUBLE_TEXT", r#"= "4.9E-324""#),
+        ("NORMAL_TEXT", r#"= "1.0E7:1.5""#),
+    ] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert!(
+            result.info.signature.ends_with(expected),
+            "{}",
+            result.info.signature
+        );
+    }
+}
+
 #[test]
 fn hover_shows_field_docs_without_initializer() {
     let cases = [
@@ -808,6 +853,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -1462,6 +1508,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -4657,6 +4704,7 @@ class Main {}
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -4740,6 +4788,7 @@ record Pair(int a, int b) {}
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -5131,6 +5180,7 @@ class App {}
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -5278,6 +5328,7 @@ class Main extends spring.Holder {
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -5520,6 +5571,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -6652,6 +6704,27 @@ fn references_to_varargs_overload_include_method_reference() {
     assert!(reference_lines(&fx, "f(Integer", false).is_empty());
 }
 
+#[test]
+fn hover_long_float_constant_promotion_matches_java() {
+    let fx = fixture(
+        r#"
+class LongFloatHover {
+    static final boolean EQUAL = 1152921573326323713L == 1152921642045800448.0f;
+    static final boolean SECOND = 1152921710765277183L == 1152921642045800448.0f;
+    static final float DELTA = 1152921573326323713L - 1152921642045800448.0f;
+}
+"#,
+    );
+    for (name, expected) in [
+        ("EQUAL", "static final boolean EQUAL = true"),
+        ("SECOND", "static final boolean SECOND = true"),
+        ("DELTA", "static final float DELTA = 0.0f"),
+    ] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert_eq!(result.info.signature, expected);
+    }
+}
+
 /// #595：class 文件字段只有带 `ConstantValue` 属性时才是常量；`static final int X = 初始化方法()`
 /// 不能当 switch 标签或注解值。字段来自 jar，注解类型和用法来自源码。
 #[test]
@@ -7109,6 +7182,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -7313,6 +7387,7 @@ fn nested_types_of_another_library_version_come_last() {
         name: name.to_owned(),
         root: PathBuf::from(format!("/{name}")),
         source_roots: Vec::new(),
+        repackaged_jars: Vec::new(),
         compilations: Default::default(),
         language_level: None,
         api_release: None,

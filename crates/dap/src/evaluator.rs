@@ -30,7 +30,7 @@ use syntax::{
 
 use crate::{
     eval::{self, Lit},
-    fragment::{fragment_timeout, is_constant, Fragment},
+    fragment::{fragment_timeout, is_constant, narrows_to, Fragment},
     jdwp::{
         self, event_kind, reply_result, signature_to_type_name, suspend_policy, tag, FieldInfo,
         Invoke, JdwpEvent, MethodInfo, Modifier, Value, Vm,
@@ -261,10 +261,23 @@ impl Session {
         let val = self.eval_text(cx, text)?;
         if is_primitive_signature(signature) {
             let to = signature.as_bytes()[0];
-            let fits = self
-                .primitive(cx, &val)?
-                .and_then(|value| eval::primitive_tag(&value))
+            let primitive = self.primitive(cx, &val)?;
+            let fits = primitive
+                .as_ref()
+                .and_then(eval::primitive_tag)
                 .is_some_and(|from| from == to || eval::widens_to(from, to));
+            // Java assignment conversion also permits a representable
+            // integral constant expression to narrow to byte/short/char.
+            // Reuse the fragment assignment proof; parsing here does not
+            // evaluate the expression a second time or invoke any methods.
+            if !fits {
+                if let Some(value) = primitive
+                    .and_then(|value| narrows_to(value, to))
+                    .filter(|_| eval::parse(text).is_ok_and(|expr| is_constant(cx, &expr)))
+                {
+                    return Ok(value);
+                }
+            }
             anyhow::ensure!(
                 fits,
                 tr!(
@@ -345,8 +358,13 @@ impl Session {
                 } else {
                     &other
                 };
+                let promotion = eval::conditional_literal_promotion(&then, &other).or_else(|| {
+                    let a = self.conditional_numeric_tag(cx, &then)?;
+                    let b = self.conditional_numeric_tag(cx, &other)?;
+                    (a != b).then(|| if eval::widens_to(a, b) { b } else { a })
+                });
                 let value = self.eval(cx, chosen)?;
-                match (eval::conditional_literal_promotion(&then, &other), value) {
+                match (promotion, value) {
                     (Some(tag), Val::Jdwp(value, _)) => Ok(Val::Jdwp(
                         eval::convert_primitive(value, tag).map_err(anyhow::Error::msg)?,
                         None,
@@ -405,6 +423,53 @@ impl Session {
             Some((class, signature)) => Ok(Val::Type { class, signature }),
             None => Ok(Val::Package(name.to_owned())),
         }
+    }
+
+    /// For a conditional expression, obtain a definite primitive static
+    /// type without evaluating the branch. Restrict this to int/long/float/
+    /// double; narrow integral and boxed types have additional JLS rules.
+    /// Locals use their debug metadata; unknowns and fragment-local shadowing
+    /// stay conservative. No method or field value is read here.
+    fn conditional_numeric_tag(&self, cx: &Cx, expr: &ast::Expr) -> Option<u8> {
+        let tag = match expr {
+            ast::Expr::Literal(literal) => match literal.token()?.kind() {
+                SyntaxKind::INT_LITERAL => b'I',
+                SyntaxKind::LONG_LITERAL => b'J',
+                SyntaxKind::FLOAT_LITERAL => b'F',
+                SyntaxKind::DOUBLE_LITERAL => b'D',
+                _ => return None,
+            },
+            ast::Expr::ParenExpr(paren) => self.conditional_numeric_tag(cx, &paren.expr()?)?,
+            ast::Expr::UnaryExpr(unary)
+                if matches!(
+                    unary.op_token()?.kind(),
+                    SyntaxKind::PLUS | SyntaxKind::MINUS
+                ) =>
+            {
+                self.conditional_numeric_tag(cx, &unary.operand()?)?
+            }
+            ast::Expr::CastExpr(cast) => match cast.ty()?.syntax().text().to_string().as_str() {
+                "int" => b'I',
+                "long" => b'J',
+                "float" => b'F',
+                "double" => b'D',
+                _ => return None,
+            },
+            ast::Expr::NameExpr(name) if cx.fragment.is_none() => {
+                let name = name.name_ref()?.text();
+                let locals = self.visible_locals(&cx.vm, &cx.frame).ok().flatten()?;
+                let local = locals
+                    .iter()
+                    .rev()
+                    .find(|local| local.name == name.as_str())?;
+                let [tag] = local.signature.as_bytes() else {
+                    return None;
+                };
+                *tag
+            }
+            _ => return None,
+        };
+        matches!(tag, b'I' | b'J' | b'F' | b'D').then_some(tag)
     }
 
     /// 名字指的局部变量或字段。
@@ -945,8 +1010,9 @@ impl Session {
         ))
     }
 
-    /// `==` / `!=` 两边不都是数值时：字符串比较内容，别的比较引用。两边有一个是基本类型时返回 `None`
-    /// （按数值比较，包装类型拆箱）。
+    /// Live JVM references compare object identity, including strings.
+    /// Synthetic debugger string values have no VM identity yet and retain
+    /// content comparison. A primitive operand uses primitive comparison.
     fn reference_equality(
         &mut self,
         cx: &mut Cx,
@@ -962,13 +1028,13 @@ impl Session {
         if is_null(left) || is_null(right) {
             return Ok(Some(is_null(left) && is_null(right)));
         }
-        if self.is_string(left) && self.is_string(right) {
-            let a = self.string_of(cx, left)?;
-            let b = self.string_of(cx, right)?;
-            return Ok(Some(a == b));
-        }
         match (left, right) {
             (Val::Jdwp(a, _), Val::Jdwp(b, _)) => Ok(Some(a.object_id() == b.object_id())),
+            _ if self.is_string(left) && self.is_string(right) => {
+                let a = self.string_of(cx, left)?;
+                let b = self.string_of(cx, right)?;
+                Ok(Some(a == b))
+            }
             _ => Ok(Some(false)),
         }
     }

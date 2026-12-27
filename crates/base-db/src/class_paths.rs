@@ -266,6 +266,11 @@ impl ClassPaths {
             .is_some_and(|(platform, local)| self.view(platform).is_jdk_container(local))
     }
 
+    pub fn is_repackaged_container(&self, container: u32) -> bool {
+        self.locate(container)
+            .is_some_and(|(platform, local)| self.view(platform).is_repackaged_container(local))
+    }
+
     /// 容器 `container` 所在平台的 JDK 的目录；编号更小的平台上没有这个 jar 时为 `None`，按路径就能
     /// 找到它。和 [`ClassPaths::container_of_jdk`] 配成一对，用来在平台重新编号之后找回容器。
     pub fn distinguishing_jdk<'a>(

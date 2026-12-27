@@ -153,7 +153,7 @@ fn containers_on<'a>(
 }
 
 /// 目录 `dir` 下不属于任何模块的文件用离它最近的模块的平台；离几个平台的模块一样近时用工作区的。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn loose_platform(db: &dyn Db, ws: base_db::Workspace, dir: SmolStr) -> u32 {
     let platforms = ws.platforms(db);
     let dir = Path::new(dir.as_str());

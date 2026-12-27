@@ -248,6 +248,7 @@ pub(crate) mod tests {
             preview: false,
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
             dependencies: dependencies
                 .into_iter()

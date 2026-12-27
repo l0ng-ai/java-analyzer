@@ -1,6 +1,8 @@
 //! 与构建系统无关的工程模型。由 `project-model` 从 Maven / Gradle / 手动配置导入后填充。
 
 use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Bound,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -62,6 +64,8 @@ pub struct Compilation {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompiledDir {
     pub path: PathBuf,
+    /// 里面的链接到达的目录，和它在这个目录里的位置：文件可能按别的模块的路径加载
+    pub links: Vec<(Arc<vfs::LinkedDir>, PathBuf)>,
     /// 文件通过每一个过滤器才参与编译。同一个编译的目录共用过滤器
     pub filters: Vec<Arc<PathFilter>>,
 }
@@ -75,20 +79,34 @@ pub struct PathFilter {
 }
 
 impl CompiledDir {
-    /// 目录 `dir`（[`crate::file_dir`] 的形式）里的文件 `name` 是否由这个目录带进编译。
-    pub fn compiles(&self, dir: &str, name: &str) -> bool {
-        let root = self.path.to_string_lossy().replace('\\', "/");
-        let root = root.trim_end_matches('/');
-        if !crate::dir_is_within(dir, root) {
-            return false;
-        }
-        let mut path: Vec<&str> = dir[root.len()..]
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        path.push(name);
+    /// 目录 `dir`（[`crate::file_dir`] 的形式）里的文件 `name` 由这个目录带进编译时，它相对于这个目录的路径。同一个文件按几个路径加载时结果相同。
+    pub fn compiled_as(&self, dir: &str, name: &str) -> Option<String> {
+        let slashes = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let relative = |root: &Path, at: &str| {
+            let root = slashes(root);
+            let root = root.trim_end_matches('/');
+            if !crate::dir_is_within(dir, root) {
+                return None;
+            }
+            let path: Vec<&str> = at
+                .split('/')
+                .chain(dir[root.len()..].split('/'))
+                .filter(|s| !s.is_empty())
+                .chain([name])
+                .collect();
+            self.accepts(&path).then(|| path.join("/"))
+        };
+        relative(&self.path, "").or_else(|| {
+            self.links.iter().find_map(|(link, at)| {
+                let at = slashes(at);
+                link.paths().find_map(|path| relative(path, &at))
+            })
+        })
+    }
+
+    fn accepts(&self, path: &[&str]) -> bool {
         self.filters.iter().all(|filter| {
-            (filter.includes.is_empty() || filter.includes.iter().any(|p| pattern_matches(p, &path)))
+            (filter.includes.is_empty() || filter.includes.iter().any(|p| pattern_matches(p, path)))
                 // 排除一个目录就排除了里面的全部文件
                 && !(1..=path.len())
                     .any(|len| filter.excludes.iter().any(|p| pattern_matches(p, &path[..len])))
@@ -161,6 +179,10 @@ pub struct ModuleData {
     /// 构建时用的 jar，在 `dependencies` 里换成了工作区里同坐标、不同版本的模块。
     /// 类型按那个模块的源码解析；这里只用来避免把它没有、jar 里有的类报成不存在
     pub replaced_jars: Vec<Dependency>,
+    /// The jars of the build class path that `dependencies` holds as the module whose build directory
+    /// they are in, or not at all. Only for the classes in them that no module compiles, such as a
+    /// relocated library, and only where nothing else has the name. An entry may repeat
+    pub repackaged_jars: Vec<(PathBuf, Scope)>,
     /// 编译输出目录（`kind` 为 `Main` 或 `Test`），例如 Maven 的 `target/classes`、
     /// Gradle 的 `build/classes/java/main`。调试器拼运行时类路径时用；目录不一定已经存在
     pub output_dirs: Vec<SourceRoot>,
@@ -220,6 +242,45 @@ impl ProjectGraph {
         &self.libraries[id.0 as usize]
     }
 
+    /// 几个模块的源码目录里有链接指向同一个目录时，文件只按其中一个路径加载（见
+    /// [`vfs::load_sources`]）：在每个模块的编译里记下这个目录。
+    pub fn add_linked_dirs(&mut self, linked: &vfs::LinkedDirs) {
+        let mut by_path: BTreeMap<&Path, &Arc<vfs::LinkedDir>> = BTreeMap::new();
+        for link in linked.shared() {
+            by_path.extend(link.paths().map(|path| (path, link)));
+        }
+        if by_path.is_empty() {
+            return;
+        }
+        let compilations = self.modules.iter_mut().flat_map(|m| &mut m.compilations);
+        for dir in compilations.flat_map(|c| &mut c.sources) {
+            let mut links = Vec::new();
+            let mut added = HashSet::new();
+            let mut reached = HashSet::new();
+            // 链接到达的目录里也可能有这样的链接；每个目录只展开一次，所以环也会停
+            let mut expanded: HashSet<&Path> = HashSet::new();
+            let mut pending = vec![(dir.path.as_path(), PathBuf::new())];
+            while let Some((base, at)) = pending.pop() {
+                if !expanded.insert(base) {
+                    continue;
+                }
+                let inside = by_path
+                    .range::<Path, _>((Bound::Included(base), Bound::Unbounded))
+                    .take_while(|(path, _)| path.starts_with(base));
+                for (path, link) in inside {
+                    let at = at.join(path.strip_prefix(base).unwrap_or(path));
+                    if added.insert((Arc::as_ptr(link), at.clone())) {
+                        if reached.insert(Arc::as_ptr(link)) {
+                            pending.extend(link.paths().map(|path| (path, at.clone())));
+                        }
+                        links.push((Arc::clone(link), at));
+                    }
+                }
+            }
+            dir.links = links;
+        }
+    }
+
     /// 路径落在哪个模块的哪个源码根下。模块的内部根优先于其他模块的外部根。
     /// 同级时取最深的根，深度相同则取第一个。
     pub fn source_root_of(&self, path: &Path) -> Option<(ModuleId, &SourceRoot)> {
@@ -233,6 +294,21 @@ impl ProjectGraph {
                     })
             }),
         )
+    }
+
+    /// 给很多文件找源码根时用，结果同 [`Self::source_root_of`]。
+    pub fn source_root_index(&self) -> vfs::SourceRootIndex<(ModuleId, SourceRootKind)> {
+        vfs::SourceRootIndex::new(self.modules.iter().enumerate().flat_map(|(index, module)| {
+            module
+                .source_root_candidates()
+                .map(move |(path, internal, root)| {
+                    (
+                        path.to_path_buf(),
+                        internal,
+                        (ModuleId(index as u32), root.kind),
+                    )
+                })
+        }))
     }
 
     pub fn all_source_roots(&self) -> Vec<PathBuf> {
@@ -307,12 +383,14 @@ mod tests {
             let strings = |list: &[&str]| list.iter().map(|s| s.to_string()).collect();
             CompiledDir {
                 path: "/old/src".into(),
+                links: Vec::new(),
                 filters: vec![Arc::new(PathFilter {
                     includes: strings(includes),
                     excludes: strings(excludes),
                 })],
             }
-            .compiles(dir, name)
+            .compiled_as(dir, name)
+            .is_some()
         };
         assert!(compiles(&[], &[], "/old/src/demo", "A.java"));
         assert!(!compiles(&[], &[], "/old/src2/demo", "A.java"));
