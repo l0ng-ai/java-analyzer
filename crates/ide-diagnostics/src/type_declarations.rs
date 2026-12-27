@@ -97,7 +97,11 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
                     );
                 }
             }
-            kind if ast::TypeDecl::can_cast(kind) => {
+            SyntaxKind::CLASS_DECL
+            | SyntaxKind::INTERFACE_DECL
+            | SyntaxKind::ENUM_DECL
+            | SyntaxKind::RECORD_DECL
+            | SyntaxKind::ANNOTATION_TYPE_DECL => {
                 if let Some((range, name)) = local_type_redeclaration(&node, &mut local_names) {
                     push(
                         range,
