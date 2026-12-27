@@ -1445,6 +1445,176 @@ fn evaluate_fields_use_the_static_type() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Receiver casts select the declaration before JVM virtual dispatch.
+#[test]
+fn evaluate_explicit_receiver_cast_selects_methods_like_java() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("receiver-cast");
+    let source = dir.join("src/demo/ReceiverCast.java");
+    let out = dir.join("out");
+    let expressions = [
+        "((Base) child).pick(\"x\")",
+        "((Base) child).pick((String) \"x\")",
+        "((Child) child).pick(\"x\")",
+        "child.pick(\"x\")",
+        "((Base) child).hidden()",
+        "((Child) child).hidden()",
+        "Base.hidden()",
+        "Child.hidden()",
+        "((Base) null).hidden()",
+        "((Base) next()).hidden()",
+        "calls",
+        "((Contract) child).pick(\"x\")",
+        "((Contract) child).run()",
+        "((Base) child).run()",
+        "((Child) child).run()",
+        "((Contract) child).hashCode()",
+        "((Object) child).hashCode()",
+        "((Object) text).hashCode()",
+        "((Object) \"abc\").hashCode()",
+        "((CharSequence) text).length()",
+        "((CharSequence) \"abc\").length()",
+        "((String) text).length()",
+        "((Base) (Child) child).hidden()",
+        "((java.lang.Object) child).equals(child)",
+        "((Contract) child).equals(child)",
+        "((Object) strings).hashCode() == strings.hashCode()",
+        "((Object[]) strings).hashCode() == strings.hashCode()",
+        "((Cloneable) strings).hashCode() == strings.hashCode()",
+        "Contract.staticOnly()",
+        "Child.staticOnly()",
+    ];
+    // Use fixed hashCode values for user classes; compare array identity
+    // hashes within a single expression, not between JVMs.
+    let mut program = r#"package demo;
+public class ReceiverCast {
+    static int calls;
+    interface Contract {
+        int pick(Object value);
+        default int run() { return 40; }
+        static int staticOnly() { return 50; }
+    }
+    static class Base implements Contract {
+        public int pick(Object value) { return 1; }
+        public int run() { return 41; }
+        public int hashCode() { return 77; }
+        static int hidden() { return 10; }
+    }
+    static class Child extends Base {
+        public int pick(Object value) { return 2; }
+        public int pick(String value) { return 3; }
+        public int run() { return 42; }
+        public int hashCode() { return 78; }
+        static int hidden() { return 20; }
+        static int staticOnly() { calls++; return 60; }
+        int childOnly() { calls++; return 70; }
+    }
+    static Child next() { calls++; return new Child(); }
+    public static void main(String[] args) {
+        Child child = new Child();
+        String text = "abc";
+        String[] strings = {text};
+        System.out.println("stop");
+"#
+    .to_owned();
+    let line = program.lines().count();
+    for expr in expressions {
+        program.push_str(&format!("        System.out.println({expr});\n"));
+    }
+    program.push_str("    }\n}\n");
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.ReceiverCast"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success());
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(expected.len(), expressions.len());
+
+    let invalid = [
+        "((Base) child).childOnly()",
+        "((Contract) child).staticOnly()",
+        "((Object) text).length()",
+        "((Object) \"abc\").length()",
+    ];
+    let invalid_source = dir.join("invalid/demo/ReceiverCast.java");
+    let invalid_statements = invalid
+        .iter()
+        .map(|expr| format!("System.out.println({expr});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    write(
+        &invalid_source,
+        &program.replace("System.out.println(\"stop\");", &invalid_statements),
+    );
+    std::fs::create_dir_all(dir.join("invalid-out")).unwrap();
+    let result = Command::new(tool(&jdk, "javac"))
+        .args(["-encoding", "UTF-8", "-XDrawDiagnostics"])
+        .arg("-d")
+        .arg(dir.join("invalid-out"))
+        .arg(&invalid_source)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && errors.contains("4 errors"),
+        "{errors}"
+    );
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.ReceiverCast", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": source}, "breakpoints": [{"line": line}]
+        }),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut mismatches = Vec::new();
+    for (expression, expected) in expressions.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        let actual = response["body"]["result"].as_str().unwrap_or("<error>");
+        if actual != expected {
+            mismatches.push(format!(
+                "{expression}: JVM {expected}, DAP {actual} ({})",
+                response["message"]
+            ));
+        }
+    }
+    for expr in invalid {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expr, "frameId": frame, "context": "watch"}),
+        );
+        if response["success"] != json!(false) {
+            mismatches.push(format!("javac rejected {expr}, DAP accepted it"));
+        }
+    }
+    // One call to next() and one valid Child.staticOnly() above.
+    if client.evaluate(frame, "calls") != "2" {
+        mismatches.push("invalid method executed, or receiver was evaluated twice".to_owned());
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 const LOADER_JAVA: &str = r#"package demo;
 
 import java.io.File;
