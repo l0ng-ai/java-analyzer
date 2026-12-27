@@ -1060,6 +1060,53 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 // 删除未使用的形参
 // ---------------------------------------------------------------------------
 
+// Parameter removal intentionally drops the unused argument, and moving
+// parameters can reorder reads. An exception on a read (array bounds, null
+// receiver, unboxing, division, cast, etc.) is not itself a side effect.
+// Neither is the class initialization a static field or enum constant can
+// trigger. Reject writes, calls and the implicit `toString()` of a string
+// concatenation, without trying to prove that every read is total.
+fn has_argument_side_effects(sema: &Semantics<'_>, file: SourceFile, expr: &ast::Expr) -> bool {
+    expr.syntax().descendants().any(|node| {
+        if matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+            || write_target(&node).is_some()
+        {
+            return true;
+        }
+        if let Some(binary) = ast::BinaryExpr::cast(node.clone()) {
+            if binary.op_kind() == Some(SyntaxKind::PLUS)
+                && matches!(
+                    sema.type_of_expr(file, &ast::Expr::BinaryExpr(binary.clone())),
+                    Some(Ty::Class(class, _)) if class.binary_name(sema.db) == "java/lang/String"
+                )
+            {
+                // String concatenation on an arbitrary object implicitly
+                // invokes its overridable toString(). Primitive values,
+                // String, null and the final primitive wrappers are safe.
+                return [binary.lhs(), binary.rhs()].into_iter().any(|operand| {
+                    let Some(ty) = operand.and_then(|expr| sema.type_of_expr(file, &expr)) else {
+                        return true;
+                    };
+                    !ty.is_primitive()
+                        && !matches!(&ty, Ty::Null | Ty::Array(_))
+                        && !matches!(&ty, Ty::Class(class, _) if class.binary_name(sema.db) == "java/lang/String")
+                        && ty.unboxed(sema.db).is_none()
+                });
+            }
+        }
+        false
+    })
+}
+
+// Fixed arity and varargs overloads can compete after a signature rewrite,
+// even if their declared parameter counts differ.
+fn overlaps_invocation_arity(new_arity: usize, varargs: bool, other: &hir::MethodData) -> bool {
+    let new_min = new_arity.saturating_sub(usize::from(varargs));
+    let other_arity = other.params.len();
+    let other_min = other_arity.saturating_sub(usize::from(other.is_varargs()));
+    (varargs || new_arity >= other_min) && (other.is_varargs() || other_arity >= new_min)
+}
+
 /// 光标在一个没被用到的形参上：从声明和所有调用处删掉它。
 /// 只处理不参与覆写的方法（`private` 或 `static`），否则要改整条覆写链。
 pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -1118,6 +1165,17 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     else {
         return;
     };
+    let new_arity = param_ranges.len() - 1;
+    // A same-named overload at the new arity can collide with the rewritten
+    // declaration or capture an existing call, including a varargs call.
+    if data.methods.iter().enumerate().any(|(i, other)| {
+        i != method.idx as usize
+            && !other.is_constructor
+            && other.name == method_data.name
+            && overlaps_invocation_arity(new_arity, method_data.is_varargs(), other)
+    }) {
+        return;
+    }
     let Some(decl_removal) = list_element_removal(&param_ranges, idx) else {
         return;
     };
@@ -1145,18 +1203,8 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         if args.len() != param_ranges.len() {
             return;
         }
-        // 被删掉的实参不能有副作用
-        let pure = args[idx].syntax().descendants().all(|n| {
-            !matches!(
-                n.kind(),
-                SyntaxKind::METHOD_CALL
-                    | SyntaxKind::NEW_EXPR
-                    | SyntaxKind::ASSIGN_EXPR
-                    | SyntaxKind::POSTFIX_EXPR
-                    | SyntaxKind::UNARY_EXPR
-            )
-        });
-        if !pure {
+        // Keep ordinary reads available even if they could throw.
+        if has_argument_side_effects(&ctx.sema, file, &args[idx]) {
             return;
         }
         let arg_ranges: Vec<TextRange> = args.iter().map(|a| a.syntax().text_range()).collect();
@@ -1438,6 +1486,312 @@ fn needs_cast(actual: &Ty, declared: &Ty, as_argument: bool) -> bool {
     }
 }
 
+// Inline Method substitutes values for parameters, but caller argument
+// evaluation (including unboxing) is eager and ordered before the body.
+// Recognize visible exceptional evaluation without guessing about calls.
+fn inline_argument_may_throw(ctx: &AssistCtx<'_>, arg: &ast::Expr, declared: &Ty) -> bool {
+    if declared.is_primitive()
+        && ctx
+            .sema
+            .type_of_expr(ctx.file, arg)
+            .is_some_and(|ty| ty.is_reference())
+    {
+        return true;
+    }
+    arg.syntax().descendants().any(|node| {
+        let Some(expr) = ast::Expr::cast(node) else {
+            return false;
+        };
+        match expr {
+            ast::Expr::ArrayAccess(_) => true,
+            ast::Expr::FieldAccess(field) => {
+                let Some(receiver) = field.receiver() else {
+                    return false;
+                };
+                // Array length is not a regular field Definition, but
+                // evaluating it on a null array has the same eager NPE.
+                if field.name_ref().is_some_and(|name| name.text() == "length")
+                    && ctx
+                        .sema
+                        .type_of_expr(ctx.file, &receiver)
+                        .is_some_and(|ty| matches!(ty, Ty::Array(_)))
+                {
+                    return true;
+                }
+                !matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+                    && field
+                        .name_ref()
+                        .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+                        .is_some_and(|def| match def {
+                            Definition::Field(field) => hir::field_flags(ctx.db, field)
+                                .is_some_and(|flags| !flags.is_static()),
+                            _ => false,
+                        })
+            }
+            ast::Expr::BinaryExpr(binary) => {
+                let (Some(lhs), Some(rhs), Some(op)) =
+                    (binary.lhs(), binary.rhs(), binary.op_kind())
+                else {
+                    return false;
+                };
+                let (Some(left), Some(right)) = (
+                    ctx.sema.type_of_expr(ctx.file, &lhs),
+                    ctx.sema.type_of_expr(ctx.file, &rhs),
+                ) else {
+                    return false;
+                };
+                // Primitive arithmetic/comparison with a boxed operand can
+                // throw while unboxing. Reference equality does not unbox.
+                if ctx
+                    .sema
+                    .type_of_expr(ctx.file, &ast::Expr::BinaryExpr(binary.clone()))
+                    .is_some_and(|ty| ty.is_primitive())
+                    && (left.is_reference() || right.is_reference())
+                    && !(matches!(op, SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+                        && left.is_reference()
+                        && right.is_reference())
+                    && !left.contains_unknown()
+                    && !right.contains_unknown()
+                {
+                    return true;
+                }
+                if !matches!(op, SyntaxKind::SLASH | SyntaxKind::PERCENT)
+                    || matches!(
+                        left,
+                        Ty::Primitive(PrimitiveType::Float | PrimitiveType::Double)
+                    )
+                    || matches!(
+                        right,
+                        Ty::Primitive(PrimitiveType::Float | PrimitiveType::Double)
+                    )
+                {
+                    return false;
+                }
+                !ctx.sema
+                    .body_of(ctx.file, rhs.syntax())
+                    .and_then(|body| {
+                        hir::expr_constant(ctx.db, &ctx.sema.infer(body), rhs.syntax())
+                    })
+                    .is_some_and(|constant| match constant {
+                        hir::Constant::Int(n) => n != 0,
+                        hir::Constant::Long(n) => n != 0,
+                        hir::Constant::Char(n) => n != 0,
+                        _ => false,
+                    })
+            }
+            ast::Expr::CastExpr(cast) => {
+                let Some(inner) = cast.expr() else {
+                    return false;
+                };
+                let (Some(actual), Some(target)) = (
+                    ctx.sema.type_of_expr(ctx.file, &inner),
+                    ctx.sema.type_of_expr(ctx.file, &ast::Expr::CastExpr(cast)),
+                ) else {
+                    return false;
+                };
+                !actual.contains_unknown()
+                    && !target.contains_unknown()
+                    && actual.is_reference()
+                    && !matches!(actual, Ty::Null)
+                    && (target.is_primitive()
+                        || !hir::is_subtype(ctx.db, ctx.platform(), &actual, &target))
+            }
+            _ => false,
+        }
+    })
+}
+
+// Static fields and an implicit/explicit current-instance field are definite
+// shared storage between the call and the body. Arbitrary object aliases are
+// deliberately not guessed.
+fn inline_same_receiver_field(ctx: &AssistCtx<'_>, mut expr: ast::Expr) -> Option<hir::FieldId> {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        expr = paren.expr()?;
+    }
+    let (name, receiver) = match expr {
+        ast::Expr::NameExpr(name) => (name.name_ref()?, None),
+        ast::Expr::FieldAccess(field) => (field.name_ref()?, Some(field.receiver()?)),
+        _ => return None,
+    };
+    let Definition::Field(field) = ctx.sema.classify_name_ref(ctx.file, &name)? else {
+        return None;
+    };
+    (hir::field_flags(ctx.db, field)?.is_static()
+        || receiver.is_none_or(|receiver| {
+            matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+        }))
+    .then_some(field)
+}
+
+fn inline_arguments_need_temps(
+    ctx: &AssistCtx<'_>,
+    result: &ast::Expr,
+    args: &[ast::Expr],
+    uses: &[Vec<(TextRange, bool)>],
+    types: &[(Ty, Option<String>)],
+) -> bool {
+    let base = result.syntax().text_range().start();
+    let may_throw: Vec<_> = args
+        .iter()
+        .zip(types)
+        .map(|(arg, (ty, _))| inline_argument_may_throw(ctx, arg, ty))
+        .collect();
+    let first: Vec<_> = uses
+        .iter()
+        .map(|uses| uses.iter().map(|(range, _)| range.start()).min())
+        .collect();
+    for (index, uses) in uses.iter().enumerate() {
+        if may_throw[index] {
+            // An unused or entirely conditional/deferred parameter would
+            // lose the original eager exceptional evaluation.
+            let guaranteed = uses.iter().any(|(range, _)| {
+                let absolute = TextRange::new(base + range.start(), base + range.end());
+                result
+                    .syntax()
+                    .covering_element(absolute)
+                    .ancestors()
+                    .find(|node| node.kind() == SyntaxKind::NAME_EXPR)
+                    .is_some_and(|node| super::hoistable(&node, result.syntax()))
+            });
+            if !guaranteed || uses.len() != 1 {
+                return true;
+            }
+            let Some(first_use) = first[index] else {
+                return true;
+            };
+            if (index + 1..args.len()).any(|later| {
+                may_throw[later] && first[later].is_some_and(|later_use| later_use < first_use)
+            }) {
+                return true;
+            }
+            if result.syntax().descendants().any(|node| {
+                node.text_range().end() <= base + first_use
+                    && write_target(&node).is_some()
+                    && super::hoistable(&node, result.syntax())
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn inline_preserves_field_reads(
+    ctx: &AssistCtx<'_>,
+    result: &ast::Expr,
+    args: &[ast::Expr],
+    uses: &[Vec<(TextRange, bool)>],
+) -> bool {
+    let base = result.syntax().text_range().start();
+    for (arg, uses) in args.iter().zip(uses) {
+        let reads: rustc_hash::FxHashSet<_> = arg
+            .syntax()
+            .descendants()
+            .filter_map(ast::Expr::cast)
+            .filter_map(|expr| inline_same_receiver_field(ctx, expr))
+            .collect();
+        if reads.is_empty() {
+            continue;
+        }
+        if let Some(last_use) = uses.iter().map(|(range, _)| range.start()).max() {
+            if result.syntax().descendants().any(|node| {
+                node.text_range().end() <= base + last_use
+                    && write_target(&node)
+                        .flatten()
+                        .and_then(|target| inline_same_receiver_field(ctx, target))
+                        .is_some_and(|field| reads.contains(&field))
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Capture every argument (with its formal type) before a whole return or
+// single-variable initializer. This is the same evaluation point, even for
+// a conditional use in the callee. We cannot insert declarations in arbitrary
+// expressions, e.g. the right side of &&, or before an earlier call argument.
+fn inline_argument_temps(
+    ctx: &AssistCtx<'_>,
+    call: &ast::MethodCall,
+    args: &[ast::Expr],
+    types: &[(Ty, Option<String>)],
+    taken: &mut rustc_hash::FxHashSet<String>,
+) -> Option<(Vec<String>, TextEdit)> {
+    let mut expr = call.syntax().clone();
+    while let Some(parent) = expr.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+        expr = parent;
+    }
+    let parent = expr.parent()?;
+    let stmt = match parent.kind() {
+        SyntaxKind::RETURN_STMT => parent,
+        SyntaxKind::VARIABLE_DECLARATOR => {
+            let decl = ast::LocalVarDecl::cast(parent.parent()?)?;
+            if decl.declarators().count() != 1
+                || ast::VariableDeclarator::cast(parent)?
+                    .initializer()?
+                    .syntax()
+                    != &expr
+            {
+                return None;
+            }
+            decl.syntax().clone()
+        }
+        _ => return None,
+    };
+    if stmt.parent()?.kind() != SyntaxKind::BLOCK {
+        return None;
+    }
+
+    // Keep the parameter's invocation conversion, e.g. eager unboxing of an
+    // Integer passed to int. Only introduce types that can be written in this
+    // scope without new imports or unresolved method type parameters.
+    fn writable(ty: &Ty) -> bool {
+        match ty {
+            Ty::Primitive(_) => true,
+            Ty::Class(_, args) => args.is_empty(),
+            Ty::Array(element) => writable(element),
+            _ => false,
+        }
+    }
+    let formal_types: Vec<_> = types.iter().map(|(ty, _)| ty).collect();
+    if !formal_types.iter().all(|ty| writable(ty))
+        || !super::fixes::imports_for_types(ctx, &formal_types, &stmt)?.is_empty()
+    {
+        return None;
+    }
+
+    let start = stmt.text_range().start();
+    let start_index = usize::from(start);
+    let line_start = ctx.text[..start_index].rfind('\n').map_or(0, |i| i + 1);
+    let separator = if ctx.text[line_start..start_index].trim().is_empty() {
+        format!("\n{}", ctx.indent_at(start))
+    } else {
+        " ".to_owned()
+    };
+    let mut names = Vec::new();
+    let mut prefix = String::new();
+    for (arg, ty) in args.iter().zip(formal_types) {
+        let name = (1usize..)
+            .map(|n| {
+                if n == 1 {
+                    "inlinedArg".to_owned()
+                } else {
+                    format!("inlinedArg{n}")
+                }
+            })
+            .find(|name| taken.insert(name.clone()))?;
+        prefix.push_str(&format!(
+            "{} {name} = {};{separator}",
+            ty.display(ctx.db),
+            arg.syntax().text()
+        ));
+        names.push(name);
+    }
+    Some((names, TextEdit::insert(start, prefix)))
+}
+
 /// 把只有一条语句的方法内联到所有调用处，并删除方法。
 ///
 /// 只处理能确定安全的情形：方法不可被覆写（`private` / `static` / `final`）、不递归，
@@ -1469,7 +1823,10 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         || method_data.flags.visibility() == hir::Visibility::Private
         || method_data.flags.contains(hir::Modifiers::FINAL)
         || data.flags.contains(hir::Modifiers::FINAL);
-    if method_data.is_constructor || !fixed {
+    if method_data.is_constructor
+        || !fixed
+        || method_data.flags.contains(hir::Modifiers::SYNCHRONIZED)
+    {
         return;
     }
 
@@ -1630,6 +1987,13 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         statement_removal_range(ctx.text, decl.syntax().text_range()),
         "",
     )];
+    let mut taken_names: rustc_hash::FxHashSet<String> = ctx
+        .root
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::IDENT)
+        .map(|t| t.text().to_owned())
+        .collect();
     for reference in &references {
         // 递归调用、其它文件里的调用都放弃
         if reference.file_id != ctx.file_id
@@ -1657,7 +2021,10 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             .arg_list()
             .map(|l| l.args().collect())
             .unwrap_or_default();
-        if args.len() != params.len() || !args.iter().all(is_pure_argument) {
+        if args.len() != params.len()
+            || !args.iter().all(is_pure_argument)
+            || !inline_preserves_field_reads(ctx, &result, &args, &param_uses)
+        {
             return;
         }
         // 实参里的名字不能被方法体里的 lambda 形参之类的声明捕获：
@@ -1672,11 +2039,32 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             return;
         }
 
+        // Preserve eager evaluation where a safe declaration anchor exists.
+        // For other pure reads keep the normal inline action, rather than
+        // withholding it solely because an expression might throw.
+        let temp_names =
+            if inline_arguments_need_temps(ctx, &result, &args, &param_uses, &param_types) {
+                inline_argument_temps(ctx, &call, &args, &param_types, &mut taken_names).map(
+                    |(names, edit)| {
+                        edits.push(edit);
+                        names
+                    },
+                )
+            } else {
+                None
+            };
+
         // 把形参替换成实参：从后往前改，偏移才不会错位
         let mut substitutions: Vec<(TextRange, String)> = Vec::new();
         // 替换之后的方法体放进别的表达式里还要不要加括号
         let mut atomic = is_atomic(&result);
-        for ((uses, arg), (declared, cast_text)) in param_uses.iter().zip(&args).zip(&param_types) {
+        for (index, ((uses, arg), (declared, cast_text))) in
+            param_uses.iter().zip(&args).zip(&param_types).enumerate()
+        {
+            if let Some(names) = &temp_names {
+                substitutions.extend(uses.iter().map(|(range, _)| (*range, names[index].clone())));
+                continue;
+            }
             let text = arg.syntax().text().to_string();
             let text = if is_atomic(arg) {
                 text
@@ -1854,13 +2242,20 @@ pub(super) fn move_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     // 交换之后不能和同名、参数个数相同的重载混淆
-    let overloaded = class_data(db, method.class).is_some_and(|data| {
-        let this = &data.methods[method.idx as usize];
-        data.methods
-            .iter()
-            .filter(|m| m.name == this.name && m.params.len() == this.params.len())
-            .count()
-            > 1
+    let Some(data) = class_data(db, method.class) else {
+        return;
+    };
+    let Some(method_data) = data.methods.get(method.idx as usize) else {
+        return;
+    };
+    if method_data.params.len() != params.len() {
+        return;
+    }
+    let overloaded = data.methods.iter().enumerate().any(|(i, other)| {
+        i != method.idx as usize
+            && !other.is_constructor
+            && other.name == method_data.name
+            && overlaps_invocation_arity(params.len(), method_data.is_varargs(), other)
     });
     if overloaded {
         return;
@@ -1914,8 +2309,8 @@ pub(super) fn move_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 .unwrap_or_default();
             // 方法引用、实参个数对不上的调用：不能安全地改。交换会改变求值顺序，实参必须没有副作用
             if args.len() != params.len()
-                || !is_pure_argument(&args[first])
-                || !is_pure_argument(&args[second])
+                || has_argument_side_effects(&ctx.sema, file, &args[first])
+                || has_argument_side_effects(&ctx.sema, file, &args[second])
             {
                 ok = false;
                 break;

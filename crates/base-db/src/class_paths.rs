@@ -127,6 +127,18 @@ impl ClassPaths {
         }
     }
 
+    /// 平台的划分和各平台的容器都一样，磁盘上的文件也都没有变过（见 [`ClassPath::same_files`]）。
+    pub fn same_files(&self, other: &ClassPaths) -> bool {
+        self.plan == other.plan
+            && self.same_file == other.same_file
+            && self.platforms.len() == other.platforms.len()
+            && self
+                .platforms
+                .iter()
+                .zip(&other.platforms)
+                .all(|(a, b)| a.tag == b.tag && a.class_path.same_files(&b.class_path))
+    }
+
     pub fn plan(&self) -> &PlatformPlan {
         &self.plan
     }
@@ -264,6 +276,11 @@ impl ClassPaths {
     pub fn is_jdk_container(&self, container: u32) -> bool {
         self.locate(container)
             .is_some_and(|(platform, local)| self.view(platform).is_jdk_container(local))
+    }
+
+    pub fn is_repackaged_container(&self, container: u32) -> bool {
+        self.locate(container)
+            .is_some_and(|(platform, local)| self.view(platform).is_repackaged_container(local))
     }
 
     /// 容器 `container` 所在平台的 JDK 的目录；编号更小的平台上没有这个 jar 时为 `None`，按路径就能

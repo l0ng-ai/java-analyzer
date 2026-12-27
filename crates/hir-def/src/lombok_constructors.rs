@@ -20,16 +20,18 @@ use syntax::{
 use crate::{data::Import, lombok::config_key};
 
 /// 要确定的是 Lombok 往类里加的哪些成员。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Known {
     /// 有哪些构造器、各有几个形参
     Constructors,
     /// 全部成员，包括方法叫什么（字段的访问器除外，它们还受 `lombok.accessors.*` 影响）
     Members,
+    /// 成员类型（构建器、`Fields`）和静态工厂方法叫什么。没用 Lombok 的类也算确定
+    Statics,
 }
 
 /// 生成构造器的注解。
-const CONSTRUCTORS: &[&str] = &[
+pub const CONSTRUCTORS: &[&str] = &[
     "lombok.Data",
     "lombok.Value",
     "lombok.NoArgsConstructor",
@@ -198,9 +200,35 @@ const CONFIG_KEYS: &[&str] = &[
     "lombok.tostring.onlyexplicitlyincluded",
 ];
 
-/// `lombok.config` 里每一行都认得，并且都不影响构造器。不管 `stopBubbling`：多看几个外层的文件
+/// 只影响方法、成员类型和字段常量的其他键，只用于 [`Known::Constructors`]。
+const CONFIG_KEYS_FOR_COUNT: &[&str] = &[
+    "lombok.builder.classname",
+    "lombok.copyjacksonannotationstoaccessors",
+    "lombok.fielddefaults.defaultprivate",
+    "lombok.fieldnameconstants.innertypename",
+    "lombok.fieldnameconstants.uppercase",
+    "lombok.jacksonized.jacksonversion",
+    "lombok.log.apachecommons.apiversion",
+    "lombok.standardexception.addconstructorproperties",
+];
+
+/// 打开时才影响构造器的开关（小写），写成 `false` 和没写一样。只用于 [`Known::Constructors`]。
+const CONFIG_SWITCHES: &[&str] = &[
+    "lombok.fielddefaults.defaultfinal",
+    "lombok.noargsconstructor.extraprivate",
+];
+
+/// `lombok.config` 里每一行都认得，并且都不影响 `what` 是否确定。不管 `stopBubbling`：多看几个外层的文件
 /// 只会更保守。
-pub(crate) fn config_is_harmless(text: &str) -> bool {
+pub(crate) fn config_is_harmless(text: &str, what: Known) -> bool {
+    let for_count = what == Known::Constructors;
+    let harmless = |key: &str| {
+        CONFIG_KEYS.contains(&key)
+            || (for_count && CONFIG_KEYS_FOR_COUNT.contains(&key))
+            || (key.starts_with("lombok.")
+                && key.ends_with(".flagusage")
+                && !key.contains(char::is_whitespace))
+    };
     // Lombok 按 Java 的规则分行，`str::lines` 只认 `\n`
     text.split([
         '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
@@ -208,13 +236,19 @@ pub(crate) fn config_is_harmless(text: &str) -> bool {
     .map(str::trim)
     .filter(|line| !line.is_empty() && !line.starts_with('#'))
     .all(|line| {
-        line.split_once('=').is_some_and(|(key, _)| {
-            let key = config_key(key.strip_suffix(['+', '-']).unwrap_or(key));
-            CONFIG_KEYS.contains(&key.as_str())
-                || (key.starts_with("lombok.")
-                    && key.ends_with(".flagusage")
-                    && !key.contains(char::is_whitespace))
-        })
+        let Some((key, value)) = line.split_once('=') else {
+            // `clear <键>`
+            return line
+                .strip_prefix("clear")
+                .filter(|key| for_count && key.starts_with(char::is_whitespace))
+                .map(config_key)
+                .is_some_and(|key| harmless(&key) || CONFIG_SWITCHES.contains(&key.as_str()));
+        };
+        let key = config_key(key.strip_suffix(['+', '-']).unwrap_or(key));
+        harmless(&key)
+            || (for_count
+                && CONFIG_SWITCHES.contains(&key.as_str())
+                && value.trim().eq_ignore_ascii_case("false"))
     })
 }
 
@@ -390,6 +424,14 @@ fn segments(annotation: &ast::Annotation) -> Vec<SmolStr> {
     annotation.name().map(|n| n.segments()).unwrap_or_default()
 }
 
+/// 参数的值直接写成字符串，里面是普通的名字。转义、常量引用和表达式算不出来。
+fn is_plain_name(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .is_some_and(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
 /// 参数都是直接写出来的简单值。按源文本比较：转义、注释、常量引用和表达式都对不上。
 fn has_plain_arguments(annotation: &ast::Annotation) -> bool {
     let Some(args) = annotation.arg_list() else {
@@ -418,10 +460,7 @@ fn has_plain_arguments(annotation: &ast::Annotation) -> bool {
                 .and_then(|v| v.strip_suffix('"'))
                 .is_some_and(|name| !name.contains(['"', '\\'])),
             // `*` 会换成类名
-            "builderClassName" => value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .is_some_and(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')),
+            "builderClassName" => is_plain_name(value),
             "force" | "toBuilder" | "makeFinal" => matches!(value, "true" | "false"),
             "onConstructor" | "onConstructor_" => true,
             _ => false,
@@ -537,6 +576,9 @@ pub(crate) fn declares_plain_builder(class: &ast::TypeDecl, name: &str) -> bool 
 /// Lombok 往 `class` 里加的成员（`what`）是确定的。还要看整个文件（[`file_is_plain`]）和
 /// `lombok.config`（[`config_is_harmless`]）。
 pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>, what: Known) -> bool {
+    if what == Known::Statics {
+        return statics_are_known(class, imports);
+    }
     let for_count = what == Known::Constructors;
     let known = |segments: &[SmolStr], always, only_for_count, only_with_builder| {
         known_annotation(segments, imports, always).or_else(|| {
@@ -672,6 +714,99 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>, what: Known
     plain && uses_lombok && (for_count || names_are_known())
 }
 
+/// [`Known::Statics`]：名字写得明白就算得出来。
+fn statics_are_known(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {
+    let is_lombok = |segments: &[SmolStr]| may_be_lombok(&segments.join("."), class, imports);
+    // `@Data`、`@Value` 的静态工厂方法在手写了构造器时照样生成，这里没有合成
+    let has_constructor = class.body().is_some_and(|body| {
+        body.members()
+            .any(|member| matches!(member, ast::Member::ConstructorDecl(_)))
+    });
+    let named = |annotation: &ast::Annotation| {
+        let args = annotation.arg_list();
+        args.into_iter().flat_map(|args| args.args()).all(|arg| {
+            let Some(key) = arg.name_ref().map(|name| name.text()) else {
+                return true;
+            };
+            let names = matches!(
+                key.as_str(),
+                "builderClassName" | "innerTypeName" | "staticConstructor" | "staticName"
+            );
+            if key == "staticConstructor" && has_constructor {
+                return false;
+            }
+            !names
+                || arg
+                    .value_expr()
+                    .is_some_and(|value| is_plain_name(&value.syntax().text().to_string()))
+        })
+    };
+    let on_class = class
+        .modifier_list()
+        .iter()
+        .flat_map(|m| m.annotations())
+        .all(|annotation| {
+            let segments = segments(&annotation);
+            !is_lombok(&segments) || named(&annotation)
+        });
+    on_class
+        && class.body().is_none_or(|body| {
+            body.members().all(|member| match member {
+                ast::Member::ConstructorDecl(ctor) => {
+                    let modifiers = ctor.modifier_list();
+                    let mut annotations = modifiers.iter().flat_map(|m| m.annotations());
+                    annotations.all(|a| !is_lombok(&segments(&a)) || named(&a))
+                }
+                ast::Member::MethodDecl(method) => {
+                    // 泛型方法的注解可以写在类型参数后面，在语法树里属于返回类型
+                    let builder = method.syntax().children().any(|child| {
+                        child.kind() != SyntaxKind::BLOCK
+                            && child
+                                .descendants()
+                                .filter_map(ast::Annotation::cast)
+                                .map(|a| segments(&a))
+                                .any(|s| s.last().is_some_and(|n| n == "Builder") && is_lombok(&s))
+                    });
+                    let modifiers = method.modifier_list();
+                    let mut annotations = modifiers.iter().flat_map(|m| m.annotations());
+                    !builder
+                        || method.type_param_list().is_none()
+                            && modifiers
+                                .as_ref()
+                                .is_some_and(|m| m.has(SyntaxKind::STATIC_KW))
+                            && method.extra_dims() == 0
+                            && matches!(method.return_type(), None | Some(ast::Type::ClassType(_)))
+                            && annotations.all(|a| named(&a))
+                }
+                _ => true,
+            })
+        })
+}
+
+/// 往类里加成员类型的注解里，名字由 `lombok.config` 决定、或者接口上不合成的。
+pub(crate) fn adds_configured_statics(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {
+    let body = class.body();
+    let on_members = body.iter().flat_map(|body| body.members()).any(|member| {
+        has_builder(match member {
+            ast::Member::MethodDecl(method) => method.modifier_list(),
+            ast::Member::ConstructorDecl(ctor) => ctor.modifier_list(),
+            _ => None,
+        })
+    });
+    let modifiers = class.modifier_list();
+    on_members
+        || modifiers.iter().flat_map(|m| m.annotations()).any(|a| {
+            let segments = segments(&a);
+            let adds = segments.last().is_some_and(|name| {
+                matches!(
+                    name.as_str(),
+                    "Builder" | "SuperBuilder" | "FieldNameConstants"
+                )
+            });
+            adds && may_be_lombok(&segments.join("."), class, imports)
+        })
+}
+
 /// 有手写的构造器，并且都带 `@Tolerate`。只看名字，用在 [`is_known`] 的类上。
 pub(crate) fn only_tolerated_constructors(class: &ast::TypeDecl) -> bool {
     let tolerated = |constructor: &ast::ConstructorDecl| {
@@ -778,21 +913,44 @@ mod tests {
                 true,
             ),
             ("lombok.data.flagUsage = warning", true),
-            ("lombok.builder.className = *Creator", false),
-            ("lombok.fieldDefaults.defaultFinal = false", false),
+            ("lombok.builder.className = *Creator", true),
+            ("lombok.fieldDefaults.defaultPrivate = true", true),
+            ("lombok.fieldDefaults.defaultFinal = False", true),
+            ("lombok.fieldDefaults.defaultFinal = true", false),
+            ("lombok.fieldDefaults.defaultFinal = ", false),
+            ("lombok.noArgsConstructor.extraPrivate = false", true),
             ("lombok.noArgsConstructor.extraPrivate = true", false),
             ("dangerousconfig.lombok.disable = true", false),
             ("import ../shared.config", false),
-            ("clear lombok.accessors.chain", false),
+            ("clear lombok.accessors.chain", true),
+            ("clear lombok.fieldDefaults.defaultFinal", true),
+            ("clear lombok.something.new", false),
+            ("clearlombok.accessors.chain", false),
             ("clear lombok.data.flagUsage = x", false),
             ("lombok.accessors.chain", false),
             ("something.new = true", false),
         ] {
-            assert_eq!(config_is_harmless(text), harmless, "{text}");
+            assert_eq!(
+                config_is_harmless(text, Known::Constructors),
+                harmless,
+                "{text}"
+            );
         }
         for separator in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}"] {
             let text = format!("# x{separator}lombok.fieldDefaults.defaultFinal = true");
-            assert!(!config_is_harmless(&text), "{separator:?}");
+            assert!(
+                !config_is_harmless(&text, Known::Constructors),
+                "{separator:?}"
+            );
+        }
+        // 方法的名字按更严的规则
+        for (text, harmless) in [
+            ("lombok.accessors.chain = true", true),
+            ("lombok.builder.className = *Creator", false),
+            ("lombok.fieldDefaults.defaultFinal = false", false),
+            ("clear lombok.accessors.chain", false),
+        ] {
+            assert_eq!(config_is_harmless(text, Known::Members), harmless, "{text}");
         }
     }
 

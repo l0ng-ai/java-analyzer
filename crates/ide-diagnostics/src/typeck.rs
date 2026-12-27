@@ -678,9 +678,9 @@ fn maybe_constant_variable(field: &hir::FieldData) -> bool {
 /// 从 lambda 体、内部类或 guard 里引用的外层局部变量必须是 final 或 effectively final（JLS §4.12.4、
 /// §8.1.3、§14.11.1、§15.27.2），用作 try-with-resources 资源的变量也一样（JLS §14.20.3）。
 ///
-/// 只看有初值的局部变量和形参（包括 lambda、catch、foreach 的）：在可能执行到的地方被赋值或自增
-/// 自减过就不是 effectively final。没有初值的局部变量要看明确赋值，不报；可能是死代码里的赋值（javac
-/// 认为那里变量仍未赋值）不算。名字可能解析错的地方都跳过：内部类没有登记成类、继承链解析不全，
+/// 有初值的局部变量和形参（包括 lambda、catch、foreach 的）在可能执行到的地方被赋值或自增
+/// 自减过就不是 effectively final。没有初值的局部变量只在能证明重复赋值时报告；可能是死代码里的赋值
+/// （javac 认为那里变量仍未赋值）不算。名字可能解析错的地方都跳过：内部类没有登记成类、继承链解析不全，
 /// 或者祖先里有成员类型、JDK 以外的二进制类、带注解的源码类、和体里的局部类型同名的类；体里有
 /// 同名的别的局部变量或模式变量；类型位置的名字；`case` 标签。
 fn not_effectively_final(
@@ -731,7 +731,12 @@ fn not_effectively_final(
     if has_constant_condition(db, platform, result, body) {
         return;
     }
-    let mut assigned = FxHashSet::default();
+    enum CaptureWrites {
+        Ineligible,
+        Initialized,
+        Blank(Vec<SyntaxNode>),
+    }
+    let mut assigned: FxHashMap<_, CaptureWrites> = FxHashMap::default();
     for target in assignment_targets(body) {
         let Some((name, false)) = referenced_name(&target) else {
             continue;
@@ -740,7 +745,19 @@ fn not_effectively_final(
             if resolved_between(&name, result.local(id).decl_range)
                 && !may_be_unreachable(db, result, body, &target)
             {
-                assigned.insert(id);
+                // Existing initialized locals need no per-write allocation.
+                // Only blank declarations need the flow-analysis input.
+                let writes =
+                    assigned.entry(id).or_insert_with(|| {
+                        match non_final_local_initialized(db, platform, body, result.local(id)) {
+                            Some(true) => CaptureWrites::Initialized,
+                            Some(false) => CaptureWrites::Blank(Vec::new()),
+                            None => CaptureWrites::Ineligible,
+                        }
+                    });
+                if let CaptureWrites::Blank(writes) = writes {
+                    writes.push(name);
+                }
             }
         }
     }
@@ -757,19 +774,23 @@ fn not_effectively_final(
         };
         *name_count.entry(l.name.as_str()).or_default() += weight;
     }
-    assigned.retain(|&id| {
+    assigned.retain(|&id, writes| {
         let local = result.local(id);
         // `$` 开头的名字可能和 Lombok 生成的 `$lock` 之类字段同名
-        name_count.get(local.name.as_str()) == Some(&1)
+        !matches!(writes, CaptureWrites::Ineligible)
+            && name_count.get(local.name.as_str()) == Some(&1)
             && !local.name.starts_with('$')
-            && initialized_non_final(db, platform, body, local)
     });
+    if assigned.is_empty() {
+        return;
+    }
 
+    let mut reassigned = FxHashMap::default();
     for name in body
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::NAME_REF)
     {
-        let Some(id) = local_of(&name).filter(|id| assigned.contains(id)) else {
+        let Some(id) = local_of(&name).filter(|id| assigned.contains_key(id)) else {
             continue;
         };
         let local = result.local(id);
@@ -784,7 +805,17 @@ fn not_effectively_final(
             .filter(|p| p.kind() == SyntaxKind::NAME_EXPR)
             .and_then(|p| p.parent())
             .is_some_and(|p| p.kind() == SyntaxKind::RESOURCE);
+        let mut is_reassigned = || match &assigned[&id] {
+            CaptureWrites::Initialized => true,
+            CaptureWrites::Blank(writes) => *reassigned
+                .entry(id)
+                .or_insert_with(|| blank_local_reassigned(body, local.decl_range, writes)),
+            CaptureWrites::Ineligible => false,
+        };
         if is_resource {
+            if !is_reassigned() {
+                continue;
+            }
             out.push(error(
                 name.text_range(),
                 DiagnosticCode::NotEffectivelyFinal,
@@ -811,6 +842,9 @@ fn not_effectively_final(
         else {
             continue;
         };
+        if !is_reassigned() {
+            continue;
+        }
         let message = match boundary.kind() {
             SyntaxKind::LAMBDA_EXPR => base_db::tr!(
                 "lambda 表达式里引用的局部变量必须是 final 或 effectively final",
@@ -831,6 +865,74 @@ fn not_effectively_final(
             message.to_owned(),
         ));
     }
+}
+
+/// Blank locals can be effectively final if every assignment happens when
+/// definitely unassigned. Reuse the blank-final flow analysis on the local's
+/// lexical block, not the outer method (which skips deferred lambda/class bodies).
+fn blank_local_reassigned(body: &SyntaxNode, decl: TextRange, writes: &[SyntaxNode]) -> bool {
+    let mut targets = FxHashSet::default();
+    for name in writes {
+        // Compound assignment, increment/decrement, or writing the outer local
+        // from a deferred body can never satisfy the capture rule.
+        if !is_assigned_to(name.parent().as_ref())
+            || name
+                .ancestors()
+                .take_while(|a| !a.text_range().contains_range(decl))
+                .any(|a| matches!(a.kind(), SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY))
+        {
+            return true;
+        }
+        targets.insert(name.text_range());
+    }
+    let declaration = match body.covering_element(decl) {
+        syntax::NodeOrToken::Node(node) => node,
+        syntax::NodeOrToken::Token(token) => match token.parent() {
+            Some(node) => node,
+            None => return false,
+        },
+    };
+    let Some(scope) = declaration
+        .ancestors()
+        .find(|n| n.kind() == SyntaxKind::BLOCK)
+    else {
+        return false;
+    };
+    if targets.len() < 2 {
+        // Assignment in a loop can repeat even with one syntactic write.
+        // Include a loop containing its own initializer declaration; a
+        // declaration inside a fresh loop-body block instead resets each time.
+        if !writes.iter().any(|name| {
+            name.ancestors().take_while(|a| a != &scope).any(|a| {
+                matches!(
+                    a.kind(),
+                    SyntaxKind::WHILE_STMT
+                        | SyntaxKind::DO_WHILE_STMT
+                        | SyntaxKind::FOR_STMT
+                        | SyntaxKind::FOREACH_STMT
+                )
+            })
+        }) {
+            return false;
+        }
+    }
+    // Avoid making new claims about complex exceptional/switch flow from
+    // the intentionally approximate blank-final analysis.
+    if writes.iter().any(|name| {
+        !scope.text_range().contains_range(name.text_range())
+            || name.ancestors().take_while(|a| a != &scope).any(|a| {
+                matches!(
+                    a.kind(),
+                    SyntaxKind::TRY_STMT | SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_EXPR
+                )
+            })
+    }) {
+        return false;
+    }
+    let mut analysis = MaybeAssigned::new(&targets);
+    analysis.reset_at(decl, false);
+    analysis.run(&scope, false);
+    !analysis.reports().is_empty()
 }
 
 /// try-with-resources 的表达式形式（JLS §14.20.3）：只能是对 final / effectively final
@@ -1143,58 +1245,48 @@ fn may_not_complete(
     })
 }
 
-/// 没有写 `final`（也不是 Lombok 的 `val`）、声明时就有值的局部变量或形参。
-fn initialized_non_final(
+/// 没有写 `final`（也不是 Lombok 的 `val`）的局部变量或形参，按声明时是否有值筛选。
+fn non_final_local_initialized(
     db: &dyn Db,
     platform: hir::Platform,
     body: &SyntaxNode,
     local: &hir::LocalData,
-) -> bool {
+) -> Option<bool> {
     // 记录紧凑构造器的形参声明在体外
     if !body.text_range().contains_range(local.decl_range) {
-        return false;
+        return None;
     }
     let decl = match body.covering_element(local.decl_range) {
         syntax::NodeOrToken::Node(node) => node,
-        syntax::NodeOrToken::Token(token) => match token.parent() {
-            Some(node) => node,
-            None => return false,
-        },
+        syntax::NodeOrToken::Token(token) => token.parent()?,
     };
-    let Some(owner) = decl.ancestors().find(|a| {
+    let owner = decl.ancestors().find(|a| {
         matches!(
             a.kind(),
             SyntaxKind::PARAM | SyntaxKind::VARIABLE_DECLARATOR
         )
-    }) else {
-        return false;
-    };
+    })?;
     match (local.kind, owner.kind()) {
         (hir::LocalKind::Local, SyntaxKind::VARIABLE_DECLARATOR) => {
-            let Some(declarator) = ast::VariableDeclarator::cast(owner) else {
-                return false;
-            };
-            let Some(decl) = declarator
+            let declarator = ast::VariableDeclarator::cast(owner)?;
+            let decl = declarator
                 .syntax()
                 .parent()
-                .filter(|p| p.kind() == SyntaxKind::LOCAL_VAR_DECL)
-            else {
-                return false;
-            };
+                .filter(|p| p.kind() == SyntaxKind::LOCAL_VAR_DECL)?;
             // switch 的语句组里声明的变量，跳过声明直接进入后面的组时还没有赋值，在那里的赋值
             // 不影响 effectively final（javac 的流分析）
             if decl
                 .parent()
                 .is_some_and(|p| p.kind() == SyntaxKind::SWITCH_CASE)
             {
-                return false;
+                return None;
             }
-            declarator
+            (declarator
                 .name()
                 .is_some_and(|n| n.syntax().text_range() == local.decl_range)
-                && declarator.initializer().is_some()
                 && !has_final(&decl)
-                && !is_lombok_val(db, platform, &decl)
+                && !is_lombok_val(db, platform, &decl))
+            .then(|| declarator.initializer().is_some())
         }
         (
             hir::LocalKind::Param
@@ -1202,14 +1294,13 @@ fn initialized_non_final(
             | hir::LocalKind::CatchParam
             | hir::LocalKind::ForeachVar,
             SyntaxKind::PARAM,
-        ) => {
-            ast::Param::cast(owner.clone())
-                .and_then(|p| p.name())
-                .is_some_and(|n| n.syntax().text_range() == local.decl_range)
-                && !has_final(&owner)
-                && !is_lombok_val(db, platform, &owner)
-        }
-        _ => false,
+        ) => (ast::Param::cast(owner.clone())
+            .and_then(|p| p.name())
+            .is_some_and(|n| n.syntax().text_range() == local.decl_range)
+            && !has_final(&owner)
+            && !is_lombok_val(db, platform, &owner))
+        .then_some(true),
+        _ => None,
     }
 }
 
@@ -2705,7 +2796,7 @@ fn case_label_type(
 }
 
 /// 常量标签的类型能否转换成 switch 选择器的类型（JLS 14.11），和 javac 的检查一致。
-/// `None` 表示拿不准（类型参数、数组、选择器类型未知等），不报。
+/// `None` 表示拿不准（类型参数、选择器类型未知等），不报。
 fn case_label_compatible(
     db: &dyn Db,
     platform: hir::Platform,
@@ -2749,6 +2840,7 @@ fn case_label_compatible(
                 Ty::Class(..) | Ty::Array(_) => Some(false),
                 _ => None,
             },
+            Ty::Array(_) if constant.is_primitive() || is_string(db, constant) => Some(false),
             _ => None,
         },
     }
@@ -3498,7 +3590,7 @@ fn abstract_erasure_groups(db: &dyn Db, platform: hir::Platform, class: ClassId)
             if ty.contains_unknown() {
                 return None;
             }
-            erased.push(ty.display_qualified(db));
+            erased.push(erased_key(db, &ty));
         }
         let key = (name.clone(), erased.join(","));
         if !keys.contains(&key) {
@@ -3515,6 +3607,83 @@ fn is_diamond_type(ty: &ast::Type) -> bool {
         ast::Type::ClassType(class_ty)
             if class_ty.type_arg_list().is_some_and(|list| list.args().next().is_none())
     )
+}
+
+// A diamond anonymous interface with no constructor arguments and a
+// direct raw/var initializer has no target constraints on its parameters.
+// For simple independent upper bounds, the default instantiation is known;
+// this is not true for arbitrary poly-expression or incomplete contexts.
+fn raw_initializer_diamond_supertype(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    new_expr: &ast::NewExpr,
+    super_ty: &Ty,
+) -> Option<Ty> {
+    if !is_raw(db, super_ty)
+        || new_expr.qualifier().is_some()
+        || new_expr.arg_list()?.args().next().is_some()
+    {
+        return None;
+    }
+    let Ty::Class(class, _) = super_ty else {
+        return None;
+    };
+    if sema.resolve_type(file, &new_expr.ty()?).as_class() != Some(*class) {
+        return None;
+    }
+    let header = class_header(db, *class)?;
+    // Interfaces have no constructor constraints. Avoid guessing about
+    // generic class constructors or enclosing type arguments.
+    if !header.is_interface() || header.type_params.is_empty() {
+        return None;
+    }
+    let mut initializer = new_expr.syntax().clone();
+    while let Some(parent) = initializer
+        .parent()
+        .filter(|p| p.kind() == SyntaxKind::PAREN_EXPR)
+    {
+        initializer = parent;
+    }
+    let declarator = initializer
+        .parent()
+        .and_then(ast::VariableDeclarator::cast)?;
+    if declarator.initializer()?.syntax() != &initializer || declarator.extra_dims() != 0 {
+        return None;
+    }
+    let declaration = declarator.syntax().parent()?;
+    let target = match declaration.kind() {
+        SyntaxKind::LOCAL_VAR_DECL => ast::LocalVarDecl::cast(declaration)?.ty()?,
+        SyntaxKind::FIELD_DECL => ast::FieldDecl::cast(declaration)?.ty()?,
+        _ => return None,
+    };
+    if target.syntax().text() != "var" {
+        let target = sema.resolve_type(file, &target);
+        if target.as_class() != Some(*class) || !is_raw(db, &target) {
+            return None;
+        }
+    }
+    let platform = hir::Platform::of_file(db, file);
+    let mut args = Vec::with_capacity(header.type_params.len());
+    for idx in 0..header.type_params.len() {
+        let bounds = hir::type_param_bounds(
+            db,
+            hir::TypeParamId {
+                owner: hir::GenericOwner::Class(*class),
+                idx: idx as u32,
+            },
+        );
+        let bound = match bounds.as_slice() {
+            [] => Ty::object(db, platform),
+            [bound @ Ty::Class(_, args)] if args.is_empty() && !is_raw(db, bound) => bound.clone(),
+            _ => return None,
+        };
+        if bound.contains_unknown() {
+            return None;
+        }
+        args.push(bound);
+    }
+    Some(Ty::class_with_args(*class, args))
 }
 
 /// 菱形匿名类的类体检查。它没有登记成类，用推断出的父类型代替 `ClassId`：方法按父类型的
@@ -3686,9 +3855,18 @@ fn declared_erased_param_keys(
                 return None;
             }
             let erased = param.erasure(db, platform);
-            (!erased.contains_unknown()).then(|| erased.display_qualified(db))
+            (!erased.contains_unknown()).then(|| erased_key(db, &erased))
         })
         .collect()
+}
+
+/// 擦除后的类型用来比较的键。类按二进制名：方法里的局部类和同名的成员类显示出来一样，但不是同一个。
+fn erased_key(db: &dyn Db, ty: &Ty) -> String {
+    match ty {
+        Ty::Class(class, _) => class.binary_name(db).to_string(),
+        Ty::Array(element) => erased_key(db, element) + "[]",
+        _ => ty.display_qualified(db),
+    }
 }
 
 /// 两组擦除后的形参是否完全相同（每项都已知）。
@@ -3709,7 +3887,7 @@ fn erased_param_key(
     if mentions_class_param || ty.contains_unknown() || erased.contains_unknown() {
         return None;
     }
-    Some(erased.display_qualified(db))
+    Some(erased_key(db, &erased))
 }
 
 /// 方法自己的类型参数擦除成第一个上界，上界先做父类型的代换：`<O extends T>` 在
@@ -3873,7 +4051,7 @@ fn same_declared_erasure(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
         method_sig(db, method)
             .params
             .iter()
-            .map(|param| param.erasure(db, platform).display_qualified(db))
+            .map(|param| erased_key(db, &param.erasure(db, platform)))
             .collect::<Vec<_>>()
     };
     erased(a) == erased(b)
@@ -4784,12 +4962,8 @@ fn override_checks_of(
     if let Some(range) = unmatched_annotation.filter(|_| {
         hierarchy_is_resolved(db, own.hierarchy)
             && hir::lookup_class(db, platform, "java/lang/Object").is_some()
-            && !(!own.root_is_self && lombok_involved(db, own.hierarchy))
-            && !hir::all_supers(db, own.hierarchy)
-                .iter()
-                .any(|class| *class != own.hierarchy && lombok_involved(db, *class))
-            && (!(annotation_only || lombok_involved(db, own.hierarchy))
-                || certainly_overrides_nothing(db, own))
+            && !((annotation_only || lombok_in_hierarchy(db, own.hierarchy))
+                && lombok_may_add_overridden(db, own))
             // JLS 9.6.4.4 也允许显式声明的记录组件访问器标注 @Override。
             && !(own.kind == ClassKind::Record
                 && own.params.is_empty()
@@ -7359,19 +7533,63 @@ fn static_type_param(
     }
 }
 
-/// 用了 Lombok 的类里，`@Override` 的方法肯定没有覆写任何方法：父类型里没有同名的方法，也没有哪个父类型
-/// 所在的文件提到 Lombok（字段、方法上写全名的注解和补全手写的 builder 都会生成方法，类头上看不出来）。
-fn certainly_overrides_nothing(db: &dyn Db, own: &OwnMethod) -> bool {
-    std::iter::once(own.hierarchy)
-        .chain(hir::all_supers(db, own.hierarchy).iter().copied())
-        .filter(|class| !(own.root_is_self && *class == own.hierarchy))
-        .all(|class| {
-            let same_name = class_data(db, class)
-                .is_none_or(|data| data.methods.iter().any(|m| m.name == own.name));
-            let mentions_lombok = hir::class_source_file(db, class)
-                .is_some_and(|file| file.text(db).contains("lombok"));
-            !same_name && !mentions_lombok
+fn lombok_in_hierarchy(db: &dyn Db, class: ClassId) -> bool {
+    lombok_involved(db, class)
+        || hir::all_supers(db, class)
+            .iter()
+            .any(|class| lombok_involved(db, *class))
+}
+
+/// `class` 声明里的父类型名可能指向 Lombok 生成、没有合成的成员类型，查到的是别处的同名类型。
+fn lombok_may_hide_supertype(db: &dyn Db, class: ClassId) -> bool {
+    let uncertain = |class: ClassId| {
+        std::iter::once(class)
+            .chain(hir::all_supers(db, class).iter().copied())
+            .any(|class| hir::lombok_may_add_static(db, class, ""))
+    };
+    std::iter::successors(hir::outer_class(db, class), |class| {
+        hir::outer_class(db, *class)
+    })
+    .any(uncertain)
+        || hir::class_source_file(db, class).is_some_and(|file| {
+            hir::file_scope(db, file).imports().iter().any(|import| {
+                let end = import.segments.len() - usize::from(!import.is_on_demand);
+                hir::resolve_qualified_class_visible(db, file, &import.segments[..end])
+                    .is_some_and(uncertain)
+            })
         })
+}
+
+/// Lombok 可能让 `@Override` 的方法有得覆写：某个父类型多出了没有合成的同名方法，或者合成的同名方法签名不全。
+fn lombok_may_add_overridden(db: &dyn Db, own: &OwnMethod) -> bool {
+    let supers = hir::all_supers(db, own.hierarchy);
+    let hierarchy = || std::iter::once(own.hierarchy).chain(supers.iter().copied());
+    let overridable = || hierarchy().filter(|class| !(own.root_is_self && *class == own.hierarchy));
+    let same_name = |class: ClassId, matches: &dyn Fn(&hir::MethodData) -> bool| {
+        class_data(db, class).is_none_or(|data| {
+            data.methods
+                .iter()
+                .any(|m| m.name == own.name && matches(m))
+        })
+    };
+    // 导入可以写成 Unicode 转义，光看文本不够
+    let mentions_lombok = |class: ClassId| {
+        lombok_involved(db, class)
+            || hir::class_source_file(db, class)
+                .is_some_and(|file| file.text(db).contains("lombok"))
+    };
+    // 父类型的文件都没提到 Lombok，也没有同名的方法：肯定没有
+    let plain = overridable().all(|class| !same_name(class, &|_| true) && !mentions_lombok(class));
+    !plain
+        && (hierarchy().any(|class| lombok_may_hide_supertype(db, class))
+            || overridable().any(|class| {
+                mentions_lombok(class) && hir::lombok_may_add_method(db, class, &own.name)
+                    || hir::class_source_file(db, class).is_some()
+                        && same_name(class, &|m| {
+                            m.params.len() == own.params.len()
+                                && m.flags.contains(hir::Modifiers::SYNTHETIC)
+                        })
+            }))
 }
 
 /// 类或它所在的文件用了 Lombok（可能生成构造器）。
@@ -7379,33 +7597,6 @@ pub(crate) fn lombok_involved(db: &dyn Db, class: ClassId) -> bool {
     uses_lombok(db, class)
         || hir::class_source_file(db, class)
             .is_some_and(|file| hir::file_scope(db, file).imports_lombok())
-}
-
-/// Lombok 只靠类型上的这些注解生成构造器；`@Delegate`、`@Getter` 等不改变构造器。
-const LOMBOK_CONSTRUCTOR_ANNOTATIONS: &[&str] = &[
-    "NoArgsConstructor",
-    "AllArgsConstructor",
-    "RequiredArgsConstructor",
-    "Data",
-    "Value",
-    "Builder",
-    "SuperBuilder",
-    "StandardException",
-    "UtilityClass",
-    "Jacksonized",
-];
-
-/// 类型上有可能生成构造器的注解（按简单名匹配，拿不准时宁可放过）。
-fn lombok_may_add_constructors(db: &dyn Db, class: ClassId) -> bool {
-    class_header(db, class).is_some_and(|data| {
-        data.annotations.iter().any(|annotation| {
-            let path = annotation.strip_prefix('@').unwrap_or(annotation);
-            let path = path.split('(').next().unwrap_or(path);
-            path.rsplit(['.', '/', '$'])
-                .next()
-                .is_some_and(|name| LOMBOK_CONSTRUCTOR_ANNOTATIONS.contains(&name))
-        })
-    })
 }
 
 /// 继承关系成环：沿着已解析的直接父类型能从 `class` 回到它自己。
@@ -7564,8 +7755,8 @@ fn lombok_hides_constructors(
     if !lombok_involved(db, class) && !lombok_involved(db, sup) {
         return false;
     }
-    lombok_may_add_constructors(db, class)
-        || lombok_may_add_constructors(db, sup)
+    hir::lombok_adds_constructors(db, class)
+        || hir::lombok_adds_constructors(db, sup)
         || !superclass_name_is_certain(db, class, sup, sup_data, decl)
 }
 
@@ -8349,6 +8540,10 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                         if let Some(body) = body {
                             let expr = ast::Expr::NewExpr(new_expr.clone());
                             if let Some(super_ty) = sema.type_of_expr(file, &expr) {
+                                let super_ty = raw_initializer_diamond_supertype(
+                                    db, sema, file, &new_expr, &super_ty,
+                                )
+                                .unwrap_or(super_ty);
                                 anonymous_body_checks(
                                     db,
                                     sema,
@@ -11197,6 +11392,7 @@ pub(crate) fn record_constructor_initialization(
                     bool_constants: &bool_constants,
                     assigned: false,
                     reportable: None,
+                    check_local_captures: false,
                     bad_reads: Vec::new(),
                     returns: Vec::new(),
                     labeled_breaks: Vec::new(),

@@ -1,3 +1,8 @@
+//- /lombok.config
+# None of these lines changes the generated constructors
+lombok.fieldDefaults.defaultPrivate = false
+lombok.fieldDefaults.defaultFinal = false
+clear lombok.accessors.prefix
 //- /lombok/Data.java
 package lombok;
 public @interface Data {}

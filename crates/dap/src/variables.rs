@@ -5,9 +5,11 @@ use std::rc::Rc;
 use anyhow::{bail, Context};
 use base_db::{tr, trs};
 use serde_json::{json, Value as Json};
+use syntax::{ast, SyntaxKind};
 
 use crate::{
-    evaluator::{is_subtype, Cx, Val, OBJECT},
+    eval,
+    evaluator::{incomplete, is_subtype, Cx, Val, OBJECT},
     hibernate::{self, Lazy},
     jdwp::{self, signature_to_type_name, simple_name, tag, FieldInfo, Value, Vm},
     session::{FrameRef, Session, VarRef},
@@ -862,7 +864,25 @@ impl Session {
 
     /// 不用求值就能直接转换的输入。
     fn quick_value(&self, vm: &Vm, text: &str, signature: &str) -> anyhow::Result<Option<Value>> {
-        let number = text.trim_end_matches(['L', 'l', 'f', 'F', 'd', 'D']);
+        // An explicit Java numeric suffix or octal integer spelling carries
+        // type/radix information. Do not parse it as the destination type.
+        if let Some(target) = signature
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|tag| b"BSIJFD".contains(tag))
+        {
+            let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+            let octal_spelling = unsigned.len() > 1
+                && unsigned.starts_with('0')
+                && unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'_');
+            if octal_spelling || unsigned.ends_with(['L', 'l', 'f', 'F', 'd', 'D']) {
+                return Ok(typed_numeric_literal(text, target));
+            }
+        }
+        // Keep the existing convenience for directly entered plain values
+        // (e.g. typing 1.5 in a float watch without an f suffix).
+        let number = text;
         Ok(match signature.as_bytes().first() {
             Some(b'I') => number.parse().ok().map(Value::Int),
             Some(b'J') => number.parse().ok().map(Value::Long),
@@ -889,10 +909,15 @@ impl Session {
                 || signature == "Ljava/lang/Object;"
                 || signature == "Ljava/lang/CharSequence;" =>
             {
-                match text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-                    Some(inner) if !inner.contains('"') => Some(Value::Object {
+                match text
+                    .strip_prefix('"')
+                    .and_then(|t| t.strip_suffix('"'))
+                    .filter(|inner| !inner.contains('"'))
+                    .and_then(eval::unescape)
+                {
+                    Some(decoded) => Some(Value::Object {
                         tag: tag::STRING,
-                        id: vm.create_string(&unescape(inner))?,
+                        id: vm.create_string(&decoded)?,
                     }),
                     _ => None,
                 }
@@ -961,6 +986,24 @@ impl Session {
         self.truthy(&cx, &value)
     }
 
+    /// 日志断点消息里的一个 `{表达式}`：`目标 = 值` 写回程序，其余照常求值。
+    fn eval_log_expression(&mut self, cx: &mut Cx, expression: &str) -> anyhow::Result<Val> {
+        let mut expr = eval::parse(expression).map_err(anyhow::Error::msg)?;
+        while let ast::Expr::ParenExpr(paren) = &expr {
+            expr = paren.expr().context(incomplete())?;
+        }
+        match &expr {
+            ast::Expr::AssignExpr(assignment)
+                if assignment
+                    .op_token()
+                    .is_some_and(|op| op.kind() == SyntaxKind::EQ) =>
+            {
+                self.assign_in_program(cx, assignment)
+            }
+            _ => self.eval_value(cx, &expr),
+        }
+    }
+
     /// 日志断点的消息：`{表达式}` 换成求值结果。
     pub(crate) fn interpolate_log_message(&mut self, thread: u64, message: &str) -> String {
         let Ok(vm) = self.vm() else {
@@ -981,13 +1024,15 @@ impl Session {
             };
             let expression = &rest[start + 1..start + len];
             let text = match cx.as_mut() {
-                Some(cx) => match self.eval_text(cx, expression).and_then(|val| match val {
-                    Val::Str(text) => Ok(quote(&text)),
-                    val => {
-                        let (value, signature) = self.materialize(cx, val)?;
-                        Ok(self.describe(&vm, &value, signature.as_deref()).value)
-                    }
-                }) {
+                Some(cx) => match self
+                    .eval_log_expression(cx, expression)
+                    .and_then(|val| match val {
+                        Val::Str(text) => Ok(quote(&text)),
+                        val => {
+                            let (value, signature) = self.materialize(cx, val)?;
+                            Ok(self.describe(&vm, &value, signature.as_deref()).value)
+                        }
+                    }) {
                     Ok(text) => text,
                     Err(err) => format!("<{err:#}>"),
                 },
@@ -1008,6 +1053,40 @@ impl Session {
         let value = *vm.object_values(exception, &[field.id]).ok()?.first()?;
         vm.string_value(value.object_id()?).ok()
     }
+}
+
+/// Interpret only a literal (optionally signed), without reading a frame or
+/// running a method. Explicit suffixes must participate in Java widening;
+/// an int constant can narrow to a representable byte or short.
+fn typed_numeric_literal(text: &str, target: u8) -> Option<Value> {
+    fn literal(expr: ast::Expr) -> Option<Value> {
+        match expr {
+            ast::Expr::Literal(literal) => match eval::literal(&literal.token()?).ok()? {
+                eval::Lit::Value(value) => Some(value),
+                _ => None,
+            },
+            ast::Expr::UnaryExpr(unary) => {
+                let op = unary.op_token()?.kind();
+                if !matches!(op, SyntaxKind::PLUS | SyntaxKind::MINUS) {
+                    return None;
+                }
+                eval::unary(op, literal(unary.operand()?)?).ok()
+            }
+            _ => None,
+        }
+    }
+    let value = literal(eval::parse(text).ok()?)?;
+    if eval::widens_to(eval::primitive_tag(&value)?, target) {
+        return eval::convert_primitive(value, target).ok();
+    }
+    if let Value::Int(value) = value {
+        return match target {
+            b'B' => i8::try_from(value).ok().map(Value::Byte),
+            b'S' => i16::try_from(value).ok().map(Value::Short),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// 数组里客户端要的那一段 `(下标, 值)`：`start`、`count`，没有分页时最多 `MAX_ARRAY_ELEMENTS` 个。
@@ -1031,25 +1110,6 @@ fn array_slice(vm: &Vm, id: u64, args: &Json) -> anyhow::Result<Vec<(i64, Value)
     Ok((start..).zip(values).collect())
 }
 
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,7 +1119,7 @@ mod tests {
         assert_eq!(quote("a\"b\n"), "\"a\\\"b\\n\"");
         assert_eq!(char_display('x' as u16), "'x'");
         assert_eq!(char_display(0), "'\\u0000'");
-        assert_eq!(unescape("a\\nb\\\\"), "a\nb\\");
+        assert_eq!(eval::unescape("a\\nb\\\\").as_deref(), Some("a\nb\\"));
         assert_eq!(primitive_display(&Value::Double(1.0)).unwrap().0, "1.0");
     }
 }

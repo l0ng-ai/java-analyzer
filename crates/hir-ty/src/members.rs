@@ -92,7 +92,7 @@ pub fn lookup_field(
     receiver: &Ty,
     name: &str,
 ) -> Option<FieldCandidate> {
-    for ty in all_super_tys(
+    for ty in crate::subtype::member_super_tys(
         db,
         platform,
         &Subst::capture_receiver(db, platform, receiver),
@@ -185,9 +185,17 @@ pub fn inherited_field(
             continue;
         }
         let same_path = same_path && same_package(db, *current, class);
-        let subst = Subst::for_class(db, platform, *current, args);
-        for sup in crate::lower::class_supertypes(db, *current).iter() {
-            queue.push_back((sup.subst(&subst), same_path));
+        // The superclass of a raw generic receiver is erased even if its
+        // declaration fixes a concrete argument, e.g. Raw<T> extends Box<String>.
+        if raw_receiver(db, *current, args) {
+            for sup in crate::lower::class_supertypes(db, *current).iter() {
+                queue.push_back((sup.erasure(db, platform), same_path));
+            }
+        } else {
+            let subst = Subst::for_class(db, platform, *current, args);
+            for sup in crate::lower::class_supertypes(db, *current).iter() {
+                queue.push_back((sup.subst(&subst), same_path));
+            }
         }
     }
     match found.len() {
@@ -220,7 +228,7 @@ pub(crate) fn lookup_methods_where(
     let mut seen: Vec<(Vec<Ty>, usize)> = Vec::new();
     // The other declarations of a signature, with the index of the one that was kept
     let mut dropped: Vec<(usize, MethodCandidate)> = Vec::new();
-    for ty in all_super_tys(
+    for ty in crate::subtype::member_super_tys(
         db,
         platform,
         &Subst::capture_receiver(db, platform, receiver),
@@ -616,7 +624,7 @@ pub fn all_fields_matching(
 ) -> Vec<FieldCandidate> {
     let mut res: Vec<FieldCandidate> = Vec::new();
     let mut seen: Vec<Name> = Vec::new();
-    for ty in all_super_tys(
+    for ty in crate::subtype::member_super_tys(
         db,
         platform,
         &Subst::capture_receiver(db, platform, receiver),
@@ -671,7 +679,7 @@ pub fn all_methods_matching(
 ) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
     let mut seen: Vec<((Name, Vec<Ty>), usize)> = Vec::new();
-    for ty in all_super_tys(
+    for ty in crate::subtype::member_super_tys(
         db,
         platform,
         &Subst::capture_receiver(db, platform, receiver),
@@ -751,28 +759,17 @@ fn functional_candidate(
     ty: &Ty,
     id: MethodId,
 ) -> MethodCandidate {
-    let class = match ty {
-        Ty::Class(class, _) => *class,
-        _ => {
-            return MethodCandidate {
-                id,
-                subst: Subst::empty(),
-                raw: false,
-                throws: None,
-            }
-        }
-    };
+    if !matches!(ty, Ty::Class(..)) {
+        return MethodCandidate {
+            id,
+            subst: Subst::empty(),
+            raw: false,
+            throws: None,
+        };
+    }
     // 声明它的接口在 `ty` 的父类型里的样子给出类型实参
-    let args: Option<std::sync::Arc<[Ty]>> = match ty {
-        Ty::Class(_, args) if id.class == class => Some(args.clone()),
-        _ => all_super_tys(db, platform, ty)
-            .into_iter()
-            .find_map(|sup| match sup {
-                Ty::Class(c, args) if c == id.class => Some(args),
-                _ => None,
-            }),
-    };
-    let args = args.as_deref().unwrap_or(&[]);
+    let declaring = crate::subtype::find_super_keeping_raw(db, platform, ty, id.class);
+    let args = declaring.as_ref().map_or(&[][..], Ty::type_args);
     MethodCandidate {
         id,
         subst: Subst::for_class(db, platform, id.class, args),
@@ -849,14 +846,14 @@ fn canonical_params(params: &[Ty], method: MethodId, class: ClassId) -> Vec<Ty> 
 /// 合法的函数式接口描述符。
 ///
 /// 按类缓存，并且只看各个接口的签名：用到 lambda 的体依赖它，而不是接口和它的父接口的全部签名。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn functional_method_id(db: &dyn Db, _ws: base_db::Workspace, class: ClassId) -> Option<MethodId> {
     // 泛型抽象方法也返回：形参类型还要用它来“绑定”，是否合法由调用处的诊断判断
     single_abstract_method(db, class)
 }
 
 /// 唯一抽象方法是泛型方法时返回它（诊断用）。
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 fn generic_functional_method_id(
     db: &dyn Db,
     _ws: base_db::Workspace,

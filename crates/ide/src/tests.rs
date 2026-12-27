@@ -678,6 +678,26 @@ fn hover_lists_annotations_on_the_declaration() {
     }
 }
 
+#[test]
+fn hover_decimal_float_constants_match_java_binary32_rounding() {
+    let fx = fixture(
+        r#"
+class HoverRounding {
+    static final boolean FIRST = 1.000000059604644775390651469779601696885595885078146238811314105987548828125f == 1.0f;
+    static final boolean SECOND = 1.000000178813934326171848530220398303114404114921853761188685894012451171875f == 1.0000002384185791015625f;
+    static final boolean CONTROL = 1.25f == 1.25f;
+}
+"#,
+    );
+    for (name, expected) in [("FIRST", "false"), ("SECOND", "false"), ("CONTROL", "true")] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert_eq!(
+            result.info.signature,
+            format!("static final boolean {name} = {expected}")
+        );
+    }
+}
+
 /// 枚举常量带上构造参数的原文，有类体时加 `{...}`，另起一行显示序数。
 #[test]
 fn hover_shows_enum_constant_arguments_and_ordinal() {
@@ -728,6 +748,31 @@ fn hover_shows_annotation_element_default_value() {
 
 /// 字段的文档注释挂在 FIELD_DECL 上：没有初始值、`final`、注解、数组、一行声明多个变量
 /// 和 Lombok 访问器都要找得到。
+#[test]
+fn hover_scientific_float_strings_match_java() {
+    let fx = fixture(
+        r#"
+class FloatStringsHover {
+    static final String FLOAT_TEXT = "" + 1.4e-45f;
+    static final String DOUBLE_TEXT = "" + 4.9e-324;
+    static final String NORMAL_TEXT = "" + 1e7f + ":" + 1.5f;
+}
+"#,
+    );
+    for (name, expected) in [
+        ("FLOAT_TEXT", r#"= "1.4E-45""#),
+        ("DOUBLE_TEXT", r#"= "4.9E-324""#),
+        ("NORMAL_TEXT", r#"= "1.0E7:1.5""#),
+    ] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert!(
+            result.info.signature.ends_with(expected),
+            "{}",
+            result.info.signature
+        );
+    }
+}
+
 #[test]
 fn hover_shows_field_docs_without_initializer() {
     let cases = [
@@ -808,6 +853,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -1462,6 +1508,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -3275,6 +3322,24 @@ fn assist_flip_binary_requires_operands_that_can_swap() {
 }
 
 #[test]
+fn remove_redundant_else_preserves_mixed_layout_and_local_type_scope() {
+    let fx = fixture("class C { int f(boolean b){int value=0;if(b)return -1;e$0lse {value+=1;\n    value+=2;\n}return value;} }");
+    let text = assist(&fx, "remove_redundant_else").unwrap();
+    assert!(
+        text.contains("return -1;\n{value+=1;\n    value+=2;\n}"),
+        "{text}"
+    );
+    assert!(!text.contains("else"), "{text}");
+    let fx = fixture("class C { static class Kind {} int f(boolean b){if(b)return -1; e$0lse {\n    class Kind {}\n}\nreturn new Kind().hashCode();} }");
+    let text = assist(&fx, "remove_redundant_else").unwrap();
+    assert!(
+        text.contains("return -1;\n{\n    class Kind {}\n}\nreturn new Kind()"),
+        "{text}"
+    );
+    assert!(!text.contains("else"), "{text}");
+}
+
+#[test]
 fn assist_flip_equals_allows_deliberate_null_and_order_changes() {
     for (body, flipped) in [
         (r#"return "x".eq$0uals(s);"#, r#"s.equals("x")"#),
@@ -3404,6 +3469,22 @@ fn assist_convert_to_enhanced_for_rejects_modified_collections() {
     );
     let text = assist(&fx, "convert_to_enhanced_for").unwrap();
     assert!(text.contains("for (int value : values) {"), "{text}");
+}
+
+#[test]
+fn switch_arrow_keeps_inline_statement_spans_and_combined_null_default() {
+    let fx = fixture("class C { int f(int n){int x=0;sw$0itch(n){case 0: x=1; x+=2;break;default:x=4;}return x;} }");
+    let text = assist(&fx, "switch_to_arrow").unwrap();
+    assert!(text.contains("case 0 -> {\n    x=1; x+=2;"), "{text}");
+    assert_eq!(text.matches("switch(n)").count(), 1, "{text}");
+    let fx = fixture("class C { int f(int n){sw$0itch(n){case 0:return 1;default:return 2;}} }");
+    let text = assist(&fx, "switch_to_arrow").unwrap();
+    assert_eq!(text.matches("switch(n)").count(), 1, "{text}");
+    assert!(text.contains("case 0 -> {\n    return 1;"), "{text}");
+    assert!(text.contains("default -> {\n    return 2;"), "{text}");
+    let fx = fixture("class C { String f(String s){String r;sw$0itch(s){case \"x\":r=\"x\";break;case null, default:r=\"other\";}return r;} }");
+    let text = assist(&fx, "switch_to_arrow").unwrap();
+    assert!(text.contains("case null, default ->"), "{text}");
 }
 
 #[test]
@@ -4245,6 +4326,82 @@ class Main { int f() { return Util.twice(1, 2) + Util.twice(3, 4); } }
 }
 
 #[test]
+fn remove_unused_parameter_preserves_argument_side_effects_and_overloads() {
+    for source in [
+        "class Main { private int f(int unused) { return 7; } int g(int x) { return f(x++); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int x) { return f(--x); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int x) { return f(x = 2); } }",
+        "class Main { int side() { return 3; } private int f(int unused) { return 7; } int g() { return f(side()); } }",
+        "class Main { private int f(Object unused) { return 7; } int g() { return f(new Object()); } }",
+        r#"class Main { private int f(String unused) { return 7; } int g(Object obj) { return f("v=" + obj); } }"#,
+        "class Main { private int f(int unused) { return 7; } private int f() { return 8; } int g() { return f(0); } }",
+        "class Main { private int f(int unused) { return 7; } private int f(String... values) { return 8; } int g() { return f(0); } }",
+    ] {
+        assert!(assist_on_selection(source, "unused", "remove_unused_parameter").is_none(), "{source}");
+    }
+    for source in [
+        "class Main { private int f(int unused) { return 7; } int g(int n) { return f(1 / n); } }",
+        "class Main { int value; private int f(int unused) { return 7; } int g(Main obj) { return f(obj.value); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int[] a) { return f(a[0]); } }",
+        "class Main { private int f(int unused) { return 7; } int g(Integer boxed) { return f(boxed); } }",
+        "class Main { private int f(int unused) { return 7; } int g(Integer boxed) { return f(boxed + 1); } }",
+        "class Main { private int f(String unused) { return 7; } int g(Object obj) { return f((String) obj); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int[] items) { return f(items.length); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int a, int b) { return f(a / b); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int a) { return f(-a); } }",
+        "class Main { private int f(boolean unused) { return 7; } int g(boolean x) { return f(!x); } }",
+        r#"class Main { private int f(String unused) { return 7; } int g(String x) { return f("v=" + x); } }"#,
+        "class Main { private int f(int unused) { return 7; } int g() { return f(1); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int n) { return f(n); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int n) { return f(n + 1); } }",
+        "class Main { private int f(String unused) { return 7; } int g(String s) { return f(s); } }",
+        "class Main { int value; private int f(int unused) { return 7; } int g() { return f(this.value); } }",
+        "class Main { static int value; private int f(int unused) { return 7; } int g() { return f(value); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int n) { return f(n / 2); } }",
+        "class Main { private int f(int unused) { return 7; } int g(boolean flag) { return f(flag ? 1 : 2); } }",
+        "class Main { private int f(int unused) { return 7; } int g(long n) { return f((int) n); } }",
+        "class Main { private int f(Object unused) { return 7; } int g() { return f(1); } }",
+        "class Main { private int f(String unused) { return 7; } int g() { return f(null); } }",
+        "class Main { volatile int value; private int f(int unused) { return 7; } int g() { return f(value); } }",
+        "class Main { static class Other { static int value = 7; } private int f(int unused) { return 7; } int g() { return f(Other.value); } }",
+        "class Main { enum Mode { A } private int f(Mode unused) { return 7; } int g() { return f(Mode.A); } }",
+    ] {
+        assert!(assist_on_selection(source, "unused", "remove_unused_parameter").is_some(), "{source}");
+    }
+}
+
+#[test]
+fn move_parameter_preserves_argument_side_effects_and_overloads() {
+    for (source, first, second) in [
+        ("class Main { private int f(int first, int second) { return first + second; } int g(int x) { return f(x++, x); } }", "first", "second"),
+        ("class Main { private int f(int first, int second) { return first + second; } int g(int x) { return f(x, --x); } }", "first", "second"),
+        ("class Main { private int f(int first, int second) { return first + second; } int g(int x) { return f(x = 2, x); } }", "first", "second"),
+        ("class Main { int side() { return 1; } private int f(int first, int second) { return first + second; } int g() { return f(side(), side()); } }", "first", "second"),
+        (r#"class Main { private String f(String first, String second) { return first + second; } String g(Object x, Object y) { return f("v=" + x, "v=" + y); } }"#, "first", "second"),
+        ("class Main { private int f(int first, String second) { return 7; } private int f(Object... values) { return 8; } int g() { return f(1, \"x\") + f(\"x\", 1); } }", "first", "second"),
+    ] {
+        assert!(assist_on_selection(source, first, "move_parameter_right").is_none(), "{source}");
+        assert!(assist_on_selection(source, second, "move_parameter_left").is_none(), "{source}");
+    }
+    for source in [
+        "class Main { int value; private int f(int first, int second) { return first + second; } int g(int n, Main obj) { return f(1 / n, obj.value); } }",
+        "class Main { private int f(int first, int second) { return first + second; } int g(Integer boxed, int n) { return f(boxed, 1 / n); } }",
+        "class Main { private int f(int first, int second) { return first + second; } int g(int[] a, int n) { return f(a[0], 1 / n); } }",
+        "class Main { int value; private int f(int first, int second) { return first - second; } int g(Main user, int[] items) { return f(user.value, items.length); } }",
+        "class Main { private int f(int first, int second) { return first - second; } int g(int x, int y) { return f(-x, y / x); } }",
+        "class Main { private int f(int first, int second) { return first - second; } int g(int n) { return f(n + 1, 3); } }",
+        "class Main { private int f(int first, int second) { return first + second; } int g(int n) { return f(1 / n, 3); } }",
+        "class Main { private int f(int first, int second) { return first + second; } int g(Integer boxed) { return f(boxed, 3); } }",
+        "class Main { int a, b; private int f(int first, int second) { return first - second; } int g() { return f(this.a, this.b); } }",
+        "class Main { private int f(int first, int second) { return first - second; } int g(int n) { return f(n / 2, n + 1); } }",
+        "class Main { volatile int v; private int f(int first, int second) { return first + second; } int g(int x) { return f(v, x); } }",
+    ] {
+        assert!(assist_on_selection(source, "first", "move_parameter_right").is_some(), "{source}");
+        assert!(assist_on_selection(source, "second", "move_parameter_left").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_invert_if() {
     let fx = fixture(
         "class Main {\n    int f(int a) {\n        i$0f (a == 0) {\n            return 1;\n        } else {\n            return 2;\n        }\n    }\n}\n",
@@ -4361,6 +4518,46 @@ fn assist_inline_method() {
         "class Main {\n    private int tw$0ice(int n) { return n + n; }\n    int g() { return 1; }\n    int f() { return twice(g()); }\n}\n",
     );
     assert!(assist(&fx, "inline_method").is_none());
+}
+
+#[test]
+fn inline_method_preserves_eager_argument_evaluation() {
+    // Explicit writes to the same field and synchronized methods must still
+    // be rejected even when ordinary read arguments are allowed.
+    for (source, name) in [
+        ("class Main { static int count; private static int change(int x) { return count++ + x; } int g() { return change(count); } }", "change"),
+        ("class Main { private synchronized int locked(int x) { return x + 1; } int g() { return locked(3); } }", "locked"),
+    ] {
+        assert!(assist_on_selection(source, name, "inline_method").is_none(), "{source}");
+    }
+    // A whole return or single-variable initializer can evaluate arguments
+    // in separate statements. This keeps the original exception and order.
+    for (source, name, expected) in [
+        ("class Main { private static int remove(int x) { return 7; } int g(int n) { return remove(1 / n); } }", "remove", "int inlinedArg = 1 / n; return 7;"),
+        ("class Main { private static int choose(boolean run, int x) { return run ? x : 7; } int g(int n) { return choose(false, 1 / n); } }", "choose", "boolean inlinedArg = false; int inlinedArg2 = 1 / n; return inlinedArg ? inlinedArg2 : 7;"),
+        ("class Main { int value; private static int reorder(int a, int b) { return b + a; } int g(int n, Main obj) { return reorder(1 / n, obj.value); } }", "reorder", "int inlinedArg = 1 / n; int inlinedArg2 = obj.value; return inlinedArg2 + inlinedArg;"),
+        ("class Main { private int skip(int x) { return 7; } int g(Integer boxed) { return skip(boxed); } }", "skip", "int inlinedArg = boxed; return 7;"),
+        ("class Main { private int skip(int x) { return 7; } int g(String[] items) { return skip(items.length); } }", "skip", "int inlinedArg = items.length; return 7;"),
+        ("class Main { static int count; private static int change(int x) { return count++ + x; } int g(int n) { return change(1 / n); } }", "change", "int inlinedArg = 1 / n; return count++ + inlinedArg;"),
+        (r#"class Main { String name; private String choose(boolean ok, String s) { return ok ? s : ""; } String g(Main user) { return choose(false, user.name); } }"#, "choose", r#"boolean inlinedArg = false; String inlinedArg2 = user.name; return inlinedArg ? inlinedArg2 : "";"#),
+        (r#"class Main { private String choose(boolean ok, String s) { return ok ? s : ""; } String g(String[] items) { String value = choose(false, items[0]); return value; } }"#, "choose", r#"boolean inlinedArg = false; String inlinedArg2 = items[0]; String value = inlinedArg ? inlinedArg2 : "";"#),
+        ("class Main { private int skip(int x) { return 7; } int g(int inlinedArg, int n) { return skip(1 / n); } }", "skip", "int inlinedArg2 = 1 / n; return 7;"),
+    ] {
+        let text = assist_on_selection(source, name, "inline_method").expect(source);
+        assert!(text.contains(expected), "{text}");
+    }
+    // Keep normal inline actions available, including nested expressions
+    // with no safe place to insert a temporary, as on the original assist.
+    for (source, name) in [
+        ("class Main { private static int skip(int x) { return 7; } int g(int n) { return skip(n); } }", "skip"),
+        ("class Main { private static int choose(boolean b, int x) { return b ? x : 7; } int g(int n) { return choose(false, n); } }", "choose"),
+        ("class Main { private static int pass(int x) { return x + 1; } int g(int n) { return pass(1 / n); } }", "pass"),
+        ("class Main { private static int swap(int a, int b) { return b + a; } int g(int x, int y) { return swap(x, y); } }", "swap"),
+        ("class Main { static int other, value; private static int change(int x) { return other++ + x; } int g() { return change(value); } }", "change"),
+        (r#"class Main { private String choose(boolean ok, String s) { return ok ? s : ""; } String g(boolean flag, String[] items) { return flag ? choose(false, items[0]) : ""; } }"#, "choose"),
+    ] {
+        assert!(assist_on_selection(source, name, "inline_method").is_some(), "{source}");
+    }
 }
 
 #[test]
@@ -4632,6 +4829,7 @@ class Main {}
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -4715,6 +4913,7 @@ record Pair(int a, int b) {}
             output_dirs: Vec::new(),
             encoding: None,
             replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -4782,6 +4981,154 @@ fn anonymous_to_lambda_rejects_implicit_this() {
     );
     let text = assist(&fx, "anonymous_to_lambda").unwrap();
     assert!(text.contains("Runnable r = () -> log(count);"), "{text}");
+}
+
+#[test]
+fn method_ref_to_lambda_accepts_simple_bound_receivers() {
+    for (expression, expected) in [
+        ("field::g$0et", "() -> field.get()"),
+        ("this.field::g$0et", "() -> this.field.get()"),
+        ("nullable::g$0et", "() -> nullable.get()"),
+        ("nullable.field::g$0et", "() -> nullable.field.get()"),
+        ("(nullable)::g$0et", "() -> (nullable).get()"),
+        ("array[i]::g$0et", "() -> array[i].get()"),
+        ("this::g$0et", "() -> this.get()"),
+        ("super::g$0et", "() -> super.get()"),
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class Base {{ int get() {{ return 1; }} }}
+class C extends Base {{
+    C field;
+    F f(C nullable, C[] array, int i) {{ return {expression}; }}
+}}
+"#
+        );
+        let text = assist(&fixture(&source), "method_ref_to_lambda")
+            .unwrap_or_else(|| panic!("missing assist for {expression}"));
+        assert!(text.contains(expected), "{expression}: {text}");
+    }
+
+    for declaration in [
+        "final C stable = new C();",
+        "C stable = new C();",
+        "C stable = make();",
+        "final C stable; stable = make();",
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class C {{
+    int get() {{ return 1; }}
+    C make() {{ return new C(); }}
+    F f() {{ {declaration} return stable::g$0et; }}
+}}
+"#
+        );
+        let text = assist(&fixture(&source), "method_ref_to_lambda")
+            .unwrap_or_else(|| panic!("missing assist for {declaration}"));
+        assert!(text.contains("() -> stable.get()"), "{text}");
+    }
+}
+
+#[test]
+fn method_ref_to_lambda_rejects_effectful_receivers_and_mutable_local_captures() {
+    for expression in [
+        "make()::g$0et",
+        "make().field::g$0et",
+        "new C()::g$0et",
+        "new C().field::g$0et",
+        "(nullable = field)::g$0et",
+        "array[i++]::g$0et",
+        "array[nextIndex()]::g$0et",
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class C {{
+    static C make() {{ return new C(); }}
+    static int nextIndex() {{ return 0; }}
+    C field;
+    int get() {{ return 1; }}
+    F f(C nullable, C[] array, int i) {{ return {expression}; }}
+}}
+"#
+        );
+        assert!(
+            assist(&fixture(&source), "method_ref_to_lambda").is_none(),
+            "{expression}"
+        );
+    }
+    for source in [
+        r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f() { C stable = new C(); F result = stable::g$0et; stable = new C(); return result; }
+}
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    C field;
+    int get() { return 1; }
+    F f(C stable) { F result = stable.field::g$0et; stable = new C(); return result; }
+}
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f(C stable) { F result = stable::g$0et; (stable) = new C(); return result; }
+}
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f(C[] array, int i) { F result = array[i]::g$0et; i++; return result; }
+}
+"#,
+    ] {
+        assert!(
+            assist(&fixture(source), "method_ref_to_lambda").is_none(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn method_ref_to_lambda_avoids_parameter_name_collisions() {
+    let source = r#"
+interface F { int run(int i); }
+class C {
+    static int twice(int n) { return n * 2; }
+    F f(int i) { return C::tw$0ice; }
+}
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("i2 -> C.twice(i2)"), "{text}");
+    let source = r#"
+interface F { int run(C c); }
+class C {
+    int get() { return 1; }
+    F f(C c) { return C::g$0et; }
+}
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("c2 -> c2.get()"), "{text}");
+}
+
+#[test]
+fn method_ref_to_lambda_avoids_java_keywords() {
+    let source = r#"
+interface F { int run(Class c); }
+class Class { int read() { return 6; } }
+class Main { F f() { return Class::re$0ad; } }
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("arg -> arg.read()"), "{text}");
 }
 
 #[test]
@@ -4958,6 +5305,7 @@ class App {}
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -5105,6 +5453,7 @@ class Main extends spring.Holder {
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -5347,6 +5696,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -6479,6 +6829,27 @@ fn references_to_varargs_overload_include_method_reference() {
     assert!(reference_lines(&fx, "f(Integer", false).is_empty());
 }
 
+#[test]
+fn hover_long_float_constant_promotion_matches_java() {
+    let fx = fixture(
+        r#"
+class LongFloatHover {
+    static final boolean EQUAL = 1152921573326323713L == 1152921642045800448.0f;
+    static final boolean SECOND = 1152921710765277183L == 1152921642045800448.0f;
+    static final float DELTA = 1152921573326323713L - 1152921642045800448.0f;
+}
+"#,
+    );
+    for (name, expected) in [
+        ("EQUAL", "static final boolean EQUAL = true"),
+        ("SECOND", "static final boolean SECOND = true"),
+        ("DELTA", "static final float DELTA = 0.0f"),
+    ] {
+        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        assert_eq!(result.info.signature, expected);
+    }
+}
+
 /// #595：class 文件字段只有带 `ConstantValue` 属性时才是常量；`static final int X = 初始化方法()`
 /// 不能当 switch 标签或注解值。字段来自 jar，注解类型和用法来自源码。
 #[test]
@@ -6936,6 +7307,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         output_dirs: Vec::new(),
         encoding: None,
         replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -6998,6 +7370,349 @@ fn unimported_types_complete_from_the_module_library_version() {
     assert_eq!(classes, [("RequestBody", Some(" (web)"))]);
 }
 
+/// jar 里的类没有某个成员类型时，先找继承来的和 import 进来的，别的版本的 jar 里的同名成员类型排在最后。
+#[test]
+fn nested_types_of_another_library_version_come_last() {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    use base_db::{
+        Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ModuleId, ProjectGraph,
+        Scope, SourceRootKind,
+    };
+    use classfile::{access, ClassContainer, ClassPath};
+
+    use crate::{AnalysisHost, Change, DiagnosticsConfig, FileChange, FileId, FileKind};
+
+    struct Jar {
+        path: PathBuf,
+        classes: Vec<(&'static str, Vec<u8>)>,
+    }
+
+    impl ClassContainer for Jar {
+        fn display_name(&self) -> String {
+            self.path.display().to_string()
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn class_names(&self) -> Vec<String> {
+            self.classes
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            let (_, bytes) = self.classes.iter().find(|(name, _)| *name == binary_name)?;
+            Some(bytes.clone())
+        }
+    }
+
+    const OBJECT: &str = "java/lang/Object";
+
+    const NESTED: u16 = access::PUBLIC | access::STATIC;
+
+    // 只有一个 `public static int` 字段的公有类；`Outer$Inner` 的修饰符是 `flags`。
+    // `member`：class 文件里登记了、jar 里却没有的成员类型
+    fn class_with(
+        name: &'static str,
+        superclass: &str,
+        field: &str,
+        flags: u16,
+        member: Option<&str>,
+    ) -> (&'static str, Vec<u8>) {
+        fn utf8(out: &mut Vec<u8>, text: &str) {
+            out.push(1);
+            out.extend((text.len() as u16).to_be_bytes());
+            out.extend(text.as_bytes());
+        }
+        let (outer, inner) = match member {
+            Some(member) => (name, member),
+            None => name.split_once('$').unwrap_or((name, "")),
+        };
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 13];
+        for (text, class_of) in [(name, 1), (superclass, 3), (outer, 5)] {
+            utf8(&mut out, text);
+            out.extend([7, 0, class_of]);
+        }
+        for text in [field, "I", "InnerClasses", inner] {
+            utf8(&mut out, text);
+        }
+        utf8(&mut out, &format!("{outer}${inner}"));
+        out.extend([7, 0, 11]);
+        out.extend(access::PUBLIC.to_be_bytes());
+        out.extend([0, 2, 0, if name == OBJECT { 0 } else { 4 }]);
+        out.extend([0, 0, 0, 1]); // interfaces, fields
+        out.extend(NESTED.to_be_bytes());
+        out.extend([0, 7, 0, 8, 0, 0]); // name, descriptor, attributes
+        out.extend([0, 0]); // methods
+        if inner.is_empty() {
+            out.extend([0, 0]);
+        } else {
+            out.extend([0, 1, 0, 9, 0, 0, 0, 10, 0, 1, 0, 12, 0, 6, 0, 10]);
+            out.extend(flags.to_be_bytes());
+        }
+        (name, out)
+    }
+    let class = |name, superclass, field| class_with(name, superclass, field, NESTED, None);
+
+    let jars = [
+        (
+            "/repo/core-1.jar",
+            vec![
+                class("lib/Item", OBJECT, "v1"),
+                class("lib/Item$Nest", OBJECT, "first"),
+                class("lib/Item$Tuple", OBJECT, "first"),
+                class("lib/Item$Gone", OBJECT, "first"),
+                class("lib/Other", OBJECT, "v1"),
+                class("lib/Other$Tuple", OBJECT, "first"),
+                class("lib/Far", OBJECT, "v1"),
+                class_with("lib/Far$Entry", OBJECT, "first", access::STATIC, None),
+                class_with("lib/Far$Hidden", OBJECT, "first", access::PUBLIC, None),
+                class("lib/Cut", OBJECT, "v1"),
+                class("lib/Cut$Part", OBJECT, "first"),
+            ],
+        ),
+        // `Nest` 搬到了父类里，`Tuple` 搬成了顶层类
+        (
+            "/repo/core-2.jar",
+            vec![
+                class("lib/Item", "lib/Base", "v2"),
+                class("lib/Base", OBJECT, "base"),
+                class("lib/Base$Nest", OBJECT, "second"),
+                class("lib/zset/Tuple", OBJECT, "second"),
+                class("lib/zset/Entry", OBJECT, "second"),
+                class("lib/zset/Hidden", OBJECT, "second"),
+                class("lib/Other", OBJECT, "v2"),
+                class("lib/Far", "near/Base", "Hidden"),
+                class("near/Base", OBJECT, "base"),
+                class_with("near/Base$Entry", OBJECT, "base", access::STATIC, None),
+                class_with(
+                    "near/Base$Hidden",
+                    OBJECT,
+                    "base",
+                    access::PROTECTED | access::STATIC,
+                    None,
+                ),
+                // 这个 jar 里缺了 `Part` 的 class 文件
+                class_with("lib/Cut", "lib/CutBase", "v2", NESTED, Some("Part")),
+                class("lib/CutBase", OBJECT, "base"),
+                class("lib/CutBase$Part", OBJECT, "base"),
+            ],
+        ),
+        ("/repo/outer.jar", vec![class("split/Outer", OBJECT, "o")]),
+        (
+            "/repo/inner.jar",
+            vec![class("split/Outer$Inner", OBJECT, "i")],
+        ),
+    ];
+    let module = |name: &str, libraries: &[u32]| ModuleData {
+        name: name.to_owned(),
+        root: PathBuf::from(format!("/{name}")),
+        source_roots: Vec::new(),
+        repackaged_jars: Vec::new(),
+        compilations: Default::default(),
+        language_level: None,
+        api_release: None,
+        test_language_level: None,
+        preview: false,
+        dependencies: libraries
+            .iter()
+            .map(|&id| Dependency {
+                target: DependencyTarget::Library(LibraryId(id)),
+                scope: Scope::Compile,
+            })
+            .collect(),
+        output_dirs: Vec::new(),
+        encoding: None,
+        replaced_jars: Vec::new(),
+        transitive_dependencies: false,
+    };
+    let project = ProjectGraph {
+        modules: vec![module("old", &[0]), module("new", &[1, 2, 3])],
+        libraries: jars
+            .iter()
+            .map(|(path, _)| LibraryData {
+                name: (*path).to_owned(),
+                jar: PathBuf::from(path),
+                sources: None,
+            })
+            .collect(),
+        ..ProjectGraph::default()
+    };
+    let containers = jars
+        .into_iter()
+        .chain([("/jdk", vec![class(OBJECT, OBJECT, "unused")])])
+        .map(|(path, classes)| {
+            Arc::new(Jar {
+                path: PathBuf::from(path),
+                classes,
+            }) as Arc<dyn ClassContainer>
+        })
+        .collect();
+
+    let sources = [
+        (
+            "/old/Old.java",
+            0,
+            "class Old extends lib.Item { int a = Nest.first; int b = lib.Item.Tuple.first; }",
+        ),
+        (
+            "/new/Inherited.java",
+            1,
+            "class Inherited { int a = lib.Item.Nest.second; }",
+        ),
+        (
+            "/new/Imported.java",
+            1,
+            "import lib.zset.Tuple; class Imported extends lib.Item { int a = Tuple.second; }",
+        ),
+        // 别处都没有：照旧用找到的那一份
+        (
+            "/new/Last.java",
+            1,
+            "class Last extends lib.Item { int a = Gone.first; int b = lib.Item.Gone.first; }",
+        ),
+        (
+            "/new/Local.java",
+            1,
+            "class Local { void test() { class Gone { int own; } class Sub extends lib.Item { \
+             Gone make() { return new Gone(); } } } }",
+        ),
+        // 两个别的版本里的 `Tuple` 都排在按需导入的后面
+        (
+            "/new/OnDemand.java",
+            1,
+            "import static lib.Other.*; import lib.zset.*; \
+             class OnDemand extends lib.Item { int a = Tuple.second; }",
+        ),
+        // `lib.Far` 继承不到 `near.Base` 里包私有的 `Entry`，它在 `near` 包里的子类也就继承不到
+        (
+            "/new/near/Near.java",
+            1,
+            "package near; import lib.zset.Entry; \
+             class Near extends lib.Far { int a = Entry.second; }",
+        ),
+        // 静态导入的是字段：别的包里 protected 的成员类型带不进来
+        (
+            "/new/StaticImport.java",
+            1,
+            "import static lib.Far.Hidden; import lib.zset.*; \
+             class StaticImport { int a = Hidden; Hidden b; int c = b.second; }",
+        ),
+        (
+            "/new/Cut.java",
+            1,
+            "class Cut { int a = lib.Cut.Part.first; }",
+        ),
+        // 外层类和成员类型分在两个 jar 里，不是两个版本
+        (
+            "/new/Split.java",
+            1,
+            "class Split { int a = split.Outer.Inner.i; }",
+        ),
+    ];
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files: sources
+            .iter()
+            .enumerate()
+            .map(|(id, &(path, module, text))| {
+                let kind = FileKind::Workspace {
+                    module: Some(ModuleId(module)),
+                    root: SourceRootKind::Main,
+                };
+                let change = FileChange::at_path(path, Arc::from(text), kind);
+                (FileId(id as u32), Some(change))
+            })
+            .collect(),
+        project: Some(Arc::new(project)),
+        class_paths: Some(Arc::new(base_db::ClassPaths::single(ClassPath::build(
+            containers,
+        )))),
+        ..Change::default()
+    });
+    let analysis = host.analysis();
+    let wrong: Vec<_> = (0..sources.len())
+        .flat_map(|file| {
+            analysis
+                .diagnostics(FileId(file as u32), &DiagnosticsConfig::default())
+                .unwrap()
+                .into_iter()
+                .filter(|d| d.severity == ide_diagnostics::Severity::Error)
+                .map(move |d| (sources[file].0, d.message))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// 静态导入指名的成员类型访问不到时，先看名字在别处有没有；都没有才指向它。
+#[test]
+fn inaccessible_member_type_of_a_static_import_comes_last() {
+    let target = |others: &str, imports: &str| {
+        let fx = fixture(&format!(
+            "//- /lib/Widget.java\npackage lib;\npublic class Widget {{\n    \
+             private static class Builder {{}}\n    public static int Builder;\n}}\n\
+             //- /lib/Hidden.java\npackage lib;\npublic class Hidden {{\n    \
+             static class Builder {{}}\n    public static int Builder() {{ return 0; }}\n}}\n\
+             {others}//- /app/Use.java\npackage app;\n{imports}\nclass Use {{ Buil$0der b; }}\n"
+        ));
+        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        match &result.info[0].file {
+            NavFile::Source(id) => {
+                let file = fx.files.iter().find(|file| file.file_id == *id);
+                file.unwrap().path.clone()
+            }
+            file => panic!("{file:?}"),
+        }
+    };
+    let widget = "import static lib.Widget.Builder;";
+    let hidden = "import static lib.Hidden.Builder;";
+    let other = "//- /lib/Other.java\npackage lib;\npublic class Other { \
+                 public static class Builder {} }\n";
+    let same_package = "//- /app/Builder.java\npackage app;\nclass Builder {}\n";
+
+    assert_eq!(target(same_package, widget), "/app/Builder.java");
+    for imports in [
+        format!("{widget} import static lib.Other.*;"),
+        format!("{widget} import static lib.Other.Builder;"),
+        format!("import static lib.Other.Builder; {widget}"),
+    ] {
+        assert_eq!(target(other, &imports), "/lib/Other.java", "{imports}");
+    }
+    assert_eq!(target("", widget), "/lib/Widget.java");
+    assert_eq!(
+        target("", &format!("{hidden} {widget}")),
+        "/lib/Hidden.java"
+    );
+}
+
+#[test]
+fn rename_member_type_that_a_static_import_cannot_access() {
+    let fx = fixture(
+        "//- /lib/Widget.java\npackage lib;\npublic class Widget { \
+         private static class Buil$0der { public int id; } }\n\
+         //- /app/Use.java\npackage app;\nimport static lib.Widget.Builder;\n\
+         class Use { Builder b; int f() { return b.id; } }\n",
+    );
+    let file = fx.file_by_path("/app/Use.java").source;
+    let config = ide_diagnostics::DiagnosticsConfig::default();
+    let codes: Vec<_> = ide_diagnostics::diagnostics(&fx.db, file, &config)
+        .into_iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert!(codes.contains(&"inaccessible-member"), "{codes:?}");
+
+    let change = crate::rename::rename(&fx.db, position(&fx), "Row").unwrap();
+    assert_eq!(
+        apply_change(&fx, &change)[0].1,
+        "package app;\nimport static lib.Widget.Row;\n\
+         class Use { Row b; int f() { return b.id; } }\n"
+    );
+}
+
 /// 光标处某个快速修复的所有候选：（标签，应用后的文件文本）。
 fn assists_with_id(fx: &Fixture, id: &str) -> Vec<(String, String)> {
     let (_, file_id, offset) = fx.position();
@@ -7053,6 +7768,34 @@ public class Test1TableDef {{
 }
 
 /// #737：生成源码目录里的类声明了 `TEST1`，别处不加限定地用它时，在 "Create class" 旁边给出静态导入。
+#[test]
+fn enhanced_for_requires_list_semantics_and_a_fresh_element_name() {
+    for source in [
+        "class C { static class Indexed { int size(){return 2;} int get(int i){return i;} } int f(Indexed values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i);}return sum;} }",
+        "class C { static class Indexed implements Iterable<Integer> { int size(){return 2;} int get(int i){return i;} public java.util.Iterator<Integer> iterator(){return java.util.List.of(7,8).iterator();} } int f(Indexed values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i);}return sum;} }",
+        "class C { static class Words extends java.util.ArrayList<Object> { @Override public String get(int i){return \"value\";} } int f(Words values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i).length();}return sum;} }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "convert_to_enhanced_for").is_none(), "{source}");
+    }
+    let fx = fixture("class C { int f(int[] items,int item){int sum=0;f$0or(int i=0;i<items.length;i++){sum+=items[i];}return sum+item;} }");
+    let text = assist(&fx, "convert_to_enhanced_for").unwrap();
+    assert!(text.contains("for (int item_ : items)"), "{text}");
+    let fx = fixture("class C { int f(java.util.List<Integer> values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i);}return sum;} }");
+    assert!(assist(&fx, "convert_to_enhanced_for").is_some());
+    for source in [
+        "class C { int f(java.util.List values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i).toString().length();}return sum;} }",
+        "class C { <T extends Number> int f(java.util.List<T> values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i).intValue();}return sum;} }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "convert_to_enhanced_for").is_some(), "{source}");
+    }
+    for ty in ["?", "? extends Number", "? super Integer"] {
+        let fx = fixture(&format!("class C {{ int f(java.util.List<{ty}> values){{int sum=0;f$0or(int i=0;i<values.size();i++){{sum+=values.get(i).toString().length();}}return sum;}} }}"));
+        assert!(assist(&fx, "convert_to_enhanced_for").is_none(), "{ty}");
+    }
+}
+
 #[test]
 fn assist_import_static_member_for_an_unresolved_constant() {
     let fx = static_import_fixture(
@@ -7503,5 +8246,28 @@ class Main {
         "int @B [] /* dimension */ [] @A[] multi;",
     ] {
         assert!(text.contains(expected), "missing {expected} in {text}");
+    }
+}
+
+#[test]
+fn switch_expression_preserves_assignment_target_evaluation_and_binding() {
+    let unsafe_receivers = [
+        "class C { C box; int value; int select(){box=new C();return 0;} void f(){sw$0itch(select()){case 0: box.value=1;break;default:box.value=2;}} }",
+        "class C { String target; void f(Object obj){sw$0itch(obj){case String target:target=\"local\";break;default:target=\"field\";}} }",
+        "class C { void f(Object obj){sw$0itch(obj){case String target:target=\"local\";break;default:throw new IllegalStateException();}} }",
+    ];
+    for source in unsafe_receivers {
+        let fx = fixture(source);
+        assert!(assist(&fx, "switch_to_expression").is_none(), "{source}");
+    }
+    let safe = [
+        "class C { int f(int n){int r;sw$0itch(n){case 0:r=1;break;default:r=2;}return r;} }",
+        "class C { int field; void f(int n){sw$0itch(n){case 0:this.field=1;break;default:this.field=2;}} }",
+        "class C { int field; void f(int n){sw$0itch(n){case 0:field=1;break;default:field=2;}} }",
+        "class C { int f(int n){sw$0itch(n){case 0:return 1;default:return 2;}} }",
+    ];
+    for source in safe {
+        let fx = fixture(source);
+        assert!(assist(&fx, "switch_to_expression").is_some(), "{source}");
     }
 }

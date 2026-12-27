@@ -917,6 +917,136 @@ pub(super) fn lambda_to_method_ref(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ));
 }
 
+/// A lambda may capture local variables only when they are final or
+/// effectively final. Unlike fields, even reassignment after this reference
+/// would make the resulting lambda fail to compile.
+fn capturable_receiver_local(ctx: &AssistCtx<'_>, local: hir::LocalDef) -> bool {
+    let infer = hir::infer(ctx.db, local.body);
+    let data = infer.local(local.id);
+    if data.kind == hir::LocalKind::LocalClassField {
+        return true;
+    }
+    if data.kind == hir::LocalKind::Local {
+        // An explicitly final blank local may have an initialization assignment.
+        let declared_final = ctx
+            .root
+            .covering_element(data.decl_range)
+            .ancestors()
+            .find_map(ast::VariableDeclarator::cast)
+            .and_then(|declarator| declarator.syntax().parent())
+            .and_then(ast::LocalVarDecl::cast)
+            .and_then(|decl| decl.modifier_list())
+            .is_some_and(|mods| {
+                mods.keywords()
+                    .any(|token| token.kind() == SyntaxKind::FINAL_KW)
+            });
+        if declared_final {
+            return true;
+        }
+    }
+    let refs = ide_db::search::references_in_file(
+        ctx.db,
+        ctx.file,
+        &Definition::Local(local),
+        data.name.as_str(),
+    );
+    !refs.is_empty()
+        && refs.iter().all(|reference| {
+            if reference.kind.is_write() {
+                return false;
+            }
+            // The reference search sees a parenthesized assignment target as
+            // a read. Check its outer expression as well.
+            let Some(mut expr) = ctx
+                .root
+                .covering_element(reference.range)
+                .ancestors()
+                .find(|node| node.kind() == SyntaxKind::NAME_EXPR)
+            else {
+                return true;
+            };
+            while let Some(parent) = expr.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+                expr = parent;
+            }
+            let Some(parent) = expr.parent() else {
+                return true;
+            };
+            if let Some(assign) = ast::AssignExpr::cast(parent.clone()) {
+                return assign.lhs().is_none_or(|lhs| lhs.syntax() != &expr);
+            }
+            !matches!(
+                parent.kind(),
+                SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR
+            ) || !parent
+                .children_with_tokens()
+                .filter_map(|it| it.into_token())
+                .any(|token| {
+                    matches!(
+                        token.kind(),
+                        SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS
+                    )
+                })
+        })
+}
+
+/// Follow the usual convenience-refactoring behavior for simple reads:
+/// names and field accesses remain available even though a bound reference
+/// originally null-checks and snapshots its receiver at creation time.
+/// Don't defer calls, construction, assignment or increment/decrement, and
+/// avoid producing a lambda that captures a non-effectively-final local.
+fn simple_bound_receiver(ctx: &AssistCtx<'_>, receiver: &ast::Expr) -> bool {
+    let simple =
+        |expr: Option<ast::Expr>| expr.is_some_and(|expr| simple_bound_receiver(ctx, &expr));
+    match receiver {
+        ast::Expr::ThisExpr(_)
+        | ast::Expr::SuperExpr(_)
+        | ast::Expr::ClassLiteral(_)
+        | ast::Expr::Literal(_) => true,
+        ast::Expr::NameExpr(name) => match name
+            .name_ref()
+            .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+        {
+            Some(Definition::Local(local)) => capturable_receiver_local(ctx, local),
+            Some(Definition::Field(_) | Definition::Class(_) | Definition::Package(_)) => true,
+            _ => false,
+        },
+        ast::Expr::FieldAccess(field) => simple(field.receiver()),
+        ast::Expr::ParenExpr(paren) => simple(paren.expr()),
+        ast::Expr::ArrayAccess(array) => simple(array.array()) && simple(array.index()),
+        ast::Expr::CastExpr(cast) => simple(cast.expr()),
+        ast::Expr::UnaryExpr(unary) => {
+            unary.op_token().is_some_and(|token| {
+                !matches!(
+                    token.kind(),
+                    SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS
+                )
+            }) && simple(unary.operand())
+        }
+        ast::Expr::BinaryExpr(binary) => simple(binary.lhs()) && simple(binary.rhs()),
+        ast::Expr::ConditionalExpr(conditional) => {
+            simple(conditional.condition())
+                && simple(conditional.then_expr())
+                && simple(conditional.else_expr())
+        }
+        _ => false,
+    }
+}
+
+fn fresh_lambda_parameter(base: &str, names: &[String], occupied: &[String]) -> String {
+    let base = if crate::rename::is_valid_identifier(base) {
+        base
+    } else {
+        "arg"
+    };
+    let mut name = base.to_owned();
+    let mut n = 2;
+    while names.contains(&name) || occupied.contains(&name) {
+        name = format!("{base}{n}");
+        n += 1;
+    }
+    name
+}
+
 /// 方法引用换成 lambda：`String::length` → `s -> s.length()`。
 pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = cursor_token(ctx) else {
@@ -936,16 +1066,29 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let param_tys = sam.param_tys(db, ctx.platform());
     let arity = param_tys.len();
     // 形参名：按函数式接口方法的形参类型起名，重名时加序号
+    let mut occupied = super::refactor::local_names_around(ctx, method_ref.syntax());
+    if let Some(receiver) = method_ref.receiver_expr() {
+        occupied.extend(
+            receiver
+                .syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .map(|name| name.text().to_string()),
+        );
+    }
+    if let Some(receiver) = method_ref.receiver_type() {
+        occupied.extend(
+            receiver
+                .syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .map(|name| name.text().to_string()),
+        );
+    }
     let mut names: Vec<String> = Vec::new();
     for ty in &param_tys {
         let base = super::fixes::name_for_type(&ty.display(db));
-        let mut name = base.clone();
-        let mut n = 2;
-        while names.contains(&name) {
-            name = format!("{base}{n}");
-            n += 1;
-        }
-        names.push(name);
+        names.push(fresh_lambda_parameter(&base, &names, &occupied));
     }
     let body = if method_ref.is_constructor() {
         let Some(ty) = method_ref.receiver_type() else {
@@ -1002,6 +1145,13 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 })) || matches!(&e, ast::Expr::FieldAccess(_))
                     && ctx.sema.type_of_expr(ctx.file, &e).is_none()
             });
+        if !receiver_is_type
+            && !method_ref
+                .receiver_expr()
+                .is_some_and(|receiver| simple_bound_receiver(ctx, &receiver))
+        {
+            return;
+        }
         if receiver_is_type && !method_data.flags.is_static() {
             if arity == 0 {
                 return;
@@ -1009,9 +1159,7 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             // 接收者形参按接收者的类型起名：`String::length` → `string -> string.length()`
             let receiver_name =
                 super::fixes::name_for_type(receiver_text.rsplit('.').next().unwrap_or(""));
-            if !names[1..].contains(&receiver_name) {
-                names[0] = receiver_name;
-            }
+            names[0] = fresh_lambda_parameter(&receiver_name, &names[1..], &occupied);
             format!("{}.{}({})", names[0], name.text(), names[1..].join(", "))
         } else {
             format!("{receiver_text}.{}({})", name.text(), names.join(", "))
@@ -1139,6 +1287,36 @@ pub(super) fn convert_to_enhanced_for(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         return;
     }
     let collection_text = collection.syntax().text().to_string();
+    // Matching method names is not enough: arbitrary size()/get() APIs
+    // may not be iterable, or may iterate in an unrelated order.
+    let list_element = if !is_array {
+        let Some(ty) = ctx.sema.type_of_expr(ctx.file, &collection) else {
+            return;
+        };
+        let Some(list) = hir::class_by_key(ctx.db, ctx.platform(), "java/util/List") else {
+            return;
+        };
+        let Some(Ty::Class(_, args)) =
+            hir::find_super_keeping_raw(ctx.db, ctx.platform(), &ty, list)
+        else {
+            return;
+        };
+        match args.as_ref() {
+            [element] if !matches!(element, Ty::Wildcard(_)) => Some(element.clone()),
+            [] => {
+                // A raw List's iteration element and erased get() result
+                // are Object, unless a covariant override proves otherwise.
+                let Some(object) = hir::class_by_key(ctx.db, ctx.platform(), "java/lang/Object")
+                else {
+                    return;
+                };
+                Some(Ty::Class(object, Default::default()))
+            }
+            _ => return,
+        }
+    } else {
+        None
+    };
     // 体里每个 `i` 都必须是 `a[i]` / `list.get(i)` 的下标
     let mut accesses: Vec<SyntaxNode> = Vec::new();
     for name_ref in body.syntax().descendants().filter_map(ast::NameRef::cast) {
@@ -1261,12 +1439,15 @@ pub(super) fn convert_to_enhanced_for(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     }) else {
         return;
     };
-    if element_ty.contains_unknown() || matches!(element_ty, Ty::Null | Ty::Void) {
+    if element_ty.contains_unknown()
+        || matches!(element_ty, Ty::Null | Ty::Void)
+        || list_element.is_some_and(|element| element != element_ty)
+    {
         return;
     }
     // 元素名不能和体里已有的名字冲突
     let mut name = element_name(&collection_text);
-    let used: Vec<String> = body
+    let mut used: Vec<String> = body
         .syntax()
         .descendants()
         .filter_map(|n| {
@@ -1275,6 +1456,19 @@ pub(super) fn convert_to_enhanced_for(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
                 .or_else(|| ast::NameRef::cast(n).map(|n| n.text().to_string()))
         })
         .collect();
+    // The generated local must not shadow an enclosing method or lambda
+    // parameter/local, even if that symbol is not referenced inside the loop.
+    if let Some(member) = for_stmt.syntax().ancestors().find(|node| {
+        node.parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
+    }) {
+        used.extend(
+            member
+                .descendants()
+                .filter_map(ast::Name::cast)
+                .map(|name| name.text().to_string()),
+        );
+    }
     while used.contains(&name) || name == index {
         name.push('_');
     }
@@ -1438,8 +1632,10 @@ pub(super) fn switch_to_arrow(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let mut text = String::from("{\n");
     for group in &groups {
         text.push_str(&case_indent);
-        if group.labels.iter().any(|l| l.is_default()) {
-            text.push_str("default");
+        if let [label] = group.labels.as_slice() {
+            // A single label may contain both null and default. Its complete
+            // AST text also retains comments and guards without reconstruction.
+            text.push_str(label.syntax().text().to_string().trim());
         } else {
             let mut items: Vec<String> = Vec::new();
             for label in &group.labels {
@@ -1475,8 +1671,16 @@ pub(super) fn switch_to_arrow(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 let line_start = ctx.text[..usize::from(start)]
                     .rfind('\n')
                     .map_or(0, |i| i + 1);
-                let original = &ctx.text[line_start..usize::from(end)];
-                let old_indent: String = original
+                // If the case label and first statement share a line, the
+                // whole line prefix is not part of the statement span.
+                let prefix = &ctx.text[line_start..usize::from(start)];
+                let body_start = if prefix.trim().is_empty() {
+                    line_start
+                } else {
+                    usize::from(start)
+                };
+                let original = &ctx.text[body_start..usize::from(end)];
+                let old_indent: String = prefix
                     .chars()
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
@@ -1861,7 +2065,17 @@ pub(super) fn remove_redundant_else(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
             let lines: Vec<&str> = inner.lines().collect();
             let first = lines.iter().position(|l| !l.trim().is_empty());
             let last = lines.iter().rposition(|l| !l.trim().is_empty());
+            // Retain a standalone block when flattening would extend a local
+            // type's scope, or when statements start on the opening-brace
+            // line and continue below it. Removing just else preserves every
+            // statement and the original lexical scope and indentation.
+            let keep_block = else_block
+                .syntax()
+                .children()
+                .any(|node| ast::TypeDecl::cast(node).is_some())
+                || matches!((first, last), (Some(0), Some(last)) if last > 0);
             match (first, last) {
+                _ if keep_block => format!("\n{indent}{text}"),
                 (Some(first), Some(last)) if lines.len() > 1 && first > 0 => lines[first..=last]
                     .iter()
                     .map(|l| format!("\n{}", dedent_line(l.trim_end())))
@@ -2019,7 +2233,7 @@ fn case_head(labels: &[ast::SwitchLabel]) -> String {
 
 /// 每个分支的结果：给同一个变量赋值、返回，或者抛异常。
 enum Arm {
-    Assign { target: String, value: ast::Expr },
+    Assign { target: ast::Expr, value: ast::Expr },
     Return(ast::Expr),
     Throw(ast::Stmt),
 }
@@ -2046,12 +2260,57 @@ fn classify_arm(stmts: &[ast::Stmt]) -> Option<Arm> {
                 return None;
             }
             Some(Arm::Assign {
-                target: target.syntax().text().to_string(),
+                target,
                 value: assign.rhs()?,
             })
         }
         ast::Stmt::ReturnStmt(ret) => Some(Arm::Return(ret.expr()?)),
         ast::Stmt::ThrowStmt(_) => Some(Arm::Throw(stmt.clone())),
+        _ => None,
+    }
+}
+
+/// The assignment target is moved before evaluation of the switch selector.
+fn switch_assignment_binding(
+    ctx: &AssistCtx<'_>,
+    switch: &ast::SwitchStmt,
+    target: &ast::Expr,
+) -> Option<Definition> {
+    let def = match target {
+        ast::Expr::NameExpr(name) => ctx.sema.classify_name_ref(ctx.file, &name.name_ref()?)?,
+        ast::Expr::FieldAccess(access) => {
+            let receiver = access.receiver()?;
+            let stable = matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+                || match &receiver {
+                    ast::Expr::NameExpr(name) => name.name_ref(),
+                    ast::Expr::FieldAccess(access) => access.name_ref(),
+                    _ => None,
+                }
+                .is_some_and(|name| {
+                    matches!(
+                        ctx.sema.classify_name_ref(ctx.file, &name),
+                        Some(Definition::Class(_))
+                    )
+                });
+            if !stable {
+                return None;
+            }
+            ctx.sema.classify_name_ref(ctx.file, &access.name_ref()?)?
+        }
+        _ => return None,
+    };
+    match &def {
+        Definition::Field(_) => Some(def),
+        Definition::Local(_) => {
+            // A pattern variable declared by a case is not in scope at the
+            // rewritten assignment outside the switch.
+            let source = def.source(ctx.db)?;
+            (!switch
+                .syntax()
+                .text_range()
+                .contains_range(source.full_range))
+            .then_some(def)
+        }
         _ => None,
     }
 }
@@ -2126,14 +2385,18 @@ pub(super) fn switch_to_expression(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
     // 所有分支的形式一致
-    let mut target: Option<String> = None;
+    let mut target: Option<(String, Definition)> = None;
     let mut returns = false;
     let mut assigns = false;
     for (_, arm) in &groups {
         match arm {
             Arm::Assign { target: t, .. } => {
                 assigns = true;
-                if target.get_or_insert_with(|| t.clone()) != t {
+                let Some(binding) = switch_assignment_binding(ctx, &switch, t) else {
+                    return;
+                };
+                let candidate = (t.syntax().text().to_string(), binding);
+                if target.get_or_insert_with(|| candidate.clone()) != &candidate {
                     return;
                 }
             }
@@ -2179,7 +2442,9 @@ pub(super) fn switch_to_expression(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let edit = if returns {
         TextEdit::replace(switch_range, format!("return switch {selector} {body};"))
     } else {
-        let target = target.unwrap_or_default();
+        let Some((target, _binding)) = target else {
+            return;
+        };
         // 前面紧挨着 `T x;`：合并
         let previous = switch
             .syntax()
