@@ -100,7 +100,9 @@ impl UsageCache {
         };
         let reusable = cached.filter(|_| edits.iter().all(|edit| !self.outline_changed(db, edit)));
         let references = match reusable {
-            Some(cached) if edits.is_empty() => cached.to_vec(),
+            // This result already reflects every edit. Storing it again would
+            // copy it a second time and could evict other cached entries.
+            Some(cached) if edits.is_empty() => return cached.to_vec(),
             Some(cached) => {
                 let files: Vec<SourceFile> = edits.iter().map(|edit| edit.file).collect();
                 let ids: Vec<_> = files.iter().map(|file| file.file_id(db)).collect();
@@ -142,6 +144,15 @@ impl UsageCache {
     fn store(&self, def: &Definition, references: &[Reference], seen: usize) {
         let mut state = self.0.lock().unwrap();
         let cost = references.len() + ENTRY_COST;
+        // Replacement must be charged only for its new size, not both sizes.
+        if let Some(old) = state.entries.remove(def) {
+            state.cost -= old.references.len() + ENTRY_COST;
+        }
+        // An individual result larger than the cache cannot be retained.
+        // Dropping unrelated entries would not make it fit.
+        if cost > MAX_COST {
+            return;
+        }
         if state.cost + cost > MAX_COST {
             state.entries.clear();
             state.cost = 0;
@@ -152,9 +163,7 @@ impl UsageCache {
             references: references.into(),
             seen,
         };
-        if let Some(old) = state.entries.insert(def.clone(), entry) {
-            state.cost -= old.references.len() + ENTRY_COST;
-        }
+        state.entries.insert(def.clone(), entry);
     }
 }
 
