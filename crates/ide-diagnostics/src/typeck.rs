@@ -10722,7 +10722,7 @@ fn inapplicable_container(
     db: &dyn Db,
     sema: &Semantics<'_>,
     use_file: SourceFile,
-    class: ClassId,
+    container: ClassId,
     annotation: &ast::Annotation,
 ) -> Option<String> {
     let scope = sema.type_scope(use_file, annotation.syntax());
@@ -10731,8 +10731,6 @@ fn inapplicable_container(
     if site.accepts & AnnotationTargets::RECORD_COMPONENT != 0 {
         return None;
     }
-    let (file, repeatable) = repeatable_annotation_of(db, sema, class)?;
-    let container = repeatable_container(db, sema, file, &repeatable)?;
     let data = class_header(db, container)?;
     let targets = known_targets(db, sema, container, &data, AnnotationTargets::DEFAULT.0)?;
     // 类型注解能不能写在这里，`annotation_site` 判断得不完整，不据此报错
@@ -10759,7 +10757,7 @@ fn repeated_annotation_checks(
             groups.entry(class).or_default().push(annotation);
         }
     }
-    for (class, uses) in groups {
+    for (&class, uses) in &groups {
         if uses.len() < 2 {
             continue;
         }
@@ -10791,8 +10789,27 @@ fn repeated_annotation_checks(
                     ),
                 ));
             }
-            Repeatability::Repeatable => {
-                if let Some(container) = inapplicable_container(db, sema, file, class, &uses[0]) {
+            Repeatability::Repeatable(container) => {
+                // JLS 9.7.5: the implicit container produced by two or more
+                // repeated annotations cannot coexist with an explicit container
+                // annotation at the same location. A single direct annotation
+                // alongside its explicit container is legal.
+                if let Some(explicit) = groups.get(&container).and_then(|uses| uses.first()) {
+                    if let Some(data) = class_header(db, container) {
+                        out.push(error(
+                            explicit.syntax().text_range(),
+                            DiagnosticCode::InvalidAnnotation,
+                            base_db::tr!(
+                                "显式包含注解 {} 不能与重复的注解 {} 同时使用",
+                                "Explicit container annotation {} cannot coexist with repeated annotation {}",
+                                data.name,
+                                name
+                            ),
+                        ));
+                    }
+                } else if let Some(container) =
+                    inapplicable_container(db, sema, file, container, &uses[0])
+                {
                     out.push(error(
                         uses[0].syntax().text_range(),
                         DiagnosticCode::InvalidAnnotation,
@@ -10814,7 +10831,7 @@ fn repeated_annotation_checks(
 #[derive(Debug)]
 enum Repeatability {
     NotRepeatable,
-    Repeatable,
+    Repeatable(ClassId),
     /// 写了 `@Repeatable`，但容器注解不合法
     Invalid,
     /// 容器信息看不出来（例如来自 class 文件），保守当作可重复
@@ -10839,7 +10856,7 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
         return Repeatability::Unknown;
     };
     if repeatable_container_problems(db, class, container).is_empty() {
-        Repeatability::Repeatable
+        Repeatability::Repeatable(container)
     } else {
         Repeatability::Invalid
     }
