@@ -1660,6 +1660,18 @@ mod tests {
     }
 
     #[test]
+    fn first_column_comment_in_a_continuation_is_idempotent() {
+        let input = "class A {\n    static final String S =\n          \"AD\" + \"AND\"\n        + \"AE\" + \"ARE\"\n//      + \"AN\" + \"ANT\"\n        + \"AO\" + \"AGO\";\n}\n";
+        let parse = CompilationUnit::parse(input);
+        let options = FormatOptions::default();
+        let once = apply(input, format(&parse, input, None, &options));
+        let parse = CompilationUnit::parse(&once);
+        let twice = apply(&once, format(&parse, &once, None, &options));
+        assert_eq!(once, twice);
+        assert!(once.contains("\n//      + \"AN\" + \"ANT\"\n"));
+    }
+
+    #[test]
     fn range_formatting_touches_only_selected_lines() {
         let input = "class A {\nint x;\nint y;\n}\n";
         let parse = CompilationUnit::parse(input);
