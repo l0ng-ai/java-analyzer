@@ -2670,7 +2670,7 @@ pub(super) fn remove_redundant_else(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
 // ---------------------------------------------------------------------------
 
 /// 初值的类型要靠目标类型推断（菱形、泛型方法、条件表达式、lambda 等）时换成 `var` 会改变类型。
-fn initializer_is_standalone(ctx: &AssistCtx<'_>, init: &ast::Expr) -> bool {
+pub(super) fn initializer_is_standalone(ctx: &AssistCtx<'_>, init: &ast::Expr) -> bool {
     match init.syntax().kind() {
         SyntaxKind::LAMBDA_EXPR
         | SyntaxKind::METHOD_REF

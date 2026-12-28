@@ -1064,7 +1064,6 @@ fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
 }
 
 /// 只用 `scope` 里的类型组合出来的端点：继承关系按简单名连，别的窗口里同名的接口、父类不能连进来。
-/// 搜 `/路径` 时才建。
 #[salsa::tracked]
 fn window_endpoints(
     db: &dyn Db,
@@ -1112,14 +1111,19 @@ fn combine_endpoints(db: &dyn Db, scope: WindowScope) -> Vec<Endpoint> {
     res
 }
 
-/// `scope` 里的全部服务端端点。
-pub(crate) fn endpoints(db: &dyn Db, scope: WindowScope) -> Vec<NavigationTarget> {
-    let all = match scope {
+/// `scope` 里的全部端点（服务端和客户端）。
+fn endpoints_in(db: &dyn Db, scope: WindowScope) -> Arc<Vec<Endpoint>> {
+    match scope {
         WindowScope::All => workspace_endpoints(db),
         _ => window_endpoints(db, workspace(db), scope).clone(),
-    };
-    all.iter()
-        .filter(|e| !e.is_client() && scope.has_file(db, e.file_id))
+    }
+}
+
+/// `scope` 里的全部服务端端点。
+pub(crate) fn endpoints(db: &dyn Db, scope: WindowScope) -> Vec<NavigationTarget> {
+    endpoints_in(db, scope)
+        .iter()
+        .filter(|e| !e.is_client())
         .map(Endpoint::to_nav)
         .collect()
 }
@@ -1241,8 +1245,8 @@ fn resolve_service(db: &dyn Db, client_module: Option<ModuleId>, service: &str) 
 }
 
 /// 某个客户端端点匹配的服务端端点，按精确程度只留最好的那些。
-fn matching_servers(db: &dyn Db, clients: &[&Endpoint]) -> Vec<Endpoint> {
-    let all = workspace_endpoints(db);
+fn matching_servers(db: &dyn Db, scope: WindowScope, clients: &[&Endpoint]) -> Vec<Endpoint> {
+    let all = endpoints_in(db, scope);
     let servers: Vec<&Endpoint> = all.iter().filter(|e| !e.is_client()).collect();
     if servers.is_empty() {
         return Vec::new();
@@ -1318,8 +1322,8 @@ fn service_modules(db: &dyn Db, service: &str) -> Vec<ModuleId> {
 }
 
 /// 匹配某个服务端端点的客户端端点。
-fn matching_clients(db: &dyn Db, servers: &[&Endpoint]) -> Vec<Endpoint> {
-    let all = workspace_endpoints(db);
+fn matching_clients(db: &dyn Db, scope: WindowScope, servers: &[&Endpoint]) -> Vec<Endpoint> {
+    let all = endpoints_in(db, scope);
     let mut res = Vec::new();
     let mut seen = FxHashSet::default();
     for client in all.iter().filter(|e| e.is_client()) {
@@ -1336,7 +1340,7 @@ fn matching_clients(db: &dyn Db, servers: &[&Endpoint]) -> Vec<Endpoint> {
             continue;
         }
         // 反过来算一遍客户端的匹配，保证两个方向的结果一致（服务名优先、只留最精确的）
-        let matched = matching_servers(db, &[client]);
+        let matched = matching_servers(db, scope, &[client]);
         let hit = matched.iter().any(|server| {
             servers
                 .iter()
@@ -1434,7 +1438,12 @@ fn may_have_endpoint(db: &dyn Db, file: SourceFile, hit: impl Fn(TextRange) -> b
 }
 
 /// 文件里光标所在的端点（方法名上或映射注解的字符串里）。
-fn endpoints_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Vec<Endpoint> {
+fn endpoints_at(
+    db: &dyn Db,
+    scope: WindowScope,
+    file: SourceFile,
+    offset: TextSize,
+) -> Vec<Endpoint> {
     if !may_have_endpoint(db, file, |range| range.contains_inclusive(offset)) {
         return Vec::new();
     }
@@ -1445,7 +1454,7 @@ fn endpoints_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Vec<Endpoint
     }
     let file_id = file.file_id(db);
     // 契约接口里的方法上可能有推出来的客户端端点：从整个工作区的端点里找
-    workspace_endpoints(db)
+    endpoints_in(db, scope)
         .iter()
         .filter(|e| e.file_id == file_id && e.contains(offset))
         .cloned()
@@ -1453,7 +1462,7 @@ fn endpoints_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Vec<Endpoint
 }
 
 /// 方法声明对应的端点。
-fn endpoints_of_method(db: &dyn Db, def: &Definition) -> Vec<Endpoint> {
+fn endpoints_of_method(db: &dyn Db, scope: WindowScope, def: &Definition) -> Vec<Endpoint> {
     let Definition::Method(_) = def else {
         return Vec::new();
     };
@@ -1465,7 +1474,7 @@ fn endpoints_of_method(db: &dyn Db, def: &Definition) -> Vec<Endpoint> {
     }
     // 悬停要列出继承来的路由（具体子类的端点也在基类的方法声明上），所以这里查整个工作区
     let file_id = source.file.file_id(db);
-    workspace_endpoints(db)
+    endpoints_in(db, scope)
         .iter()
         .filter(|e| e.file_id == file_id && e.focus_range == source.focus_range)
         .cloned()
@@ -1476,6 +1485,7 @@ fn endpoints_of_method(db: &dyn Db, def: &Definition) -> Vec<Endpoint> {
 /// 光标不在客户端方法上、或者没有匹配时返回 `None`。
 pub(crate) fn goto_server(
     db: &dyn Db,
+    scope: WindowScope,
     file: SourceFile,
     offset: TextSize,
 ) -> Option<(TextRange, Vec<NavigationTarget>)> {
@@ -1484,13 +1494,13 @@ pub(crate) fn goto_server(
     if !may_have_route_annotation(db, file) {
         return None;
     }
-    let found = endpoints_at(db, file, offset);
+    let found = endpoints_at(db, scope, file, offset);
     let clients: Vec<&Endpoint> = found.iter().filter(|e| e.is_client()).collect();
     let first = clients.first()?;
     let range = std::iter::once(first.focus_range)
         .chain(first.literals.iter().copied())
         .find(|r| r.contains_inclusive(offset))?;
-    let targets: Vec<NavigationTarget> = matching_servers(db, &clients)
+    let targets: Vec<NavigationTarget> = matching_servers(db, scope, &clients)
         .iter()
         .map(Endpoint::to_nav)
         .collect();
@@ -1498,39 +1508,51 @@ pub(crate) fn goto_server(
 }
 
 /// 客户端方法匹配的服务端方法（跳转到实现时用）。
-pub(crate) fn servers_of_method(db: &dyn Db, def: &Definition) -> Vec<NavigationTarget> {
-    let found = endpoints_of_method(db, def);
+pub(crate) fn servers_of_method(
+    db: &dyn Db,
+    scope: WindowScope,
+    def: &Definition,
+) -> Vec<NavigationTarget> {
+    let found = endpoints_of_method(db, scope, def);
     let clients: Vec<&Endpoint> = found.iter().filter(|e| e.is_client()).collect();
     if clients.is_empty() {
         return Vec::new();
     }
-    matching_servers(db, &clients)
+    matching_servers(db, scope, &clients)
         .iter()
         .map(Endpoint::to_nav)
         .collect()
 }
 
 /// 客户端方法对应的服务端方法：`(文件, 方法名的范围)`（查找引用时用）。
-pub(crate) fn servers_of_client(db: &dyn Db, def: &Definition) -> Vec<(FileId, TextRange)> {
-    let found = endpoints_of_method(db, def);
+pub(crate) fn servers_of_client(
+    db: &dyn Db,
+    scope: WindowScope,
+    def: &Definition,
+) -> Vec<(FileId, TextRange)> {
+    let found = endpoints_of_method(db, scope, def);
     let clients: Vec<&Endpoint> = found.iter().filter(|e| e.is_client()).collect();
     if clients.is_empty() {
         return Vec::new();
     }
-    matching_servers(db, &clients)
+    matching_servers(db, scope, &clients)
         .iter()
         .map(|e| (e.file_id, e.focus_range))
         .collect()
 }
 
 /// 调用服务端方法的客户端方法：`(文件, 方法名的范围)`。
-pub(crate) fn clients_of_method(db: &dyn Db, def: &Definition) -> Vec<(FileId, TextRange)> {
-    let found = endpoints_of_method(db, def);
+pub(crate) fn clients_of_method(
+    db: &dyn Db,
+    scope: WindowScope,
+    def: &Definition,
+) -> Vec<(FileId, TextRange)> {
+    let found = endpoints_of_method(db, scope, def);
     let servers: Vec<&Endpoint> = found.iter().filter(|e| !e.is_client()).collect();
     if servers.is_empty() {
         return Vec::new();
     }
-    matching_clients(db, &servers)
+    matching_clients(db, scope, &servers)
         .iter()
         .map(|e| (e.file_id, e.focus_range))
         .collect()
@@ -1539,17 +1561,18 @@ pub(crate) fn clients_of_method(db: &dyn Db, def: &Definition) -> Vec<(FileId, T
 /// 光标在端点方法映射注解的字符串里时，方法名的起点（之后按方法本身处理）。
 pub(crate) fn method_name_at_literal(
     db: &dyn Db,
+    scope: WindowScope,
     file: SourceFile,
     offset: TextSize,
 ) -> Option<TextSize> {
-    endpoints_at(db, file, offset)
+    endpoints_at(db, scope, file, offset)
         .first()
         .map(|e| e.focus_range.start())
 }
 
 /// 悬停时附加的端点信息：客户端方法列出匹配的服务端端点，服务端方法列出自己的路由。
-pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
-    let found = endpoints_of_method(db, def);
+pub(crate) fn hover_lines(db: &dyn Db, scope: WindowScope, def: &Definition) -> Option<String> {
+    let found = endpoints_of_method(db, scope, def);
     if found.is_empty() {
         return None;
     }
@@ -1564,7 +1587,7 @@ pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
         }
         return Some(lines.join("  \n"));
     }
-    let servers = matching_servers(db, &clients);
+    let servers = matching_servers(db, scope, &clients);
     if servers.is_empty() {
         for client in &clients {
             lines.push(format!("`{}`", client.route()));
@@ -1647,32 +1670,46 @@ class Plain {
         let fx = test_fixture::fixture(text);
         let (_, file_id, offset) = fx.position();
         let position = FilePosition { file_id, offset };
-        let (found, executions) =
-            ide_db::record_executions(&fx.db, || hover::hover(&fx.db, position));
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, crate::WindowScope::All, position)
+        });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
-        let (found, executions) =
-            ide_db::record_executions(&fx.db, || navigation::goto_definition(&fx.db, position));
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            navigation::goto_definition(&fx.db, crate::WindowScope::All, position)
+        });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
 
         // 控制器文件里的普通方法：同文件有端点，但它不是端点，也不扫
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Api.java", "helper"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Api.java", "helper"),
+            )
         });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
 
         // 控制器方法：悬停仍要查继承来的路由
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Api.java", "x()"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Api.java", "x()"),
+            )
         });
         let docs = found.unwrap().info.docs.unwrap_or_default();
         assert!(docs.contains("GET /x"), "{docs}");
         assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
         // 跳转只看客户端端点：服务端方法不需要扫整个工作区
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            navigation::goto_definition(&fx.db, at(&fx, "/p/Api.java", "x()"))
+            navigation::goto_definition(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Api.java", "x()"),
+            )
         });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
@@ -1693,7 +1730,11 @@ package p;
 "#,
         );
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Client.java", "call"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Client.java", "call"),
+            )
         });
         let docs = found.unwrap().info.docs.unwrap_or_default();
         assert!(docs.contains("GET /x"), "{docs}");
@@ -1721,7 +1762,8 @@ package p;
         );
         let count = |name| {
             let position = at(&fx, "/p/Client.java", name);
-            crate::navigation::goto_implementation(&fx.db, position).map_or(0, |t| t.info.len())
+            crate::navigation::goto_implementation(&fx.db, crate::WindowScope::All, position)
+                .map_or(0, |t| t.info.len())
         };
         assert_eq!((count("call"), count("live")), (0, 1));
     }
@@ -1752,12 +1794,20 @@ class Circle implements Shape {
         let fx = test_fixture::fixture(text);
         let (_, file_id, offset) = fx.position();
         let (target, executions) = ide_db::record_executions(&fx.db, || {
-            crate::navigation::goto_definition(&fx.db, FilePosition { file_id, offset })
+            crate::navigation::goto_definition(
+                &fx.db,
+                crate::WindowScope::All,
+                FilePosition { file_id, offset },
+            )
         });
         assert!(target.is_some());
         assert_eq!(executions.count("file_shapes"), 0, "{executions:?}");
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, FilePosition { file_id, offset })
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                FilePosition { file_id, offset },
+            )
         });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
@@ -1780,7 +1830,11 @@ class Circle implements Example { public void area() {} }
 "#,
         );
         let (_, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Circle.java", "area"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Circle.java", "area"),
+            )
         });
         assert_eq!(
             executions.count("has_inheritable_route"),
@@ -2197,8 +2251,12 @@ public interface OrderClient {
 "#,
         );
         let base = at(&fx, "/p/BaseCrud.java", "list()");
-        let found = navigation::goto_definition(&fx.db, at(&fx, "/p/OrderClient.java", "list()"))
-            .expect("client method navigates");
+        let found = navigation::goto_definition(
+            &fx.db,
+            crate::WindowScope::All,
+            at(&fx, "/p/OrderClient.java", "list()"),
+        )
+        .expect("client method navigates");
         assert_eq!(found.info.len(), 1, "{:?}", found.info);
         let target = &found.info[0];
         assert_eq!(
@@ -2229,9 +2287,13 @@ class Plain {}
 "#,
         );
         let route = |fx: &test_fixture::Fixture| {
-            hover::hover(&fx.db, at(fx, "/p/Ctl.java", "api"))
-                .and_then(|found| found.info.docs)
-                .is_some_and(|docs| docs.contains("GET /x"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(fx, "/p/Ctl.java", "api"),
+            )
+            .and_then(|found| found.info.docs)
+            .is_some_and(|docs| docs.contains("GET /x"))
         };
         let edit = |fx: &mut test_fixture::Fixture, path: &str, from: &str, to: &str| {
             let file = fx.file_by_path(path).source;
@@ -2278,7 +2340,7 @@ class A { void alpha() {} }
 "#,
         );
         let docs = |fx: &test_fixture::Fixture, path: &str, name: &str| {
-            hover::hover(&fx.db, at(fx, path, name))
+            hover::hover(&fx.db, crate::WindowScope::All, at(fx, path, name))
                 .and_then(|found| found.info.docs)
                 .unwrap_or_default()
         };
@@ -2322,25 +2384,37 @@ class B { void beta() {} }
 "#,
         );
         for (path, name) in [("/p/A.java", "alpha"), ("/p/B.java", "beta")] {
-            hover::hover(&fx.db, at(&fx, path, name));
+            hover::hover(&fx.db, crate::WindowScope::All, at(&fx, path, name));
         }
         let a = fx.file_by_path("/p/A.java").source;
         let edited: std::sync::Arc<str> = a.text(&fx.db).replace("{}", "{ int i = 0; }").into();
         a.set_text(&mut fx.db).to(edited);
 
         let (_, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/B.java", "beta"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/B.java", "beta"),
+            )
         });
         assert_eq!(executions.count("file_shapes"), 0, "{executions:?}");
         assert_eq!(executions.count("file_endpoints"), 0, "{executions:?}");
         assert_eq!(executions.count("endpoint_ranges"), 0, "{executions:?}");
         let (_, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/A.java", "alpha"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/A.java", "alpha"),
+            )
         });
         assert_eq!(executions.count("file_shapes"), 1, "{executions:?}");
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
         let (found, _) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Api.java", "route"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Api.java", "route"),
+            )
         });
         let docs = found.unwrap().info.docs.unwrap_or_default();
         assert!(docs.contains("GET /x"), "{docs}");
@@ -2439,7 +2513,7 @@ public class Broken extends Base {
                     .cloned()
                     .collect();
                 assert_eq!(
-                    endpoints_at(db, file.source, offset),
+                    endpoints_at(db, crate::WindowScope::All, file.source, offset),
                     ungated,
                     "{} {offset:?}",
                     file.path

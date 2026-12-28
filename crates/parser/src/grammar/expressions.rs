@@ -200,22 +200,37 @@ fn postfix_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
                     }
                 }
                 LT => {
+                    let qualified_super = explicit_constructor_type_args_end(p, 1)
+                        .is_some_and(|end| p.nth(end) == SUPER_KW && p.nth(end + 1) == L_PAREN);
                     let m = lhs.precede(p);
                     p.bump(T![.]);
                     types::type_arg_list(p);
-                    if p.at(IDENT) {
-                        name_ref(p);
-                    } else if p.at(T![super]) || p.at(T![this]) {
-                        p.bump_any();
-                    } else {
-                        p.error("此处应为方法名");
-                    }
-                    if p.at(T!['(']) {
+                    if qualified_super {
+                        p.bump(T![super]);
+                        // Keep the qualifier and intervening witnesses
+                        // together in the ordinary qualified super target.
+                        let target = m.complete(p, SUPER_EXPR);
+                        let call = target.precede(p);
                         arg_list(p);
+                        call.complete(p, EXPLICIT_CONSTRUCTOR_CALL)
                     } else {
-                        p.error("此处应为实参列表");
+                        if p.at(IDENT) {
+                            name_ref(p);
+                        } else if p.at(T![super]) || p.at(T![this]) {
+                            if p.at(T![super]) && p.nth(1) == L_PAREN {
+                                p.error("显式构造器类型实参必须是引用类型");
+                            }
+                            p.bump_any();
+                        } else {
+                            p.error("此处应为方法名");
+                        }
+                        if p.at(T!['(']) {
+                            arg_list(p);
+                        } else {
+                            p.error("此处应为实参列表");
+                        }
+                        m.complete(p, METHOD_CALL)
                     }
-                    m.complete(p, METHOD_CALL)
                 }
                 NEW_KW => {
                     let m = lhs.precede(p);
@@ -291,6 +306,38 @@ fn method_ref_rest(p: &mut Parser<'_>) {
     }
 }
 
+/// The unqualified explicit invocation grammar is `<TypeArguments> this(..)`
+/// or `<TypeArguments> super(..)` (JLS 8.8.7.1). Require a complete prefix:
+/// a leading '<' also starts a recovered generic member declaration.
+pub(super) fn at_explicit_constructor_type_args(p: &Parser<'_>) -> bool {
+    p.at(T![<])
+        && explicit_constructor_type_args_end(p, 0).is_some_and(|end| {
+            matches!(p.nth(end), THIS_KW | SUPER_KW) && p.nth(end + 1) == L_PAREN
+        })
+}
+
+/// Index immediately following a nonempty, complete reference-type witness list.
+fn explicit_constructor_type_args_end(p: &Parser<'_>, start: usize) -> Option<usize> {
+    if p.nth(start) != LT {
+        return None;
+    }
+    let mut i = start + 1;
+    loop {
+        let start = types::skip_annotations(p, i);
+        let end = types::scan_type(p, i)?;
+        // Method/constructor witnesses must be reference types, not a
+        // standalone primitive or wildcard. Primitive arrays are references.
+        if p.nth(start).is_primitive_type_keyword() && p.nth(end - 1) != R_BRACK {
+            return None;
+        }
+        match p.nth(end) {
+            COMMA => i = end + 1,
+            GT => return Some(end + 1),
+            _ => return None,
+        }
+    }
+}
+
 fn primary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     let kind = p.current();
     if kind.is_literal() {
@@ -315,6 +362,20 @@ fn primary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
             } else {
                 Some(m.complete(p, NAME_EXPR))
             }
+        }
+        LT if at_explicit_constructor_type_args(p) => {
+            let m = p.start();
+            types::type_arg_list(p);
+            let target = p.start();
+            let kind = if p.at(T![this]) {
+                THIS_EXPR
+            } else {
+                SUPER_EXPR
+            };
+            p.bump_any();
+            target.complete(p, kind);
+            arg_list(p);
+            Some(m.complete(p, EXPLICIT_CONSTRUCTOR_CALL))
         }
         THIS_KW => {
             let m = p.start();

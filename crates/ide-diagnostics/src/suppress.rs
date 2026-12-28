@@ -221,7 +221,18 @@ fn is_suppressed_at(root: &SyntaxNode, range: TextRange, code: DiagnosticCode) -
         },
     };
     for node in start.ancestors() {
-        if annotation_keys(&node).iter().any(|k| accepts(code, k)) {
+        // javac attributes a non-reifiable varargs declaration warning to
+        // the enclosing method/constructor; a parameter-local @SuppressWarnings
+        // does not suppress it. Only the new unchecked warning on the parameter
+        // name uses this rule, not an arbitrary warning inside an annotation.
+        let varargs_declaration = code == DiagnosticCode::Unchecked
+            && ast::Param::cast(node.clone()).is_some_and(|param| {
+                param.is_varargs()
+                    && param
+                        .name()
+                        .is_some_and(|name| name.syntax().text_range() == range)
+            });
+        if !varargs_declaration && annotation_keys(&node).iter().any(|k| accepts(code, k)) {
             return true;
         }
         if takes_noinspection(&node) && noinspection_keys(&node).iter().any(|k| accepts(code, k)) {

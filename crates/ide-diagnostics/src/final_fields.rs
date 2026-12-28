@@ -573,11 +573,13 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
 
 /// 构造器里有 `this(...)` 委托（`super(...)` 不算）：初始化交给被委托的构造器。
 fn block_delegates(block: &ast::Block) -> bool {
-    block
-        .syntax()
-        .descendants()
-        .filter_map(ast::ExplicitConstructorCall::cast)
-        .any(|call| !call.is_super())
+    // Only an explicit invocation that is a statement of this constructor's
+    // body delegates initialization. Calls in local or anonymous classes
+    // (even inside a lambda) initialize a different object.
+    block.statements().any(|stmt| {
+        matches!(stmt, ast::Stmt::ExprStmt(expr)
+            if matches!(expr.expr(), Some(ast::Expr::ExplicitConstructorCall(call)) if !call.is_super()))
+    })
 }
 
 /// `super(...)` / `this(...)` 之前还有语句（JDK 22 起的构造器序言）。

@@ -1,6 +1,6 @@
 //! 和字段有关的重构：内联常量、把表达式提取成字段。
 
-use hir::{class_data, Definition, Ty};
+use hir::{class_data, Definition, Ty, TypeRef};
 use ide_db::{search::find_references, TextEdit};
 use syntax::{
     ast::{self, AstNode},
@@ -20,6 +20,49 @@ fn node_at(root: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
     match root.covering_element(range) {
         NodeOrToken::Node(node) => Some(node),
         NodeOrToken::Token(token) => token.parent(),
+    }
+}
+
+// Java evaluates an expression-qualified static field access even when the
+// field is a compile-time constant (JLS 15.11.1). Only discard qualifiers
+// whose evaluation cannot cause observable effects or throw.
+fn discardable_constant_qualifier(
+    ctx: &AssistCtx<'_>,
+    file: base_db::SourceFile,
+    mut expr: ast::Expr,
+) -> bool {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        let Some(inner) = paren.expr() else {
+            return false;
+        };
+        expr = inner;
+    }
+    match expr {
+        ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) => true,
+        ast::Expr::NameExpr(name) => name
+            .name_ref()
+            .and_then(|name| ctx.sema.classify_name_ref(file, &name))
+            .is_some_and(|def| matches!(def, Definition::Class(_) | Definition::Local(_))),
+        // A qualified type name has no runtime evaluation. Prove every
+        // segment is a package or class, rather than dropping a field read.
+        ast::Expr::FieldAccess(access) => access.syntax().descendants().all(|node| {
+            if ast::Expr::can_cast(node.kind())
+                && !matches!(
+                    node.kind(),
+                    SyntaxKind::FIELD_ACCESS | SyntaxKind::NAME_EXPR
+                )
+            {
+                return false;
+            }
+            let Some(name) = ast::NameRef::cast(node) else {
+                return true;
+            };
+            matches!(
+                ctx.sema.classify_name_ref(file, &name),
+                Some(Definition::Class(_) | Definition::Package(_))
+            )
+        }),
+        _ => false,
     }
 }
 
@@ -110,7 +153,11 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             _ => false,
         }
     });
-    if !stable {
+    // A final field need not be a JLS constant variable. Re-evaluating
+    // its initializer can create a new boxed/string object, change class
+    // initialization, or observe a later value of another final field.
+    // Do not conflate an unknown constant with a proven nonconstant.
+    if !stable || hir::field_certainly_not_constant(db, field) {
         return;
     }
     // 初值里的简单名在使用处不能被同名的局部变量、形参遮蔽
@@ -126,6 +173,31 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .map(|r| r.text().to_string())
         .collect();
     let init_text = init.syntax().text().to_string();
+    // A primitive constant's initializer may have undergone assignment
+    // conversion (e.g. long VALUE = 1, char VALUE = 65). Keep the declared
+    // type and rounded/narrowed value when substituting it at another use.
+    let converted_init = if let TypeRef::Primitive(declared) = &field_data.ty {
+        match ctx.sema.type_of_expr(decl_file, &init) {
+            Some(Ty::Primitive(actual)) if actual == *declared => None,
+            Some(Ty::Primitive(actual))
+                if declared.is_numeric()
+                    && actual.is_numeric()
+                    && hir::field_constant(db, field).is_some() =>
+            {
+                let operand = if is_atomic(&init) {
+                    init_text.clone()
+                } else {
+                    format!("({init_text})")
+                };
+                Some(format!("({}) {operand}", declared.name()))
+            }
+            // Do not guess an assignment conversion from an unknown or
+            // runtime-evaluated initializer.
+            _ => return,
+        }
+    } else {
+        None
+    };
     let references = find_references(db, &Definition::Field(field));
     let decl_text: &str = decl_file.text(db);
     let mut edits: Vec<(FileId, TextEdit)> = vec![(
@@ -177,6 +249,14 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let Some(target_expr) = ast::Expr::cast(target.clone()) else {
             return;
         };
+        if let ast::Expr::FieldAccess(access) = &target_expr {
+            if !access
+                .receiver()
+                .is_some_and(|receiver| discardable_constant_qualifier(ctx, file, receiver))
+            {
+                return;
+            }
+        }
         // 被赋值的位置（不应该出现，final）放弃
         if target
             .parent()
@@ -212,7 +292,13 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             }
             _ => false,
         };
-        let replacement = if is_atomic(&init) || safe_context || binds_tighter {
+        let replacement = if let Some(converted) = &converted_init {
+            if safe_context {
+                converted.clone()
+            } else {
+                format!("({converted})")
+            }
+        } else if is_atomic(&init) || safe_context || binds_tighter {
             init_text.clone()
         } else {
             format!("({init_text})")
@@ -275,6 +361,151 @@ fn insert_field(ctx: &AssistCtx<'_>, class_decl: &ast::TypeDecl, line: &str) -> 
     }
 }
 
+// Assignment supplies a new target type. Method invocations with a fixed
+// primitive result and numeric/boolean conditionals are target-independent;
+// reference-poly calls must not be inferred anew merely to extract a field.
+fn without_parens(mut expr: ast::Expr) -> ast::Expr {
+    while let ast::Expr::ParenExpr(paren) = &expr {
+        let Some(inner) = paren.expr() else {
+            break;
+        };
+        expr = inner;
+    }
+    expr
+}
+
+fn fixed_value_type(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
+    let expr = without_parens(expr.clone());
+    let Some(ty) = ctx.sema.type_of_expr(ctx.file, &expr) else {
+        return false;
+    };
+    match &expr {
+        ast::Expr::MethodCall(call) => call.name_ref().is_some_and(|name| {
+            matches!(
+                ctx.sema.classify_name_ref(ctx.file, &name),
+                Some(Definition::Method(id)) if hir::method_sig(ctx.db, id).ret == ty
+            )
+        }),
+        ast::Expr::ConditionalExpr(cond) => {
+            ty.is_primitive()
+                && cond.then_expr().is_some_and(|e| {
+                    ctx.sema
+                        .type_of_expr(ctx.file, &e)
+                        .is_some_and(|t| t.unboxed(ctx.db).is_some())
+                        && fixed_value_type(ctx, &e)
+                })
+                && cond.else_expr().is_some_and(|e| {
+                    ctx.sema
+                        .type_of_expr(ctx.file, &e)
+                        .is_some_and(|t| t.unboxed(ctx.db).is_some())
+                        && fixed_value_type(ctx, &e)
+                })
+        }
+        ast::Expr::SwitchExpr(switch) => {
+            // Switch is poly in assignment and invocation contexts. Only
+            // retain a standalone primitive switch with independently typed
+            // primitive result expressions, not its inferred target.
+            let mut node = expr.syntax().clone();
+            while let Some(parent) = node.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+                node = parent;
+            }
+            if !node.parent().is_some_and(|p| {
+                matches!(
+                    p.kind(),
+                    SyntaxKind::BINARY_EXPR | SyntaxKind::UNARY_EXPR | SyntaxKind::CAST_EXPR
+                )
+            }) {
+                return false;
+            }
+            let Some(block) = switch.block() else {
+                return false;
+            };
+            let results = block.syntax().descendants().filter_map(|n| {
+                let result = if let Some(stmt) = ast::YieldStmt::cast(n.clone()) {
+                    stmt.expr()
+                } else {
+                    let stmt = ast::ExprStmt::cast(n.clone())?;
+                    let case = n.parent().and_then(ast::SwitchCase::cast)?;
+                    if !case.is_arrow() {
+                        return None;
+                    }
+                    stmt.expr()
+                };
+                // Ignore result expressions of nested switches.
+                n.ancestors()
+                    .find(|p| p.kind() == SyntaxKind::SWITCH_EXPR)
+                    .filter(|p| p == expr.syntax())?;
+                result
+            });
+            let mut any = false;
+            for result in results {
+                any = true;
+                if !ctx
+                    .sema
+                    .type_of_expr(ctx.file, &result)
+                    .is_some_and(|t| t.is_primitive())
+                    || !fixed_value_type(ctx, &result)
+                {
+                    return false;
+                }
+            }
+            any
+        }
+        _ => true,
+    }
+}
+
+// A boolean assignment does not propagate pattern variables or the
+// true/false-specific definite-assignment facts of its RHS.
+fn loses_boolean_flow(ctx: &AssistCtx<'_>, expr: &ast::Expr, member: &SyntaxNode) -> bool {
+    let range = expr.syntax().text_range();
+    let used_after = |local| {
+        member
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .any(|r| {
+                r.syntax().text_range().start() >= range.end()
+                    && ctx.sema.classify_name_ref(ctx.file, &r) == Some(Definition::Local(local))
+            })
+    };
+    for node in expr.syntax().descendants() {
+        if let Some(pattern) = ast::InstanceofExpr::cast(node.clone()).and_then(|e| e.pattern()) {
+            if pattern.syntax().descendants().filter_map(ast::Name::cast).any(|n| {
+                matches!(ctx.sema.classify_name(ctx.file, &n), Some(Definition::Local(local)) if used_after(local))
+            }) {
+                return true;
+            }
+        }
+        // Only writes to locals that lack a declaration initializer can lose
+        // a definite-assignment fact. Already initialized locals and
+        // parameters remain eligible, as do writes used only within the RHS.
+        let Some(target) = super::refactor::write_target(&node).flatten() else {
+            continue;
+        };
+        let ast::Expr::NameExpr(name) = without_parens(target) else {
+            continue;
+        };
+        let Some(Definition::Local(local)) = name
+            .name_ref()
+            .and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+        else {
+            continue;
+        };
+        let decl_range = hir::infer(ctx.db, local.body).local(local.id).decl_range;
+        if node_at(&ctx.root, decl_range)
+            .and_then(|n| n.ancestors().find_map(ast::VariableDeclarator::cast))
+            .is_some_and(|decl| decl.initializer().is_none())
+            && used_after(local)
+            // Taking the whole selected RHS preserves its internal flow;
+            // only conditionally executed writes can lose conditional DA.
+            && !super::hoistable(&node, expr.syntax())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 选中的表达式提取成字段。表达式不用局部变量时成为字段的初值（`private final`），
 /// 否则在当前语句前面给字段赋值。
 pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -324,9 +555,10 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(class_decl) = member.ancestors().find_map(ast::TypeDecl::cast) else {
         return;
     };
-    if class_decl.syntax().kind() == SyntaxKind::INTERFACE_DECL
-        || ctx.sema.class_of_decl(ctx.file, &class_decl).is_none()
-    {
+    let Some(class) = ctx.sema.class_of_decl(ctx.file, &class_decl) else {
+        return;
+    };
+    if class_decl.syntax().kind() == SyntaxKind::INTERFACE_DECL {
         return;
     }
     // 在 lambda / 匿名类里提取会改变求值时机，不提供
@@ -362,12 +594,103 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     else {
         return;
     };
+    let whole_statement = stmt.kind() == SyntaxKind::EXPR_STMT
+        && stmt.children().next().as_ref() == Some(expr.syntax());
+    // A local-dependent field has to be assigned at the original evaluation
+    // time. Keep ordinary statement extraction, but do not hoist across
+    // conditional/repeated evaluation, earlier operands, or local declarations.
+    if uses_locals
+        && expr
+            .syntax()
+            .ancestors()
+            .take_while(|n| n != &member)
+            .any(|n| n.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+    {
+        return;
+    }
+    let in_place = uses_locals
+        && !whole_statement
+        && (!super::hoistable(expr.syntax(), &stmt)
+            || super::reorders_evaluation(ctx, &expr, &stmt)
+            || super::uses_inner_local(ctx, &expr, &stmt)
+            // Even a read or an implicit conversion in an earlier operand can
+            // throw. A primitive assignment at the original site avoids
+            // moving any evaluation across that operand.
+            || (ty.is_primitive()
+                && stmt.descendants().any(|node| {
+                    ast::Expr::can_cast(node.kind())
+                        && node.text_range().end() <= range.start()
+                }))
+            || matches!(stmt.kind(), SyntaxKind::ASSERT_STMT | SyntaxKind::TRY_STMT));
+    if in_place {
+        // Reference/poly expressions can change target typing when put inside
+        // an assignment. Limit the in-place form to primitive values, and do
+        // not replace constant expressions or constant-required contexts.
+        let Some(body) = ctx.sema.body_of(ctx.file, expr.syntax()) else {
+            return;
+        };
+        if !ty.is_primitive()
+            || !fixed_value_type(ctx, &expr)
+            || (ty.unboxed(db) == Some(hir::PrimitiveType::Boolean)
+                && loses_boolean_flow(ctx, &expr, &member))
+            || hir::strict_expr_constant(db, &ctx.sema.infer(body), expr.syntax())
+                != Err(hir::NoConstant::Never)
+            || expr
+                .syntax()
+                .ancestors()
+                .take_while(|n| n != &member)
+                .any(|n| matches!(n.kind(), SyntaxKind::SWITCH_LABEL | SyntaxKind::ANNOTATION))
+        {
+            return;
+        }
+        let mut target = expr.syntax().clone();
+        while let Some(parent) = target.parent() {
+            if parent.kind() == SyntaxKind::PAREN_EXPR {
+                target = parent;
+            } else {
+                if super::refactor::write_target(&parent)
+                    .flatten()
+                    .is_some_and(|lhs| lhs.syntax() == &target)
+                {
+                    return;
+                }
+                break;
+            }
+        }
+    }
     // 字段名：按表达式起名，避开已有的字段和体里用到的名字
     let mut name = super::fresh_local_name(&expr, &stmt);
-    let fields = super::fields_of(&class_decl);
+    let mut reserved: rustc_hash::FxHashSet<String> = super::fields_of(&class_decl)
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    for ancestor in std::iter::once(class).chain(hir::all_supers(db, class).iter().copied()) {
+        if let Some(data) = class_data(db, ancestor) {
+            reserved.extend(data.fields.iter().map(|f| f.name.to_string()));
+        }
+    }
+    // Keep field references throughout the enclosing class (including
+    // nested classes) bound to their original declarations.
+    reserved.extend(
+        class_decl
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .filter(|r| {
+                r.syntax().parent().is_some_and(|p| {
+                    matches!(p.kind(), SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS)
+                })
+            })
+            .map(|r| r.text().to_string()),
+    );
+    // Qualified instance assignment needs no unused parameter reservation,
+    // but the legacy hoisted read and static assignment are unqualified.
+    if uses_locals && (is_static || (!whole_statement && !in_place)) {
+        reserved.extend(local_names_around(ctx, expr.syntax()));
+    }
     let base = name.clone();
     let mut n = 2;
-    while fields.iter().any(|f| f.name == name) {
+    while reserved.contains(&name) {
         name = format!("{base}{n}");
         n += 1;
     }
@@ -400,13 +723,22 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             format!("this.{name}")
         };
         // 表达式就是整条表达式语句时直接换成赋值
-        let is_whole_statement = stmt.kind() == SyntaxKind::EXPR_STMT
-            && stmt.children().next().as_ref() == Some(expr.syntax());
-        if is_whole_statement {
-            edits.push(TextEdit::replace(
-                expr.syntax().text_range(),
-                format!("{qualified} = {expr_text}"),
-            ));
+        if whole_statement || in_place {
+            let assignment = format!("{qualified} = {expr_text}");
+            // Parenthesize assignment values, except when Java requires a
+            // statement expression (including an unbraced body or for update).
+            let statement_expression = expr.syntax().parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    SyntaxKind::EXPR_STMT | SyntaxKind::FOR_INIT | SyntaxKind::FOR_UPDATE
+                )
+            });
+            let replacement = if whole_statement || statement_expression {
+                assignment
+            } else {
+                format!("({assignment})")
+            };
+            edits.push(TextEdit::replace(expr.syntax().text_range(), replacement));
         } else {
             edits.push(TextEdit::insert(
                 stmt.text_range().start(),
@@ -418,7 +750,13 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         edits.push(TextEdit::replace(expr.syntax().text_range(), name.clone()));
     }
     let anchor = uses_locals.then_some(&stmt);
-    let other_occurrences = super::occurrences::equivalent_occurrences(ctx, &expr, anchor);
+    // An in-place assignment is deliberately evaluated once per original
+    // use. Do not offer a replace-all variant that reuses a stale field.
+    let other_occurrences = if in_place {
+        Vec::new()
+    } else {
+        super::occurrences::equivalent_occurrences(ctx, &expr, anchor)
+    };
     let make_edits = |replace_all: bool| {
         let mut edits = edits.clone();
         if replace_all {
@@ -547,7 +885,15 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             let names: Vec<String> = sig.throws.iter().map(|t| t.display(db)).collect();
             format!(" throws {}", names.join(", "))
         };
-        let call = format!("{field_name}.{}({})", method.name, args.join(", "));
+        // A forwarded parameter can have the same name as the backing
+        // field. In that case an unqualified receiver binds the parameter,
+        // not the field (and may even dispatch to a different object).
+        let prefix = if args.contains(&field_name.as_str()) {
+            "this."
+        } else {
+            ""
+        };
+        let call = format!("{prefix}{field_name}.{}({})", method.name, args.join(", "));
         let body = if ret == Ty::Void {
             format!("    {call};")
         } else {

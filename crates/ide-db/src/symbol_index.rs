@@ -345,7 +345,7 @@ fn class_kind(summary: &classfile::ClassSummary) -> SymbolKind {
 
 /// 平台 `platform` 上叫 `binary_name` 的类在 `scope` 里的第一份。主副本可能是别的窗口的源码，或者别的
 /// 窗口的 jar 里的那一份。
-fn copy_in_scope(
+pub fn copy_in_scope(
     db: &dyn Db,
     scope: WindowScope,
     platform: hir::Platform,

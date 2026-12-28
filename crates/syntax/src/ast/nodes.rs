@@ -972,6 +972,25 @@ impl ExplicitConstructorCall {
     pub fn is_super(&self) -> bool {
         matches!(self.target(), Some(Expr::SuperExpr(_)))
     }
+    /// Unqualified type witnesses are direct children. Qualified witnesses
+    /// are between the qualifier and super keyword inside the target.
+    pub fn type_arg_list(&self) -> Option<TypeArgList> {
+        support::child(&self.syntax).or_else(|| match self.target()? {
+            Expr::SuperExpr(target) => support::child(target.syntax()),
+            _ => None,
+        })
+    }
+
+    /// Only a qualified generic super invocation has its type witnesses
+    /// inside the SuperExpr. Keep the existing ordinary qualified-call path.
+    pub fn qualified_generic_super_receiver(&self) -> Option<Expr> {
+        let Expr::SuperExpr(target) = self.target()? else {
+            return None;
+        };
+        let _: TypeArgList = support::child(target.syntax())?;
+        target.qualifier()
+    }
+
     pub fn arg_list(&self) -> Option<ArgList> {
         support::child(&self.syntax)
     }

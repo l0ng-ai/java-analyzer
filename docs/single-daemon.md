@@ -117,12 +117,11 @@ the windows have open. A request that lists things by name gets the scope of its
 
 Per window now: `workspace/symbol` (classes, members and `/path` endpoints, sources and
 libraries), completion of types and static members that are not imported yet, the import
-quick fixes, and `workspace/diagnostic` with its 3000-file limit.
+quick fixes, `workspace/diagnostic` with its 3000-file limit, references, find usages,
+implementations, subtypes, incoming calls, code lens counts, and endpoint navigation and hover.
 
-Not per window yet; these still see the projects of every window: references, find usages,
-rename and the other refactorings, implementations, subtypes, incoming calls, code lens
-counts, endpoint navigation and hover, Spring beans, events, AOP and configuration keys, the
-`@NullMarked` defaults behind null diagnostics, the resolution of files outside every
+Not per window yet; these still see the projects of every window: rename and the other
+refactorings, Spring beans, events, AOP and configuration keys, the `@NullMarked` defaults behind null diagnostics, the resolution of files outside every
 module, and the module graph (`module-info.java`).
 `crates/java-analyzer/src/tests/scope_guard.rs` lists every request, and the enumerations of
 the whole database that it recognises, with their state, and fails when a new one is missing.
@@ -163,7 +162,7 @@ Without `--shared` a process serves one window and nothing is filtered.
   started the next window only after the previous one was idle, while `single_all` passed
   all eight roots in one `initialize`. Each project opened the five largest `.java` files
   under `src/main/java` (40 total) and requested diagnostics with `textDocument/diagnostic`
-  one by one. Idle means `java-analyzer/load` and `java-analyzer/index` both finished and
+  one by one. Idle means `java-analyzer/load`, `java-analyzer/maven` and `java-analyzer/index` all finished and
   no messages arrived for 2 seconds; available means `workspace/symbol` first returned a
   symbol under that root. Each mode sums all java-analyzer processes it started (the stock
   analyzer bundled with OpenIDEA ran throughout the test but belonged to no test mode and

@@ -595,10 +595,18 @@ impl Session {
                         .with_context(|| unknown_name(&name))?,
                 )
             }
-            ast::Expr::FieldAccess(access) => match self.field_access(cx, access, true)? {
-                Access::Place(place) => Some(place),
-                Access::Val(_) => None,
-            },
+            ast::Expr::FieldAccess(access) => {
+                // Resolving the final assignment target is not an active use
+                // of its declaring class. Other receiver subexpressions are
+                // evaluated normally (a field read or method invocation can
+                // still initialize its own declaring class).
+                match self
+                    .with_passive_type_lookup(cx, |this, cx| this.field_access(cx, access, true))?
+                {
+                    Access::Place(place) => Some(place),
+                    Access::Val(_) => None,
+                }
+            }
             ast::Expr::ArrayAccess(access) => Some(self.element_place(cx, access, true)?),
             _ => None,
         }
@@ -636,7 +644,13 @@ impl Session {
             }
             Place::Field {
                 declaring, field, ..
-            } if field.is_static() => cx.vm.set_static_value(*declaring, field.id, &value)?,
+            } if field.is_static() => {
+                // JLS 12.4.1 / 15.26.1: the write, not target resolution,
+                // initializes the declaring class, after RHS evaluation and
+                // assignment conversion. JDWP's SetValues does not do so.
+                self.initialize_if_needed(cx, *declaring)?;
+                cx.vm.set_static_value(*declaring, field.id, &value)?;
+            }
             Place::Field { field, object, .. } => {
                 // Simple assignment evaluates and converts the RHS before
                 // the null check of the final instance-field receiver.
@@ -818,10 +832,104 @@ impl Session {
     }
 
     fn eval_field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Val> {
+        if let Some(ast::Expr::SuperExpr(receiver)) = access.receiver() {
+            // Super field reads are lexical, unlike ordinary debugger
+            // field access which may fall back to the runtime class.
+            anyhow::ensure!(
+                receiver.qualifier().is_none(),
+                trs!(
+                    "不支持限定的 super 字段访问",
+                    "Qualified super field access is not supported"
+                )
+            );
+            let name = access.name_ref().context(incomplete())?.text();
+            return self.read_super_field(cx, &name);
+        }
         match self.field_access(cx, access, false)? {
             Access::Place(place) => self.read_place(cx, &place),
             Access::Val(val) => Ok(val),
         }
+    }
+
+    /// Resolve an unqualified super field strictly in the lexical
+    /// superclass chain. Interface candidates require a full Java member
+    /// lookup and can conflict with inherited class members; do not guess.
+    /// Keep this on the read path rather than enabling super-field writes.
+    fn read_super_field(&self, cx: &Cx, name: &str) -> anyhow::Result<Val> {
+        let vm = &cx.vm;
+        let this = vm
+            .this_object(cx.frame.thread, cx.frame.frame)?
+            .object_id()
+            .context(trs!(
+                "静态方法里没有 super",
+                "There is no super in a static method"
+            ))?;
+        let lexical = cx.frame.location.class;
+        let superclass = vm.superclass(lexical)?.context(trs!(
+            "当前类没有父类",
+            "The current class has no superclass"
+        ))?;
+        let chain = vm.class_chain(superclass)?;
+        let mut interfaces_seen = HashSet::new();
+        for (i, &class) in chain.iter().enumerate() {
+            let fields = vm.fields(class)?;
+            let mut matches = fields.iter().filter(|field| field.name == name);
+            if let Some(field) = matches.next() {
+                anyhow::ensure!(
+                    matches.next().is_none() && !field.is_synthetic(),
+                    trs!("super 字段不明确", "Ambiguous super field")
+                );
+                anyhow::ensure!(
+                    !field.is_private(),
+                    trs!(
+                        "不支持访问 private super 字段",
+                        "Private super field access is not supported"
+                    )
+                );
+                if field.is_package_private() {
+                    // Do not walk a package-private candidate through a
+                    // class outside its runtime package. Same binary
+                    // package names in different loaders are not enough.
+                    let lexical_signature = vm.class_signature(lexical)?;
+                    let lexical_package = lexical_signature.rsplit_once('/').map(|(pkg, _)| pkg);
+                    let lexical_loader = vm.class_loader(lexical)?;
+                    for &ancestor in &chain[..=i] {
+                        let signature = vm.class_signature(ancestor)?;
+                        anyhow::ensure!(
+                            signature.rsplit_once('/').map(|(pkg, _)| pkg) == lexical_package
+                                && vm.class_loader(ancestor)? == lexical_loader,
+                            trs!(
+                                "super 字段不在同一包中",
+                                "Package-private super field is not accessible"
+                            )
+                        );
+                    }
+                }
+                // The instance already exists. Reading the field through
+                // JDWP needs no method call or extra class initialization.
+                return field_value(vm, class, field.clone(), this);
+            }
+            // Before continuing to a more distant class, prove that no
+            // nearer interface can contribute a competing field.
+            let mut interfaces = vm.interfaces(class)?.as_ref().clone();
+            while let Some(interface) = interfaces.pop() {
+                if !interfaces_seen.insert(interface) {
+                    continue;
+                }
+                anyhow::ensure!(
+                    !vm.fields(interface)?.iter().any(|field| field.name == name),
+                    trs!(
+                        "不支持解析 super 的接口字段",
+                        "Super field lookup with an interface candidate is not supported"
+                    )
+                );
+                interfaces.extend(vm.interfaces(interface)?.iter().copied());
+            }
+        }
+        bail!(tr!(
+            "父类没有字段 `{name}`",
+            "Superclass has no field `{name}`"
+        ))
     }
 
     fn field_access(
@@ -848,7 +956,9 @@ impl Session {
                         field.is_static(),
                         tr!("`{name}` 不是静态字段", "`{name}` is not a static field")
                     );
-                    self.ensure_initialized(cx, declaring)?;
+                    if !defer_null_check {
+                        self.ensure_initialized(cx, declaring)?;
+                    }
                     return Ok(Access::Place(Place::Field {
                         declaring,
                         field,
@@ -910,7 +1020,7 @@ impl Session {
                 if id == 0 && !field.is_static() && !defer_null_check {
                     bail!(null_pointer(receiver_expr.syntax().text()));
                 }
-                if field.is_static() {
+                if field.is_static() && !defer_null_check {
                     self.ensure_initialized(cx, declaring)?;
                 }
                 Ok(Access::Place(Place::Field {
@@ -1632,6 +1742,12 @@ impl Session {
         if cx.fragment.is_none() && !self.uninitialized.contains(&class) {
             return Ok(());
         }
+        self.initialize_if_needed(cx, class)
+    }
+
+    /// An explicit static field write must also account for classes prepared
+    /// by the debuggee itself, not only those passively loaded by the adapter.
+    fn initialize_if_needed(&mut self, cx: &mut Cx, class: u64) -> anyhow::Result<()> {
         let vm = cx.vm.clone();
         if !vm.is_initialized(class)? {
             anyhow::ensure!(

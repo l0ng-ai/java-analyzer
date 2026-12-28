@@ -1247,8 +1247,12 @@ class Consumer { @Autowired Service serv$0ice; }
         let (_, file_id, offset) = fx.position();
         let file = base_db::source_file(&fx.db, file_id).unwrap();
         let markers = super::bean_markers(&fx.db, file);
-        let implementation =
-            navigation::goto_implementation(&fx.db, FilePosition { file_id, offset }).unwrap();
+        let implementation = navigation::goto_implementation(
+            &fx.db,
+            crate::WindowScope::All,
+            FilePosition { file_id, offset },
+        )
+        .unwrap();
         let to_bean: Vec<_> = markers
             .iter()
             .filter(|m| m.direction == super::BeanMarkerDirection::ToBean)

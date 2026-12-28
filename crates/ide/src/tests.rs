@@ -44,7 +44,7 @@ fn reference_lines(fx: &Fixture, needle: &str, include_declaration: bool) -> Vec
 
 /// 跳转到实现的目标（名字）。
 fn implementation_names(fx: &Fixture, needle: &str) -> Vec<String> {
-    navigation::goto_implementation(&fx.db, position_at(fx, needle))
+    navigation::goto_implementation(&fx.db, crate::WindowScope::All, position_at(fx, needle))
         .map(|result| {
             result
                 .info
@@ -93,7 +93,8 @@ class Main {
 }
 "#,
     );
-    let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.len(), 1);
     let nav = &result.info[0];
     assert_eq!(nav.kind, SymbolKind::Method);
@@ -116,7 +117,8 @@ class Main {
 }
 "#,
     );
-    let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     let nav = &result.info[0];
     assert_eq!(
         nav.file,
@@ -152,7 +154,8 @@ class Circle implements Shape { public double area() { return 1; } }
 class Square implements Shape { public double area() { return 2; } }
 "#,
     );
-    let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     let mut containers: Vec<_> = result
         .info
         .iter()
@@ -202,7 +205,7 @@ class Lists { java.util.List<String> run = new java.util.ArrayList<>(); }
 "#,
     );
     let (result, executions) = ide_db::record_executions(&fx.db, || {
-        navigation::goto_implementation(&fx.db, position(&fx)).unwrap()
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap()
     });
     assert_eq!(result.info.len(), 6, "{:?}", result.info);
     assert_eq!(
@@ -221,7 +224,8 @@ class UserService implements Service<String> {}
 class Caller { String run(Service<String> svc) { return svc.na$0me(); } }
 "#,
     );
-    let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.len(), 1);
     let nav = &result.info[0];
     assert_eq!(nav.container.as_deref(), Some("Service"));
@@ -238,7 +242,8 @@ class OtherService implements Service<String> { public String name() { return "o
 class Caller { String run(Service<String> svc) { return svc.na$0me(); } }
 "#,
     );
-    let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.len(), 1);
     assert_eq!(result.info[0].container.as_deref(), Some("OtherService"));
 }
@@ -258,7 +263,9 @@ fn goto_implementation_of_methods_that_cannot_be_overridden() {
         ),
     ] {
         let fx = fixture(source);
-        let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
+        let result =
+            navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx))
+                .unwrap();
         assert_eq!(result.info.len(), expected, "{source}");
     }
 }
@@ -541,7 +548,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "static int add(int a, int b)");
     assert_eq!(result.info.container.as_deref(), Some("Main"));
     let docs = result.info.docs.as_deref().unwrap();
@@ -567,7 +574,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     let docs = result.info.docs.as_deref().unwrap();
     assert!(
         docs.starts_with("Adds two numbers, see `Math.addExact(int, int)`."),
@@ -606,7 +613,7 @@ class Main { Bo$0x<String, Integer> box; }
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         let docs = result.info.docs.as_deref().unwrap();
         assert!(docs.contains(expected), "{docs}");
     }
@@ -625,7 +632,7 @@ class Circle implements Shape {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(
         result.info.docs.as_deref(),
         Some("指定者：Shape 中的 area\n\nThe area."),
@@ -642,7 +649,7 @@ class Sub extends Base {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(
         result.info.docs.as_deref(),
         Some("覆写：Base 中的 run\n\nRuns the job."),
@@ -655,7 +662,7 @@ class Sub extends Base {
 fn hover_fills_main_description_from_overridden_method() {
     let docs = |text: &str| {
         let fx = fixture(text);
-        hover::hover(&fx.db, position(&fx))
+        hover::hover(&fx.db, crate::WindowScope::All, position(&fx))
             .unwrap()
             .info
             .docs
@@ -776,7 +783,7 @@ fn hover_lists_annotations_on_the_declaration() {
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(result.info.signature, expected, "{source}");
     }
 }
@@ -793,7 +800,7 @@ class HoverRounding {
 "#,
     );
     for (name, expected) in [("FIRST", "false"), ("SECOND", "false"), ("CONTROL", "true")] {
-        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, name)).unwrap();
         assert_eq!(
             result.info.signature,
             format!("static final boolean {name} = {expected}")
@@ -824,7 +831,7 @@ fn hover_shows_enum_constant_arguments_and_ordinal() {
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(result.info.signature, expected, "{source}");
     }
 }
@@ -844,7 +851,7 @@ fn hover_shows_annotation_element_default_value() {
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(result.info.signature, expected, "{source}");
     }
 }
@@ -867,7 +874,7 @@ class FloatStringsHover {
         ("DOUBLE_TEXT", r#"= "4.9E-324""#),
         ("NORMAL_TEXT", r#"= "1.0E7:1.5""#),
     ] {
-        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, name)).unwrap();
         assert!(
             result.info.signature.ends_with(expected),
             "{}",
@@ -893,7 +900,7 @@ fn hover_shows_field_docs_without_initializer() {
         let fx = fixture(&format!(
             "class Main {{\n    /** Docs. */ {field}\n    Main() {{ count = 1; }}\n    void f() {{ Object o = {use_site}; }}\n}}\n"
         ));
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(
             result.info.docs.as_deref(),
             Some("Docs."),
@@ -922,7 +929,7 @@ package com.example;
 class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
 "#,
     );
-    let before = hover::hover(&fx.db, position(&fx)).unwrap();
+    let before = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(before.info.docs, None, "不属于模块的文件没有这一行");
 
     let ws = workspace(&fx.db);
@@ -976,13 +983,14 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
     ws.set_project(&mut fx.db).to(Arc::new(project));
 
     // 枚举常量没有自己的文档：这一行就是文档
-    let constant = hover::hover(&fx.db, position(&fx)).unwrap();
+    let constant = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(constant.info.docs.as_deref(), Some("模块：`common`"));
     // 类型有文档：接在后面，中间一条分隔线
     let main = fx.file_by_path("/app/src/com/example/Main.java");
     let offset = main.source.text(&fx.db).find("OperationType t").unwrap() as u32;
     let ty = hover::hover(
         &fx.db,
+        crate::WindowScope::All,
         crate::FilePosition {
             file_id: main.file_id,
             offset: offset.into(),
@@ -1015,7 +1023,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "Box(String t)");
 }
 
@@ -1033,7 +1041,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "Box(String t)");
 }
 
@@ -1049,7 +1057,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "static String id(String t)");
 }
 
@@ -1091,7 +1099,7 @@ class Sub extends Base<String> {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "Inner(Integer u)");
 }
 
@@ -1156,10 +1164,15 @@ class Dot extends Circle {}
         .collect();
     assert!(supers.contains(&"Shape".to_owned()), "{supers:?}");
     assert!(supers.contains(&"Object".to_owned()), "{supers:?}");
-    let subs: Vec<_> = hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
-        .into_iter()
-        .map(|n| n.name.to_string())
-        .collect();
+    let subs: Vec<_> = hierarchy::subtypes(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    )
+    .into_iter()
+    .map(|n| n.name.to_string())
+    .collect();
     assert_eq!(subs, ["Dot"]);
 }
 
@@ -1178,7 +1191,12 @@ class Unrelated {}
     // 先建好索引；之后的子类型请求不应再逐个类查父类型。
     let _ = hir::source_direct_subtypes(&fx.db);
     let (subs, executions) = ide_db::record_executions(&fx.db, || {
-        hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
+        hierarchy::subtypes(
+            &fx.db,
+            crate::WindowScope::All,
+            hir::Platform::of_workspace(&fx.db),
+            &key,
+        )
     });
     let names: Vec<_> = subs.into_iter().map(|n| n.name.to_string()).collect();
     assert_eq!(names, ["Circle", "Square"]);
@@ -1206,10 +1224,15 @@ class Main {
     );
     let items = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
     let key = items[0].key.clone().unwrap();
-    let mut subs: Vec<_> = hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
-        .into_iter()
-        .map(|n| n.name.to_string())
-        .collect();
+    let mut subs: Vec<_> = hierarchy::subtypes(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    )
+    .into_iter()
+    .map(|n| n.name.to_string())
+    .collect();
     subs.sort();
     assert_eq!(subs, ["Kind", "Local", "new Shape() {…}"]);
     // 枚举常量的类体是枚举的子类
@@ -1217,6 +1240,7 @@ class Main {
     let kind = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
     let subs: Vec<_> = hierarchy::subtypes(
         &fx.db,
+        crate::WindowScope::All,
         hir::Platform::of_workspace(&fx.db),
         kind[0].key.as_ref().unwrap(),
     )
@@ -1240,7 +1264,12 @@ class Main {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     let key = items[0].key.clone().unwrap();
 
-    let incoming = hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key);
+    let incoming = hierarchy::incoming_calls(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    );
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0].target.name, "top");
 
@@ -1265,11 +1294,15 @@ class Main {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     assert_eq!(items[0].name, "count");
     let key = items[0].key.clone().unwrap();
-    let mut incoming: Vec<(String, usize)> =
-        hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
-            .into_iter()
-            .map(|c| (c.target.name.to_string(), c.ranges.len()))
-            .collect();
+    let mut incoming: Vec<(String, usize)> = hierarchy::incoming_calls(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    )
+    .into_iter()
+    .map(|c| (c.target.name.to_string(), c.ranges.len()))
+    .collect();
     incoming.sort();
     assert_eq!(incoming, [("read".to_owned(), 1), ("write".to_owned(), 2)]);
 }
@@ -1293,11 +1326,15 @@ class Use {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     assert_eq!(items[0].name, "Foo");
     let key = items[0].key.clone().unwrap();
-    let mut incoming: Vec<String> =
-        hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
-            .into_iter()
-            .map(|c| c.target.name.to_string())
-            .collect();
+    let mut incoming: Vec<String> = hierarchy::incoming_calls(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    )
+    .into_iter()
+    .map(|c| c.target.name.to_string())
+    .collect();
     incoming.sort();
     assert_eq!(incoming, ["make", "supplier"]);
 }
@@ -1312,7 +1349,12 @@ class Use { Foo make() { return new Foo(1); } }
     );
     let items = hierarchy::prepare_call_hierarchy(&one.db, position(&one)).unwrap();
     let key = items[0].key.clone().unwrap();
-    let incoming = hierarchy::incoming_calls(&one.db, hir::Platform::of_workspace(&one.db), &key);
+    let incoming = hierarchy::incoming_calls(
+        &one.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&one.db),
+        &key,
+    );
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0].target.name, "make");
 
@@ -3059,6 +3101,23 @@ fn assist_organize_imports() {
 }
 
 #[test]
+fn generate_delegates_qualifies_a_shadowed_field() {
+    let fx = fixture(
+        "interface Backend {\n    int load(String backend);\n    int read(Backend backend);\n    void save(String key);\n}\nclass Main {\n    Backend back$0end;\n}\n",
+    );
+    let text = assist(&fx, "generate_delegates").unwrap();
+    assert!(
+        text.contains("return this.backend.load(backend);"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return this.backend.read(backend);"),
+        "{text}"
+    );
+    assert!(text.contains("backend.save(key);"), "{text}");
+}
+
+#[test]
 fn assist_generate_constructor_and_accessors() {
     let fx = fixture("class Point {\n    private final int x;\n    private int y;\n    $0\n}\n");
     let text = assist(&fx, "generate_constructor").unwrap();
@@ -4313,6 +4372,64 @@ fn assist_inline_variable() {
 }
 
 #[test]
+fn assist_inline_variable_preserves_static_type_and_target_typing() {
+    for (source, expected) in [
+        ("class Main { String pick(Object o) { return \"Object\"; } String pick(String s) { return \"String\"; } String f() { Object v$0 = \"x\"; return pick(v); } }", "pick((Object) \"x\")"),
+        ("class Main { int pick(long x) { return 1; } int pick(int x) { return 2; } int f() { long v$0 = 1; return pick(v); } }", "pick((long) 1)"),
+        ("class Main { int pick(byte x) { return 1; } int pick(int x) { return 2; } int f() { byte v$0 = 1; return pick(v); } }", "pick((byte) 1)"),
+        ("class Main { int pick(double x) { return 1; } int pick(float x) { return 2; } int f() { double v$0 = 1.0f; return pick(v); } }", "pick((double) 1.0f)"),
+        ("class Main { boolean f() { Integer v$0 = 1000; return v == Integer.valueOf(1000); } }", "(Integer) 1000"),
+        ("class Main { int pick(String x) { return 1; } int pick(Integer x) { return 2; } int f() { String v$0 = null; return pick(v); } }", "pick((String) null)"),
+        ("class Main { String f() { Object v$0 = 1; return v.getClass().getName(); } }", "((Object) 1).getClass()"),
+        ("class Main { int pick(Object x) { return 1; } int pick(Main x) { return 2; } int f() { Object v$0 = new Main(); return pick(v); } }", "pick((Object) new Main())"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = make(); return v; } }", "return make();"),
+        ("class Box<T> {} class Main { Box<String> f() { Box<String> v$0 = new Box<>(); return v; } }", "return new Box<>();"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = (make()); return (v); } }", "return ((make()));"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = make(); Box<String> other = v; return other; } }", "other = make();"),
+        ("class Box<T> {} class Main { Box<String> f() { Box<String> other; Box<String> v$0 = new Box<>(); other = v; return other; } }", "other = new Box<>();"),
+        ("class Main { Object f() { Object v$0 = \"x\"; return v; } }", "return \"x\";"),
+        ("class Main { long f() { long v$0 = 1; return v; } }", "return 1;"),
+        ("class Main { Integer f() { Integer v$0 = 1000; return v; } }", "return 1000;"),
+        ("class Main { int f(Integer n) { int v$0 = n; return v; } }", "return n;"),
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "inline_variable").unwrap_or_else(|| panic!("{source}"));
+        assert!(text.contains(expected), "{source}: {text}");
+    }
+    for source in [
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = make(); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<>(); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box< /* inferred */ >(); return v; } }",
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = (make()); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<>(); var other = v; return other; } }",
+        "class Main { boolean f() { Integer v$0 = 1000; return v == v; } }",
+        "class Main { volatile String field; boolean f() { Object v$0 = field; return v == v; } }",
+        "class Main { void side() {} int f(Integer n) { int v$0 = n; side(); return v; } }",
+        "class Main { int f(Integer n, boolean flag) { int v$0 = n; return flag ? v : 0; } }",
+        "class Main { int side() { return 1; } int pick(int a, int b) { return a+b; } int f(Integer n) { int v$0 = n; return pick(side(), v); } }",
+        "class Main { int pick(Object x) { return 1; } int pick(String x) { return 2; } int f() { Object v$0 = \"x\"; { class Object {} return pick(v); } } }",
+        "class Main { boolean f() { String v$0 = \"a\"; return (v + \"b\") == \"ab\"; } }",
+        "class Main { boolean f() { String v$0 = \"a\"; return (v + v) == \"aa\"; } }",
+        "class Main { int pick(int x) { return 1; } int pick(byte x) { return 2; } int f(boolean flag) { int v$0 = 1; return pick(flag ? v : (byte) 2); } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_variable").is_none(), "{source}");
+    }
+    for source in [
+        "class Main { int pick(int x) { return 1; } int pick(long x) { return 2; } int f() { int v$0 = 1; return pick(v); } }",
+        "class Main { String f() { String v$0 = \"x\"; return v; } }",
+        "class Main { String f() { var v$0 = \"x\"; return v; } }",
+        "class Main { int f() { int v$0 = 1 + 2; return v * v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<String>(); return v; } }",
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = Main.<String>make(); return v; } }",
+        "class Main { boolean f() { final String v$0 = \"a\"; return (v + \"b\") == \"ab\"; } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_variable").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_inline_variable_keeps_side_effects_once() {
     // 有副作用的初值用了两次、或者用在条件分支里：不能内联
     for body in [
@@ -4371,6 +4488,27 @@ fn assist_inline_variable_rejects_changed_state_and_shadowed_names() {
 }
 
 #[test]
+fn assist_inline_constant_rejects_known_nonconstant_fields() {
+    for source in [
+        "class Main {\n    static final Integer VA$0LUE = 1000;\n    boolean f() { Object a = VALUE; Object b = VALUE; return a == b; }\n}\n",
+        "class Main {\n    static final Object VA$0LUE = \"x\";\n    int f() { return pick(VALUE); }\n    int pick(Object x) { return 1; }\n    int pick(String x) { return 2; }\n}\n",
+        "class Main {\n    static class Holder {\n        static { System.out.print(\"init\"); }\n        static final String VA$0LUE = null;\n    }\n    String f() { return Holder.VALUE; }\n}\n",
+        "class Main {\n    static final int VA$0LUE = Main.LATER;\n    static final int LATER = init();\n    static int init() { return 7; }\n    int f() { return VALUE; }\n}\n",
+        "class Main {\n    static final Object KEY = \"x\";\n    static final String VA$0LUE = \"\" + KEY;\n    boolean f() { return VALUE == VALUE; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_constant").is_none(), "{source}");
+    }
+    for source in [
+        "class Main {\n    static final double VA$0LUE = 1.0;\n    static final double SECOND = VALUE;\n}\n",
+        "class Main {\n    static final String VA$0LUE = \"x\" + \"y\";\n    String f() { return VALUE; }\n}\n",
+        "class Main {\n    static final int BASE = 10;\n    static final int VA$0LUE = BASE * 2;\n    int f() { return VALUE; }\n}\n",
+    ] {
+        assert!(assist(&fixture(source), "inline_constant").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_inline_constant_requires_an_unchanging_initializer() {
     for source in [
         // 初值读的是可变的静态字段
@@ -4393,6 +4531,32 @@ fn assist_inline_constant_requires_an_unchanging_initializer() {
 }
 
 #[test]
+fn assist_inline_constant_preserves_qualifier_evaluation() {
+    for source in [
+        "class Main {\n    static final int LI$0MIT = 10;\n    static Main next() { return null; }\n    int f() { return next().LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main[] values) { return values[0].LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    Main value;\n    int f(Main other) { return other.value.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Object other) { return ((Main) other).LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    static class Holder { static Main value; }\n    int f() { return Holder.value.LIMIT; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_constant").is_none(), "{source}");
+    }
+
+    for source in [
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f() { return Main.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f() { return this.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main other) { return other.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main other) { return (other).LIMIT; }\n}\n",
+        "package p;\nclass Main {\n    static final int LI$0MIT = 10;\n    int f() { return p.Main.LIMIT; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "inline_constant").expect(source);
+        assert!(text.contains("return 10;"), "{text}");
+    }
+}
+
+#[test]
 fn assist_extract_method_from_statements() {
     let source = "class Main {\n    int f(int a, int b) {\n        int sum = a + b;\n        int twice = sum * 2;\n        return twice + a;\n    }\n}\n";
     let text = assist_on_selection(
@@ -4405,6 +4569,34 @@ fn assist_extract_method_from_statements() {
         text,
         "class Main {\n    int f(int a, int b) {\n        int twice = extracted(a, b);\n        return twice + a;\n    }\n\n    private int extracted(int a, int b) {\n        int sum = a + b;\n        int twice = sum * 2;\n        return twice;\n    }\n}\n"
     );
+}
+
+#[test]
+fn assist_inline_constant_preserves_primitive_assignment_type() {
+    for (ty, value, expected) in [
+        ("long", "1", "(long) 1"),
+        ("byte", "1", "(byte) 1"),
+        ("short", "2", "(short) 2"),
+        ("char", "65", "(char) 65"),
+        ("float", "16777217", "(float) 16777217"),
+        ("double", "1f", "(double) 1f"),
+        ("long", "1 + 2", "(long) (1 + 2)"),
+        ("long", "1L", "1L"),
+        ("int", "1", "1"),
+        ("char", "'A'", "'A'"),
+    ] {
+        let source = format!(
+            "class Main {{\n    static final {ty} VA$0LUE = {value};\n    void f() {{ pick(VALUE); }}\n    void pick(long n) {{}}\n    void pick(int n) {{}}\n    void pick(float n) {{}}\n    void pick(double n) {{}}\n    void pick(char n) {{}}\n    void pick(byte n) {{}}\n    void pick(short n) {{}}\n}}\n"
+        );
+        let text = assist(&fixture(&source), "inline_constant").expect(&source);
+        assert!(text.contains(&format!("pick({expected});")), "{text}");
+    }
+
+    let fx = fixture(
+        "class Main {\n    static final long VA$0LUE = 1 + 2;\n    long f() { return VALUE * 4; }\n}\n",
+    );
+    let text = assist(&fx, "inline_constant").unwrap();
+    assert!(text.contains("return ((long) (1 + 2)) * 4;"), "{text}");
 }
 
 #[test]
@@ -4878,6 +5070,153 @@ fn assist_extract_single_occurrence_has_no_replace_all_variant() {
 }
 
 #[test]
+fn assist_extract_field_keeps_local_dependent_evaluation_at_the_original_site() {
+    for (source, selected, expected) in [
+        (
+            "class Main {\n    int count;\n    boolean tick(int n) { count++; return n > 0; }\n    boolean f(boolean enabled, int n) { return enabled && tick(n); }\n}\n",
+            "tick(n)",
+            "return enabled && (this.tick = tick(n));",
+        ),
+        (
+            "class Main {\n    int f(int n) {\n        int count = 0;\n        while (n < 3) { n++; count++; }\n        return count;\n    }\n}\n",
+            "n < 3",
+            "while ((this.extracted = n < 3))",
+        ),
+        (
+            "class Main {\n    int sum(int a, int b) { return 10 * a + b; }\n    int f(int n) { return sum(n++, n * 2); }\n}\n",
+            "n * 2",
+            "return sum(n++, (this.extracted = n * 2));",
+        ),
+        (
+            "class Main {\n    int f() { int a = 1, b = a + 1; return b; }\n}\n",
+            "a + 1",
+            "int a = 1, b = (this.extracted = a + 1);",
+        ),
+        (
+            "class Main {\n    static int extracted;\n    static int f(int extracted2, int n) { return n++ + n * 2; }\n}\n",
+            "n * 2",
+            "return n++ + (extracted3 = n * 2);",
+        ),
+        (
+            "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int n) { if (n > 0) tick(n); }\n}\n",
+            "tick(n)",
+            "if (n > 0) this.tick = tick(n);",
+        ),
+        (
+            "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int n) { for (; n < 3; tick(n)) { n++; } }\n}\n",
+            "tick(n)",
+            "for (; n < 3; this.tick = tick(n))",
+        ),
+    ] {
+        let edited = assist_on_selection(source, selected, "extract_field").expect(source);
+        assert!(edited.contains(expected), "{edited}");
+    }
+
+    let source = "class Base { Base(int n) {} }\nclass Main extends Base {\n    Main(int a) { super(a + 1); }\n}\n";
+    assert!(assist_on_selection(source, "a + 1", "extract_field").is_none());
+
+    // A reference/target-typed value must not be moved out of its conditional
+    // context or assigned to a field under a different target type.
+    let source = "class Main {\n    String get(String s) { return s.trim(); }\n    String f(boolean enabled, String s) { return enabled ? get(s) : \"\"; }\n}\n";
+    assert!(assist_on_selection(source, "get(s)", "extract_field").is_none());
+
+    let source = "class Main {\n    String f(String s) { return s.trim(); }\n}\n";
+    assert!(assist_on_selection(source, "s.trim()", "extract_field").is_some());
+
+    let source = "class Main {\n    int base = 3;\n    int f(int a) {\n        int total = a * base;\n        return total;\n    }\n}\n";
+    let edited = assist_on_selection(source, "a * base", "extract_field").unwrap();
+    assert!(
+        edited.contains("this.extracted = a * base;\n        int total = extracted;"),
+        "{edited}"
+    );
+
+    let source =
+        "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int a) { tick(a); }\n}\n";
+    let edited = assist_on_selection(source, "tick(a)", "extract_field").unwrap();
+    assert!(edited.contains("this.tick = tick(a);"), "{edited}");
+}
+
+#[test]
+fn assist_extract_field_preserves_boolean_flow_scope_and_definite_assignment() {
+    let escaping = "class Main { boolean f(boolean enabled, Object o) { return enabled && o instanceof String s && s.length() > 0; } }";
+    assert!(assist_on_selection(escaping, "o instanceof String s", "extract_field").is_none());
+
+    let conditional_write = "class Main { boolean f(boolean enabled, int n) { boolean a; if (enabled && (n > 0 && (a = true))) return a; return false; } }";
+    assert!(
+        assist_on_selection(conditional_write, "n > 0 && (a = true)", "extract_field").is_none()
+    );
+
+    let internal_pattern = "class Main { boolean f(boolean enabled, Object o) { return enabled && (o instanceof String s && s.length() > 0); } }";
+    let edited = assist_on_selection(
+        internal_pattern,
+        "o instanceof String s && s.length() > 0",
+        "extract_field",
+    )
+    .unwrap();
+    assert!(
+        edited.contains("(this.extracted = o instanceof String s && s.length() > 0)"),
+        "{edited}"
+    );
+
+    let initialized = "class Main { boolean f(boolean enabled, int n) { boolean a = false; if (enabled && (n > 0 && (a = true))) return a; return false; } }";
+    let edited = assist_on_selection(initialized, "n > 0 && (a = true)", "extract_field").unwrap();
+    assert!(
+        edited.contains("(this.extracted = n > 0 && (a = true))"),
+        "{edited}"
+    );
+
+    let poly_switch = "class Main { Object take(int x, Object o) { return o; } Object f(int n) { return take(n, switch (n) { case 0 -> 1; default -> 2L; }); } }";
+    // A switch is not independently proven target-free by the assist; do not
+    // guess a new assignment target from the inferred merged branch type.
+    assert!(assist_on_selection(
+        poly_switch,
+        "switch (n) { case 0 -> 1; default -> 2L; }",
+        "extract_field"
+    )
+    .is_none());
+
+    let standalone_switch = "class Main { long f(long lhs, int n) { return lhs + switch (n) { case 0 -> 1; default -> 2L; }; } }";
+    let edited = assist_on_selection(
+        standalone_switch,
+        "switch (n) { case 0 -> 1; default -> 2L; }",
+        "extract_field",
+    )
+    .unwrap();
+    assert!(edited.contains("(this.extracted = switch (n)"), "{edited}");
+
+    let numeric = "class Main { int f(boolean b, int n) { return n + (b ? n : 2); } }";
+    let edited = assist_on_selection(numeric, "b ? n : 2", "extract_field").unwrap();
+    assert!(edited.contains("(this.extracted = b ? n : 2)"), "{edited}");
+}
+
+#[test]
+fn assist_extract_field_does_not_hide_existing_field_bindings() {
+    let source = "class Parent { int extracted3 = 7; }\nclass Main extends Parent {\n    int extracted = 1;\n    int f(int extracted2, int n) { return n * 2; }\n    int other() { return extracted3; }\n}\n";
+    let edited = assist_on_selection(source, "n * 2", "extract_field").unwrap();
+    assert!(edited.contains("this.extracted4 = n * 2;"), "{edited}");
+    assert!(edited.contains("return extracted4;"), "{edited}");
+    assert!(!edited.contains("private int extracted3;"), "{edited}");
+
+    // Whole statement: the original action already qualifies the assignment,
+    // so an otherwise unused parameter does not reserve the field's name.
+    let source = "class Parent { int extracted3 = 7; }\nclass Main extends Parent {\n    int extracted = 1;\n    int getExtracted(int n) { return n * 2; }\n    void f(int extracted2, int n) { getExtracted(n); }\n    int other() { return extracted3; }\n}\n";
+    let edited = assist_on_selection(source, "getExtracted(n)", "extract_field").unwrap();
+    assert!(
+        edited.contains("this.extracted2 = getExtracted(n);"),
+        "{edited}"
+    );
+
+    // The unqualified static assignment must avoid the parameter, inherited
+    // field, and an outer field referenced from another method of the class.
+    let source = "class Parent { static int extracted3 = 7; }\nclass Outer {\n    static int extracted4 = 8;\n    static class Main extends Parent {\n        static int extracted = 1;\n        static int f(int extracted2, int n) { return n++ + n * 2; }\n        static int other() { return extracted3 + extracted4; }\n    }\n}\n";
+    let edited = assist_on_selection(source, "n * 2", "extract_field").unwrap();
+    assert!(
+        edited.contains("return n++ + (extracted5 = n * 2);"),
+        "{edited}"
+    );
+}
+
+#[test]
 fn assist_extract_field_replace_all_occurrences() {
     let source = "class Main {\n    int f() {\n        return size() + size();\n    }\n    int size() { return 1; }\n}\n";
     let text = assist_on_selection_nth(source, "size()", "extract_field", 1).unwrap();
@@ -5143,7 +5482,13 @@ class Main { double f(Shape s) { return s.area() + s.area(); } }
             file_id: shape.file_id,
             offset: lens.range.start(),
         };
-        crate::code_lens::code_lens_count(&fx.db, &Default::default(), position, kind)
+        crate::code_lens::code_lens_count(
+            &fx.db,
+            crate::WindowScope::All,
+            &Default::default(),
+            position,
+            kind,
+        )
     };
     assert_eq!(count("area", crate::CodeLensKind::References), 2);
     assert_eq!(count("area", crate::CodeLensKind::Implementations), 1);
@@ -6423,7 +6768,8 @@ import static m.MediaType.TEXT_PLAIN;
 {marker}
 "#
     ));
-    let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+    let result = navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx))
+        .expect("没有跳转目标");
     let nav = &result.info[0];
     (slice(&fx, &nav.file, nav.focus_range).to_string(), nav.kind)
 }
@@ -6528,7 +6874,8 @@ import lombok.*;
 {usage}
 "#
         ));
-        let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+        let result = navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx))
+            .expect("没有跳转目标");
         let nav = &result.info[0];
         assert_eq!(slice(&fx, &nav.file, nav.focus_range), expected, "{usage}");
         assert_eq!(nav.kind, SymbolKind::Method, "{usage}");
@@ -6566,7 +6913,8 @@ class Main {
 }
 "#,
     );
-    let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+    let result = navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx))
+        .expect("没有跳转目标");
     let nav = &result.info[0];
     assert_eq!(nav.kind, SymbolKind::Field);
     assert_eq!(slice(&fx, &nav.file, nav.focus_range), "staticKey");
@@ -6575,7 +6923,8 @@ class Main {
 /// 光标处调用跳到的方法 / 构造器声明的开头。
 fn constructor_target(text: &str) -> String {
     let fx = fixture(text);
-    let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.len(), 1);
     let nav = &result.info[0];
     let full = slice(&fx, &nav.file, nav.full_range);
@@ -6943,7 +7292,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "String s");
 }
 
@@ -6960,7 +7309,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "String s");
 }
 
@@ -6979,7 +7328,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "String s");
 }
 
@@ -7423,7 +7772,7 @@ fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
         ),
     ] {
         let fx = fixture(source);
-        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        let result = navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(result.info.len(), 1, "{source}");
         let nav = &result.info[0];
         let target = slice(&fx, &nav.file, nav.full_range);
@@ -7457,10 +7806,15 @@ class Sub extends Base<String> {}
             "{base}//- /p/Use.java\npackage p;\nclass Use extends Sub {{\n    void f() {{\n        {body}\n        a.length();\n    }}\n}}\n"
         );
         let fx = fixture(&source);
-        let hover = hover::hover(&fx.db, position_at(&fx, "a = ")).unwrap();
+        let hover =
+            hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, "a = ")).unwrap();
         assert_eq!(hover.info.signature, "String a", "{body}");
-        let result = navigation::goto_definition(&fx.db, position_at(&fx, "length()"))
-            .unwrap_or_else(|| panic!("{body}: 没有跳转目标"));
+        let result = navigation::goto_definition(
+            &fx.db,
+            crate::WindowScope::All,
+            position_at(&fx, "length()"),
+        )
+        .unwrap_or_else(|| panic!("{body}: 没有跳转目标"));
         assert_eq!(result.info.len(), 1, "{body}");
         let nav = &result.info[0];
         assert_eq!(nav.kind, SymbolKind::Method, "{body}");
@@ -7496,7 +7850,7 @@ class LongFloatHover {
         ("SECOND", "static final boolean SECOND = true"),
         ("DELTA", "static final float DELTA = 0.0f"),
     ] {
-        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, name)).unwrap();
         assert_eq!(result.info.signature, expected);
     }
 }
@@ -8310,7 +8664,8 @@ fn inaccessible_member_type_of_a_static_import_comes_last() {
              static class Builder {{}}\n    public static int Builder() {{ return 0; }}\n}}\n\
              {others}//- /app/Use.java\npackage app;\n{imports}\nclass Use {{ Buil$0der b; }}\n"
         ));
-        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        let result =
+            navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         match &result.info[0].file {
             NavFile::Source(id) => {
                 let file = fx.files.iter().find(|file| file.file_id == *id);

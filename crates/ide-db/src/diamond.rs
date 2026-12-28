@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{ClassId, Semantics};
 use smol_str::SmolStr;
 use syntax::{
@@ -138,10 +138,11 @@ pub fn diamond_anonymous_classes(db: &dyn Db, file: SourceFile) -> Arc<Vec<Diamo
     Arc::new(res)
 }
 
-/// 工作区里父类型满足 `accept` 的菱形匿名类。`words` 非空时只看文本里出现了其中某个词的文件
+/// `scope` 里父类型满足 `accept` 的菱形匿名类。`words` 非空时只看文本里出现了其中某个词的文件
 /// （找覆写时传方法名，先按文本筛掉绝大多数文件）。
 pub fn find_diamond_anonymous(
     db: &dyn Db,
+    scope: WindowScope,
     words: &[&str],
     mut accept: impl FnMut(ClassId) -> bool,
 ) -> Vec<(SourceFile, DiamondAnonymous)> {
@@ -149,7 +150,9 @@ pub fn find_diamond_anonymous(
     for &file in files_with_diamond_bodies(db, base_db::workspace(db)).iter() {
         db.unwind_if_revision_cancelled();
         let text = file.text(db);
-        if !(words.is_empty() || words.iter().any(|w| text.contains(w))) {
+        if !(words.is_empty() || words.iter().any(|w| text.contains(w)))
+            || !scope.has_file(db, file.file_id(db))
+        {
             continue;
         }
         for anon in diamond_anonymous_classes(db, file).iter() {

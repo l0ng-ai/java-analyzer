@@ -9,17 +9,20 @@ use std::path::{Path, PathBuf};
 
 use base_db::{SourceRoot, SourceRootKind};
 
-use crate::xml;
+use crate::{
+    inputs::{self, Probe},
+    xml,
+};
 
 /// `.classpath` 和 `build.properties` 里声明的源码目录（只返回存在的）。
 pub(crate) fn source_roots(dir: &Path) -> Vec<SourceRoot> {
     let mut roots: Vec<SourceRoot> = Vec::new();
     let mut push = |path: PathBuf, kind: SourceRootKind| {
-        if path.is_dir() && !roots.iter().any(|r| r.path == path) {
+        if path.probe_dir() && !roots.iter().any(|r| r.path == path) {
             roots.push(SourceRoot { path, kind });
         }
     };
-    if let Some(root) = std::fs::read_to_string(dir.join(".classpath"))
+    if let Some(root) = inputs::read_to_string(dir.join(".classpath"))
         .ok()
         .and_then(|text| xml::parse(&text))
     {
@@ -44,7 +47,7 @@ pub(crate) fn source_roots(dir: &Path) -> Vec<SourceRoot> {
             push(dir.join(path), kind);
         }
     }
-    if let Ok(text) = std::fs::read_to_string(dir.join("build.properties")) {
+    if let Ok(text) = inputs::read_to_string(dir.join("build.properties")) {
         for (key, value) in properties(&text) {
             if key.starts_with("source.") {
                 for path in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -127,7 +130,7 @@ fn clause_names(value: &str) -> Vec<String> {
 
 /// 插件依赖的其它插件（`Require-Bundle` 和片段的 `Fragment-Host`）的符号名。
 pub(crate) fn required_bundles(dir: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(dir.join("META-INF/MANIFEST.MF")) else {
+    let Ok(text) = inputs::read_to_string(dir.join("META-INF/MANIFEST.MF")) else {
         return Vec::new();
     };
     let mut res = Vec::new();
@@ -145,7 +148,7 @@ pub(crate) fn required_bundles(dir: &Path) -> Vec<String> {
 
 /// 插件自己的符号名（`Bundle-SymbolicName`）。
 pub(crate) fn symbolic_name(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("META-INF/MANIFEST.MF")).ok()?;
+    let text = inputs::read_to_string(dir.join("META-INF/MANIFEST.MF")).ok()?;
     manifest_headers(&text)
         .into_iter()
         .find(|(name, _)| name == "Bundle-SymbolicName")
@@ -166,13 +169,13 @@ fn version_key(version: &str) -> Vec<(u64, String)> {
 /// 本地仓库里 Tycho 缓存的插件 jar：取最高的版本。
 pub(crate) fn p2_bundle_jar(repo: &Path, bundle: &str) -> Option<PathBuf> {
     let dir = repo.join("p2/osgi/bundle").join(bundle);
-    let mut versions: Vec<(Vec<(u64, String)>, PathBuf)> = std::fs::read_dir(&dir)
+    let mut versions: Vec<(Vec<(u64, String)>, PathBuf)> = inputs::read_dir(&dir)
         .ok()?
-        .flatten()
+        .into_iter()
         .filter_map(|entry| {
             let version = entry.file_name().to_string_lossy().into_owned();
             let jar = entry.path().join(format!("{bundle}-{version}.jar"));
-            jar.is_file().then(|| (version_key(&version), jar))
+            jar.probe_file().then(|| (version_key(&version), jar))
         })
         .collect();
     versions.sort();

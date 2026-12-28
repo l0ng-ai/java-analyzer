@@ -115,22 +115,97 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
                 else {
                     continue;
                 };
-                let Some(member) = node
-                    .parent()
-                    .filter(|p| p.kind() == SyntaxKind::PARAM_LIST)
-                    .and_then(|list| list.parent())
-                    .filter(|p| {
-                        matches!(
-                            p.kind(),
-                            SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
-                        )
-                    })
-                else {
+                let Some(list) = node.parent().and_then(ast::ParamList::cast) else {
                     continue;
                 };
+                let Some(member) = list.syntax().parent() else {
+                    continue;
+                };
+                if matches!(
+                    member.kind(),
+                    SyntaxKind::RECORD_DECL | SyntaxKind::LAMBDA_EXPR
+                ) {
+                    push(
+                        this_token.text_range(),
+                        DiagnosticCode::InvalidDeclaration,
+                        base_db::tr!(
+                            "此处不能声明接收者参数",
+                            "receiver parameter is not allowed here"
+                        ),
+                    );
+                    continue;
+                }
+                if !matches!(
+                    member.kind(),
+                    SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+                ) {
+                    continue;
+                }
                 let Some(param) = ast::Param::cast(node.clone()) else {
                     continue;
                 };
+                // JLS 8.4.1: the optional receiver precedes all formal
+                // parameters. Unlike an ordinary parameter, it admits only
+                // annotations, not final, varargs or trailing array dimensions.
+                if list
+                    .params()
+                    .next()
+                    .is_some_and(|first| first.syntax() != &node)
+                {
+                    push(
+                        this_token.text_range(),
+                        DiagnosticCode::InvalidDeclaration,
+                        base_db::tr!(
+                            "接收者参数必须位于参数表首位",
+                            "receiver parameter must be first in the parameter list"
+                        ),
+                    );
+                }
+                if let Some(final_token) = param
+                    .modifier_list()
+                    .and_then(|list| ast::support::token(list.syntax(), SyntaxKind::FINAL_KW))
+                {
+                    push(
+                        final_token.text_range(),
+                        DiagnosticCode::IllegalModifiers,
+                        base_db::tr!(
+                            "接收者参数不能使用 final 修饰符",
+                            "modifier final is not allowed on a receiver parameter"
+                        ),
+                    );
+                }
+                if let Some(ellipsis) = ast::support::token(&node, SyntaxKind::ELLIPSIS) {
+                    push(
+                        ellipsis.text_range(),
+                        DiagnosticCode::InvalidDeclaration,
+                        base_db::tr!(
+                            "接收者参数不能是变长参数",
+                            "receiver parameter cannot be variable arity"
+                        ),
+                    );
+                } else if let Some(bracket) = ast::support::token(&node, SyntaxKind::L_BRACK) {
+                    push(
+                        bracket.text_range(),
+                        DiagnosticCode::InvalidDeclaration,
+                        base_db::tr!(
+                            "接收者参数名后不能有数组维度",
+                            "array dimensions are not allowed after the receiver name"
+                        ),
+                    );
+                } else if let Some(annotation) = node.children().find_map(ast::Annotation::cast) {
+                    // An annotation directly under PARAM (instead of its
+                    // modifier list or type) is only allowed on a vararg
+                    // ellipsis or trailing dimension, neither of which is
+                    // legal for a receiver.
+                    push(
+                        annotation.syntax().text_range(),
+                        DiagnosticCode::InvalidDeclaration,
+                        base_db::tr!(
+                            "接收者参数的类型后不能有注解",
+                            "annotation is not allowed after the receiver type"
+                        ),
+                    );
+                }
                 let Some(class) = view.sema.enclosing_class(view.file, &node) else {
                     continue;
                 };

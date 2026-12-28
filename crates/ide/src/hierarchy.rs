@@ -1,6 +1,6 @@
 //! 调用层级与类型层级。
 
-use base_db::{workspace, Db};
+use base_db::{workspace, Db, WindowScope};
 use hir::{
     class_data, direct_supers, source_direct_subtypes, BodyId, ClassId, ClassKind, Definition,
     MethodId, Modifiers, Resolution, Semantics,
@@ -10,7 +10,10 @@ use rustc_hash::FxHashSet;
 use syntax::{SyntaxKind, TextRange};
 
 use crate::{
-    navigation::{definition_at, position_file, to_nav, NavigationTarget},
+    navigation::{
+        definition_at, diamond_anonymous_navs, is_source_in_scope, library_copy_in_scope,
+        position_file, to_nav, NavigationTarget,
+    },
     DefKey, FilePosition,
 };
 
@@ -98,7 +101,12 @@ fn group(db: &dyn Db, edges: Vec<(Definition, TextRange)>) -> Vec<CallItem> {
         .collect()
 }
 
-pub(crate) fn incoming_calls(db: &dyn Db, from: hir::Platform, key: &DefKey) -> Vec<CallItem> {
+pub(crate) fn incoming_calls(
+    db: &dyn Db,
+    scope: WindowScope,
+    from: hir::Platform,
+    key: &DefKey,
+) -> Vec<CallItem> {
     let Some(def) = ide_completion::resolve_definition(db, from, key) else {
         return Vec::new();
     };
@@ -107,6 +115,9 @@ pub(crate) fn incoming_calls(db: &dyn Db, from: hir::Platform, key: &DefKey) -> 
     let instances_only = matches!(def, Definition::Class(_));
     let mut edges = Vec::new();
     for reference in find_references(db, &def) {
+        if !scope.has_usages_in(db, reference.file_id) {
+            continue;
+        }
         let Some(file) = base_db::source_file(db, reference.file_id) else {
             continue;
         };
@@ -191,7 +202,12 @@ pub(crate) fn supertypes(db: &dyn Db, from: hir::Platform, key: &DefKey) -> Vec<
         .collect()
 }
 
-pub(crate) fn subtypes(db: &dyn Db, from: hir::Platform, key: &DefKey) -> Vec<NavigationTarget> {
+pub(crate) fn subtypes(
+    db: &dyn Db,
+    scope: WindowScope,
+    from: hir::Platform,
+    key: &DefKey,
+) -> Vec<NavigationTarget> {
     let Some(class) = key_class(db, from, key) else {
         return Vec::new();
     };
@@ -203,17 +219,19 @@ pub(crate) fn subtypes(db: &dyn Db, from: hir::Platform, key: &DefKey) -> Vec<Na
         // 复用"父类型 → 直接子类型"索引，不要为一次请求遍历工作区里的每个类。
         for candidate in source_direct_subtypes(db).get(&class).into_iter().flatten() {
             // 局部类和匿名类也列出（匿名类用 `new X() {…}` 当名字）
-            if *candidate != class {
+            if *candidate != class && is_source_in_scope(db, scope, *candidate) {
                 res.extend(to_nav(db, &Definition::Class(*candidate)));
             }
         }
-        res.extend(crate::navigation::diamond_anonymous_navs(db, class, true));
+        res.extend(diamond_anonymous_navs(db, scope, class, true));
         let class_path = workspace(db).class_paths(db).view(platform.index());
         for summary in class_path.direct_subtypes(&class.binary_name(db)) {
             if summary.is_anonymous_or_local() {
                 continue;
             }
-            let candidate = ClassId::primary(db, platform, &summary.name);
+            let Some(candidate) = library_copy_in_scope(db, scope, platform, &summary.name) else {
+                continue;
+            };
             // 被源码遮蔽的同名类已经在上面处理过
             if class_data(db, candidate).is_some_and(|d| !d.is_source)
                 && listed.insert(hir::library_identity(db, candidate))

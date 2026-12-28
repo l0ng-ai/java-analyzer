@@ -300,6 +300,118 @@ mod tests {
     }
 
     #[test]
+    fn unqualified_explicit_constructor_type_arguments() {
+        let source = r#"
+class Base { <T> Base(T value) {} }
+class Main extends Base {
+    Main() { <String>super("value"); }
+    Main(int n) { <java.util.List<String>>this(null); }
+    <T> Main(T value) { <T>super(value); }
+    Main(char n) { if (true) <String>super("nested"); }
+}
+"#;
+        let root = check_ok(source);
+        let calls: Vec<_> = root
+            .descendants()
+            .filter_map(ast::ExplicitConstructorCall::cast)
+            .collect();
+        assert_eq!(calls.len(), 4);
+        for call in calls {
+            assert!(call
+                .syntax()
+                .children()
+                .any(|n| n.kind() == SyntaxKind::TYPE_ARG_LIST));
+            assert!(matches!(
+                call.target(),
+                Some(ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+            ));
+            assert!(call.arg_list().is_some());
+        }
+
+        // Incomplete or malformed witnesses must remain recoverable rather
+        // than swallowing an ordinary later generic member declaration.
+        for prefix in [
+            "<",
+            "<String",
+            "<String>super",
+            "<String>super(",
+            "<>super()",
+            "<?>super()",
+            "<int>super()",
+        ] {
+            let text = format!("class Main {{ Main() {{ {prefix}; }} <T> void later() {{}} }}");
+            let parse = CompilationUnit::parse(&text);
+            assert_eq!(parse.syntax_node().text().to_string(), text);
+            assert!(!parse.errors().is_empty(), "{text}");
+        }
+        let recovered = CompilationUnit::parse("class A { void f() { <T> void next() {} }");
+        assert!(recovered
+            .syntax_node()
+            .descendants()
+            .filter_map(ast::MethodDecl::cast)
+            .any(|m| m.name().is_some_and(|name| name.text() == "next")));
+    }
+
+    #[test]
+    fn qualified_generic_super_constructor_invocations() {
+        let source = r#"
+class Outer { class Inner { <T> Inner(T value) {} } }
+class Main extends Outer.Inner {
+    Main(Outer outer) { outer.<String>super("value"); }
+    Main(Outer outer, int n) { (outer).<java.util.List<String>>super(null); }
+    Main(Outer outer, long n) { outer.super("plain"); }
+    void f(Main m) { m.<String>accept("value"); }
+    <T> void accept(T value) {}
+}
+"#;
+        let root = check_ok(source);
+        let calls: Vec<_> = root
+            .descendants()
+            .filter_map(ast::ExplicitConstructorCall::cast)
+            .collect();
+        assert_eq!(calls.len(), 3);
+        for (idx, call) in calls.iter().enumerate() {
+            assert!(call.is_super());
+            let Some(ast::Expr::SuperExpr(target)) = call.target() else {
+                panic!("expected a super constructor target");
+            };
+            assert!(target.qualifier().is_some());
+            assert_eq!(
+                target
+                    .syntax()
+                    .children()
+                    .any(|n| n.kind() == SyntaxKind::TYPE_ARG_LIST),
+                idx < 2
+            );
+            assert_eq!(call.type_arg_list().is_some(), idx < 2);
+            assert_eq!(call.qualified_generic_super_receiver().is_some(), idx < 2);
+        }
+        assert!(root
+            .descendants()
+            .filter_map(ast::MethodCall::cast)
+            .any(|m| m.name_ref().is_some_and(|name| name.text() == "accept")
+                && m.type_arg_list().is_some()));
+
+        for call in [
+            "outer.<>super()",
+            "outer.<?>super()",
+            "outer.<int>super()",
+            "outer.<String>super",
+            "outer.<",
+        ] {
+            let text = format!("class A {{ A(Outer outer) {{ {call}; }} void later() {{}} }}");
+            let parse = CompilationUnit::parse(&text);
+            assert_eq!(parse.syntax_node().text().to_string(), text);
+            assert!(!parse.errors().is_empty(), "{text}");
+            assert!(parse
+                .syntax_node()
+                .descendants()
+                .filter_map(ast::MethodDecl::cast)
+                .any(|m| m.name().is_some_and(|name| name.text() == "later")));
+        }
+    }
+
+    #[test]
     fn empty_file() {
         check_ok("");
         check_ok("  // only a comment\n");

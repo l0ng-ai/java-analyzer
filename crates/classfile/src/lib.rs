@@ -106,13 +106,21 @@ struct ClassEntry {
     summary: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShadowedCopy {
+    container: u32,
+    public: bool,
+    at_own_path: bool,
+}
+
 /// 合并后的类路径索引。靠前的容器优先（同名类取第一个）。
 #[derive(Default, Clone)]
 pub struct ClassPath {
     containers: Vec<Arc<dyn ClassContainer>>,
     classes: FxHashMap<SmolStr, ClassEntry>,
     summaries: Vec<ClassSummary>,
-    /// 每个容器的类在 `summaries` 里的起点（容器下标在后）：一个容器的类是连续的一段
+    /// 每个容器的类在 `summaries` 里的起点（容器下标在后）：一个容器的类是连续的一段，
+    /// 放错路径的另成一段
     summary_starts: Vec<(u32, u32)>,
     /// 包（斜杠形式）→ 该包下的顶层类简单名
     package_classes: FxHashMap<SmolStr, Vec<SmolStr>>,
@@ -125,8 +133,10 @@ pub struct ClassPath {
     modules: OnceLock<(Vec<ModuleDescriptor>, Vec<u32>)>,
     /// 规整过的容器路径 → 下标（几个容器路径相同时取靠前的），第一次用到时才建
     paths: OnceLock<FxHashMap<std::path::PathBuf, u32>>,
-    /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序），以及那一份能不能导入
-    shadowed: FxHashMap<SmolStr, Vec<(u32, bool)>>,
+    /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序，放错路径的在最后）
+    shadowed: FxHashMap<SmolStr, Vec<ShadowedCopy>>,
+    /// Classes below `META-INF/versions/N/` → the containers that have them
+    versioned: FxHashMap<SmolStr, Vec<u32>>,
     /// JDK 的类所在的包
     jdk_packages: FxHashSet<SmolStr>,
     /// 各个容器建索引之前的内容标记（见 [`cache::load_or_index`]）
@@ -158,7 +168,8 @@ impl std::fmt::Debug for ClassPath {
 
 impl ClassPath {
     /// 并行索引所有容器（命中磁盘缓存的直接读取），然后合并。同名的类 JDK 的那一份生效，
-    /// 不管容器的先后（javac 先查启动类路径）；其余按容器顺序，靠前的生效。
+    /// 不管容器的先后（javac 先查启动类路径）；其余按容器顺序，靠前的生效。放错路径的类编译器读不到，
+    /// 别处都没有时才生效。
     pub fn build(containers: Vec<Arc<dyn ClassContainer>>) -> ClassPath {
         let (content_keys, indexed): (Vec<_>, Vec<_>) = containers
             .par_iter()
@@ -172,13 +183,30 @@ impl ClassPath {
         };
         // 逐个追加时容量按倍数增长，十几万个类能空出几 MB；先按上限预留，被遮蔽的类不进
         // `summaries`，最后再收回多出的部分
-        let total: usize = indexed.iter().map(Vec::len).sum();
+        let total: usize = indexed.iter().map(|index| index.classes.len()).sum();
         res.summaries.reserve_exact(total);
         let (jdk, rest): (Vec<_>, Vec<_>) = indexed
             .into_iter()
             .enumerate()
             .partition(|(idx, _)| res.containers[*idx].is_jdk());
-        for (container_idx, summaries) in jdk.into_iter().chain(rest) {
+        let mut misplaced = Vec::new();
+        for (container_idx, index) in jdk.into_iter().chain(rest) {
+            let (placed, elsewhere): (Vec<_>, Vec<_>) = index
+                .classes
+                .into_iter()
+                .partition(|summary| summary.at_own_path);
+            if !elsewhere.is_empty() {
+                misplaced.push((container_idx, elsewhere));
+            }
+            res.add_index(
+                container_idx as u32,
+                ContainerIndex {
+                    classes: placed,
+                    versioned: index.versioned,
+                },
+            );
+        }
+        for (container_idx, summaries) in misplaced {
             res.add_summaries(container_idx as u32, summaries);
         }
         res.summaries.shrink_to_fit();
@@ -188,13 +216,13 @@ impl ClassPath {
 
     /// 复制一份类路径，在所有容器之后加上 `container`：它里面的类不遮蔽已有的同名类。
     pub fn with_container(&self, container: Arc<dyn ClassContainer>) -> ClassPath {
-        let summaries = index_container(container.as_ref());
+        let index = index_container(container.as_ref());
         let mut res = self.clone();
         res.content_keys.push(None);
         res.containers.push(container);
         res.modules = OnceLock::new();
         res.paths = OnceLock::new();
-        res.add_summaries(res.containers.len() as u32 - 1, summaries);
+        res.add_index(res.containers.len() as u32 - 1, index);
         res.sort_names();
         res
     }
@@ -215,6 +243,13 @@ impl ClassPath {
             && self.content_keys.iter().zip(containers).all(same)
     }
 
+    fn add_index(&mut self, container_idx: u32, index: ContainerIndex) {
+        self.add_summaries(container_idx, index.classes);
+        for name in index.versioned {
+            self.versioned.entry(name).or_default().push(container_idx);
+        }
+    }
+
     // 同一个父类型名、同一个被遮蔽的类名在各个容器里各读出一份字符串；改用表里已有的键
     // （`SmolStr` 克隆只增加引用计数），重复的那份随即释放。查表本来就要做，不多查一次。
     fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {
@@ -227,11 +262,14 @@ impl ClassPath {
                     .insert(SmolStr::new(package_of(&summary.name)));
             }
             if let Some((name, _)) = self.classes.get_key_value(&summary.name) {
-                let importable = summary.is_public() && summary.at_own_path;
                 self.shadowed
                     .entry(name.clone())
                     .or_default()
-                    .push((container_idx, importable));
+                    .push(ShadowedCopy {
+                        container: container_idx,
+                        public: summary.is_public(),
+                        at_own_path: summary.at_own_path,
+                    });
                 continue;
             }
             let summary_idx = self.summaries.len() as u32;
@@ -356,13 +394,28 @@ impl ClassPath {
         let mut shadowed: Vec<_> = self
             .shadowed
             .iter()
-            .filter(|(_, copies)| copies.iter().any(|(c, _)| wanted.contains(c)))
+            .filter(|(_, copies)| copies.iter().any(|copy| wanted.contains(&copy.container)))
             .collect();
         shadowed.sort_unstable_by_key(|(name, _)| *name);
         for (name, copies) in shadowed {
             name.hash(&mut hasher);
-            for copy in copies.iter().filter(|(c, _)| wanted.contains(c)) {
+            for copy in copies
+                .iter()
+                .filter(|copy| wanted.contains(&copy.container))
+            {
                 copy.hash(&mut hasher);
+            }
+        }
+        let mut versioned: Vec<_> = self
+            .versioned
+            .iter()
+            .filter(|(_, containers)| containers.iter().any(|c| wanted.contains(c)))
+            .collect();
+        versioned.sort_unstable_by_key(|(name, _)| *name);
+        for (name, containers) in versioned {
+            name.hash(&mut hasher);
+            for container in containers.iter().filter(|c| wanted.contains(c)) {
+                container.hash(&mut hasher);
             }
         }
         hasher.finish()
@@ -444,11 +497,9 @@ impl ClassPath {
         groups.into_iter().flatten().collect()
     }
 
-    /// 在每个容器里一次查完所有候选名（例如多版本 jar 的各个版本）。
-    pub fn has_any_resource(&self, entries: &[String]) -> bool {
-        self.containers
-            .iter()
-            .any(|c| entries.iter().any(|entry| c.read_resource(entry).is_some()))
+    /// Whether some container has the class below `META-INF/versions/N/`.
+    pub fn has_versioned_class(&self, binary_name: &str) -> bool {
+        self.versioned.contains_key(binary_name)
     }
 
     /// 类所在容器对应的磁盘路径（jar 文件等）。
@@ -503,7 +554,7 @@ impl ClassPath {
             .is_some_and(|c| c.is_repackaged())
     }
 
-    /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后。
+    /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后，放错路径的在最后。
     pub fn containers_of(&self, binary_name: &str) -> impl Iterator<Item = u32> + '_ {
         self.classes
             .get(binary_name)
@@ -514,7 +565,7 @@ impl ClassPath {
                     .get(binary_name)
                     .into_iter()
                     .flatten()
-                    .map(|&(container, _)| container),
+                    .map(|copy| copy.container),
             )
     }
 
@@ -525,15 +576,32 @@ impl ClassPath {
 
     /// 第 `container` 个容器里的顶层类 `binary_name` 是不是公开的，而且编译器按类名读得到。
     pub fn is_importable(&self, container: u32, binary_name: &str) -> bool {
+        self.has_copy(container, binary_name, |public, at_own_path| {
+            public && at_own_path
+        })
+    }
+
+    /// 第 `container` 个容器里的类 `binary_name` 的路径和类名一致，编译器读得到。
+    pub fn is_at_own_path(&self, container: u32, binary_name: &str) -> bool {
+        self.has_copy(container, binary_name, |_, at_own_path| at_own_path)
+    }
+
+    /// 第 `container` 个容器里有 `accept(公开, 路径和类名一致)` 的 `binary_name`。
+    fn has_copy(
+        &self,
+        container: u32,
+        binary_name: &str,
+        accept: impl Fn(bool, bool) -> bool,
+    ) -> bool {
         let primary = self.classes.get(binary_name).is_some_and(|entry| {
             let summary = &self.summaries[entry.summary as usize];
-            entry.container == container && summary.is_public() && summary.at_own_path
+            entry.container == container && accept(summary.is_public(), summary.at_own_path)
         });
         primary
-            || self
-                .shadowed
-                .get(binary_name)
-                .is_some_and(|copies| copies.contains(&(container, true)))
+            || self.shadowed.get(binary_name).is_some_and(|copies| {
+                let mut copies = copies.iter().filter(|copy| copy.container == container);
+                copies.any(|copy| accept(copy.public, copy.at_own_path))
+            })
     }
 
     pub fn has_package(&self, package: &str) -> bool {
@@ -606,9 +674,24 @@ fn summarize_class(name: &str, bytes: &[u8]) -> Option<ClassSummary> {
     }
 }
 
+/// What [`ClassPath`] keeps of one container.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ContainerIndex {
+    pub(crate) classes: Vec<ClassSummary>,
+    /// See [`ClassContainer::versioned_classes`]
+    pub(crate) versioned: Vec<SmolStr>,
+}
+
 /// 不经过缓存，直接读容器里每个类的类头。
-pub(crate) fn index_container(container: &dyn ClassContainer) -> Vec<ClassSummary> {
-    container.class_summaries()
+pub(crate) fn index_container(container: &dyn ClassContainer) -> ContainerIndex {
+    ContainerIndex {
+        classes: container.class_summaries(),
+        versioned: container
+            .versioned_classes()
+            .into_iter()
+            .map(SmolStr::from)
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -691,8 +774,6 @@ mod tests {
             .map(|(_, bytes)| std::str::from_utf8(bytes).unwrap())
             .collect();
         assert_eq!(contents, ["one-b", "two-b", "one-a", "two-a"]);
-        assert!(path.has_any_resource(&["missing".into(), "b".into()]));
-        assert!(!path.has_any_resource(&["missing".into()]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -855,6 +936,9 @@ mod tests {
         };
         assert_eq!(importable("a/C"), [0, 2]);
         assert_eq!(importable("a/Boot"), [1]);
+        // 编译器读不到放错路径的那一份，它排在前面也不遮蔽别处的
+        assert_eq!(path.containers_of("a/Boot").collect::<Vec<_>>(), [1, 0]);
+        assert!(path.summary("a/Boot").unwrap().at_own_path);
         assert!(path.is_importable(0, "a/Both"));
         assert!(!path.is_importable(1, "a/Both"));
         assert!(path.is_jdk_package("j") && !path.is_jdk_package("a"));
@@ -921,6 +1005,83 @@ mod tests {
             bytes.extend(value.to_be_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn versioned_classes_are_known_per_class_path() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ja-versioned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_jar = |name: &str, entries: &[&str]| {
+            let path = dir.join(name);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for entry in entries {
+                zip.start_file(*entry, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                let name = entry.rsplit('/').next().unwrap();
+                let name = format!("a/{}", name.trim_end_matches(".class"));
+                zip.write_all(&simple_class_bytes(&name)).unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+        let multi_release = write_jar(
+            "multi.jar",
+            &[
+                "a/C.class",
+                "META-INF/versions/11/a/C.class",
+                "META-INF/versions/17/a/C.class",
+                "META-INF/versions/17/a/Only.class",
+                "META-INF/versions/8/a/TooOld.class",
+                "META-INF/versions/x/a/NoRelease.class",
+                "META-INF/versions/9/module-info.class",
+                "META-INF/versions/9/a/readme.txt",
+            ],
+        );
+        let plain = write_jar("plain.jar", &["a/Plain.class", "a/Only.class"]);
+        let versions = dir.join("classes/META-INF/versions/21/b");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::write(versions.join("D.class"), simple_class_bytes("b/D")).unwrap();
+
+        assert_eq!(
+            JarContainer::new(multi_release.clone()).versioned_classes(),
+            ["a/C", "a/Only"]
+        );
+        let visible = FxHashSet::from_iter(["a/C".to_owned()]);
+        assert!(JarContainer::repackaged(multi_release.clone(), visible)
+            .versioned_classes()
+            .is_empty());
+
+        let build = || {
+            ClassPath::build(vec![
+                Arc::new(JarContainer::new(plain.clone())) as Arc<dyn ClassContainer>,
+                Arc::new(JarContainer::new(multi_release.clone())),
+                Arc::new(DirContainer::new(dir.join("classes"))),
+            ])
+        };
+        let versioned = |path: &ClassPath| {
+            ["a/C", "a/Only", "a/Plain", "a/TooOld", "b/D"]
+                .into_iter()
+                .filter(|name| path.has_versioned_class(name))
+                .collect::<Vec<_>>()
+        };
+        let first = build();
+        assert_eq!(versioned(&first), ["a/C", "a/Only"]);
+        // Again, normally from the index cache
+        assert_eq!(versioned(&build()), ["a/C", "a/Only"]);
+
+        // A replaced jar
+        std::fs::remove_file(&multi_release).unwrap();
+        write_jar(
+            "multi.jar",
+            &["a/C.class", "META-INF/versions/9/a/Plain.class"],
+        );
+        let replaced = build();
+        assert_eq!(versioned(&replaced), ["a/Plain"]);
+        assert_ne!(first.fingerprint_of(&[1]), replaced.fingerprint_of(&[1]));
+        assert_eq!(first.fingerprint_of(&[0]), replaced.fingerprint_of(&[0]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! 本模块（测试代码先看本模块的测试代码）→ JDK → 依赖（按依赖列表的顺序，模块和依赖库交错）→
 //! 散落文件 → 其他谁都能看到的类路径容器 → 模块列出的重新打包的 jar。JDK 排在依赖前面：javac 先查启动类路径（JDK 9 起
 //! JDK 模块里的包也不会从类路径上读），依赖 jar 里带的同名类（`xml-apis` 里旧版的
-//! `org.w3c.dom`）遮不住 JDK 的。
+//! `org.w3c.dom`）遮不住 JDK 的。jar 里放错路径的类 javac 读不到，只有看不到别的时才用。
 
 use std::{path::Path, sync::Arc};
 
@@ -383,9 +383,14 @@ pub fn lookup_class_from(
                 .containers_of(platform.index(), binary_name)
                 .map(|container| ClassOrigin::Binary { container }),
         );
+    // 编译器读不到放错路径的，只有这样的一份时才用它
+    let misplaced = |origin| match origin {
+        ClassOrigin::Binary { container } => !class_paths.is_at_own_path(container, binary_name),
+        ClassOrigin::Source { .. } => false,
+    };
     let (_, best) = origins
         .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
-        .min_by_key(|(rank, _)| *rank)?;
+        .min_by_key(|(rank, origin)| (misplaced(*origin), *rank))?;
     class_in_origin(db, binary_name, best)
 }
 

@@ -282,7 +282,7 @@ pub(crate) fn declared_package_diagnostics(
     let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
     let own = access.own();
     for info in graph.iter() {
-        if info.name == own || !access.reads(&info.name) {
+        if info.name == own || !access.reads(&info.name) || !access.can_check_split_package(info) {
             continue;
         }
         if access.is_exported(info, &package) {

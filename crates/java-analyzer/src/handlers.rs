@@ -720,7 +720,7 @@ pub fn compute_diagnostics(
             inspections: false,
         };
     }
-    let diagnostics = snap.analysis.diagnostics(file_id, &config)?;
+    let diagnostics = snap.diagnostics(file_id, &config)?;
     Ok(Some((
         url,
         diagnostics
@@ -787,7 +787,6 @@ pub fn workspace_diagnostic(
             continue;
         };
         let diagnostics: Vec<ide::Diagnostic> = snap
-            .analysis
             .diagnostics(file_id, &config)?
             .into_iter()
             .filter(|d| d.severity != ide::Severity::Hint)
