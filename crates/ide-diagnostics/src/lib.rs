@@ -13263,6 +13263,52 @@ public @interface SafeVarargs { }
         assert_eq!(messages.len(), 3, "{messages:?}");
     }
 
+    #[test]
+    fn repeated_non_repeatable_type_annotations_are_grouped_by_location() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+import java.lang.annotation.*;
+import java.util.List;
+@Target(ElementType.TYPE_USE) @interface A {}
+@Target(ElementType.TYPE_USE) @Repeatable(Bs.class) @interface B {}
+@Target(ElementType.TYPE_USE) @interface Bs { B[] value(); }
+@Target(ElementType.TYPE_USE) @java.lang.annotation . Repeatable(SpacedList.class) @interface Spaced {}
+@Target(ElementType.TYPE_USE) @interface SpacedList { Spaced[] value(); }
+@interface NotRepeatable {}
+@NotRepeatable @Target(ElementType.TYPE_USE) @interface C {}
+class Main {
+    List<@A @A String> bad1;
+    String @A @A [] bad2;
+    String @A [] @A [] good1;
+    List<@B @B String> good2;
+    List<@Spaced @Spaced String> spaced;
+    List<@C @C String> customMeta;
+    Object bad3() { return new String @A @A [1]; }
+    Object good3() { return new String @A [1] @A [2]; }
+    String bad4 @A @A [];
+    String good4 @A [] @A [];
+    void bad5(String @A @A ... s) {}
+    void good5(String @A [] @A ... s) {}
+    List<@A String> one;
+    java.util.Map<@A String, @A Integer> separate;
+    <T extends @A @A Number> void bad6() {}
+    List<@A @A ?> bad7;
+    Object bad8(Object o) { return (@A @A String)o; }
+    class Outer { class Inner {} }
+    @A Outer.@A Inner nested;
+}
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+"#,
+        );
+        assert_eq!(
+            diags,
+            ["@A", "@A", "@C", "@A", "@A", "@A", "@A", "@A", "@A"]
+        );
+    }
+
     /// #425：同一个声明上重复使用不是 @Repeatable 的注解。
     #[test]
     fn repeated_non_repeatable_annotations() {
