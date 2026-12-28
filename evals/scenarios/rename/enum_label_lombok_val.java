@@ -11,7 +11,7 @@ class Main {
     record Out(int code) {}
     enum Rank { INNER, LEVEL, ONE, TWO }
 
-    static CompletableFuture<Out> make() { return null; }
+    static CompletableFuture</*@missing*/Absent> make() { return null; }
 
     private int /*@level*/LEVEL = 1;
 
@@ -45,7 +45,8 @@ class Main {
         };
     }
 }
-//? diag none
+//? diag unresolved-type missing
+//? diag exact
 //? def oneLabel -> one
 //? def twoLabel -> two
 //? rename one FIRST ; has "case FIRST, TWO" ; has "TWO = FIRST + 1"

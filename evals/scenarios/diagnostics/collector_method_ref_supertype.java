@@ -62,8 +62,8 @@ import java.util.stream.Collectors;
 class Main {
     void run(List<Book> books, List<Novel> novels) {
         books.stream().collect(Collectors.groupingBy(Item::sku)).get("k").get(0)./*@nope*/nope();
-        Map<Label, List<Item>> label = /*@label*/books.stream().collect(Collectors.groupingBy(Label::new));
-        Map<Label, List<Item>> copy = /*@copy*/Map.copyOf(novels.stream().collect(Collectors.groupingBy(Label::new)));
+        Map<Label, List<Item>> label = books.stream().collect(Collectors.groupingBy(/*@label*/Label::new));
+        Map<Label, List<Item>> copy = Map.copyOf(novels.stream().collect(Collectors.groupingBy(/*@copy*/Label::new)));
         List<List<Item>> typed = /*@typed*/Collections.singletonList(List.<Book>of());
     }
 }

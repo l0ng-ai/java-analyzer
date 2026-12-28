@@ -34,7 +34,7 @@ use syntax::{
 use crate::{
     lower::{class_supertypes, field_ty, lower_type_ref, method_sig, this_ty},
     members::MethodCandidate,
-    subtype::{find_super, is_assignable, is_subtype, lub},
+    subtype::{find_super, is_assignable, lub},
     ty::Ty,
 };
 
@@ -451,11 +451,6 @@ pub enum InferDiagnosticKind {
         name: Name,
         class: String,
     },
-    /// 泛型方法调用的类型参数只能由 lambda / 方法引用的形参类型推断，又没有函数式接口上界
-    CannotInferTypeVars {
-        name: Name,
-        vars: String,
-    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -868,6 +863,8 @@ pub(crate) struct InferCtx<'a> {
     /// 这个体所在文件的平台：体里的 JDK 名字在这里解析
     platform: Platform,
     class: ClassId,
+    /// The body is the initializer of a static field: its syntax starts below the modifiers.
+    static_field: bool,
     frames: Vec<Frame>,
     scopes: Vec<FxHashMap<Name, LocalId>>,
     /// 每一层帧开始时 `scopes` 的深度：匿名类 / 局部类的类体可以重新声明外层的局部变量
@@ -885,6 +882,8 @@ pub(crate) struct InferCtx<'a> {
     ret_expected: Vec<Option<Ty>>,
     /// 当前 switch 表达式各分支的结果
     yield_tys: Vec<Vec<ResultTy>>,
+    /// 当前 switch 表达式的目标类型（各分支的结果也要交给它，JLS 15.28.1）
+    yield_expected: Vec<Option<Ty>>,
     /// 是否抑制"无法解析"类诊断（没有 JDK 时什么都解析不了）。Lombok 不再按文件整体抑制：
     /// 成员查找看接收者所属的类是否带 Lombok 注解（见 `hierarchy_is_reliable`）。
     suppress_unresolved: bool,
@@ -905,21 +904,26 @@ pub(crate) struct InferCtx<'a> {
     pub(crate) target_uncertain: bool,
     /// 下一次 `finish_call` 的接收者（由调用方在推断实参之前设置）
     pub(crate) call_receiver: CallReceiver,
-    /// 下一个推断的 lambda 的隐式形参类型可靠（目标函数式接口的形参类型确定）
-    pub(crate) lambda_params_certain: bool,
-    /// 下一个推断的表达式的期望类型是声明出来的目标类型（见 `infer_method_call`）
-    pub(crate) declared_target: bool,
-    /// 没有目标类型的表达式（`var` 的初始值）：泛型调用里只能由目标确定的类型参数取上界
-    pub(crate) no_target_expr: Option<TextRange>,
-    /// 下一个菱形构造没有目标类型（见 `without_target`）
-    pub(crate) standalone_new: bool,
-    /// 当前嵌套在几层"带 lambda 的实参按目标类型重新推断"里
-    pub(crate) retarget_depth: u32,
-    /// Inference owners of the call whose argument is being re-inferred against its
-    /// formal (set around `retarget_args`'s method-reference inference): the reference
-    /// may pin these from its own candidates (`new Flat<>(Blank::new)` pins the
-    /// diamond's `X` from the `Blank(String)` constructor)
-    pub(crate) retarget_owners: Option<Vec<hir_def::GenericOwner>>,
+    /// The solver has accepted the method reference being written back.
+    pub(crate) solved_target: bool,
+    /// The candidates of the call being resolved that have no solution for its arguments.
+    pub(crate) solver_rejects: Vec<MethodId>,
+    /// The generic calls whose types are known exactly as javac infers them.
+    pub(crate) exact_calls: rustc_hash::FxHashSet<TextRange>,
+    /// The calls reported for their arguments: they have no type to compare with a target.
+    pub(crate) refuted_calls: rustc_hash::FxHashSet<TextRange>,
+    /// The nested call that is being solved on its own because the call around it failed.
+    pub(crate) recovered: Option<TextRange>,
+    /// The calls whose method is chosen, by the ranges of their argument lists, with their arguments.
+    pub(crate) pending: expr::Pending,
+    pub(crate) lambda_memo: FxHashMap<TextRange, expr::LambdaMemo>,
+    pub(crate) receiver_memo: FxHashMap<TextRange, expr::ReceiverMemo>,
+    /// The last method reference names one of several methods, and which one is not known.
+    pub(crate) guessed_method_ref: bool,
+    /// No method that the last method reference names takes the parameters of its function type.
+    pub(crate) rejected_method_ref: bool,
+    /// The scopes of each lambda, method reference and anonymous class that is inferred with a call around it.
+    pub(crate) lambda_scopes: FxHashMap<TextRange, expr::Scopes>,
     /// Lombok 构造器的实参个数不对。单独放，体推断完才并进结果：推断的过程会看已有的诊断
     pub(crate) lombok_count_mismatches: Vec<InferDiagnostic>,
     /// 推断时选择器类型未知的 `case` 简单名标签
@@ -956,6 +960,8 @@ impl<'a> InferCtx<'a> {
             scope,
             platform,
             class,
+            static_field: matches!(body, BodyId::Field(f)
+                if crate::lower::field_data(db, f).is_some_and(|f| f.flags.contains(hir_def::Modifiers::STATIC))),
             frames: vec![Frame {
                 this_ty: this_ty(db, class),
                 anonymous: false,
@@ -969,6 +975,8 @@ impl<'a> InferCtx<'a> {
             return_tys: Vec::new(),
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
+            yield_expected: Vec::new(),
+            solver_rejects: Vec::new(),
             suppress_unresolved: no_jdk,
             extension_methods: expr::class_or_outer_has_lombok_annotation(
                 db,
@@ -981,12 +989,16 @@ impl<'a> InferCtx<'a> {
             uncertain_locals: FxHashSet::default(),
             target_uncertain: false,
             call_receiver: CallReceiver::Uncertain,
-            lambda_params_certain: false,
-            retarget_owners: None,
-            declared_target: false,
-            no_target_expr: None,
-            standalone_new: false,
-            retarget_depth: 0,
+            solved_target: false,
+            exact_calls: Default::default(),
+            refuted_calls: Default::default(),
+            recovered: None,
+            pending: Default::default(),
+            lambda_memo: Default::default(),
+            receiver_memo: Default::default(),
+            guessed_method_ref: false,
+            rejected_method_ref: false,
+            lambda_scopes: Default::default(),
             lombok_count_mismatches: Vec::new(),
             unknown_labels: Vec::new(),
             result: BodyInference::default(),
@@ -1046,7 +1058,6 @@ impl<'a> InferCtx<'a> {
                 let ty = field_ty(self.db, field);
                 if let Some(declarator) = ast::VariableDeclarator::cast(node.clone()) {
                     if let Some(init) = declarator.initializer() {
-                        self.declared_target = true;
                         let actual = self.infer_expr(&init, Some(&ty));
                         self.check_assignable(init.syntax().text_range(), &actual, &ty, &init);
                     }
@@ -1095,6 +1106,13 @@ impl<'a> InferCtx<'a> {
     }
 
     fn declare(&mut self, name: &ast::Name, ty: Ty, kind: LocalKind) -> LocalId {
+        // `var` 的类型是初始值类型向上投影的结果（JLS 14.4.1）
+        let ty = match kind {
+            LocalKind::Local | LocalKind::Resource | LocalKind::ForeachVar => {
+                expr::call_inference::projected(self.db, self.platform, &ty)
+            }
+            _ => ty,
+        };
         let text = name.text();
         let decl_range = name.syntax().text_range();
         // 方法和变量是两个名字空间：方法以 `名字()` 为键，
@@ -1106,22 +1124,6 @@ impl<'a> InferCtx<'a> {
                 name
             }
         };
-        // 实参带 lambda 等表达式在目标类型下重推时，会再次声明同一个语法位置：
-        // 原地更新并复用原有 LocalId，避免在 locals 里留下没有引用的孤儿条目
-        if let Some(&existing) = self.result.local_decls.get(&decl_range) {
-            self.result.locals[existing as usize] = LocalData {
-                name: text.clone(),
-                ty,
-                decl_range,
-                kind,
-            };
-            self.uncertain_locals.remove(&existing);
-            if let Some(scope) = self.scopes.last_mut() {
-                scope.insert(scope_key(text), existing);
-            }
-            return existing;
-        }
-        let id = self.result.locals.len() as LocalId;
         // 局部变量不能遮蔽同一个方法体里的另一个局部变量或形参（JLS §6.4）。
         // 模式变量也是局部变量（JLS §6.3、§14.30），但它的作用域取决于控制流：
         // 只在真正可见时才和别的声明算重名。
@@ -1141,6 +1143,7 @@ impl<'a> InferCtx<'a> {
                 .iter()
                 .rev()
                 .filter_map(|scope| scope.get(text.as_str()).copied())
+                .filter(|&other| self.result.locals[other as usize].decl_range != decl_range)
                 .find(|&existing| {
                     let data = &self.result.locals[existing as usize];
                     // 模式变量只在它的流作用域里可见：`if (o instanceof String s) { }`
@@ -1163,13 +1166,33 @@ impl<'a> InferCtx<'a> {
                     }
                 })
                 .is_some();
-            if clash {
+            let reported = |d: &InferDiagnostic| {
+                d.range == decl_range
+                    && matches!(d.kind, InferDiagnosticKind::DuplicateLocal { .. })
+            };
+            if clash && !self.result.diagnostics.iter().any(reported) {
                 self.diagnostic(
                     decl_range,
                     InferDiagnosticKind::DuplicateLocal { name: text.clone() },
                 );
             }
         }
+        // 实参带 lambda 等表达式在目标类型下重推时，会再次声明同一个语法位置：
+        // 原地更新并复用原有 LocalId，避免在 locals 里留下没有引用的孤儿条目
+        if let Some(&existing) = self.result.local_decls.get(&decl_range) {
+            self.result.locals[existing as usize] = LocalData {
+                name: text.clone(),
+                ty,
+                decl_range,
+                kind,
+            };
+            self.uncertain_locals.remove(&existing);
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(scope_key(text), existing);
+            }
+            return existing;
+        }
+        let id = self.result.locals.len() as LocalId;
         self.result.locals.push(LocalData {
             name: text.clone(),
             ty,
@@ -1503,6 +1526,12 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
+        if let ast::Expr::MethodCall(call) = &inner {
+            let list = call.arg_list().map(|list| list.syntax().text_range());
+            if list.is_some_and(|range| self.refuted_calls.contains(&range)) {
+                return;
+            }
+        }
         // `int x = voidMethod();`
         if matches!(from, Ty::Void)
             && matches!(expr, ast::Expr::MethodCall(_))
@@ -1517,27 +1546,6 @@ impl<'a> InferCtx<'a> {
                 },
             );
             return;
-        }
-        if !self.target_uncertain
-            && !to.contains_unknown()
-            && !crate::method_resolution::mentions_type_param(to)
-            && self.ty_hierarchy_reliable(to)
-            && matches!(to, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_))
-        {
-            if let Some(raw_result) = self.fixed_raw_call_result(&inner) {
-                if !is_assignable(self.db, self.platform, &raw_result, to) {
-                    self.diagnostic(
-                        range,
-                        InferDiagnosticKind::TypeMismatch {
-                            expected: to.display(self.db),
-                            actual: raw_result.display(self.db),
-                        },
-                    );
-                }
-                // The erased result is fixed. Unchecked conversion to a
-                // compatible parameterized target is still allowed.
-                return;
-            }
         }
         // `T t = 1;`、`return "x";`（返回类型是 `T`）：具体类型的值不是任何类型变量的子类型
         if let Ty::TypeParam(param) = to {
@@ -1559,16 +1567,6 @@ impl<'a> InferCtx<'a> {
                     },
                 );
             }
-            return;
-        }
-        if !self.target_uncertain && self.fixed_diamond_class_mismatch(from, to, &inner) {
-            self.diagnostic(
-                range,
-                InferDiagnosticKind::TypeMismatch {
-                    expected: to.display(self.db),
-                    actual: from.display(self.db),
-                },
-            );
             return;
         }
         // 数组类型没有类型实参：两边的类型都完全确定时，能否赋值直接由元素类型决定
@@ -1633,26 +1631,6 @@ impl<'a> InferCtx<'a> {
                     },
                 );
                 return;
-            }
-            // 结果类型完全已知、但来自带泛型方法的调用链（`stream().collect(toList())`）：
-            // 目标类型可能通过调整链上的推断变量来兼容，只在确定没有共同的实例化时才报。
-            // 推断时已经按目标类型报过冲突的（见 `target_conflict`）不再重复报
-            let reported = self.result.diagnostics.iter().any(|d| {
-                d.range == range && matches!(d.kind, InferDiagnosticKind::TypeMismatch { .. })
-            });
-            if matches!(inner, ast::Expr::MethodCall(_))
-                && !self.target_uncertain
-                && !reported
-                && !self.type_is_certain(&inner)
-                && self.certainly_unadaptable(from, to, &inner)
-            {
-                self.diagnostic(
-                    range,
-                    InferDiagnosticKind::TypeMismatch {
-                        expected: to.display(self.db),
-                        actual: from.display(self.db),
-                    },
-                );
             }
             return;
         }
@@ -1745,17 +1723,6 @@ impl<'a> InferCtx<'a> {
     /// `from` 确定不能赋给 `to`（见 [`crate::subtype::Incompatibility`]）。类型变量只认当前
     /// 作用域里的，类的层次结构要可靠。
     pub(crate) fn certainly_incompatible(&self, from: &Ty, to: &Ty) -> bool {
-        self.certainly_incompatible_inferring(from, to, &|_| None)
-    }
-
-    /// 同 [`Self::certainly_incompatible`]，`inferred` 见
-    /// [`crate::subtype::Incompatibility::with_inferred`]。
-    pub(crate) fn certainly_incompatible_inferring(
-        &self,
-        from: &Ty,
-        to: &Ty,
-        inferred: &dyn Fn(TypeParamId) -> Option<Vec<Ty>>,
-    ) -> bool {
         // 捕获变量的上界可能退回了父类（见 `supertypes_certain`），碰到 Lombok 类时不拿它下结论
         let captured = contains_wildcard(from);
         let reliable = |class: ClassId| {
@@ -1763,7 +1730,6 @@ impl<'a> InferCtx<'a> {
         };
         let in_scope = |param: TypeParamId| self.type_param_in_scope(param);
         crate::subtype::Incompatibility::new(self.db, self.platform, &reliable, &in_scope)
-            .with_inferred(inferred)
             .not_assignable(from, to)
     }
 
@@ -1791,93 +1757,6 @@ impl<'a> InferCtx<'a> {
             *to_class,
         )
         .is_none()
-    }
-
-    /// `from` 确定不能赋给 `to`，即使调用链上的泛型方法推断还可以调整类型实参：两边的类型
-    /// 完全已知，并且某个不变位置的类型实参互不为子类型（`List<String>` 和 `List<Integer>`）。
-    /// `List<String>` 和 `List<Object>` 不算：把推断变量定成 `Object` 就兼容了
-    /// （`List<Object> x = strings.stream().collect(Collectors.toList())` javac 接受）。
-    fn certainly_unadaptable(&self, from: &Ty, to: &Ty, expr: &ast::Expr) -> bool {
-        let db = self.db;
-        if self.suppress_unresolved
-            || is_assignable(db, self.platform, from, to)
-            || self.chain_involves_raw(expr)
-        {
-            return false;
-        }
-        let mention = crate::method_resolution::mentions_type_param;
-        if from.contains_unknown()
-            || to.contains_unknown()
-            || contains_wildcard(from)
-            || contains_wildcard(to)
-            || mention(from)
-            || mention(to)
-        {
-            return false;
-        }
-        let (Ty::Class(from_class, from_args), Ty::Class(to_class, to_args)) = (from, to) else {
-            return false;
-        };
-        if !self.supertypes_are_certain(*from_class) || !self.supertypes_are_certain(*to_class) {
-            return false;
-        }
-        let distinct = |a: &Ty, b: &Ty| {
-            !is_subtype(db, self.platform, a, b) && !is_subtype(db, self.platform, b, a)
-        };
-        if from_class == to_class {
-            return !from_args.is_empty()
-                && from_args.len() == to_args.len()
-                && from_args
-                    .iter()
-                    .zip(to_args.iter())
-                    .any(|(a, b)| distinct(a, b));
-        }
-        // 不同的类：from 确实沿父类型链到达 to 时，才谈得上调整链上的类型实参；
-        // 到不了就是确定不兼容
-        let Some(lifted) =
-            crate::subtype::find_super_keeping_raw(db, self.platform, from, *to_class)
-        else {
-            return true;
-        };
-        let lifted_args = lifted.type_args();
-        !lifted_args.is_empty()
-            && lifted_args.len() == to_args.len()
-            && lifted_args
-                .iter()
-                .zip(to_args.iter())
-                .any(|(a, b)| distinct(a, b))
-    }
-
-    /// 调用的接收者链上有没有原始类型。原始类型上的成员类型是擦除后的
-    /// （`rawMap.entrySet()` 是 `Set<Entry<Object, Object>>`），实参可以靠未经检查的转换传进去，
-    /// 不能拿来下"不兼容"的结论。
-    fn chain_involves_raw(&self, expr: &ast::Expr) -> bool {
-        let mut current = expr.clone();
-        loop {
-            let receiver = match &current {
-                ast::Expr::ParenExpr(paren) => match paren.expr() {
-                    Some(inner) => inner,
-                    None => return false,
-                },
-                ast::Expr::MethodCall(call) => match call.receiver() {
-                    Some(receiver) => receiver,
-                    None => return false,
-                },
-                ast::Expr::FieldAccess(access) => match access.receiver() {
-                    Some(receiver) => receiver,
-                    None => return false,
-                },
-                _ => return false,
-            };
-            if self
-                .result
-                .type_of(receiver.syntax().text_range())
-                .is_some_and(|ty| self.mentions_raw(ty))
-            {
-                return true;
-            }
-            current = receiver;
-        }
     }
 
     /// 类型变量属于当前方法，或者当前类及其外层类（不是某个函数式接口等别处的类型参数）。
@@ -2241,7 +2120,14 @@ impl<'a> InferCtx<'a> {
             return false;
         };
         match self.result.resolution(name.syntax().text_range()) {
-            Some(Resolution::Method(method)) => method_sig(self.db, *method).n_type_params == 0,
+            Some(Resolution::Method(method)) => {
+                method_sig(self.db, *method).n_type_params == 0
+                    // 原始类型的成员是擦除后的，没有类型参数
+                    || call
+                        .arg_list()
+                        .and_then(|args| self.result.calls.get(&args.syntax().text_range()))
+                        .is_some_and(|i| i.candidates.iter().any(|c| c.id == *method && c.raw))
+            }
             _ => false,
         }
     }
@@ -2516,13 +2402,12 @@ impl<'a> InferCtx<'a> {
             let mut init_certain = false;
             if let Some(init) = declarator.initializer() {
                 let expected = if is_var { None } else { Some(&declared) };
-                self.declared_target = !is_var;
-                if is_var {
-                    self.no_target_expr = Some(init.syntax().text_range());
-                }
                 let actual = self.infer_expr(&init, expected);
                 if is_var {
-                    init_certain = self.type_is_certain(&init);
+                    // 括号里的匿名类只当成它的父类型，看不到自己声明的成员
+                    init_certain = self.type_is_certain(&init)
+                        && !(matches!(init, ast::Expr::ParenExpr(_))
+                            && expr::is_anonymous_new(&init));
                     // `var x = new T() { ... }`：变量的类型是匿名类本身；没有登记成类的匿名类
                     // 表示不出来，按未知处理，避免把 `x.ownMember` 报成找不到。类体为空时不会有
                     // 自己的成员，用推断出的父类型（菱形匿名类也能查到父类型的成员）。
@@ -2724,7 +2609,7 @@ impl<'a> InferCtx<'a> {
                     let inferred = param.ty().is_none_or(|t| self.is_inferred_local_type(&t));
                     if let Some(name) = param.name() {
                         let id = self.declare(&name, ty, LocalKind::ForeachVar);
-                        if inferred {
+                        if inferred && !it.iterable().is_some_and(|e| self.type_is_certain(&e)) {
                             self.uncertain_locals.insert(id);
                         }
                     }
@@ -2738,7 +2623,6 @@ impl<'a> InferCtx<'a> {
                 if let Some(expr) = it.expr() {
                     let expected = self.ret_expected.last().cloned().flatten();
                     // 方法体（不是 lambda）里的 return：期望类型是声明的返回类型
-                    self.declared_target = self.return_tys.is_empty();
                     let ty = self.infer_expr(&expr, expected.as_ref());
                     if let Some(returns) = self.return_tys.last_mut() {
                         returns.push(ty);
@@ -2755,7 +2639,8 @@ impl<'a> InferCtx<'a> {
             }
             ast::Stmt::YieldStmt(it) => {
                 if let Some(expr) = it.expr() {
-                    let ty = self.infer_expr(&expr, None);
+                    let expected = self.yield_expected.last().cloned().flatten();
+                    let ty = self.infer_expr(&expr, expected.as_ref());
                     if let Some(yields) = self.yield_tys.last_mut() {
                         yields.push(ResultTy {
                             ty,
@@ -2889,11 +2774,13 @@ impl<'a> InferCtx<'a> {
             let mut ty = declared.clone();
             // 写出来的类型是确定的；`var` 的类型来自初值，只有初值的类型不依赖目标类型时才敢下结论
             let mut certain = !is_var;
+            let mut local_certain = !is_var;
             if let Some(init) = declarator.initializer() {
                 let actual = self.infer_expr(&init, if is_var { None } else { Some(&declared) });
                 if is_var {
                     ty = actual;
                     certain = self.has_target_free_type(&init);
+                    local_certain = self.type_is_certain(&init) && !expr::is_anonymous_new(&init);
                 } else {
                     self.check_assignable(init.syntax().text_range(), &actual, &declared, &init);
                 }
@@ -2907,7 +2794,7 @@ impl<'a> InferCtx<'a> {
             }
             if let Some(name) = declarator.name() {
                 let id = self.declare(&name, ty, LocalKind::Resource);
-                if is_var {
+                if !local_certain {
                     self.uncertain_locals.insert(id);
                 }
             }
@@ -2948,7 +2835,8 @@ impl<'a> InferCtx<'a> {
                     // `case X -> expr;`：表达式的值就是该分支的结果
                     ast::Stmt::ExprStmt(it) if is_arrow && is_expr => {
                         if let Some(expr) = it.expr() {
-                            let ty = self.infer_expr(&expr, None);
+                            let expected = self.yield_expected.last().cloned().flatten();
+                            let ty = self.infer_expr(&expr, expected.as_ref());
                             if let Some(yields) = self.yield_tys.last_mut() {
                                 yields.push(ResultTy {
                                     ty,
@@ -3353,7 +3241,6 @@ impl<'a> InferCtx<'a> {
                             for _ in 0..declarator.extra_dims() {
                                 ty = Ty::array(ty);
                             }
-                            self.declared_target = true;
                             let actual = self.infer_expr(&init, Some(&ty));
                             self.check_assignable(init.syntax().text_range(), &actual, &ty, &init);
                         }

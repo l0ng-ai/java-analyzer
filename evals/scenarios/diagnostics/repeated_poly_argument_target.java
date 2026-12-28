@@ -10,16 +10,16 @@ class RepeatedPoly {
         take(Map.of("a", KV.of(coder, strings)));
         Map<String, KV<Coder<?>, List<?>>> a = Map.of("a", KV.of(coder, strings), "b", KV.of(coder, strings));
         Map<String, KV<Coder<?>, List<?>>> b = map("a", KV.of(coder, strings), "b", KV.of(coder, strings));
-        take(/*@fixed1*/Map.of("a", KV.of(coder, strings), "b", fixed));
-        take(/*@fixed2*/Map.of("a", fixed, "b", KV.of(coder, strings)));
-        take(/*@explicit1*/Map.of("a", KV.of(coder, strings), "b", KV.<Coder<String>, List<String>>of(coder, strings)));
-        take(/*@explicit2*/Map.of("a", KV.<Coder<String>, List<String>>of(coder, strings), "b", KV.of(coder, strings)));
-        take(/*@invalid*/Map.of("a", KV.of(coder, strings), "b", "invalid"));
+        /*@fixed1*/take(Map.of("a", KV.of(coder, strings), "b", fixed));
+        /*@fixed2*/take(Map.of("a", fixed, "b", KV.of(coder, strings)));
+        /*@explicit1*/take(Map.of("a", KV.of(coder, strings), "b", KV.<Coder<String>, List<String>>of(coder, strings)));
+        /*@explicit2*/take(Map.of("a", KV.<Coder<String>, List<String>>of(coder, strings), "b", KV.of(coder, strings)));
+        /*@invalid*/take(Map.of("a", KV.of(coder, strings), "b", "invalid"));
     }
 }
-//? diag type-mismatch fixed1
-//? diag type-mismatch fixed2
-//? diag type-mismatch explicit1
-//? diag type-mismatch explicit2
-//? diag type-mismatch invalid
+//? diag argument-mismatch fixed1
+//? diag argument-mismatch fixed2
+//? diag argument-mismatch explicit1
+//? diag argument-mismatch explicit2
+//? diag argument-mismatch invalid
 //? diag exact

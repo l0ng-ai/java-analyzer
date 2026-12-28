@@ -57,7 +57,7 @@ class Two<T> {
 //? hover innerMember ~ "String e"
 //? hover innerField ~ "String f"
 //? hover innerCreate ~ "OuterQ<String>.Inner g"
-//? hover sinkCapture ~ "? super Integer"
+//? hover sinkCapture ~ "Object e"
 //? hover two ~ "Two(String s)"
 //? hover twoDiamond ~ "Two(String s)"
 //? hover arrayList ~ "ArrayList(Collection<? extends String>"

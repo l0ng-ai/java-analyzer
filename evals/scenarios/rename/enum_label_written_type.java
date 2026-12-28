@@ -11,7 +11,7 @@ class Main {
     @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)
     @interface Mark {}
 
-    static CompletableFuture<Out> make() { return null; }
+    static CompletableFuture</*@missing*/Absent> make() { return null; }
 
     static final java.lang.String /*@qualified*/QUALIFIED = "q";
     static final java.lang.@Mark String /*@annotated*/ANNOTATED = "r";

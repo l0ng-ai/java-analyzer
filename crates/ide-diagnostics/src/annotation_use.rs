@@ -416,7 +416,7 @@ fn hierarchy_resolved_ty(db: &dyn Db, ty: &Ty) -> bool {
         Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
             hierarchy_resolved_ty(db, bound)
         }
-        Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+        Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
             hierarchy_resolved_ty(db, upper)
                 && lower
                     .as_ref()

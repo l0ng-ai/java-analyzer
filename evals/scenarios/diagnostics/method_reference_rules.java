@@ -24,10 +24,10 @@ class MB extends MBa {
 // #527：类型参数只能由 lambda / 方法引用的形参类型推断，又没有函数式接口上界
 class MD1 {
     void m() {
-        var a = java.util.List./*@list_of*/of(() -> {});
-        var b = java.util.Optional./*@optional_of*/of(() -> {});
-        var c = java.util.stream.Stream./*@stream_of*/of(String::length);
-        var d = java.util.List./*@list_of_value*/of(() -> 1);
+        var a = java.util.List.of(/*@list_of*/() -> {});
+        var b = java.util.Optional.of(/*@optional_of*/() -> {});
+        var c = java.util.stream.Stream.of(/*@stream_of*/String::length);
+        var d = java.util.List.of(/*@list_of_value*/() -> 1);
     }
 }
 
@@ -55,10 +55,10 @@ class MI1c {
 //? diag ambiguous-call ambiguous_boxed
 //? diag ambiguous-call ambiguous_unary
 //? diag unresolved-method bound_static
-//? diag argument-mismatch list_of
-//? diag argument-mismatch optional_of
-//? diag argument-mismatch stream_of
-//? diag argument-mismatch list_of_value
+//? diag type-mismatch list_of
+//? diag type-mismatch optional_of
+//? diag type-mismatch stream_of
+//? diag type-mismatch list_of_value
 //? diag type-mismatch cast_value
 //? diag inaccessible-member bound_private
 //? diag inaccessible-member static_private

@@ -21,7 +21,7 @@ class Use {
 
         List<Box<String>> bad = List.of(new Box<>(/*@bad*/1));
         Map<String, Box<String>> badMap = Map.of("k", new Box<>(/*@badMap*/1));
-        takeBad(List.of(new Box<>(/*@badTake*/"x")));
+        /*@badTake*/takeBad(List.of(new Box<>("x")));
     }
 
     void take(List<Box<Number>> l) {}
@@ -30,5 +30,5 @@ class Use {
 }
 //? diag type-mismatch bad
 //? diag type-mismatch badMap
-//? diag type-mismatch badTake
+//? diag argument-mismatch badTake
 //? diag exact

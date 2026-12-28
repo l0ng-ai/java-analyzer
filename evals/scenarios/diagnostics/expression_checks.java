@@ -41,8 +41,8 @@ class Main {
 //? diag type-mismatch n2
 //? diag type-mismatch n3
 //? diag type-mismatch n4
-//? diag type-mismatch n5
-//? diag type-mismatch n6
+//? diag argument-mismatch n5
+//? diag argument-mismatch n6
 //? diag type-mismatch n7
 //? diag type-mismatch n8
 //? diag type-mismatch n9
@@ -52,4 +52,3 @@ class Main {
 //? diag type-mismatch n13
 //? diag type-mismatch n14
 //? diag exact
-//? diag only type-mismatch

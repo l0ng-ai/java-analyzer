@@ -78,7 +78,6 @@ class Main implements First, Second {
 //? diag duplicate-case-label twice
 //? diag ambiguous-field ambiguous
 //? diag unresolved-name later
-//? diag unresolved-name plain
 //? diag non-constant-case-label plain
 //? diag unresolved-name enum
 //? diag unresolved-name int

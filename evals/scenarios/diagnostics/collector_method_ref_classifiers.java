@@ -7,9 +7,9 @@ import java.util.stream.Collectors;
 
 class Main {
     Map<String, List<String>> bad(List<Integer> xs) {
-        return /*@joining_downstream*/xs.stream()
-                .collect(Collectors.groupingBy(Object::toString, Collectors.joining(",")));
+        return xs.stream()
+                ./*@joining_downstream*/collect(Collectors.groupingBy(Object::toString, Collectors.joining(",")));
     }
 }
-//? diag type-mismatch joining_downstream
+//? diag argument-mismatch joining_downstream
 //? diag exact

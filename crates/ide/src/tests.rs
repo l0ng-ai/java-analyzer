@@ -1089,6 +1089,25 @@ class Main {
     assert_eq!(help.signatures[0].label, "Box(String t)");
 }
 
+#[test]
+fn signature_help_of_an_empty_diamond_uses_the_target() {
+    let fx = fixture(
+        r#"
+interface Shelf<A, B> {}
+class Box<T, U> implements Shelf<U, T> {
+    Box(T t, U u) {}
+}
+class Main {
+    void f() {
+        Shelf<String, Integer> b = new Box<>($0);
+    }
+}
+"#,
+    );
+    let help = signature_help::signature_help(&fx.db, position(&fx)).unwrap();
+    assert_eq!(help.signatures[0].label, "Box(Integer t, String u)");
+}
+
 /// #581 审查：继承来的内部类用菱形创建时，构造器签名也要代入自己的类型实参
 /// （`Sub extends Base<String>` 里 `new Inner<>(1)` 的 `U` 是 `Integer`），
 /// 不能因为类型实参列表里还跟着外层实参就放弃。
@@ -6864,10 +6883,21 @@ public interface Request { String uri(); }
 //- /tomcat/src/main/java/web/Failure.java
 package web;
 public class Failure extends Exception {}
+//- /tomcat/src/main/java/web/Rule.java
+package web;
+public class Rule { private static void run(Rule rule) {} }
+//- /patched/src/main/java/web/Rule.java
+package web;
+public class Rule {
+    private static void run(Rule rule) {}
+    // the members are those of this copy, the parameter is the other one
+    interface Config { Object HANDLER = spring.Holder.on(Rule::run); }
+}
 //- /spring/src/main/java/spring/Holder.java
 package spring;
 import web.Request;
 public class Holder {
+    public static Object on(java.util.function.Consumer<web.Rule> handler) { return null; }
     public static Request current() { return null; }
     public static void handle(Request request) {}
     public void init() throws web.Failure {}
@@ -6908,6 +6938,8 @@ class Main extends spring.Holder {
         (2, "/api/src/main/java/web/Request.java"),
         (2, "/api/src/main/java/web/Failure.java"),
         (3, "/app/src/main/java/app/Main.java"),
+        (0, "/tomcat/src/main/java/web/Rule.java"),
+        (4, "/patched/src/main/java/web/Rule.java"),
     ] {
         let file = fx.file_by_path(path);
         files.insert(
@@ -6951,19 +6983,28 @@ class Main extends spring.Holder {
             module("api", &[]),
             // app 看到的是 api 里的那一份，spring 的签名里是 tomcat 里的那一份
             module("app", &[2, 1]),
+            module("patched", &[1]),
         ],
         ..ProjectGraph::default()
     };
     ws.set_files(&mut fx.db).to(Arc::new(files));
     ws.set_project(&mut fx.db).to(Arc::new(project));
 
-    let main = fx.file_by_path("/app/src/main/java/app/Main.java").source;
-    let errors: Vec<String> =
-        ide_diagnostics::diagnostics(&fx.db, main, &ide_diagnostics::DiagnosticsConfig::default())
-            .into_iter()
-            .filter(|d| d.severity == ide_diagnostics::Severity::Error)
-            .map(|d| d.message)
-            .collect();
+    let errors: Vec<String> = [
+        "/app/src/main/java/app/Main.java",
+        "/patched/src/main/java/web/Rule.java",
+    ]
+    .into_iter()
+    .flat_map(|path| {
+        ide_diagnostics::diagnostics(
+            &fx.db,
+            fx.file_by_path(path).source,
+            &ide_diagnostics::DiagnosticsConfig::default(),
+        )
+    })
+    .filter(|d| d.severity == ide_diagnostics::Severity::Error)
+    .map(|d| d.message)
+    .collect();
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -9884,4 +9925,63 @@ fn switch_expression_preserves_assignment_target_evaluation_and_binding() {
         let fx = fixture(source);
         assert!(assist(&fx, "switch_to_expression").is_some(), "{source}");
     }
+}
+
+/// Twice the length must not take many times as long: the type of a call is asked for at every link.
+#[test]
+fn inference_time_grows_with_the_length_of_the_code() {
+    let chain = |n: usize| {
+        format!(
+            "class C {{ C next() {{ return this; }} C f(boolean b) {{ return (b ? this : this){}; }} }}",
+            ".next()".repeat(n)
+        )
+    };
+    let captures = |n: usize| {
+        format!(
+            "import java.util.List; class C {{ static <T> List<? extends T> items(List<? extends T> x) {{ return null; }} \
+             static <T> List<T> copy(List<T> l) {{ return l; }} List<String> f(List<String> l) {{ return {}l{}; }} }}",
+            "copy(items(".repeat(n),
+            "))".repeat(n)
+        )
+    };
+    let typed_lambdas = |n: usize| {
+        let open: String = (0..n).map(|i| format!("j((C x{i}) -> ")).collect();
+        format!(
+            "import java.util.function.Function; class C {{ static <T> T j(Function<T, T> f) {{ return null; }} \
+             C f() {{ return {open}this{}; }} }}",
+            ")".repeat(n)
+        )
+    };
+    let receivers = |n: usize| {
+        format!(
+            "import java.util.function.Supplier; class C {{ static <T> T f(Supplier<T> s) {{ return s.get(); }} \
+             C n() {{ return this; }} C m() {{ return {}this{}; }} }}",
+            "f(".repeat(n),
+            "::n)".repeat(n)
+        )
+    };
+    let time = |source: String| {
+        let fx = fixture(&source);
+        let start = std::time::Instant::now();
+        ide_diagnostics::diagnostics(
+            &fx.db,
+            fx.file().source,
+            &ide_diagnostics::DiagnosticsConfig::default(),
+        );
+        start.elapsed()
+    };
+    let grows = |source: &dyn Fn(usize) -> String, longest: usize| {
+        let (mut n, mut last) = (8, time(source(8)));
+        while n < longest {
+            n *= 2;
+            let now = time(source(n));
+            let limit = last * 10 + std::time::Duration::from_millis(500);
+            assert!(now < limit, "{n}: {now:?}, half of it: {last:?}");
+            last = now;
+        }
+    };
+    grows(&chain, 64);
+    grows(&captures, 32);
+    grows(&typed_lambdas, 32);
+    grows(&receivers, 32);
 }

@@ -356,7 +356,7 @@ pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) 
 }
 
 /// 两个类型相同：结构相同，其中的类可以是同一个类在不同 jar 里的副本（javac 只按名字认类）。
-fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
+pub(crate) fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
     if a == b {
         return true;
     }
@@ -364,6 +364,11 @@ fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_type(db, x, y))
     };
     match (a, b) {
+        // `? extends Object` is `?` (JLS 4.5.1)
+        (Ty::Wildcard(Wildcard::Unbounded), Ty::Wildcard(Wildcard::Extends(bound)))
+        | (Ty::Wildcard(Wildcard::Extends(bound)), Ty::Wildcard(Wildcard::Unbounded)) => {
+            bound.as_class().is_some_and(|c| is_object(db, c))
+        }
         (Ty::Class(x, xs), Ty::Class(y, ys)) if xs.len() != ys.len() => {
             // 内部类的一边带着外层实参、另一边省略了（在外层类自己里面写的 `Inner`）：只比本类
             // 自己的和两边都有的。本类的实参没写全（原始类型）时仍然算不同
@@ -445,8 +450,8 @@ pub fn is_assignable(db: &dyn Db, platform: hir_def::Platform, from: &Ty, to: &T
 /// 两个类型之间"确定不兼容"的判断，用于对参数化类型报类型不匹配。
 ///
 /// 和 [`is_subtype`] 不同，这里的 `true` 必须是确定的。两边的类型要先通过
-/// [`is_plain`](Incompatibility::is_plain)：没有原始类型（未经检查的转换只是警告）、交叉类型，
-/// 涉及的类的层次结构都可靠（`reliable`）。类型变量只认当前作用域里的（`in_scope`），它们是
+/// [`is_plain`](Incompatibility::is_plain)：涉及的类的层次结构都可靠
+/// （`reliable`）。原始类型只在两个类没有继承关系时下结论，未经检查的转换只是警告。类型变量只认当前作用域里的（`in_scope`），它们是
 /// 确定的类型；推断不出来的部分（`Unknown`、别处的类型参数）只允许出现在类型实参里，
 /// 那个位置上不下结论，别的位置照常判断（`Function<Thread, Integer>` 确定不能交给
 /// `Function<? super String, ? extends R>`，不管 `R` 是什么）。
@@ -455,11 +460,6 @@ pub struct Incompatibility<'a> {
     platform: hir_def::Platform,
     reliable: &'a dyn Fn(ClassId) -> bool,
     in_scope: &'a dyn Fn(hir_def::TypeParamId) -> bool,
-    inferred: &'a dyn Fn(hir_def::TypeParamId) -> Option<Vec<Ty>>,
-}
-
-fn not_inferred(_: hir_def::TypeParamId) -> Option<Vec<Ty>> {
-    None
 }
 
 impl<'a> Incompatibility<'a> {
@@ -474,18 +474,7 @@ impl<'a> Incompatibility<'a> {
             platform,
             reliable,
             in_scope,
-            inferred: &not_inferred,
         }
-    }
-
-    /// 被调用方法的类型变量由这一个实参推断：`inferred` 对这样的变量给出代换后的声明上界，
-    /// 拿不准的给空表（不下结论），已经固定的变量给 `None`。只影响捕获变量对 `? super K1` 的判断。
-    pub fn with_inferred(
-        mut self,
-        inferred: &'a dyn Fn(hir_def::TypeParamId) -> Option<Vec<Ty>>,
-    ) -> Self {
-        self.inferred = inferred;
-        self
     }
 
     /// 类型可以拿来下结论（见类型本身的说明）。
@@ -497,9 +486,7 @@ impl<'a> Incompatibility<'a> {
         match ty {
             Ty::Class(class, args) => {
                 (self.reliable)(*class)
-                    && !is_raw(self.db, *class, args)
-                    && hir_def::class_header(self.db, *class)
-                        .is_some_and(|d| args.len() >= d.type_params.len())
+                    && hir_def::class_header(self.db, *class).is_some()
                     && args.iter().all(|a| self.plain(a, true))
             }
             Ty::Array(element) => match &**element {
@@ -511,11 +498,12 @@ impl<'a> Incompatibility<'a> {
                 in_args && self.plain(bound, true)
             }
             // 捕获变量是真正的类型：上下界都确定就可以拿来下结论
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
                 self.plain(upper, true)
                     && lower.as_ref().is_none_or(|lower| self.plain(lower, true))
             }
             Ty::TypeParam(param) => in_args || (self.in_scope)(*param),
+            Ty::Intersection(parts) => parts.iter().all(|part| self.plain(part, in_args)),
             // 基本类型是完全确定的：能不能转换成别的类型只看它自己
             Ty::Primitive(_) => true,
             Ty::Unknown => in_args,
@@ -570,6 +558,12 @@ impl<'a> Incompatibility<'a> {
                 Some(lower) => self.not_subtype(sub, lower, depth + 1),
                 None => true,
             },
+            (_, Ty::Intersection(parts)) => parts
+                .iter()
+                .any(|part| self.not_subtype(sub, part, depth + 1)),
+            (Ty::Intersection(parts), _) => parts
+                .iter()
+                .all(|part| self.not_subtype(part, sup, depth + 1)),
             // 类型变量是它的某个上界的子类型时才可能是 `sup` 的子类型
             (Ty::TypeParam(a), _) => self
                 .bounds_of(*a)
@@ -599,7 +593,8 @@ impl<'a> Incompatibility<'a> {
                 else {
                     return true;
                 };
-                if sup_args.is_empty() {
+                // 原始类型和同一个类的参数化类型之间有未经检查的转换
+                if sup_args.is_empty() || is_raw(db, *sub_class, sub_args) {
                     return false;
                 }
                 // 继承链上经过了原始类型
@@ -686,18 +681,8 @@ impl<'a> Incompatibility<'a> {
                 (Ty::Wildcard(Wildcard::Super(lower)), _) => {
                     self.not_subtype(bound, lower, depth + 1)
                 }
-                // 界是只由这个实参推断的方法类型变量 `K1`：JLS 18.2.3 得到 `K1 <: CAP`，取
-                // `K1 = CAP` 就适用，除非捕获变量确定不满足 `K1` 的声明上界（javac 拒绝
-                // `<K1 extends String>` 收 `Consumer<?>`）
-                (_, Ty::TypeParam(k1)) => match (self.inferred)(*k1) {
-                    Some(declared) => self.capture_uppers(param, wildcard).is_some_and(|uppers| {
-                        declared.iter().any(|d| {
-                            self.is_plain(d)
-                                && uppers.iter().all(|u| self.not_subtype(u, d, depth + 1))
-                        })
-                    }),
-                    None => true,
-                },
+                // a type parameter still being inferred: whether it has a solution is not decided here
+                (_, Ty::TypeParam(param)) if !(self.in_scope)(*param) => false,
                 _ => true,
             },
             // 捕获变量是一个新的类型，不等于任何具体类型。但 javac 把 `? super T` 捕获出来、
@@ -761,13 +746,38 @@ impl<'a> Incompatibility<'a> {
         }
         match (a, b) {
             (Ty::TypeParam(x), Ty::TypeParam(y)) => x != y,
+            // 捕获变量不是任何别的类型；上下界相同时 javac 把它当成那个类型
+            (Ty::Wildcard(Wildcard::Capture { upper, lower, .. }), other)
+            | (other, Ty::Wildcard(Wildcard::Capture { upper, lower, .. }))
+                if matches!(other, Ty::Class(..) | Ty::Array(_) | Ty::TypeParam(_)) =>
+            {
+                lower.as_ref() != Some(upper)
+            }
+            (Ty::Intersection(_), Ty::Class(..) | Ty::Array(_) | Ty::TypeParam(_))
+            | (Ty::Class(..) | Ty::Array(_) | Ty::TypeParam(_), Ty::Intersection(_)) => true,
             (Ty::TypeParam(_), Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_))
             | (Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_), Ty::TypeParam(_)) => true,
             (Ty::Class(x, xs), Ty::Class(y, ys)) => {
                 !same_class(self.db, *x, *y)
                     || xs.len() == ys.len()
                         && xs.iter().zip(ys.iter()).any(|(p, q)| {
-                            !p.is_wildcard() && !q.is_wildcard() && self.certainly_different(p, q)
+                            match (p, q) {
+                                // one names a type and the other a wildcard: List<String> and List<?>
+                                (named @ (Ty::Class(..) | Ty::Array(_)), Ty::Wildcard(w))
+                                | (Ty::Wildcard(w), named @ (Ty::Class(..) | Ty::Array(_))) => {
+                                    match w {
+                                        Wildcard::Capture { .. } => false,
+                                        // ? super Object is Object, and the same for a declared bound
+                                        Wildcard::Super(l) => self.certainly_different(l, named),
+                                        _ => true,
+                                    }
+                                }
+                                _ => {
+                                    !p.is_wildcard()
+                                        && !q.is_wildcard()
+                                        && self.certainly_different(p, q)
+                                }
+                            }
                         })
             }
             (Ty::Array(x), Ty::Array(y)) => self.certainly_different(x, y),
@@ -822,7 +832,7 @@ pub fn lub_intersection(db: &dyn Db, tys: &[Ty]) -> Ty {
 
 /// 擦除后几个类的公共父类型里最具体的那些（可能不止一个：`String` 和 `Integer` 的
 /// `Serializable`、`Comparable` 等）。继承链解析不全时返回 `None`。
-fn minimal_common_supertypes(db: &dyn Db, tys: &[Ty]) -> Option<Vec<ClassId>> {
+pub(crate) fn minimal_common_supertypes(db: &dyn Db, tys: &[Ty]) -> Option<Vec<ClassId>> {
     let mut classes = Vec::with_capacity(tys.len());
     for ty in tys {
         let Ty::Class(class, _) = ty else {

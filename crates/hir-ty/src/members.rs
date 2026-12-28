@@ -95,7 +95,7 @@ pub fn lookup_field(
     for ty in crate::subtype::member_super_tys(
         db,
         platform,
-        &Subst::capture_receiver(db, platform, receiver),
+        &Subst::member_receiver(db, platform, receiver),
     ) {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -147,7 +147,7 @@ pub fn inherited_field(
     let class = *class;
     // (类型, 路径上的类是否都和 `class` 同包, 路径是否经过原始类型)
     let mut queue: VecDeque<(Ty, bool, bool)> = VecDeque::new();
-    queue.push_back((Subst::capture_receiver(db, platform, receiver), true, false));
+    queue.push_back((Subst::member_receiver(db, platform, receiver), true, false));
     let mut seen: FxHashSet<(ClassId, bool)> = FxHashSet::default();
     // 找到的声明；同一声明经多条路径到达时只算一个
     let mut found: Vec<FieldCandidate> = Vec::new();
@@ -231,7 +231,7 @@ pub(crate) fn lookup_methods_where(
     for ty in crate::subtype::member_super_tys(
         db,
         platform,
-        &Subst::capture_receiver(db, platform, receiver),
+        &Subst::member_receiver(db, platform, receiver),
     ) {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -263,6 +263,7 @@ pub(crate) fn lookup_methods_where(
             let params = candidate.param_tys(db, platform);
             if let Some(&(_, at)) = seen.iter().find(|(seen_params, at)| {
                 same_signature(db, (res[*at].id, seen_params), (id, &params))
+                    || overrides_by_erasure(db, platform, receiver, res[*at].id, id)
             }) {
                 if inherited_wins(db, platform, &res[at], &candidate) {
                     std::mem::swap(&mut res[at], &mut candidate);
@@ -296,6 +297,10 @@ fn same_signature(
     (other, other_params): (MethodId, &[Ty]),
     (id, params): (MethodId, &[Ty]),
 ) -> bool {
+    // parameter types that do not resolve look alike: two methods of one class are still two methods
+    if other.class == id.class && params.iter().any(Ty::contains_unknown) {
+        return false;
+    }
     if other_params == params {
         return true;
     }
@@ -313,6 +318,53 @@ fn same_signature(
             .iter()
             .map(|p| p.subst(&renamed))
             .eq(other_params.iter().cloned())
+}
+
+/// 两个同名方法里有一个的签名和另一个的擦除相同，也是覆写（JLS §8.4.2）：`v(Collection)` 覆写
+/// `v(Collection<? extends F<A>>)`。要站在子类里看（`I<A>` 的 `t(Object)` 覆写 `S<A>` 的 `t(A)`，
+/// 接收者是 `I<String>` 时也一样）；两个类互不继承时站在接收者的类里看。
+fn overrides_by_erasure(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    kept: MethodId,
+    found: MethodId,
+) -> bool {
+    let erased = |method: MethodId| {
+        let sig = method_sig(db, method);
+        sig.n_type_params == 0
+            && sig
+                .params
+                .iter()
+                .all(|p| !p.contains_unknown() && p.erasure(db, platform) == *p)
+    };
+    let (kept_sig, found_sig) = (method_sig(db, kept), method_sig(db, found));
+    if kept.class == found.class
+        || kept_sig.params.len() != found_sig.params.len()
+        || kept_sig.params == found_sig.params
+    {
+        return false;
+    }
+    let related = hir_def::is_subclass_of(db, kept.class, found.class);
+    let from = if related {
+        Some(kept.class)
+    } else {
+        receiver.as_class()
+    };
+    let same = |sub: MethodId, sup: MethodId| {
+        let view =
+            from.and_then(|c| crate::subtype::find_super(db, platform, &this_ty(db, c), sup.class));
+        let Some(view) = view.filter(|_| erased(sub)) else {
+            return false;
+        };
+        let subst = Subst::for_receiver(db, platform, &view);
+        method_sig(db, sup)
+            .params
+            .iter()
+            .map(|p| p.subst(&subst).erasure(db, platform))
+            .eq(method_sig(db, sub).params.iter().cloned())
+    };
+    same(kept, found) || !related && same(found, kept)
 }
 
 /// The type parameters of the generic methods `id` and `other`, as many in both, have the same
@@ -627,7 +679,7 @@ pub fn all_fields_matching(
     for ty in crate::subtype::member_super_tys(
         db,
         platform,
-        &Subst::capture_receiver(db, platform, receiver),
+        &Subst::member_receiver(db, platform, receiver),
     ) {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -682,7 +734,7 @@ pub fn all_methods_matching(
     for ty in crate::subtype::member_super_tys(
         db,
         platform,
-        &Subst::capture_receiver(db, platform, receiver),
+        &Subst::member_receiver(db, platform, receiver),
     ) {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -713,7 +765,8 @@ pub fn all_methods_matching(
             let params = candidate.param_tys(db, platform);
             if let Some((_, at)) = seen.iter().find(|((name, seen_params), at)| {
                 *name == method.name
-                    && same_signature(db, (res[*at].id, seen_params), (candidate.id, &params))
+                    && (same_signature(db, (res[*at].id, seen_params), (candidate.id, &params))
+                        || overrides_by_erasure(db, platform, receiver, res[*at].id, candidate.id))
             }) {
                 if inherited_wins(db, platform, &res[*at], &candidate) {
                     res[*at] = candidate;

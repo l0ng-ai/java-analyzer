@@ -17,6 +17,8 @@ pub enum Wildcard {
     Capture {
         upper: Arc<Ty>,
         lower: Option<Arc<Ty>>,
+        /// 推断一次调用时区分各个表达式的捕获变量（每个表达式的值各捕获一次）；别处是 0。
+        id: u32,
     },
 }
 
@@ -81,7 +83,7 @@ impl Ty {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
                 bound.contains_unknown()
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
                 upper.contains_unknown()
                     || lower.as_ref().is_some_and(|lower| lower.contains_unknown())
             }
@@ -149,7 +151,7 @@ impl Ty {
     pub fn wildcard_bound(&self, db: &dyn Db, platform: Platform) -> Ty {
         match self {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => (**bound).clone(),
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => lower
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => lower
                 .as_deref()
                 .cloned()
                 .unwrap_or_else(|| (**upper).clone()),
@@ -203,10 +205,13 @@ impl Ty {
             Ty::Wildcard(Wildcard::Super(bound)) => {
                 Ty::Wildcard(Wildcard::Super(Arc::new(bound.subst(subst))))
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => Ty::Wildcard(Wildcard::Capture {
-                upper: Arc::new(upper.subst(subst)),
-                lower: lower.as_ref().map(|lower| Arc::new(lower.subst(subst))),
-            }),
+            Ty::Wildcard(Wildcard::Capture { upper, lower, id }) => {
+                Ty::Wildcard(Wildcard::Capture {
+                    id: *id,
+                    upper: Arc::new(upper.subst(subst)),
+                    lower: lower.as_ref().map(|lower| Arc::new(lower.subst(subst))),
+                })
+            }
             Ty::Intersection(parts) => {
                 Ty::Intersection(parts.iter().map(|p| p.subst(subst)).collect())
             }
@@ -228,12 +233,15 @@ impl Ty {
             Ty::Wildcard(Wildcard::Super(bound)) => {
                 Ty::Wildcard(Wildcard::Super(Arc::new(bound.erase_params_of(owner))))
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => Ty::Wildcard(Wildcard::Capture {
-                upper: Arc::new(upper.erase_params_of(owner)),
-                lower: lower
-                    .as_ref()
-                    .map(|lower| Arc::new(lower.erase_params_of(owner))),
-            }),
+            Ty::Wildcard(Wildcard::Capture { upper, lower, id }) => {
+                Ty::Wildcard(Wildcard::Capture {
+                    id: *id,
+                    upper: Arc::new(upper.erase_params_of(owner)),
+                    lower: lower
+                        .as_ref()
+                        .map(|lower| Arc::new(lower.erase_params_of(owner))),
+                })
+            }
             Ty::Intersection(parts) => {
                 Ty::Intersection(parts.iter().map(|p| p.erase_params_of(owner)).collect())
             }
@@ -252,7 +260,7 @@ impl Ty {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
                 bound.mentions_params_of(owner)
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
                 upper.mentions_params_of(owner)
                     || lower
                         .as_ref()
@@ -277,7 +285,7 @@ impl Ty {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
                 bound.mentions_params_where(pred)
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
                 upper.mentions_params_where(pred)
                     || lower
                         .as_ref()
@@ -332,7 +340,7 @@ impl Ty {
                 bound.render(db, qualified, out);
             }
             // 捕获变量不是源码里写出来的类型：按它的界显示
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => match lower {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => match lower {
                 Some(lower) => {
                     out.push_str("? super ");
                     lower.render(db, qualified, out);
@@ -586,7 +594,7 @@ impl Subst {
         let entries = plain
             .entries
             .iter()
-            .map(|(id, ty)| (*id, capture_arg(db, platform, *id, ty, &plain)))
+            .map(|(id, ty)| (*id, capture_arg(db, platform, *id, ty, &plain, 0)))
             .collect();
         Subst { entries }
     }
@@ -599,6 +607,30 @@ impl Subst {
         // 捕获变量的成员是它上界的成员：`FooBuilder<?, ?>` 上 `B name(..)` 的结果接着调用继承来的方法，
         // 返回的仍是 `FooBuilder`。别的捕获变量给出上界本身
         let upper = receiver.upper_bound(db, platform);
+        if let Ty::Intersection(parts) = &upper {
+            // `T extends GC<T> & BN<T>`：两个上界里的 `T` 都是这个捕获变量自己
+            let itself = match receiver {
+                Ty::Wildcard(Wildcard::Capture { .. }) => receiver.clone(),
+                _ => Ty::Wildcard(Wildcard::Capture {
+                    upper: Arc::new(upper.clone()),
+                    lower: None,
+                    id: 0,
+                }),
+            };
+            let own = |part: &Ty| match part {
+                Ty::Class(class, args) if directly_self_typed(db, *class, args.len()) => {
+                    let args = args.iter().enumerate().map(|(idx, arg)| match arg {
+                        Ty::Wildcard(Wildcard::Unbounded) if names_itself(db, *class, idx) => {
+                            itself.clone()
+                        }
+                        arg => arg.clone(),
+                    });
+                    Ty::Class(*class, args.collect())
+                }
+                part => part.clone(),
+            };
+            return Ty::Intersection(parts.iter().map(own).collect());
+        }
         let Ty::Class(class, args) = &upper else {
             return upper;
         };
@@ -618,6 +650,26 @@ impl Subst {
         Ty::Class(*class, new_args.into())
     }
 
+    /// The type to look for members in. Those of a type variable are the members of its captured bounds
+    /// (JLS 4.4): captured where the bound is written, not in the supertype that declares the member.
+    pub(crate) fn member_receiver(db: &dyn Db, platform: Platform, receiver: &Ty) -> Ty {
+        let Ty::TypeParam(param) = receiver else {
+            return Subst::capture_receiver(db, platform, receiver);
+        };
+        let bounds = crate::lower::type_param_bounds(db, *param);
+        if !bounds
+            .iter()
+            .any(|b| b.type_args().iter().any(Ty::is_wildcard))
+        {
+            return receiver.clone();
+        }
+        let captured = |b: &Ty| Subst::capture_receiver(db, platform, b);
+        match bounds.as_slice() {
+            [bound] => captured(bound),
+            several => Ty::Intersection(several.iter().map(captured).collect()),
+        }
+    }
+
     /// 接收者类型对应的替换（非类类型为空）。
     pub fn for_receiver(db: &dyn Db, platform: Platform, receiver: &Ty) -> Subst {
         match receiver {
@@ -625,6 +677,17 @@ impl Subst {
             _ => Subst::empty(),
         }
     }
+}
+
+/// `S extends N<.., S>` of `N`.
+fn names_itself(db: &dyn Db, class: ClassId, idx: usize) -> bool {
+    let id = TypeParamId {
+        owner: GenericOwner::Class(class),
+        idx: idx as u32,
+    };
+    crate::lower::type_param_bounds(db, id).iter().any(|bound| {
+        bound.as_class() == Some(class) && bound.type_args().get(idx) == Some(&Ty::TypeParam(id))
+    })
 }
 
 /// 类里有以本类自己为上界的类型参数（`B extends FooBuilder<C, B>`）。上界在更深处提到类型参数的不算：
@@ -654,6 +717,10 @@ fn directly_self_typed(db: &dyn Db, class: ClassId, params: usize) -> bool {
     found
 }
 
+/// How far the bound of a captured variable follows the bounds of the parameters it names (`M extends
+/// Map<K, L>`, `L extends List<E>`, ..): the type it makes grows with every step.
+pub(crate) const MAX_DEPENDENT_BOUNDS: u32 = 3;
+
 /// 一个通配符实参捕获出来的类型变量。上界取通配符上界和声明上界里最具体的那些（互不为
 /// 子类型时保留成交叉类型），下界只有 `? super L` 有。已经是捕获变量的原样返回。
 fn capture_arg(
@@ -662,6 +729,7 @@ fn capture_arg(
     id: TypeParamId,
     arg: &Ty,
     plain: &Subst,
+    depth: u32,
 ) -> Ty {
     let Ty::Wildcard(wildcard) = arg else {
         return arg.clone();
@@ -670,12 +738,64 @@ fn capture_arg(
         return arg.clone();
     }
     let mut uppers: Vec<Ty> = Vec::new();
+    let mut partly_known = Vec::new();
+    // `L extends List<E>` of `C<?, ?>` is a list of what the other argument captures, unless the bound of
+    // `E` leads back to `L`
+    let others = Subst {
+        entries: plain
+            .entries
+            .iter()
+            .map(|(other, ty)| {
+                let captured = *other != id
+                    && matches!(ty, Ty::Wildcard(Wildcard::Unbounded | Wildcard::Super(_)))
+                    && bound_names(db, id, *other)
+                    && !bound_leads_to(db, *other, id);
+                let ty = if !captured {
+                    ty.clone()
+                } else if depth == MAX_DEPENDENT_BOUNDS || loses_itself(db, platform, *other) {
+                    Ty::Unknown
+                } else {
+                    capture_arg(db, platform, *other, ty, plain, depth + 1)
+                };
+                (*other, ty)
+            })
+            .collect(),
+    };
     if let Wildcard::Extends(bound) = wildcard {
+        // 上界解析不到时，捕获变量也是未知，不是 `Object`
+        if bound.contains_unknown() {
+            return Ty::Wildcard(Wildcard::Capture {
+                upper: bound.clone(),
+                lower: None,
+                id: 0,
+            });
+        }
         push_upper_bound(db, platform, &mut uppers, (**bound).clone());
     }
     for declared in crate::lower::type_param_bounds(db, id).iter() {
-        push_upper_bound(db, platform, &mut uppers, declared.subst(plain));
+        // 上界是另一个类型参数、它的实参也是通配符时，取那个捕获变量的上界
+        let bound = match declared {
+            Ty::TypeParam(other)
+                if *other != id && plain.get(*other).is_some_and(Ty::is_wildcard) =>
+            {
+                crate::lower::type_param_bounds(db, *other)
+                    .first()
+                    .map_or(Ty::Unknown, |b| b.subst(plain))
+            }
+            // the members of the class itself are captured again when they are looked up
+            declared if declared.as_class().map(GenericOwner::Class) == Some(id.owner) => {
+                declared.subst(plain)
+            }
+            declared => declared.subst(&others),
+        };
+        if bound.contains_unknown() {
+            partly_known.push(bound);
+        } else {
+            push_upper_bound(db, platform, &mut uppers, bound);
+        }
     }
+    // `A<CAP, Unresolved>` still has the members of `A`: without it the variable would be an `Object`
+    uppers.extend(partly_known);
     let upper = match uppers.as_slice() {
         [] => Ty::object(db, platform),
         [single] => single.clone(),
@@ -688,7 +808,86 @@ fn capture_arg(
     Ty::Wildcard(Wildcard::Capture {
         upper: Arc::new(upper),
         lower,
+        id: 0,
     })
+}
+
+fn bound_names(db: &dyn Db, param: TypeParamId, other: TypeParamId) -> bool {
+    crate::lower::type_param_bounds(db, param)
+        .iter()
+        .any(|b| b.mentions_params_where(&|p| p == other))
+}
+
+/// `T extends Comparable<T>`: the bound of the captured variable is written `Comparable<?>`, which no longer
+/// says that it is comparable to itself. For `B extends Builder<B>` the class of the bound says it again.
+fn loses_itself(db: &dyn Db, platform: hir_def::Platform, param: TypeParamId) -> bool {
+    crate::lower::type_param_bounds(db, param)
+        .iter()
+        .any(|bound| {
+            let Ty::Class(class, args) = bound else {
+                return false;
+            };
+            args.iter().enumerate().any(|(idx, arg)| {
+                let own = TypeParamId {
+                    owner: GenericOwner::Class(*class),
+                    idx: idx as u32,
+                };
+                arg.mentions_params_where(&|p| p == param)
+                    && crate::lower::type_param_bounds(db, own)
+                        .iter()
+                        .all(|b| *b == Ty::object(db, platform))
+            })
+        })
+}
+
+/// Whether the declared bound of `from` names `to`, also through the bounds of the parameters it names.
+pub(crate) fn bound_leads_to(db: &dyn Db, from: TypeParamId, to: TypeParamId) -> bool {
+    let mut seen = vec![from];
+    let mut next = 0;
+    while let Some(param) = seen.get(next).copied() {
+        next += 1;
+        for bound in crate::lower::type_param_bounds(db, param).iter() {
+            let named = std::cell::RefCell::new(Vec::new());
+            bound.mentions_params_where(&|p| {
+                named.borrow_mut().push(p);
+                false
+            });
+            for p in named.into_inner() {
+                if p == to {
+                    return true;
+                }
+                if p.owner == to.owner && !seen.contains(&p) {
+                    seen.push(p);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// An intersection without the parts that another part already implies.
+pub(crate) fn narrowest(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Ty {
+    let Ty::Intersection(parts) = ty else {
+        return ty.clone();
+    };
+    if ty.contains_unknown() {
+        return ty.clone();
+    }
+    let mut uppers = Vec::new();
+    for part in parts.iter() {
+        match part {
+            Ty::Intersection(inner) => {
+                for part in inner.iter() {
+                    push_upper_bound(db, platform, &mut uppers, part.clone());
+                }
+            }
+            part => push_upper_bound(db, platform, &mut uppers, part.clone()),
+        }
+    }
+    match uppers.as_slice() {
+        [single] => single.clone(),
+        several => Ty::Intersection(several.into()),
+    }
 }
 
 /// 把一个上界候选并进列表：比已有的更具体就替换掉它，更宽或者相同就丢掉，互不为子类型时

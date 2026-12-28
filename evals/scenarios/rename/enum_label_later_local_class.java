@@ -8,7 +8,7 @@ import lombok.val;
 class Main {
     record Out(String text) {}
 
-    static CompletableFuture<Out> make() { return null; }
+    static CompletableFuture</*@missing*/Absent> make() { return null; }
 
     /** 局部类 `String`、`val` 从声明处起才遮蔽外面的同名类：`A`、`B`、`C` 都是常量变量。 */
     static int run(CompletableFuture<Boolean> ready) {
@@ -34,7 +34,8 @@ class Main {
         };
     }
 }
-//? diag none
+//? diag unresolved-type missing
+//? diag exact
 //? def label -> a
 //? def bLabel -> b
 //? def cLabel -> c

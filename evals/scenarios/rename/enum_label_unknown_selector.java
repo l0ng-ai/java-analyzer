@@ -19,7 +19,7 @@ class Main {
     static final int /*@cast*/CAST = (@Unit({1, 2}) int) 1L;
     static final int /*@monday*/MONDAY = 1;
 
-    static CompletableFuture<Out> make() { return null; }
+    static CompletableFuture</*@missing*/Absent> make() { return null; }
     static CompletableFuture<Boolean> ready() { return null; }
 
     /** `o` 的类型推不出来：标签是枚举常量，和同名的字段、变量无关。 */
@@ -80,7 +80,8 @@ class Main {
         switch (code) { case /*@openLabel*/OPEN -> {} default -> {} }
     }
 }
-//? diag none
+//? diag unresolved-type missing
+//? diag exact
 //? def label -> none
 //? def paramLabel -> none
 //? def startLabel -> start

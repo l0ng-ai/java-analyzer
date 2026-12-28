@@ -10,7 +10,7 @@ class T {
         List<Integer> a = /*@collectToList*/ls.stream().collect(Collectors.toList());
         CompletableFuture<String> b = /*@thenApply*/CompletableFuture.supplyAsync(() -> "a").thenApply(x -> x.length() + 1);
         Function<Integer, Integer> c = /*@andThen*/f.andThen(g).andThen(f);
-        Function<Integer, String> d = /*@compose*/f.andThen(g).compose(f);
+        Function<Integer, String> d = f.andThen(g)./*@compose*/compose(f);
         List<Integer> e = /*@mapToList*/ls.stream().map(x -> List.of(x)).toList();
         // #467：实参本身是调用时，通配符界也要检查
         list./*@addAll*/addAll(List.of(1));
@@ -56,7 +56,7 @@ class T {
 //? diag type-mismatch collectToList
 //? diag type-mismatch thenApply
 //? diag type-mismatch andThen
-//? diag type-mismatch compose
+//? diag argument-mismatch compose
 //? diag type-mismatch mapToList
 //? diag argument-mismatch addAll
 //? diag argument-mismatch putAll
