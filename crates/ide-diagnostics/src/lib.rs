@@ -2401,6 +2401,12 @@ fn compute_diagnostics(
             timing::timed("language_level::feature_diagnostics", || {
                 language_level::feature_diagnostics(&view, &mut groups.features)
             });
+            if syntax_ok {
+                timing::timed(
+                    "typeck::marker_annotation_contracts_without_runtime",
+                    || typeck::marker_annotation_contracts_without_runtime(&view, &mut res),
+                );
+            }
         }
         res.append(&mut groups.features);
     }

@@ -3442,19 +3442,70 @@ fn missing_implementation(
     let Some(first) = missing.first() else {
         return;
     };
+    report_missing_implementation(name, first, missing.len(), range, out);
+}
+
+fn report_missing_implementation(
+    name: &str,
+    first: &str,
+    count: usize,
+    range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
     out.push(error(
         range,
         DiagnosticCode::MissingImplementation,
         base_db::tr!(
             "`{name}` 不是抽象类，却没有实现抽象方法 `{first}`{}",
             "`{name}` is not abstract and does not implement abstract method `{first}`{}",
-            if missing.len() > 1 {
-                base_db::tr!(" 等 {} 个方法", " and {} more", missing.len())
+            if count > 1 {
+                base_db::tr!(" 等 {} 个方法", " and {} more", count)
             } else {
                 String::new()
             }
         ),
     ));
+}
+
+// The normal type-check pass is deliberately disabled without Object. This
+// one contract is provable from source declarations alone. Keep the exception
+// separate so incomplete runtimes still suppress every other semantic check.
+pub(crate) fn marker_annotation_contracts_without_runtime(
+    view: &View<'_>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let db = view.db;
+    for node in view.nodes() {
+        if node.kind() != SyntaxKind::CLASS_DECL
+            || !node
+                .children()
+                .any(|n| n.kind() == SyntaxKind::IMPLEMENTS_CLAUSE)
+        {
+            continue;
+        }
+        let Some(decl) = ast::TypeDecl::cast(node) else {
+            continue;
+        };
+        let Some(class) = view
+            .sema
+            .class_of_decl(view.file, &decl)
+            .or_else(|| view.sema.local_class_of_decl(view.file, &decl))
+        else {
+            continue;
+        };
+        if !missing_marker_annotation_contract_without_jdk(db, view.platform, class) {
+            continue;
+        }
+        if let Some(name) = decl.name() {
+            report_missing_implementation(
+                &name.text(),
+                "annotationType",
+                1,
+                name.syntax().text_range(),
+                out,
+            );
+        }
+    }
 }
 
 /// Every annotation interface inherits Annotation.annotationType(). If that
