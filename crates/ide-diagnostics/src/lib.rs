@@ -5703,6 +5703,56 @@ class Main<T> {
         assert!(mismatches.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn try_with_resources_rewrite_preserves_scope_and_effective_finality() {
+        let diags = check(
+            r#"
+class Main {
+    static class R implements AutoCloseable { public void close() {} }
+    void parenthesized() {
+        R r = new R();
+        try { (r) = new R(); } finally { r.close(); }
+    }
+    void nestedParens() {
+        R r = new R();
+        try { ((r)) = new R(); } finally { r.close(); }
+    }
+    void escapedWrite() {
+        R r = new R();
+        try { \u0072 = new R(); } finally { r.close(); }
+    }
+    void escapedLater() {
+        R r = new R();
+        try { System.out.println(r); } finally { r.close(); }
+        \u0072.close();
+    }
+    void escapedCapturedLater() {
+        R r = new R();
+        try { System.out.println(r); } finally { r.close(); }
+        Runnable x = () -> \u0072.close();
+        x.run();
+    }
+    void ordinary() {
+        R r = new R();
+        try { System.out.println(r); } finally { r.close(); }
+    }
+    void otherWrite() {
+        R other = new R();
+        R r = new R();
+        try { (\u006fther) = new R(); System.out.println(r); }
+        finally { r.close(); }
+        other.close();
+    }
+}
+"#,
+        );
+        let found = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TryWithResources)
+            .count();
+        assert_eq!(found, 2, "{diags:?}");
+    }
+
     /// JLS 14.20.3：try-with-resources 的资源必须是 `AutoCloseable`。写出来的类型、
     /// 只有 `close()` 但没实现接口的类、`var` 的初值、直接引用变量的资源表达式都要报。
     #[test]
