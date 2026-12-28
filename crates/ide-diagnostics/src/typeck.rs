@@ -8656,6 +8656,10 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let escaped = crate::view::has_unusual_escape(db, file);
     let lombok = view.file_contains("lombok");
     for node in view.nodes() {
+        if node.kind() == SyntaxKind::ANNOTATION {
+            repeated_type_annotation_checks(db, sema, file, &node, out);
+            continue;
+        }
         if node.kind() == SyntaxKind::COMPILATION_UNIT {
             compact_source_member_checks(db, sema, file, &node, out);
             continue;
@@ -10739,6 +10743,92 @@ fn inapplicable_container(
     (targets & (site.accepts | AnnotationTargets::TYPE_USE) == 0).then(|| data.name.to_string())
 }
 
+/// Type annotations on one segment/dimension form a separate annotation group
+/// (JLS 9.7.5). A different array dimension or type argument is independent.
+fn repeated_type_annotation_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    first: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(parent) = first.parent() else {
+        return;
+    };
+    let dimension_owner = matches!(
+        parent.kind(),
+        SyntaxKind::VARIABLE_DECLARATOR
+            | SyntaxKind::PARAM
+            | SyntaxKind::METHOD_DECL
+            | SyntaxKind::ARRAY_CREATION_EXPR
+    );
+    if !dimension_owner
+        && !matches!(
+            parent.kind(),
+            SyntaxKind::CLASS_TYPE
+                | SyntaxKind::PRIMITIVE_TYPE
+                | SyntaxKind::ARRAY_TYPE
+                | SyntaxKind::WILDCARD_TYPE
+        )
+    {
+        return;
+    }
+    // The declaration checker already handles annotations on void.
+    if parent.kind() == SyntaxKind::PRIMITIVE_TYPE
+        && parent
+            .children_with_tokens()
+            .any(|e| e.kind() == SyntaxKind::VOID_KW)
+    {
+        return;
+    }
+    let previous =
+        std::iter::successors(first.prev_sibling_or_token(), |e| e.prev_sibling_or_token())
+            .find(|e| !e.kind().is_trivia());
+    if previous.is_some_and(|e| e.kind() == SyntaxKind::ANNOTATION) {
+        return;
+    }
+    let mut following =
+        std::iter::successors(first.next_sibling_or_token(), |e| e.next_sibling_or_token())
+            .filter(|e| !e.kind().is_trivia())
+            .peekable();
+    if following
+        .peek()
+        .is_none_or(|e| e.kind() != SyntaxKind::ANNOTATION)
+    {
+        return;
+    }
+    let Some(first) = ast::Annotation::cast(first.clone()) else {
+        return;
+    };
+    let mut annotations = vec![first];
+    while following
+        .peek()
+        .is_some_and(|e| e.kind() == SyntaxKind::ANNOTATION)
+    {
+        if let Some(annotation) = following
+            .next()
+            .and_then(|e| e.into_node())
+            .and_then(ast::Annotation::cast)
+        {
+            annotations.push(annotation);
+        }
+    }
+    // Trailing dimensions and ellipses live directly on their declaration or
+    // array creation. A bracket, dimension node, or ellipsis must follow the
+    // run, so incomplete declarations and separate dimensions do not mix.
+    if dimension_owner
+        && following.peek().is_none_or(|e| {
+            !matches!(
+                e.kind(),
+                SyntaxKind::L_BRACK | SyntaxKind::ELLIPSIS | SyntaxKind::DIM_EXPR
+            )
+        })
+    {
+        return;
+    }
+    repeated_annotation_group(db, sema, file, annotations, out);
+}
+
 /// 同一个声明上重复使用同一个注解（JLS 9.6.3）：不是 `@Repeatable` 的注解只能出现一次；
 /// `@Repeatable` 的容器不合法时，重复使用报 `not a valid repeatable annotation`。
 fn repeated_annotation_checks(
@@ -10748,8 +10838,17 @@ fn repeated_annotation_checks(
     owner: &SyntaxNode,
     out: &mut Vec<Diagnostic>,
 ) {
-    let annotations: Vec<ast::Annotation> =
-        owner.children().filter_map(ast::Annotation::cast).collect();
+    let annotations = owner.children().filter_map(ast::Annotation::cast).collect();
+    repeated_annotation_group(db, sema, file, annotations, out);
+}
+
+fn repeated_annotation_group(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    annotations: Vec<ast::Annotation>,
+    out: &mut Vec<Diagnostic>,
+) {
     if annotations.len() < 2 {
         return;
     }
@@ -10825,7 +10924,28 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
     let Some(data) = class_header(db, class) else {
         return Repeatability::Unknown;
     };
-    if data.kind != ClassKind::Annotation || !data.has_annotation("Repeatable") {
+    if data.kind != ClassKind::Annotation {
+        return Repeatability::NotRepeatable;
+    }
+    let has_marker = data.has_annotation("Repeatable");
+    // Source annotation names can contain whitespace, comments or escapes.
+    // Do not classify a potentially genuine @Repeatable as non-repeatable
+    // based solely on the unnormalized lowering-time spelling.
+    if !has_marker
+        && (!data.is_source
+            || !data.annotations.iter().any(|a| {
+                let simple = a.rsplit(['.', '/', '$']).next().unwrap_or(a).trim();
+                simple == "Repeatable"
+                    || simple.contains('\\')
+                    || (simple.contains("Repeatable")
+                        && (simple.contains("/*") || simple.contains("//")))
+                    || (!simple.is_ascii()
+                        && simple
+                            .chars()
+                            .filter(char::is_ascii)
+                            .eq("Repeatable".chars()))
+            }))
+    {
         return Repeatability::NotRepeatable;
     }
     // class 文件里只有注解名，拿不到 @Repeatable 的实参
@@ -10833,7 +10953,19 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
         return Repeatability::Unknown;
     }
     let Some((file, annotation)) = repeatable_annotation_of(db, sema, class) else {
-        return Repeatability::NotRepeatable;
+        return if has_marker
+            || annotation_type_decl_of(db, class).is_some_and(|(file, decl)| {
+                ast::TypeDecl::AnnotationTypeDecl(decl)
+                    .modifier_list()
+                    .is_some_and(|list| {
+                        list.annotations()
+                            .all(|ann| resolve_annotation_class(db, sema, file, &ann).is_some())
+                    })
+            }) {
+            Repeatability::NotRepeatable
+        } else {
+            Repeatability::Unknown
+        };
     };
     let Some(container) = repeatable_container(db, sema, file, &annotation) else {
         return Repeatability::Unknown;
