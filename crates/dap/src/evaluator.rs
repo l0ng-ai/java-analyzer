@@ -985,14 +985,23 @@ impl Session {
                 .object_id()
                 .context(trs!("TYPE 字段是 null", "The TYPE field is null"));
         }
-        let class = self.class_by_signature(cx, signature)?.with_context(|| {
-            tr!(
-                "类型 `{}` 还没有加载",
-                "Type `{}` is not loaded yet",
-                signature_to_type_name(signature)
-            )
-        })?;
-        vm.class_object(class)
+        if let Some(class) = self.class_by_signature(cx, signature)? {
+            return vm.class_object(class);
+        }
+        // A not-yet-loaded array class has no JDWP reference type ID.
+        // Resolve its binary descriptor without initializing the component.
+        if signature.starts_with('[') && cx.allow_invoke {
+            let loader = vm.class_loader(cx.frame.location.class)?;
+            let binary = signature.replace('/', ".");
+            if let Some(invoke) = self.for_name(cx, &binary, false, loader)? {
+                return self.invoke(cx, invoke)?.object_id().context(incomplete());
+            }
+        }
+        bail!(tr!(
+            "类型 `{}` 还没有加载",
+            "Type `{}` is not loaded yet",
+            signature_to_type_name(signature)
+        ))
     }
 
     // ---------------------------------------------------------------
@@ -1929,20 +1938,34 @@ impl Session {
             trs!("悬停时不新建数组", "Arrays are not created while hovering")
         );
         let element = creation.element_type().context(incomplete())?;
-        let element = self.resolve_type(cx, &element)?;
-        let sized: Vec<ast::DimExpr> = creation.dims().collect();
-        let empty = creation
-            .syntax()
-            .children_with_tokens()
-            .filter(|it| it.kind() == SyntaxKind::L_BRACK)
-            .count();
-        let signature = format!("{}{element}", "[".repeat(sized.len() + empty));
+        let element = if matches!(element, ast::Type::PrimitiveType(_)) {
+            self.resolve_type(cx, &element)?
+        } else {
+            self.with_passive_type_lookup(cx, |this, cx| this.resolve_type(cx, &element))?
+        };
+        let mut dimension_count = 0;
+        let mut sized = Vec::new();
+        let mut empty_seen = false;
+        for dim in creation.dims() {
+            dimension_count += 1;
+            if let Some(expr) = dim.expr() {
+                anyhow::ensure!(!empty_seen, incomplete());
+                sized.push(expr);
+            } else {
+                empty_seen = true;
+            }
+        }
+        let signature = format!("{}{element}", "[".repeat(dimension_count));
         let value = match creation.initializer() {
-            Some(initializer) => self.array_from_initializer(cx, &signature, &initializer)?,
+            Some(initializer) => {
+                anyhow::ensure!(sized.is_empty(), incomplete());
+                self.array_from_initializer(cx, &signature, &initializer)?
+            }
             None => {
+                anyhow::ensure!(!sized.is_empty(), incomplete());
                 let mut lengths = Vec::new();
                 for dim in sized {
-                    let length = self.eval(cx, &operand(dim.expr())?)?;
+                    let length = self.eval(cx, &dim)?;
                     let length = match self.primitive(cx, &length)? {
                         Some(v) => match eval::convert_primitive(v, b'I') {
                             Ok(Value::Int(n))
@@ -2007,7 +2030,9 @@ impl Session {
             }
             values.push(value);
         }
-        let array = self.new_array(cx, signature, values.len() as i32)?;
+        let array = self.with_passive_type_lookup(cx, |this, cx| {
+            this.new_array(cx, signature, values.len() as i32)
+        })?;
         if let (Some(id), false) = (array.object_id(), values.is_empty()) {
             cx.vm.set_array_values(id, 0, &values)?;
         }
@@ -2020,36 +2045,153 @@ impl Session {
         signature: &str,
         lengths: &[i32],
     ) -> anyhow::Result<Value> {
-        let array = self.new_array(cx, signature, lengths[0])?;
-        if lengths.len() > 1 {
-            let id = array
-                .object_id()
-                .context(trs!("创建数组失败", "Failed to create the array"))?;
+        if lengths.len() == 1 {
+            if is_primitive_signature(&signature[1..]) {
+                return self.new_array(cx, signature, lengths[0]);
+            }
+            return self.with_passive_type_lookup(cx, |this, cx| {
+                this.new_array(cx, signature, lengths[0])
+            });
+        }
+        // Reflection is worthwhile only once several child arrays would
+        // need their own JDWP allocations. Retain the cheap zero/small path.
+        let mut parents = 1usize;
+        let mut child_arrays = 0usize;
+        for &length in &lengths[..lengths.len() - 1] {
+            parents = parents.saturating_mul(length as usize);
+            child_arrays = child_arrays.saturating_add(parents);
+            if child_arrays >= 4 {
+                break;
+            }
+        }
+        let primitive = is_primitive_signature(signature.trim_start_matches('['));
+        if primitive && child_arrays < 4 {
+            let array = self.new_array(cx, signature, lengths[0])?;
+            let id = array.object_id().context(incomplete())?;
             for i in 0..lengths[0] {
                 let inner = self.array_with_lengths(cx, &signature[1..], &lengths[1..])?;
                 cx.vm.set_array_value(id, i, &inner)?;
             }
+            return Ok(array);
         }
-        Ok(array)
+        // A zero/one-child reference array can use direct JDWP allocation
+        // once all its component types are loaded and the leaf is already
+        // initialized. Resolve the IDs before any allocation so the proof
+        // cannot be invalidated by a reflective call in between.
+        if !primitive && child_arrays < 2 && cx.fragment.is_none() {
+            self.check_deadline(cx)?;
+            let vm = cx.vm.clone();
+            if let [(_, outer, _)] = vm.classes_by_signature(signature)?.as_slice() {
+                if child_arrays == 0 {
+                    if self.array_leaf_initialized(cx, signature, &[*outer])? {
+                        return self.allocate_loaded_array(&vm, *outer, lengths[0]);
+                    }
+                } else if let [(_, inner, _)] = vm.classes_by_signature(&signature[1..])?.as_slice()
+                {
+                    if self.array_leaf_initialized(cx, signature, &[*outer, *inner])? {
+                        let array = self.allocate_loaded_array(&vm, *outer, lengths[0])?;
+                        self.check_deadline(cx)?;
+                        let child = self.allocate_loaded_array(&vm, *inner, lengths[1])?;
+                        vm.set_array_value(array.object_id().context(incomplete())?, 0, &child)?;
+                        return Ok(array);
+                    }
+                }
+            }
+        }
+
+        if child_arrays == 0 {
+            // No subarrays are allocated; a single passive reflection call
+            // is enough even when the component is cold.
+            return self.with_passive_type_lookup(cx, |this, cx| {
+                this.reflect_array(cx, &signature[1..], Value::Int(lengths[0]))
+            });
+        }
+        // The JVM can allocate all requested dimensions in one invocation.
+        // For a partially sized array, the unallocated trailing dimensions
+        // belong to the component class rather than the lengths vector.
+        let dimensions = self.new_array(cx, "[I", lengths.len() as i32)?;
+        let id = dimensions.object_id().context(incomplete())?;
+        let values: Vec<_> = lengths.iter().copied().map(Value::Int).collect();
+        cx.vm.set_array_values(id, 0, &values)?;
+        self.with_passive_type_lookup(cx, |this, cx| {
+            this.reflect_array(cx, &signature[lengths.len()..], dimensions)
+        })
+    }
+
+    fn array_leaf_initialized(
+        &self,
+        cx: &Cx,
+        signature: &str,
+        array_ids: &[u64],
+    ) -> anyhow::Result<bool> {
+        if cx.vm.array_leaves_known_initialized(array_ids) {
+            return Ok(true);
+        }
+        // Every loaded array implies its bottom component class is loaded.
+        // The callers obtained the exact array IDs before this query, and
+        // all candidate leaves (across class loaders) must be initialized.
+        let classes = cx
+            .vm
+            .classes_by_signature(signature.trim_start_matches('['))?;
+        const INITIALIZED: i32 = 4;
+        let initialized = !classes.is_empty()
+            && classes
+                .iter()
+                .all(|(_, _, status)| status & INITIALIZED != 0);
+        if initialized {
+            cx.vm.remember_initialized_array_leaves(array_ids);
+        }
+        Ok(initialized)
     }
 
     /// 新建数组：数组类型已经加载时直接创建，否则用 `java.lang.reflect.Array.newInstance`。
     fn new_array(&mut self, cx: &mut Cx, signature: &str, length: i32) -> anyhow::Result<Value> {
         self.check_deadline(cx)?;
         let vm = cx.vm.clone();
-        // JDK 11 及更早的 JDWP 创建数组时会初始化元素的类，片段里用反射创建
-        let loaded = match cx.fragment {
-            Some(_) => None,
-            None => loaded_class(&vm, signature)?,
+        // JNI NewObjectArray can initialize the bottom reference class.
+        // For a single/small allocation, use JDWP directly only if all
+        // loaded candidates are already initialized. ClassesBySignature
+        // reports this status without a second request. Large arrays take
+        // the batched reflection path above.
+        let leaf = if cx.passive_type_lookup {
+            signature.trim_start_matches('[')
+        } else {
+            ""
+        };
+        let passive_reference = cx.passive_type_lookup && !is_primitive_signature(leaf);
+        let loaded = if cx.fragment.is_none() {
+            loaded_class(&vm, signature)?
+        } else {
+            None
         };
         if let Some(class) = loaded {
-            let array = vm.new_array(class, length)?;
-            if let Some(id) = array.object_id() {
-                self.pin(&vm, id, true);
+            if !passive_reference || self.array_leaf_initialized(cx, signature, &[class])? {
+                return self.allocate_loaded_array(&vm, class, length);
             }
-            return Ok(array);
         }
-        let component = self.class_object_of(cx, &signature[1..])?;
+        self.reflect_array(cx, &signature[1..], Value::Int(length))
+    }
+
+    fn allocate_loaded_array(&mut self, vm: &Vm, class: u64, length: i32) -> anyhow::Result<Value> {
+        let array = vm.new_array(class, length)?;
+        if let Some(id) = array.object_id() {
+            self.pin(vm, id, true);
+        }
+        Ok(array)
+    }
+
+    fn reflect_array(
+        &mut self,
+        cx: &mut Cx,
+        component_signature: &str,
+        dimensions: Value,
+    ) -> anyhow::Result<Value> {
+        let vm = cx.vm.clone();
+        let component = self.class_object_of(cx, component_signature)?;
+        let descriptor = match dimensions {
+            Value::Int(_) => "(Ljava/lang/Class;I)Ljava/lang/Object;",
+            _ => "(Ljava/lang/Class;[I)Ljava/lang/Object;",
+        };
         let array_class = self
             .class_by_name(cx, "java.lang.reflect.Array")?
             .context(trs!(
@@ -2060,9 +2202,7 @@ impl Session {
         let new_instance = vm
             .methods(array_class)?
             .iter()
-            .find(|m| {
-                m.name == "newInstance" && m.signature == "(Ljava/lang/Class;I)Ljava/lang/Object;"
-            })
+            .find(|m| m.name == "newInstance" && m.signature == descriptor)
             .cloned()
             .context(trs!(
                 "找不到 Array.newInstance",
@@ -2080,7 +2220,7 @@ impl Session {
                         tag: tag::CLASS_OBJECT,
                         id: component,
                     },
-                    Value::Int(length),
+                    dimensions,
                 ],
             },
         )
