@@ -1761,6 +1761,142 @@ fn evaluate_field_through_null_does_not_initialize_the_class() {
 }
 
 #[test]
+fn direct_array_creation_does_not_initialize_component_classes() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("passive-array-components");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace = "";
+    static WarmArray[] existing = new WarmArray[1];
+    static int length() { trace += "l"; return 2; }
+    static int boom() { trace += "b"; throw new IllegalStateException(); }
+    public static void main(String[] args) {
+        System.out.println("breakpoint"); // stop
+    }
+}
+class WarmArray { static { Main.trace += "w"; } static int value = 5; }
+class Cold { static { Main.trace += "c"; } static int value = 1; }
+class Multi { static { Main.trace += "m"; } static int value = 2; }
+class Partial { static { Main.trace += "p"; } }
+class Init { static { Main.trace += "i"; } }
+class Negative { static { Main.trace += "n"; } }
+class Throwing { static { Main.trace += "t"; } }
+class Active { static { Main.trace += "a"; } int value = 3; }
+class ColdInit { static { Main.trace += "z"; } }
+class Nested { static class Element { static { Main.trace += "e"; } } }
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request("launch", json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}));
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(text,"// stop")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let cases = [
+        ("new WarmArray[0].length", true, "0", ""),
+        ("new WarmArray[1].length", true, "1", ""),
+        ("new Cold[length()].length", true, "2", "l"),
+        ("new Multi[2][3][4][0].length", true, "2", "l"),
+        ("(new Multi[2][3][4][0])[1][2][3].length", true, "0", "l"),
+        ("(new Multi[2][3][4][0])[1][2].length", true, "4", "l"),
+        ("new Partial[2][].length", true, "2", "l"),
+        ("(new Partial[2][])[0] == null", true, "true", "l"),
+        ("(new Partial[4][3][])[1][2] == null", true, "true", "l"),
+        ("new Init[] { null, null }.length", true, "2", "l"),
+        (
+            "(new Init[][] { { null }, {}, { null, null }})[2].length",
+            true,
+            "2",
+            "l",
+        ),
+        (
+            "Init[][][].class.getName()",
+            true,
+            "\"[[[Ldemo.Init;\"",
+            "l",
+        ),
+        (
+            "new Negative[-1][length()]",
+            false,
+            "NegativeArraySizeException",
+            "ll",
+        ),
+        (
+            "new Throwing[boom()]",
+            false,
+            "IllegalStateException",
+            "llb",
+        ),
+        ("new Nested.Element[0].length", true, "0", "llb"),
+        ("new Active[0].length", true, "0", "llb"),
+        ("new Active().value", true, "3", "llba"),
+        ("Cold.value", true, "1", "llbac"),
+        ("Multi.value", true, "2", "llbacm"),
+        ("new int[2][3].length", true, "2", "llbacm"),
+        ("(new int[8][3])[7].length", true, "3", "llbacm"),
+        (
+            "new ColdInit[] { new ColdInit() }.length",
+            true,
+            "1",
+            "llbacmz",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (expression, success, expected, trace) in cases {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        let actual = if response["success"] == json!(true) {
+            &response["body"]["result"]
+        } else {
+            &response["message"]
+        };
+        let observed_trace = client.evaluate(frame, "trace");
+        if response["success"] != json!(success)
+            || !actual.as_str().is_some_and(|s| {
+                if success {
+                    s == expected
+                } else {
+                    s.contains(expected)
+                }
+            })
+            || observed_trace != format!("\"{trace}\"")
+        {
+            failures.push(format!("{expression}: {response}, trace={observed_trace}; expected {expected}, trace={trace}"));
+        }
+    }
+    for expression in ["new int[][length()]", "new int[length()] {1}", "new int[]"] {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"watch"}),
+        );
+        if response["success"] != json!(false) || client.evaluate(frame, "trace") != "\"llbacmz\"" {
+            failures.push(format!(
+                "{expression}: {response}; malformed dimensions must not evaluate length()"
+            ));
+        }
+    }
+    assert_eq!(client.evaluate(frame, "WarmArray.value"), "5");
+    for _ in 0..3 {
+        assert_eq!(client.evaluate(frame, "new WarmArray[1].length"), "1");
+        assert_eq!(client.evaluate(frame, "trace"), "\"llbacmzw\"");
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn passive_reference_type_operations_do_not_initialize_classes() {
     let jdk = require_jdk!();
     let dir = temp_dir("passive-reference-types");
