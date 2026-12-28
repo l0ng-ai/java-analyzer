@@ -11,7 +11,8 @@
 //!
 //! 只报确定的：参与判断的类型都要"可靠"——来自声明（局部变量、形参、字段、方法的返回类型）、
 //! 写出来的 `new` / 强制转换，或者经过可靠的接收者代换得到；`var`、菱形、需要推断的泛型方法
-//! 调用、lambda 的形参、匿名类里不带限定符的成员访问一律不下结论。参数化类型的类型实参全是
+//! 调用、lambda 的形参、匿名类里不带限定符的成员访问一律不下结论；仅当普通 var 局部变量
+//! 的显式 new / 强制转换初值与推断的类型一致时例外。参数化类型的类型实参全是
 //! 无界通配符时不算（`List<?>`）。
 
 use base_db::{Db, SourceFile};
@@ -114,6 +115,160 @@ fn reifiable(db: &dyn Db, ty: &Ty) -> bool {
         Ty::Class(..) => is_unbounded(db, ty),
         Ty::Array(element) => reifiable(db, element),
         _ => true,
+    }
+}
+
+/// A declaration warning needs a definite non-reifiable element type (JLS 8.4.1,
+/// 8.8.1). Unlike unchecked-conversion checks, a bounded wildcard does not become
+/// reifiable merely because its class parameter has a bound. The arguments also
+/// include parameterized enclosing classes for non-static inner types.
+fn non_reifiable_varargs_element(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::TypeParam(_) => true,
+        Ty::Array(element) => non_reifiable_varargs_element(db, element),
+        Ty::Class(class, args)
+            if !args.is_empty()
+                && !ty.contains_unknown()
+                && hir::class_header(db, *class)
+                    .is_some_and(|header| args.len() >= header.type_params.len()) =>
+        {
+            args.iter().any(|arg| match arg {
+                Ty::Wildcard(Wildcard::Unbounded) => false,
+                Ty::Wildcard(Wildcard::Extends(bound)) => !bound
+                    .as_class()
+                    .is_some_and(|class| class.binary_name(db) == "java/lang/Object"),
+                _ => true,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// An unknown suppression value may be a constant expression such as
+/// `"un" + "checked"`: avoid an unchecked warning rather than guessing.
+fn may_suppress_unchecked(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(literal) => literal.token().is_none_or(|token| {
+            token.kind() != SyntaxKind::STRING_LITERAL
+                || token.text().contains('\\')
+                || matches!(token.text(), "\"unchecked\"" | "\"all\"")
+        }),
+        ast::Expr::ParenExpr(paren) => paren
+            .expr()
+            .is_none_or(|inner| may_suppress_unchecked(&inner)),
+        ast::Expr::ArrayInitializer(array) => {
+            array.exprs().any(|item| may_suppress_unchecked(&item))
+        }
+        _ => true,
+    }
+}
+
+/// Declaration annotations normally live in a modifier list; a generic method's
+/// annotations after the type parameter list are parsed on its return type.
+fn declaration_annotations(owner: &SyntaxNode) -> Vec<ast::Annotation> {
+    let mut annotations: Vec<_> = owner
+        .children()
+        .find_map(ast::ModifierList::cast)
+        .into_iter()
+        .flat_map(|list| list.annotations())
+        .collect();
+    if let Some(return_ty) =
+        ast::MethodDecl::cast(owner.clone()).and_then(|method| method.return_type())
+    {
+        annotations.extend(
+            return_ty
+                .syntax()
+                .descendants()
+                .filter_map(ast::Annotation::cast),
+        );
+    }
+    annotations
+}
+
+fn varargs_declaration_suppressed(view: &View<'_>, owner: &SyntaxNode) -> bool {
+    for node in owner.ancestors().filter(|node| {
+        ast::TypeDecl::can_cast(node.kind())
+            || matches!(
+                node.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::FIELD_DECL
+                    | SyntaxKind::LOCAL_VAR_DECL
+            )
+    }) {
+        for annotation in declaration_annotations(&node) {
+            let Some(name) = annotation.name() else {
+                continue;
+            };
+            let segments = name.segments();
+            let (binary_name, safe_varargs) = match segments.last().map(|name| name.as_str()) {
+                Some("SafeVarargs") if node == *owner => ("java/lang/SafeVarargs", true),
+                Some("SuppressWarnings") => ("java/lang/SuppressWarnings", false),
+                _ => continue,
+            };
+            let scope = view.sema.type_scope(view.file, annotation.syntax());
+            match hir::resolve_type_path(view.db, &scope, &segments) {
+                Some(hir::TypeNs::Class(class)) if class.binary_name(view.db) == binary_name => {}
+                // If the annotation cannot be resolved, it may be the standard annotation.
+                None => return true,
+                _ => continue,
+            }
+            if safe_varargs
+                || annotation.arg_list().is_none_or(|list| {
+                    list.args().any(|arg| {
+                        arg.value_expr()
+                            .is_none_or(|expr| may_suppress_unchecked(&expr))
+                    })
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Explicit method and constructor parameter lists, including abstract methods
+/// and explicit canonical record constructors. Record headers / implicit or
+/// compact constructors and lambda parameters are not handled here.
+pub(crate) fn varargs_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    // An ellipsis may also be written using Java Unicode escapes.
+    if !view.text().contains("...") && !view.text().contains("\\u") {
+        return;
+    }
+    for node in view.nodes() {
+        let params = match node.kind() {
+            SyntaxKind::METHOD_DECL => {
+                ast::MethodDecl::cast(node.clone()).and_then(|method| method.param_list())
+            }
+            SyntaxKind::CONSTRUCTOR_DECL => {
+                ast::ConstructorDecl::cast(node.clone()).and_then(|ctor| ctor.param_list())
+            }
+            _ => continue,
+        };
+        let Some(param) = params
+            .and_then(|list| list.params().last())
+            .filter(|param| param.is_varargs())
+        else {
+            continue;
+        };
+        let (Some(ty), Some(name)) = (param.ty(), param.name()) else {
+            continue;
+        };
+        let resolved = view.sema.resolve_type(view.file, &ty);
+        if !non_reifiable_varargs_element(view.db, &resolved)
+            || varargs_declaration_suppressed(view, &node)
+        {
+            continue;
+        }
+        let display = resolved.display(view.db);
+        out.push(warning(
+            name.syntax().text_range(),
+            base_db::tr!(
+                "不可具体化的变长参数类型 `{display}` 可能导致堆污染",
+                "Possible heap pollution from non-reifiable varargs type `{display}`"
+            ),
+        ));
     }
 }
 
@@ -290,7 +445,7 @@ impl Checker<'_> {
         }
     }
 
-    /// 局部变量的类型来自写出来的声明（不是 `var`、不是没写类型的 lambda 形参）。
+    /// 局部变量的类型来自写出来的声明；普通 var 局部变量的显式初值也可证明类型。
     fn local_declared_ty(&self, id: hir::LocalId) -> Option<Ty> {
         let local = self.result.local(id);
         match local.kind {
@@ -312,7 +467,26 @@ impl Checker<'_> {
             .take(4)
             .find_map(|n| n.children().find_map(ast::Type::cast))?;
         if ty.syntax().text() == "var" {
-            return None;
+            // An ordinary local with an explicit constructor or cast initializer is
+            // standalone: its type does not depend on an enclosing target. Do not
+            // trust inferred types in general, or treat a diamond, anonymous class,
+            // foreach variable or inferred call as an explicitly written type.
+            if local.kind != LocalKind::Local || local.ty.contains_unknown() {
+                return None;
+            }
+            let declarator = start.ancestors().find_map(ast::VariableDeclarator::cast)?;
+            if declarator.extra_dims() != 0
+                || declarator.syntax().parent().map(|p| p.kind())
+                    != Some(SyntaxKind::LOCAL_VAR_DECL)
+            {
+                return None;
+            }
+            let init = strip_parens(declarator.initializer()?)?;
+            if !matches!(&init, ast::Expr::NewExpr(_) | ast::Expr::CastExpr(_)) {
+                return None;
+            }
+            let explicit = self.reliable_type(&init, 0)?;
+            return (explicit == local.ty).then_some(explicit);
         }
         (!local.ty.contains_unknown()).then(|| local.ty.clone())
     }

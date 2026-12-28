@@ -12,7 +12,8 @@ use std::{
 
 use anyhow::Context;
 use base_db::{
-    DependencyTarget, ProjectGraph, SourceRootKind, WindowFiles, WindowProject, WindowScope,
+    DependencyTarget, ModuleId, ProjectGraph, SourceRootKind, WindowFiles, WindowProject,
+    WindowScope,
 };
 use classfile::{ClassContainer as _, FileStamp};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
@@ -45,6 +46,11 @@ pub enum Task {
         clients: Vec<ClientId>,
     },
     ProjectLoaded(Box<ProjectLoad>),
+    /// 后台运行的 Maven 结束了；取消了时没有结果
+    MavenFinished {
+        generation: u64,
+        outcome: Option<project_model::MavenOutcome>,
+    },
     Primed {
         files: usize,
         symbols: usize,
@@ -202,6 +208,80 @@ pub struct ProjectLoad {
     pub excluded_folders: Vec<PathBuf>,
 }
 
+/// 导入完成之后在后台运行的 Maven。释放时结束它。
+struct MavenRun {
+    generation: u64,
+    cancel: project_model::MavenCancel,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MavenRun {
+    /// 结果不要了：不等它收尾。
+    fn abandon(mut self) {
+        self.thread = None;
+    }
+}
+
+impl Drop for MavenRun {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // 进程要退出了：等它删掉临时文件
+        if let Some(thread) = self.thread.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// 类路径还在等 Maven 的模块：里面解析不到的名字可能来自还没下载的依赖。
+#[derive(Default)]
+pub struct AwaitingMaven {
+    project: Arc<ProjectGraph>,
+    modules: FxHashSet<ModuleId>,
+}
+
+impl AwaitingMaven {
+    /// `dirs` 是等 Maven 的模块的目录；依赖它们的模块也算。
+    fn new(project: &Arc<ProjectGraph>, dirs: &[PathBuf]) -> AwaitingMaven {
+        let dirs: FxHashSet<&PathBuf> = dirs.iter().collect();
+        let mut users: FxHashMap<ModuleId, Vec<ModuleId>> = FxHashMap::default();
+        let mut queue = Vec::new();
+        for (i, module) in project.modules.iter().enumerate() {
+            let id = ModuleId(i as u32);
+            if dirs.contains(&module.root) {
+                queue.push(id);
+            }
+            for dependency in &module.dependencies {
+                if let DependencyTarget::Module(on) | DependencyTarget::ModuleTests(on) =
+                    dependency.target
+                {
+                    users.entry(on).or_default().push(id);
+                }
+            }
+        }
+        let mut modules = FxHashSet::default();
+        while let Some(id) = queue.pop() {
+            if modules.insert(id) {
+                queue.extend(users.get(&id).into_iter().flatten());
+            }
+        }
+        AwaitingMaven {
+            project: project.clone(),
+            modules,
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        !self.modules.is_empty()
+            && self
+                .project
+                .source_root_of(path)
+                .is_some_and(|(module, _)| self.modules.contains(&module))
+    }
+}
+
 /// 排除的目录里最近请求过的文件的数据库，见 [`Snapshot::isolate`]。
 struct IsolatedFile {
     file: Option<(FileId, Arc<str>)>,
@@ -223,6 +303,7 @@ pub struct Snapshot {
     pub signatures: Arc<RwLock<Signatures>>,
     /// 请求的是排除的目录里的文件：`analysis` 里只有它自己和 JDK、依赖库
     pub excluded: bool,
+    awaiting_maven: Arc<AwaitingMaven>,
     isolated: Arc<Mutex<Option<IsolatedFile>>>,
 }
 
@@ -342,6 +423,19 @@ impl Snapshot {
         vfs.file_path(file_id).to_path_buf()
     }
 
+    /// 文件的诊断。所在模块的类路径还在等 Maven 时不报解析不到的名字。
+    pub fn diagnostics(
+        &self,
+        file_id: FileId,
+        config: &ide::DiagnosticsConfig,
+    ) -> anyhow::Result<Vec<ide::Diagnostic>> {
+        let mut diagnostics = self.analysis.diagnostics(file_id, config)?;
+        if self.awaiting_maven.contains(&self.vfs_path(file_id)) {
+            diagnostics.retain(|d| !d.code.as_str().starts_with("unresolved-"));
+        }
+        Ok(diagnostics)
+    }
+
     pub fn url(&self, file_id: FileId) -> Option<Url> {
         let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
         proto::path_to_url(vfs.file_path(file_id)).ok()
@@ -436,6 +530,7 @@ pub(crate) const BEAN_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
 const RELEASE_REPLACED_RETRY: Duration = Duration::from_millis(200);
 const LOAD_TOKEN: &str = "java-analyzer/load";
 const INDEX_TOKEN: &str = "java-analyzer/index";
+const MAVEN_TOKEN: &str = "java-analyzer/maven";
 
 /// 这些文件变化后需要重新导入工程。
 fn is_build_file(path: &Path) -> bool {
@@ -547,6 +642,12 @@ pub struct GlobalState {
     duplicate_spellings: FxHashSet<FileId>,
     loading: bool,
     reload_requested: bool,
+    /// 上次导入先用了静态解析的结果，Maven 还在后台运行
+    maven_run: Option<MavenRun>,
+    maven_generation: u64,
+    awaiting_maven: Arc<AwaitingMaven>,
+    /// 这次重新导入是为了用上 Maven 的结果：这些提示已经显示过
+    shown_messages: Option<Vec<String>>,
     priming: bool,
     /// 已经发过 `shutdown` 的客户端：只拒绝它自己的后续请求，不影响其他窗口
     shutting_down: FxHashSet<ClientId>,
@@ -643,6 +744,10 @@ impl GlobalState {
             duplicate_spellings: FxHashSet::default(),
             loading: false,
             reload_requested: false,
+            maven_run: None,
+            maven_generation: 0,
+            awaiting_maven: Arc::default(),
+            shown_messages: None,
             priming: false,
             shutting_down: FxHashSet::default(),
             bean_markers_changed_at: None,
@@ -706,6 +811,7 @@ impl GlobalState {
             semantic_tokens: self.semantic_tokens.clone(),
             signatures: self.signatures.clone(),
             excluded: false,
+            awaiting_maven: self.awaiting_maven.clone(),
             isolated: self.isolated.clone(),
         }
     }
@@ -1392,6 +1498,9 @@ impl GlobalState {
                 },
             );
         }
+        if self.maven_run.is_some() {
+            self.start_progress_for(client, MAVEN_TOKEN, maven_progress_title());
+        }
         Ok(serde_json::json!({
             "capabilities": capabilities,
             "serverInfo": { "name": "java-analyzer", "version": env!("CARGO_PKG_VERSION") },
@@ -1749,6 +1858,11 @@ impl GlobalState {
                 }
             };
             self.respond(response);
+            return;
+        }
+        // 运行、调试用的类路径要等 Maven 补全
+        if self.maven_run.is_some() && request.method == project_classpath::METHOD {
+            self.deferred_requests.push((client, request));
             return;
         }
         // 导入完成前类路径和工程模型不完整，答案可能是错的：先存起来
@@ -2999,6 +3113,12 @@ impl GlobalState {
 
     /// 在独立线程上导入工程（可能要跑 mvn / gradle，耗时不可控）。
     fn start_project_load(&mut self) {
+        // 工程可能变了，还在运行的 Maven 的结果不能再用
+        if let Some(run) = self.maven_run.take() {
+            run.abandon();
+            self.shown_messages = None;
+            self.end_progress(MAVEN_TOKEN, None);
+        }
         if self.loading {
             self.reload_requested = true;
             return;
@@ -3007,6 +3127,7 @@ impl GlobalState {
             // 独立 daemon 在第一个窗口接入前没有工作区；等 initialize 之后再导入。
             self.reload_requested = false;
             self.reload_config = None;
+            self.dispatch_deferred_now();
             return;
         }
         self.loading = true;
@@ -3041,10 +3162,7 @@ impl GlobalState {
             self.excluded_folders
                 .extend(excluded_folders.iter().cloned());
         }
-        let load_lang = self
-            .engine_client
-            .and_then(|client| self.client_langs.get(&client).copied())
-            .unwrap_or_else(base_db::lang);
+        let load_lang = self.import_lang();
         let tx = self.task_tx.clone();
         let previous = self.class_path.clone();
         let spawned = std::thread::Builder::new()
@@ -3106,6 +3224,105 @@ impl GlobalState {
                     "Failed to start the project import: {err}"
                 ),
             );
+        }
+    }
+
+    fn import_lang(&self) -> base_db::Lang {
+        self.engine_client
+            .and_then(|client| self.client_langs.get(&client).copied())
+            .unwrap_or_else(base_db::lang)
+    }
+
+    /// 工程已经用静态解析的结果导入，在独立线程上运行还没有运行的 Maven。
+    fn start_maven(&mut self, deferred: project_model::DeferredMaven) {
+        self.maven_generation += 1;
+        let generation = self.maven_generation;
+        let cancel = project_model::MavenCancel::default();
+        let lang = self.import_lang();
+        let tx = self.task_tx.clone();
+        let thread_cancel = cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ja-maven".to_owned())
+            .spawn(move || {
+                base_db::set_lang(lang);
+                let outcome = deferred.run(&thread_cancel);
+                let _ = tx.send(Task::MavenFinished {
+                    generation,
+                    outcome,
+                });
+            });
+        match spawned {
+            Ok(thread) => {
+                self.maven_run = Some(MavenRun {
+                    generation,
+                    cancel,
+                    thread: Some(thread),
+                });
+                self.begin_progress(MAVEN_TOKEN, maven_progress_title());
+            }
+            Err(err) => {
+                self.awaiting_maven = Arc::default();
+                self.dispatch_deferred_now();
+                self.show_message(
+                    lsp_types::MessageType::ERROR,
+                    base_db::tr!("无法运行 Maven: {err}", "Failed to run Maven: {err}"),
+                );
+            }
+        }
+    }
+
+    fn on_maven_finished(&mut self, generation: u64, outcome: Option<project_model::MavenOutcome>) {
+        // 被更新的导入取代了的结果不用
+        if self.maven_run.as_ref().map(|run| run.generation) != Some(generation) {
+            return;
+        }
+        self.maven_run = None;
+        self.end_progress(MAVEN_TOKEN, None);
+        let (changed, messages) = outcome.map_or((false, Vec::new()), |o| (o.changed, o.messages));
+        for message in &messages {
+            self.show_message(lsp_types::MessageType::WARNING, message.clone());
+        }
+        if changed {
+            // 结果已经在缓存里，重新导入一次用上它
+            self.shown_messages.get_or_insert_default().extend(messages);
+            self.start_project_load();
+        } else {
+            self.shown_messages = None;
+            self.awaiting_maven = Arc::default();
+            self.dispatch_deferred_now();
+            self.refresh_client();
+        }
+    }
+
+    fn dispatch_deferred_now(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_requests);
+        self.dispatch_deferred(deferred);
+    }
+
+    /// 处理存起来的请求；客户端已经取消、关闭或发起过 shutdown 的不再处理，
+    /// 按发起请求的客户端逐个派发（响应要回到对应的窗口）
+    fn dispatch_deferred(&mut self, deferred: Vec<(ClientId, Request)>) {
+        for (client, request) in deferred {
+            if self.shutting_down.contains(&client)
+                || !self.clients.lock().unwrap().contains_key(&client)
+            {
+                continue;
+            }
+            let previous_client = self.current_client.replace(client);
+            let previous_config = self.config.clone();
+            let previous_lang = base_db::lang();
+            if let Some(config) = self.client_configs.get(&client) {
+                self.config = config.clone();
+            }
+            if let Some(&lang) = self.client_langs.get(&client) {
+                base_db::set_lang(lang);
+            }
+            if !self.req_queue().incoming.is_completed(&request.id) {
+                self.dispatch(request);
+            }
+            self.current_client = previous_client;
+            self.config = previous_config;
+            base_db::set_lang(previous_lang);
         }
     }
 
@@ -3301,7 +3518,7 @@ impl GlobalState {
         // 重新导入会重建类路径：还在后台跑的 replaceLibraries 构建结果作废
         self.library_build_generation += 1;
         let ProjectLoad {
-            project,
+            mut project,
             class_path,
             mut archive_stamps,
             files,
@@ -3312,8 +3529,18 @@ impl GlobalState {
             excluded_folders,
         } = load;
         self.linked_dirs = linked_dirs;
+        let deferred_maven = project.deferred_maven.take();
+        if self.shown_messages.is_none() {
+            project.messages.append(&mut project.maven_messages);
+        }
+        let shown = self.shown_messages.take().unwrap_or_default();
         for message in &project.messages {
-            self.show_message(lsp_types::MessageType::WARNING, message.clone());
+            if !shown.contains(message) {
+                self.show_message(lsp_types::MessageType::WARNING, message.clone());
+            }
+        }
+        if deferred_maven.is_some() {
+            self.shown_messages = Some(std::mem::take(&mut project.messages));
         }
         tracing::info!(
             "工程导入完成: {:?}, {} 个模块, {} 个依赖, {} 个源文件, {} 个二进制类",
@@ -3332,6 +3559,13 @@ impl GlobalState {
         // 快照里的库不在 base_project 里：挂上的源码包在合并之后也要应用
         self.attach_sources_to_libraries(&mut graph);
         self.set_project(Arc::new(graph));
+        self.awaiting_maven = Arc::new(
+            deferred_maven
+                .as_ref()
+                .map_or_else(AwaitingMaven::default, |deferred| {
+                    AwaitingMaven::new(&self.project, deferred.module_dirs())
+                }),
+        );
         self.root_modules = project.root_modules;
         // 导入期间窗口的根变了、并集没变：这次导入没有替它找兄弟模块
         self.reload_requested |= self.lacks_siblings();
@@ -3480,36 +3714,18 @@ impl GlobalState {
         self.host.apply_change(change);
         self.update_scopes();
         self.end_progress(LOAD_TOKEN, None);
-        // 导入期间存起来的请求；客户端已经取消、关闭或发起过 shutdown 的不再处理，
-        // 按发起请求的客户端逐个派发（响应要回到对应的窗口）
-        // 马上还要再导入一次时（例如导入期间又有窗口接入）留到那次之后：现在的工程里还没有它的根
+        // 导入期间存起来的请求。马上还要再导入一次时（例如导入期间又有窗口接入）留到那次之后：现在的工程里还没有它的根
         let deferred = if self.reload_requested && !self.roots.is_empty() {
             Vec::new()
         } else {
-            std::mem::take(&mut self.deferred_requests)
+            let requests = std::mem::take(&mut self.deferred_requests);
+            let (waiting, ready) = requests.into_iter().partition(|(_, request)| {
+                deferred_maven.is_some() && request.method == project_classpath::METHOD
+            });
+            self.deferred_requests = waiting;
+            ready
         };
-        for (client, request) in deferred {
-            if self.shutting_down.contains(&client)
-                || !self.clients.lock().unwrap().contains_key(&client)
-            {
-                continue;
-            }
-            let previous_client = self.current_client.replace(client);
-            let previous_config = self.config.clone();
-            let previous_lang = base_db::lang();
-            if let Some(config) = self.client_configs.get(&client) {
-                self.config = config.clone();
-            }
-            if let Some(&lang) = self.client_langs.get(&client) {
-                base_db::set_lang(lang);
-            }
-            if !self.req_queue().incoming.is_completed(&request.id) {
-                self.dispatch(request);
-            }
-            self.current_client = previous_client;
-            self.config = previous_config;
-            base_db::set_lang(previous_lang);
-        }
+        self.dispatch_deferred(deferred);
         for (path, client) in std::mem::take(&mut self.pending_skeletons) {
             if self.shutting_down.contains(&client)
                 || !self.clients.lock().unwrap().contains_key(&client)
@@ -3534,6 +3750,8 @@ impl GlobalState {
         if self.reload_requested {
             self.reload_requested = false;
             self.start_project_load();
+        } else if let Some(deferred) = deferred_maven {
+            self.start_maven(deferred);
         }
         self.watch_class_path(archive_stamps);
         self.start_fallback_watcher();
@@ -3661,6 +3879,10 @@ impl GlobalState {
                 }
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
+            Task::MavenFinished {
+                generation,
+                outcome,
+            } => self.on_maven_finished(generation, outcome),
             Task::GradleReloaded {
                 client,
                 id,
@@ -3766,6 +3988,10 @@ impl GlobalState {
             }
         }
     }
+}
+
+fn maven_progress_title() -> &'static str {
+    base_db::trs!("用 Maven 解析依赖", "Resolving Maven dependencies")
 }
 
 /// `path` 所在的排除的目录。直接打开了排除的目录里面的工程时，那个工程里的文件不算。

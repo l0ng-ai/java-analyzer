@@ -5,11 +5,11 @@
 //! 各写一个，都算重复，报在后面的声明上（编译顺序里靠后的那个）。报文用点分的全名。
 //!
 //! 不算重复的：顶层类和它的成员类同名；局部类 / 匿名类和任何类同名；不同包里的同名
-//! 顶层类；不同编译上下文（不同工程模块，或同一模块的 main 和 test / generated 源码根）
+//! 顶层类；不同编译上下文（不同工程模块，或同一模块的 main 和 test 源码根（含各自生成代码））
 //! 里的同名顶层类——javac 分开编译它们；类路径 / 依赖库里的类（那是多副本，不是
 //! duplicate class）。紧凑源文件的隐式类没有名字节点，靠另一边声明处的跨文件检查覆盖。
 
-use base_db::{Db, FileKind, SourceFile, SourceRootKind};
+use base_db::{Db, FileKind, SourceFile};
 use rustc_hash::FxHashSet;
 use syntax::{
     ast::{self, AstNode},
@@ -18,8 +18,8 @@ use syntax::{
 
 use crate::{Diagnostic, DiagnosticCode, Severity};
 
-/// javac 会放在一起编译的文件：同一个工程模块、同一类源码根（main 和 test / generated
-/// 分开编译）。散落文件（不在任何已知源码根下）算一组。
+/// javac 会放在一起编译的文件：同一个工程模块、同一编译阶段（main 和 test 分开编译，
+/// 含各自生成代码）。散落文件（不在任何已知源码根下）算一组。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CompileContext {
     module: Option<u32>,
@@ -30,7 +30,7 @@ fn compile_context(kind: FileKind) -> Option<CompileContext> {
     match kind {
         FileKind::Workspace { module, root } => Some(CompileContext {
             module: module.map(|m| m.0),
-            test: root != SourceRootKind::Main,
+            test: root.is_test(),
         }),
         _ => None,
     }
@@ -42,8 +42,13 @@ pub(crate) fn duplicate_class_diagnostics(
     out: &mut Vec<Diagnostic>,
 ) {
     let cu = base_db::parse(db, file).tree();
-    // 紧凑源文件里顶层的类型声明是隐式类的成员，这里不检查
+    // Compact source types are members of the implicit class, checked by
+    // the member-type rule, not cross-file top-level duplicate lookup.
+    // Their explicit enclosing-type conflicts still use the ordinary rule.
     if hir::is_compact_source(&cu) {
+        if crate::language_level::language_level(db, file).is_none_or(|level| level >= 25) {
+            enclosing_type_conflicts(&cu, "", Some(file.name(db).as_str()), out);
+        }
         return;
     }
     let package = hir::item_tree(db, file).package.clone();
@@ -86,13 +91,18 @@ pub(crate) fn duplicate_class_diagnostics(
         report(range, &binary.replace('/', "."), out);
     }
 
-    enclosing_type_conflicts(&cu, &package, out);
+    enclosing_type_conflicts(&cu, &package, None, out);
 }
 
 /// 局部类或成员类型和它的词法外层类型同名（javac: `class Use is already defined in package
 /// unnamed package`）。只和真正的外层类型冲突：同一个编译单元里另一个顶层类、或者字段 /
 /// 局部变量同名都是合法的，局部类可以遮蔽它们。
-fn enclosing_type_conflicts(cu: &ast::CompilationUnit, package: &str, out: &mut Vec<Diagnostic>) {
+fn enclosing_type_conflicts(
+    cu: &ast::CompilationUnit,
+    package: &str,
+    implicit_owner: Option<&str>,
+    out: &mut Vec<Diagnostic>,
+) {
     for decl in cu.syntax().descendants().filter_map(ast::TypeDecl::cast) {
         let Some(name) = decl.name() else {
             continue;
@@ -117,18 +127,28 @@ fn enclosing_type_conflicts(cu: &ast::CompilationUnit, package: &str, out: &mut 
             .parent()
             .is_some_and(|parent| parent.kind() == SyntaxKind::COMPILATION_UNIT);
         let message = if top_level {
-            let package = if package.is_empty() {
-                base_db::trs!("未命名包", "unnamed package").to_owned()
+            if let Some(implicit) = implicit_owner {
+                base_db::tr!(
+                    "{} {} 已在类 {} 中定义",
+                    "{} {} is already defined in class {}",
+                    kind,
+                    name,
+                    implicit
+                )
             } else {
-                package.replace('/', ".")
-            };
-            base_db::tr!(
-                "{} {} 已在包 {} 中定义",
-                "{} {} is already defined in package {}",
-                kind,
-                name,
-                package
-            )
+                let package = if package.is_empty() {
+                    base_db::trs!("未命名包", "unnamed package").to_owned()
+                } else {
+                    package.replace('/', ".")
+                };
+                base_db::tr!(
+                    "{} {} 已在包 {} 中定义",
+                    "{} {} is already defined in package {}",
+                    kind,
+                    name,
+                    package
+                )
+            }
         } else if conflict
             .syntax()
             .ancestors()

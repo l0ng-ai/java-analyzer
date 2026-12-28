@@ -60,15 +60,16 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
     let owners: Vec<Vec<u8>> = owners.into_iter().map(String::into_bytes).collect();
     let member = target.member.as_deref().map(str::as_bytes);
 
-    // JDK 和目录（工作区模块的编译输出，源码已经在数据库里）不搜
-    let searchable: Vec<bool> = (0..class_paths.container_count() as u32)
+    // JDK、目录（工作区模块的编译输出，源码已经在数据库里）和别的窗口的 jar 不搜
+    let searchable = (0..class_paths.container_count() as u32)
         .map(|idx| {
-            !class_paths.is_jdk_container(idx)
+            Ok(!class_paths.is_jdk_container(idx)
                 && class_paths
                     .container_path_at(idx)
                     .is_some_and(|path| path.is_file())
+                && snap.analysis.has_container(idx)?)
         })
-        .collect();
+        .collect::<anyhow::Result<Vec<bool>>>()?;
 
     let found: Vec<(String, String, u32)> = (0..class_paths.platform_count() as u32)
         .into_par_iter()
@@ -81,11 +82,11 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
         })
         .filter_map(|(platform, summary)| {
             let class_path = class_paths.view(platform);
-            let local = class_path.containers_of(&summary.name).next()?;
-            let container = class_paths.global(platform, local);
-            if !searchable.get(container as usize).copied().unwrap_or(false) {
-                return None;
-            }
+            // 排在前面的那一份可能在别的窗口的 jar 里
+            let (local, container) = class_path
+                .containers_of(&summary.name)
+                .map(|local| (local, class_paths.global(platform, local)))
+                .find(|(_, container)| searchable.get(*container as usize) == Some(&true))?;
             let bytes = class_path.read_class_bytes_from(local, &summary.name)?;
             if bytes.len() > MAX_CLASS_BYTES || !mentions(&bytes, &owners, member) {
                 return None;

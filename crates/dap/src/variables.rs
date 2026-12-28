@@ -31,6 +31,7 @@ const BOXED: &[&str] = &[
 
 const COLLECTION: &str = "Ljava/util/Collection;";
 const MAP: &str = "Ljava/util/Map;";
+const MAP_ENTRY: &str = "Ljava/util/Map$Entry;";
 
 /// 包装别的集合的字段：`HashSet.map`、`TreeSet.m`、`Collections.unmodifiableList` 的 `c`、
 /// Hibernate 的 `PersistentSet.set` 等。集合自己没有 `size` 字段时从这里读大小
@@ -45,7 +46,10 @@ const RANGE_VIEWS: &[&str] = &[
 /// 只相信 JDK 和 Hibernate 声明的 `size` 和包装字段：应用自己的类可以声明同名字段，意思不一样
 fn trusted(vm: &Vm, class: u64) -> anyhow::Result<bool> {
     let signature = vm.class_signature(class)?;
-    Ok(signature.starts_with("Ljava/") || signature.starts_with("Lorg/hibernate/"))
+    Ok(
+        (signature.starts_with("Ljava/") && vm.class_loader(class).is_ok_and(|loader| loader == 0))
+            || signature.starts_with("Lorg/hibernate/"),
+    )
 }
 
 /// 不调用方法能读出的集合大小：`size` 字段，或者被包装的集合（最多 `depth` 层）的大小。
@@ -53,6 +57,11 @@ fn trusted(vm: &Vm, class: u64) -> anyhow::Result<bool> {
 fn field_size(vm: &Vm, id: u64, depth: u32) -> anyhow::Result<Option<i32>> {
     let class = vm.object_type(id)?;
     let signature = vm.class_signature(class)?;
+    // Even an inherited JDK field can describe only the backing storage
+    // when an application subclass overrides the collection contract.
+    if !trusted(vm, class)? {
+        return Ok(None);
+    }
     for view in RANGE_VIEWS {
         if is_subtype(vm, class, &signature, view)? {
             return Ok(None);
@@ -541,7 +550,7 @@ impl Session {
                 };
                 result.push(self.variable_json(&vm, "value", &object, None, None));
             }
-            VarRef::Object(id) | VarRef::Collection(id) => {
+            VarRef::Object(id) | VarRef::Collection(id) | VarRef::RawEntry(id) => {
                 let class = vm.object_type(id)?;
                 for class in vm.class_chain(class)? {
                     let fields: Vec<FieldInfo> = vm
@@ -675,17 +684,33 @@ impl Session {
 
     /// `Map` 的条目，像调试器写 `Map.Entry` 那样显示：`HashMap$Node@12 "k":42`。
     fn entry_json(&mut self, vm: &Rc<Vm>, name: &str, entry: u64) -> anyhow::Result<Json> {
-        let (key, value) = self.entry_parts(vm, entry)?;
         let class = vm.object_type(entry)?;
-        let type_name = signature_to_type_name(&vm.class_signature(class)?);
-        let shown = format!(
-            "{}@{entry} {}:{}",
-            simple_name(&type_name),
-            self.describe(vm, &key, None).value,
-            self.describe(vm, &value, None).value
-        );
+        let signature = vm.class_signature(class)?;
+        let type_name = signature_to_type_name(&signature);
         let handle = self.new_handle();
-        self.vars.insert(handle, VarRef::Entry { key, value });
+        let (shown, reference) = match self.entry_parts(vm, entry, class, &signature) {
+            Ok((key, value)) => (
+                format!(
+                    "{}@{entry} {}:{}",
+                    simple_name(&type_name),
+                    self.describe(vm, &key, None).value,
+                    self.describe(vm, &value, None).value
+                ),
+                VarRef::Entry { key, value },
+            ),
+            Err(err) => (
+                format!(
+                    "{}@{entry} {} <{err:#}>",
+                    simple_name(&type_name),
+                    trs!(
+                        "无法读取条目，显示原始字段",
+                        "Entry unavailable; showing raw fields"
+                    )
+                ),
+                VarRef::RawEntry(entry),
+            ),
+        };
+        self.vars.insert(handle, reference);
         Ok(json!({
             "name": name,
             "value": shown,
@@ -694,22 +719,56 @@ impl Session {
         }))
     }
 
-    /// 条目的键和值：先读字段（`HashMap.Node`、`TreeMap.Entry` 都有 `key` 和 `value`/`val`），
-    /// 读不到时调用 `getKey()` 和 `getValue()`。
-    fn entry_parts(&mut self, vm: &Rc<Vm>, entry: u64) -> anyhow::Result<(Value, Value)> {
-        let class = vm.object_type(entry)?;
-        let key = find_field(vm, class, "key")?;
-        let value = match find_field(vm, class, "value")? {
-            Some(field) => Some(field),
-            None => find_field(vm, class, "val")?,
+    /// Only exact bootstrap JDK entries whose getters are direct field
+    /// reads may bypass invocation. Application fields named key/value
+    /// (including inherited SimpleEntry storage) need not match getters.
+    fn entry_parts(
+        &mut self,
+        vm: &Rc<Vm>,
+        entry: u64,
+        class: u64,
+        signature: &str,
+    ) -> anyhow::Result<(Value, Value)> {
+        let layout = match signature {
+            "Ljava/util/HashMap$Node;"
+            | "Ljava/util/HashMap$TreeNode;"
+            | "Ljava/util/LinkedHashMap$Entry;" => Some(("Ljava/util/HashMap$Node;", "value")),
+            "Ljava/util/TreeMap$Entry;"
+            | "Ljava/util/Hashtable$Entry;"
+            | "Ljava/util/AbstractMap$SimpleEntry;"
+            | "Ljava/util/AbstractMap$SimpleImmutableEntry;"
+            | "Ljava/util/KeyValueHolder;" => Some((signature, "value")),
+            "Ljava/util/concurrent/ConcurrentHashMap$MapEntry;" => Some((signature, "val")),
+            _ => None,
         };
-        if let (Some((_, key)), Some((_, value))) = (&key, &value) {
-            if !key.is_static() && !value.is_static() {
-                if let [key, value] = vm.object_values(entry, &[key.id, value.id])?[..] {
-                    return Ok((key, value));
+        if let Some((owner, value_name)) =
+            layout.filter(|_| vm.class_loader(class).is_ok_and(|id| id == 0))
+        {
+            let declaring = if owner == signature {
+                Some(class)
+            } else {
+                vm.class_chain(class)?
+                    .into_iter()
+                    .find(|&candidate| vm.class_signature(candidate).is_ok_and(|sig| sig == owner))
+            };
+            if let Some(declaring) = declaring {
+                let fields = vm.fields(declaring)?;
+                let direct = |name| {
+                    fields.iter().find(|field| {
+                        field.name == name && field.signature == OBJECT && !field.is_static()
+                    })
+                };
+                if let (Some(key), Some(value)) = (direct("key"), direct(value_name)) {
+                    if let [key, value] = vm.object_values(entry, &[key.id, value.id])?[..] {
+                        return Ok((key, value));
+                    }
                 }
             }
         }
+        anyhow::ensure!(
+            is_subtype(vm, class, signature, MAP_ENTRY)?,
+            trs!("元素不是 Map.Entry", "Element is not a Map.Entry")
+        );
         let frame = self.last_frame(vm).context(trs!(
             "程序没有停下，不能调用方法",
             "The program is not stopped; cannot call methods"
@@ -813,7 +872,7 @@ impl Session {
                 vm.set_array_value(id, index, &value)?;
                 (value, element)
             }
-            VarRef::Elements { .. } | VarRef::Entry { .. } => bail!(tr!(
+            VarRef::Elements { .. } | VarRef::Entry { .. } | VarRef::RawEntry(_) => bail!(tr!(
                 "不能修改集合元素 `{name}`",
                 "Cannot modify the collection element `{name}`"
             )),

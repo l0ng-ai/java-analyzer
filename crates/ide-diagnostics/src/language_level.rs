@@ -50,7 +50,9 @@ fn level_of(db: &dyn Db, file: SourceFile) -> Option<Level> {
         } => {
             let data = project.modules.get(module.0 as usize)?;
             let level = match root {
-                SourceRootKind::Test => data.test_language_level.or(data.language_level),
+                SourceRootKind::Test | SourceRootKind::GeneratedTest => {
+                    data.test_language_level.or(data.language_level)
+                }
                 SourceRootKind::Main | SourceRootKind::Generated => data.language_level,
             };
             Some(Level {

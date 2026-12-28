@@ -1378,7 +1378,9 @@ impl<'a> Refactoring<'a> {
                 .iter()
                 .map(|class| (*class, SmolStr::new(&self.old.name), self.old.params.len()))
                 .collect();
-            for (file, method) in diamond_anonymous_overrides_by_key(db, &keys) {
+            for (file, method) in
+                diamond_anonymous_overrides_by_key(db, base_db::WindowScope::All, &keys)
+            {
                 let root = base_db::parse(db, file).syntax_node();
                 if let Some(member_decl) = covering_decl(&root, method.full_range) {
                     self.rewrite_override(file, &member_decl)?;
@@ -1402,7 +1404,7 @@ impl<'a> Refactoring<'a> {
     /// 构造器新增了必填形参时，把实参补进这些隐式调用。
     fn rewrite_implicit_super_calls(&mut self) -> Result<(), String> {
         let db = self.db;
-        for class in all_subclasses(db, self.method.class) {
+        for class in all_subclasses(db, base_db::WindowScope::All, self.method.class) {
             if class == self.method.class
                 || !hir::direct_supers(db, class).contains(&self.method.class)
             {
@@ -2725,7 +2727,7 @@ fn old_family(db: &dyn Db, method: MethodId, name: &str, old_tys: &[Ty]) -> Vec<
     let mut roots: Vec<ClassId> = vec![method.class];
     roots.extend(res.iter().map(|m| m.class));
     for root in roots {
-        for sub in all_subclasses(db, root) {
+        for sub in all_subclasses(db, base_db::WindowScope::All, root) {
             let Some(data) = class_data(db, sub) else {
                 continue;
             };

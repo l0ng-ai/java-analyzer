@@ -15,9 +15,9 @@ use std::{
 use rkyv::{rancor, Archive, Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::{index_container, ClassContainer, ClassSummary};
+use crate::{index_container, ClassContainer, ClassSummary, ContainerIndex};
 
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 
 #[derive(Archive, Serialize, Deserialize)]
 struct CachedSummary {
@@ -35,35 +35,36 @@ const MISPLACED: u16 = 0x8000;
 struct CachedIndex {
     version: u32,
     classes: Vec<CachedSummary>,
+    versioned: Vec<String>,
 }
 
 /// 容器里的类，和容器的内容标记（见 [`content_key`]）。
 ///
 /// 索引是这次刚建的时没有标记：解析 class 文件会让进程多占几十 MB，整份类路径换掉才还得回去。
 /// 没有标记的在下次重新导入时会换成从磁盘缓存读出的一份。
-pub(crate) fn load_or_index(container: &dyn ClassContainer) -> (Option<u64>, Vec<ClassSummary>) {
+pub(crate) fn load_or_index(container: &dyn ClassContainer) -> (Option<u64>, ContainerIndex) {
     // 标记在读内容之前取：之后文件再变，下次比较会不同
     let key = content_key(container);
     let cache_path = cache_path(container);
     if let Some(path) = &cache_path {
-        if let Some(summaries) = read_cache(path) {
-            return (key, summaries);
+        if let Some(index) = read_cache(path) {
+            return (key, index);
         }
     }
     let start = std::time::Instant::now();
-    let summaries = index_container(container);
+    let index = index_container(container);
     tracing::info!(
         "已索引 {}：{} 个类，耗时 {:?}",
         container.display_name(),
-        summaries.len(),
+        index.classes.len(),
         start.elapsed()
     );
     if let Some(path) = &cache_path {
-        if let Err(err) = write_cache(path, &summaries) {
+        if let Err(err) = write_cache(path, &index) {
             tracing::debug!("写索引缓存 {} 失败: {err}", path.display());
         }
     }
-    (key.filter(|_| cache_path.is_none()), summaries)
+    (key.filter(|_| cache_path.is_none()), index)
 }
 
 /// 容器和它在磁盘上的文件的标记，见 [`file_key`]。
@@ -132,7 +133,7 @@ fn cache_path(container: &dyn ClassContainer) -> Option<PathBuf> {
     Some(dir.join(format!("{key:016x}.idx")))
 }
 
-fn read_cache(path: &std::path::Path) -> Option<Vec<ClassSummary>> {
+fn read_cache(path: &std::path::Path) -> Option<ContainerIndex> {
     let bytes = fs::read(path).ok()?;
     // rkyv 要求缓冲区按 16 字节对齐，`Vec<u8>` 不保证
     let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
@@ -141,8 +142,8 @@ fn read_cache(path: &std::path::Path) -> Option<Vec<ClassSummary>> {
     if index.version.to_native() != FORMAT_VERSION {
         return None;
     }
-    Some(
-        index
+    Some(ContainerIndex {
+        classes: index
             .classes
             .iter()
             .map(|c| ClassSummary {
@@ -157,13 +158,19 @@ fn read_cache(path: &std::path::Path) -> Option<Vec<ClassSummary>> {
                 at_own_path: c.access.to_native() & MISPLACED == 0,
             })
             .collect(),
-    )
+        versioned: index
+            .versioned
+            .iter()
+            .map(|name| SmolStr::new(name.as_str()))
+            .collect(),
+    })
 }
 
-fn write_cache(path: &std::path::Path, summaries: &[ClassSummary]) -> std::io::Result<()> {
+fn write_cache(path: &std::path::Path, index: &ContainerIndex) -> std::io::Result<()> {
     let index = CachedIndex {
         version: FORMAT_VERSION,
-        classes: summaries
+        classes: index
+            .classes
             .iter()
             .map(|s| CachedSummary {
                 name: s.name.to_string(),
@@ -175,6 +182,7 @@ fn write_cache(path: &std::path::Path, summaries: &[ClassSummary]) -> std::io::R
                 interfaces: s.interfaces.iter().map(|n| n.to_string()).collect(),
             })
             .collect(),
+        versioned: index.versioned.iter().map(|n| n.to_string()).collect(),
     };
     let bytes = rkyv::to_bytes::<rancor::Error>(&index)
         .map_err(|err| std::io::Error::other(err.to_string()))?;
@@ -192,7 +200,7 @@ mod tests {
     use super::*;
 
     #[derive(Archive, Serialize)]
-    struct SummaryV1 {
+    struct SummaryV2 {
         name: String,
         access: u16,
         super_name: Option<String>,
@@ -200,17 +208,17 @@ mod tests {
     }
 
     #[derive(Archive, Serialize)]
-    struct IndexV1 {
+    struct IndexV2 {
         version: u32,
-        classes: Vec<SummaryV1>,
+        classes: Vec<SummaryV2>,
     }
 
     #[test]
     fn index_written_by_the_previous_format_is_rebuilt() {
         let path = std::env::temp_dir().join(format!("ja-index-{}.idx", std::process::id()));
-        let old = IndexV1 {
-            version: 1,
-            classes: vec![SummaryV1 {
+        let old = IndexV2 {
+            version: 2,
+            classes: vec![SummaryV2 {
                 name: "a/C".into(),
                 access: 1,
                 super_name: Some("java/lang/Object".into()),
@@ -228,8 +236,12 @@ mod tests {
                 interfaces: vec!["a/I".into()],
                 at_own_path,
             });
-        write_cache(&path, &summaries).unwrap();
-        assert_eq!(read_cache(&path).as_deref(), Some(&summaries[..]));
+        let index = ContainerIndex {
+            classes: summaries.into(),
+            versioned: vec!["a/C".into()],
+        };
+        write_cache(&path, &index).unwrap();
+        assert_eq!(read_cache(&path), Some(index));
         fs::remove_file(path).unwrap();
     }
 }

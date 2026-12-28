@@ -868,6 +868,88 @@ fn has_annotated_supers_tracked<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>) -
     })
 }
 
+/// For newly checked field writes, require actual supported annotation identities,
+/// not the existing simple-name approximation. Argument-dependent annotations
+/// (e.g. JSR-305 Nonnull(when=...)) and contradictory declarations stay unknown.
+fn explicit_known_annotation(
+    db: &dyn Db,
+    mut scope: hir::TypeScope,
+    modifiers: Option<ast::ModifierList>,
+    expected: NullAnnotation,
+) -> bool {
+    scope.annotation_name = true;
+    let Some(modifiers) = modifiers else {
+        return false;
+    };
+    let mut found = false;
+    for annotation in modifiers.annotations() {
+        let Some(name) = annotation.name() else {
+            continue;
+        };
+        let written = NullAnnotation::from_name(&name.text());
+        if written == NullAnnotation::Unknown {
+            continue;
+        }
+        if found
+            || written != expected
+            || annotation
+                .arg_list()
+                .is_some_and(|args| args.args().next().is_some())
+        {
+            return false;
+        }
+        let Some(hir::TypeNs::Class(class)) = hir::resolve_type_path(db, &scope, &name.segments())
+        else {
+            return false;
+        };
+        if !hir::class_header(db, class)
+            .is_some_and(|header| header.kind == hir::ClassKind::Annotation)
+        {
+            return false;
+        }
+        let binary = class.binary_name(db);
+        found = match expected {
+            NullAnnotation::NotNull => matches!(
+                &*binary,
+                "org/jspecify/annotations/NonNull" | "org/jetbrains/annotations/NotNull"
+            ),
+            NullAnnotation::Nullable => matches!(
+                &*binary,
+                "org/jspecify/annotations/Nullable" | "org/jetbrains/annotations/Nullable"
+            ),
+            NullAnnotation::Unknown => false,
+        };
+        if !found {
+            return false;
+        }
+    }
+    found
+}
+
+/// Cache the proof of the source field contract, rather than attach a foreign
+/// declaration's entire syntax to every caller's inference dependencies.
+#[salsa::tracked]
+fn known_nonnull_field_contract<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>, idx: u32) -> bool {
+    let class = key.id(db);
+    let prove = || -> Option<bool> {
+        if !hir::class_header(db, class)?.is_source {
+            return None;
+        }
+        let field = hir::field_data(db, FieldId { class, idx })?;
+        let file = hir::class_decl_file(db, class)?;
+        let root = base_db::parse(db, file).syntax_node();
+        let variable = hir::source_map(db, file).to_node(field.decl?, &root)?;
+        let decl = ast::FieldDecl::cast(variable.parent()?)?;
+        Some(explicit_known_annotation(
+            db,
+            hir::TypeScope::class(db, class),
+            decl.modifier_list(),
+            NullAnnotation::NotNull,
+        ))
+    };
+    prove().unwrap_or(false)
+}
+
 struct Analysis<'a> {
     ctx: &'a Ctx<'a>,
     /// 所在的体
@@ -1046,6 +1128,143 @@ impl Analysis<'_> {
             known
         };
         self.set(var, nullness);
+    }
+
+    /// Resolved field write targets only; a local with the same spelling and an
+    /// array element are not writes to the field's declared reference itself.
+    fn field_write_target(&self, expr: &SyntaxNode) -> Option<FieldId> {
+        let expr = strip_parens(expr.clone());
+        if !matches!(
+            expr.kind(),
+            SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS
+        ) {
+            return None;
+        }
+        let name = expr
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::NAME_REF)
+            .last()?;
+        match self.result.resolution(name.text_range())? {
+            Resolution::Field(field) => Some(*field),
+            _ => None,
+        }
+    }
+
+    /// The ordinary flow checker carries MaybeNull without provenance. For a
+    /// new field-write warning, only trust a direct source-backed annotated
+    /// parameter or a certainly selected, explicitly annotated source method.
+    /// Definite Null flow is still accepted independently of annotations.
+    fn known_nullable_field_rhs(&self, value: &SyntaxNode) -> bool {
+        let value = strip_parens(value.clone());
+        if !matches!(
+            self.result.type_of(value.text_range()),
+            Some(Ty::Class(..) | Ty::TypeParam(_))
+        ) {
+            return false;
+        }
+        if let Some(call) = ast::MethodCall::cast(value.clone()) {
+            let Some(info) = call
+                .arg_list()
+                .and_then(|args| self.result.call_info(args.syntax().text_range()))
+            else {
+                return false;
+            };
+            let Some(method) = info.chosen.filter(|_| info.choice_certain) else {
+                return false;
+            };
+            if !hir::class_header(self.ctx.db, method.class).is_some_and(|header| header.is_source)
+            {
+                return false;
+            }
+            let Some(data) = hir::method_data(self.ctx.db, method) else {
+                return false;
+            };
+            let Some(decl) = self
+                .ctx
+                .decl_node(method.class, data.decl)
+                .and_then(ast::MethodDecl::cast)
+            else {
+                return false;
+            };
+            return explicit_known_annotation(
+                self.ctx.db,
+                hir::TypeScope::method(self.ctx.db, method),
+                decl.modifier_list(),
+                NullAnnotation::Nullable,
+            );
+        }
+        let Some((Var::Local(id), _)) = self.var_of(&value) else {
+            return false;
+        };
+        let local = self.result.local(id);
+        if local.kind != LocalKind::Param {
+            return false;
+        }
+        let BodyId::Method(method) = self.body_id else {
+            return false;
+        };
+        let Some(params) = self.body.children().find_map(ast::ParamList::cast) else {
+            return false;
+        };
+        let Some(param) = params.params().find(|p| {
+            p.name()
+                .is_some_and(|n| n.syntax().text_range() == local.decl_range)
+        }) else {
+            return false;
+        };
+        explicit_known_annotation(
+            self.ctx.db,
+            hir::TypeScope::method(self.ctx.db, method),
+            param.modifier_list(),
+            NullAnnotation::Nullable,
+        )
+    }
+
+    /// An explicit non-null field declaration constrains its initializer and
+    /// later simple assignments. This is a write check, not a new receiver
+    /// alias/field flow fact. Keep array declarations out for now: annotations
+    /// on mixed declarator dimensions are not modeled precisely enough.
+    fn check_field_write(&mut self, field: FieldId, value: &SyntaxNode) {
+        if self.state.is_none()
+            || !self
+                .ctx
+                .field_flags(field)
+                .is_some_and(|flags| flags.null_annotation() == NullAnnotation::NotNull)
+            || !matches!(
+                hir::field_ty(self.ctx.db, field),
+                Ty::Class(..) | Ty::TypeParam(_)
+            )
+            || !matches!(
+                self.nullness_of(value),
+                Some(Nullness::Null | Nullness::MaybeNull)
+            )
+            || !known_nonnull_field_contract(
+                self.ctx.db,
+                hir::ClassKey::new(self.ctx.db, field.class),
+                field.idx,
+            )
+        {
+            return;
+        }
+        if self.nullness_of(value) == Some(Nullness::MaybeNull)
+            && !self.known_nullable_field_rhs(value)
+        {
+            return;
+        }
+        let name = self.var_name(Var::Field(field));
+        self.check_not_null(
+            value,
+            base_db::tr!(
+                "字段 `{name}` 标注了 @NotNull，却被赋予 null",
+                "Assigning `null` to field `{name}` annotated @NotNull"
+            ),
+            |value| {
+                base_db::tr!(
+                    "`{value}` 可能是 null，但字段 `{name}` 标注了 @NotNull",
+                    "`{value}` may be null but field `{name}` is annotated @NotNull"
+                )
+            },
+        );
     }
 
     /// 目标标了 `@NotNull` 的方法调用（包括继承来的和 `@NullMarked` 一类默认的）或字段引用。
@@ -1680,6 +1899,11 @@ impl Analysis<'_> {
                     None => {
                         self.node(lhs);
                         self.node(rhs);
+                        if operator(node) == Some(SyntaxKind::EQ) {
+                            if let Some(field) = self.field_write_target(lhs) {
+                                self.check_field_write(field, rhs);
+                            }
+                        }
                     }
                 }
             }
@@ -2025,6 +2249,13 @@ fn analyze(
         }
     }
     analysis.children(node);
+    if let BodyId::Field(field) = body {
+        if let Some(initializer) =
+            ast::VariableDeclarator::cast(node.clone()).and_then(|decl| decl.initializer())
+        {
+            analysis.check_field_write(field, initializer.syntax());
+        }
+    }
     analysis.out
 }
 
@@ -2238,6 +2469,140 @@ class Main {
             ["null", "maybe()", "null", "maybe()"],
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn explicit_nonnull_reference_field_writes() {
+        let diags = nullness(
+            r#"
+//- /FieldContracts.java
+import org.jspecify.annotations.*;
+class FieldContracts {
+    @NonNull String init = null;
+    @NonNull String required = "";
+    static @NonNull String global = "";
+    @NonNull String maybeInit = maybe();
+    @Nullable String optional;
+    String unspecified;
+    @NonNull String[] elements;
+    String @NonNull [] outer;
+    static @Nullable String maybe() { return null; }
+    static String unknown() { return null; }
+    FieldContracts(@Nullable String p) { required = p; }
+    void write(FieldContracts holder, @Nullable String p) {
+        required = null;
+        this.required = p;
+        holder.required = (String)null;
+        holder.required = maybe();
+        FieldContracts.global = null;
+        if (p != null) holder.required = p;
+        holder.required = unknown();
+        required = "";
+        optional = null;
+        unspecified = null;
+        elements = null;
+        outer = null; // outer array contracts left out of narrow first pass
+        elements[0] = null; // element contracts also unchanged
+        required += p;
+    }
+}
+//- /org/jspecify/annotations/NonNull.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface NonNull {}
+//- /org/jspecify/annotations/Nullable.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface Nullable {}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                "null",
+                "maybe()",
+                "p",
+                "null",
+                "p",
+                "(String)null",
+                "maybe()",
+                "null"
+            ]
+            .map(|text| (DiagnosticCode::NullabilityViolation, text.to_string())),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn field_writes_require_proven_annotation_identity_and_nullable_source() {
+        let diags = nullness(
+            r#"
+//- /Controls.java
+import javax.annotation.Nonnull;
+import javax.annotation.meta.When;
+import org.jetbrains.annotations.NotNull;
+class Controls {
+    @interface NonNull {}
+    @interface Nullable {}
+    @NonNull String fake = null;
+    @Nonnull(when=When.MAYBE) String maybe = null;
+    @Nonnull(when=When.NEVER) String never = null;
+    @Nonnull(when=When.UNKNOWN) String unknown = null;
+    @Nonnull String jsr = null;
+    @org.jspecify.annotations.NonNull String proven = "";
+    @NotNull String jetbrains = null;
+    @org.jspecify.annotations.NonNull @org.jspecify.annotations.Nullable String conflict = null;
+    @Nullable String fakeSource() { return null; }
+    void test(@Nullable String fakeParam, @org.jspecify.annotations.Nullable String realParam) {
+        fake = null;
+        maybe = null;
+        proven = fakeParam;
+        proven = fakeSource();
+        proven = realParam;
+        String alias = realParam;
+        proven = alias;
+        String definitelyNull = null;
+        proven = definitelyNull;
+        if (realParam != null) proven = realParam;
+    }
+}
+//- /org/jspecify/annotations/NonNull.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface NonNull {}
+//- /org/jspecify/annotations/Nullable.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface Nullable {}
+//- /org/jetbrains/annotations/NotNull.java
+package org.jetbrains.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.FIELD) public @interface NotNull {}
+//- /javax/annotation/Nonnull.java
+package javax.annotation;
+import java.lang.annotation.*;
+import javax.annotation.meta.When;
+@Target(ElementType.FIELD) public @interface Nonnull { When when() default When.ALWAYS; }
+//- /javax/annotation/meta/When.java
+package javax.annotation.meta;
+public enum When { ALWAYS, UNKNOWN, MAYBE, NEVER }
+"#,
+        );
+        assert_eq!(
+            diags,
+            ["null", "realParam", "definitelyNull"]
+                .map(|s| (DiagnosticCode::NullabilityViolation, s.into())),
+            "{diags:?}"
+        );
+        let diags = nullness(
+            r#"
+class Missing {
+    @NonNull String unresolved = null;
+    void test() { unresolved = null; }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     #[test]

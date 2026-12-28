@@ -202,7 +202,7 @@ fn at_member_decl(p: &Parser<'_>) -> bool {
         }
     }
     match p.nth(i) {
-        T![<] => true,
+        T![<] => i != 0 || !expressions::at_explicit_constructor_type_args(p),
         VOID_KW => p.nth(i + 1) == IDENT,
         // `yield foo(x);`、局部记录 `record P(int x) {}`
         _ if p.nth_contextual(i, YIELD_KW) || p.nth_contextual(i, RECORD_KW) => false,

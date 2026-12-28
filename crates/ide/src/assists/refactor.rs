@@ -83,6 +83,163 @@ pub(super) fn list_element_removal(ranges: &[TextRange], idx: usize) -> Option<T
 // 内联局部变量
 // ---------------------------------------------------------------------------
 
+/// A use preserves the declaration's target typing only when the complete
+/// expression (apart from parentheses) independently has an explicit target.
+fn inline_variable_target(ctx: &AssistCtx<'_>, usage: &SyntaxNode) -> Option<Ty> {
+    let expression = usage
+        .ancestors()
+        .skip(1)
+        .take_while(|node| node.kind() == SyntaxKind::PAREN_EXPR)
+        .last()
+        .unwrap_or_else(|| usage.clone());
+    let parent = expression.parent()?;
+    let declared = |ast_ty: ast::Type, dims: usize| {
+        if ast_ty.syntax().text() == "var" {
+            return None;
+        }
+        let mut ty = ctx.sema.resolve_type(ctx.file, &ast_ty);
+        for _ in 0..dims {
+            ty = Ty::array(ty);
+        }
+        Some(ty)
+    };
+    match parent.kind() {
+        SyntaxKind::RETURN_STMT => {
+            // A return inside a lambda does not use the enclosing method's
+            // return type.
+            for ancestor in parent.ancestors().skip(1) {
+                if ancestor.kind() == SyntaxKind::LAMBDA_EXPR {
+                    return None;
+                }
+                if let Some(method) = ast::MethodDecl::cast(ancestor) {
+                    return declared(method.return_type()?, method.extra_dims());
+                }
+            }
+            None
+        }
+        SyntaxKind::VARIABLE_DECLARATOR => {
+            let declarator = ast::VariableDeclarator::cast(parent)?;
+            if declarator.initializer()?.syntax() != &expression {
+                return None;
+            }
+            let local = declarator
+                .syntax()
+                .parent()
+                .and_then(ast::LocalVarDecl::cast)?;
+            declared(local.ty()?, declarator.extra_dims())
+        }
+        SyntaxKind::ASSIGN_EXPR => {
+            let assign = ast::AssignExpr::cast(parent)?;
+            if assign.op_token()?.kind() != SyntaxKind::EQ || assign.rhs()?.syntax() != &expression
+            {
+                return None;
+            }
+            let lhs = assign.lhs()?;
+            ctx.sema.type_of_expr(ctx.file, &lhs)
+        }
+        _ => None,
+    }
+}
+
+/// Boxing creates an object (possibly a new identity); unboxing may throw.
+/// For newly permitted rewrites with eager evaluation, require a single use
+/// immediately after the declaration and before any other observable evaluation.
+fn inline_variable_eager_use(
+    ctx: &AssistCtx<'_>,
+    declaration: &ast::LocalVarDecl,
+    usage: &SyntaxNode,
+) -> bool {
+    let Some(block) = declaration.syntax().parent() else {
+        return false;
+    };
+    let Some(statement) = usage
+        .ancestors()
+        .find(|node| node.parent().as_ref() == Some(&block))
+    else {
+        return false;
+    };
+    if declaration.syntax().next_sibling().as_ref() != Some(&statement) {
+        return false;
+    }
+    let simple_receiver = |receiver: ast::Expr| match receiver {
+        ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) => true,
+        ast::Expr::NameExpr(name) => matches!(
+            name.name_ref()
+                .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name)),
+            Some(Definition::Local(_) | Definition::Class(_))
+        ),
+        _ => false,
+    };
+    let mut child = usage.clone();
+    while child != statement {
+        let Some(parent) = child.parent() else {
+            return false;
+        };
+        let first = match parent.kind() {
+            SyntaxKind::PAREN_EXPR
+            | SyntaxKind::CAST_EXPR
+            | SyntaxKind::UNARY_EXPR
+            | SyntaxKind::RETURN_STMT
+            | SyntaxKind::EXPR_STMT
+            | SyntaxKind::VARIABLE_DECLARATOR
+            | SyntaxKind::INSTANCEOF_EXPR => true,
+            SyntaxKind::LOCAL_VAR_DECL => ast::LocalVarDecl::cast(parent.clone())
+                .is_some_and(|decl| decl.declarators().next().is_some_and(|d| d.syntax() == &child)),
+            SyntaxKind::BINARY_EXPR => ast::BinaryExpr::cast(parent.clone())
+                .and_then(|binary| binary.lhs())
+                .is_some_and(|lhs| lhs.syntax() == &child),
+            SyntaxKind::CONDITIONAL_EXPR => ast::ConditionalExpr::cast(parent.clone())
+                .and_then(|conditional| conditional.condition())
+                .is_some_and(|condition| condition.syntax() == &child),
+            SyntaxKind::FIELD_ACCESS => ast::FieldAccess::cast(parent.clone())
+                .and_then(|access| access.receiver())
+                .is_some_and(|receiver| receiver.syntax() == &child),
+            SyntaxKind::ARRAY_ACCESS => ast::ArrayAccess::cast(parent.clone())
+                .and_then(|access| access.array())
+                .is_some_and(|array| array.syntax() == &child),
+            SyntaxKind::ARG_LIST => ast::ArgList::cast(parent.clone())
+                .and_then(|args| args.args().next())
+                .is_some_and(|arg| arg.syntax() == &child),
+            SyntaxKind::METHOD_CALL => ast::MethodCall::cast(parent.clone())
+                .is_some_and(|call| {
+                    call.receiver().is_some_and(|receiver| receiver.syntax() == &child)
+                        || (child.kind() == SyntaxKind::ARG_LIST
+                            && call.receiver().is_none_or(simple_receiver))
+                }),
+            SyntaxKind::ASSIGN_EXPR => ast::AssignExpr::cast(parent.clone())
+                .is_some_and(|assign| {
+                    assign.op_token().is_some_and(|op| op.kind() == SyntaxKind::EQ)
+                        && assign.rhs().is_some_and(|rhs| rhs.syntax() == &child)
+                        && matches!(assign.lhs(), Some(ast::Expr::NameExpr(name))
+                            if matches!(name.name_ref().and_then(|name|
+                                ctx.sema.classify_name_ref(ctx.file, &name)), Some(Definition::Local(_))))
+                }),
+            _ => false,
+        };
+        if !first {
+            return false;
+        }
+        child = parent;
+    }
+    true
+}
+
+/// Assignment narrowing of an integral compile-time constant is also available
+/// for Byte/Short/Character boxing, but a direct reference cast would be illegal.
+fn inline_variable_narrowing(constant: Option<&hir::Constant>, to: PrimitiveType) -> bool {
+    let value = match constant {
+        Some(hir::Constant::Int(value)) => *value,
+        Some(hir::Constant::Char(value)) => i32::from(*value),
+        _ => return false,
+    };
+    match to {
+        PrimitiveType::Byte => i8::try_from(value).is_ok(),
+        PrimitiveType::Short => i16::try_from(value).is_ok(),
+        PrimitiveType::Char => u16::try_from(value).is_ok(),
+        _ => false,
+    }
+}
+
 pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
         return;
@@ -139,6 +296,49 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
 
+    // Keep the declaration's assignment conversion and target inference.
+    let Some(actual) = ctx.sema.type_of_expr(ctx.file, &init) else {
+        return;
+    };
+    if data.ty.contains_unknown() || actual.contains_unknown() {
+        return;
+    }
+    let standalone = super::intentions::initializer_is_standalone(ctx, &init)
+        // null is unsuitable for var, but a null literal needs no target
+        // inference and can be given the original reference type by a cast.
+        || init.syntax().descendants()
+            .all(|node| matches!(node.kind(), SyntaxKind::PAREN_EXPR | SyntaxKind::LITERAL))
+            && actual == Ty::Null;
+    let unchanged = actual == data.ty && standalone;
+    let implicit_conversion = actual.is_primitive() != data.ty.is_primitive();
+    let impure = !is_pure_argument(&init);
+    let reads_mutable = init
+        .syntax()
+        .descendants()
+        .any(|node| reads_mutable_state(ctx, &node));
+    let eager = implicit_conversion
+        || impure
+        || (!unchanged && (reads_mutable || inline_argument_may_throw(ctx, &init, &data.ty)));
+    let declared_ast = decl.ty();
+    let explicit = declared_ast
+        .as_ref()
+        .is_some_and(|ty| ty.syntax().text() != "var");
+    // Most inline uses need no constant evaluation at all.
+    let constant = std::cell::OnceCell::new();
+    let constant_value = || {
+        constant
+            .get_or_init(|| hir::strict_expr_constant(ctx.db, &infer, init.syntax()).ok())
+            .as_ref()
+    };
+    let could_be_nonfinal_constant = (data.ty.is_primitive()
+        || data
+            .ty
+            .as_class()
+            .is_some_and(|class| class.binary_name(ctx.db) == "java/lang/String"))
+        && !decl
+            .modifier_list()
+            .is_some_and(|mods| mods.has(SyntaxKind::FINAL_KW));
+
     let refs = references_in_file(
         ctx.db,
         ctx.file,
@@ -151,7 +351,7 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
     // 初值可能有副作用（方法调用、`new`、赋值……）时，内联后它必须仍然恰好求值一次：
     // 只有一处引用，而且这处引用不在条件分支、循环、lambda 里
-    if !is_pure_argument(&init) {
+    if eager {
         let Some(block) = decl.syntax().parent() else {
             return;
         };
@@ -168,17 +368,15 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if !usage.ancestors().any(|n| n == block) || !super::hoistable(&usage, &block) {
             return;
         }
+        if !unchanged && !inline_variable_eager_use(ctx, &decl, &usage) {
+            return;
+        }
     }
 
     // 初值读的是字段、数组元素，或者调用了方法：从声明到每处使用之间不能有可能改写这些状态的
     // 代码（调用、`new`、对局部变量以外的赋值），使用处也不能在循环、lambda 里反复求值
     let after_decl = decl.syntax().text_range().end();
-    let impure = !is_pure_argument(&init);
-    let reads_state = impure
-        || init
-            .syntax()
-            .descendants()
-            .any(|n| reads_mutable_state(ctx, &n));
+    let reads_state = eager || reads_mutable;
     if reads_state {
         let Some(block) = decl.syntax().parent() else {
             return;
@@ -290,13 +488,59 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         "",
     )];
     for reference in &refs {
-        let usage = ctx.root.covering_element(reference.range);
-        // 引用是 NAME_REF ⊂ NAME_EXPR；看 NAME_EXPR 的父节点决定是否加括号
-        let context = usage
+        let Some(usage) = ctx
+            .root
+            .covering_element(reference.range)
             .ancestors()
-            .find(|n| n.kind() == SyntaxKind::NAME_EXPR)
-            .and_then(|n| n.parent())
-            .map(|n| n.kind());
+            .find(|node| node.kind() == SyntaxKind::NAME_EXPR)
+        else {
+            return;
+        };
+        // Substituting a non-final constant initializer can turn a runtime
+        // String concatenation into an interned literal, or change a numeric
+        // conditional's constant-narrowing and thus its selected overload.
+        if could_be_nonfinal_constant {
+            let changes_constant_semantics = usage
+                .ancestors()
+                .skip(1)
+                .take_while(|node| ast::Expr::cast(node.clone()).is_some())
+                .any(|node| {
+                    if node.kind() == SyntaxKind::CONDITIONAL_EXPR {
+                        return true;
+                    }
+                    let Some(binary) = ast::BinaryExpr::cast(node.clone()) else {
+                        return false;
+                    };
+                    if binary.op_kind() != Some(SyntaxKind::PLUS)
+                        || !ctx
+                            .sema
+                            .type_of_expr(ctx.file, &ast::Expr::BinaryExpr(binary.clone()))
+                            .is_some_and(|ty| {
+                                ty.as_class()
+                                    .is_some_and(|c| c.binary_name(ctx.db) == "java/lang/String")
+                            })
+                    {
+                        return false;
+                    }
+                    let other = if binary.lhs().is_some_and(|lhs| {
+                        lhs.syntax().text_range().contains_range(reference.range)
+                    }) {
+                        binary.rhs()
+                    } else {
+                        binary.lhs()
+                    };
+                    other.is_some_and(|other| {
+                        hir::strict_expr_constant(ctx.db, &infer, other.syntax()).is_ok()
+                            || refs
+                                .iter()
+                                .any(|r| other.syntax().text_range().contains_range(r.range))
+                    })
+                });
+            if changes_constant_semantics && constant_value().is_some() {
+                return;
+            }
+        }
+        let context = usage.parent().map(|node| node.kind());
         let safe_context = matches!(
             context,
             Some(
@@ -307,10 +551,98 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                     | SyntaxKind::PAREN_EXPR
             )
         );
-        let replacement = if atomic || safe_context {
-            init_text.clone()
+        let same_target =
+            explicit && inline_variable_target(ctx, &usage).as_ref() == Some(&data.ty);
+        if !unchanged {
+            // The spelling of types in the initializer or a cast must still
+            // resolve to the same declarations at the destination.
+            let scope = ctx.sema.type_scope(ctx.file, &usage);
+            if init
+                .syntax()
+                .ancestors()
+                .find(|node| node.kind() == SyntaxKind::CLASS_BODY)
+                != usage
+                    .ancestors()
+                    .find(|node| node.kind() == SyntaxKind::CLASS_BODY)
+                || init
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::Type::cast)
+                    .any(|ty| {
+                        let original = ctx.sema.resolve_type(ctx.file, &ty);
+                        original.contains_unknown()
+                            || hir::lower_type_ref(ctx.db, &scope, &hir::lower_type(&ty))
+                                != original
+                    })
+            {
+                return;
+            }
+        }
+        let replacement = if unchanged || same_target {
+            if atomic || safe_context {
+                init_text.clone()
+            } else {
+                format!("({init_text})")
+            }
+        } else if standalone && explicit {
+            let Some(ty) = &declared_ast else { return };
+            let mut resolved = hir::lower_type_ref(
+                ctx.db,
+                &ctx.sema.type_scope(ctx.file, &usage),
+                &hir::lower_type(ty),
+            );
+            for _ in 0..declarator.extra_dims() {
+                resolved = Ty::array(resolved);
+            }
+            if resolved != data.ty
+                || matches!(resolved, Ty::TypeParam(_))
+                || ty
+                    .syntax()
+                    .descendants()
+                    .any(|node| ast::Annotation::cast(node).is_some())
+            {
+                return;
+            }
+            let type_text = format!(
+                "{}{}",
+                ty.syntax().text(),
+                "[]".repeat(declarator.extra_dims())
+            );
+            // Verify the assignment conversion, including constant narrowing.
+            // Narrowing then boxing needs two casts, not the invalid (Byte) 1.
+            let mut operand = if atomic {
+                init_text.clone()
+            } else {
+                format!("({init_text})")
+            };
+            if !hir::is_assignable(ctx.db, ctx.platform(), &actual, &data.ty) {
+                let Some(to) = data.ty.unboxed(ctx.db) else {
+                    return;
+                };
+                if !actual.as_primitive().is_some_and(|p| {
+                    matches!(
+                        p,
+                        PrimitiveType::Byte
+                            | PrimitiveType::Short
+                            | PrimitiveType::Char
+                            | PrimitiveType::Int
+                    )
+                }) || !inline_variable_narrowing(constant_value(), to)
+                {
+                    return;
+                }
+                if !data.ty.is_primitive() {
+                    operand = format!("({}) {operand}", to.name());
+                }
+            }
+            let cast = format!("({type_text}) {operand}");
+            if safe_context {
+                cast
+            } else {
+                format!("({cast})")
+            }
         } else {
-            format!("({init_text})")
+            return;
         };
         edits.push(TextEdit::replace(reference.range, replacement));
     }

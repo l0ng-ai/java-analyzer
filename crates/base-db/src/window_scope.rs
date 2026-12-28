@@ -77,6 +77,21 @@ impl WindowScope {
         files.open.contains(&file_id) || (module.is_none() && files.roots.iter().any(within))
     }
 
+    /// 文件 `file_id` 里的用法要不要列出：范围里的源码，和类路径上的库打开着的源码。
+    /// 认不出来自哪个库的库源码也列出。
+    pub fn has_usages_in(self, db: &dyn Db, file_id: FileId) -> bool {
+        if self == WindowScope::All {
+            return true;
+        }
+        match file_entry(db, file_id).map(|entry| entry.kind) {
+            Some(FileKind::Library { container }) => match container {
+                Some(container) => self.has_container(db, container),
+                None => self != WindowScope::Nothing,
+            },
+            _ => self.has_file(db, file_id),
+        }
+    }
+
     /// 平台 `platform` 是不是范围里的模块用的：别的窗口的 JDK 可以是另一个版本。没有模块时用工作区的。
     pub fn has_platform(self, db: &dyn Db, platform: u32) -> bool {
         match self {

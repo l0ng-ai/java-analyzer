@@ -180,6 +180,36 @@ class JavaAnalyzerDirs {
         File file = new File(s)
         (file.isAbsolute() ? file : new File(base, s)).toPath().normalize().toString()
     }
+    // A realized, ordinary task can declare directories with outputs.dir(path). The task
+    // itself may be a source of JavaCompile. Do not ask Gradle for getOutputs().getFiles():
+    // resolving that collection visits annotated getters and evaluates providers. Inspect
+    // only explicit directory registrations of a Gradle-owned DefaultTask in this project.
+    // A custom task, file output, lazy value or changed internal representation is unknown.
+    static List taskOutputDirs(Object generator, Object compile, File projectDir) {
+        String abstractTask = 'org.gradle.api.internal.AbstractTask'
+        String taskOutputs = 'org.gradle.api.internal.tasks.DefaultTaskOutputs'
+        String properties = 'org.gradle.api.internal.FilePropertyContainer'
+        String registration = 'org.gradle.api.internal.tasks.DefaultTaskOutputFilePropertyRegistration'
+        String baseRegistration = 'org.gradle.api.internal.tasks.AbstractTaskFilePropertyRegistration'
+        String staticValue = 'org.gradle.internal.properties.StaticValue'
+        check(isExactly(generator, 'org.gradle.api.DefaultTask'))
+        check(raw(generator, abstractTask, 'project').is(raw(compile, abstractTask, 'project')))
+        Object outputs = raw(generator, abstractTask, 'taskOutputs')
+        check(isExactly(outputs, taskOutputs))
+        Object container = raw(outputs, taskOutputs, 'registeredFileProperties')
+        check(isExactly(container, properties))
+        List<String> dirs = []
+        for (Object prop : items(raw(container, properties, 'properties'))) {
+            check(isExactly(prop, registration))
+            Object kind = raw(prop, registration, 'outputFilePropertyType')
+            check(isExactly(kind, 'org.gradle.internal.properties.OutputFilePropertyType') &&
+                ((Enum) kind).name() == 'DIRECTORY')
+            Object value = raw(prop, baseRegistration, 'value')
+            check(isExactly(value, staticValue))
+            dirs.add(path(raw(value, staticValue, 'value'), projectDir))
+        }
+        dirs
+    }
     // Another project may have made the set: its relative paths start there
     static File baseDir(Object set) {
         Object factory = raw(set, SOURCE_DIRS, 'fileCollectionFactory')
@@ -241,6 +271,12 @@ class JavaAnalyzerDirs {
             if (o.is(javaSet) || otherSet) {
                 declared = items(raw(o, SOURCE_DIRS, 'source'))
                 patterns = [raw(o, SOURCE_DIRS, 'patterns'), raw(o, SOURCE_DIRS, 'filter'), taskFilter]
+            } else if (((Task) task).getName() == 'compileJava' && isExactly(o, 'org.gradle.api.DefaultTask')) {
+                try {
+                    declared = taskOutputDirs(o, task, projectDir)
+                } catch (Throwable ignored) {
+                    continue
+                }
             } else if (isExactly(o, TREE)) {
                 ConfigurableFileTree tree = (ConfigurableFileTree) o
                 // Another project may have made the tree. getDir() evaluates a lazy path, so check it first
@@ -1542,6 +1578,26 @@ fn task_source_dirs(set: &GradleSourceSet) -> Vec<&PathBuf> {
     other.filter(|dir| dir.is_dir()).collect()
 }
 
+// The same generated directory can be added to both source sets. It then
+// belongs to the main classpath regardless of the order Gradle exports them.
+// Keep the existing source-root ordering/ownership for different directories.
+fn push_source_root(roots: &mut Vec<SourceRoot>, root: SourceRoot) {
+    if !root.kind.is_generated() {
+        roots.push(root);
+        return;
+    }
+    if let Some(existing) = roots
+        .iter_mut()
+        .find(|existing| existing.kind.is_generated() && existing.path == root.path)
+    {
+        if existing.kind.is_test() && !root.kind.is_test() {
+            existing.kind = root.kind;
+        }
+    } else {
+        roots.push(root);
+    }
+}
+
 fn convert(projects: Vec<GradleProject>) -> GradleImport {
     let mut import = GradleImport::default();
     let mut library_ids: FxHashMap<PathBuf, LibraryId> = FxHashMap::default();
@@ -1560,6 +1616,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
 
     for (idx, project) in projects.iter().enumerate() {
         let mut source_roots = Vec::new();
+        let mut task_roots = Vec::new();
         let mut output_dirs: Vec<SourceRoot> = Vec::new();
         let mut dependencies: Vec<Dependency> = Vec::new();
         let mut repackaged_jars = Vec::new();
@@ -1582,15 +1639,21 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             let root = |dir: &PathBuf| SourceRoot {
                 path: dir.clone(),
                 kind: if dir.starts_with(&project.build_dir) {
-                    SourceRootKind::Generated
+                    if is_test {
+                        SourceRootKind::GeneratedTest
+                    } else {
+                        SourceRootKind::Generated
+                    }
                 } else {
                     kind
                 },
             };
-            source_roots.extend(set.src_dirs.iter().filter(|dir| dir.is_dir()).map(root));
-            let dirs = task_source_dirs(set).into_iter();
-            let roots = dirs.map(|dir| (project_ids[idx], root(dir)));
-            import.task_roots.extend(roots);
+            for dir in set.src_dirs.iter().filter(|dir| dir.is_dir()) {
+                push_source_root(&mut source_roots, root(dir));
+            }
+            for dir in task_source_dirs(set) {
+                push_source_root(&mut task_roots, root(dir));
+            }
             let scope = if is_test { Scope::Test } else { Scope::Compile };
             for entry in &set.classpath {
                 // 本工程自己的输出目录（test 依赖 main）不算依赖
@@ -1686,17 +1749,24 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             }
         }
 
+        import
+            .task_roots
+            .extend(task_roots.into_iter().map(|root| (project_ids[idx], root)));
+
         // 注解处理器生成的源码目录
-        for generated in [
-            "generated/sources/annotationProcessor/java/main",
-            "generated/sources/annotationProcessor/java/test",
+        for (generated, kind) in [
+            (
+                "generated/sources/annotationProcessor/java/main",
+                SourceRootKind::Generated,
+            ),
+            (
+                "generated/sources/annotationProcessor/java/test",
+                SourceRootKind::GeneratedTest,
+            ),
         ] {
             let dir = project.build_dir.join(generated);
             if dir.is_dir() && !source_roots.iter().any(|r| r.path == dir) {
-                source_roots.push(SourceRoot {
-                    path: dir,
-                    kind: SourceRootKind::Generated,
-                });
+                source_roots.push(SourceRoot { path: dir, kind });
             }
         }
 
@@ -2334,6 +2404,43 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
                 "def set = rootProject.objects.sourceDirectorySet('proto', 'proto'); \
                  set.srcDir('old/src/main/java'); source set",
             ),
+            // A plain eager task can contribute its explicitly declared output
+            // directory without running the generator or evaluating a provider.
+            (
+                "task-output-file",
+                "def generator = tasks.create('generate'); \
+                 generator.outputs.dir file('../old/src/main/java'); source generator",
+            ),
+            (
+                "task-output-string",
+                "def generator = tasks.create('generate'); \
+                 generator.outputs.dir '../old/src/main/java'; source generator",
+            ),
+            (
+                "task-output-test",
+                "}; compileTestJava { def generator = tasks.create('generate'); \
+                 generator.outputs.dir '../old/src/main/java'; source generator",
+            ),
+            (
+                "task-output-lazy",
+                "def generator = tasks.create('generate'); \
+                 generator.outputs.dir provider { lazy() }; source generator",
+            ),
+            (
+                "task-output-mixed",
+                "def generator = tasks.create('generate'); \
+                 generator.outputs.dir '../old/src/main/java'; \
+                 generator.outputs.file '../old/src/main/java/demo/Shared.java'; source generator",
+            ),
+            (
+                "task-output-provider",
+                "source tasks.register('generate') { outputs.dir provider { lazy() } }",
+            ),
+            (
+                "task-output-copy",
+                "def generator = tasks.create('generate', Copy); \
+                 generator.into('../old/src/main/java'); source generator",
+            ),
             (
                 "lazy-task-set",
                 "def set = objects.sourceDirectorySet('proto', 'proto'); \
@@ -2483,6 +2590,8 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             ("string", 0),
             ("task-class-path", 0),
             ("task-filter", 1),
+            ("task-output-file", 0),
+            ("task-output-string", 0),
             ("task-set", 0),
             ("task-set-include", 0),
             ("tree", 1),
@@ -2576,6 +2685,102 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
         assert_eq!(task_roots(&[&java], &[(&proto, 0)]), []);
         assert_eq!(task_roots(&[&java, &more], &[(&java, 0), (&proto, 0)]), []);
         assert_eq!(task_roots(&[&java], &[(&java, 2), (&proto, 0)]), []);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn generated_roots_preserve_gradle_source_set_scope() {
+        let root = temp_dir("generated-scope");
+        let [main, test, main_gen, test_gen, main_task, test_task, test_ap] = [
+            "src/main/java",
+            "src/test/java",
+            "build/generated/main",
+            "build/generated/test",
+            "build/task/main",
+            "build/task/test",
+            "build/generated/sources/annotationProcessor/java/test",
+        ]
+        .map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let model = serde_json::json!([
+            {"name": "app", "dir": root, "buildDir": root.join("build"), "sourceSets": [
+                {"name": "main", "srcDirs": [main, main_gen], "compiledDirs": [
+                    {"path": main, "filters": []}, {"path": main_gen, "filters": []}, {"path": main_task, "filters": []}]},
+                {"name": "test", "srcDirs": [test, test_gen], "compiledDirs": [
+                    {"path": test, "filters": []}, {"path": test_gen, "filters": []}, {"path": test_task, "filters": []} ]}
+            ]}
+        ]);
+        let import = convert(serde_json::from_value(model).unwrap());
+        let roots = &import.modules[0].source_roots;
+        for (path, generated, is_test) in [
+            (&main, false, false),
+            (&test, false, true),
+            (&main_gen, true, false),
+            (&test_gen, true, true),
+            (&test_ap, true, true),
+        ] {
+            let kind = roots.iter().find(|r| &r.path == path).unwrap().kind;
+            assert_eq!(
+                (kind.is_generated(), kind.is_test()),
+                (generated, is_test),
+                "{path:?}"
+            );
+        }
+        for (path, is_test) in [(&main_task, false), (&test_task, true)] {
+            let kind = import
+                .task_roots
+                .iter()
+                .find(|(_, r)| &r.path == path)
+                .unwrap()
+                .1
+                .kind;
+            assert!(kind.is_generated());
+            assert_eq!(kind.is_test(), is_test, "{path:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn generated_roots_shared_by_source_sets_are_main_regardless_of_order() {
+        let root = temp_dir("shared-generated-scope");
+        let shared = root.join("build/generated/shared");
+        let task = root.join("build/generated/task-only");
+        for dir in [&shared, &task] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for names in [["main", "test"], ["test", "main"]] {
+            let source_sets = names.map(|name| {
+                serde_json::json!({
+                    "name":name, "srcDirs":[shared], "compiledDirs":[
+                        {"path":shared,"filters":[]}, {"path":task,"filters":[]}
+                    ]
+                })
+            });
+            let model = serde_json::json!([
+                {"name":"app","dir":root,"buildDir":root.join("build"),"sourceSets":source_sets}
+            ]);
+            let import = convert(serde_json::from_value(model).unwrap());
+            assert_eq!(
+                import.modules[0].source_roots,
+                [SourceRoot {
+                    path: shared.clone(),
+                    kind: SourceRootKind::Generated
+                }]
+            );
+            assert_eq!(
+                import.task_roots,
+                [(
+                    ModuleId(0),
+                    SourceRoot {
+                        path: task.clone(),
+                        kind: SourceRootKind::Generated
+                    }
+                )]
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

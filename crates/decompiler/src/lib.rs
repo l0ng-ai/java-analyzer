@@ -42,7 +42,7 @@ pub use crate::{
     names::NameTable,
 };
 use crate::{
-    ir::{LabelId, Stmt, VarId, Vars},
+    ir::{Expr, LabelId, Stmt, VarId, Vars},
     render::{Printer, Scope},
 };
 
@@ -136,7 +136,25 @@ pub(crate) fn decompile_body(cx: &mut MethodCx<'_>) -> Result<MethodAst, Fail> {
         body?
     };
     let synthetic: Vec<VarId> = params.iter().take(cx.synthetic_params).copied().collect();
+    if translated.crossed_ctor_receiver {
+        transform::fold_ctor_pattern_receivers(&mut body, cx.vars);
+        transform::fold_ctor_argument_aliases(&mut body, cx.vars);
+    }
     transform::run(&mut body, cx, &synthetic)?;
+    if translated.crossed_ctor_receiver
+        && !matches!(
+            body.first(),
+            Some(Stmt::Expr(Expr::Invoke { target: Some(target), name, .. }))
+                if **target == Expr::This && name == "<init>"
+        )
+    {
+        // Preserve the old fallback when the ordinary conditional/temp
+        // folding cannot express all pre-initialization evaluation as
+        // arguments of the first constructor invocation. Never emit a
+        // Java local assignment involving uninitialized this or reorder
+        // a constructor argument to force reconstruction.
+        return Err(Fail("不能将构造器参数还原到首条构造器调用"));
+    }
     Ok(MethodAst { body, params })
 }
 

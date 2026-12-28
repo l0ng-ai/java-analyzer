@@ -110,6 +110,8 @@ pub struct Translated {
     pub cfg: Cfg,
     /// 按描述符顺序的形参变量
     pub params: Vec<VarId>,
+    /// A constructor receiver survived a normal CFG edge before initialization.
+    pub crossed_ctor_receiver: bool,
 }
 
 /// 翻译过程中 `Expr::Var` 里放的是"出现"的编号，带这个标志位，和最终的变量编号
@@ -144,6 +146,9 @@ struct SE {
 enum EntrySlot {
     Var(u32),
     Uninit(u32, String),
+    /// The lexical constructor receiver, not an ordinary reference that
+    /// can be materialized into a Java temporary before this()/super().
+    UninitThis,
 }
 
 enum Event {
@@ -184,6 +189,8 @@ pub struct Translator<'c, 'a> {
     occs: Vec<Occ>,
     uf: UnionFind,
     this_fixed: bool,
+    before_ctor_call: bool,
+    crossed_ctor_receiver: bool,
     uninit_counter: u32,
     // 当前块的状态
     stack: Vec<SE>,
@@ -272,6 +279,7 @@ impl<'c, 'a> Translator<'c, 'a> {
         if !is_static && !this_fixed {
             return Err(Fail("this 被重新赋值"));
         }
+        let before_ctor_call = cx.method.name == "<init>";
         Ok(Translator {
             cx,
             code,
@@ -279,6 +287,8 @@ impl<'c, 'a> Translator<'c, 'a> {
             occs: Vec::new(),
             uf: UnionFind { parent: Vec::new() },
             this_fixed,
+            before_ctor_call,
+            crossed_ctor_receiver: false,
             uninit_counter: 0,
             stack: Vec::new(),
             stmts: Vec::new(),
@@ -1007,6 +1017,7 @@ impl<'c, 'a> Translator<'c, 'a> {
                     }
                 }
                 Expr::This if self.cx.method.name == "<init>" => {
+                    self.before_ctor_call = false;
                     self.emit(Stmt::Expr(Expr::Invoke {
                         kind,
                         target: Some(Box::new(Expr::This)),
@@ -1220,6 +1231,17 @@ impl<'c, 'a> Translator<'c, 'a> {
         // 按逆后序逐块模拟（异常边也算），入口栈取第一个处理过的前驱的出口栈
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
         let mut entry: Vec<Option<Vec<(EntrySlot, Kind)>>> = vec![None; n_blocks];
+        // Only constructors need this state. On a normal JVM-verified
+        // edge, uninitialized this cannot merge with initialized this.
+        // Do not attempt to preserve it through exception-handler entries.
+        let mut ctor_entry = if self.before_ctor_call {
+            vec![None; n_blocks]
+        } else {
+            Vec::new()
+        };
+        if let Some(first) = ctor_entry.first_mut() {
+            *first = Some(true);
+        }
         let mut exit_stacks: Vec<Vec<SE>> = vec![Vec::new(); n_blocks];
         let mut block_events: Vec<Vec<Event>> = (0..n_blocks).map(|_| Vec::new()).collect();
         let mut done = vec![false; n_blocks];
@@ -1227,6 +1249,9 @@ impl<'c, 'a> Translator<'c, 'a> {
         let mut worklist = vec![0usize];
         for h in handler_types.keys() {
             entry[*h] = Some(Vec::new());
+            if let Some(state) = ctor_entry.get_mut(*h) {
+                *state = Some(false);
+            }
         }
         let mut order = Vec::new();
         while let Some(b) = worklist.pop() {
@@ -1237,6 +1262,7 @@ impl<'c, 'a> Translator<'c, 'a> {
             order.push(b);
             self.cx.budget.spend(1)?;
             let shape = entry[b].clone().unwrap_or_default();
+            self.before_ctor_call = ctor_entry.get(b).copied().flatten().unwrap_or(false);
             self.stack.clear();
             if let Some(ty) = handler_types.get(&b) {
                 self.stack.push(SE {
@@ -1248,6 +1274,7 @@ impl<'c, 'a> Translator<'c, 'a> {
                     let e = match slot {
                         EntrySlot::Var(o) => Expr::Var(*o),
                         EntrySlot::Uninit(id, c) => Expr::Uninit(*id, c.clone()),
+                        EntrySlot::UninitThis => Expr::This,
                     };
                     self.stack.push(SE { e, kind: *kind });
                 }
@@ -1283,11 +1310,25 @@ impl<'c, 'a> Translator<'c, 'a> {
                 if handler_types.contains_key(&t) {
                     return Err(Fail("异常处理器也能顺序到达"));
                 }
+                if let Some(state) = ctor_entry.get_mut(t) {
+                    match state {
+                        None => *state = Some(self.before_ctor_call),
+                        Some(before) if *before != self.before_ctor_call => {
+                            return Err(Fail("构造器初始化状态在控制流汇合处不一致"))
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let before_ctor_call = self.before_ctor_call;
+                if before_ctor_call && self.stack.iter().any(|se| matches!(se.e, Expr::This)) {
+                    self.crossed_ctor_receiver = true;
+                }
                 let exit_shape: Vec<(EntrySlot, Kind)> = self
                     .stack
                     .iter()
                     .map(|se| match &se.e {
                         Expr::Uninit(id, c) => (EntrySlot::Uninit(*id, c.clone()), se.kind),
+                        Expr::This if before_ctor_call => (EntrySlot::UninitThis, se.kind),
                         _ => (EntrySlot::Var(u32::MAX), se.kind),
                     })
                     .collect();
@@ -1307,7 +1348,8 @@ impl<'c, 'a> Translator<'c, 'a> {
                             && existing.iter().zip(&exit_shape).all(|((a, ka), (b, kb))| {
                                 ka == kb
                                     && match (a, b) {
-                                        (EntrySlot::Var(_), EntrySlot::Var(_)) => true,
+                                        (EntrySlot::Var(_), EntrySlot::Var(_))
+                                        | (EntrySlot::UninitThis, EntrySlot::UninitThis) => true,
                                         (EntrySlot::Uninit(x, _), EntrySlot::Uninit(y, _)) => {
                                             x == y
                                         }
@@ -1445,37 +1487,62 @@ impl<'c, 'a> Translator<'c, 'a> {
                 continue;
             }
             let blk = &mut blocks[h];
-            let first_is_store = matches!(
-                blk.stmts.first(),
-                Some(Stmt::Expr(Expr::Assign(lhs, rhs)))
-                    if matches!(**lhs, Expr::Var(_)) && matches!(**rhs, Expr::Caught(_))
-            );
-            let var = if first_is_store {
-                let Stmt::Expr(Expr::Assign(lhs, _)) = blk.stmts.remove(0) else {
-                    unreachable!()
+            let first_store = match blk.stmts.first() {
+                Some(Stmt::Expr(Expr::Assign(lhs, rhs))) if matches!(**rhs, Expr::Caught(_)) => {
+                    match **lhs {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let mut caught_remaining = first_store.is_none();
+            let mut overwritten = false;
+            if let Some(v) = first_store {
+                // dup; astore leaves another copy of the exception on the
+                // operand stack. Do not bind that copy to a mutable local
+                // whose value could change before the copy is consumed.
+                let mut check = |e: &Expr| {
+                    caught_remaining |= matches!(e, Expr::Caught(_));
+                    overwritten |= match e {
+                        Expr::Assign(lhs, _)
+                        | Expr::CompoundAssign(_, lhs, _)
+                        | Expr::IncDec { target: lhs, .. } => **lhs == Expr::Var(v),
+                        _ => false,
+                    };
                 };
-                let Expr::Var(v) = *lhs else { unreachable!() };
+                walk_exprs(&blk.stmts[1..], &mut check);
+                if let Some(e) = blk.term.expr_mut() {
+                    walk_expr_deep(e, &mut check);
+                }
+                overwritten |= self.cx.vars.get(v).is_param;
+            }
+            let var = if let Some(v) = first_store.filter(|_| !caught_remaining || !overwritten) {
+                blk.stmts.remove(0);
                 v
             } else {
-                let v = self.cx.vars.add(VarInfo {
+                // Keep the original store as an ordinary assignment when
+                // a later write would otherwise change the saved exception.
+                self.cx.vars.add(VarInfo {
                     name: None,
                     ty: Some(class_ty(ty.as_deref().unwrap_or("java/lang/Throwable"))),
                     kind: Kind::Ref,
                     named_by_lvt: false,
                     stack_temp: false,
                     is_param: false,
-                });
+                })
+            };
+            if caught_remaining {
                 let mut rw = |e: &mut Expr| {
                     if matches!(e, Expr::Caught(_)) {
-                        *e = Expr::Var(v);
+                        *e = Expr::Var(var);
                     }
                 };
                 rewrite_exprs(&mut blk.stmts, &mut rw);
                 if let Some(e) = blk.term.expr_mut() {
                     rewrite_expr_deep(e, &mut rw);
                 }
-                v
-            };
+            }
             let info = self.cx.vars.get_mut(var);
             if info.ty.is_none() || !info.named_by_lvt {
                 info.ty = Some(class_ty(ty.as_deref().unwrap_or("java/lang/Throwable")));
@@ -1490,6 +1557,7 @@ impl<'c, 'a> Translator<'c, 'a> {
                 catch_vars,
             },
             params,
+            crossed_ctor_receiver: self.crossed_ctor_receiver,
         })
     }
 

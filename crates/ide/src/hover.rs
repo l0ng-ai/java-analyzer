@@ -1,6 +1,6 @@
 //! 悬停：签名 + 所在位置 + Javadoc。
 
-use base_db::Db;
+use base_db::{Db, WindowScope};
 use hir::{class_data, Definition, MethodId, Semantics};
 use ide_db::{
     javadoc::{javadoc_inheriting, javadoc_to_markdown, join_parts},
@@ -13,7 +13,7 @@ use syntax::{
 };
 
 use crate::{
-    navigation::{definition_at, position_file, super_methods},
+    navigation::{definition_to_show, position_file, super_methods},
     FilePosition, RangeInfo,
 };
 
@@ -424,7 +424,11 @@ fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
     res
 }
 
-pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<HoverResult>> {
+pub(crate) fn hover(
+    db: &dyn Db,
+    scope: WindowScope,
+    position: FilePosition,
+) -> Option<RangeInfo<HoverResult>> {
     let file = position_file(db, position)?;
     if let Some((placeholder, module)) =
         ide_db::spring::property_reference_at(db, file, position.offset)
@@ -453,7 +457,7 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
     if let Some(found) = crate::module_names::hover(db, file, position.offset) {
         return Some(found);
     }
-    if let Some((range, def)) = definition_at(db, file, position.offset) {
+    if let Some((range, def)) = definition_to_show(db, file, position.offset) {
         let mut info = hover_for_definition(db, &def);
         if let Some(docs) = &info.docs {
             if let Some((doc_file, token)) = def.block_doc_comment(db) {
@@ -479,7 +483,7 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
         }
         // Web 端点：服务端方法的路由，客户端方法匹配的服务端方法
         // Spring Bean：注入点收到的 Bean，Bean 定义的名字
-        let extra = crate::endpoints::hover_lines(db, &def)
+        let extra = crate::endpoints::hover_lines(db, scope, &def)
             .into_iter()
             .chain(crate::beans::hover_lines(db, &def))
             .reduce(|a, b| format!("{a}\n\n{b}"));

@@ -726,6 +726,31 @@ impl<'db> Semantics<'db> {
         }
     }
 
+    /// 全限定名里的顶层类（`p.C.class`、`new p.C()`、`p.C x`），不管这个文件的依赖里有没有，和 import 一样。
+    /// 只用来跳转和显示：重命名、查找引用不能把它当成对那个类的引用。
+    pub fn qualified_class_anywhere(
+        &self,
+        file: SourceFile,
+        name_ref: &ast::NameRef,
+    ) -> Option<Definition> {
+        let parent = name_ref.syntax().parent()?;
+        let qualifier = match parent.kind() {
+            SyntaxKind::CLASS_TYPE => ast::ClassType::cast(parent)?.qualifier()?.name_ref()?,
+            SyntaxKind::FIELD_ACCESS => match ast::FieldAccess::cast(parent)?.receiver()? {
+                ast::Expr::NameExpr(name) => name.name_ref()?,
+                ast::Expr::FieldAccess(access) => access.name_ref()?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let Definition::Package(package) = self.classify_name_ref(file, &qualifier)? else {
+            return None;
+        };
+        let platform = hir_def::Platform::of_file(self.db, file);
+        let binary_name = format!("{package}/{}", name_ref.text());
+        hir_def::lookup_class(self.db, platform, &binary_name).map(Definition::Class)
+    }
+
     /// 注解元素值里的名字（`@Produces(MediaType.TEXT_PLAIN)`、`@Foo(BAR)`）：
     /// 不在任何体的推断里，按常量表达式的名字静态解析。
     fn annotation_value_name(

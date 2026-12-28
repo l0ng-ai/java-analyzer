@@ -422,6 +422,249 @@ fn finally_and_sync(block: &mut Vec<Stmt>) {
 // ---------------------------------------------------------------------------
 // 三元表达式、数组初始化、临时变量内联
 
+/// Recognize a JVM instanceof result tested for zero/nonzero, or its
+/// already-normalized boolean condition. Return the matching arm.
+fn ctor_instance_test(cond: &Expr) -> Option<(VarId, &JType, bool)> {
+    match cond {
+        Expr::InstanceOf(value, ty) => match &**value {
+            Expr::Var(var) => Some((*var, ty, true)),
+            _ => None,
+        },
+        Expr::Unary(UnOp::Not, inner) => {
+            let (var, ty, positive) = ctor_instance_test(inner)?;
+            Some((var, ty, !positive))
+        }
+        Expr::Binary(op @ (BinOp::Eq | BinOp::Ne), left, right) => {
+            let test = if right.is_int_lit(0) {
+                &**left
+            } else if left.is_int_lit(0) {
+                &**right
+            } else {
+                return None;
+            };
+            let Expr::InstanceOf(value, ty) = test else {
+                return None;
+            };
+            let Expr::Var(var) = &**value else {
+                return None;
+            };
+            Some((*var, ty, *op == BinOp::Ne))
+        }
+        _ => None,
+    }
+}
+
+/// A javac pattern variable in a constructor argument can be rendered as
+/// a cast under the same instanceof guard when all of the following hold:
+/// - the tested reference is a frame parameter (not an expression to repeat);
+/// - the matching arm binds a fresh local with the exact guarded cast;
+/// - that local's only use is the receiver of a zero-arg virtual/interface
+///   call on exactly the tested class, before which only stack aliases run.
+///
+/// Keep this restricted to the recovered constructor prefix. It is not a
+/// general pattern-variable or local-substitution pass.
+pub(crate) fn fold_ctor_pattern_receivers(block: &mut [Stmt], vars: &Vars) {
+    let Some(call) = block.iter().position(|stmt| {
+        matches!(
+            stmt,
+            Stmt::Expr(Expr::Invoke { target: Some(target), name, .. })
+                if **target == Expr::This && name == "<init>"
+        )
+    }) else {
+        return;
+    };
+    let counts = counts_of(block);
+    for stmt in &mut block[..call] {
+        let Stmt::If { cond, then, els } = stmt else {
+            continue;
+        };
+        let Some((source, ty, positive_then)) = ctor_instance_test(cond) else {
+            continue;
+        };
+        if !vars.get(source).is_param || vars.get(source).kind != crate::bytecode::Kind::Ref {
+            continue;
+        }
+        let JType::Class {
+            name: tested_class, ..
+        } = ty
+        else {
+            continue;
+        };
+        let (positive, negative) = if positive_then {
+            (then, els)
+        } else {
+            (els, then)
+        };
+        if negative.is_empty() || positive.len() != negative.len() + 1 {
+            continue;
+        }
+        let last = positive.len() - 1;
+        let Some((binding_index, bound)) =
+            positive[..last].iter().enumerate().find_map(|(i, stmt)| {
+                let Stmt::Expr(Expr::Assign(lhs, rhs)) = stmt else {
+                    return None;
+                };
+                let Expr::Var(bound) = &**lhs else {
+                    return None;
+                };
+                let Expr::Cast(cast_ty, value) = &**rhs else {
+                    return None;
+                };
+                (cast_ty == ty && **value == Expr::Var(source)).then_some((i, *bound))
+            })
+        else {
+            continue;
+        };
+        let binding = vars.get(bound);
+        let uses = counts.get(&bound).copied().unwrap_or_default();
+        if bound == source
+            || binding.is_param
+            || binding.stack_temp
+            || binding.kind != crate::bytecode::Kind::Ref
+            || uses.defs != 1
+            || uses.uses != 1
+            || uses.deferred != 0
+        {
+            continue;
+        }
+        // All other prefix statements must be identical nonthrowing stack
+        // copies; they cannot change the source parameter or bound local.
+        let copies_match = positive[..last]
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != binding_index)
+            .map(|(_, stmt)| stmt)
+            .zip(&negative[..negative.len() - 1])
+            .all(|(left, right)| {
+                let Stmt::Expr(Expr::Assign(lhs, rhs)) = left else {
+                    return false;
+                };
+                let (Expr::Var(to), Expr::Var(from)) = (&**lhs, &**rhs) else {
+                    return false;
+                };
+                left == right && vars.get(*to).stack_temp && vars.get(*from).stack_temp
+            });
+        if !copies_match {
+            continue;
+        }
+        let mut replacement = positive[last].clone();
+        let (Stmt::Expr(Expr::Assign(lhs, rhs)), Some(Stmt::Expr(Expr::Assign(other_lhs, _)))) =
+            (&mut replacement, negative.last())
+        else {
+            continue;
+        };
+        let Expr::Var(result) = &**lhs else {
+            continue;
+        };
+        if !vars.get(*result).stack_temp || **lhs != **other_lhs {
+            continue;
+        }
+        let Expr::Invoke {
+            kind,
+            target: Some(target),
+            owner,
+            name,
+            desc,
+            args,
+        } = &mut **rhs
+        else {
+            continue;
+        };
+        if !matches!(
+            kind,
+            crate::bytecode::InvokeKind::Virtual | crate::bytecode::InvokeKind::Interface
+        ) || owner.as_str() != tested_class.as_str()
+            || name == "<init>"
+            || !args.is_empty()
+            || !desc.starts_with("()")
+            || desc == "()V"
+            || **target != Expr::Var(bound)
+        {
+            continue;
+        }
+        // This cast is guaranteed by the condition and is evaluated on the
+        // matching arm, at the receiver position. No scrutinee expression or
+        // user-visible operation is duplicated or moved across the test.
+        **target = Expr::Cast(ty.clone(), Box::new(Expr::Var(source)));
+        positive.remove(binding_index);
+        *positive.last_mut().unwrap() = replacement;
+    }
+}
+
+/// Before a recovered constructor call, stack values from earlier
+/// arguments can be forwarded by identical temporary-local copies in
+/// both conditional arms. Such copies are nonthrowing and invisible to
+/// Java code. Hoist only identical stack-temp aliases when the condition
+/// cannot observe their destination or change their source, then combine
+/// the final equal-target assignments into a conditional expression.
+/// Never move a field read, invocation, or user-variable assignment.
+pub(crate) fn fold_ctor_argument_aliases(block: &mut Vec<Stmt>, vars: &Vars) {
+    let Some(call) = block.iter().position(|stmt| {
+        matches!(
+            stmt,
+            Stmt::Expr(Expr::Invoke { target: Some(target), name, .. })
+                if **target == Expr::This && name == "<init>"
+        )
+    }) else {
+        return;
+    };
+    // Work backwards so replacing an if with its prefix copies and one
+    // expression does not invalidate indices of earlier conditions.
+    for i in (0..call).rev() {
+        let Stmt::If { cond, then, els } = &block[i] else {
+            continue;
+        };
+        if then.len() != els.len() || then.len() < 2 {
+            continue;
+        }
+        let prefix_len = then.len() - 1;
+        let (Stmt::Expr(Expr::Assign(l1, a)), Stmt::Expr(Expr::Assign(l2, b))) =
+            (&then[prefix_len], &els[prefix_len])
+        else {
+            continue;
+        };
+        let (Expr::Var(v1), Expr::Var(v2)) = (&**l1, &**l2) else {
+            continue;
+        };
+        if v1 != v2 || !vars.get(*v1).stack_temp {
+            continue;
+        }
+        let mut counts = FxHashMap::default();
+        count_expr(cond, &mut counts, false);
+        let safe_copy = |left: &Stmt, right: &Stmt| {
+            let Stmt::Expr(Expr::Assign(lhs, rhs)) = left else {
+                return false;
+            };
+            let (Expr::Var(to), Expr::Var(from)) = (&**lhs, &**rhs) else {
+                return false;
+            };
+            let destination = counts.get(to).copied().unwrap_or_default();
+            let source = counts.get(from).copied().unwrap_or_default();
+            left == right
+                && to != from
+                && vars.get(*to).stack_temp
+                && vars.get(*from).stack_temp
+                && destination.uses == 0
+                && destination.defs == 0
+                && destination.deferred == 0
+                && source.defs == 0
+        };
+        if !then[..prefix_len]
+            .iter()
+            .zip(&els[..prefix_len])
+            .all(|(left, right)| safe_copy(left, right))
+        {
+            continue;
+        }
+        let mut replacement = then[..prefix_len].to_vec();
+        replacement.push(Stmt::Expr(Expr::Assign(
+            Box::new(Expr::Var(*v1)),
+            Box::new(Expr::Cond(Box::new(cond.clone()), a.clone(), b.clone())),
+        )));
+        block.splice(i..=i, replacement);
+    }
+}
+
 fn ternaries(block: &mut Vec<Stmt>, vars: &Vars) -> bool {
     let mut changed = false;
     each_block_deep(block, &mut |b| {

@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use base_db::{ClassPaths, ModuleId, ProjectGraph, SourceRootKind};
+use base_db::{ClassPaths, ModuleId, ProjectGraph};
 use lsp_server::ErrorCode;
 use lsp_types::Url;
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ fn path_string(path: &Path) -> String {
 /// 不在任何源码根下时取模块根是它最长前缀的那个模块。
 fn module_at(graph: &ProjectGraph, path: &Path) -> Option<(ModuleId, bool)> {
     if let Some((module, root)) = graph.source_root_of(path) {
-        return Some((module, root.kind == SourceRootKind::Test));
+        return Some((module, root.kind.is_test()));
     }
     graph
         .modules
@@ -156,7 +156,7 @@ mod tests {
 
     use base_db::{
         Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId, ModuleData, Scope,
-        SourceRoot,
+        SourceRoot, SourceRootKind,
     };
     use serde_json::json;
 
@@ -185,6 +185,14 @@ mod tests {
                 SourceRoot {
                     path: root.join("src/test/java"),
                     kind: SourceRootKind::Test,
+                },
+                SourceRoot {
+                    path: root.join("target/generated-sources/annotations"),
+                    kind: SourceRootKind::Generated,
+                },
+                SourceRoot {
+                    path: root.join("target/generated-test-sources/test-annotations"),
+                    kind: SourceRootKind::GeneratedTest,
                 },
             ],
             compilations: Default::default(),
@@ -218,6 +226,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         touch(&dir, "app/target/classes/demo/Main.class");
         touch(&dir, "app/target/test-classes/demo/MainTest.class");
+        touch(
+            &dir,
+            "app/target/generated-sources/annotations/demo/GeneratedMain.java",
+        );
+        touch(
+            &dir,
+            "app/target/generated-test-sources/test-annotations/demo/GeneratedTest.java",
+        );
         touch(&dir, "core/target/classes/");
         let lib = touch(&dir, "lib.jar");
         let junit = touch(&dir, "junit.jar");
@@ -303,6 +319,26 @@ mod tests {
             ))
         );
         assert_eq!(test["classPaths"].as_array().unwrap().len(), 5);
+        for (path, class, expected) in [
+            (
+                "app/target/generated-sources/annotations/demo/GeneratedMain.java",
+                "demo.GeneratedMain",
+                &main,
+            ),
+            (
+                "app/target/generated-test-sources/test-annotations/demo/GeneratedTest.java",
+                "demo.GeneratedTest",
+                &test,
+            ),
+        ] {
+            let generated = request(path, None);
+            assert_eq!(generated["scope"], expected["scope"]);
+            assert_eq!(generated["classPaths"], expected["classPaths"]);
+            assert_eq!(
+                generated["classPaths"],
+                json!(strings(dap::runtime_class_path(&graph, class).unwrap()))
+            );
+        }
 
         // 模块目录 + 显式 scope
         assert_eq!(

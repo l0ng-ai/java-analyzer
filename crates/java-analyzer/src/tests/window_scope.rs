@@ -804,6 +804,55 @@ fn modules_open_in_another_window_do_not_replace_the_jar() {
     }
 }
 
+/// 装好的 jar 里有、同版本的模块里没有的类：自己的窗口里别处有源码才不报，别的窗口里的不算。
+#[test]
+fn sources_in_another_window_do_not_hide_a_deleted_class() {
+    const USE: &str = "package web;\n\nimport core.Gone;\n\nclass Use {\n    Gone f;\n    Object o = core.Gone.class;\n}\n";
+    let gone = "package core;\n\npublic class Gone {}\n";
+    let web_pom = pom("ja.gone", "", "web", &["core"]).replace(
+        "</version></dependency>",
+        "</version><scope>system</scope><systemPath>${project.basedir}/lib/core.jar</systemPath></dependency>",
+    );
+    let project = project(&[
+        file("web/pom.xml", web_pom),
+        file("web/src/main/java/web/Use.java", USE),
+        file("core/pom.xml", pom("ja.gone", "", "core", &[])),
+        file(
+            "core/src/main/java/core/Kept.java",
+            "package core;\n\npublic class Kept {}\n",
+        ),
+        file("other/pom.xml", pom("ja.gone", "", "other", &[])),
+        file("other/src/main/java/core/Gone.java", gone),
+        file("more/pom.xml", pom("ja.gone", "", "more", &[])),
+    ]);
+    let [web, core, other, more] = ["web", "core", "other", "more"].map(|root| project.path(root));
+    write_jar(
+        &web.join("lib/core.jar"),
+        &[("core/Gone.class", class_bytes("core/Gone"))],
+    );
+    let url = project.url("web/src/main/java/web/Use.java");
+    let errors = |client: &mut Client| {
+        client.open(&url, USE);
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        close(client, &url);
+        let items = report["items"].as_array().unwrap();
+        items.iter().filter(|item| item["severity"] == 1).count()
+    };
+    let daemon = daemon();
+    let mut own = maven_roots(&daemon, &[&web, &core]);
+    let elsewhere = maven_roots(&daemon, &[&other]);
+    assert_eq!(errors(&mut own), 2);
+    // 另一个窗口也打开着 web：诊断是两个窗口共用的
+    let overlapping = maven_roots(&daemon, &[&web, &core, &other, &more]);
+    assert_eq!(errors(&mut own), 2);
+    drop((own, elsewhere, overlapping));
+    daemon.join();
+    assert_eq!(alone(&[&web, &core, &other], errors), 0);
+}
+
 /// 别的窗口里的依赖模块带着很多测试代码和测试依赖：不能占掉自己的名额。
 #[test]
 fn tests_of_a_module_in_another_window_take_no_places() {
@@ -992,5 +1041,195 @@ fn overlapping_source_directories_belong_to_every_window() {
         assert_eq!(probe(window), alone(&[root], probe), "{}", root.display());
     }
     drop(windows);
+    daemon.join();
+}
+
+/// 结果里每一处的位置，`project` 里的写成相对路径和行号，库里的只留文件名。
+fn places(project: &TempProject, found: &Value) -> Vec<String> {
+    let base = format!("{}/", project.url("").as_str().trim_end_matches('/'));
+    let found = found.as_array().cloned().unwrap_or_default();
+    let mut places: Vec<String> = found
+        .iter()
+        .map(|item| item.get("from").unwrap_or(item))
+        .map(|item| {
+            let uri = item["uri"].as_str().or(item["targetUri"].as_str()).unwrap();
+            let range = ["range", "targetSelectionRange", "selectionRange"]
+                .iter()
+                .find_map(|key| item.get(*key))
+                .unwrap();
+            match uri.strip_prefix(&base) {
+                Some(path) => format!("{path}:{}", range["start"]["line"]),
+                None => format!("library {}", uri.rsplit('/').next().unwrap()),
+            }
+        })
+        .collect();
+    places.sort();
+    places
+}
+
+/// `needle` 处的引用、实现、子类型和调用者。
+fn related(
+    client: &mut Client,
+    project: &TempProject,
+    url: &Url,
+    text: &str,
+    needle: &str,
+) -> Vec<Vec<String>> {
+    let at = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(text, needle, 0, 1),
+        "context": { "includeDeclaration": false },
+    });
+    let mut res = Vec::new();
+    for method in ["textDocument/references", "textDocument/implementation"] {
+        res.push(places(project, &client.request_raw(method, at.clone())));
+    }
+    for (prepare, method) in [
+        (
+            "textDocument/prepareTypeHierarchy",
+            "typeHierarchy/subtypes",
+        ),
+        (
+            "textDocument/prepareCallHierarchy",
+            "callHierarchy/incomingCalls",
+        ),
+    ] {
+        let items = client.request_raw(prepare, at.clone());
+        res.push(match items.get(0) {
+            Some(item) => places(
+                project,
+                &client.request_raw(method, json!({ "item": item })),
+            ),
+            None => Vec::new(),
+        });
+    }
+    res
+}
+
+/// JDK 的接口在两个窗口里都有实现和用法：各自只列自己的，和单独打开时一样。
+#[test]
+fn usages_and_implementations_of_a_jdk_type_stay_in_the_window() {
+    let text = |package: &str| {
+        format!(
+            "package {package};\n\nclass Task implements Runnable {{\n    public void run() {{}}\n\n    void go(Runnable task, java.util.Comparator<String> order) {{\n        task.run();\n        go(new Runnable() {{\n            public void run() {{}}\n        }}, new java.util.Comparator<>() {{\n            public int compare(String a, String b) {{ return 0; }}\n        }});\n    }}\n}}\n\nclass Sub extends Task {{}}\n"
+        )
+    };
+    let files = ["one", "two"].map(|root| {
+        [
+            file(format!("{root}/java-analyzer.toml"), CONFIG),
+            file(format!("{root}/src/{root}/Task.java"), text(root)),
+        ]
+    });
+    let project = project(&files.concat());
+    let daemon = daemon();
+    let mut one = connect(&daemon, &project.path("one"));
+    let mut two = connect(&daemon, &project.path("two"));
+    for (window, root) in [(&mut one, "one"), (&mut two, "two")] {
+        let url = project.url(&format!("{root}/src/{root}/Task.java"));
+        let text = text(root);
+        let probe = |client: &mut Client| {
+            client.open(&url, &text);
+            let needles = [
+                "Runnable {",
+                "run() {}",
+                "run();",
+                "Comparator<String>",
+                "Task ",
+            ];
+            needles.map(|needle| related(client, &project, &url, &text, needle))
+        };
+        let expected = alone(&[&project.path(root)], probe);
+        assert!(
+            expected[0].iter().take(3).all(|part| !part.is_empty()),
+            "{expected:?}"
+        );
+        assert!(!expected[2][3].is_empty(), "{expected:?}");
+        assert_eq!(probe(window), expected);
+    }
+    drop((one, two));
+    daemon.join();
+}
+
+/// 两份检出里同名的类：引用、子类型和调用者都落在自己那份里。
+#[test]
+fn usages_in_two_checkouts_stay_in_their_own() {
+    let base = "package app;\n\npublic interface Base {\n    void call();\n}\n";
+    let user = "package app;\n\nclass User implements Base {\n    public void call() {}\n\n    void go(Base base) {\n        base.call();\n    }\n}\n";
+    let files = ["one", "two"].map(|root| {
+        [
+            file(format!("{root}/java-analyzer.toml"), CONFIG),
+            file(format!("{root}/src/app/Base.java"), base),
+            file(format!("{root}/src/app/User.java"), user),
+        ]
+    });
+    let project = project(&files.concat());
+    let daemon = daemon();
+    let mut one = connect(&daemon, &project.path("one"));
+    let mut two = connect(&daemon, &project.path("two"));
+    for (window, root) in [(&mut one, "one"), (&mut two, "two")] {
+        let url = project.url(&format!("{root}/src/app/Base.java"));
+        let probe = |client: &mut Client| {
+            client.open(&url, base);
+            ["Base {", "call()"].map(|needle| related(client, &project, &url, base, needle))
+        };
+        let expected = alone(&[&project.path(root)], probe);
+        let user = format!("{root}/src/app/User.java:2");
+        assert_eq!(expected[0][2], [user], "{expected:?}");
+        assert_eq!(probe(window), expected);
+    }
+    drop((one, two));
+    daemon.join();
+}
+
+/// 别的窗口里有路径更吻合的控制器：客户端方法还是对到自己工程里的那个，反过来也一样。
+#[test]
+fn clients_and_servers_are_matched_within_the_window() {
+    let client_text = "package web;\n\n@FeignClient(\"orders\")\ninterface OrdersClient {\n    @GetMapping(\"/api/orders/list\")\n    String fetch();\n}\n";
+    let server = |path: &str| {
+        format!("package web;\n\n@RestController\nclass Orders {{\n    @GetMapping(\"{path}\")\n    String serve() {{ return \"\"; }}\n}}\n")
+    };
+    let own_server = server("/api/orders/{id}");
+    let project = project(&[
+        file("other/java-analyzer.toml", CONFIG),
+        file("other/src/web/Orders.java", server("/api/orders/list")),
+        file("other/src/web/OrdersClient.java", client_text),
+        file("own/java-analyzer.toml", CONFIG),
+        file("own/src/web/Orders.java", own_server.clone()),
+        file("own/src/web/OrdersClient.java", client_text),
+    ]);
+    let client_url = project.url("own/src/web/OrdersClient.java");
+    let server_url = project.url("own/src/web/Orders.java");
+    let probe = |client: &mut Client| {
+        client.open(&client_url, client_text);
+        client.open(&server_url, &own_server);
+        let mut res = Vec::new();
+        for (url, text, needle) in [
+            (&client_url, client_text, "fetch"),
+            (&server_url, &*own_server, "serve"),
+        ] {
+            res.extend(related(client, &project, url, text, needle));
+            let at = json!({
+                "textDocument": { "uri": url },
+                "position": position_of(text, needle, 0, 1),
+            });
+            res.push(places(
+                &project,
+                &client.request_raw("textDocument/definition", at.clone()),
+            ));
+            let hover = client.request_raw("textDocument/hover", at);
+            res.push(vec![hover["contents"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()]);
+        }
+        res
+    };
+    let expected = alone(&[&project.path("own")], probe);
+    assert_eq!(expected[1], ["own/src/web/Orders.java:5"], "{expected:?}");
+    let daemon = daemon();
+    let other = connect(&daemon, &project.path("other"));
+    let mut own = connect(&daemon, &project.path("own"));
+    assert_eq!(probe(&mut own), expected);
+    drop((other, own));
     daemon.join();
 }

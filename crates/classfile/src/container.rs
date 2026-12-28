@@ -43,6 +43,11 @@ pub trait ClassContainer: Send + Sync {
             }
         }
     }
+    /// Binary names of the classes that a jar has below `META-INF/versions/N/`, sorted and without
+    /// duplicates. The manifest is not checked. javac ignores that directory in a class directory.
+    fn versioned_classes(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// 读取类头并按类名排序。相同类名保留容器的遍历顺序。
     fn class_summaries(&self) -> Vec<ClassSummary> {
         let mut summaries = Vec::new();
@@ -114,6 +119,11 @@ pub(crate) fn automatic_module_name(file_name: &str, manifest: Option<&str>) -> 
 
 fn is_indexable_class(binary_name: &str) -> bool {
     !binary_name.ends_with("module-info") && !binary_name.ends_with("package-info")
+}
+
+/// javac ignores directories below 9.
+fn is_release_directory(name: &str) -> bool {
+    name.parse::<u32>().is_ok_and(|release| release >= 9)
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +246,28 @@ impl ClassContainer for JarContainer {
                 .collect()
         })
         .unwrap_or_default()
+    }
+
+    fn versioned_classes(&self) -> Vec<String> {
+        if self.is_repackaged() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .with_archive(|archive| {
+                zip_file::file_names(archive)
+                    .filter_map(|name| {
+                        let (release, class) =
+                            name.strip_prefix("META-INF/versions/")?.split_once('/')?;
+                        let class = class.strip_suffix(".class")?;
+                        (is_release_directory(release) && is_indexable_class(class))
+                            .then(|| class.to_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {

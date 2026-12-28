@@ -5,12 +5,17 @@
 //! `M2_HOME`，或者 `PATH` 上 `mvn` 所在的安装）。
 
 use std::{
+    cell::Cell,
     ffi::OsString,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Output, Stdio},
-    sync::RwLock,
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, RwLock,
+    },
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -315,7 +320,8 @@ pub(crate) fn settings_profiles(
     let install = if let Some(maven) = configured {
         maven.install
     } else {
-        if maven_wrapper(root).is_some() {
+        // 换掉了跑不起来的也一样：中途变了的话要再运行一次 Maven
+        if wrappers(root).next().is_some() {
             return Err("Maven Wrapper 用自己下载的安装，不知道它的全局设置".to_owned());
         }
         let mvn = mvn_on_path().into_iter().next().filter(|_| !cfg!(test));
@@ -496,10 +502,100 @@ fn maven_home_of(settings: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
-/// `dir` 或上层目录里的 Maven Wrapper。
+const WRAPPER: &str = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
+
+/// 这次运行里试过的 Maven Wrapper 和它能不能用，见 [`without_broken_wrapper`]。
+static TRIED_WRAPPERS: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+/// `dir` 或上层目录里的 Maven Wrapper，跳过跑不起来的。
 pub(crate) fn maven_wrapper(dir: &Path) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
-    dir.ancestors().map(|d| d.join(name)).find(|p| p.is_file())
+    wrappers(dir).find(|p| wrapper_works(p) != Some(false))
+}
+
+fn wrappers(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let paths = dir.ancestors().map(|d| d.join(WRAPPER));
+    paths.filter(|p| p.is_file())
+}
+
+fn tried_wrappers() -> MutexGuard<'static, Vec<(PathBuf, bool)>> {
+    TRIED_WRAPPERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wrapper_works(wrapper: &Path) -> Option<bool> {
+    let tried = tried_wrappers();
+    let mut results = tried.iter().filter(|(path, _)| path == wrapper);
+    results.next().map(|(_, works)| *works)
+}
+
+/// Windows 上提交的 `mvnw` 常常没有执行权限，要交给 `sh`。
+fn wrapper_command(wrapper: &Path) -> Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(wrapper).map(|meta| meta.permissions().mode());
+        if mode.is_ok_and(|mode| mode & 0o111 == 0) {
+            let mut command = Command::new("sh");
+            command.arg(wrapper);
+            return command;
+        }
+    }
+    Command::new(wrapper)
+}
+
+/// `command` 用 Maven Wrapper 运行失败之后：Wrapper 自己跑不起来（下载不到 Maven、换行符是 CRLF），
+/// 而别的 Maven 可以时，同样的命令改用那个 Maven，这次运行里也不再用这个 Wrapper。Maven 自己的失败、
+/// 两个都跑不起来的（`JAVA_HOME` 不对）不算。
+fn without_broken_wrapper(command: &Command) -> Option<Command> {
+    let dir = command.get_current_dir()?;
+    let through_shell = command.get_program() == "sh";
+    let wrapper = if through_shell {
+        command.get_args().next()?
+    } else {
+        command.get_program()
+    };
+    let wrapper = Path::new(wrapper);
+    if wrapper.file_name()? != WRAPPER {
+        return None;
+    }
+    let above = wrapper.parent()?.parent()?;
+    let runs = |mut maven: Command| {
+        maven
+            .arg("-v")
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        output_of(&mut maven).is_ok_and(|output| output.status.success())
+    };
+    // 几个工程同时运行同一个 Wrapper 时，别的线程可能已经试过。取消了的话两个都算跑不起来，不会记下
+    let works = wrapper_works(wrapper).or_else(|| {
+        let works = runs(wrapper_command(wrapper));
+        if !works && !runs(launcher(None, above)) {
+            return None;
+        }
+        if !works {
+            tracing::warn!("{} 跑不起来，改用别的 Maven", wrapper.display());
+        }
+        tried_wrappers().push((wrapper.to_path_buf(), works));
+        Some(works)
+    });
+    if works != Some(false) {
+        return None;
+    }
+    let mut other = launcher(None, above);
+    other
+        .current_dir(dir)
+        .args(command.get_args().skip(usize::from(through_shell)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => other.env(name, value),
+            None => other.env_remove(name),
+        };
+    }
+    Some(other)
 }
 
 /// 在 `dir` 里运行 Maven，带上 [`ResolvedSetup::cli_args`]。依次用：显式指定的安装、上层目录里的
@@ -525,18 +621,18 @@ fn launcher(configured: Option<ConfiguredMaven>, dir: &Path) -> Command {
         command.env("MAVEN_HOME", &maven.install);
         return command;
     }
-    Command::new(maven_wrapper(dir).unwrap_or_else(|| {
-        // Windows 上 `Command` 只会补 `.exe`：批处理文件得写全名
-        let on_path = || {
-            std::env::split_paths(&std::env::var_os("PATH")?)
-                .find_map(|dir| mvn_in(&dir, LAUNCHERS))
-        };
-        if cfg!(windows) {
-            on_path().unwrap_or_else(|| PathBuf::from("mvn.cmd"))
-        } else {
-            PathBuf::from("mvn")
-        }
-    }))
+    if let Some(wrapper) = maven_wrapper(dir) {
+        return wrapper_command(&wrapper);
+    }
+    // Windows 上 `Command` 只会补 `.exe`：批处理文件得写全名
+    let on_path = || {
+        std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| mvn_in(&dir, LAUNCHERS))
+    };
+    Command::new(if cfg!(windows) {
+        on_path().unwrap_or_else(|| PathBuf::from("mvn.cmd"))
+    } else {
+        PathBuf::from("mvn")
+    })
 }
 
 #[cfg(test)]
@@ -550,14 +646,145 @@ thread_local! {
 #[cfg(test)]
 pub(crate) type MavenStub = Box<dyn FnMut(&Command) -> String>;
 
+/// 取消后台运行的 Maven（见 [`crate::maven::DeferredMaven::run`]）。各个副本是同一个。
+#[derive(Clone, Default, Debug)]
+pub struct MavenCancel(Arc<CancelState>);
+
+#[derive(Default, Debug)]
+struct CancelState {
+    cancelled: AtomicBool,
+    /// 正在运行的 Maven
+    child: Mutex<Option<Child>>,
+}
+
+thread_local! {
+    /// 当前线程上运行的 Maven 由它取消
+    static CANCEL: std::cell::RefCell<Option<MavenCancel>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 当前线程的 Maven 运行已经取消。
+pub(crate) fn maven_cancelled() -> bool {
+    CANCEL.with_borrow(|cancel| cancel.as_ref().is_some_and(MavenCancel::is_cancelled))
+}
+
+/// The current thread runs Maven after the import, see [`MavenCancel::enter`].
+pub(crate) fn maven_in_background() -> bool {
+    CANCEL.with_borrow(Option::is_some)
+}
+
+pub(crate) struct CancelScope;
+
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        CANCEL.set(None);
+    }
+}
+
+impl MavenCancel {
+    /// 结束正在运行的 Maven，之后的也不再运行。
+    pub fn cancel(&self) {
+        let mut child = self.child();
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        if let Some(child) = child.as_mut() {
+            kill(child);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 返回值释放之前，当前线程上运行的 Maven 由它取消。
+    pub(crate) fn enter(&self) -> CancelScope {
+        CANCEL.set(Some(self.clone()));
+        CancelScope
+    }
+
+    fn child(&self) -> MutexGuard<'_, Option<Child>> {
+        self.0.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 和 [`Command::output`] 一样，但是可以取消。标准错误不能是管道。
+    fn output(&self, command: &mut Command) -> std::io::Result<Output> {
+        let cancelled = || std::io::Error::from(std::io::ErrorKind::Interrupted);
+        let mut stdout = {
+            let mut running = self.child();
+            if self.is_cancelled() {
+                return Err(cancelled());
+            }
+            let mut child = command.spawn()?;
+            let stdout = child.stdout.take();
+            *running = Some(child);
+            stdout
+        };
+        let mut text = Vec::new();
+        let read = stdout.as_mut().map(|out| out.read_to_end(&mut text));
+        // 等的时候不能一直拿着锁，不然取消不了
+        let status = loop {
+            let mut running = self.child();
+            let Some(child) = running.as_mut() else {
+                return Err(cancelled());
+            };
+            match child.try_wait() {
+                Ok(None) => {}
+                result => {
+                    *running = None;
+                    break result?.ok_or_else(cancelled)?;
+                }
+            }
+            drop(running);
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        read.transpose()?;
+        Ok(Output {
+            status,
+            stdout: text,
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// 运行 `command`，在后台运行 Maven 的线程上可以取消。
+fn output_of(command: &mut Command) -> std::io::Result<Output> {
+    match CANCEL.with_borrow(Clone::clone) {
+        Some(cancel) => cancel.output(command),
+        None => command.output(),
+    }
+}
+
+/// Unix 上 `mvn` 和 `mvnw` 脚本最后都 `exec java`，结束它就是结束 Maven；Windows 上
+/// `mvn.cmd` 另起一个进程，要连它一起结束。
+fn kill(child: &mut Child) {
+    if cfg!(windows) {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
 /// 运行 Maven 并记日志：为什么运行、用了多久、结果。启动不了时返回 `None`。
 pub(crate) fn run_maven(command: &mut Command, reason: &str) -> Option<ExitStatus> {
-    Some(run_maven_now(command, reason)?.status)
+    let run = |command: &mut Command| Some(run_maven_now(command, reason)?.status);
+    let status = run(command);
+    if status.is_some_and(|status| status.success()) {
+        return status;
+    }
+    without_broken_wrapper(command).map_or(status, |mut command| run(&mut command))
 }
 
 /// 和 [`run_maven`] 一样，返回 Maven 的标准输出（失败的原因写在里面）；启动不了时是空的。
 pub(crate) fn run_maven_for_output(command: &mut Command, reason: &str) -> String {
-    let output = run_maven_now(command.stdout(Stdio::piped()), reason);
+    let run = |command: &mut Command| run_maven_now(command.stdout(Stdio::piped()), reason);
+    let mut output = run(command);
+    if !output.as_ref().is_some_and(|o| o.status.success()) {
+        if let Some(mut command) = without_broken_wrapper(command) {
+            output = run(&mut command);
+        }
+    }
     output.map_or_else(String::new, |output| {
         String::from_utf8_lossy(&output.stdout).into_owned()
     })
@@ -565,7 +792,19 @@ pub(crate) fn run_maven_for_output(command: &mut Command, reason: &str) -> Strin
 
 /// 和 [`run_maven`] 一样，返回失败的原因。
 pub(crate) fn run_maven_for_reason(command: &mut Command, reason: &str) -> Option<String> {
-    with_reason(command, |command| run_maven_now(command, reason))
+    let succeeded = Cell::new(false);
+    let run = |command: &mut Command| {
+        with_reason(command, |command| {
+            let output = run_maven_now(command, reason);
+            succeeded.set(output.as_ref().is_some_and(|o| o.status.success()));
+            output
+        })
+    };
+    let failure = run(command);
+    if succeeded.get() {
+        return failure;
+    }
+    without_broken_wrapper(command).map_or(failure, |mut command| run(&mut command))
 }
 
 /// 输出写进文件而不是管道：Maven 留下的后台进程占着管道时会一直等下去。建不了文件时照
@@ -625,6 +864,9 @@ fn lines(file: &mut File) -> impl Iterator<Item = String> + '_ {
 
 #[cfg(test)]
 fn run_maven_now(command: &mut Command, _reason: &str) -> Option<Output> {
+    if maven_cancelled() {
+        return None;
+    }
     MAVEN_RUNS.with(|runs| runs.set(runs.get() + 1));
     let stdout = MAVEN_STUB.with(|stub| Some(stub.borrow_mut().as_mut()?(command)))?;
     Some(Output {
@@ -646,7 +888,11 @@ fn run_maven_now(command: &mut Command, reason: &str) -> Option<Output> {
         .map(|d| d.display().to_string())
         .unwrap_or_default();
     let start = std::time::Instant::now();
-    let result = command.output();
+    let result = output_of(command);
+    if maven_cancelled() {
+        tracing::info!("mvn（{reason}）已取消：{line}（在 {dir}）");
+        return None;
+    }
     let ms = start.elapsed().as_millis();
     match &result {
         Ok(output) if output.status.success() => {
@@ -1084,8 +1330,7 @@ mod tests {
         let plain = settings(&["\n a \n", "", "\u{a0}", "b,c", "!d"]);
         write(user, &plain);
         write("maven/conf/settings.xml", &settings(&["global"]));
-        let wrapper = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
-        write(&format!("wrapped/{wrapper}"), "");
+        write(&format!("wrapped/{WRAPPER}"), "");
         PROFILE_DIRS.with(|dirs| {
             *dirs.borrow_mut() = (dir.join("home"), Some(dir.join("maven")));
         });
@@ -1172,7 +1417,7 @@ mod tests {
             path
         };
         write(install.join("conf/settings.xml"));
-        let wrapper = write(dir.join(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" }));
+        let wrapper = write(dir.join(WRAPPER));
         let setup = |home: &Path| MavenSetup {
             home: Some(home.to_path_buf()),
             ..MavenSetup::default()
@@ -1181,7 +1426,12 @@ mod tests {
         for home in [install.as_path(), Path::new("")] {
             let configured = ConfiguredMaven::find(&setup(home));
             assert_eq!(configured, None);
-            assert_eq!(launcher(configured, &dir).get_program(), wrapper);
+            // 这个文件没有执行权限，Unix 上交给 `sh`
+            let command = launcher(configured, &dir);
+            assert!(
+                command.get_program() == wrapper
+                    || command.get_args().next() == Some(wrapper.as_os_str())
+            );
         }
         let real = |path: &Path| std::fs::canonicalize(path).unwrap();
         for name in LAUNCHERS.iter().rev() {
@@ -1199,6 +1449,75 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没有执行权限的交给 `sh`；跑不起来的换成上一层的 Maven，命令的其余部分不变。Maven 自己失败，
+    /// 或者上一层的也跑不起来时不换。
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapper_that_cannot_run_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ja-broken-wrapper-{}", std::process::id()));
+        let wrapper = |name: &str, script: &str, mode: u32| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("mvnw");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            (dir, path)
+        };
+        let command = |dir: &Path| {
+            let mut command = launcher(None, dir);
+            command.current_dir(dir).arg("-q").env("JA_TEST", "1");
+            command
+        };
+        let args = |command: &Command| -> Vec<std::ffi::OsString> {
+            command.get_args().map(ToOwned::to_owned).collect()
+        };
+        // 替身没有设置时每次运行都失败
+        let runs = |dir: &Path| {
+            let before = MAVEN_RUNS.with(std::cell::Cell::get);
+            let failure = run_maven_for_reason(&mut command(dir), "test").unwrap();
+            (MAVEN_RUNS.with(std::cell::Cell::get) - before, failure)
+        };
+        let only_version = "#!/bin/sh\n[ \"$1\" = -v ]\n";
+        let crlf = "#!/bin/sh\r\nexit 1\r\n";
+        for mode in [0o755, 0o644] {
+            let (dir, path) = wrapper(&format!("works-{mode:o}"), only_version, mode);
+            let first = command(&dir);
+            if mode == 0o644 {
+                assert_eq!(first.get_program(), "sh");
+                assert_eq!(args(&first), [path.as_os_str(), "-q".as_ref()]);
+            } else {
+                assert_eq!(first.get_program(), path);
+            }
+            assert!(without_broken_wrapper(&first).is_none());
+            assert_eq!(runs(&dir).0, 1);
+            assert_eq!(maven_wrapper(&dir), Some(path));
+
+            let above = wrapper(&format!("above-{mode:o}"), only_version, 0o755).1;
+            let (dir, path) = wrapper(&format!("above-{mode:o}/broken"), crlf, mode);
+            let first = command(&dir);
+            assert_eq!(maven_wrapper(&dir), Some(path));
+            let (times, failure) = runs(&dir);
+            assert_eq!(times, 2);
+            assert!(failure.ends_with(above.to_str().unwrap()), "{failure}");
+            assert_eq!(maven_wrapper(&dir), Some(above.clone()));
+            // 另一个线程在这之前就准备好的命令
+            let other = without_broken_wrapper(&first).unwrap();
+            assert_eq!(other.get_program(), above);
+            assert_eq!(args(&other), ["-q"]);
+            assert_eq!(other.get_current_dir(), Some(dir.as_path()));
+            assert!(other
+                .get_envs()
+                .any(|(name, value)| name == "JA_TEST" && value.is_some()));
+
+            wrapper(&format!("both-{mode:o}"), crlf, mode);
+            let (dir, path) = wrapper(&format!("both-{mode:o}/broken"), crlf, mode);
+            assert_eq!(runs(&dir).0, 1);
+            assert_eq!(maven_wrapper(&dir), Some(path));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

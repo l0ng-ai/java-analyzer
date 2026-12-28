@@ -1946,6 +1946,9 @@ impl InferCtx<'_> {
             }
             ast::Expr::MethodCall(it) => self.infer_method_call(it, expected, declared_target),
             ast::Expr::ExplicitConstructorCall(it) => {
+                if let Some(qualifier) = it.qualified_generic_super_receiver() {
+                    self.infer_expr(&qualifier, None);
+                }
                 let key = it.target().map(|t| t.syntax().text_range());
                 let ty = if it.is_super() {
                     self.super_ty()
@@ -4245,12 +4248,13 @@ impl InferCtx<'_> {
         };
         let project =
             |site: &Ty| crate::subtype::find_super_keeping_raw(db, self.platform, site, outer);
-        if let Some(qualifier) = args
-            .syntax()
-            .parent()
-            .and_then(ast::NewExpr::cast)
-            .and_then(|new| new.qualifier())
-        {
+        if let Some(qualifier) = args.syntax().parent().and_then(|parent| {
+            if parent.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL {
+                ast::ExplicitConstructorCall::cast(parent)?.qualified_generic_super_receiver()
+            } else {
+                ast::NewExpr::cast(parent)?.qualifier()
+            }
+        }) {
             return self
                 .result
                 .expr_types
@@ -4312,7 +4316,13 @@ impl InferCtx<'_> {
         let mut explicit_type_args: Vec<Ty> = args
             .syntax()
             .parent()
-            .and_then(|p| p.children().find_map(ast::TypeArgList::cast))
+            .and_then(|parent| {
+                if parent.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL {
+                    ast::ExplicitConstructorCall::cast(parent)?.type_arg_list()
+                } else {
+                    parent.children().find_map(ast::TypeArgList::cast)
+                }
+            })
             .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
             .unwrap_or_default();
         // A constructor of a raw class has an erased signature (JLS 4.8).

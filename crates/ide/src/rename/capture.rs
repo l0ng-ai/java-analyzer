@@ -418,10 +418,12 @@ fn is_inherited_by(db: &dyn Db, field: FieldId, file: SourceFile, body: &Body) -
 fn bodies_seeing(sema: &Semantics<'_>, field: FieldId, name: &str) -> Vec<(SourceFile, Body)> {
     let db = sema.db;
     let mut res: Vec<(SourceFile, Body)> = std::iter::once(field.class)
-        .chain(all_subclasses(db, field.class))
+        .chain(all_subclasses(db, base_db::WindowScope::All, field.class))
         .filter_map(|class| class_body(sema, class))
         .collect();
-    let diamonds = find_diamond_anonymous(db, &[name], |sup| is_subclass_of(db, sup, field.class));
+    let diamonds = find_diamond_anonymous(db, base_db::WindowScope::All, &[name], |sup| {
+        is_subclass_of(db, sup, field.class)
+    });
     res.extend(diamonds.into_iter().filter_map(|(file, anon)| {
         let node = base_db::parse(db, file)
             .syntax_node()

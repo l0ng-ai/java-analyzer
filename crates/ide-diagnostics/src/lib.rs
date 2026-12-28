@@ -648,18 +648,22 @@ fn unresolved_field(name: &str, receiver: &str) -> (String, DiagnosticCode) {
     )
 }
 
-/// 解析不了的 `name` 是 `X.y`、`X.class`、`X::m` 里的 `X`，由 import 指向 [`hir::class_in_replaced_jar`]。
+/// 解析不了的 `name` 是 `X.y`、`X.class`、`X::m` 里的 `X`，由 import 或者本身就是全限定名，
+/// 指向 [`hir::class_in_replaced_jar`]。
 fn names_class_in_replaced_jar(view: &View<'_>, name: &str, range: TextRange) -> bool {
-    let imported = hir::file_scope(view.db, view.file)
-        .imports()
-        .iter()
-        .any(|import| {
+    let in_replaced_jar = if name.contains('.') {
+        let segments: Vec<hir::Name> = name.split('.').map(hir::Name::new).collect();
+        hir::class_in_replaced_jar(view.db, view.file, &segments)
+    } else {
+        let scope = hir::file_scope(view.db, view.file);
+        scope.imports().iter().any(|import| {
             !import.is_static
                 && !import.is_on_demand
                 && import.segments.last().is_some_and(|last| last == name)
                 && hir::class_in_replaced_jar(view.db, view.file, &import.segments)
-        });
-    if !imported {
+        })
+    };
+    if !in_replaced_jar {
         return false;
     }
     let first = view.root.token_at_offset(range.end()).right_biased();
@@ -1695,6 +1699,7 @@ fn import_diagnostics(
             {
                 static_import_member(
                     db,
+                    file,
                     platform,
                     class,
                     last.as_str(),
@@ -1767,7 +1772,7 @@ fn import_diagnostics(
 /// 命名模块里，声明和表达式里提到的类型也必须在读得到、并且导出了的包里（JLS §7.7）。
 ///
 /// 处理 [`ast::ClassType`]（字段 / 形参 / 类型实参 / 强制转换 / extends / implements / throws /
-/// catch / 记录组件等所有写类型的位置）、注解类型和 lambda 的目标函数式接口。import 行由
+/// catch / 记录组件等所有写类型的位置）、注解类型和 lambda / 方法引用的目标函数式接口。import 行由
 /// [`import_diagnostics`] 负责，这里跳过。只在没有语法错误时调用。
 fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
     let Some(access) = module_access::module_access(db, file) else {
@@ -1776,10 +1781,10 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
     let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
-    // 同一个成员里已经写出来的类型：那里已经报过，lambda 的目标类型不再重复报。javac 也只在
-    // 目标类型没写出来时（`api.setFn(x -> x)`）报 `Fn is not visible`。
+    // 同一个成员里已经写出来的类型：那里已经报过，目标类型不再重复报。
+    // 例如 `api.setFn(x -> x)` 和 `api.setFn(Foo::bar)` 的目标类型没有写出来。
     let mut mentioned: FxHashSet<(TextRange, hir::ClassId)> = FxHashSet::default();
-    let mut lambdas: Vec<(ast::LambdaExpr, TextRange)> = Vec::new();
+    let mut functional_exprs: Vec<(ast::Expr, TextRange)> = Vec::new();
     for node in root.descendants() {
         if node
             .ancestors()
@@ -1829,13 +1834,14 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
                     unused: false,
                 });
             }
-        } else if let Some(lambda) = ast::LambdaExpr::cast(node.clone()) {
-            lambdas.push((lambda, member_range(&node)));
+        } else if let Some(expr @ (ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_))) =
+            ast::Expr::cast(node.clone())
+        {
+            functional_exprs.push((expr, member_range(&node)));
         }
     }
-    // lambda 的目标函数式接口：写在别处的目标类型已经报过时不重复
-    for (lambda, member) in lambdas {
-        let expr = ast::Expr::LambdaExpr(lambda.clone());
+    // lambda / 方法引用的目标函数式接口：写在别处的目标类型已经报过时不重复
+    for (expr, member) in functional_exprs {
         let Some(hir::Ty::Class(class, _)) = sema.type_of_expr(file, &expr) else {
             continue;
         };
@@ -1844,7 +1850,7 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
         }
         if let Some(message) = access.check_class(db, &graph, class) {
             out.push(Diagnostic {
-                range: lambda.syntax().text_range(),
+                range: expr.syntax().text_range(),
                 message,
                 severity: Severity::Error,
                 code: DiagnosticCode::InaccessibleMember,
@@ -1941,6 +1947,7 @@ fn borrowed_import(
 /// 拿不准时宁可放过。
 fn static_import_member(
     db: &dyn Db,
+    file: SourceFile,
     platform: hir::Platform,
     class: hir::ClassId,
     member: &str,
@@ -1950,42 +1957,162 @@ fn static_import_member(
     if !hierarchy_is_resolved(db, class) || typeck::lombok_involved(db, class) {
         return;
     }
+    let scope = hir::file_scope(db, file);
+    let package = scope.package();
     let receiver = hir::Ty::class(class);
-    let mut found = false;
-    let mut is_static = false;
-    if let Some(field) = hir::lookup_field(db, platform, &receiver, member) {
-        found = true;
-        // 拿不到修饰符时从宽当成静态
-        is_static |= hir::field_flags(db, field.id).is_none_or(|flags| flags.is_static());
-    }
-    let methods = hir::lookup_methods(db, platform, &receiver, member);
-    if !methods.is_empty() {
-        found = true;
-        is_static |= methods.iter().any(|method| {
-            hir::method_data(db, method.id).is_some_and(|data| data.flags.is_static())
-        });
-    }
-    // 成员类型：静态导入一个静态嵌套类型（含接口里隐式 static 的成员类型）才是合法的；
-    // 非静态成员类型要靠外层实例，静态导入找不到它。
-    if let Some(member_class) = hir::member_type(db, class, member) {
-        if hir::class_header(db, member_class).is_some_and(|data| data.flags.is_static()) {
+    let accessible =
+        |flags, declaring| static_import_accessible(db, class, declaring, flags, package);
+    let mut found_static = false;
+    let field = match hir::inherited_field(db, platform, &receiver, member) {
+        hir::InheritedField::One(field) => Some(field),
+        hir::InheritedField::None => None,
+        hir::InheritedField::Ambiguous => {
+            // One import may name several inherited fields. Preserve the original
+            // conservative handling when there is no unique field to test.
+            if hir::lookup_field(db, platform, &receiver, member).is_some_and(|field| {
+                hir::field_flags(db, field.id).is_none_or(|flags| flags.is_static())
+            }) {
+                return;
+            }
+            None
+        }
+    };
+    if let Some(field) = field {
+        let Some(flags) = hir::field_flags(db, field.id) else {
             return;
+        };
+        if flags.is_static() {
+            found_static = true;
+            if accessible(flags, field.id.class) {
+                return;
+            }
         }
     }
-    if found && is_static {
-        return;
+    for method in hir::lookup_methods(db, platform, &receiver, member) {
+        if let Some(data) = hir::method_data(db, method.id) {
+            if data.flags.is_static() {
+                found_static = true;
+                if accessible(data.flags, method.id.class) {
+                    return;
+                }
+            }
+        }
     }
+    // Member types can be inherited along multiple paths. Usually the existing
+    // member lookup already finds the accessible declaration; only inspect
+    // alternate paths when the first candidate is inaccessible or non-static.
+    if let Some(nested) = hir::member_type(db, class, member) {
+        let Some(data) = hir::class_header(db, nested) else {
+            return;
+        };
+        if data.flags.is_static() {
+            found_static = true;
+            let declaring = hir::outer_class(db, nested).unwrap_or(class);
+            if accessible(data.flags, declaring) {
+                return;
+            }
+        }
+        let mut pending = vec![class];
+        let mut visited = FxHashSet::default();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            if let Some(nested) = hir::nested_class(db, current, member) {
+                let Some(data) = hir::class_header(db, nested) else {
+                    return;
+                };
+                if data.flags.is_static() {
+                    let declaring = hir::outer_class(db, nested).unwrap_or(current);
+                    if accessible(data.flags, declaring) {
+                        return;
+                    }
+                }
+                // A declaration hides ancestors on this path, but another path
+                // might still provide an accessible static member type.
+                continue;
+            }
+            pending.extend(hir::direct_supers(db, current).iter().copied());
+        }
+    }
+    let (message, code) = if found_static {
+        (
+            base_db::tr!(
+                "不能访问静态导入的成员 `{}`",
+                "Static import member `{}` is not accessible",
+                member
+            ),
+            DiagnosticCode::InaccessibleMember,
+        )
+    } else {
+        (
+            base_db::tr!(
+                "无法解析静态导入的成员 `{}`",
+                "Cannot resolve static import member `{}`",
+                member
+            ),
+            DiagnosticCode::UnresolvedImport,
+        )
+    };
     out.push(Diagnostic {
         range,
-        message: base_db::tr!(
-            "无法解析静态导入的成员 `{}`",
-            "Cannot resolve static import member `{}`",
-            member
-        ),
+        message,
         severity: Severity::Error,
-        code: DiagnosticCode::UnresolvedImport,
+        code,
         unused: false,
     });
+}
+
+/// JLS 7.5.3: access at an import declaration is not inside a class body,
+/// even if the compilation unit later declares a subclass of the qualifier.
+fn static_import_accessible(
+    db: &dyn Db,
+    qualifier: hir::ClassId,
+    declaring: hir::ClassId,
+    flags: hir::Modifiers,
+    package: &str,
+) -> bool {
+    use hir::Visibility;
+    let declaring_name = declaring.binary_name(db);
+    if declaring_name.contains('\\') || package.contains('\\') {
+        // Package comparison is uncertain for unnormalized Unicode escapes.
+        return true;
+    }
+    let declaring_package = declaring_name
+        .rsplit_once('/')
+        .map_or("", |(package, _)| package);
+    match flags.visibility() {
+        Visibility::Public => true,
+        Visibility::Private => false,
+        Visibility::Protected => declaring_package == package,
+        Visibility::Package => {
+            if declaring_package != package {
+                return false;
+            }
+            // A package-private declaration is not inherited through a class
+            // in a different package, even if a later subclass returns to the
+            // original package. Named imports use the qualifier's members.
+            let mut pending = vec![qualifier];
+            let mut visited = FxHashSet::default();
+            while let Some(current) = pending.pop() {
+                if current == declaring {
+                    return true;
+                }
+                if !visited.insert(current) {
+                    continue;
+                }
+                let name = current.binary_name(db);
+                if name.contains('\\') {
+                    return true;
+                }
+                if name.rsplit_once('/').map_or("", |(package, _)| package) != declaring_package {
+                    continue;
+                }
+                pending.extend(hir::direct_supers(db, current).iter().copied());
+            }
+            false
+        }
+    }
 }
 
 /// 可以简化的写法（快速修复用）。
@@ -2670,6 +2797,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
 
 /// 要看整个文件的检查项：字段在各个体里的用法、配置文件里的属性。`view` 是整个文件。
 fn file_inspections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    timing::timed("unchecked::varargs_declaration_diagnostics", || {
+        unchecked::varargs_declaration_diagnostics(view, out)
+    });
     timing::timed("assignment::check_classes", || {
         assignment::check_classes(view, out)
     });
@@ -3995,6 +4125,116 @@ public interface Itf {
         assert_eq!(inaccessible_imports, ["other.api.Nx"], "{imported:?}");
     }
 
+    #[test]
+    fn module_method_reference_targets() {
+        let text = r#"
+//- /app/module-info.java
+module m.app { requires m.core; }
+//- /app/app/Main.java
+package app;
+import core.api.Api;
+class Main {
+    static int inc(int x) { return x + 1; }
+    int dec(int x) { return x - 1; }
+    void f(Api api) {
+        api.hidden(Main::inc);
+        api.hidden(this::dec);
+        api.supply(StringBuilder::new);
+        api.list(Main::inc);
+        api.generic(String::length);
+        api.unread(Main::inc);
+        api.hidden(x -> x + 1);
+        api.exposed(Main::inc);
+        api.qualified(Main::inc);
+        Runnable runnable = System.out::println;
+    }
+    void written(core.internal.Fn forbidden, Api api) {
+        api.hidden(Main::inc);
+    }
+}
+//- /core/module-info.java
+module m.core {
+    requires m.other;
+    exports core.api;
+    exports core.qualified to m.app;
+}
+//- /core/core/api/Api.java
+package core.api;
+public class Api {
+    public void hidden(core.internal.Fn f) {}
+    public void supply(core.internal.Make f) {}
+    public void list(core.internal.Fn... f) {}
+    public void generic(core.internal.Gen<String> f) {}
+    public void unread(other.api.Fn f) {}
+    public void exposed(Fn f) {}
+    public void qualified(core.qualified.Fn f) {}
+}
+//- /core/core/api/Fn.java
+package core.api; public interface Fn { int f(int x); }
+//- /core/core/internal/Fn.java
+package core.internal; public interface Fn { int f(int x); }
+//- /core/core/internal/Make.java
+package core.internal; public interface Make { StringBuilder create(); }
+//- /core/core/internal/Gen.java
+package core.internal; public interface Gen<T> { int f(T s); }
+//- /core/core/qualified/Fn.java
+package core.qualified; public interface Fn { int f(int x); }
+//- /other/module-info.java
+module m.other { exports other.api; }
+//- /other/other/api/Fn.java
+package other.api; public interface Fn { int f(int x); }
+"#;
+        let roots = [
+            ("/app/module-info.java", 0),
+            ("/app/app/Main.java", 0),
+            ("/core/module-info.java", 1),
+            ("/core/core/api/Api.java", 1),
+            ("/core/core/api/Fn.java", 1),
+            ("/core/core/internal/Fn.java", 1),
+            ("/core/core/internal/Make.java", 1),
+            ("/core/core/internal/Gen.java", 1),
+            ("/core/core/qualified/Fn.java", 1),
+            ("/other/module-info.java", 2),
+            ("/other/other/api/Fn.java", 2),
+        ];
+        let checked = |text| {
+            check_path_in_modules(
+                text,
+                &roots,
+                &[(0, 1), (0, 2), (1, 2)],
+                "/app/app/Main.java",
+            )
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+        };
+        // The written target type is already diagnosed; do not duplicate it at the reference.
+        assert_eq!(
+            checked(text),
+            [
+                "Main::inc",
+                "this::dec",
+                "StringBuilder::new",
+                "Main::inc",
+                "String::length",
+                "Main::inc",
+                "x -> x + 1",
+                "core.internal.Fn",
+            ]
+        );
+        // Unknown requires or accessible targets should not add speculative reports.
+        let unresolved = text.replace("requires m.core;", "requires m.core; requires m.missing;");
+        assert!(checked(&unresolved).is_empty());
+        let visible = text
+            .replace("requires m.core;", "requires m.core; requires m.other;")
+            .replace(
+                "exports core.api;",
+                "exports core.api; exports core.internal;",
+            );
+        assert!(checked(&visible).is_empty());
+    }
+
     /// 可读且导出的包、java.base、本模块里的类型不报；import 行的检查保持不变。
     #[test]
     fn module_visibility_accepted_forms() {
@@ -4666,6 +4906,46 @@ class C { }
                     .all(|d| d.code != DiagnosticCode::DuplicateClass),
                 "{path}: {diags:?}"
             );
+        }
+    }
+
+    #[test]
+    fn duplicate_classes_include_generated_sources_of_the_same_compilation() {
+        for (first, second, expected) in [
+            (SourceRootKind::Main, SourceRootKind::Generated, 1),
+            (SourceRootKind::Test, SourceRootKind::GeneratedTest, 1),
+            (SourceRootKind::Main, SourceRootKind::GeneratedTest, 0),
+            (SourceRootKind::Generated, SourceRootKind::Test, 0),
+            (SourceRootKind::Generated, SourceRootKind::GeneratedTest, 0),
+        ] {
+            let mut fx = fixture(
+                r#"
+//- /a/first/p/C.java
+package p;
+class C {}
+//- /a/second/p/C.java
+package p;
+class C {}
+"#,
+            );
+            assign_modules(
+                &mut fx,
+                &[
+                    ("/a/first/p/C.java", 0, first),
+                    ("/a/second/p/C.java", 0, second),
+                ],
+            );
+            let count = ["/a/first/p/C.java", "/a/second/p/C.java"]
+                .into_iter()
+                .map(|path| {
+                    let file = fx.file_by_path(path).source;
+                    diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+                        .iter()
+                        .filter(|d| d.code == DiagnosticCode::DuplicateClass)
+                        .count()
+                })
+                .sum::<usize>();
+            assert_eq!(count, expected, "{first:?} vs {second:?}");
         }
     }
 
@@ -5853,7 +6133,12 @@ class Main {
         String s = "x";
         try (s) { }
         try (String a = "x"; String b = "y") { }
+        try (int i = 1) { }
+        try (var i = true) { }
+        try (OnlyClose[] array = null) { }
+        try (AutoCloseable array[] = null) { }
     }
+    <T> void generic(T t) { try (T r = t) { } try (t) { } }
 }
 "#,
         );
@@ -5870,6 +6155,12 @@ class Main {
             "s",
             "String",
             "String",
+            "int",
+            "var",
+            "OnlyClose[]",
+            "AutoCloseable",
+            "T",
+            "t",
         ];
         assert_eq!(mismatches, expected, "{diags:?}");
     }
@@ -6061,8 +6352,8 @@ class Main {
         assert_eq!(unhandled.len(), 3, "{diags:?}");
     }
 
-    /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；未知类型、
-    /// 类型变量、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
+    /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；
+    /// 上界能保证 AutoCloseable 的类型变量也合法，未知类型和不确定的上界不下结论。
     #[test]
     fn try_resource_accepts_closeable_and_uncertain_types() {
         let diags = check(
@@ -6090,7 +6381,12 @@ class Main {
     void uncertain() {
         try (Missing m = null) { }
         try (var v = missing()) { }
-        try (int i = 1) { }
+    }
+    <T extends Missing> void uncertainBound(T t) {
+        try (t) {}
+    }
+    <T extends Comparable<Missing>> void uncertainArgument(T t) {
+        try (T r = t) {}
     }
 }
 "#,
@@ -6825,6 +7121,63 @@ class Outer5 { class Inner { void m(Outer5 this) {} } }
         assert_eq!(found, [("static-context", "this")], "{diags:?}");
     }
 
+    #[test]
+    fn receiver_parameters_reject_illegal_position_and_shape() {
+        use DiagnosticCode::{IllegalModifiers, InvalidDeclaration};
+        for (source, expected) in [
+            ("record R(R this) {}", (InvalidDeclaration, "this")),
+            ("class T { java.util.function.Consumer<T> c = (T this) -> {}; }", (InvalidDeclaration, "this")),
+            ("class T { void m(int n, T this) {} }", (InvalidDeclaration, "this")),
+            ("class T { void m(T this, T this) {} }", (InvalidDeclaration, "this")),
+            ("class T { void m(final T this) {} }", (IllegalModifiers, "final")),
+            ("class T { void m(T ... this) {} }", (InvalidDeclaration, "...")),
+            ("class T { void m(T this[]) {} }", (InvalidDeclaration, "[")),
+            ("class T { class I { I(int n, T T.this) {} } }", (InvalidDeclaration, "this")),
+            ("class T { class I { I(T T.this, T T.this) {} } }", (InvalidDeclaration, "this")),
+            ("class T { class I { I(final T T.this) {} } }", (IllegalModifiers, "final")),
+            ("class T { class I { I(T T.this[]) {} } }", (InvalidDeclaration, "[")),
+            ("import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface A {} class T { void m(T @A this) {} }", (InvalidDeclaration, "@A")),
+            ("import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface A {} class T { void m(T @A ... this) {} }", (InvalidDeclaration, "...")),
+        ] {
+            let diags = check(source);
+            let actual: Vec<_> = diags
+                .iter()
+                .filter(|(code, _)| matches!(code, IllegalModifiers | InvalidDeclaration))
+                .map(|(code, text)| (*code, text.as_str()))
+                .collect();
+            assert_eq!(actual, [expected], "{source}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn receiver_parameter_shape_keeps_valid_ordinary_and_annotated_parameters() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface A {}
+class T<E> {
+    class Inner<F> {
+        Inner(@A T<E> T.this, final int n, String... values) {}
+        void f(T<E>.@A Inner<F> this, final int n) {}
+    }
+    void f(@A T<E> this, final int n, @A String... values) {}
+    void qualified(T<E> T.this) {}
+    void ordinary(final int n, String... values) {}
+}
+"#,
+        );
+        let actual: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidDeclaration | DiagnosticCode::IllegalModifiers
+                )
+            })
+            .collect();
+        assert!(actual.is_empty(), "{diags:?}");
+    }
+
     /// #590：合法的接收者参数写法不能被误报。
     #[test]
     fn accepts_legal_receiver_parameters() {
@@ -7407,6 +7760,161 @@ class Main {
         let main = fx.file_by_path("/app/src/main/java/app/Main.java").source;
         let diags = diagnostics(&fx.db, main, &DiagnosticsConfig::default());
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn generated_main_does_not_see_ordinary_test_sources() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/demo/Main.java
+package demo;
+class Main { GeneratedMain g; }
+//- /app/src/test/java/demo/TestOnly.java
+package demo;
+class TestOnly { GeneratedMain g; }
+//- /app/target/generated-sources/annotations/demo/GeneratedMain.java
+package demo;
+class GeneratedMain { TestOnly test; }
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                ("/app/src/test/java", SourceRootKind::Test),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+            ],
+        );
+        for (path, expected) in [
+            ("/app/src/main/java/demo/Main.java", 0),
+            ("/app/src/test/java/demo/TestOnly.java", 0),
+            (
+                "/app/target/generated-sources/annotations/demo/GeneratedMain.java",
+                1,
+            ),
+        ] {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            let unresolved = diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UnresolvedType)
+                .count();
+            assert_eq!(unresolved, expected, "{path}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn generated_test_source_visibility_matches_maven_compilations() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/demo/Main.java
+package demo;
+class Main { GeneratedMain main; GeneratedTest missing; }
+//- /app/src/test/java/demo/Tests.java
+package demo;
+class Tests { GeneratedMain main; GeneratedTest test; }
+//- /app/target/generated-sources/annotations/demo/GeneratedMain.java
+package demo;
+class GeneratedMain { Tests missing; GeneratedTest missingToo; }
+//- /app/target/generated-test-sources/test-annotations/nonmatching/GeneratedTest.java
+package demo;
+class GeneratedTest { GeneratedMain main; Tests tests; }
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                ("/app/src/test/java", SourceRootKind::Test),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+                (
+                    "/app/target/generated-test-sources/test-annotations",
+                    SourceRootKind::GeneratedTest,
+                ),
+            ],
+        );
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut project = (**ws.project(db)).clone();
+        project.modules[0].language_level = Some(17);
+        project.modules[0].test_language_level = Some(21);
+        ws.set_project(db).to(Arc::new(project));
+        for (path, expected, level) in [
+            ("/app/src/main/java/demo/Main.java", 1, 17),
+            ("/app/src/test/java/demo/Tests.java", 0, 21),
+            ("/app/target/generated-sources/annotations/demo/GeneratedMain.java", 2, 17),
+            ("/app/target/generated-test-sources/test-annotations/nonmatching/GeneratedTest.java", 0, 21),
+        ] {
+            let file = fx.file_by_path(path).source;
+            assert_eq!(language_level::language_level(&fx.db, file), Some(level));
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert_eq!(diags.iter().filter(|d| d.code == DiagnosticCode::UnresolvedType).count(), expected, "{path}: {diags:?}");
+            assert!(!diags.iter().any(|d| d.code == DiagnosticCode::PackageMismatch), "{path}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn generated_test_classes_are_visible_through_test_jar_dependencies_only() {
+        let mut fx = fixture(
+            r#"
+//- /lib/main/demo/GeneratedMain.java
+package demo;
+public class GeneratedMain {}
+//- /lib/test/demo/GeneratedTest.java
+package demo;
+public class GeneratedTest {}
+//- /app/demo/Use.java
+package demo;
+class Use { GeneratedMain main; GeneratedTest missing; }
+//- /test-jar/demo/Use.java
+package demo;
+class Use { GeneratedTest test; }
+"#,
+        );
+        assign_modules_with_deps(
+            &mut fx,
+            &[
+                (
+                    "/lib/main/demo/GeneratedMain.java",
+                    0,
+                    SourceRootKind::Generated,
+                ),
+                (
+                    "/lib/test/demo/GeneratedTest.java",
+                    0,
+                    SourceRootKind::GeneratedTest,
+                ),
+                ("/app/demo/Use.java", 1, SourceRootKind::Main),
+                ("/test-jar/demo/Use.java", 2, SourceRootKind::Main),
+            ],
+            &[(1, 0)],
+        );
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut project = (**ws.project(db)).clone();
+        project.modules[2].dependencies.push(Dependency {
+            target: DependencyTarget::ModuleTests(ModuleId(0)),
+            scope: Scope::Compile,
+        });
+        ws.set_project(db).to(Arc::new(project));
+        for (path, expected) in [("/app/demo/Use.java", 1), ("/test-jar/demo/Use.java", 0)] {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert_eq!(
+                diags
+                    .iter()
+                    .filter(|d| d.code == DiagnosticCode::UnresolvedType)
+                    .count(),
+                expected,
+                "{path}: {diags:?}"
+            );
+        }
     }
 
     /// #706：Lombok 往手写的构建器类里补存放设置项的字段。构建器实例方法里不加限定的 `label`
@@ -10781,6 +11289,65 @@ class Main<E> {
         assert_eq!(unchecked, ["raw", "add", "List<String>", "T"], "{diags:?}");
     }
 
+    #[test]
+    fn unchecked_var_with_explicit_initializer_type() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+class Main {
+    static void inspect(Object object, List rawArg) {
+        var raw = new ArrayList();
+        raw.add("x");
+        List<String> typed = raw;
+        var castRaw = (List) object;
+        castRaw.add("y");
+        List<String> castTyped = castRaw;
+        var typedLocal = new ArrayList<String>();
+        typedLocal = raw;
+        var typedCast = (List<String>) object;
+        typedCast = castRaw;
+        var diamond = new ArrayList<>();
+        diamond.add("z");
+        var safe = new ArrayList<String>();
+        safe.add("z");
+        List<?> wildcard = raw;
+        raw.size();
+        var escape = (List<?>) object;
+        escape.size();
+        var anonymous = new ArrayList() {};
+        var inferred = rawArg;
+        var shadow = new ArrayList<String>();
+        shadow.clear();
+    }
+    @SuppressWarnings("unchecked")
+    void quiet() {
+        var raw = new ArrayList();
+        raw.add("x");
+    }
+}
+"#,
+        );
+        let unchecked: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unchecked,
+            [
+                "add",
+                "raw",
+                "add",
+                "castRaw",
+                "raw",
+                "List<String>",
+                "castRaw"
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// #276：`instanceof` / 强制转换的测试类型是参数化类型时，不变位置上的类型实参确定
     /// 对不上要报（`List<String>` 不能转成 `List<Integer>`）。通配符、原始类型和相容的
     /// 实参照旧接受；普通引用类型的不兼容也照旧报。
@@ -11213,6 +11780,130 @@ public class Handles {
         );
     }
 
+    /// A single-static import is outside every class body. It must name at
+    /// least one accessible static member; a subclass declared later in the
+    /// compilation unit cannot grant protected or private access to the import.
+    #[test]
+    fn static_imports_require_accessible_members_in_import_context() {
+        let mut fixture = String::from(
+            r#"
+//- /api/Base.java
+package api;
+public class Base {
+    public static int pubF;
+    protected static int protF;
+    static int pkgF;
+    private static int privF;
+    public static void pubM() {}
+    protected static void protM() {}
+    static void pkgM() {}
+    private static void privM() {}
+    public static class PubT {}
+    protected static class ProtT {}
+    static class PkgT {}
+    private static class PrivT {}
+    private static int mixed;
+    public static void mixed() {}
+    public static int mixed2;
+    private static void mixed2() {}
+    public static void overload(int x) {}
+    private static void overload(String x) {}
+}
+//- /api/SameSub.java
+package api;
+public class SameSub extends Base {}
+//- /outside/Sub.java
+package outside;
+public class Sub extends api.Base {}
+//- /api/ReturnSub.java
+package api;
+public class ReturnSub extends outside.Sub {}
+//- /api/I.java
+package api;
+public interface I { int shared=1; class Shared {} static void onlyInterface() {} }
+//- /api/J.java
+package api;
+public interface J { int shared=2; class Shared {} }
+//- /api/Mix.java
+package api;
+public class Mix implements I,J {}
+//- /api/Hidden.java
+package api;
+class Hidden { public static int inherited; public static void inheritedM() {} public static class InheritedT {} }
+//- /api/PublicFacade.java
+package api;
+public class PublicFacade extends Hidden {}
+//- /api/Hides.java
+package api;
+public class Hides extends Base { private static int pubF; }
+"#,
+        );
+        let mut expected = FxHashSet::default();
+        let mut n = 0;
+        for (package, qualifier, members, valid) in [
+            (
+                "api",
+                "api.Base",
+                &[
+                    "pubF", "pubM", "PubT", "protF", "protM", "ProtT", "pkgF", "pkgM", "PkgT",
+                ][..],
+                true,
+            ),
+            ("api", "api.Base", &["privF", "privM", "PrivT"][..], false),
+            (
+                "client",
+                "api.Base",
+                &[
+                    "protF", "protM", "ProtT", "pkgF", "pkgM", "PkgT", "privF", "privM", "PrivT",
+                ][..],
+                false,
+            ),
+            (
+                "client",
+                "api.Base",
+                &["pubF", "pubM", "PubT", "mixed", "mixed2", "overload", "*"][..],
+                true,
+            ),
+            ("api", "api.SameSub", &["pkgF", "pkgM", "PkgT"][..], true),
+            ("api", "outside.Sub", &["protF", "protM", "ProtT"][..], true),
+            ("api", "outside.Sub", &["pkgF", "pkgM", "PkgT"][..], false),
+            ("api", "api.ReturnSub", &["pkgF", "pkgM", "PkgT"][..], false),
+            ("client", "api.Mix", &["shared", "Shared"][..], true),
+            ("client", "api.Mix", &["onlyInterface"][..], false),
+            ("client", "api.I", &["onlyInterface"][..], true),
+            (
+                "client",
+                "api.PublicFacade",
+                &["inherited", "inheritedM", "InheritedT"][..],
+                true,
+            ),
+            ("client", "api.Hides", &["pubF"][..], false),
+        ] {
+            for member in members {
+                let name = format!("Use{n}");
+                let path = format!("/{package}/{name}.java");
+                fixture.push_str(&format!("//- {path}\npackage {package};\nimport static {qualifier}.{member};\nclass {name} {{}}\n"));
+                if !valid {
+                    expected.insert(path);
+                }
+                n += 1;
+            }
+        }
+        fixture.push_str("//- /client/Subclass.java\npackage client;\nimport static api.Base.protF;\nclass Subclass extends api.Base {}\n//- /api/SelfImport.java\npackage api;\nimport static api.SelfImport.hidden;\nclass SelfImport { private static int hidden; }\n");
+        expected.insert("/client/Subclass.java".to_owned());
+        expected.insert("/api/SelfImport.java".to_owned());
+        let errors = errors_in_all_files(&fixture);
+        let actual: FxHashSet<_> = errors.iter().map(|(path, _, _)| path.clone()).collect();
+        assert_eq!(actual, expected, "{errors:#?}");
+        assert!(
+            errors.iter().all(|(_, code, _)| matches!(
+                code,
+                DiagnosticCode::UnresolvedImport | DiagnosticCode::InaccessibleMember
+            )),
+            "{errors:#?}"
+        );
+    }
+
     /// Without an accessible overload the resolution still lands on the inaccessible
     /// static-imported method, and the access check must keep reporting it.
     #[test]
@@ -11243,7 +11934,11 @@ public class Handles {
             .filter(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember)
             .map(|(path, _, text)| (path.as_str(), text.as_str()))
             .collect();
-        assert_eq!(inaccessible, [("/b/Use.java", "drop")], "{errors:#?}");
+        assert_eq!(
+            inaccessible,
+            [("/b/Use.java", "a.Handles.drop"), ("/b/Use.java", "drop")],
+            "{errors:#?}"
+        );
         assert!(
             errors
                 .iter()
@@ -13575,6 +14270,91 @@ class AV2 { @An(new String()) void m() {} }
         );
     }
 
+    #[test]
+    fn safe_varargs_compact_record_constructors() {
+        let diags = check(
+            r#"
+record Good<T>(T... values) { @SafeVarargs public Good {} }
+record Primitive(int... values) { @SafeVarargs Primitive {} }
+record Qualified<T>(T... values) { @java.lang.SafeVarargs Qualified {} }
+record Bad<T>(T[] values) { @SafeVarargs public Bad {} }
+record Fixed(int value) { @SafeVarargs Fixed {} }
+record NonCanonical<T>(T... values) {
+    @SafeVarargs NonCanonical() { this((T[]) null); }
+}
+record Explicit<T>(T... values) {
+    @SafeVarargs public Explicit(T... values) { this.values = values; }
+}
+class Ordinary { @SafeVarargs Ordinary() {} }
+//- /SafeVarargs.java
+package java.lang;
+public @interface SafeVarargs {}
+"#,
+        );
+        let invalid: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .collect();
+        assert_eq!(invalid.len(), 4, "{invalid:?}");
+    }
+
+    #[test]
+    fn unchecked_varargs_declarations() {
+        let diagnostics = check(
+            r#"
+import java.util.List;
+class Main<T> {
+    void m(List<String>... parameterized) {}
+    void n(T[]... array) {}
+    <U extends Number> Main(U... ctor) {}
+    void primitive(int... clean1) {}
+    void wildcard(List<?>... clean2) {}
+    @SafeVarargs private void safe(List<String>... clean3) {}
+    @SuppressWarnings("unchecked") void suppressed(T... clean4) {}
+    void parameter(@SuppressWarnings("unchecked") T... parameterAnnotation) {}
+    static <U> @SafeVarargs void safeLate(U... clean5) {}
+    static <U> @SuppressWarnings("unchecked") void suppressLate(U... clean6) {}
+    static final String KEY = "unchecked";
+    @SuppressWarnings(KEY) void uncertain(T... clean7) {}
+    @SuppressWarnings("varargs") void other(T... wrongKey) {}
+    class Inner {}
+    void outer(Main<String>.Inner... outerArgument) {}
+    void unboundedOuter(Main<?>.Inner... clean8) {}
+    void implicitOuter(Inner... enclosingArgument) {}
+    void unresolved(Missing... uncertainType) {}
+    record R<U>(U... header) {}
+}
+interface Generic {
+    <U> void m(U... abstractParam);
+}
+class Shadow {
+    @interface SafeVarargs {}
+    @SafeVarargs
+    static <U> void f(U... shadowed) {}
+}
+"#,
+        );
+        let warnings: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, span)| span)
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "parameterized",
+                "array",
+                "ctor",
+                "parameterAnnotation",
+                "wrongKey",
+                "outerArgument",
+                "enclosingArgument",
+                "abstractParam",
+                "shadowed",
+            ]
+        );
+    }
+
     /// #640：`@SafeVarargs` 只能用在变长参数的方法 / 构造器上，实例方法还要 final 或 private。
     #[test]
     fn safe_varargs_declarations() {
@@ -14510,6 +15290,177 @@ class Outer {
         assert_eq!(found, ["this"], "{diags:?}");
     }
 
+    #[test]
+    fn constructor_prologue_implicit_inner_instantiation() {
+        let diags = check(
+            r#"
+class Base { Base(Object x) {} class ParentInner {} }
+
+class Main extends Base {
+    class Inner {}
+    static class Nested {}
+    Main() { super(new Inner()); }
+    Main(int x) { this(new Inner()); }
+    Main(Object x) { super(x); }
+    Main(long x) { Object o = new Inner(); super(o); }
+    Main(Main other) { super(other.new Inner()); }
+    Main(boolean x) { super(new Nested()); }
+    Main(double x) { super((java.util.function.Supplier<Inner>) () -> new Inner()); }
+    Main(char x) { super(new Object() { class Own {} Object o = new Own(); }); }
+    Main(byte x) { super(null); Object o = new Inner(); }
+    Main(short x) { class Inner {} Object o = new Inner(); super(o); }
+    Main(float x) { Object o = new ParentInner(); super(o); }
+    Main(String x) { Object o = new ParentInner() {}; super(o); }
+}
+
+class Outer {
+    class Other {}
+    class Child extends Base {
+        Child() { super(new Other()); }
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "Inner",
+                "Inner",
+                "Inner",
+                "Inner",
+                "ParentInner",
+                "ParentInner"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn constructor_arguments_implicit_inner_instantiation_java21() {
+        let source = r#"
+class Base { Base(Object x) {} }
+class Main extends Base {
+    class Inner {}
+    static class Nested {}
+    Main() { super(new Inner()); }
+    Main(int x) { this(new Inner()); }
+    Main(Object x) { super(x); }
+    Main(Main other) { super(other.new Inner()); }
+    Main(boolean x) { super(new Nested()); }
+    Main(double x) { super((java.util.function.Supplier<Inner>) () -> new Inner()); }
+    Main(char x) { super(new Object() { class Own {} Object o = new Own(); }); }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(source, 21));
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Inner", "Inner", "Inner"], "{diags:?}");
+    }
+
+    #[test]
+    fn constructor_arguments_inherited_and_anonymous_inner_classes() {
+        let source = r#"
+class Parent {
+    Parent(Object x) {}
+    class Inherited {}
+    static class Nested {}
+}
+
+class Child extends Parent {
+    class Own {}
+    Child() { super(new Inherited()); }
+    Child(int x) { super(new Parent.Inherited()); }
+    Child(long x) { super(new Inherited() {}); }
+    Child(double x) { super(new Own() {}); }
+    Child(Child other) { super(other.new Own() {}); }
+    Child(Parent other) { super(other.new Inherited() {}); }
+    Child(boolean x) { super(new Nested()); }
+}
+
+class Outer extends Parent {
+    Outer() { super(null); }
+    class Current extends Parent {
+        Current() { super(new Inherited()); }
+        Current(int x) { super(Outer.this.new Inherited()); }
+    }
+    class Different {
+        Different() { this(new Inherited()); }
+        Different(Object o) {}
+    }
+    class DifferentAnonymous extends Parent {
+        DifferentAnonymous() { super(Outer.this.new Inherited() {}); }
+    }
+}
+
+class SeparateOuter {
+    class Other {}
+    class Current extends Parent {
+        Current() { super(new Other() {}); }
+    }
+}
+class GenericBase<T> {
+    GenericBase(Object o) {}
+    class Inner<U> {}
+}
+class GenericChild extends GenericBase<String> {
+    GenericChild() { super(new Inner<Integer>() {}); }
+    GenericChild(int x) { super(new Inner<Integer>()); }
+    GenericChild(GenericBase<String> other) { super(other.new Inner<Integer>() {}); }
+}
+class Hides extends GenericBase<String> {
+    static class Inner<U> {}
+    Hides() { super(new Inner<Integer>()); }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(source, 21));
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "Inherited",
+                "Parent.Inherited",
+                "Inherited",
+                "Own",
+                "Inherited",
+                "Inner<Integer>",
+                "Inner<Integer>"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn constructor_prologue_incomplete_inner_creation() {
+        let diags = check(
+            r#"
+class Base { Base(Object x) {} }
+class Main extends Base {
+    class Inner {}
+    Main() { super(new Inner( }
+    Main(int x) { super(new Unknown()); }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::ConstructorPrologue),
+            "{diags:?}"
+        );
+    }
+
     /// #458：序言里的赋值参与 blank final 的重复赋值分析（`this(...)` 之后算可能已赋值）。
     #[test]
     fn blank_final_assignments_in_constructor_prologue() {
@@ -14591,6 +15542,105 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(assigns, ["this(2)"], "{diags:?}");
+    }
+
+    #[test]
+    fn blank_final_nested_constructor_delegation() {
+        let diags = check(
+            r#"
+class MissingNested {
+    final int f;
+    MissingNested() { class Local { Local() { this(1); } Local(int x) {} } }
+}
+class MissingLambda {
+    final int f;
+    MissingLambda() {
+        Runnable r = () -> { class Local { Local() { this(1); } Local(int x) {} } };
+    }
+}
+class MissingAnonymous {
+    final int f;
+    MissingAnonymous() {
+        Object a = new Object() { void m() { class Local { Local() { this(1); } Local(int x) {} } } };
+    }
+}
+class MissingSuper {
+    final int f;
+    MissingSuper() { super(); class Local { Local() { this(1); } Local(int x) {} } }
+}
+class Outer { class Base {} }
+class MissingQualifiedSuper extends Outer.Base {
+    final int f;
+    MissingQualifiedSuper(Outer o) { o.super(); class Local { Local() { this(1); } Local(int x) {} } }
+}
+class DuplicateInitializer {
+    final int f;
+    { f = 1; }
+    DuplicateInitializer() { class Local { Local() { this(1); } Local(int x) {} } f = 2; }
+}
+class DuplicateDirect {
+    final int f;
+    DuplicateDirect() { this(1); class Local { Local() { this(1); } Local(int x) {} } f = 2; }
+    DuplicateDirect(int x) { f = x; }
+}
+"#,
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+                .count(),
+            5,
+            "{diags:?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+                .count(),
+            2,
+            "{diags:?}"
+        );
+
+        let clean = check(
+            r#"
+class AssignedNested {
+    final int f;
+    AssignedNested() { class Local { Local() { this(1); } Local(int x) {} } f = 1; }
+}
+class AssignedInitializer {
+    final int f;
+    { f = 1; }
+    AssignedInitializer() { class Local { Local() { this(1); } Local(int x) {} } }
+}
+class DirectDelegate {
+    final int f;
+    DirectDelegate() { this(1); class Local { Local() { this(1); } Local(int x) {} } }
+    DirectDelegate(int x) { f = x; }
+}
+class FlexibleDelegate {
+    final int f;
+    FlexibleDelegate() { int n = 1; this(n); }
+    FlexibleDelegate(int x) { f = x; }
+}
+class Outer { class Base {} }
+class QualifiedSuper extends Outer.Base {
+    final int f;
+    QualifiedSuper(Outer o) { o.super(); class Local { Local() { this(1); } Local(int x) {} } f = 1; }
+}
+class NestedSuper {
+    final int f;
+    NestedSuper() { class Local { Local() { super(); } } f = 1; }
+}
+"#,
+        );
+        assert!(
+            !clean.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::UninitializedFinalField | DiagnosticCode::AssignToFinal
+            )),
+            "{clean:?}"
+        );
     }
 
     /// #628：构造器里的 lambda 给 blank final 字段赋值：lambda 可能不执行（字段仍未
@@ -15103,7 +16153,7 @@ class Main {
 }
 "#,
         ));
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "items".into())]);
     }
 
     /// The upper bound the argument gives still has to be met: a target type outside it is
@@ -15138,6 +16188,7 @@ class Main2 {
         assert_eq!(
             reported,
             [
+                (DiagnosticCode::Unchecked, "items"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
                 (
@@ -16008,7 +17059,7 @@ class Constrained {
 }
 "#,
         );
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "ks".into())]);
     }
 
     /// 上一条的反面，javac 都拒绝：显式写出了类型实参；捕获变量确定不满足 `K1` 代换后的声明上界。
@@ -23275,6 +24326,84 @@ void main() { }
         .is_empty());
     }
 
+    #[test]
+    fn compact_source_member_type_duplicates() {
+        let duplicates = check_fixture(test_fixture::fixture_with_level(
+            r#"
+void main() {}
+class A {}
+class A {}
+interface B {}
+class B {}
+enum C { X }
+record C(int x) {}
+@interface D {}
+class D {}
+class E {}
+class E {}
+interface E {}
+"#,
+            25,
+        ));
+        let found: Vec<&str> = duplicates
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["A", "B", "C", "D", "E", "E"], "{duplicates:?}");
+
+        let enclosing = check_fixture(test_fixture::fixture_with_level(
+            r#"
+void main() {}
+class Outer { class Outer {} }
+class Other { void m() { class Other {} } }
+"#,
+            25,
+        ));
+        let found: Vec<&str> = enclosing
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Outer", "Other"], "{enclosing:?}");
+
+        let clean = check_fixture(test_fixture::fixture_with_level(
+            r#"
+int A;
+void A() {}
+class A {}
+interface B {}
+enum C { X }
+record D(int x) {}
+@interface E {}
+class F { class X {} void m() { class X {} } }
+class G { class X {} }
+void main() { class A {} }
+"#,
+            25,
+        ));
+        assert!(
+            !clean.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::DuplicateClass | DiagnosticCode::DuplicateVariable
+            )),
+            "{clean:?}"
+        );
+        // Java 21 in the analyzer does not enable compact-source preview.
+        // Leave its unsupported syntax to the language-level diagnostic.
+        let older = check_fixture(test_fixture::fixture_with_level(
+            "void main() {} class A {} class A {}",
+            21,
+        ));
+        assert!(
+            !older.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::DuplicateClass | DiagnosticCode::DuplicateVariable
+            )),
+            "{older:?}"
+        );
+    }
+
     /// 紧凑源文件的构造器报错文案和 javac 的 `invalid method declaration; return type required` 对应。
     #[test]
     fn compact_source_file_constructor_message() {
@@ -23898,7 +25027,7 @@ class Main {
 }
 "#,
         ));
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "a".into())]);
     }
 
     /// #580：目标类型要求的类型实参和构造器实参冲突时仍要报告，不能靠目标类型把错误吞掉。

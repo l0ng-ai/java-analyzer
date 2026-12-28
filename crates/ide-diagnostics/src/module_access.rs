@@ -3,12 +3,13 @@
 //! 只在有 `module-info.java` 的工程模块的主源码里检查 import 和类型引用，并且只认得清归属的包：
 //! JDK 和带模块描述的 jar 按 `exports` 里列出的包认（只限定导出给别的模块的包也列在里面），
 //! 工作区里的类按所在工程模块的 `module-info.java` 认。自动模块（普通 jar）的名字是推出来的，
-//! 可能和构建工具用的不一致，不检查；`requires` 了找不到的模块时整个文件都不检查。
+//! 可能和构建工具用的不一致，不检查自动模块；已知的自动依赖不影响确定的普通命名模块检查。
+//! `requires` 了找不到的模块时整个文件都不检查。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use base_db::{Db, FileKind, ModuleId, SourceFile, SourceRootKind};
+use base_db::{Db, DependencyTarget, FileKind, ModuleId, Scope, SourceFile, SourceRootKind};
 use hir::Name as SmolStr;
 use hir::{ClassId, ClassOrigin, ModuleGraph, ModuleInfo};
 use rustc_hash::FxHashSet;
@@ -19,9 +20,13 @@ pub(crate) struct ModuleAccess {
     own: SmolStr,
     project_module: ModuleId,
     readable: FxHashSet<SmolStr>,
+    /// A resolved automatic dependency does not imply readability of every
+    /// named module. Other automatic modules are ambiguous because the
+    /// project model does not distinguish module-path and class-path jars.
+    has_automatic_dependency: bool,
     /// 有编译参数 `--add-reads own=ALL-UNNAMED`：读得到类路径
     reads_unnamed: bool,
-    /// 文件所属平台的 JDK 目录，只在 `reads_unnamed` 时有
+    /// 文件所属平台的 JDK 目录，用来区分确定的 JDK 模块和普通 jar。
     jdk_home: Option<PathBuf>,
     /// 编译参数 `--add-exports` 另外导出给 `own` 的包，`模块/包` 的形式（包名用点分隔）
     added_exports: FxHashSet<String>,
@@ -122,8 +127,8 @@ impl ModuleAccess {
         }
         let workspace = base_db::workspace(db);
         let project = workspace.project(db);
-        let main = project.modules.get(project_module.0 as usize);
-        let main = main.map(|module| &module.compilations[0]);
+        let project_module_data = project.modules.get(project_module.0 as usize);
+        let main = project_module_data.map(|module| &module.compilations[0]);
         let added_reads = main.into_iter().flat_map(|main| &main.add_reads);
         let added_reads = added_reads.filter(|(module, _)| *module == own);
         let mut reads_unnamed = false;
@@ -138,16 +143,34 @@ impl ModuleAccess {
         let added_exports = added_exports.filter(|(_, target)| *target == own);
         let added_exports = added_exports.map(|(package, _)| package.clone()).collect();
         let mut visited: FxHashSet<SmolStr> = FxHashSet::default();
+        let mut has_automatic_dependency = false;
         while let Some(current) = stack.pop() {
             if !visited.insert(current.clone()) {
                 continue;
             }
-            readable.insert(current.clone());
             let module = graph.get(&current)?;
-            // 自动模块读得到所有模块，经由它能读到什么说不清
             if module.automatic {
-                return None;
+                // A plain jar's inferred module name is not proof that it
+                // participates in this compilation. Require the matching
+                // container to be a known compile/provided dependency in
+                // addition to the source requires edge.
+                let container = module.container.as_ref()?;
+                let known_dependency = project_module_data?.dependencies.iter().any(|dep| {
+                    matches!(dep.scope, Scope::Compile | Scope::Provided)
+                        && matches!(dep.target, DependencyTarget::Library(id)
+                            if project.libraries.get(id.0 as usize).is_some_and(|lib| &lib.jar == container))
+                });
+                if !known_dependency {
+                    return None;
+                }
+                // An automatic module reads all resolved modules and implies
+                // readability of other resolved automatic modules, but not
+                // the explicit named modules they read. Do not put guessed
+                // automatic paths into the definite readability set.
+                has_automatic_dependency = true;
+                continue;
             }
+            readable.insert(current.clone());
             for (required, transitive) in &module.requires {
                 if *transitive {
                     stack.push(required.clone());
@@ -157,6 +180,11 @@ impl ModuleAccess {
         let mut jdk_home = None;
         if reads_unnamed {
             readable.extend(module_closure(graph, &own));
+        }
+        if has_automatic_dependency {
+            readable.retain(|module| graph.get(module).is_none_or(|info| !info.automatic));
+        }
+        if reads_unnamed || has_automatic_dependency {
             let platform = hir::Platform::of_file(db, file).index();
             let jdk = workspace.class_paths(db).jdk(project, platform);
             jdk_home = jdk.map(|jdk| jdk.home.clone());
@@ -165,6 +193,7 @@ impl ModuleAccess {
             own,
             project_module,
             readable,
+            has_automatic_dependency,
             reads_unnamed,
             jdk_home,
             added_exports,
@@ -217,7 +246,23 @@ impl ModuleAccess {
                 }
                 named_module(db, graph, module).map(|info| info.name.clone())
             }
-            ClassOrigin::Binary { .. } => self.owner_of_package(graph, &package),
+            ClassOrigin::Binary { container } => {
+                let owner = self.owner_of_package(graph, &package)?;
+                if self.has_automatic_dependency {
+                    let class_paths = base_db::workspace(db).class_paths(db);
+                    let info = graph.get(&owner)?;
+                    // Only report against an ordinary binary module when
+                    // the resolved class comes from its exact descriptor
+                    // container, and either it is a JDK module or a named
+                    // module explicitly/directly-transitively readable.
+                    if class_paths.container_path_at(container) != info.container.as_deref()
+                        || (!class_paths.is_jdk_container(container) && !self.reads(&owner))
+                    {
+                        return None;
+                    }
+                }
+                Some(owner)
+            }
         }
     }
 
@@ -236,12 +281,29 @@ impl ModuleAccess {
     /// 按需导入整个包 `package` 时的检查（包里的类都来自类路径上同一个模块时）。
     pub(crate) fn check_package(&self, graph: &ModuleGraph, package: &str) -> Option<String> {
         let owner = self.owner_of_package(graph, package)?;
+        if self.has_automatic_dependency && !self.is_jdk_module(graph.get(&owner)?) {
+            return None;
+        }
         self.check(graph, package, &owner)
+    }
+
+    fn is_jdk_module(&self, info: &ModuleInfo) -> bool {
+        info.container.as_ref().is_some_and(|path| {
+            self.jdk_home
+                .as_ref()
+                .is_some_and(|home| path.starts_with(home))
+        })
+    }
+
+    /// Restore definite source/JDK split-package diagnostics, not potential
+    /// clashes involving guessed automatic or ordinary binary path membership.
+    pub(crate) fn can_check_split_package(&self, info: &ModuleInfo) -> bool {
+        !self.has_automatic_dependency || info.source.is_some() || self.is_jdk_module(info)
     }
 
     /// `import module module;`：当前模块必须读取 `module`（javac：`module m.app does not read: m.other`）。
     pub(crate) fn check_module_import(&self, module: &str) -> Option<String> {
-        if self.readable.contains(module) {
+        if self.has_automatic_dependency || self.readable.contains(module) {
             return None;
         }
         let own = &self.own;

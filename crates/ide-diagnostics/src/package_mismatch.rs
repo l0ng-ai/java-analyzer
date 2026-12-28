@@ -6,7 +6,7 @@
 //! 这里只在目录可以核对时检查：工作区里属于已知源码根的文件，跳过生成代码、
 //! 没有包声明的文件（默认包）和紧凑源文件。
 
-use base_db::{Db, SourceFile, SourceRootKind};
+use base_db::{Db, SourceFile};
 use syntax::{ast::AstNode, SyntaxKind};
 
 use crate::{Diagnostic, DiagnosticCode, Severity};
@@ -21,7 +21,7 @@ pub(crate) fn package_mismatch_diagnostics(
         return;
     };
     // 注解处理器等生成的代码写到哪里都有可能
-    if root == SourceRootKind::Generated {
+    if root.is_generated() {
         return;
     }
     let cu = base_db::parse(db, file).tree();

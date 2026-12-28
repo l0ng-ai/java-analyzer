@@ -14,6 +14,7 @@ use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::VecDeque,
+    ffi::OsString,
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock, Mutex},
@@ -27,16 +28,18 @@ use base_db::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
+    inputs::{self, Inputs, Probe},
     jdk::parse_feature_version,
     maven_output::reported_error,
     maven_settings::{
-        maven_command, maven_wrapper, resolved_setup, run_maven, run_maven_for_output,
-        run_maven_for_reason, settings_profiles, ResolvedSetup, SettingsProfiles,
+        maven_cancelled, maven_command, maven_in_background, maven_wrapper, resolved_setup,
+        run_maven, run_maven_for_output, run_maven_for_reason, settings_profiles, MavenCancel,
+        ResolvedSetup, SettingsProfiles,
     },
     xml::{self, XmlNode},
 };
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 pub struct MavenImport {
     pub modules: Vec<ModuleData>,
     pub libraries: Vec<LibraryData>,
@@ -52,7 +55,7 @@ pub struct MavenImport {
 }
 
 /// 缺的构件和失败的 Maven 运行：同一次导入的所有工程合起来各提示一条。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct MavenNotes {
     /// 本地仓库里没有的构件
     missing: Vec<String>,
@@ -135,7 +138,7 @@ fn shortened(items: &[String], limit: usize, separator: &str) -> String {
 }
 
 /// 判断一个工程能不能和别的工程合并运行 `dependency:list` 要用的事实（见 [`can_share_run`]）。
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 struct CombineFacts {
     /// 有缺件的模块
     incomplete_modules: Vec<IncompleteModule>,
@@ -149,6 +152,7 @@ struct CombineFacts {
     other_parents: FxHashSet<MissingArtifact>,
 }
 
+#[derive(Clone, Debug)]
 struct IncompleteModule {
     dir: PathBuf,
     /// `group:artifact`
@@ -227,13 +231,21 @@ struct RawRelocation {
     version: Option<String>,
 }
 
-/// build-helper-maven-plugin 的一个 execution，或者插件级的配置（`id` 为 `None`，对全部 execution
-/// 生效）。
+/// build-helper-maven-plugin 的一个 execution。
 #[derive(Clone, Debug)]
 struct AddedSources {
-    id: Option<String>,
+    id: String,
     /// 编译 main、test 之前一定会加进去的目录（未插值）；写法不能确定时为 `None`
     dirs: Option<[Vec<String>; 2]>,
+}
+
+/// A plugin declaration, kept separate from its executions so that a
+/// plugin-level configuration cannot accidentally be applied across POMs.
+#[derive(Clone, Debug)]
+struct AddedSourcePlugin {
+    has_config: bool,
+    simple_config: bool,
+    executions: Vec<AddedSources>,
 }
 
 /// maven-compiler-plugin 编译源码目录里的哪些文件。
@@ -279,7 +291,7 @@ struct RawPom {
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
     /// 上面两项里能确定生效的，见 [`added_sources`]
-    added_sources: Vec<AddedSources>,
+    added_sources: Vec<AddedSourcePlugin>,
     /// main 和 test 各编译哪些文件
     compile_filters: [CompileFilter; 2],
     /// `<build>` 里的 `directory`、`outputDirectory`、`testOutputDirectory`
@@ -437,7 +449,7 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         let (extra, extra_test) = build_helper_sources(plugin);
                         pom.extra_sources.extend(extra);
                         pom.extra_test_sources.extend(extra_test);
-                        pom.added_sources.extend(added_sources(plugin, managed));
+                        pom.added_sources.push(added_sources(plugin, managed));
                         continue;
                     }
                     _ => continue,
@@ -524,7 +536,7 @@ fn build_helper_sources(plugin: &XmlNode) -> (Vec<String>, Vec<String>) {
 
 /// 和 [`build_helper_sources`] 读的是同一个插件，但只认一定在编译之前生效的写法；`managed`：写在
 /// `<pluginManagement>` 里，不一定运行。
-fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
+fn added_sources(plugin: &XmlNode, managed: bool) -> AddedSourcePlugin {
     const BEFORE_COMPILE: &[&str] = &[
         "validate",
         "initialize",
@@ -542,8 +554,37 @@ fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
         "process-test-resources",
     ];
     let inherited = |node: &XmlNode| !node.child("inherited").is_some_and(|n| n.text != "true");
+    let plugin_config = plugin.child("configuration");
+    let executions = || {
+        plugin
+            .child("executions")
+            .into_iter()
+            .flat_map(|e| e.children_named("execution"))
+    };
+    // Only the real plugin's sources-only configuration, applied as-is to
+    // each execution. Leave configuration merging and custom plugin behavior
+    // to Maven; in particular do not combine plugin and execution configs.
+    let simple_config = plugin.child_text("groupId") == Some("org.codehaus.mojo")
+        && plugin.child("dependencies").is_none()
+        && plugin.child("extensions").is_none()
+        && plugin_config.is_some_and(simple_plugin_sources)
+        && executions().all(|e| {
+            e.child("configuration").is_none()
+                && e.child("goals").is_some_and(|goals| {
+                    goals
+                        .children_named("goal")
+                        .all(|goal| matches!(goal.text.as_str(), "add-source" | "add-test-source"))
+                })
+        });
     let read = |execution: &XmlNode| {
-        let config = execution.child("configuration")?;
+        let config = if plugin_config.is_some() {
+            if !simple_config {
+                return None;
+            }
+            plugin_config?
+        } else {
+            execution.child("configuration")?
+        };
         let only_sources = config.children.iter().all(|c| c.name == "sources");
         if managed || !inherited(plugin) || !inherited(execution) || !only_sources {
             return None;
@@ -568,19 +609,42 @@ fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
             dirs("add-test-source", &[BEFORE_COMPILE, BEFORE_TEST_COMPILE])?,
         ])
     };
-    let config = plugin.child("configuration").map(|_| AddedSources {
-        id: None,
-        dirs: None,
-    });
-    let executions = plugin.child("executions").into_iter();
-    let executions = executions.flat_map(|e| e.children_named("execution"));
-    config
-        .into_iter()
-        .chain(executions.map(|execution| AddedSources {
-            id: Some(text(execution, "id").unwrap_or_else(|| "default".to_owned())),
-            dirs: read(execution),
-        }))
-        .collect()
+    AddedSourcePlugin {
+        has_config: plugin_config.is_some(),
+        simple_config,
+        executions: executions()
+            .map(|execution| AddedSources {
+                id: text(execution, "id").unwrap_or_else(|| "default".to_owned()),
+                dirs: read(execution),
+            })
+            .collect(),
+    }
+}
+
+/// A plugin-level configuration can be treated as an execution configuration
+/// only when it is exactly a sources list, without merge attributes, other
+/// parameters or nested expressions that need a Maven model builder.
+fn simple_plugin_sources(config: &XmlNode) -> bool {
+    if !config.attrs.is_empty()
+        || !config.text.is_empty()
+        || config.odd_space
+        || config.children.len() != 1
+    {
+        return false;
+    }
+    let Some(sources) = config.child("sources") else {
+        return false;
+    };
+    sources.attrs.is_empty()
+        && sources.text.is_empty()
+        && !sources.odd_space
+        && sources.children.iter().all(|source| {
+            source.name == "source"
+                && source.attrs.is_empty()
+                && source.children.is_empty()
+                && !source.odd_space
+                && !source.text.is_empty()
+        })
 }
 
 /// maven-compiler-plugin 插件级的和 `default-compile` 的 `<compilerArgs>`、`<compilerArgument>`。
@@ -732,11 +796,11 @@ fn sibling_dirs(root: &Path) -> Vec<PathBuf> {
     let Some(dir) = root.parent() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = inputs::read_dir(dir) else {
         return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries
-        .flatten()
+        .into_iter()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .filter(|path| path != root)
@@ -757,7 +821,7 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
         return None;
     }
     let mut parent_pom = root.join(relative);
-    if parent_pom.is_dir() {
+    if parent_pom.probe_dir() {
         parent_pom = parent_pom.join("pom.xml");
     }
     let found = read_raw_pom(&parent_pom)
@@ -838,13 +902,13 @@ fn modules_besides(
         .map(|module| {
             let path = normalize(&dir.join(module));
             // `<module>` 也可以直接写 pom 文件
-            if path.is_file() {
+            if path.probe_file() {
                 path.parent().map(Path::to_path_buf).unwrap_or(path)
             } else {
                 path
             }
         })
-        .filter(|path| path.join("pom.xml").is_file())
+        .filter(|path| path.join("pom.xml").probe_file())
         .collect();
     if !modules.contains(&root) {
         return None;
@@ -888,7 +952,7 @@ fn infer_parent(pom_path: &Path, parent: &mut RawParent, depth: u32) {
     let key = normalize(&target);
     let memo = LOCAL_PARENTS.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned()));
     let coordinates = memo.unwrap_or_else(|| {
-        let local = if target.is_dir() {
+        let local = if target.probe_dir() {
             key.join("pom.xml")
         } else {
             key.clone()
@@ -933,6 +997,10 @@ thread_local! {
     /// 导入结束后清掉，下次导入读到改过的 POM
     static LOCAL_PARENTS: std::cell::RefCell<Option<FxHashMap<PathBuf, Option<Coordinates>>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+fn forget_local_parents() {
+    LOCAL_PARENTS.with_borrow_mut(|memo| memo.iter_mut().for_each(FxHashMap::clear));
 }
 
 /// 在它活着的时候记住 [`LOCAL_PARENTS`]；嵌套时由最外层的那个清掉。
@@ -1314,7 +1382,7 @@ impl ExplicitProfiles {
 /// 这里两种写法都按空白拆分。
 fn maven_config_args(root_pom: &Path) -> Vec<String> {
     let Some(config) = maven_config_dir(root_pom)
-        .and_then(|dir| std::fs::read_to_string(dir.join(".mvn/maven.config")).ok())
+        .and_then(|dir| inputs::read_to_string(dir.join(".mvn/maven.config")).ok())
     else {
         return Vec::new();
     };
@@ -1332,7 +1400,7 @@ fn maven_config_dir(root_pom: &Path) -> Option<&Path> {
     root_pom
         .parent()?
         .ancestors()
-        .find(|dir| dir.join(".mvn").is_dir())
+        .find(|dir| dir.join(".mvn").probe_dir())
 }
 
 /// `args` 里选项 `short` / `long` 的值：`-Xv`、`-X v`、`--long v`、`--long=v` 几种写法。
@@ -1490,7 +1558,7 @@ impl FileCondition {
             let path = path
                 .replace("${project.basedir}", &dir_text)
                 .replace("${basedir}", &dir_text);
-            dir.join(path).exists()
+            dir.join(path).probe().is_ok()
         };
         // 两个都写时和 Maven 3.9 一样只看 `<exists>`
         match &self.exists {
@@ -1543,7 +1611,7 @@ fn os_matches(os: &XmlNode, os_name: &str, os_arch: &str) -> bool {
 }
 
 /// 一个 JDK 的 `java.version`，区间要比较的数字先拆好。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct JavaVersion {
     text: String,
     numbers: Vec<Option<i32>>,
@@ -1741,7 +1809,7 @@ struct Effective {
     /// build-helper-maven-plugin 额外加的源码目录（未插值，和 build 目录一样先继承再按模块插值）
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
-    added_sources: Vec<AddedSources>,
+    added_sources: Vec<AddedSourcePlugin>,
     compile_filters: [CompileFilter; 2],
     /// 继承链上各处写的都算，和 `preview` 一样；子模块整份换掉父 POM 的参数时会多算
     main_compiler_args: Vec<String>,
@@ -2357,9 +2425,8 @@ impl Resolver<'_> {
         };
         let release = spec == "RELEASE";
         let dir = self.repo.join(group.replace('.', "/")).join(artifact);
-        let recorded: Vec<String> = std::fs::read_dir(&dir)
+        let recorded: Vec<String> = inputs::read_dir(&dir)
             .into_iter()
-            .flatten()
             .flatten()
             .filter(|entry| {
                 entry.file_name().to_str().is_some_and(|name| {
@@ -2367,7 +2434,7 @@ impl Resolver<'_> {
                 })
             })
             .filter_map(|entry| {
-                let root = xml::parse(&std::fs::read_to_string(entry.path()).ok()?)?;
+                let root = xml::parse(&inputs::read_to_string(entry.path()).ok()?)?;
                 let versioning = root.child("versioning")?;
                 let version = if release {
                     versioning.child_text("release")
@@ -2383,7 +2450,7 @@ impl Resolver<'_> {
         let has_file = |v: &String| {
             self.artifact_dir(group, artifact, v)
                 .join(format!("{artifact}-{v}{suffix}"))
-                .is_file()
+                .probe_file()
                 || self.reactor_pom(&coord, v).is_some()
         };
         if let Some(version) = recorded
@@ -2411,11 +2478,10 @@ impl Resolver<'_> {
     /// 本地仓库里一个构件的各个版本目录的名字。
     fn local_versions(&self, group: &str, artifact: &str) -> Vec<String> {
         let dir = self.repo.join(group.replace('.', "/")).join(artifact);
-        std::fs::read_dir(&dir)
+        inputs::read_dir(&dir)
             .into_iter()
             .flatten()
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| entry.path().probe_dir())
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect()
     }
@@ -2434,7 +2500,7 @@ impl Resolver<'_> {
                 .filter(|v| {
                     self.artifact_dir(group, artifact, v)
                         .join(format!("{artifact}-{v}{ext}"))
-                        .is_file()
+                        .probe_file()
                 })
                 // `1.0` 和 `1.0.0` 相等时按字符串定下来，不受目录顺序影响
                 .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
@@ -2765,7 +2831,7 @@ impl Resolver<'_> {
         let mut next = Some(pom_path.to_path_buf());
         while let Some(path) = next.take() {
             // 只解析目录：POM 文件本身是符号链接时，`..` 和 `<file>` 看的是链接所在的目录
-            let real_path = match (crate::canonicalize(pom_dir(&path)), path.file_name()) {
+            let real_path = match (inputs::canonicalize(pom_dir(&path)), path.file_name()) {
                 (Ok(dir), Some(name)) => dir.join(name),
                 _ => path.clone(),
             };
@@ -2812,13 +2878,13 @@ impl Resolver<'_> {
     fn parent_pom(&mut self, pom_path: &Path, parent: &RawParent) -> (PathBuf, bool) {
         let relative = parent.relative_path.as_deref().unwrap_or("../pom.xml");
         let mut local = pom_dir(pom_path).join(relative);
-        if local.is_dir() {
+        if local.probe_dir() {
             local = local.join("pom.xml");
         }
         // Like Maven, a POM from the repository takes its parent from the repository too
         let local_matches = !pom_path.starts_with(&self.repo)
             && !relative.is_empty()
-            && local.is_file()
+            && local.probe_file()
             && self
                 .read_raw_pom_as(&local, PomRole::Project)
                 .is_some_and(|candidate| local_parent_matches(parent, &candidate));
@@ -2864,7 +2930,7 @@ impl Resolver<'_> {
                     && !parent.version.contains("${")
                     && !self
                         .repo_pom(&parent.group, &parent.artifact, &parent.version)
-                        .is_file()
+                        .probe_file()
             })
             .and_then(|find| find(&(coord, parent.version.clone())));
         if other.is_some() {
@@ -2884,7 +2950,7 @@ impl Resolver<'_> {
         let dir = pom_dir(pom_path).to_path_buf();
         if let (Some(p), None) = (&raw.parent, &parent) {
             let (path, local) = self.parent_pom(pom_path, p);
-            if !local && !path.is_file() {
+            if !local && !path.probe_file() {
                 self.missing.insert(missing_parent(p));
             }
             let message = base_db::tr!(
@@ -3411,7 +3477,7 @@ impl Resolver<'_> {
 
             if let Some(jar) = &pending.system_path {
                 // `system` 依赖直接用磁盘上的 jar，不去本地仓库找，也不展开它的依赖
-                if jar.is_file() {
+                if jar.probe_file() {
                     result.push(ResolvedDep::Library {
                         name: format!("{}:{}:{}", coord.group, coord.artifact, pending.version),
                         jar: jar.clone(),
@@ -3453,7 +3519,7 @@ impl Resolver<'_> {
                 let stem = format!("{}-{}", coord.artifact, version);
                 let suffix = artifact_suffix(&pending.dep);
                 let file = dir.join(format!("{stem}{suffix}"));
-                if file.is_file() {
+                if file.probe_file() {
                     self.repository_modules
                         .extend([pending.dep.coord(), coord.clone()]);
                     if suffix.ends_with(".jar") {
@@ -3461,7 +3527,7 @@ impl Resolver<'_> {
                         result.push(ResolvedDep::Library {
                             name: format!("{}:{}:{}", coord.group, coord.artifact, version),
                             jar: file,
-                            sources: sources.is_file().then_some(sources),
+                            sources: sources.probe_file().then_some(sources),
                             scope: pending.scope,
                         });
                     }
@@ -3485,7 +3551,7 @@ impl Resolver<'_> {
                 }
             } else if !self
                 .repo_pom(&coord.group, &coord.artifact, &version)
-                .is_file()
+                .probe_file()
             {
                 // `<type>pom</type>` 的依赖只用来带进它的依赖：POM 不在时那些依赖全都缺，要报出来
                 self.note_missing(MissingArtifact {
@@ -3657,12 +3723,12 @@ fn maven_scope_rank(scope: Scope) -> u8 {
 
 /// 根 POM 的 reactor 里（含嵌套模块）各个模块的目录。
 ///
-/// 工作区根目录自己是个 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
+/// 一个工程的根是 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
 /// 没列进来的子目录要当成独立的工程去导入（见 `discover_build_roots`）。
 pub(crate) fn reactor_module_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = reactor_modules(root)
         .into_iter()
-        .map(|dir| crate::canonicalize(&dir).unwrap_or(dir))
+        .map(|dir| inputs::canonicalize(&dir).unwrap_or(dir))
         .collect();
     dirs.sort();
     dirs.dedup();
@@ -3702,10 +3768,10 @@ fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(
     let dir = pom_path.parent().unwrap_or(Path::new("."));
     for module in &raw.modules {
         let mut path = dir.join(module);
-        if path.is_dir() {
+        if path.probe_dir() {
             path = path.join("pom.xml");
         }
-        if path.is_file() {
+        if path.probe_file() {
             visit_reactor(&path, out, visit);
         }
     }
@@ -3718,7 +3784,7 @@ fn source_path(eff: &Effective, dir: &str) -> PathBuf {
 
 fn without_parent_dirs(path: PathBuf) -> PathBuf {
     if path.components().any(|part| part == Component::ParentDir) {
-        crate::canonicalize(&path).unwrap_or(path)
+        inputs::canonicalize(&path).unwrap_or(path)
     } else {
         path
     }
@@ -3730,7 +3796,7 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
     let mut add = |path: PathBuf, kind, configured| {
         let path = without_parent_dirs(path);
         // 显式配置的目录可能稍后才创建。
-        let keep = match path.metadata() {
+        let keep = match path.probe() {
             Ok(metadata) => metadata.is_dir(),
             Err(err) => configured && err.kind() == std::io::ErrorKind::NotFound,
         };
@@ -3760,10 +3826,16 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
         add(eff.dir.join("src/test/groovy"), SourceRootKind::Test, false);
     }
     // 注解处理器等生成的源码
-    for generated in ["target/generated-sources", "target/generated-test-sources"] {
-        if let Ok(entries) = std::fs::read_dir(eff.dir.join(generated)) {
-            for entry in entries.flatten() {
-                add(entry.path(), SourceRootKind::Generated, false);
+    for (generated, kind) in [
+        ("target/generated-sources", SourceRootKind::Generated),
+        (
+            "target/generated-test-sources",
+            SourceRootKind::GeneratedTest,
+        ),
+    ] {
+        if let Ok(entries) = inputs::read_dir(eff.dir.join(generated)) {
+            for entry in entries {
+                add(entry.path(), kind, false);
             }
         }
     }
@@ -3783,19 +3855,25 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
     }
     // `skipAddSource` / `skipAddTestSource` 也可以用属性设置
     let mut properties = eff.properties.keys();
-    let added_unclear = eff.added_sources.iter().any(|added| added.id.is_none())
+    let has_plugin_config = eff.added_sources.iter().any(|plugin| plugin.has_config);
+    // A sources-only plugin configuration is understood only when exactly one
+    // declaration is inherited from the active POM model. Another declaration
+    // (even without its own execution) can change the effective configuration.
+    let simple_plugin_config =
+        matches!(eff.added_sources.as_slice(), [plugin] if plugin.simple_config);
+    let added_unclear = (has_plugin_config && !simple_plugin_config)
         || properties.any(|name| name.starts_with("buildhelper."));
+    let executions = || {
+        eff.added_sources
+            .iter()
+            .flat_map(|plugin| &plugin.executions)
+    };
     // 同一个 id 的 execution 写了几处时 Maven 会合并
     let written_once = |added: &&AddedSources| {
-        let mut others = eff
-            .added_sources
-            .iter()
-            .filter(|other| other.id == added.id);
+        let mut others = executions().filter(|other| other.id == added.id);
         others.nth(1).is_none()
     };
-    let added: Vec<&[Vec<String>; 2]> = eff
-        .added_sources
-        .iter()
+    let added: Vec<&[Vec<String>; 2]> = executions()
         .filter(|_| !added_unclear)
         .filter(written_once)
         .filter_map(|added| added.dirs.as_ref())
@@ -4011,7 +4089,7 @@ fn order_dependency_list(listed: &mut [ListedDependency], classpath: &str) {
     if paths.len() != listed.len() {
         return;
     }
-    let normalize = |path: &Path| crate::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let normalize = |path: &Path| inputs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut ranks = FxHashMap::default();
     for (index, path) in paths.iter().enumerate() {
         if ranks.insert(normalize(path), index).is_some() {
@@ -4041,9 +4119,9 @@ fn read_dependency_lists(module_dirs: &[PathBuf]) -> DependencyLists {
     for dir in module_dirs {
         let file = dir.join(DEPENDENCY_LIST_FILE);
         let classpath_file = dir.join(DEPENDENCY_CLASSPATH_FILE);
-        let classpath = std::fs::read_to_string(&classpath_file).ok();
+        let classpath = inputs::read_to_string(&classpath_file).ok();
         let _ = std::fs::remove_file(&classpath_file);
-        let Ok(content) = std::fs::read_to_string(&file) else {
+        let Ok(content) = inputs::read_to_string(&file) else {
             continue;
         };
         let _ = std::fs::remove_file(&file);
@@ -4099,7 +4177,113 @@ pub fn import(roots: &[MavenRoot]) -> Vec<Option<MavenImport>> {
     import_with(roots, &resolved_setup())
 }
 
+/// 和 [`import`] 一样，但是不运行 Maven：要运行它才能确定的工程先用静态解析的结果，由返回的
+/// [`DeferredMaven`] 在后台运行。它的结果留在本进程的缓存里，下次导入直接用。
+pub(crate) fn import_deferring(
+    roots: Vec<MavenRoot>,
+) -> (Vec<Option<MavenImport>>, Option<DeferredMaven>) {
+    import_deferring_with(roots, resolved_setup())
+}
+
+fn import_deferring_with(
+    roots: Vec<MavenRoot>,
+    setup: ResolvedSetup,
+) -> (Vec<Option<MavenImport>>, Option<DeferredMaven>) {
+    let (mut imports, module_dirs) = import_in(&roots, &setup, true);
+    if module_dirs.is_empty() {
+        return (imports, None);
+    }
+    let before = imports.iter().map(|i| i.as_ref().map(Resolution::of));
+    let before = before.collect();
+    for import in imports.iter_mut().flatten() {
+        // Maven 可能会补上它们：运行完再提示
+        import.messages.clear();
+        import.notes = MavenNotes::default();
+    }
+    let deferred = DeferredMaven {
+        roots,
+        setup,
+        before,
+        module_dirs,
+    };
+    (imports, Some(deferred))
+}
+
+/// 导入先用了静态解析的结果，还没有运行的 Maven。
+#[derive(Debug)]
+pub struct DeferredMaven {
+    roots: Vec<MavenRoot>,
+    setup: ResolvedSetup,
+    before: Vec<Option<Resolution>>,
+    module_dirs: Vec<PathBuf>,
+}
+
+/// [`DeferredMaven::run`] 的结果。
+#[derive(Debug)]
+pub struct MavenOutcome {
+    /// 和静态解析的结果不同，要重新导入
+    pub changed: bool,
+    /// 要告诉用户的问题：仍然缺的依赖、失败的运行
+    pub messages: Vec<String>,
+}
+
+/// 后台运行一次只有一个：被取代的那个可能还在收尾，两个会写同一个输出文件。
+static BACKGROUND_RUN: Mutex<()> = Mutex::new(());
+
+impl DeferredMaven {
+    /// 等 Maven 结果的那些工程的模块目录。
+    pub fn module_dirs(&self) -> &[PathBuf] {
+        &self.module_dirs
+    }
+
+    /// 运行 Maven，直到结束或者 `cancel` 取消；取消了时返回 `None`，不留下任何结果。
+    pub fn run(self, cancel: &MavenCancel) -> Option<MavenOutcome> {
+        let _one = BACKGROUND_RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = cancel.enter();
+        let (imports, _) = import_in(&self.roots, &self.setup, false);
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let after = imports.iter().map(|i| i.as_ref().map(Resolution::of));
+        let changed = !after.eq(self.before);
+        let mut messages = Vec::new();
+        let mut notes = MavenNotes::default();
+        for import in imports.into_iter().flatten() {
+            messages.extend(import.messages);
+            notes.merge(import.notes);
+        }
+        messages.extend(notes.into_messages());
+        Some(MavenOutcome {
+            changed,
+            messages: distinct(messages),
+        })
+    }
+}
+
+/// 导入结果里影响工程模型的部分。
+#[derive(Debug, PartialEq)]
+struct Resolution {
+    modules: Vec<ModuleData>,
+    libraries: Vec<LibraryData>,
+    unresolved: Vec<crate::UnresolvedDep>,
+    toolchain_jdk: Option<u32>,
+    versions: FxHashMap<PathBuf, String>,
+}
+
+impl Resolution {
+    fn of(import: &MavenImport) -> Resolution {
+        Resolution {
+            modules: import.modules.clone(),
+            libraries: import.libraries.clone(),
+            unresolved: import.unresolved.clone(),
+            toolchain_jdk: import.toolchain_jdk,
+            versions: import.versions.clone(),
+        }
+    }
+}
+
 /// 要导入的一个 Maven 工程。
+#[derive(Debug)]
 pub struct MavenRoot {
     pub pom: PathBuf,
     pub jdk_version: Option<String>,
@@ -4115,6 +4299,7 @@ type OtherParent<'a> = dyn Fn(&(Coord, String)) -> Option<PathBuf> + 'a;
 
 /// What reading the POMs of a project needs besides the files: found once per project, as it looks
 /// for `mvn` and reads its settings.
+#[derive(PartialEq)]
 struct PomSettings {
     jdk: Option<JavaVersion>,
     user_properties: FxHashMap<String, String>,
@@ -4242,6 +4427,15 @@ fn other_parent(
 }
 
 fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenImport>> {
+    import_in(roots, setup, false).0
+}
+
+/// `defer` 时不运行 Maven，还返回要运行它才能确定的工程的模块目录。
+fn import_in(
+    roots: &[MavenRoot],
+    setup: &ResolvedSetup,
+    defer: bool,
+) -> (Vec<Option<MavenImport>>, Vec<PathBuf>) {
     let mut parents = ParentPoms::default();
     let mut coordinates: Vec<ModuleNames> = Vec::new();
     let mut reactors = Vec::new();
@@ -4254,10 +4448,19 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
     let find_for = |index| move |key: &(Coord, String)| other_parent(index, roots, parents, key);
     let mut imports: Vec<Option<MavenImport>> = Vec::new();
     let mut waiting: Vec<(usize, ResolvedRoot)> = Vec::new();
+    let mut deferred = Vec::new();
     for ((i, root), (settings, poms)) in roots.iter().enumerate().zip(reactors) {
         let find_parent = find_for(i);
-        let resolved = resolve_root(root, settings, poms, setup, &find_parent);
+        let resolved = resolve_root(root, settings, poms, setup, &find_parent, defer);
         imports.push(match resolved {
+            Some(resolved) if defer => {
+                let dirs = module_dirs(&resolved.poms);
+                let (import, complete) = resolved.finish_static(setup, &find_parent);
+                if !complete {
+                    deferred.extend(dirs);
+                }
+                Some(import)
+            }
             Some(resolved)
                 if roots.len() > 1 && can_share_run(i, &resolved, setup, &coordinates) =>
             {
@@ -4273,7 +4476,8 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
     for (i, resolved) in waiting {
         imports[i] = Some(resolved.finish(setup, &find_for(i)));
     }
-    imports
+    with_remembered(|all| all.retain(|(pom, _), _| roots.iter().any(|root| root.pom == *pom)));
+    (imports, deferred)
 }
 
 /// 静态解析、下载过缺件的工程。
@@ -4285,6 +4489,8 @@ struct ResolvedRoot<'a> {
     elapsed: Duration,
     /// 还缺构件，要用 Maven 解析出的依赖
     listing: Option<Listing>,
+    /// 有还没让 Maven 下载过的缺件，留到后台
+    fetch_deferred: bool,
 }
 
 struct Listing {
@@ -4307,6 +4513,10 @@ fn covers(confirmed: &[PathBuf], import: &MavenImport) -> bool {
 
 impl Listing {
     fn set(&mut self, lists: DependencyLists, confirmed: Vec<PathBuf>) {
+        // 中途取消的运行没有列完
+        if maven_cancelled() {
+            return;
+        }
         if let Ok(mut cache) = DEPENDENCY_LIST_CACHE.lock() {
             let entry = (self.snapshot.clone(), lists.clone(), confirmed.clone());
             cache.insert(self.cache_key.clone(), entry);
@@ -4317,6 +4527,37 @@ impl Listing {
 }
 
 impl ResolvedRoot<'_> {
+    fn import_listed(
+        &self,
+        lists: &DependencyLists,
+        setup: &ResolvedSetup,
+        other_parent: &OtherParent,
+    ) -> MavenImport {
+        self.settings.apply();
+        let _memo = LocalParentsMemo::start();
+        import_once(&self.poms, &setup.repo, Some(lists), Some(other_parent)).0
+    }
+
+    /// 不运行 Maven 能得到的结果，和它是不是已经完整（不缺构件，或者上次运行的结果还能用）。
+    fn finish_static(
+        self,
+        setup: &ResolvedSetup,
+        other_parent: &OtherParent,
+    ) -> (MavenImport, bool) {
+        if self.fetch_deferred {
+            return (self.import, false);
+        }
+        let Some(listing) = &self.listing else {
+            return (self.import, true);
+        };
+        let Some(lists) = &listing.lists else {
+            return (self.import, false);
+        };
+        let import = self.import_listed(lists, setup, other_parent);
+        let complete = covers(&listing.confirmed, &import);
+        (import, complete)
+    }
+
     /// 没有 Maven 的结果时在这个工程上运行一次，再用它重新解析。
     fn finish(mut self, setup: &ResolvedSetup, other_parent: &OtherParent) -> MavenImport {
         let start = Instant::now();
@@ -4360,13 +4601,14 @@ fn module_dirs(poms: &[PathBuf]) -> Vec<PathBuf> {
     poms.iter().map(dir).collect()
 }
 
-/// 静态解析 `root`，本地仓库里缺的构件让 Maven 下载。
+/// 静态解析 `root`，本地仓库里缺的构件让 Maven 下载；`defer` 时只记下要下载。
 fn resolve_root<'a>(
     root: &'a MavenRoot,
     settings: PomSettings,
     poms: Vec<PathBuf>,
     setup: &ResolvedSetup,
     other_parent: &OtherParent,
+    defer: bool,
 ) -> Option<ResolvedRoot<'a>> {
     let root_pom = root.pom.as_path();
     let start = Instant::now();
@@ -4385,7 +4627,7 @@ fn resolve_root<'a>(
         start.elapsed().as_millis(),
         missing.len()
     );
-    let done = |poms, import, listing| {
+    let done = |poms, import, listing, fetch_deferred| {
         Some(ResolvedRoot {
             root,
             settings,
@@ -4393,14 +4635,15 @@ fn resolve_root<'a>(
             import,
             elapsed: start.elapsed(),
             listing,
+            fetch_deferred,
         })
     };
     if missing.is_empty() {
-        return done(poms, import, None);
+        return done(poms, import, None, false);
     }
     if !root.use_cli {
         tracing::info!("maven.useCli 已关闭，不运行 Maven 下载缺件");
-        return done(poms, import, None);
+        return done(poms, import, None, false);
     }
     // 不能直接在模块目录里让 Maven 解析依赖：兄弟模块没有 install 到本地仓库时整个解析都会失败。
     // 这里的解析结果已经是 Maven 会选的那些版本，把缺的构件逐个交给 Maven 下载就行
@@ -4425,6 +4668,13 @@ fn resolve_root<'a>(
         if batch.is_empty() {
             break;
         }
+        if defer {
+            tracing::info!(
+                "先用静态解析的结果，{} 个缺件在后台让 Maven 下载",
+                batch.len()
+            );
+            return done(poms, import, None, true);
+        }
         batch.sort_by(|a, b| {
             (&a.group, &a.artifact, &a.version).cmp(&(&b.group, &b.artifact, &b.version))
         });
@@ -4436,11 +4686,15 @@ fn resolve_root<'a>(
             batch[0].version
         );
         fetch_artifacts(root_pom, &batch, &repositories, setup);
+        if maven_cancelled() {
+            // 没有下载完，不能记成下载不到
+            return done(poms, import, None, false);
+        }
         fetched_any = true;
         requested.extend(batch);
         (import, missing) = import_once(&poms, repo, None, Some(other_parent));
         if missing.is_empty() {
-            return done(poms, import, None);
+            return done(poms, import, None, false);
         }
     }
     if let Ok(mut set) = FAILED_FETCHES.lock() {
@@ -4497,7 +4751,7 @@ fn resolve_root<'a>(
         confirmed: confirmed.unwrap_or_default(),
         failure: None,
     };
-    done(poms, import, Some(listing))
+    done(poms, import, Some(listing), false)
 }
 
 /// 一个工程各模块的 (groupId, artifactId)。
@@ -4548,7 +4802,7 @@ const RUN_ALONE: [&str; 7] = [
 
 /// [`fetch_artifacts`] 的临时 POM 读不到 `.mvn`：里面的设置肯定不影响 Maven 能下载到什么、运行哪些模块。
 fn same_downloads(mvn_dir: &Path) -> bool {
-    let read = |name: &str| std::fs::read_to_string(mvn_dir.join(name)).unwrap_or_default();
+    let read = |name: &str| inputs::read_to_string(mvn_dir.join(name)).unwrap_or_default();
     let (maven, jvm) = (read("maven.config"), read("jvm.config"));
     let harmless = |arg: &str| {
         let thread_count = arg
@@ -4560,7 +4814,7 @@ fn same_downloads(mvn_dir: &Path) -> bool {
     };
     let network = ["http", "proxy", "ssl", "repo"];
     let both = format!("{maven}{jvm}").to_lowercase();
-    !mvn_dir.join("extensions.xml").exists()
+    !mvn_dir.join("extensions.xml").probe().is_ok()
         && maven.split_whitespace().all(harmless)
         && !network.iter().any(|word| both.contains(word))
 }
@@ -4601,7 +4855,7 @@ fn can_share_run(
             .iter()
             .any(|module| of_another_root(index, coordinates, &module.group, &module.artifact))
         && !facts.files.iter().any(|file| {
-            let text = std::fs::read(file).unwrap_or_default();
+            let text = inputs::read(file).unwrap_or_default();
             let text = String::from_utf8_lossy(&text);
             RUN_ALONE.iter().any(|word| text.contains(word))
         })
@@ -4690,7 +4944,7 @@ fn combined_run(
     let created = temporary_dir("list");
     std::fs::create_dir(&created).ok()?;
     // Maven 把 `<module>` 当成相对路径，按字面化简其中的 `..`
-    let dir = crate::canonicalize(&created).unwrap_or_else(|_| created.clone());
+    let dir = inputs::canonicalize(&created).unwrap_or_else(|_| created.clone());
     let modules: Option<String> = poms
         .iter()
         .map(|pom| {
@@ -4931,9 +5185,122 @@ pub(crate) fn temporary_dir(purpose: &str) -> PathBuf {
     ))
 }
 
+/// Everything [`resolve_once`] gets besides the file system and `other_parent`. The environment
+/// (`${env.X}`) does not change while the process runs.
+#[derive(PartialEq)]
+struct ImportKey {
+    /// As text: two spellings of a path can be equal, but the result has them as given
+    poms: Vec<OsString>,
+    repo: OsString,
+    cli_lists: Option<DependencyLists>,
+    settings: PomSettings,
+    /// Of the messages
+    lang: base_db::Lang,
+}
+
+struct Remembered {
+    key: ImportKey,
+    other_parents: FxHashMap<(Coord, String), Option<OsString>>,
+    inputs: Inputs,
+    result: (MavenImport, FxHashSet<MissingArtifact>),
+}
+
+/// The last import of each root POM, without and with the lists of Maven.
+type RememberedImports = FxHashMap<(PathBuf, bool), Remembered>;
+
+/// A run of Maven in the background neither uses nor changes them: a newer import can replace it at any
+/// moment, and must not find what it left.
+fn with_remembered<T: Default>(f: impl FnOnce(&mut RememberedImports) -> T) -> T {
+    let f = |all: &mut RememberedImports| {
+        if maven_in_background() {
+            T::default()
+        } else {
+            f(all)
+        }
+    };
+    #[cfg(not(test))]
+    {
+        static ALL: LazyLock<Mutex<RememberedImports>> = LazyLock::new(Mutex::default);
+        f(&mut ALL.lock().unwrap_or_else(|err| err.into_inner()))
+    }
+    // Tests run side by side in one process, and each import forgets the projects it does not have
+    #[cfg(test)]
+    {
+        thread_local!(static ALL: std::cell::RefCell<RememberedImports> = std::cell::RefCell::default());
+        ALL.with_borrow_mut(f)
+    }
+}
+
+/// [`resolve_once`], or its last result when nothing it depends on has changed. A project is always
+/// resolved as a whole.
+fn import_once(
+    poms: &[PathBuf],
+    repo: &Path,
+    cli_lists: Option<&DependencyLists>,
+    other_parent: Option<&OtherParent>,
+) -> (MavenImport, FxHashSet<MissingArtifact>) {
+    let key = ImportKey {
+        poms: poms.iter().map(|pom| pom.clone().into()).collect(),
+        repo: repo.into(),
+        cli_lists: cli_lists.cloned(),
+        settings: PomSettings::current(),
+        lang: base_db::lang(),
+    };
+    let find_parent = |key: &(Coord, String)| other_parent.and_then(|find| find(key));
+    let slot = (
+        poms.first().cloned().unwrap_or_default(),
+        cli_lists.is_some(),
+    );
+    // Taken out, so that the lock is not held while files are read
+    if let Some(last) = with_remembered(|all| all.remove(&slot)) {
+        if last.key == key
+            && last
+                .other_parents
+                .iter()
+                .all(|(key, was)| find_parent(key).map(OsString::from) == *was)
+            && last.inputs.unchanged()
+        {
+            let result = last.result.clone();
+            #[cfg(test)]
+            {
+                forget_local_parents();
+                let again = resolve_once(poms, repo, cli_lists, other_parent);
+                tests::assert_same_import(&result, &again);
+            }
+            with_remembered(|all| all.insert(slot, last));
+            return result;
+        }
+    }
+    #[cfg(test)]
+    tests::RESOLVED.with(|count| count.set(count.get() + 1));
+    // What another project has read is not recorded for this one
+    forget_local_parents();
+    let other_parents = std::cell::RefCell::new(FxHashMap::default());
+    let ask = |key: &(Coord, String)| {
+        let answer = find_parent(key);
+        let new = answer.clone().map(OsString::from);
+        let old = other_parents.borrow_mut().insert(key.clone(), new.clone());
+        if old.is_some_and(|old| old != new) {
+            inputs::unsettle();
+        }
+        answer
+    };
+    let (result, inputs) = inputs::record(|| resolve_once(poms, repo, cli_lists, Some(&ask)));
+    if let Some(inputs) = inputs {
+        let last = Remembered {
+            key,
+            other_parents: other_parents.into_inner(),
+            inputs,
+            result: result.clone(),
+        };
+        with_remembered(|all| all.insert(slot, last));
+    }
+    result
+}
+
 /// 静态解析一遍：本地仓库里有什么就用什么。`cli_lists` 是 Maven 解析出的各模块依赖
 /// （模块目录 → 依赖列表），有缺件的模块改用它。
-fn import_once(
+fn resolve_once(
     poms: &[PathBuf],
     repo: &Path,
     cli_lists: Option<&DependencyLists>,
@@ -5056,7 +5423,7 @@ fn import_once(
                     if artifact_extension(&dep.kind) != "jar" {
                         continue;
                     }
-                    let Some(jar) = dep.file.clone().filter(|f| f.is_file()) else {
+                    let Some(jar) = dep.file.clone().filter(|f| f.probe_file()) else {
                         continue;
                     };
                     let sources =
@@ -5066,7 +5433,7 @@ fn import_once(
                         &mut import,
                         name,
                         jar,
-                        sources.is_file().then_some(sources),
+                        sources.probe_file().then_some(sources),
                     ))
                 };
                 match dependencies
@@ -5221,6 +5588,335 @@ fn import_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How often a project was resolved instead of reused.
+        pub(super) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Every import that is reused in a test is also resolved again and compared.
+    pub(super) fn assert_same_import(
+        reused: &(MavenImport, FxHashSet<MissingArtifact>),
+        fresh: &(MavenImport, FxHashSet<MissingArtifact>),
+    ) {
+        fn sorted<T: std::fmt::Debug>(items: impl IntoIterator<Item = T>) -> Vec<String> {
+            let mut items: Vec<String> = items.into_iter().map(|i| format!("{i:?}")).collect();
+            items.sort();
+            items
+        }
+        let all = |(import, missing): &(MavenImport, FxHashSet<MissingArtifact>)| {
+            // Every field: a new one has to be compared too
+            let MavenImport {
+                modules,
+                libraries,
+                messages,
+                unresolved,
+                toolchain_jdk,
+                versions,
+                notes,
+                facts,
+            } = import;
+            let CombineFacts {
+                incomplete_modules,
+                repository_modules,
+                unreadable,
+                files,
+                other_parents,
+            } = facts;
+            [
+                format!(
+                    "{modules:#?} {libraries:#?} {messages:#?} {unresolved:#?} {toolchain_jdk:?}"
+                ),
+                format!("{notes:#?} {incomplete_modules:#?} {unreadable:?}"),
+                sorted(versions).join("\n"),
+                sorted(repository_modules).join("\n"),
+                sorted(files).join("\n"),
+                sorted(other_parents).join("\n"),
+                sorted(missing).join("\n"),
+            ]
+        };
+        assert_eq!(all(reused), all(fresh));
+    }
+
+    /// What is read past `inputs` is not compared, and an import would be reused although it changed.
+    #[test]
+    fn files_are_only_read_through_inputs() {
+        let sources = [
+            include_str!("maven.rs"),
+            include_str!("eclipse.rs"),
+            include_str!("xml.rs"),
+        ];
+        for source in sources {
+            for direct in [
+                "fs::read",
+                "fs::metadata",
+                "fs::symlink_metadata",
+                "fs::exists",
+                "fs::canonicalize",
+                "File::open",
+                "crate::canonicalize",
+                ".is_file()",
+                ".exists()",
+                ".try_exists()",
+                ".metadata()",
+                ".symlink_metadata()",
+                ".is_dir()",
+                ".is_symlink()",
+                ".canonicalize()",
+                ".read_dir()",
+                ".read_link()",
+            ] {
+                let mut code = source.lines().take_while(|line| *line != "mod tests {");
+                // Asks what was read already
+                let known = |line: &str| {
+                    line.contains("metadata.is_dir()") || line.contains("kind.is_dir()")
+                };
+                let found = code.find(|line| line.contains(direct) && !known(line));
+                assert_eq!(found, None, "{direct}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_is_resolved_again_when_something_it_read_changes() {
+        let dir = temp_dir("reuse-import");
+        let repo = dir.join("repo");
+        let project = |artifact: &str, version: &str, body: &str| {
+            format!(
+                "<project><groupId>g</groupId><artifactId>{artifact}</artifactId><version>{version}</version>{body}</project>"
+            )
+        };
+        let file = |artifact: &str, version: &str, ext: &str| {
+            repo.join(format!("g/{artifact}/{version}/{artifact}-{version}{ext}"))
+        };
+        let install = |artifact: &str, version: &str, body: &str| {
+            let pom = project(artifact, version, body);
+            write(&file(artifact, version, ".pom"), &pom);
+            write(&file(artifact, version, ".jar"), "");
+        };
+        let managed = |version: &str| {
+            format!(
+                "<packaging>pom</packaging><dependencyManagement><dependencies><dependency>\
+                 <groupId>g</groupId><artifactId>managed</artifactId><version>{version}</version>\
+                 </dependency></dependencies></dependencyManagement>"
+            )
+        };
+        install("lib", "1", "");
+        let lib = |ext: &str| file("lib", "1", ext);
+        install("managed", "1", "");
+        install("managed", "2", "");
+        install("ranged", "1.0", "");
+        install("bom", "1", &managed("1"));
+        let parent = dir.join("work/pom.xml");
+        let parent_text = |value: &str| {
+            project(
+                "parent",
+                "1",
+                &format!("<packaging>pom</packaging><properties><p>{value}</p></properties>"),
+            )
+        };
+        write(&parent, &parent_text("a"));
+        let app = dir.join("work/app/pom.xml");
+        let app_text = |lib_version: &str| {
+            format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent>\
+                 <artifactId>app</artifactId>\
+                 <dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>bom</artifactId>\
+                 <version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement>\
+                 <dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>{lib_version}</version></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>managed</artifactId></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>ranged</artifactId><version>[1,9)</version></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>snap</artifactId><version>1-SNAPSHOT</version></dependency>\
+                 </dependencies>\
+                 <profiles><profile><id>f</id><activation><file><exists>marker</exists></file></activation>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>gone</artifactId><version>1</version></dependency></dependencies>\
+                 </profile></profiles></project>"
+            )
+        };
+        write(&app, &app_text("1"));
+        let base = dir.join("work/app");
+        write(&base.join("src/main/java/A.java"), "class A {}");
+        let other = std::cell::RefCell::new(None);
+        // Whether the import was reused; that it is the right one is checked by `import_once`
+        let reused = |what: &str| {
+            let before = RESOLVED.get();
+            let find = |_: &(Coord, String)| other.borrow().clone();
+            super::import_once(std::slice::from_ref(&app), &repo, None, Some(&find));
+            let first = RESOLVED.get() == before;
+            super::import_once(std::slice::from_ref(&app), &repo, None, Some(&find));
+            assert_eq!(
+                RESOLVED.get(),
+                before + usize::from(!first),
+                "{what}: twice"
+            );
+            first
+        };
+        assert!(!reused("the first import"));
+        // The same file, but the result has the path as it was given
+        let respelled = base.join("./pom.xml");
+        let import =
+            |pom: &PathBuf| super::import_once(std::slice::from_ref(pom), &repo, None, None).0;
+        assert_eq!(respelled, app);
+        for pom in [&app, &respelled] {
+            assert_eq!(
+                import(pom).modules[0].root.as_os_str(),
+                pom.parent().unwrap().as_os_str()
+            );
+        }
+        assert!(!reused("the first path"));
+        // Not read by the import: the class path compares the archives
+        write(&lib(".jar"), "another jar");
+        write(&base.join("src/main/java/B.java"), "class B {}");
+        write(&dir.join("work/other/pom.xml"), &project("other", "1", ""));
+        assert!(reused("nothing it reads"));
+
+        let changes: [(&str, &dyn Fn()); 17] = [
+            // As long as before, and maybe at the same time for the file system
+            ("its POM", &|| write(&app, &app_text("2"))),
+            ("its POM back", &|| write(&app, &app_text("1"))),
+            ("the parent", &|| write(&parent, &parent_text("b"))),
+            ("the BOM", &|| install("bom", "1", &managed("2"))),
+            ("sources appear", &|| write(&lib("-sources.jar"), "")),
+            ("a jar is removed", &|| {
+                std::fs::remove_file(lib(".jar")).unwrap()
+            }),
+            ("a jar comes back", &|| write(&lib(".jar"), "")),
+            ("a newer version", &|| install("ranged", "1.1", "")),
+            ("a snapshot is installed", &|| {
+                install("snap", "1-SNAPSHOT", "")
+            }),
+            ("the POM of the snapshot", &|| {
+                let body = dep("managed", "");
+                let body = format!("<dependencies>{body}</dependencies>");
+                write(
+                    &file("snap", "1-SNAPSHOT", ".pom"),
+                    &project("snap", "1-SNAPSHOT", &body),
+                )
+            }),
+            ("the file of a profile", &|| write(&base.join("marker"), "")),
+            ("generated sources", &|| {
+                write(&base.join("target/generated-sources/gen/B.java"), "")
+            }),
+            ("Eclipse source folders", &|| {
+                write(
+                    &base.join(".classpath"),
+                    "<classpath><classpathentry kind=\"src\" path=\"extra\"/></classpath>",
+                )
+            }),
+            ("the Eclipse source folder appears", &|| {
+                write(&base.join("extra/C.java"), "")
+            }),
+            ("a user property", &|| {
+                let properties = [("p".to_owned(), "c".to_owned())];
+                USER_PROPERTIES.set(properties.into_iter().collect())
+            }),
+            ("the language", &|| {
+                let other = match base_db::lang() {
+                    base_db::Lang::Zh => base_db::Lang::En,
+                    base_db::Lang::En => base_db::Lang::Zh,
+                };
+                base_db::set_lang(other)
+            }),
+            ("the parent is gone", &|| {
+                std::fs::remove_file(&parent).unwrap()
+            }),
+        ];
+        for (what, change) in changes {
+            change();
+            assert!(!reused(what), "{what}");
+        }
+        // The parent in another project of the window
+        let elsewhere = dir.join("elsewhere/pom.xml");
+        write(&elsewhere, &parent_text("a"));
+        other.replace(Some(elsewhere.clone()));
+        assert!(!reused("another project has the parent"));
+        write(&elsewhere, &parent_text("d"));
+        assert!(!reused("the parent in another project"));
+        // Found for one module and not for the other: neither answer stands for the import
+        let second = dir.join("work/second/pom.xml");
+        write(
+            &second,
+            &app_text("1").replace("<artifactId>app<", "<artifactId>second<"),
+        );
+        let poms = [app.clone(), second];
+        let asked = std::cell::Cell::new(0);
+        let find = |_: &(Coord, String)| {
+            asked.set(asked.get() + 1);
+            (asked.get() > 1).then(|| elsewhere.clone())
+        };
+        let before = RESOLVED.get();
+        for _ in 0..2 {
+            super::import_once(&poms, &repo, None, Some(&find));
+        }
+        assert!(asked.get() > 1);
+        assert_eq!(RESOLVED.get(), before + 2, "two answers for one parent");
+        USER_PROPERTIES.set(FxHashMap::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_changed_project_is_resolved_again() {
+        let dir = temp_dir("reuse-projects");
+        let repo = dir.join("repo");
+        install_relocated_to_own_version(&repo);
+        install_version(&repo, "new", "2", "");
+        install_version(&repo, "lib", "1", "");
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let pom = |project: &str, dependency: &str| {
+            let text = format!(
+                "<project><groupId>g</groupId><artifactId>{project}</artifactId><version>1</version>                 <dependencies>{}</dependencies></project>",
+                with_version(dep(dependency, ""), "1")
+            );
+            write(&dir.join(project).join("pom.xml"), &text);
+        };
+        pom("app", "old");
+        pom("other", "old");
+        // How many projects were resolved, and the jars of the first one
+        let import = |projects: &[&str]| {
+            let roots: Vec<_> = projects
+                .iter()
+                .map(|project| MavenRoot {
+                    pom: dir.join(project).join("pom.xml"),
+                    jdk_version: None,
+                    use_cli: false,
+                    windows: vec![(0, dir.clone())],
+                })
+                .collect();
+            let before = RESOLVED.get();
+            let imports = super::import_with(&roots, &setup);
+            let first = imports.into_iter().next().unwrap().unwrap();
+            let jars = first.libraries.iter().map(|lib| {
+                let name = lib.jar.file_name().unwrap();
+                name.to_str().unwrap().to_owned()
+            });
+            (RESOLVED.get() - before, jars.collect::<Vec<_>>().join(" "))
+        };
+        let both = ["app", "other"];
+        assert_eq!(import(&both), (2, "new-1.jar".to_owned()));
+        assert_eq!(import(&both), (0, "new-1.jar".to_owned()));
+        pom("app", "lib");
+        assert_eq!(import(&both), (1, "lib-1.jar".to_owned()));
+        // Only the project that is relocated by the changed POM
+        let old = repo.join("g/old/1/old-1.pom");
+        let text = std::fs::read_to_string(&old).unwrap();
+        write(
+            &old,
+            &text.replace(
+                "<version>1</version></parent>",
+                "<version>2</version></parent>",
+            ),
+        );
+        assert_eq!(import(&["other", "app"]), (1, "new-2.jar".to_owned()));
+        // A project that is not open anymore is forgotten
+        assert_eq!(import(&["app"]).0, 0);
+        assert_eq!(import(&both).0, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Maven keeps such a dependency off the main class path too, so it must not become `compile`
     #[test]
@@ -7890,6 +8586,59 @@ mod tests {
         assert_eq!(import("", "", skip, &borrow_main), [main, test]);
         assert_eq!(import("", "", "<packaging>pom</packaging>", ""), ["", ""]);
 
+        // A plugin-level sources-only configuration is shared by executions
+        // which have no configuration of their own. Maven applies it in the
+        // declaring module and in an inheriting module, before the appropriate
+        // compilation phase.
+        let plugin_config = |config: &str, executions: &str| {
+            format!("<plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId>\
+                     {config}<executions>{executions}</executions></plugin>")
+        };
+        let sources = "<configuration><sources><source>${project.basedir}/../shared/java</source></sources></configuration>";
+        let goal = |name: &str, head: &str| {
+            format!(
+                "<execution><id>{name}</id>{head}<goals><goal>{name}</goal></goals></execution>"
+            )
+        };
+        let plugin_main = plugin_config(sources, &goal("add-source", ""));
+        let plugin_test = plugin_config(sources, &goal("add-test-source", ""));
+        assert_eq!(import("", "", "", &plugin_main), [&*borrowed, test]);
+        assert_eq!(import(&plugin_main, "", "", ""), [&*borrowed, test]);
+        assert_eq!(import("", "", "", &plugin_test), [main, &*test_borrowed]);
+        assert_eq!(import(&plugin_test, "", "", ""), [main, &*test_borrowed]);
+        let both = plugin_config(
+            sources,
+            &(goal("add-source", "") + &goal("add-test-source", "")),
+        );
+        assert_eq!(import("", "", "", &both), [&*borrowed, &*test_borrowed]);
+
+        // Do not guess configuration merging, skip properties, late lifecycle
+        // phases or the activation of a managed-only plugin.
+        for plugins in [
+            plugin_config(
+                &sources.replace(
+                    "</configuration>",
+                    "<skipAddSource>true</skipAddSource></configuration>",
+                ),
+                &goal("add-source", ""),
+            ),
+            plugin_config(
+                &sources.replace("<sources>", "<sources combine.children=\"append\">"),
+                &goal("add-source", ""),
+            ),
+            plugin_config(sources, &execution("add-source", "", "add-source", "")),
+            plugin_config(sources, &goal("add-source", &phase("process-classes"))),
+            plugin_config(sources, &goal("add-source", &phase("none"))),
+            plugin_config(sources, &goal("add-source", "<inherited>false</inherited>")),
+            plugin_main.replace("org.codehaus.mojo", "other.group"),
+        ] {
+            assert_eq!(import("", "", "", &plugins), [main, test], "{plugins}");
+        }
+        assert_eq!(import("", &plugin_main, "", ""), [main, test]);
+        assert_eq!(import(&plugin_main, "", "", &helper("")), [main, test]);
+        assert_eq!(import(&plugin_main, "", "", &borrow_main), [main, test]);
+        assert_eq!(import("", "", skip, &plugin_main), [main, test]);
+
         // 编译其中的哪些文件
         let head = "<properties><skipped>demo/skip/**</skipped></properties>";
         let excludes = config("<excludes><exclude>${skipped}</exclude></excludes>");
@@ -7987,7 +8736,7 @@ mod tests {
     fn source_ownership_and_encoding_agree_on_overlapping_roots() {
         use base_db::{
             ModuleId, ProjectGraph,
-            SourceRootKind::{Generated, Main, Test},
+            SourceRootKind::{Generated, GeneratedTest, Main, Test},
         };
 
         let module = |dir: &str, encoding: &str, roots: &[(&str, SourceRootKind)]| {
@@ -8021,6 +8770,9 @@ mod tests {
                         ("/workspace/app/src/test", Test),
                         ("/workspace/app/src/generated", Generated),
                         ("/workspace/app/src/generated", Test),
+                        ("/workspace/app/src/generated/tests", GeneratedTest),
+                        ("/workspace/app/src/explicit", Main),
+                        ("/workspace/app/src/explicit", GeneratedTest),
                     ],
                 ),
                 module(
@@ -8037,6 +8789,7 @@ mod tests {
             ..ProjectGraph::default()
         };
         let encodings = vfs::SourceEncodings::new(graph.source_root_encodings());
+        let index = graph.source_root_index();
         for (path, owner, kind) in [
             (
                 "/workspace/app/src/example/client/Item.java",
@@ -8048,6 +8801,16 @@ mod tests {
                 "/workspace/app/src/generated/Generated.java",
                 ModuleId(1),
                 Generated,
+            ),
+            (
+                "/workspace/app/src/generated/tests/TestGenerated.java",
+                ModuleId(1),
+                GeneratedTest,
+            ),
+            (
+                "/workspace/app/src/explicit/ExplicitMain.java",
+                ModuleId(1),
+                Main,
             ),
             (
                 "/workspace/app/src/nested/java/Nested.java",
@@ -8064,6 +8827,7 @@ mod tests {
             let path = Path::new(path);
             let (module, root) = graph.source_root_of(path).unwrap();
             assert_eq!((module, root.kind), (owner, kind), "{}", path.display());
+            assert_eq!(index.get(path), Some(&(owner, kind)), "{}", path.display());
             assert_eq!(
                 encodings.for_path(path),
                 graph
@@ -10398,6 +11162,219 @@ mod tests {
         };
         import_with(&root, true, None, &other).unwrap();
         assert_eq!(maven_runs(), before + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn import_deferring(
+        root_pom: &Path,
+        setup: &ResolvedSetup,
+    ) -> (MavenImport, Option<DeferredMaven>) {
+        let root = MavenRoot {
+            pom: root_pom.to_path_buf(),
+            jdk_version: None,
+            use_cli: true,
+            windows: Vec::new(),
+        };
+        let (mut imports, deferred) = super::import_deferring_with(vec![root], setup.clone());
+        (imports.pop().unwrap().unwrap(), deferred)
+    }
+
+    #[test]
+    fn deferred_maven_runs_after_the_static_import() {
+        let dir = temp_dir("deferred");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        let root = reactor(
+            &dir,
+            &(dep("lib", "") + &dep("late", "") + &dep("absent", "")),
+        );
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let stub = move |command: &std::process::Command| {
+            if command.get_args().any(|arg| arg == "dependency:resolve") {
+                install(&repo, "late", "");
+            }
+            String::new()
+        };
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+        let names = |import: &MavenImport| -> Vec<String> {
+            import.libraries.iter().map(|l| l.name.clone()).collect()
+        };
+
+        let before = maven_runs();
+        let (import, deferred) = import_deferring(&root, &setup);
+        assert_eq!(maven_runs(), before);
+        assert_eq!(names(&import), ["g:lib:1"]);
+        assert!(import.notes.into_messages().is_empty());
+        let deferred = deferred.unwrap();
+        assert!(deferred.module_dirs().contains(&dir.join("app")));
+
+        // 取消了的运行什么都不留下
+        let cancel = MavenCancel::default();
+        cancel.cancel();
+        assert!(deferred.run(&cancel).is_none());
+        assert_eq!(maven_runs(), before);
+
+        let (_, deferred) = import_deferring(&root, &setup);
+        let outcome = deferred.unwrap().run(&MavenCancel::default()).unwrap();
+        assert_eq!(maven_runs(), before + 2);
+        assert!(outcome.changed);
+        assert!(outcome.messages[0].contains("g:absent:1"));
+
+        // 下次导入直接用它的结果
+        let (import, deferred) = import_deferring(&root, &setup);
+        assert_eq!(maven_runs(), before + 2);
+        assert!(deferred.is_none());
+        assert_eq!(names(&import), ["g:lib:1", "g:late:1"]);
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Projects of one module with one dependency each, resolved as one window.
+    fn deferring_roots(dir: &Path, projects: &[&str]) -> Vec<MavenRoot> {
+        let root = |project: &&str| MavenRoot {
+            pom: dir.join(project).join("pom.xml"),
+            jdk_version: None,
+            use_cli: true,
+            windows: vec![(0, dir.to_path_buf())],
+        };
+        projects.iter().map(root).collect()
+    }
+
+    #[test]
+    fn a_reused_project_still_waits_for_maven() {
+        let dir = temp_dir("deferred-reused");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        let write_pom = |project: &str, deps: &str| {
+            write(&dir.join(project).join("pom.xml"), &pom("g", project, deps));
+        };
+        write_pom("one", &dep("lib", ""));
+        write_pom("two", &dep("late", ""));
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let stub = move |command: &std::process::Command| {
+            if command.get_args().any(|arg| arg == "dependency:resolve") {
+                install(&repo, "late", "");
+            }
+            String::new()
+        };
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+        // How many projects were resolved, the libraries, and where Maven is still awaited
+        let import = || {
+            let before = RESOLVED.get();
+            let (imports, deferred) =
+                super::import_deferring_with(deferring_roots(&dir, &["one", "two"]), setup.clone());
+            let names = imports.iter().flatten().flat_map(|i| &i.libraries);
+            let names: Vec<_> = names.map(|lib| lib.name.clone()).collect();
+            assert!(imports.iter().flatten().all(
+                |i| deferred.is_none() || (i.messages.is_empty() && i.notes.missing.is_empty())
+            ));
+            (RESOLVED.get() - before, names.join(" "), deferred)
+        };
+        let two = [dir.join("two")];
+
+        let (resolved, names, deferred) = import();
+        assert_eq!((resolved, names.as_str()), (2, "g:lib:1"));
+        assert_eq!(deferred.unwrap().module_dirs(), two);
+        // The other project changes before Maven has finished
+        write_pom("one", &(dep("lib", "") + "<!-- -->"));
+        let (resolved, names, deferred) = import();
+        assert_eq!((resolved, names.as_str()), (1, "g:lib:1"));
+        let deferred = deferred.unwrap();
+        assert_eq!(deferred.module_dirs(), two);
+
+        let outcome = deferred.run(&MavenCancel::default()).unwrap();
+        assert!(outcome.changed);
+        // What was resolved before the download is not used any more
+        let (_, names, deferred) = import();
+        assert_eq!(names, "g:lib:1 g:late:1");
+        assert!(deferred.is_none());
+        let (resolved, names, _) = import();
+        assert_eq!((resolved, names.as_str()), (0, "g:lib:1 g:late:1"));
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// It may be replaced by a newer import at any moment, which would use what it left.
+    #[test]
+    fn a_background_run_leaves_remembered_imports_alone() {
+        let dir = temp_dir("deferred-remembered");
+        let projects = ["first", "second", "newer"];
+        for (project, dependency) in projects.into_iter().zip(["late", "absent", "absent"]) {
+            write(
+                &dir.join(project).join("pom.xml"),
+                &pom("g", project, &dep(dependency, "")),
+            );
+        }
+        let remembered = || {
+            let mut imports: Vec<_> = with_remembered(|all| {
+                let missing = |last: &Remembered| last.result.1.len();
+                all.iter()
+                    .map(|(key, last)| (key.clone(), missing(last)))
+                    .collect()
+            });
+            imports.sort();
+            imports
+        };
+        for cancelled in [true, false] {
+            let repo = dir.join(format!("repo-{cancelled}"));
+            let setup = ResolvedSetup {
+                repo: repo.clone(),
+                settings: None,
+                profiles: Vec::new(),
+            };
+            let (_, deferred) =
+                super::import_deferring_with(deferring_roots(&dir, &projects[..2]), setup.clone());
+            // The import that replaces it has one more project
+            super::import_deferring_with(deferring_roots(&dir, &projects), setup);
+            let before = remembered();
+            assert_eq!(before.len(), 3);
+
+            // Cancelled while it downloads for the second project
+            let cancel = MavenCancel::default();
+            let (stop, mut downloads) = (cancel.clone(), 0);
+            let stub = move |command: &std::process::Command| {
+                if command.get_args().any(|arg| arg == "dependency:resolve") {
+                    downloads += 1;
+                    install(&repo, "late", "");
+                    if cancelled && downloads == 2 {
+                        stop.cancel();
+                    }
+                }
+                String::new()
+            };
+            crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+            let outcome = deferred.unwrap().run(&cancel);
+            crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+            assert_eq!(outcome.is_none(), cancelled);
+            assert_eq!(remembered(), before);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_deferred_run_changes_nothing() {
+        let dir = temp_dir("deferred-failed");
+        let repo = dir.join("repo");
+        let root = reactor(&dir, &dep("absent", ""));
+        let setup = ResolvedSetup {
+            repo,
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let (_, deferred) = import_deferring(&root, &setup);
+        let outcome = deferred.unwrap().run(&MavenCancel::default()).unwrap();
+        assert!(!outcome.changed);
+        assert_eq!(outcome.messages.len(), 2, "{:?}", outcome.messages);
+        let (_, deferred) = import_deferring(&root, &setup);
+        assert!(deferred.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -79,6 +79,8 @@ pub(crate) enum VarRef {
         key: jdwp::Value,
         value: jdwp::Value,
     },
+    /// Logical entry getters failed: show raw fields without allowing writes.
+    RawEntry(u64),
 }
 
 /// 线程的 JDWP 对象 ID 和 DAP 线程号之间的对应。DAP 的数字在 JS 客户端里是双精度浮点，

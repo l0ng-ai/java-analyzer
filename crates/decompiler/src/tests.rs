@@ -168,6 +168,244 @@ fn decompile(src: &str, class: &str, debug_info: bool) -> Option<String> {
     Some(text)
 }
 
+/// A constructor receiver remains uninitialized-this across a conditional
+/// argument's normal CFG edges. Recompile the target; the driver is
+/// deliberately not decompiled, so unrelated main-method rendering does
+/// not hide a constructor failure.
+#[test]
+fn decompiles_branching_constructor_arguments() {
+    let src = r#"public class CtorArgs {
+ static String trace = "";
+ final int result;
+ static int mark(int n) { trace += n; return n; }
+ static boolean choose(boolean b) { trace += "C"; return b; }
+ CtorArgs(boolean b) { this(b ? 1 : 2); }
+ CtorArgs(String unused, boolean b) { this(choose(b) ? mark(3) : mark(4)); }
+ CtorArgs(int n) { result = n; }
+ static class Base {
+   final int value;
+   Base(int x) { value = x; }
+ }
+ static class Derived extends Base {
+   Derived(boolean b) { super(b ? mark(6) : mark(7)); }
+ }
+ static class Control {
+   Object selected;
+   Control(boolean b, Object other) { selected = b ? this : other; }
+ }
+}
+"#;
+    let driver = r#"class Driver {
+ public static void main(String[] args) {
+   System.out.println(new CtorArgs(true).result + ":" + new CtorArgs(false).result);
+   CtorArgs.trace = "";
+   System.out.println(new CtorArgs("unused", true).result + ":" + CtorArgs.trace);
+   CtorArgs.trace = "";
+   System.out.println(new CtorArgs("unused", false).result + ":" + CtorArgs.trace);
+   CtorArgs.trace = "";
+   System.out.println(new CtorArgs.Derived(false).value + ":" + CtorArgs.trace);
+   Object other = new Object();
+   CtorArgs.Control first = new CtorArgs.Control(true, other);
+   System.out.println((first.selected == first) + ":" + (new CtorArgs.Control(false, other).selected == other));
+ }
+}
+"#;
+    check_constructor_roundtrip("CtorArgs", src, driver, "1:2\n3:C3\n4:C4\n7:7\ntrue:true\n");
+}
+
+/// Earlier and later argument calls must retain their original order even
+/// though the conditional's branches both forward earlier stack values.
+#[test]
+fn decompiles_constructor_arguments_with_earlier_effects() {
+    let src = r#"public class CtorEarlier {
+ static String trace = "";
+ final int result;
+ static int mark(int n) { trace += n; return n; }
+ static boolean choose(boolean b) { trace += "C"; return b; }
+ CtorEarlier(int n, boolean b) { this(mark(n), choose(b) ? mark(3) : mark(4), mark(5)); }
+ CtorEarlier(int a, int b, int c) { result = a * 100 + b * 10 + c; }
+ static class Base {
+   final int value;
+   Base(int a, int b) { value = a * 10 + b; }
+ }
+ static class Derived extends Base {
+   Derived(boolean b) { super(mark(5), b ? mark(6) : mark(7)); }
+ }
+}
+"#;
+    let driver = r#"class Driver {
+ public static void main(String[] args) {
+   CtorEarlier.trace = "";
+   System.out.println(new CtorEarlier(8, true).result + ":" + CtorEarlier.trace);
+   CtorEarlier.trace = "";
+   System.out.println(new CtorEarlier(9, false).result + ":" + CtorEarlier.trace);
+   CtorEarlier.trace = "";
+   System.out.println(new CtorEarlier.Derived(false).value + ":" + CtorEarlier.trace);
+ }
+}
+"#;
+    check_constructor_roundtrip("CtorEarlier", src, driver, "835:8C35\n945:9C45\n57:57\n");
+}
+
+/// The branches assign a real parameter, not merely forwarding a stack
+/// temporary. Retain the conservative fallback instead of moving those
+/// assignments outside the conditional or emitting statements before this().
+#[test]
+fn constructor_argument_real_local_updates_fail_closed() {
+    let src = r#"public class CtorLocalUpdate {
+ final int value;
+ CtorLocalUpdate(int n, boolean b) { this(b ? ++n : --n); }
+ CtorLocalUpdate(int n) { value = n; }
+}
+"#;
+    let Some(classes) = compile("CtorLocalUpdate.java", src, true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes["CtorLocalUpdate"], &env, &mut stats).unwrap();
+    assert_eq!(stats.methods, 2, "{text}");
+    assert_eq!(stats.decompiled, 1, "{text}");
+    assert_eq!(
+        stats.failures.get("不能将构造器参数还原到首条构造器调用"),
+        Some(&1),
+        "{:?}:\n{text}",
+        stats.failures
+    );
+    assert!(
+        text.contains("CtorLocalUpdate(int n, boolean b) { /* 无法反编译："),
+        "{text}"
+    );
+}
+
+/// Recover a one-use branch-local pattern binding as a guarded cast,
+/// preserving the virtual receiver, null behavior and constructor order.
+#[test]
+fn decompiles_constructor_argument_pattern_receiver() {
+    let src = r#"public class PatternCtor {
+ static String trace = "";
+ final int result;
+ final Object source;
+ static class Value {
+   int read() { trace += "B"; return 7; }
+ }
+ static class More extends Value {
+   @Override int read() { trace += "V"; return 8; }
+ }
+ static int fallback() { trace += "F"; return -1; }
+ PatternCtor(Object x, boolean flag) { this(x, flag, x instanceof Value v ? v.read() : fallback()); }
+ PatternCtor(Object x, boolean flag, int value) { source = x; result = value; }
+ static class Base {
+   final int value;
+   Base(int value) { this.value = value; }
+ }
+ static class Derived extends Base {
+   Derived(Object x) { super(x instanceof Value v ? v.read() : fallback()); }
+ }
+}
+"#;
+    let driver = r#"class Driver {
+ public static void main(String[] args) {
+   PatternCtor.trace = "";
+   Object value = new PatternCtor.More();
+   PatternCtor p = new PatternCtor(value, true);
+   System.out.println(p.result+":"+PatternCtor.trace+":"+(p.source==value));
+   PatternCtor.trace = "";
+   p = new PatternCtor(null, false);
+   System.out.println(p.result+":"+PatternCtor.trace+":"+(p.source==null));
+   PatternCtor.trace = "";
+   p = new PatternCtor("other", true);
+   System.out.println(p.result+":"+PatternCtor.trace);
+   PatternCtor.trace = "";
+   System.out.println(new PatternCtor.Derived(new PatternCtor.Value()).value+":"+PatternCtor.trace);
+ }
+}
+"#;
+    check_constructor_roundtrip(
+        "PatternCtor",
+        src,
+        driver,
+        "8:V:true\n-1:F:true\n-1:F\n7:B\n",
+    );
+}
+
+/// Multiple binding uses or a non-parameter scrutinee are deliberately
+/// outside the narrow constructor pattern rewrite.
+#[test]
+fn constructor_argument_pattern_receiver_fails_closed_for_uncertain_bindings() {
+    let src = r#"public class PatternUnsupported {
+ static class Value { int read(){return 7;} }
+ static Object make(){return new Value();}
+ final int result;
+ PatternUnsupported(Object x){ this(x instanceof Value v ? v.read()+v.read() : 0); }
+ PatternUnsupported(boolean unused){ this(make() instanceof Value v ? v.read() : 0); }
+ PatternUnsupported(int value){ result=value; }
+}
+"#;
+    let Some(classes) = compile("PatternUnsupported.java", src, true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes["PatternUnsupported"], &env, &mut stats).unwrap();
+    assert_eq!(stats.methods, 6, "{text}");
+    assert_eq!(stats.decompiled, 4, "{text}");
+    assert_eq!(
+        stats.failures.get("不能将构造器参数还原到首条构造器调用"),
+        Some(&2),
+        "{:?}:\n{text}",
+        stats.failures
+    );
+}
+
+fn check_constructor_roundtrip(class: &str, src: &str, driver: &str, expected: &str) {
+    let file = format!("{class}.java");
+    let Some(classes) = compile(&file, &format!("{src}\n{driver}"), true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes[class], &env, &mut stats).unwrap();
+    assert!(stats.failures.is_empty(), "{:?}:\n{text}", stats.failures);
+    assert_eq!(stats.methods, stats.decompiled, "{text}");
+    check(&text, &["this(", "super(", " ? "]);
+    let regenerated = compile(&file, &format!("{text}\n{driver}"), true).unwrap();
+    let java_name = format!("java{}", std::env::consts::EXE_SUFFIX);
+    let java = javac().unwrap().with_file_name(java_name);
+    if !java.is_file() {
+        return;
+    }
+    let run = |classes: &HashMap<String, Vec<u8>>| {
+        let dir = std::env::temp_dir().join(format!(
+            "ja-decompiler-ctor-run-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        for (name, bytes) in classes {
+            let path = dir.join(format!("{name}.class"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let result = Command::new(&java)
+            .arg("-cp")
+            .arg(&dir)
+            .arg("Driver")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            result.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    assert_eq!(run(&env.classes), expected);
+    assert_eq!(run(&regenerated), expected, "{text}");
+}
+
 fn check(text: &str, needles: &[&str]) {
     for n in needles {
         assert!(text.contains(n), "缺少 `{n}`:\n{text}");
@@ -425,6 +663,129 @@ fn conditionals() {
                 &["if (arg0 < 0)", "return arg0 && (arg1 || arg2 > 3);"],
             );
         }
+    }
+}
+
+/// Optimizers can keep the handler's original exception on the operand stack
+/// while storing another copy in a local. Test the actual javac class and
+/// stack-equivalent bytecode rewrites, including writes to the local afterwards.
+#[test]
+fn catch_rethrow_with_duplicated_stack_entry() {
+    let src = r#"
+public class CatchStack {
+    static void boom(Exception exception) throws Exception { throw exception; }
+    static void rethrow(Exception exception) throws Exception {
+        try { boom(exception); } catch (Exception e) { throw e; }
+    }
+    static void multipleUses(Exception exception) throws Exception {
+        try { boom(exception); } catch (Exception e) { Exception copy = e; throw copy; }
+    }
+    static void direct(Exception exception) throws Exception {
+        try { boom(exception); } catch (Exception e) { throw e; }
+    }
+    static void shared(Exception exception) throws Exception {
+        try { boom(exception); }
+        catch (IllegalArgumentException | IllegalStateException e) { throw e; }
+    }
+    static void withOverwrite(Exception exception) throws Exception {
+        try { boom(exception); } catch (Exception e) { Exception original = e; e = null; throw original; }
+    }
+    static void multiple(Exception exception) throws Exception {
+        try { boom(exception); }
+        catch (IllegalArgumentException e) { throw e; }
+        catch (Exception e) { throw e; }
+    }
+    static void nested(Exception exception) throws Exception {
+        try {
+            try { boom(exception); } catch (IllegalArgumentException e) { throw e; }
+        } catch (Exception e) { throw e; }
+    }
+    static void ignore(Exception exception) {
+        try { boom(exception); } catch (Exception e) {}
+    }
+}
+"#;
+    for debug in [true, false] {
+        let Some(classes) = compile("CatchStack.java", src, debug) else {
+            return;
+        };
+        let env = MapEnv { classes };
+        let mut original_stats = DecompileStats::default();
+        let original =
+            decompile_class_text(&env.classes["CatchStack"], &env, &mut original_stats).unwrap();
+        assert!(original_stats.failures.is_empty(), "{original}");
+        let mut d = crate::ClassDecompiler::new(&env.classes["CatchStack"]).unwrap();
+        // Each replacement has the same length and leaves the same exception
+        // object to be thrown. No branch or exception-table offset changes.
+        for m in &mut d.class.methods {
+            let (from, to): (&[u8], &[u8]) = match m.name.as_str() {
+                "rethrow" | "shared" | "multiple" | "nested" => {
+                    // astore_1; aload_1; athrow -> dup; astore_1; athrow
+                    (&[0x4c, 0x2b, 0xbf], &[0x59, 0x4c, 0xbf])
+                }
+                "multipleUses" => {
+                    // Store two copies and throw the original stack value.
+                    (
+                        &[0x4c, 0x2b, 0x4d, 0x2c, 0xbf],
+                        &[0x59, 0x4c, 0x59, 0x4d, 0xbf],
+                    )
+                }
+                "withOverwrite" => {
+                    // Keep the original on the stack across a write of null
+                    // to the catch variable's local slot.
+                    (
+                        &[0x4c, 0x2b, 0x4d, 0x01, 0x4c, 0x2c, 0xbf],
+                        &[0x59, 0x4c, 0x00, 0x01, 0x4c, 0x00, 0xbf],
+                    )
+                }
+                "direct" => (&[0x4c, 0x2b, 0xbf], &[0x00, 0x00, 0xbf]),
+                _ => continue,
+            };
+            let code = m.code.as_mut().unwrap();
+            let mut handlers: Vec<_> = code
+                .exception_table
+                .iter()
+                .map(|handler| handler.handler as usize)
+                .collect();
+            handlers.sort_unstable();
+            handlers.dedup(); // multi-catch shares one handler
+            for h in handlers {
+                assert_eq!(&code.bytecode[h..h + from.len()], from, "{}", m.name);
+                code.bytecode[h..h + to.len()].copy_from_slice(to);
+            }
+            code.max_stack = code.max_stack.max(2);
+        }
+
+        let mut names = crate::NameTable::new("");
+        names.set_top("CatchStack", "CatchStack");
+        let mut rendered = String::from("public class CatchStack {\n");
+        let declared = ["exception".to_owned()];
+        for (i, method) in d.class.methods.iter().enumerate() {
+            if method.name == "<init>" {
+                continue;
+            }
+            let body = d
+                .method_body(i, Some(&declared), &mut names, &env, 1)
+                .unwrap_or_else(|err| panic!("{}: {err:?}", method.name));
+            if method.name != "boom" && method.name != "ignore" {
+                // The thrown value must remain the handler's original binding,
+                // even when the local where it was stored is overwritten.
+                for line in body.lines().filter(|line| line.contains("catch (")) {
+                    let binding = line.split_once("catch (").unwrap().1;
+                    let binding = binding.split_once(')').unwrap().0;
+                    let name = binding.rsplit_once(' ').unwrap().1;
+                    assert!(body.contains(&format!("throw {name};")), "{body}");
+                }
+                assert!(!body.contains("throw null;"), "{body}");
+            }
+            rendered.push_str(&format!(
+                "    static void {}(Exception exception) throws Exception {body}\n",
+                method.name,
+            ));
+        }
+        rendered.push_str("}\n");
+        // A shared catch's inferred local type must also remain source-valid.
+        assert!(compile("CatchStack.java", &rendered, false).is_some());
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod eclipse;
 mod gradle;
+mod inputs;
 mod jdk;
 mod maven;
 mod maven_output;
@@ -27,7 +28,8 @@ use serde::Deserialize;
 pub use crate::{
     gradle::cache_file as gradle_cache_file,
     jdk::{discover_jdk, jdk_containers, parse_feature_version, select_jdk},
-    maven_settings::{set_client_setup as set_maven_setup, MavenSetup},
+    maven::{DeferredMaven, MavenOutcome},
+    maven_settings::{set_client_setup as set_maven_setup, MavenCancel, MavenSetup},
     runtime::{runtime_class_path, RuntimeClassPath},
     sources::{
         coordinates_of, download_sources, local_sources, maven_repository, sources_path,
@@ -115,6 +117,8 @@ pub struct LoadOptions {
     pub jdk_home: Option<PathBuf>,
     /// 本地仓库缺件时是否调用 `mvn` 兜底
     pub maven_use_cli: bool,
+    /// 不等 `mvn`：先用静态解析的结果，要运行的留在 [`LoadedProject::deferred_maven`]
+    pub maven_in_background: bool,
     /// 是否允许调用 Gradle（关闭后只使用缓存的导入结果）
     pub gradle_allow_run: bool,
     /// 查找工程时跳过的目录（连同下面的一切），相对路径相对于各个工作区根。
@@ -127,6 +131,7 @@ impl Default for LoadOptions {
         LoadOptions {
             jdk_home: None,
             maven_use_cli: true,
+            maven_in_background: false,
             gradle_allow_run: true,
             excluded_folders: Vec::new(),
         }
@@ -150,6 +155,11 @@ pub struct LoadedProject {
     pub messages: Vec<String>,
     /// 合并完所有的根之后才写进 `messages`
     maven_notes: maven::MavenNotes,
+    /// `LoadOptions::maven_in_background` 时缺的依赖和失败的运行不在 `messages` 里：为了用上后台
+    /// 运行的结果重新导入时，[`MavenOutcome::messages`] 已经提示过
+    pub maven_messages: Vec<String>,
+    /// `LoadOptions::maven_in_background` 时要在后台运行的 Maven
+    pub deferred_maven: Option<DeferredMaven>,
     /// 这些文件变化后需要重新导入
     pub build_files: Vec<PathBuf>,
     /// 解析不到的依赖构件，合并多个工作区根时用来链接另一个根里的模块
@@ -847,6 +857,8 @@ fn load_root(
         graph,
         messages,
         maven_notes,
+        maven_messages: Vec::new(),
+        deferred_maven: None,
         build_files,
         unresolved,
         coordinates,
@@ -858,41 +870,35 @@ fn load_root(
     }
 }
 
-/// 在工作区根目录 `root` 下查找工程根；找到的根交给它自己的导入器处理。
-///
-/// 找到根就不再往下找：下层的工程由它自己的导入器负责。例外是 `root` 自己就是个 Maven 工程：
-/// 根 POM 只聚合一部分目录、旁边还放着几个独立工程（各自一个 `pom.xml`）的仓库很常见，不把它们
-/// 也当成根，那些目录里的源码就不属于任何模块，跨文件跳转、查找引用全都没有结果。这时接着往下找，
-/// 见 [`discover_beside_reactor`]。
-fn discover_build_roots(root: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
-    let manual = root.join(CONFIG_FILE_NAME).is_file();
-    let gradle = gradle::is_gradle_root(root);
-    if !manual && !gradle && root.join("pom.xml").is_file() {
-        roots.push(root.to_path_buf());
-        let reactor = maven::reactor_module_dirs(root);
-        for dir in subdirs_to_scan(root, excluded) {
-            discover_beside_reactor(&dir, depth.saturating_sub(1), &reactor, excluded, roots);
-        }
-        return;
-    }
-    discover_nested_roots(root, depth, excluded, roots);
-}
+/// 找工程时往下看几层目录，从打开的目录和每个 Maven 工程的根各自算起。
+const SCAN_DEPTH: usize = 4;
 
-/// 没有构建文件的目录里，四层以内找到的每个工程根（手动配置、Gradle、Maven）。
-fn discover_nested_roots(dir: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
+/// 在 `dir` 下 `depth` 层以内查找工程根；找到的根交给它自己的导入器处理。
+///
+/// 找到根就不再往下找：下层的工程由它自己的导入器负责。例外是 Maven 工程：根 POM 只聚合一部分
+/// 目录、旁边还放着几个独立工程（各自一个 `pom.xml`）的仓库很常见，不把它们也当成根，那些目录里的
+/// 源码就不属于任何模块，跨文件跳转、查找引用全都没有结果。这时接着往下找，见
+/// [`discover_beside_reactor`]。打开的是仓库自己还是放着几个仓库的目录，找到的工程一样。
+fn discover_build_roots(dir: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
     if is_project_dir(dir) {
         roots.push(dir.to_path_buf());
+        if !dir.join(CONFIG_FILE_NAME).is_file() && !gradle::is_gradle_root(dir) {
+            let reactor = maven::reactor_module_dirs(dir);
+            for sub in subdirs_to_scan(dir, excluded) {
+                discover_beside_reactor(&sub, SCAN_DEPTH - 1, &reactor, excluded, roots);
+            }
+        }
         return;
     }
     if depth == 0 {
         return;
     }
     for sub in subdirs_to_scan(dir, excluded) {
-        discover_nested_roots(&sub, depth - 1, excluded, roots);
+        discover_build_roots(&sub, depth - 1, excluded, roots);
     }
 }
 
-/// 工作区根是 Maven 工程时，它下面没有跟着 reactor 导入的独立 Maven 工程和手动配置。
+/// 一个 Maven 工程的根下面，没有跟着 reactor 导入的独立 Maven 工程和手动配置。
 ///
 /// - `reactor`：根 POM 的 reactor 里（含嵌套的）各模块目录，整棵子树跳过，不会重复导入；
 /// - 不找 Gradle 工程：示例、工具目录里的 Gradle 构建不该在打开 Maven 工程时就自动运行 Gradle；
@@ -979,8 +985,8 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
 /// 打开的目录 `root` 里的各个工程。
 fn discover_opened_root(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
     let mut discovered = Vec::new();
-    // shortcut: 只找四层目录以内的工程，更深的工程需要显式打开。
-    discover_build_roots(root, 4, excluded, &mut discovered);
+    // shortcut: 只找 `SCAN_DEPTH` 层目录以内的工程，更深的工程需要显式打开。
+    discover_build_roots(root, SCAN_DEPTH, excluded, &mut discovered);
     if discovered.is_empty() {
         discovered.push(root.to_path_buf());
     }
@@ -1159,7 +1165,11 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
     }
     warn_if_jdk_too_old(&merged.graph, &merged.platforms);
     let notes = std::mem::take(&mut merged.maven_notes);
-    merged.messages.extend(notes.into_messages());
+    if options.maven_in_background {
+        merged.maven_messages = notes.into_messages();
+    } else {
+        merged.messages.extend(notes.into_messages());
+    }
     merged.messages = maven::distinct(merged.messages);
     merged.root_modules = root_modules;
     merged
@@ -1442,8 +1452,7 @@ fn real_path(path: &Path) -> PathBuf {
 /// 把"依赖名为 `group:artifact:version` 的库"改成依赖坐标相同的工作区模块；
 /// 本地仓库里没有、但坐标和另一个根里的模块相同的依赖，补上对那个模块的依赖。
 /// 被链接的模块自己的依赖跟着传递过来（它的 jar 可能没装进本地仓库，传递依赖没有展开）。
-/// 工作区里的是另一个版本时（`versions`：模块目录 → 版本），换掉的 jar 记在 [`ModuleData::replaced_jars`]。
-/// 版本相同时源码才是新的，jar 里多出来的类是已经删掉的，不记。
+/// 换掉的 jar 和是不是另一个版本（`versions`：模块目录 → 版本）记在 [`ModuleData::replaced_jars`]。
 /// 只链接同一个窗口里的模块（`module_windows`：打开各个模块的窗口）。
 fn link_modules_by_coordinates(
     graph: &mut ProjectGraph,
@@ -1498,19 +1507,53 @@ fn link_modules_by_coordinates(
         .iter()
         .map(|lib| lib.jar.to_string_lossy().ends_with("-tests.jar"))
         .collect();
+    let several_windows = module_windows.iter().flatten().any(|window| *window != 0);
+    // 窗口相同的模块共用一份
+    let mut windows: FxHashMap<&[usize], Arc<[base_db::ModuleId]>> = FxHashMap::default();
+    let mut window_of = |own: base_db::ModuleId| {
+        several_windows.then(|| {
+            let shared = windows
+                .entry(&module_windows[own.0 as usize])
+                .or_insert_with(|| {
+                    let ids = (0..module_windows.len() as u32).map(base_db::ModuleId);
+                    let own = &module_windows[own.0 as usize];
+                    ids.filter(|id| {
+                        own.iter()
+                            .all(|w| module_windows[id.0 as usize].contains(w))
+                    })
+                    .collect()
+                });
+            Arc::clone(shared)
+        })
+    };
     for (i, module) in graph.modules.iter_mut().enumerate() {
         for dependency in &mut module.dependencies {
             if let DependencyTarget::Library(lib) = dependency.target {
                 let module_id = base_db::ModuleId(i as u32);
-                let target = library_modules
-                    .get(lib.0 as usize)
-                    .and_then(|targets| targets.iter().find(|t| in_same_window(module_id, **t)));
+                let target = library_modules.get(lib.0 as usize).and_then(|targets| {
+                    let candidates = || targets.iter().filter(|t| in_same_window(module_id, **t));
+                    let wanted = &library_versions[lib.0 as usize];
+                    // A known exact (including normalized SNAPSHOT) version wins before
+                    // the existing coordinate-only source overlay. Keep its fallback
+                    // and tie-breaking unchanged when no exact version is available.
+                    wanted
+                        .as_ref()
+                        .and_then(|wanted| {
+                            candidates()
+                                .find(|t| module_versions[t.0 as usize].as_ref() == Some(wanted))
+                        })
+                        .or_else(|| candidates().next())
+                });
                 if let Some(target) = target {
                     if *target != module_id {
                         let own = &module_versions[target.0 as usize];
                         let wanted = &library_versions[lib.0 as usize];
-                        if own.is_some() && wanted.is_some() && own != wanted {
-                            module.replaced_jars.push(*dependency);
+                        if own.is_some() && wanted.is_some() {
+                            module.replaced_jars.push(base_db::ReplacedJar {
+                                jar: *dependency,
+                                other_version: own != wanted,
+                                window: window_of(module_id),
+                            });
                         }
                         dependency.target = if library_is_tests[lib.0 as usize] {
                             DependencyTarget::ModuleTests(*target)
@@ -1566,7 +1609,12 @@ fn load_and_merge(
         setups.push((root, setup, maven_root.is_some()));
         maven_roots.extend(maven_root);
     }
-    let mut imports = maven::import(&maven_roots).into_iter();
+    let (imports, deferred_maven) = if options.maven_in_background {
+        maven::import_deferring(maven_roots)
+    } else {
+        (maven::import(&maven_roots), None)
+    };
+    let mut imports = imports.into_iter();
     let mut loaded = setups.into_iter().map(|(root, setup, is_maven)| {
         let maven = is_maven.then(|| imports.next().flatten()).flatten();
         load_root(root, options, setup, maven)
@@ -1577,6 +1625,8 @@ fn load_and_merge(
             graph: ProjectGraph::default(),
             messages: Vec::new(),
             maven_notes: maven::MavenNotes::default(),
+            maven_messages: Vec::new(),
+            deferred_maven: None,
             build_files: Vec::new(),
             unresolved: Vec::new(),
             coordinates: Vec::new(),
@@ -1588,6 +1638,7 @@ fn load_and_merge(
         };
         return (empty, Vec::new());
     };
+    merged.deferred_maven = deferred_maven;
     let mut imports = vec![RootImport::new(&roots[0], &merged)];
     // 只有一个根时不用建
     let mut paths = None;
@@ -2681,21 +2732,29 @@ mod tests {
             "lib".to_owned(),
         )];
         let windows = vec![vec![0], vec![0]];
-        // 只有确定工作区里是另一个版本时才记下换掉的 jar
+        // 两边的版本都知道时才记下换掉的 jar
         for (version, replaced) in [
-            (None, false),
-            (Some("${revision}"), false),
-            (Some("1.0-SNAPSHOT"), false),
-            (Some("1.0-20240101.120000-3"), false),
-            (Some("1.1-SNAPSHOT"), true),
+            (None, None),
+            (Some("${revision}"), None),
+            (Some("1.0-SNAPSHOT"), Some(false)),
+            (Some("1.0-20240101.120000-3"), Some(false)),
+            (Some("1.1-SNAPSHOT"), Some(true)),
         ] {
             let mut graph = graph.clone();
             let versions = version.map(|version| (PathBuf::from("/lib"), version.to_owned()));
             let versions = versions.into_iter().collect();
             link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
             let jar = dep(DependencyTarget::Library(LibraryId(0)));
-            let expected = if replaced { vec![jar] } else { Vec::new() };
-            assert_eq!(graph.modules[1].replaced_jars, expected, "{version:?}");
+            let expected = replaced.map(|other_version| base_db::ReplacedJar {
+                jar,
+                other_version,
+                window: None,
+            });
+            assert_eq!(
+                graph.modules[1].replaced_jars,
+                Vec::from_iter(expected),
+                "{version:?}"
+            );
         }
         link_modules_by_coordinates(
             &mut graph,
@@ -2712,6 +2771,95 @@ mod tests {
             graph.modules[1].dependencies[1].target,
             DependencyTarget::Library(LibraryId(1))
         );
+
+        // A matching checkout must win over an earlier different/unknown version.
+        graph.modules[1].dependencies[0].target = DependencyTarget::Library(LibraryId(0));
+        graph.modules.push(module("/lib-exact", Vec::new()));
+        graph.modules.push(module("/lib-unknown", Vec::new()));
+        let mut coordinates = coordinates;
+        coordinates.insert(0, (base_db::ModuleId(3), "com.acme".into(), "lib".into()));
+        coordinates.push((base_db::ModuleId(2), "com.acme".into(), "lib".into()));
+        let versions = [
+            (PathBuf::from("/lib"), "1.1-SNAPSHOT".into()),
+            (PathBuf::from("/lib-exact"), "1.0-20240101.120000-3".into()),
+        ]
+        .into_iter()
+        .collect();
+        for order in [false, true] {
+            let mut coordinates = coordinates.clone();
+            if order {
+                coordinates.reverse();
+            }
+            for tests in [false, true] {
+                let mut graph = graph.clone();
+                if tests {
+                    graph.libraries[0].jar = PathBuf::from("/m2/lib-1.0-SNAPSHOT-tests.jar");
+                    graph.modules[1].dependencies[0].scope = Scope::Test;
+                }
+                let windows = vec![vec![0]; 4];
+                link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
+                let expected = if tests {
+                    DependencyTarget::ModuleTests(base_db::ModuleId(2))
+                } else {
+                    DependencyTarget::Module(base_db::ModuleId(2))
+                };
+                assert_eq!(graph.modules[1].dependencies[0].target, expected);
+                assert_eq!(
+                    graph.modules[1].dependencies[0].scope,
+                    if tests { Scope::Test } else { Scope::Compile }
+                );
+                assert!(!graph.modules[1]
+                    .replaced_jars
+                    .iter()
+                    .any(|jar| jar.other_version));
+            }
+        }
+        // An exact checkout outside this window cannot affect legacy fallback.
+        let mut outside = graph.clone();
+        let windows = vec![vec![0], vec![0], vec![1], vec![1]];
+        link_modules_by_coordinates(&mut outside, &coordinates, &[], &versions, &windows);
+        assert_eq!(
+            outside.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(0))
+        );
+        assert_eq!(
+            outside.modules[1].replaced_jars,
+            [base_db::ReplacedJar {
+                jar: dep(DependencyTarget::Library(LibraryId(0))),
+                other_version: true,
+                window: Some([base_db::ModuleId(0), base_db::ModuleId(1)].into()),
+            }]
+        );
+        // Both unknown and same-version ties still follow original coordinate order.
+        let mut unknown = graph.clone();
+        let windows = vec![vec![0]; 4];
+        link_modules_by_coordinates(
+            &mut unknown,
+            &coordinates,
+            &[],
+            &FxHashMap::default(),
+            &windows,
+        );
+        assert_eq!(
+            unknown.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(3))
+        );
+        let equal = [
+            (PathBuf::from("/lib"), "1.0-SNAPSHOT".into()),
+            (PathBuf::from("/lib-exact"), "1.0-SNAPSHOT".into()),
+        ]
+        .into_iter()
+        .collect();
+        graph.libraries[0].name = "com.acme:lib:1.0-20240202.235959-7".into();
+        link_modules_by_coordinates(&mut graph, &coordinates, &[], &equal, &windows);
+        assert_eq!(
+            graph.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(0))
+        );
+        assert!(!graph.modules[1]
+            .replaced_jars
+            .iter()
+            .any(|jar| jar.other_version));
     }
 
     fn module_deps(graph: &ProjectGraph, name: &str) -> Vec<String> {
@@ -3126,7 +3274,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
-            excluded_folders: Vec::new(),
+            ..LoadOptions::default()
         };
         let loaded = load_projects(std::slice::from_ref(&dir), &options);
         assert!(loaded.messages.is_empty(), "{:?}", loaded.messages);
@@ -3243,7 +3391,7 @@ mod tests {
             jdk_home: None,
             maven_use_cli: false,
             gradle_allow_run: false,
-            excluded_folders: Vec::new(),
+            ..LoadOptions::default()
         };
         type Case<'a> = (&'a [&'a [&'a str]], &'a [(&'a str, Option<u32>)]);
         let cases: &[Case] = &[
@@ -3520,6 +3668,7 @@ mod tests {
                 dir.join("a"),
                 dir.join("b"),
                 dir.join("b/lib"),
+                dir.join("b/example"),
                 dir.join("worktrees/a")
             ]
         );
@@ -3660,9 +3809,25 @@ mod tests {
         assert_eq!(graph.modules.len(), 2);
         assert_eq!(graph.modules[0].language_level, Some(17));
         assert_eq!(graph.libraries.len(), 1);
-        let roots = graph.modules[0].source_roots.iter();
-        let generated = roots.filter(|root| root.kind == SourceRootKind::Generated);
-        assert_eq!(generated.count(), 2);
+        let roots = &graph.modules[0].source_roots;
+        let generated: Vec<_> = roots
+            .iter()
+            .filter(|root| root.kind.is_generated())
+            .collect();
+        assert_eq!(generated.len(), 2);
+        let main = generated
+            .iter()
+            .find(|root| root.path.ends_with("target/generated-sources/annotations"))
+            .unwrap();
+        let test = generated
+            .iter()
+            .find(|root| {
+                root.path
+                    .ends_with("target/generated-test-sources/test-annotations")
+            })
+            .unwrap();
+        assert!(!main.kind.is_test());
+        assert!(test.kind.is_test());
         assert!(load(&["shared", "target", "shared/lib", "src"]) == graph);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3782,6 +3947,48 @@ mod tests {
             .all_source_roots()
             .contains(&dir.join("extra/src/main/java")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 打开放着几个仓库的目录，找到的工程和分别打开那几个仓库一样。
+    #[test]
+    fn a_folder_of_repositories_has_the_projects_of_each() {
+        let dir = std::env::temp_dir().join(format!("ja-repositories-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pom =
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>";
+        let reactor = "<project><groupId>g</groupId><artifactId>r</artifactId><version>1</version>\
+                       <packaging>pom</packaging><modules><module>core</module></modules></project>";
+        for (path, text) in [
+            ("one/pom.xml", reactor),
+            ("one/core/pom.xml", pom),
+            ("one/src/test/fixture/pom.xml", pom),
+            ("one/tools/settings.gradle", ""),
+            ("one/docs/en/samples/demo/pom.xml", pom),
+            ("group/two/pom.xml", pom),
+            ("group/two/extra/pom.xml", pom),
+            ("three/settings.gradle", ""),
+            ("three/extra/pom.xml", pom),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let repositories = ["group/two", "one", "three"].map(|repository| dir.join(repository));
+        let alone: Vec<PathBuf> = repositories
+            .iter()
+            .flat_map(|repository| discover_opened_root(repository, &[]))
+            .collect();
+        let together = discover_opened_root(&dir, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let expected = [
+            "group/two",
+            "group/two/extra",
+            "one",
+            "one/docs/en/samples/demo",
+            "three",
+        ];
+        assert_eq!(alone, expected.map(|project| dir.join(project)));
+        assert_eq!(together, alone);
     }
 
     #[test]

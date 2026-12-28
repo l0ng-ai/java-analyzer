@@ -615,7 +615,12 @@ impl Refactoring<'_> {
                 )
             })
             .collect();
-        !crate::navigation::diamond_anonymous_overrides_by_key(self.db, &keys).is_empty()
+        !crate::navigation::diamond_anonymous_overrides_by_key(
+            self.db,
+            base_db::WindowScope::All,
+            &keys,
+        )
+        .is_empty()
     }
 }
 
