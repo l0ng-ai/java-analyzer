@@ -239,7 +239,7 @@ impl ClassPaths {
         self.platforms[platform as usize].offset + local
     }
 
-    /// 类 `binary_name` 在平台 `platform` 上所在的容器（全局编号），类路径顺序。
+    /// 类 `binary_name` 在平台 `platform` 上所在的容器（全局编号），类路径顺序，放错路径的在最后。
     pub fn containers_of<'a>(
         &'a self,
         platform: u32,
@@ -295,6 +295,12 @@ impl ClassPaths {
     pub fn is_importable(&self, container: u32, binary_name: &str) -> bool {
         self.locate(container)
             .is_some_and(|(platform, local)| self.view(platform).is_importable(local, binary_name))
+    }
+
+    /// 见 [`ClassPath::is_at_own_path`]。
+    pub fn is_at_own_path(&self, container: u32, binary_name: &str) -> bool {
+        self.locate(container)
+            .is_some_and(|(platform, local)| self.view(platform).is_at_own_path(local, binary_name))
     }
 
     pub fn is_jdk_container(&self, container: u32) -> bool {

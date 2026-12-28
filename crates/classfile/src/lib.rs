@@ -106,13 +106,21 @@ struct ClassEntry {
     summary: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShadowedCopy {
+    container: u32,
+    public: bool,
+    at_own_path: bool,
+}
+
 /// 合并后的类路径索引。靠前的容器优先（同名类取第一个）。
 #[derive(Default, Clone)]
 pub struct ClassPath {
     containers: Vec<Arc<dyn ClassContainer>>,
     classes: FxHashMap<SmolStr, ClassEntry>,
     summaries: Vec<ClassSummary>,
-    /// 每个容器的类在 `summaries` 里的起点（容器下标在后）：一个容器的类是连续的一段
+    /// 每个容器的类在 `summaries` 里的起点（容器下标在后）：一个容器的类是连续的一段，
+    /// 放错路径的另成一段
     summary_starts: Vec<(u32, u32)>,
     /// 包（斜杠形式）→ 该包下的顶层类简单名
     package_classes: FxHashMap<SmolStr, Vec<SmolStr>>,
@@ -125,8 +133,8 @@ pub struct ClassPath {
     modules: OnceLock<(Vec<ModuleDescriptor>, Vec<u32>)>,
     /// 规整过的容器路径 → 下标（几个容器路径相同时取靠前的），第一次用到时才建
     paths: OnceLock<FxHashMap<std::path::PathBuf, u32>>,
-    /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序），以及那一份能不能导入
-    shadowed: FxHashMap<SmolStr, Vec<(u32, bool)>>,
+    /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序，放错路径的在最后）
+    shadowed: FxHashMap<SmolStr, Vec<ShadowedCopy>>,
     /// JDK 的类所在的包
     jdk_packages: FxHashSet<SmolStr>,
     /// 各个容器建索引之前的内容标记（见 [`cache::load_or_index`]）
@@ -158,7 +166,8 @@ impl std::fmt::Debug for ClassPath {
 
 impl ClassPath {
     /// 并行索引所有容器（命中磁盘缓存的直接读取），然后合并。同名的类 JDK 的那一份生效，
-    /// 不管容器的先后（javac 先查启动类路径）；其余按容器顺序，靠前的生效。
+    /// 不管容器的先后（javac 先查启动类路径）；其余按容器顺序，靠前的生效。放错路径的类编译器读不到，
+    /// 别处都没有时才生效。
     pub fn build(containers: Vec<Arc<dyn ClassContainer>>) -> ClassPath {
         let (content_keys, indexed): (Vec<_>, Vec<_>) = containers
             .par_iter()
@@ -178,7 +187,17 @@ impl ClassPath {
             .into_iter()
             .enumerate()
             .partition(|(idx, _)| res.containers[*idx].is_jdk());
+        let mut misplaced = Vec::new();
         for (container_idx, summaries) in jdk.into_iter().chain(rest) {
+            let (placed, elsewhere): (Vec<_>, Vec<_>) = summaries
+                .into_iter()
+                .partition(|summary| summary.at_own_path);
+            if !elsewhere.is_empty() {
+                misplaced.push((container_idx, elsewhere));
+            }
+            res.add_summaries(container_idx as u32, placed);
+        }
+        for (container_idx, summaries) in misplaced {
             res.add_summaries(container_idx as u32, summaries);
         }
         res.summaries.shrink_to_fit();
@@ -227,11 +246,14 @@ impl ClassPath {
                     .insert(SmolStr::new(package_of(&summary.name)));
             }
             if let Some((name, _)) = self.classes.get_key_value(&summary.name) {
-                let importable = summary.is_public() && summary.at_own_path;
                 self.shadowed
                     .entry(name.clone())
                     .or_default()
-                    .push((container_idx, importable));
+                    .push(ShadowedCopy {
+                        container: container_idx,
+                        public: summary.is_public(),
+                        at_own_path: summary.at_own_path,
+                    });
                 continue;
             }
             let summary_idx = self.summaries.len() as u32;
@@ -356,12 +378,15 @@ impl ClassPath {
         let mut shadowed: Vec<_> = self
             .shadowed
             .iter()
-            .filter(|(_, copies)| copies.iter().any(|(c, _)| wanted.contains(c)))
+            .filter(|(_, copies)| copies.iter().any(|copy| wanted.contains(&copy.container)))
             .collect();
         shadowed.sort_unstable_by_key(|(name, _)| *name);
         for (name, copies) in shadowed {
             name.hash(&mut hasher);
-            for copy in copies.iter().filter(|(c, _)| wanted.contains(c)) {
+            for copy in copies
+                .iter()
+                .filter(|copy| wanted.contains(&copy.container))
+            {
                 copy.hash(&mut hasher);
             }
         }
@@ -503,7 +528,7 @@ impl ClassPath {
             .is_some_and(|c| c.is_repackaged())
     }
 
-    /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后。
+    /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后，放错路径的在最后。
     pub fn containers_of(&self, binary_name: &str) -> impl Iterator<Item = u32> + '_ {
         self.classes
             .get(binary_name)
@@ -514,7 +539,7 @@ impl ClassPath {
                     .get(binary_name)
                     .into_iter()
                     .flatten()
-                    .map(|&(container, _)| container),
+                    .map(|copy| copy.container),
             )
     }
 
@@ -525,15 +550,32 @@ impl ClassPath {
 
     /// 第 `container` 个容器里的顶层类 `binary_name` 是不是公开的，而且编译器按类名读得到。
     pub fn is_importable(&self, container: u32, binary_name: &str) -> bool {
+        self.has_copy(container, binary_name, |public, at_own_path| {
+            public && at_own_path
+        })
+    }
+
+    /// 第 `container` 个容器里的类 `binary_name` 的路径和类名一致，编译器读得到。
+    pub fn is_at_own_path(&self, container: u32, binary_name: &str) -> bool {
+        self.has_copy(container, binary_name, |_, at_own_path| at_own_path)
+    }
+
+    /// 第 `container` 个容器里有 `accept(公开, 路径和类名一致)` 的 `binary_name`。
+    fn has_copy(
+        &self,
+        container: u32,
+        binary_name: &str,
+        accept: impl Fn(bool, bool) -> bool,
+    ) -> bool {
         let primary = self.classes.get(binary_name).is_some_and(|entry| {
             let summary = &self.summaries[entry.summary as usize];
-            entry.container == container && summary.is_public() && summary.at_own_path
+            entry.container == container && accept(summary.is_public(), summary.at_own_path)
         });
         primary
-            || self
-                .shadowed
-                .get(binary_name)
-                .is_some_and(|copies| copies.contains(&(container, true)))
+            || self.shadowed.get(binary_name).is_some_and(|copies| {
+                let mut copies = copies.iter().filter(|copy| copy.container == container);
+                copies.any(|copy| accept(copy.public, copy.at_own_path))
+            })
     }
 
     pub fn has_package(&self, package: &str) -> bool {
@@ -855,6 +897,9 @@ mod tests {
         };
         assert_eq!(importable("a/C"), [0, 2]);
         assert_eq!(importable("a/Boot"), [1]);
+        // 编译器读不到放错路径的那一份，它排在前面也不遮蔽别处的
+        assert_eq!(path.containers_of("a/Boot").collect::<Vec<_>>(), [1, 0]);
+        assert!(path.summary("a/Boot").unwrap().at_own_path);
         assert!(path.is_importable(0, "a/Both"));
         assert!(!path.is_importable(1, "a/Both"));
         assert!(path.is_jdk_package("j") && !path.is_jdk_package("a"));

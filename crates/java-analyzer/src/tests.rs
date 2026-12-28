@@ -5254,6 +5254,44 @@ fn jdk_classes_win_over_copies_in_dependency_jars() {
     client.shutdown();
 }
 
+/// jar 里放错路径的类（插件 jar 的子目录里另一个版本的 `p.C`）编译器读不到：排在前面也不能代替
+/// 后面的 jar 里的那一份。
+#[test]
+fn misplaced_classes_do_not_hide_the_one_the_compiler_reads() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/plugin.jar\", \"../lib/real.jar\"]\n";
+    let caller = "package app;\n\nclass Caller {\n    Throwable cause(p.C c) {\n        return c;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Caller.java", caller),
+    ]);
+    write_jar(
+        &project.path("lib/plugin.jar"),
+        &[("plugin/p/C.class", class_bytes("p/C"))],
+    );
+    let real = class_bytes_full("p/C", 0x21, "java/lang/RuntimeException", &[], None);
+    write_jar(&project.path("lib/real.jar"), &[("p/C.class", real)]);
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": { "semanticTokens": { "refreshSupport": true } },
+    });
+    let mut client = Client::start_with_options(
+        &project.root,
+        capabilities,
+        json!({ "downloadSources": false }),
+    );
+    let url = project.url("app/src/app/Caller.java");
+    client.open(&url, caller);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let items = report["items"].as_array().unwrap();
+    let errors: Vec<_> = items.iter().filter(|d| d["severity"] == 1).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    client.shutdown();
+}
+
 /// 依赖的 jar 换成工作区里另一个版本的工程后，单类型 import 指向 jar 里才有的顶层类时不报；
 /// 别的写法和 javac 拒绝的写法照常报。
 #[test]
