@@ -754,6 +754,21 @@ fn format_impl(
                 }
             }
         } else {
+            let keep_first_column = options.keep_first_column_comment
+                && leading == 0
+                && first.as_ref().is_some_and(|first| {
+                    matches!(
+                        first.kind(),
+                        SyntaxKind::LINE_COMMENT | SyntaxKind::BLOCK_COMMENT
+                    )
+                });
+            // A preserved comment-only line is not a new statement anchor.
+            // Its physical indentation is zero, regardless of the enclosing block.
+            let preserved_comment_only = keep_first_column
+                && first.as_ref().is_some_and(|first| {
+                    let end = usize::from(first.text_range().end());
+                    end >= content_end || text[end..content_end].trim().is_empty()
+                });
             let indent = match &first {
                 Some(first) => {
                     let depth = stack.len();
@@ -786,7 +801,9 @@ fn format_impl(
                         && prev_significant
                             .as_ref()
                             .is_some_and(|prev| !terminates(prev));
-                    let indent = if is_continuation {
+                    let indent = if keep_first_column {
+                        0
+                    } else if is_continuation {
                         continuation(statement, old_cols, options)
                     } else {
                         base
@@ -795,7 +812,7 @@ fn format_impl(
                         indent,
                         old_cols: Some(old_cols),
                     };
-                    if !is_continuation {
+                    if !is_continuation && !preserved_comment_only {
                         statement = info;
                         statement_depth = depth;
                     }
@@ -806,18 +823,7 @@ fn format_impl(
                 }
                 None => 0,
             };
-            let keep_first_column = options.keep_first_column_comment
-                && leading == 0
-                && first.as_ref().is_some_and(|first| {
-                    matches!(
-                        first.kind(),
-                        SyntaxKind::LINE_COMMENT | SyntaxKind::BLOCK_COMMENT
-                    )
-                });
-            new_indent = Some(match keep_first_column {
-                true => String::new(),
-                false => options.render(indent),
-            });
+            new_indent = Some(options.render(indent));
             let info = LineInfo {
                 indent,
                 old_cols: Some(old_cols),
@@ -1669,6 +1675,17 @@ mod tests {
         let twice = apply(&once, format(&parse, &once, None, &options));
         assert_eq!(once, twice);
         assert!(once.contains("\n//      + \"AN\" + \"ANT\"\n"));
+        assert_eq!(once, input);
+        let block_comment = input.replace(
+            "//      + \"AN\" + \"ANT\"",
+            "/*      + \"AN\" + \"ANT\" */",
+        );
+        check(&block_comment, &block_comment);
+        let options = editorconfig("[*.java]\nij_java_keep_first_column_comment = false\n");
+        let parse = CompilationUnit::parse(input);
+        let once = apply(input, format(&parse, input, None, &options));
+        let parse = CompilationUnit::parse(&once);
+        assert!(format(&parse, &once, None, &options).is_empty());
     }
 
     #[test]
