@@ -14,10 +14,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
   `extends`, an interface in a class's `extends`, extending an enum or a final class), but
-  `implements` with an annotation type has no dedicated diagnostic: javac requires the missing
-  `annotationType()` of `java.lang.annotation.Annotation`, which the existing missing-implementation
-  check reports only when that interface resolves from the JDK; with no resolvable JDK nothing is
-  reported.
+  concrete classes can implement annotation types if they implement the required methods.
+  Without a resolvable `java.lang.annotation.Annotation`, the missing `annotationType()` contract
+  is still diagnosed for a concrete source class directly implementing a known marker annotation
+  with only its implicit `Object` superclass and no declared candidate method. Element-bearing
+  annotations, additional interfaces, explicit superclasses, enums / records and uncertain
+  method declarations remain unchecked in that fallback.
 - **Generic inference**: type parameters that cannot be inferred stay unknown (no error, but some
   completions may be missing). A lambda or method reference argument that only an unbound type
   variable without a functional-interface bound could accept is reported (`List.of(() -> {})`);

@@ -3427,13 +3427,18 @@ fn missing_implementation(
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
-    let Some(methods) = inherited_method_checks(db, platform, class, range, out) else {
-        return;
+    let missing = match inherited_method_checks(db, platform, class, range, out) {
+        Some(methods) => {
+            if class_data(db, class).is_none_or(|data| data.flags.is_abstract()) {
+                return;
+            }
+            unimplemented_abstract_methods(db, platform, class, &methods)
+        }
+        None if missing_marker_annotation_contract_without_jdk(db, platform, class) => {
+            vec!["annotationType".to_owned()]
+        }
+        None => return,
     };
-    if class_data(db, class).is_none_or(|data| data.flags.is_abstract()) {
-        return;
-    }
-    let missing = unimplemented_abstract_methods(db, platform, class, &methods);
     let Some(first) = missing.first() else {
         return;
     };
@@ -3450,6 +3455,89 @@ fn missing_implementation(
             }
         ),
     ));
+}
+
+/// Every annotation interface inherits Annotation.annotationType(). If that
+/// JDK class is unavailable, the ordinary inherited-method check cannot run.
+/// For a concrete source class implementing exactly one known marker
+/// annotation and extending only the implicit Object, the missing contract
+/// is nevertheless certain. Leave explicit superclasses, other interfaces,
+/// element-bearing annotations, and any declared annotationType candidate
+/// to ordinary resolution rather than guessing their implementation.
+fn missing_marker_annotation_contract_without_jdk(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+) -> bool {
+    let Some(data) = class_header(db, class) else {
+        return false;
+    };
+    if data.kind != ClassKind::Class
+        || !data.is_source
+        || data.flags.is_abstract()
+        || data.flags.contains(Modifiers::ANONYMOUS)
+        || data.interfaces.len() != 1
+        || !matches!(
+            &data.superclass,
+            Some(hir::TypeRef::Class { name, args })
+                if name == "java/lang/Object" && args.is_empty()
+        )
+        || data
+            .methods
+            .iter()
+            .any(|m| !m.is_constructor && m.name == "annotationType")
+        || lombok_involved(db, class)
+    {
+        return false;
+    }
+    let [implemented] = data.interfaces.as_slice() else {
+        return false;
+    };
+    // A parameterized or incomplete spelling of a marker is already a
+    // different type error. Do not manufacture an extra missing method.
+    if !match implemented {
+        hir::TypeRef::Path(segments) => {
+            !segments.is_empty() && segments.iter().all(|s| s.args.is_empty())
+        }
+        hir::TypeRef::Class { args, .. } => args.is_empty(),
+        _ => false,
+    } {
+        return false;
+    }
+    if hir::lookup_class(db, platform, "java/lang/annotation/Annotation").is_some() {
+        return false;
+    }
+    let supers = hir::direct_supers(db, class);
+    let Some(marker) = supers.iter().copied().find(|&parent| {
+        class_header(db, parent).is_some_and(|header| {
+            header.kind == ClassKind::Annotation
+                && header.is_source
+                && header.type_params.is_empty()
+                && header.methods.is_empty()
+                && matches!(
+                    header.interfaces.as_slice(),
+                    [hir::TypeRef::Class { name, args }]
+                        if name == "java/lang/annotation/Annotation" && args.is_empty()
+                )
+        })
+    }) else {
+        return false;
+    };
+    if lombok_involved(db, marker) {
+        return false;
+    }
+    // When Object is available, do not assume that an unusual, user-supplied
+    // definition has the standard method set or no supertypes.
+    if let Some(object) = hir::lookup_class(db, platform, "java/lang/Object") {
+        if class_header(db, object).is_none_or(|object| {
+            object.superclass.is_some()
+                || !object.interfaces.is_empty()
+                || object.methods.iter().any(|m| m.name == "annotationType")
+        }) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 继承来的方法之间、以及它们和类自己的方法之间的检查，类上的诊断报在 `range` 上：
