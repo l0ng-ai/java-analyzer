@@ -339,6 +339,76 @@ fn shifted_bodies_keep_their_results_at_new_positions() {
 }
 
 #[test]
+fn semantic_token_snapshot_keys_cover_storage_revision_scope_and_source() {
+    let fx = fixture(MAIN);
+    let main = source(&fx, "/p/Main.java");
+    let other = source(&fx, "/p/Other.java");
+    let main_id = main.file_id(&fx.db);
+    let other_id = other.file_id(&fx.db);
+    let mut host = AnalysisHost::new();
+    host.db = fx.db;
+    let key = |host: &AnalysisHost, file, scope| {
+        host.analysis(scope)
+            .semantic_token_snapshot(file)
+            .unwrap()
+            .unwrap()
+    };
+    let before = key(&host, main_id, WindowScope::All);
+    // Cloned analysis handles share identity and revision.
+    let analysis = host.analysis(WindowScope::All);
+    let cloned = analysis.clone();
+    assert_eq!(
+        analysis.semantic_token_snapshot(main_id).unwrap(),
+        Some(before)
+    );
+    assert_eq!(
+        cloned.semantic_token_snapshot(main_id).unwrap(),
+        Some(before)
+    );
+    analysis.check_cancelled().unwrap();
+    drop(cloned);
+    drop(analysis);
+    assert_ne!(before, key(&host, other_id, WindowScope::All));
+    assert_ne!(before, key(&host, main_id, WindowScope::Nothing));
+
+    // A different database may use identical indices and revision numbers.
+    // The storage identity must still differ.
+    let mut independent = AnalysisHost::new();
+    independent.db = fixture(MAIN).db;
+    assert_ne!(before, key(&independent, main_id, WindowScope::All));
+    assert_eq!(
+        host.db.database_identity(),
+        host.db.clone().database_identity()
+    );
+    assert_ne!(
+        host.db.database_identity(),
+        independent.db.database_identity()
+    );
+
+    // Cross-file and direct active text edits both miss, even if the
+    // highlighted file's semantic dependencies happen not to change.
+    replace(&mut host.db, other, "return 0;", "return 1;");
+    let cross_file = key(&host, main_id, WindowScope::All);
+    assert_ne!(cross_file, before);
+    replace(&mut host.db, main, "return x;", "return  x;");
+    let active = key(&host, main_id, WindowScope::All);
+    assert_ne!(active, cross_file);
+
+    // Establish two different window contexts in one revision.
+    host.set_windows(vec![(
+        1,
+        Arc::new(base_db::WindowProject::default()),
+        base_db::WindowFiles::default(),
+    )]);
+    let scope = host.window_scope(1);
+    assert_ne!(scope, WindowScope::Nothing);
+    assert_ne!(
+        key(&host, main_id, scope),
+        key(&host, main_id, WindowScope::All)
+    );
+}
+
+#[test]
 fn signature_edit_reinfers_dependents() {
     let mut fx = fixture(MAIN);
     warm(&fx);

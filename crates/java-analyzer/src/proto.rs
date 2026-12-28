@@ -12,7 +12,7 @@ use ide::{
 use lsp_types::{Position, Range, Url};
 use syntax::{TextRange, TextSize};
 
-use crate::{config::PositionEncoding, global_state::Snapshot};
+use crate::{config::PositionEncoding, global_state::Snapshot, transport::ClientId};
 
 pub fn url_to_path(url: &Url) -> anyhow::Result<PathBuf> {
     url.to_file_path()
@@ -869,32 +869,91 @@ pub fn semantic_tokens_edits(
     }]
 }
 
+/// Exact snapshot and position-conversion context for encoded token reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SemanticTokenKey {
+    pub snapshot: ide::SemanticTokenSnapshot,
+    pub client: ClientId,
+    pub encoding: PositionEncoding,
+    pub line_zero: Option<TextSize>,
+}
+
 /// 每个文件最近一次发给客户端的语义高亮结果，用于计算增量。
 #[derive(Default)]
 pub struct SemanticTokensCache {
-    entries: std::sync::Mutex<rustc_hash::FxHashMap<Url, (String, Vec<lsp_types::SemanticToken>)>>,
+    entries: std::sync::Mutex<rustc_hash::FxHashMap<Url, SemanticTokensEntry>>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
+struct SemanticTokensEntry {
+    id: String,
+    data: Vec<lsp_types::SemanticToken>,
+    key: Option<SemanticTokenKey>,
+}
+
 impl SemanticTokensCache {
-    /// 记下新结果，返回它的 result id。
-    pub fn store(&self, url: Url, data: Vec<lsp_types::SemanticToken>) -> String {
-        let id = self
-            .next_id
+    fn next_result_id(&self) -> String {
+        self.next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .to_string();
+            .to_string()
+    }
+
+    /// 记下新结果，返回它的 result id。
+    pub(crate) fn store(
+        &self,
+        url: Url,
+        key: Option<SemanticTokenKey>,
+        data: Vec<lsp_types::SemanticToken>,
+    ) -> String {
+        let id = self.next_result_id();
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(url, (id.clone(), data));
+            .insert(
+                url,
+                SemanticTokensEntry {
+                    id: id.clone(),
+                    data,
+                    key,
+                },
+            );
         id
     }
 
-    /// 取出 `result_id` 对应的结果；id 对不上（客户端基于更旧的版本）时返回 `None`。
+    /// Reuse and advance the result ID atomically under one lock. Only a
+    /// byte-identical semantic snapshot and conversion context can hit.
+    /// A stale delta ID still receives the full array, exactly as on a miss.
+    pub(crate) fn reuse(
+        &self,
+        url: &Url,
+        key: SemanticTokenKey,
+        previous_id: Option<&str>,
+    ) -> Option<lsp_types::SemanticTokensFullDeltaResult> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = entries
+            .get_mut(url)
+            .filter(|entry| entry.key == Some(key))?;
+        let unchanged_delta = previous_id.is_some_and(|id| id == entry.id);
+        let id = self.next_result_id();
+        entry.id = id.clone();
+        Some(if unchanged_delta {
+            lsp_types::SemanticTokensFullDeltaResult::TokensDelta(lsp_types::SemanticTokensDelta {
+                result_id: Some(id),
+                edits: Vec::new(),
+            })
+        } else {
+            lsp_types::SemanticTokensFullDeltaResult::Tokens(lsp_types::SemanticTokens {
+                result_id: Some(id),
+                data: entry.data.clone(),
+            })
+        })
+    }
+
+    /// 取出旧 result_id 对应的结果。普通 delta 的旧结果查询和回退规则保持原样。
     pub fn get(&self, url: &Url, result_id: &str) -> Option<Vec<lsp_types::SemanticToken>> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let (id, data) = entries.get(url)?;
-        (id == result_id).then(|| data.clone())
+        let entry = entries.get(url)?;
+        (entry.id == result_id).then(|| entry.data.clone())
     }
 
     pub fn remove(&self, url: &Url) {
@@ -989,6 +1048,129 @@ mod tests {
             token_type: 0,
             token_modifiers_bitset: 0,
         }
+    }
+
+    #[test]
+    fn encoded_semantic_tokens_require_an_exact_snapshot_and_client_context() {
+        let mut host = ide::AnalysisHost::new();
+        let file = FileId(0);
+        let other = FileId(1);
+        let kind = ide::FileKind::Workspace {
+            module: None,
+            root: base_db::SourceRootKind::Main,
+        };
+        host.apply_change(ide::Change {
+            files: [
+                (file, "/Main.java", "class Main {}"),
+                (other, "/Other.java", "class Other {}"),
+            ]
+            .into_iter()
+            .map(|(id, path, text)| {
+                (
+                    id,
+                    Some(ide::FileChange::at_path(path, Arc::from(text), kind)),
+                )
+            })
+            .collect(),
+            ..Default::default()
+        });
+        let snapshot = |host: &ide::AnalysisHost, file, scope| {
+            host.analysis(scope)
+                .semantic_token_snapshot(file)
+                .unwrap()
+                .unwrap()
+        };
+        let key = SemanticTokenKey {
+            snapshot: snapshot(&host, file, ide::WindowScope::All),
+            client: ClientId(1),
+            encoding: PositionEncoding::Utf8,
+            line_zero: Some(0.into()),
+        };
+        let cache = SemanticTokensCache::default();
+        let url = Url::parse("file:///Main.java").unwrap();
+        let other_url = Url::parse("file:///Other.java").unwrap();
+        let original = vec![token(0, 0), token(1, 0)];
+        let first_id = cache.store(url.clone(), Some(key), original.clone());
+
+        for different in [
+            SemanticTokenKey {
+                client: ClientId(2),
+                ..key
+            },
+            SemanticTokenKey {
+                encoding: PositionEncoding::Utf16,
+                ..key
+            },
+            SemanticTokenKey {
+                line_zero: Some(3.into()),
+                ..key
+            },
+            SemanticTokenKey {
+                snapshot: snapshot(&host, other, ide::WindowScope::All),
+                ..key
+            },
+            SemanticTokenKey {
+                snapshot: snapshot(&host, file, ide::WindowScope::Nothing),
+                ..key
+            },
+        ] {
+            assert!(cache.reuse(&url, different, Some(&first_id)).is_none());
+        }
+        assert!(cache.reuse(&other_url, key, None).is_none());
+        assert_eq!(cache.get(&url, &first_id), Some(original.clone()));
+
+        let Some(lsp_types::SemanticTokensFullDeltaResult::Tokens(full)) =
+            cache.reuse(&url, key, None)
+        else {
+            panic!("expected full token reuse");
+        };
+        assert_eq!(full.data, original);
+        let full_id = full.result_id.unwrap();
+        assert_ne!(full_id, first_id);
+        let Some(lsp_types::SemanticTokensFullDeltaResult::TokensDelta(delta)) =
+            cache.reuse(&url, key, Some(&full_id))
+        else {
+            panic!("expected identical delta");
+        };
+        assert!(delta.edits.is_empty());
+        let delta_id = delta.result_id.unwrap();
+        assert_ne!(delta_id, full_id);
+        // Old result IDs must still receive full data.
+        let Some(lsp_types::SemanticTokensFullDeltaResult::Tokens(stale)) =
+            cache.reuse(&url, key, Some(&first_id))
+        else {
+            panic!("expected full fallback");
+        };
+        assert_eq!(stale.data, original);
+        let last_id = stale.result_id.unwrap();
+        assert_ne!(last_id, delta_id);
+
+        host.apply_change(ide::Change {
+            files: [(
+                other,
+                Some(ide::FileChange::at_path(
+                    "/Other.java",
+                    Arc::from("class Other { int x; }"),
+                    kind,
+                )),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        let revised = SemanticTokenKey {
+            snapshot: snapshot(&host, file, ide::WindowScope::All),
+            ..key
+        };
+        assert!(cache.reuse(&url, revised, Some(&last_id)).is_none());
+        // The original transport delta lookup still supplies previous data
+        // after a snapshot miss so a real diff can be computed.
+        assert_eq!(cache.get(&url, &last_id), Some(original.clone()));
+        let direct = cache.store(url.clone(), None, original.clone());
+        assert!(cache.reuse(&url, revised, Some(&direct)).is_none());
+        assert_eq!(cache.get(&url, &direct), Some(original));
+        cache.remove(&url);
+        assert!(cache.reuse(&url, revised, None).is_none());
     }
 
     #[test]

@@ -14,7 +14,10 @@ pub mod spring;
 pub mod spring_metadata;
 pub mod symbol_index;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 
 use base_db::{Interner, ParseCache};
 use hir::{class_data, ClassKind, Definition, LocalKind, Modifiers};
@@ -32,15 +35,38 @@ pub use base_db::{self, Db, FileId, LineCol, LineIndex, SourceFile};
 #[derive(Clone)]
 pub struct RootDatabase {
     storage: salsa::Storage<Self>,
+    // Stable across clones of one storage, distinct from all other storages.
+    database_identity: u64,
     interner: Arc<Interner>,
     keyed_files: Arc<Mutex<FxHashSet<SourceFile>>>,
     parse_cache: Arc<ParseCache>,
+}
+
+static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(1);
+
+// Keep the allocation compatible with the workspace MSRV: recent Rust
+// versions deprecate fetch_update, while its replacement is newer than 1.85.
+fn next_database_identity() -> u64 {
+    let mut current = NEXT_DATABASE_ID.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1).expect("database identity exhausted");
+        match NEXT_DATABASE_ID.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(previous) => return previous,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 impl Default for RootDatabase {
     fn default() -> Self {
         RootDatabase {
             storage: salsa::Storage::new(Some(Box::new(on_salsa_event))),
+            database_identity: next_database_identity(),
             interner: Arc::default(),
             keyed_files: Arc::default(),
             parse_cache: Arc::default(),
@@ -147,6 +173,12 @@ pub fn record_query_events_in<'db, T>(
 }
 
 impl RootDatabase {
+    /// Equality is an identity check for the shared Salsa storage, not its
+    /// current revision. Never use it alone to validate a derived result.
+    pub fn database_identity(&self) -> u64 {
+        self.database_identity
+    }
+
     pub fn new() -> RootDatabase {
         let db = RootDatabase::default();
         base_db::init_workspace(&db);

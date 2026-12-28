@@ -631,17 +631,59 @@ pub fn selection_range(
 // 语义高亮
 // ---------------------------------------------------------------------------
 
+/// Only admit normal large open Java documents. Closed documents may have
+/// disk-specific BOM handling; isolated analysis and other uncertain
+/// contexts keep the existing direct highlighting path.
+fn semantic_token_key(
+    snap: &Snapshot,
+    file_id: FileId,
+    doc: &Doc,
+) -> anyhow::Result<Option<proto::SemanticTokenKey>> {
+    let Some(client) = snap.semantic_tokens_client else {
+        return Ok(None);
+    };
+    if doc.text.len() < 16 * 1024
+        || snap.excluded
+        || doc.text.starts_with('\u{feff}')
+        || !snap.open_files.contains(&file_id)
+    {
+        return Ok(None);
+    }
+    Ok(snap
+        .analysis
+        .semantic_token_snapshot(file_id)?
+        .map(|snapshot| proto::SemanticTokenKey {
+            snapshot,
+            client,
+            encoding: doc.encoding,
+            line_zero: doc.index.line_start(0),
+        }))
+}
+
 pub fn semantic_tokens_full(
     snap: Snapshot,
     params: lsp::SemanticTokensParams,
 ) -> anyhow::Result<Option<lsp::SemanticTokensResult>> {
     let file_id = snap.file_id(&params.text_document.uri)?;
     let doc = snap.doc(file_id)?;
+    let key = semantic_token_key(&snap, file_id, &doc)?;
+    if let Some(key) = key {
+        if let Some(lsp::SemanticTokensFullDeltaResult::Tokens(tokens)) = snap
+            .semantic_tokens
+            .reuse(&params.text_document.uri, key, None)
+        {
+            snap.analysis.check_cancelled()?;
+            return Ok(Some(lsp::SemanticTokensResult::Tokens(tokens)));
+        }
+    }
     let ranges = snap.analysis.highlight(file_id, None)?;
     let data = proto::semantic_tokens(&doc, ranges);
+    if key.is_some() {
+        snap.analysis.check_cancelled()?;
+    }
     let result_id = snap
         .semantic_tokens
-        .store(params.text_document.uri, data.clone());
+        .store(params.text_document.uri, key, data.clone());
     Ok(Some(lsp::SemanticTokensResult::Tokens(
         lsp::SemanticTokens {
             result_id: Some(result_id),
@@ -657,15 +699,29 @@ pub fn semantic_tokens_full_delta(
 ) -> anyhow::Result<Option<lsp::SemanticTokensFullDeltaResult>> {
     let file_id = snap.file_id(&params.text_document.uri)?;
     let doc = snap.doc(file_id)?;
+    let key = semantic_token_key(&snap, file_id, &doc)?;
+    if let Some(key) = key {
+        if let Some(result) = snap.semantic_tokens.reuse(
+            &params.text_document.uri,
+            key,
+            Some(&params.previous_result_id),
+        ) {
+            snap.analysis.check_cancelled()?;
+            return Ok(Some(result));
+        }
+    }
     let ranges = snap.analysis.highlight(file_id, None)?;
     let data = proto::semantic_tokens(&doc, ranges);
 
     let previous = snap
         .semantic_tokens
         .get(&params.text_document.uri, &params.previous_result_id);
+    if key.is_some() {
+        snap.analysis.check_cancelled()?;
+    }
     let result_id = snap
         .semantic_tokens
-        .store(params.text_document.uri, data.clone());
+        .store(params.text_document.uri, key, data.clone());
     Ok(Some(match previous {
         Some(previous) => {
             lsp::SemanticTokensFullDeltaResult::TokensDelta(lsp::SemanticTokensDelta {

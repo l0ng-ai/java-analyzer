@@ -625,6 +625,15 @@ pub struct Analysis {
     scope: WindowScope,
 }
 
+/// Exact identity of the semantic inputs for one source file in a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticTokenSnapshot {
+    database: u64,
+    revision: salsa::Revision,
+    scope: WindowScope,
+    source: SourceFile,
+}
+
 /// 依赖库里的一个类的来源信息，供宿主把它"物化"成可以打开的文件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryClassInfo {
@@ -1084,6 +1093,32 @@ impl Analysis {
                 .map(|file| highlight::highlight(db, file, range))
                 .unwrap_or_default()
         })
+    }
+
+    /// A conservative identity for reuse of an already encoded semantic-token
+    /// result. A global revision change always misses, even if the particular
+    /// document's semantic dependencies would have stayed the same.
+    pub fn semantic_token_snapshot(
+        &self,
+        file_id: FileId,
+    ) -> Cancellable<Option<SemanticTokenSnapshot>> {
+        self.with_db(|db| {
+            salsa::Database::unwind_if_revision_cancelled(db);
+            let source = Self::file(db, file_id)?;
+            Some(SemanticTokenSnapshot {
+                database: db.database_identity(),
+                // Use the actual Salsa generation, including changes not
+                // initiated by AnalysisHost::apply_change.
+                revision: salsa::plumbing::current_revision(db),
+                scope: self.scope,
+                source,
+            })
+        })
+    }
+
+    /// Check cancellation when the caller serves a result without a DB query.
+    pub fn check_cancelled(&self) -> Cancellable<()> {
+        self.with_db(salsa::Database::unwind_if_revision_cancelled)
     }
 
     pub fn signature_help(&self, position: FilePosition) -> Cancellable<Option<SignatureHelp>> {

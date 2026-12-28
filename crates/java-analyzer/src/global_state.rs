@@ -303,6 +303,8 @@ pub struct Snapshot {
     pub move_delete_source: Option<(FileId, i32)>,
     pub libraries: Arc<LibraryFiles>,
     pub semantic_tokens: Arc<proto::SemanticTokensCache>,
+    /// Only the actual client dispatch may reuse encoded semantic tokens.
+    pub semantic_tokens_client: Option<ClientId>,
     pub signatures: Arc<RwLock<Signatures>>,
     /// 请求的是排除的目录里的文件：`analysis` 里只有它自己和 JDK、依赖库
     pub excluded: bool,
@@ -813,6 +815,7 @@ impl GlobalState {
             move_delete_source: None,
             libraries: self.libraries.clone(),
             semantic_tokens: self.semantic_tokens.clone(),
+            semantic_tokens_client: None,
             signatures: self.signatures.clone(),
             excluded: false,
             awaiting_maven: self.awaiting_maven.clone(),
@@ -853,6 +856,7 @@ impl GlobalState {
     /// 针对某个客户端生成的快照：配置和界面语言都取该客户端自己的。
     fn snapshot_for(&self, client: ClientId) -> Snapshot {
         let mut snapshot = self.snapshot_in(self.scope_of(Some(client)));
+        snapshot.semantic_tokens_client = Some(client);
         if let Some(config) = self.client_configs.get(&client) {
             snapshot.config = config.clone();
         }
