@@ -1093,6 +1093,107 @@ fn pull_diagnostics_and_semantic_token_delta() {
     client.shutdown();
 }
 
+#[test]
+fn large_semantic_token_requests_remain_current_after_active_and_dependent_edits() {
+    let project = manual_project();
+    let capabilities = json!({ "general": { "positionEncodings": ["utf-8"] } });
+    let mut client = Client::start(&project.root, capabilities);
+    let url = project.url("src/app/Main.java");
+    let dependency = project.url("src/app/Greeter.java");
+    let text = format!(
+        "{MAIN}
+// {}
+",
+        "x".repeat(16 * 1024)
+    );
+    client.open(&url, &text);
+    client.open(&dependency, GREETER);
+    wait_until_loaded(&mut client, &project);
+
+    let full = |client: &mut Client| {
+        client.request_raw(
+            "textDocument/semanticTokens/full",
+            json!({ "textDocument": { "uri": url } }),
+        )
+    };
+    let delta = |client: &mut Client, previous: &Value| {
+        client.request_raw(
+            "textDocument/semanticTokens/full/delta",
+            json!({ "textDocument": { "uri": url }, "previousResultId": previous["resultId"] }),
+        )
+    };
+    let apply = |previous: &Value, update: &Value| {
+        if update["data"].is_array() {
+            return update["data"].clone();
+        }
+        let mut result = previous["data"].as_array().unwrap().clone();
+        for edit in update["edits"].as_array().unwrap().iter().rev() {
+            let start = edit["start"].as_u64().unwrap() as usize;
+            let end = start + edit["deleteCount"].as_u64().unwrap() as usize;
+            result.splice(
+                start..end,
+                edit["data"].as_array().cloned().unwrap_or_default(),
+            );
+        }
+        Value::Array(result)
+    };
+
+    let first = full(&mut client);
+    assert!(decode_semantic_tokens(&text, &first["data"])
+        .iter()
+        .any(|(word, _)| word == "greet"));
+    assert_eq!(full(&mut client)["data"], first["data"]);
+    let last = full(&mut client);
+    let repeated = delta(&mut client, &last);
+    assert!(
+        repeated["edits"].as_array().unwrap().is_empty(),
+        "{repeated}"
+    );
+
+    let before = full(&mut client);
+    let edited = text.replace("greeter.greet();", "greeter.greet(); greeter.greet();");
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": url, "version": 2 },
+            "contentChanges": [{ "text": edited }],
+        }),
+    );
+    let active = delta(&mut client, &before);
+    let current = full(&mut client);
+    assert_eq!(apply(&before, &active), current["data"]);
+    assert_ne!(current["data"], before["data"]);
+    assert_eq!(
+        decode_semantic_tokens(&edited, &current["data"])
+            .iter()
+            .filter(|(word, _)| word == "greet")
+            .count(),
+        2
+    );
+
+    // The highlighted document is unchanged, but its referenced member is
+    // removed. Repeated full and delta requests must not reuse stale semantics.
+    let before_dependency = full(&mut client);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": dependency, "version": 2 },
+            "contentChanges": [{ "text": GREETER.replace("String greet()", "String renamed()") }],
+        }),
+    );
+    let changed = delta(&mut client, &before_dependency);
+    let after = full(&mut client);
+    assert_eq!(apply(&before_dependency, &changed), after["data"]);
+    assert_ne!(after["data"], before_dependency["data"]);
+    assert!(!decode_semantic_tokens(&edited, &after["data"])
+        .iter()
+        .any(|(word, _)| word == "greet"));
+
+    let stale = delta(&mut client, &first);
+    assert_eq!(stale["data"], after["data"]);
+    client.shutdown();
+}
+
 /// 规范里的键是 `workspace.diagnostics`（复数）：导入完成后请客户端重新拉取诊断。
 #[test]
 fn import_asks_client_to_pull_diagnostics_again() {

@@ -211,6 +211,104 @@ fn highlight_impl(
 mod tests {
     use super::*;
 
+    fn large_editor_fixture() -> test_fixture::Fixture {
+        // Use a long comment to cross the cache threshold without turning
+        // the invalidation unit test into a large semantic workload.
+        let source = format!(
+            r#"
+//- /p/Main.java
+package p;
+import q.Dep;
+// {}
+class Main {{
+    int test(int input) {{
+        var local = input + Dep.VALUE;
+        Runnable task = () -> Dep.call();
+        return local + Dep.call();
+    }}
+}}
+//- /q/Dep.java
+package q;
+public class Dep {{
+    public static final int VALUE = 1;
+    public static int call() {{ return VALUE; }}
+}}
+//- /r/Dep.java
+package r;
+public class Dep {{
+    @Deprecated public static int VALUE = 1;
+    public static int call() {{ return VALUE; }}
+}}
+//- /p/Other.java
+package p;
+class Other {{ int f() {{ return 1; }} }}
+"#,
+            "x".repeat(16 * 1024)
+        );
+        test_fixture::fixture(&source)
+    }
+
+    #[test]
+    fn full_highlighting_equivalent_after_text_import_and_signature_edits() {
+        use base_db::salsa::Setter;
+        use std::sync::Arc;
+
+        let mut fx = large_editor_fixture();
+        let main = fx.file_by_path("/p/Main.java").source;
+        let dep = fx.file_by_path("/q/Dep.java").source;
+        let other = fx.file_by_path("/p/Other.java").source;
+        let replace = |db: &mut ide_db::RootDatabase, file: SourceFile, from: &str, to: &str| {
+            let text = file.text(db).replacen(from, to, 1);
+            file.set_text(db).to(Arc::from(text));
+        };
+        let tokens = |db: &dyn Db| {
+            let full = highlight(db, main, None);
+            assert_eq!(full, highlight_impl(db, main, None, Some(false)));
+            let start = main.text(db).find("var local").unwrap() as u32;
+            let range = TextRange::new(start.into(), (start + 38).into());
+            // Range highlighting's inclusive boundaries and subtree skipping
+            // continue to follow its uncached path.
+            assert_eq!(
+                highlight(db, main, Some(range)),
+                highlight_impl(db, main, Some(range), Some(false))
+            );
+            full
+        };
+        let before = tokens(&fx.db);
+        assert!(!before.is_empty());
+        assert_eq!(tokens(&fx.db), before);
+
+        replace(&mut fx.db, other, "return 1;", "return 2;");
+        assert_eq!(tokens(&fx.db), before);
+
+        replace(
+            &mut fx.db,
+            main,
+            "return local + Dep.call();",
+            "return 1 + local + Dep.call();",
+        );
+        let edited = tokens(&fx.db);
+        assert_ne!(edited, before);
+        replace(&mut fx.db, dep, "static final int", "static int");
+        let changed_signature = tokens(&fx.db);
+        assert_ne!(changed_signature, edited);
+        assert!(!changed_signature.iter().any(|h| {
+            &main.text(&fx.db)[h.range] == "VALUE" && h.mods.contains(HlMods::READONLY)
+        }));
+
+        replace(&mut fx.db, main, "import q.Dep;", "import r.Dep;");
+        let changed_import = tokens(&fx.db);
+        assert_ne!(changed_import, changed_signature);
+        assert!(changed_import.iter().any(|h| {
+            &main.text(&fx.db)[h.range] == "VALUE" && h.mods.contains(HlMods::DEPRECATED)
+        }));
+        fx.set_language_level(21);
+        assert_eq!(
+            tokens(&fx.db),
+            highlight_impl(&fx.db, main, None, Some(false))
+        );
+    }
+
     #[test]
     fn sequential_highlighting_matches_ancestor_classification() {
         let mut src = String::from(
