@@ -13296,6 +13296,31 @@ public @interface Repeatable { Class<?> value(); }
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn repeated_annotation_conflicts_with_explicit_container() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+import java.lang.annotation.Repeatable;
+@Repeatable(As.class) @interface A { int value(); }
+@interface As { A[] value(); }
+@A(1) @A(2) @As({@A(3)}) class Invalid1 {}
+@As({@A(3)}) @A(1) @A(2) class Invalid2 {}
+@A(1) @As({@A(2)}) class Valid1 {}
+@A(1) @A(2) class Valid2 {}
+@As({@A(1),@A(2)}) class Valid3 {}
+class Members {
+    @A(1) @A(2) @As({}) int bad;
+    @A(1) @As({}) int good;
+}
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+"#,
+        );
+        assert_eq!(diags, ["@As({@A(3)})", "@As({@A(3)})", "@As({})"]);
+    }
+
     /// 注解类型的声明占满整个文件时，它和编译单元的范围相同。
     #[test]
     fn repeatable_annotation_filling_its_file() {
