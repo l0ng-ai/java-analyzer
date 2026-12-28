@@ -6841,6 +6841,109 @@ class M {
         );
     }
 
+    #[test]
+    fn annotations_without_target_cannot_annotate_type_uses() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.function.Function;
+import java.lang.annotation.*;
+@interface A {}
+@Retention(RetentionPolicy.RUNTIME) @interface B {}
+@Target(ElementType.TYPE_USE) @interface TU {}
+@java.lang.annotation . Target(ElementType.TYPE_USE) @interface WithSpaces {}
+@A class Main<@A T> {
+    @A String legitimate;
+    List<@A String> one;
+    List<@B String> two;
+    String @A [] three;
+    List<@WithSpaces String> four;
+    List<@TU String> five;
+    <X extends @A Number> void bound() {}
+    void thrown() throws @A Exception {}
+    boolean inst(Object o) { return o instanceof @A String; }
+    Object cast(Object o) { return (@A String)o; }
+    Object create() { return new @A String(); }
+    Object arr() { return new String @A [1]; }
+    Function<String,Integer> ref = @A String::length;
+    record Rec(@A String x) {}
+    void valid(@A String s) { @A String t = s; }
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["A", "B", "A", "A", "A", "A", "A", "A", "A", "A"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn declaration_annotations_cannot_annotate_array_or_varargs_dimensions() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+@interface A {}
+@Target({ElementType.FIELD, ElementType.PARAMETER, ElementType.METHOD}) @interface Decl {}
+@Target(ElementType.TYPE_USE) @interface TU {}
+class Dimensions {
+    String one @A [];
+    String two @Decl [];
+    String ret() @A [] { return null; }
+    void args(String @A ... xs) {}
+    void params(String xs @Decl []) {}
+    Object arr() { return new String @Decl [1]; }
+    String good @TU [];
+    String good2() @TU [] { return null; }
+    void ok(String @TU ... xs) {}
+    Object okarr() { return new String @TU [1]; }
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["A", "Decl", "A", "A", "Decl", "Decl"], "{diags:?}");
+    }
+
+    #[test]
+    fn receiver_parameters_require_type_use_annotations() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+@interface Plain {}
+@Target(ElementType.PARAMETER) @interface Param {}
+@Target(ElementType.TYPE_USE) @interface TU {}
+@Target({ElementType.PARAMETER,ElementType.TYPE_USE}) @interface Both {}
+class Receivers {
+    void a(@Plain Receivers this) {}
+    void b(@Param Receivers this) {}
+    void c(@TU Receivers this) {}
+    void d(@Both Receivers this) {}
+    void normal(@Plain Receivers r, @Param Receivers s) {}
+    class Inner {
+        Inner(@Plain Receivers Receivers.this) {}
+        Inner(@Param Receivers Receivers.this, int x) {}
+        Inner(@TU Receivers Receivers.this, String x) {}
+    }
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Plain", "Param", "Plain", "Param"], "{diags:?}");
+    }
+
     /// #621：`TYPE_PARAMETER` 注解不能用在类型实参或类型参数的上界上。
     #[test]
     fn type_parameter_annotation_in_type_context() {
