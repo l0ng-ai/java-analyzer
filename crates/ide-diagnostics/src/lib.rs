@@ -7809,6 +7809,86 @@ class W {
     }
 
     #[test]
+    fn marker_annotation_contract_without_jdk() {
+        let fx = fixture(
+            r#"
+@interface Marker {}
+class Missing implements Marker {}
+class Outer {
+    class MissingNested implements Marker {}
+    void m() { class MissingLocal implements Marker {} }
+}
+
+abstract class Abstract implements Marker {}
+interface Sub extends Marker {}
+class Explicit implements Marker {
+    public Class<Marker> annotationType() { return Marker.class; }
+}
+class Parent {
+    public Class<Marker> annotationType() { return Marker.class; }
+}
+class Inherited extends Parent implements Marker {}
+interface DefaultMarker extends Marker {
+    default Class<Marker> annotationType() { return Marker.class; }
+}
+class DefaultImplementation implements DefaultMarker {}
+interface Other {}
+class Multiple implements Marker, Other {
+    public Class<Marker> annotationType() { return Marker.class; }
+}
+class Plain implements Other {}
+
+// Conservative boundaries of the no-JDK fallback; these are not claims
+// that the corresponding declarations would compile with a complete JDK.
+class UncertainMultiple implements Marker, Other {}
+class UncertainSuperclass extends Object implements Marker {}
+class UncertainOverload implements Marker {
+    public Class<Marker> annotationType(int x) { return Marker.class; }
+}
+@interface ElementBearing { int value(); }
+class UncertainElements implements ElementBearing {}
+record UncertainRecord() implements Marker {}
+enum UncertainEnum implements Marker { A }
+"#,
+        );
+        let file = fx.file().source;
+        assert!(
+            hir::lookup_class(
+                &fx.db,
+                hir::Platform::of_file(&fx.db, file),
+                "java/lang/annotation/Annotation",
+            )
+            .is_none(),
+            "this regression must use minicore without Annotation"
+        );
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        let source: &str = file.text(&fx.db);
+        let missing: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::MissingImplementation)
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (&source[range], d.message.as_str())
+            })
+            .collect();
+        assert_eq!(
+            missing.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["Missing", "MissingNested", "MissingLocal"],
+            "{diags:?}"
+        );
+        assert!(
+            missing
+                .iter()
+                .all(|(_, message)| message.contains("annotationType")),
+            "{missing:?}"
+        );
+    }
+
+    #[test]
     fn repeated_direct_interfaces_use_resolved_type_identity() {
         let diags = check(
             r#"
