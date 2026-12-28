@@ -73,6 +73,18 @@ fn closes(stmt: &ast::Stmt, var: &str) -> bool {
     }
 }
 
+/// Parenthesized lvalues still assign the same local. NameRef::text also
+/// translates Java Unicode escapes, unlike raw syntax text.
+fn assigned_name(mut expr: ast::Expr) -> Option<ast::NameRef> {
+    loop {
+        match expr {
+            ast::Expr::ParenExpr(paren) => expr = paren.expr()?,
+            ast::Expr::NameExpr(name) => return name.name_ref(),
+            _ => return None,
+        }
+    }
+}
+
 pub(crate) fn check(
     db: &dyn Db,
     platform: hir::Platform,
@@ -115,7 +127,8 @@ pub(crate) fn check(
     let reassigned = body.syntax().descendants().any(|n| {
         ast::AssignExpr::cast(n)
             .and_then(|a| a.lhs())
-            .is_some_and(|l| l.syntax().text() == var.as_str())
+            .and_then(assigned_name)
+            .is_some_and(|name| name.text() == var)
     });
     if reassigned {
         return None;
@@ -126,7 +139,14 @@ pub(crate) fn check(
         let used = sibling
             .descendants_with_tokens()
             .filter_map(|e| e.into_token())
-            .any(|t| t.kind() == SyntaxKind::IDENT && t.text() == var);
+            .any(|t| {
+                t.kind() == SyntaxKind::IDENT
+                    && (t.text() == var
+                        || (t.text().contains('\\')
+                            && t.parent()
+                                .and_then(ast::NameRef::cast)
+                                .is_some_and(|name| name.text() == var)))
+            });
         if used {
             return None;
         }
