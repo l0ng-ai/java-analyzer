@@ -141,6 +141,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn skip_comment(&mut self) {
+        self.pos += "<!--".len();
+        self.skip_until("-->");
+    }
+
     /// 跳过空白、注释、处理指令、DOCTYPE。
     fn skip_misc(&mut self) {
         loop {
@@ -148,7 +153,7 @@ impl<'a> Parser<'a> {
             let trimmed = rest.trim_start();
             self.pos += rest.len() - trimmed.len();
             if trimmed.starts_with("<!--") {
-                self.skip_until("-->");
+                self.skip_comment();
             } else if trimmed.starts_with("<?") {
                 self.skip_until("?>");
             } else if trimmed.starts_with("<!DOCTYPE") {
@@ -229,7 +234,7 @@ impl<'a> Parser<'a> {
                 text.push_str(&stripped[..end]);
                 self.pos += "<![CDATA[".len() + end + 3;
             } else if rest.starts_with("<!--") {
-                self.skip_until("-->");
+                self.skip_comment();
             } else if rest.starts_with("<?") {
                 self.skip_until("?>");
             } else if rest.starts_with("</") {
@@ -306,6 +311,16 @@ mod tests {
         assert_eq!(decode(bom, true), None);
     }
 
+    /// `<!-->` 只是注释的开头，它自己的 `-->` 不算结尾（阿里云 ODPS SDK 的父 POM 这样写）。
+    #[test]
+    fn a_comment_does_not_end_in_its_own_start() {
+        let xml = "<!--><x/><--><!----><a><!--><b>1</b><--><!----><c>2</c></a>";
+        let root = parse(xml).unwrap();
+        assert_eq!(root.name, "a");
+        let children: Vec<&str> = root.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!((children, root.text.as_str()), (vec!["c"], ""));
+    }
+
     #[test]
     fn parses_pom_like_document() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -380,6 +395,9 @@ mod tests {
             "<a attr='x",
             "text only",
             "<a>&bogus</a>",
+            "<!--",
+            "<a><!--",
+            "<a><!--->",
         ] {
             let _ = parse(xml);
         }
