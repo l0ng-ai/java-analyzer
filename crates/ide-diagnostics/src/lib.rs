@@ -7754,8 +7754,8 @@ interface GoodRawThroughNongeneric extends RawBridge, Raw {}
     /// 里写类、类的 `extends` 里写接口都要报（javac：`interface expected here` /
     /// `no interface expected here`），继承枚举也要报（javac：`enum classes are not
     /// extensible`），final 类在 `extends` 里还是原来的那条；一个类型至多一条。
-    /// 注解类型算接口。minicore 里没有 `java.lang.annotation.Annotation`，
-    /// `implements` 注解类型缺 `annotationType()` 的那条靠真 JDK 查（评测场景覆盖）。
+    /// 注解类型算接口。minicore 里没有 `java.lang.annotation.Annotation`；
+    /// marker 注解缺 `annotationType()` 的退化诊断由独立的测试覆盖。
     #[test]
     fn supertype_kind_rules() {
         let diags = check(
@@ -7841,6 +7841,7 @@ class Plain implements Other {}
 // Conservative boundaries of the no-JDK fallback; these are not claims
 // that the corresponding declarations would compile with a complete JDK.
 class UncertainMultiple implements Marker, Other {}
+class UncertainParameterized implements Marker<String> {}
 class UncertainSuperclass extends Object implements Marker {}
 class UncertainOverload implements Marker {
     public Class<Marker> annotationType(int x) { return Marker.class; }
