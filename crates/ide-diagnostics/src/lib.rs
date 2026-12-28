@@ -7809,6 +7809,78 @@ class W {
     }
 
     #[test]
+    fn marker_annotation_contract_without_object() {
+        let mut fx = fixture(
+            r#"
+@interface Marker {}
+class Missing implements Marker {}
+class Outer {
+    class MissingNested implements Marker {}
+    void m() { class MissingLocal implements Marker {} }
+}
+abstract class Abstract implements Marker {}
+interface Sub extends Marker {}
+class Explicit implements Marker {
+    public Class<Marker> annotationType() { return Marker.class; }
+}
+class Parent {
+    public Class<Marker> annotationType() { return Marker.class; }
+}
+class Inherited extends Parent implements Marker {}
+interface DefaultMarker extends Marker {
+    default Class<Marker> annotationType() { return Marker.class; }
+}
+class DefaultImplementation implements DefaultMarker {}
+interface Other {}
+class Plain implements Other {}
+class Uncertain implements Marker, Other {}
+@interface ElementBearing { int value(); }
+class UncertainElements implements ElementBearing {}
+// No other missing-implementation errors without a JDK.
+interface Ordinary { void run(); }
+class Unimplemented implements Ordinary {}
+class Unresolved implements Unknown {}
+"#,
+        );
+        let file = fx.file().source;
+        let file_id = fx.file().file_id;
+        // Remove the fixture's entire runtime, not merely Annotation.
+        let ws = workspace(&fx.db);
+        let entry = ws.files(&fx.db).get(file_id).unwrap();
+        let mut only_source = base_db::FileSet::default();
+        only_source.insert(file_id, entry);
+        ws.set_files(&mut fx.db).to(Arc::new(only_source));
+        let platform = hir::Platform::of_file(&fx.db, file);
+        assert!(hir::lookup_class(&fx.db, platform, "java/lang/Object").is_none());
+        assert!(hir::lookup_class(&fx.db, platform, "java/lang/annotation/Annotation").is_none());
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        let source: &str = file.text(&fx.db);
+        let missing: Vec<_> = diags
+            .iter()
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (&source[range], d.code, d.message.as_str())
+            })
+            .collect();
+        assert_eq!(
+            missing.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
+            ["Missing", "MissingNested", "MissingLocal"],
+            "{diags:?}"
+        );
+        assert!(
+            missing.iter().all(
+                |(_, code, message)| *code == DiagnosticCode::MissingImplementation
+                    && message.contains("annotationType")
+            ),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn marker_annotation_contract_without_jdk() {
         let fx = fixture(
             r#"
