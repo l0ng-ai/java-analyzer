@@ -108,6 +108,10 @@ impl Workspace {
             .collect()
     }
 
+    fn wrapper(&self, script: &str) {
+        write(&self.file("mvnw"), script);
+    }
+
     fn wait_for_run(&self) -> i32 {
         eventually(|| self.runs().first().map(|(pid, _)| *pid))
     }
@@ -150,12 +154,24 @@ impl Drop for Server {
 
 impl Server {
     fn start(ws: &Workspace) -> Server {
+        Server::start_with(ws, Some(&ws.dir.join("maven")))
+    }
+
+    /// Without `maven`, the project's wrapper or the `mvn` on `PATH` is used.
+    fn start_with(ws: &Workspace, maven: Option<&Path>) -> Server {
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::iter::once(ws.dir.join("maven/bin")).chain(std::env::split_paths(&path));
         let home = ws.dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let mut process = Command::new(env!("CARGO_BIN_EXE_java-analyzer"))
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("FAKE_MAVEN", &ws.dir)
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env_remove("MAVEN_HOME")
+            .env_remove("M2_HOME")
+            .env_remove("MAVEN_OPTS")
+            .env_remove("MAVEN_ARGS")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -182,7 +198,7 @@ impl Server {
                 "rootUri": uri(&ws.dir.join("project")),
                 "initializationOptions": {
                     "downloadSources": false,
-                    "maven": {"home": ws.dir.join("maven"), "localRepository": ws.dir.join("m2")},
+                    "maven": {"home": maven, "localRepository": ws.dir.join("m2")},
                 },
             }),
         );
@@ -284,6 +300,15 @@ impl Server {
                 .filter_map(|m| Some(m.split_once("`lib.")?.1.split('`').next()?.to_owned()))
                 .collect();
         }
+    }
+
+    fn change_pom(&mut self, ws: &Workspace, text: &str) {
+        write(&ws.file("pom.xml"), text);
+        let changed = json!([{"uri": uri(&ws.file("pom.xml")), "type": 2}]);
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes": changed}),
+        );
     }
 
     fn request_class_path(&mut self, path: &Path) -> i64 {
@@ -434,6 +459,125 @@ fn exiting_stops_the_running_maven() {
     let run = ws.wait_for_run();
     server.exit();
     wait_until_gone(run);
+}
+
+/// `mvn -v` answers at once: that is how the server tells which Maven can run.
+fn answering_version(ws: &Workspace) {
+    let answer = "#!/bin/sh\n[ \"$1\" = -v ] && exit 0\n";
+    write(
+        &ws.dir.join("maven/bin/mvn"),
+        MVN.replacen("#!/bin/sh\n", answer, 1),
+    );
+}
+
+/// A wrapper checked out with CRLF line endings.
+const BROKEN_WRAPPER: &str = "#!/bin/sh\r\nexit 1\r\n";
+
+#[test]
+fn a_broken_wrapper_is_replaced_in_the_background() {
+    let app = pom("app", &["thing", "gone"]);
+    let files = [
+        ("pom.xml", app.as_str()),
+        ("src/main/java/app/Uses.java", USES),
+    ];
+    let ws = Workspace::new("broken-wrapper", &files, &[("thing", "Thing")]);
+    answering_version(&ws);
+    ws.wrapper(BROKEN_WRAPPER);
+    write(
+        &ws.dir.join("home/.m2/settings.xml"),
+        "<settings><profiles><profile><id>nexus</id><properties><a>b</a></properties></profile></profiles><activeProfiles><activeProfile>nexus</activeProfile></activeProfiles></settings>",
+    );
+    write(&ws.dir.join("maven/conf/settings.xml"), "<settings/>");
+    let uses = ws.file("src/main/java/app/Uses.java");
+    let mut server = Server::start_with(&ws, None);
+    server.wait_for("load end", 1);
+    ws.wait_for_run();
+    server.wait_for("maven begin", 1);
+    assert_eq!(server.count("maven end"), 0);
+    let class_path = server.request_class_path(&uses);
+    ws.finish_maven();
+    let class_path = server.class_path(class_path);
+    assert!(class_path.contains("thing-1.jar"), "{class_path}");
+    assert_eq!(server.count("maven begin"), 1, "{:?}", server.log);
+    assert_eq!(server.count("load end"), 2, "{:?}", server.log);
+    assert_eq!(ws.runs().len(), 2, "{:?}", ws.runs());
+    let missing = server.log.iter().filter(|m| m.contains("g:gone:1"));
+    assert_eq!(missing.count(), 1, "{:?}", server.log);
+    server.exit();
+}
+
+#[test]
+fn the_replacement_of_a_broken_wrapper_is_stopped() {
+    let app = pom("app", &["thing"]);
+    let ws = Workspace::new("stop-replacement", &[("pom.xml", app.as_str())], &[]);
+    answering_version(&ws);
+    ws.wrapper(BROKEN_WRAPPER);
+    let mut server = Server::start_with(&ws, None);
+    server.wait_for("maven begin", 1);
+    let first = ws.wait_for_run();
+    server.change_pom(&ws, &pom("app", &["other"]));
+    server.wait_for("maven begin", 2);
+    wait_until_gone(first);
+    let second = eventually(|| ws.runs().get(1).map(|(pid, _)| *pid));
+    server.exit();
+    wait_until_gone(second);
+}
+
+/// A wrapper stopped while it is being tried is not a broken one.
+#[test]
+fn a_stopped_wrapper_is_still_used() {
+    let app = pom("app", &["thing"]);
+    let ws = Workspace::new("stopped-wrapper", &[("pom.xml", app.as_str())], &[]);
+    answering_version(&ws);
+    ws.wrapper(
+        r#"#!/bin/sh
+echo "$$ wrapper $*" >> "$FAKE_MAVEN/runs"
+[ "$1" = -v ] || exit 1
+while [ ! -f "$FAKE_MAVEN/go" ]; do sleep 0.02; done
+"#,
+    );
+    let mut server = Server::start_with(&ws, None);
+    server.wait_for("maven begin", 1);
+    let trial = eventually(|| ws.runs().get(1).cloned());
+    assert_eq!(trial.1, "wrapper -v");
+    server.change_pom(&ws, &format!("{app}\n"));
+    server.wait_for("maven begin", 2);
+    wait_until_gone(trial.0);
+    ws.finish_maven();
+    server.wait_for("maven end", 2);
+    let runs = ws.runs();
+    assert!(runs.len() > 3, "{runs:?}");
+    // The artifact is not remembered as one that cannot be downloaded
+    assert!(runs[2].1.contains("dependency:resolve"), "{runs:?}");
+    assert!(
+        runs.iter().all(|(_, args)| args.starts_with("wrapper ")),
+        "{runs:?}"
+    );
+    // Only the second run is reported, and that before this answer
+    let id = server.request_class_path(&ws.file("pom.xml"));
+    server.response(id);
+    let missing = server.log.iter().filter(|m| m.contains("g:thing:1"));
+    assert_eq!(missing.count(), 1, "{:?}", server.log);
+    server.exit();
+}
+
+#[test]
+fn two_mavens_that_cannot_run_are_reported_once() {
+    let app = pom("app", &["thing"]);
+    let ws = Workspace::new("both-broken", &[("pom.xml", app.as_str())], &[]);
+    write(&ws.dir.join("maven/bin/mvn"), "#!/bin/sh\nexit 1\n");
+    ws.wrapper(BROKEN_WRAPPER);
+    let mut server = Server::start_with(&ws, None);
+    server.wait_for("maven end", 1);
+    assert_eq!(server.count("load end"), 1, "{:?}", server.log);
+    // Everything about that run has been sent before this answer
+    let id = server.request_class_path(&ws.file("pom.xml"));
+    server.response(id);
+    for text in ["g:thing:1", "mvn"] {
+        let shown = server.log.iter().filter(|m| m.contains(text));
+        assert_eq!(shown.count(), 1, "{:?}", server.log);
+    }
+    server.exit();
 }
 
 /// One-shot commands need the complete result.
