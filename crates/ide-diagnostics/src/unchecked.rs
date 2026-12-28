@@ -11,7 +11,8 @@
 //!
 //! 只报确定的：参与判断的类型都要"可靠"——来自声明（局部变量、形参、字段、方法的返回类型）、
 //! 写出来的 `new` / 强制转换，或者经过可靠的接收者代换得到；`var`、菱形、需要推断的泛型方法
-//! 调用、lambda 的形参、匿名类里不带限定符的成员访问一律不下结论。参数化类型的类型实参全是
+//! 调用、lambda 的形参、匿名类里不带限定符的成员访问一律不下结论；仅当普通 var 局部变量
+//! 的显式 new / 强制转换初值与推断的类型一致时例外。参数化类型的类型实参全是
 //! 无界通配符时不算（`List<?>`）。
 
 use base_db::{Db, SourceFile};
@@ -290,7 +291,7 @@ impl Checker<'_> {
         }
     }
 
-    /// 局部变量的类型来自写出来的声明（不是 `var`、不是没写类型的 lambda 形参）。
+    /// 局部变量的类型来自写出来的声明；普通 var 局部变量的显式初值也可证明类型。
     fn local_declared_ty(&self, id: hir::LocalId) -> Option<Ty> {
         let local = self.result.local(id);
         match local.kind {
@@ -312,7 +313,26 @@ impl Checker<'_> {
             .take(4)
             .find_map(|n| n.children().find_map(ast::Type::cast))?;
         if ty.syntax().text() == "var" {
-            return None;
+            // An ordinary local with an explicit constructor or cast initializer is
+            // standalone: its type does not depend on an enclosing target. Do not
+            // trust inferred types in general, or treat a diamond, anonymous class,
+            // foreach variable or inferred call as an explicitly written type.
+            if local.kind != LocalKind::Local || local.ty.contains_unknown() {
+                return None;
+            }
+            let declarator = start.ancestors().find_map(ast::VariableDeclarator::cast)?;
+            if declarator.extra_dims() != 0
+                || declarator.syntax().parent().map(|p| p.kind())
+                    != Some(SyntaxKind::LOCAL_VAR_DECL)
+            {
+                return None;
+            }
+            let init = strip_parens(declarator.initializer()?)?;
+            if !matches!(&init, ast::Expr::NewExpr(_) | ast::Expr::CastExpr(_)) {
+                return None;
+            }
+            let explicit = self.reliable_type(&init, 0)?;
+            return (explicit == local.ty).then_some(explicit);
         }
         (!local.ty.contains_unknown()).then(|| local.ty.clone())
     }

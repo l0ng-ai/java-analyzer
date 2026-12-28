@@ -5349,10 +5349,6 @@ fn unsupported_fragments_are_rejected_before_running() {
         ("for (count; yes(); ) { }", "`count` is not a statement"),
         ("if (list instanceof List l) touch();", "pattern variables"),
         ("self.new Inner();", "outer.new Inner()"),
-        (
-            "int[][] m = new int[2][];",
-            "array dimensions without a length",
-        ),
         ("var a = 1, b = 2;", "`var`"),
         ("var count = count + 1;", "`var`"),
         ("break;", "`break` outside of a loop"),
@@ -5375,6 +5371,75 @@ fn unsupported_fragments_are_rejected_before_running() {
         assert_eq!(client.evaluate(frame, "calls"), "0", "{fragment}");
     }
     assert_eq!(client.evaluate(frame, "touch(); calls"), "1");
+    finish_fragments(client, &dir, thread);
+}
+
+/// Legal partially sized arrays have a nonempty sized prefix and an
+/// unallocated trailing suffix. Fragment preflight must match single
+/// expression evaluation without weakening malformed-shape rejection.
+#[test]
+fn partially_sized_arrays_in_fragments() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "partial_array_fragments");
+    for (fragment, expected) in [
+        (
+            "int[][] a = new int[2][]; a.length == 2 && a[0] == null && a[1] == null",
+            "true",
+        ),
+        (
+            "int[][][] a = new int[2][3][]; a.length == 2 && a[0].length == 3 && a[1][2] == null",
+            "true",
+        ),
+        // Small recursive and multi-child reflection allocation paths.
+        (
+            "var a = new int[1][2][]; a[0].length == 2 && a[0][1] == null",
+            "true",
+        ),
+        ("int[][][] a = new int[0][4][]; a.length", "0"),
+        ("int[][][] a = new int[2][0][]; a[1].length", "0"),
+        (
+            "Unused[][][] a = new Unused[2][3][]; a[1].length == 3 && a[1][0] == null && calls == 0",
+            "true",
+        ),
+        ("int[][] a = new int[][] {{1}, {2}}; a[1][0]", "2"),
+        ("(new int[2][]).length", "2"),
+    ] {
+        assert_eq!(client.evaluate(frame, fragment), expected, "{fragment}");
+    }
+    assert_eq!(client.evaluate(frame, "calls"), "0");
+    // Even if there is an earlier method call, malformed array shape must
+    // be rejected during preflight before performing any side effect.
+    for malformed in [
+        "touch(); int[][] a = new int[][];",
+        "touch(); int[][] a = new int[][touch()];",
+        "touch(); int[][] a = new int[touch()][] {{1}};",
+    ] {
+        let error = evaluate_error(&mut client, frame, malformed);
+        assert!(!error.is_empty(), "{malformed}");
+        assert_eq!(client.evaluate(frame, "calls"), "0", "{malformed}");
+    }
+    let error = evaluate_error(
+        &mut client,
+        frame,
+        "int[][][] a = new int[-1][touch()][]; touch();",
+    );
+    assert!(error.contains("NegativeArraySizeException"), "{error}");
+    assert_eq!(client.evaluate(frame, "calls"), "1");
+    let error = evaluate_error(
+        &mut client,
+        frame,
+        "int[][][] a = new int[-1][boom()][]; touch();",
+    );
+    assert!(error.contains("IllegalStateException"), "{error}");
+    assert_eq!(client.evaluate(frame, "calls"), "1");
+    assert_eq!(
+        client.evaluate(
+            frame,
+            "int[][][] a = new int[touch()][touch()][]; a[0].length"
+        ),
+        "3"
+    );
+    assert_eq!(client.evaluate(frame, "calls"), "3");
     finish_fragments(client, &dir, thread);
 }
 
@@ -5847,6 +5912,108 @@ fn logpoint_assignments_all_apply() {
 
 /// 日志断点里的赋值：目标只求值一次、先于右边求值，装箱和常量收窄与 Java 一样，
 /// 同名字段写的是代码里看得见的那个，final 字段不能写。
+// Class preparation for a static assignment is passive. The RHS executes
+// (and converts) before the declaring class is initialized by the write.
+#[test]
+fn logpoint_static_assignment_initializes_declaring_class_after_rhs() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("static-assignment-init-order");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace="";
+    static int rhs(){trace+="R";return 7;}
+    static int boom(){trace+="B";throw new IllegalStateException();}
+    static int init(String s){trace+=s;return 1;}
+    static int broken(){trace+="X";throw new IllegalStateException();}
+    static class Late { static int value=init("L"); }
+    static class FinalLate { static final int value=init("F"); }
+    static class Never { static int value=init("N"); }
+    static class Broken { static int value=broken(); }
+    static class Base { static int value=init("A"); }
+    static class Sub extends Base { static int other=init("S"); }
+    static class Prepared { static int value=init("P"); }
+    static class Narrow { static byte value=(byte)init("Q"); }
+    static Sub absent=null;
+    public static void main(String[] args){
+        Prepared.class.getDeclaredFields();
+        Sub.class.getDeclaredFields();
+        trace="";
+        System.out.println("case lazy"); // lazy
+        System.out.println("lazy="+trace+":"+Late.value);
+        trace="";
+        System.out.println("case final"); // final
+        System.out.println("final="+trace);
+        trace="";
+        System.out.println("case failing RHS"); // rhs-boom
+        System.out.println("rhs-boom="+trace);
+        trace="";
+        System.out.println("case initializer failure"); // init-boom
+        System.out.println("init-boom="+trace);
+        trace="";
+        System.out.println("case inherited static"); // inherited
+        System.out.println("inherited="+trace+":"+Base.value);
+        trace="";
+        System.out.println("case previously loaded class"); // prepared
+        System.out.println("prepared="+trace+":"+Prepared.value);
+        trace="";
+        System.out.println("case conversion failure"); // conversion
+        System.out.println("conversion="+trace);
+        trace="";
+        System.out.println("case constant narrowing"); // narrow
+        System.out.println("narrow="+trace+":"+Narrow.value);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let cases = [
+        ("// lazy", "{Late.value = rhs()}"),
+        ("// final", "{FinalLate.value = rhs()}"),
+        ("// rhs-boom", "{Never.value = boom()}"),
+        ("// init-boom", "{Broken.value = rhs()}"),
+        ("// inherited", "{absent.value = rhs()}"),
+        ("// prepared", "{Prepared.value = rhs()}"),
+        ("// conversion", "{Narrow.value = rhs()}"),
+        ("// narrow", "{Narrow.value = 1 + 2}"),
+    ];
+    let breakpoints: Vec<_> = cases
+        .into_iter()
+        .map(|(marker, message)| json!({"line":line_of(text,marker),"logMessage":message}))
+        .collect();
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":breakpoints}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    let output = client.output.replace("\r\n", "\n");
+    for expected in [
+        "lazy=RL:7\n",
+        "final=\n",
+        "rhs-boom=B\n",
+        "init-boom=RX\n",
+        "inherited=RA:7\n",
+        "prepared=RP:7\n",
+        "conversion=R\n",
+        "narrow=Q:3\n",
+        "Cannot assign a value to the final field `value`",
+        "IllegalStateException",
+        "ExceptionInInitializerError",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn logpoint_assignments_follow_java_rules() {
     let jdk = require_jdk!();

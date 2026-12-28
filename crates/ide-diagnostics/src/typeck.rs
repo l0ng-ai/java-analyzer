@@ -9033,6 +9033,12 @@ fn compact_source_member_checks(
     if !hir::is_compact_source(&cu) {
         return;
     }
+    // The top-level type declarations of a compact source file are member
+    // types of the implicit class, not top-level types in the package.
+    // This syntactic rule does not require the implicit class to lower.
+    if crate::language_level::language_level(db, file).is_none_or(|level| level >= 25) {
+        duplicate_member_types(node, Some(file.name(db).as_str()), out);
+    }
     let Some(class) = sema.implicit_class(file) else {
         return;
     };
@@ -9913,7 +9919,7 @@ fn duplicate_declarations(
     out: &mut Vec<Diagnostic>,
 ) {
     duplicate_fields(body, out);
-    duplicate_member_types(body, out);
+    duplicate_member_types(body, None, out);
     duplicate_enum_constants(body, out);
     duplicate_methods(db, sema, file, body, out);
     duplicate_constructors(db, sema, file, body, out);
@@ -10006,18 +10012,27 @@ fn duplicate_fields(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
 }
 
 /// 同一个类体里同名的成员类型（JLS 8.5）。字段、方法和类型在不同的名字空间里。
-fn duplicate_member_types(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+fn duplicate_member_types(
+    body: &SyntaxNode,
+    implicit_owner: Option<&str>,
+    out: &mut Vec<Diagnostic>,
+) {
     let mut seen = rustc_hash::FxHashSet::default();
     let owner = body.parent().and_then(ast::TypeDecl::cast);
     let owner_kind = owner
         .as_ref()
         .map(type_decl_kind_label)
         .unwrap_or(base_db::trs!("类", "class"));
-    let owner_name = owner.as_ref().and_then(|decl| decl.name());
+    let owner_name = owner
+        .as_ref()
+        .and_then(|decl| decl.name())
+        .map(|name| name.text());
+    let owner = implicit_owner
+        .or(owner_name.as_ref().map(|name| name.as_str()))
+        .unwrap_or_default();
     for decl in body.children().filter_map(ast::TypeDecl::cast) {
         let Some(name) = decl.name() else { continue };
         if !seen.insert(name.text()) {
-            let owner = owner_name.as_ref().map(|n| n.text()).unwrap_or_default();
             out.push(error(
                 name.syntax().text_range(),
                 DiagnosticCode::DuplicateVariable,

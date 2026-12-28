@@ -595,10 +595,18 @@ impl Session {
                         .with_context(|| unknown_name(&name))?,
                 )
             }
-            ast::Expr::FieldAccess(access) => match self.field_access(cx, access, true)? {
-                Access::Place(place) => Some(place),
-                Access::Val(_) => None,
-            },
+            ast::Expr::FieldAccess(access) => {
+                // Resolving the final assignment target is not an active use
+                // of its declaring class. Other receiver subexpressions are
+                // evaluated normally (a field read or method invocation can
+                // still initialize its own declaring class).
+                match self
+                    .with_passive_type_lookup(cx, |this, cx| this.field_access(cx, access, true))?
+                {
+                    Access::Place(place) => Some(place),
+                    Access::Val(_) => None,
+                }
+            }
             ast::Expr::ArrayAccess(access) => Some(self.element_place(cx, access, true)?),
             _ => None,
         }
@@ -636,7 +644,13 @@ impl Session {
             }
             Place::Field {
                 declaring, field, ..
-            } if field.is_static() => cx.vm.set_static_value(*declaring, field.id, &value)?,
+            } if field.is_static() => {
+                // JLS 12.4.1 / 15.26.1: the write, not target resolution,
+                // initializes the declaring class, after RHS evaluation and
+                // assignment conversion. JDWP's SetValues does not do so.
+                self.initialize_if_needed(cx, *declaring)?;
+                cx.vm.set_static_value(*declaring, field.id, &value)?;
+            }
             Place::Field { field, object, .. } => {
                 // Simple assignment evaluates and converts the RHS before
                 // the null check of the final instance-field receiver.
@@ -848,7 +862,9 @@ impl Session {
                         field.is_static(),
                         tr!("`{name}` 不是静态字段", "`{name}` is not a static field")
                     );
-                    self.ensure_initialized(cx, declaring)?;
+                    if !defer_null_check {
+                        self.ensure_initialized(cx, declaring)?;
+                    }
                     return Ok(Access::Place(Place::Field {
                         declaring,
                         field,
@@ -910,7 +926,7 @@ impl Session {
                 if id == 0 && !field.is_static() && !defer_null_check {
                     bail!(null_pointer(receiver_expr.syntax().text()));
                 }
-                if field.is_static() {
+                if field.is_static() && !defer_null_check {
                     self.ensure_initialized(cx, declaring)?;
                 }
                 Ok(Access::Place(Place::Field {
@@ -1632,6 +1648,12 @@ impl Session {
         if cx.fragment.is_none() && !self.uninitialized.contains(&class) {
             return Ok(());
         }
+        self.initialize_if_needed(cx, class)
+    }
+
+    /// An explicit static field write must also account for classes prepared
+    /// by the debuggee itself, not only those passively loaded by the adapter.
+    fn initialize_if_needed(&mut self, cx: &mut Cx, class: u64) -> anyhow::Result<()> {
         let vm = cx.vm.clone();
         if !vm.is_initialized(class)? {
             anyhow::ensure!(

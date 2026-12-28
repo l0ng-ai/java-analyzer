@@ -982,7 +982,17 @@ pub(crate) fn safe_varargs_diagnostics(db: &dyn Db, file: SourceFile, out: &mut 
                 let Some(constructor) = ast::ConstructorDecl::cast(owner) else {
                     continue;
                 };
-                if !varargs(constructor.param_list()) {
+                // A compact canonical record constructor has no written
+                // parameter list: its parameters are derived from the record
+                // components, including a variable-arity last component.
+                let params = constructor.param_list().or_else(|| {
+                    let record = ast::TypeDecl::cast(constructor.syntax().parent()?.parent()?)?;
+                    if constructor.name()?.text() != record.name()?.text() {
+                        return None;
+                    }
+                    record.record_components()
+                });
+                if !varargs(params) {
                     out.push(invalid(
                         range,
                         base_db::trs!(

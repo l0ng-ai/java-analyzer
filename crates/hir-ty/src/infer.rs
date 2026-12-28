@@ -2356,9 +2356,75 @@ impl<'a> InferCtx<'a> {
         }
     }
 
-    /// `try` 的资源确定不是 `AutoCloseable`（JLS §14.20.3，`try (String s = "x")`）：
-    /// 只有数组和类型完全已知、继承链可靠的类才下结论。未知类型、类型变量、基本类型
-    /// 以及层次结构没解析全的类一律放过，宁可漏报也不误报。
+    /// A lexically scoped type variable is a subtype of every bound, not of
+    /// every possible implementation of those bounds. Report a resource
+    /// mismatch only when all upper bounds are known and none implies
+    /// AutoCloseable. Follow dependent bounds with a small work budget so
+    /// cyclic/incomplete declarations stay quiet.
+    fn resource_bounds_exclude(
+        &self,
+        ty: &Ty,
+        auto_closeable: ClassId,
+        remaining: &mut usize,
+    ) -> bool {
+        let Some(next) = remaining.checked_sub(1) else {
+            return false;
+        };
+        *remaining = next;
+        match ty {
+            Ty::TypeParam(param) if self.type_param_in_scope(*param) => {
+                // An empty bound list means Object only for an actual declared
+                // parameter, not an unavailable declaration.
+                let declared = match param.owner {
+                    hir_def::GenericOwner::Class(class) => class_header(self.db, class)
+                        .is_some_and(|data| data.type_params.get(param.idx as usize).is_some()),
+                    hir_def::GenericOwner::Method(method) => class_data(self.db, method.class)
+                        .is_some_and(|data| {
+                            data.methods
+                                .get(method.idx as usize)
+                                .is_some_and(|m| m.type_params.get(param.idx as usize).is_some())
+                        }),
+                };
+                if !declared {
+                    return false;
+                }
+                let bounds = crate::lower::type_param_bounds(self.db, *param);
+                if bounds.is_empty() {
+                    self.resource_bounds_exclude(
+                        &Ty::object(self.db, self.platform),
+                        auto_closeable,
+                        remaining,
+                    )
+                } else {
+                    bounds
+                        .iter()
+                        .all(|bound| self.resource_bounds_exclude(bound, auto_closeable, remaining))
+                }
+            }
+            Ty::Intersection(parts) => {
+                !parts.is_empty()
+                    && parts
+                        .iter()
+                        .all(|bound| self.resource_bounds_exclude(bound, auto_closeable, remaining))
+            }
+            // AutoCloseable is not generic: a bound such as Comparable<T>
+            // cannot acquire a new superclass/interface by substituting T.
+            // Still require every class in its hierarchy to resolve.
+            Ty::Class(class, _) if !ty.contains_unknown() => {
+                self.supertypes_are_certain(*class)
+                    && !is_assignable(
+                        self.db,
+                        self.platform,
+                        &Ty::class(*class),
+                        &Ty::class(auto_closeable),
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// `try` 的资源确定不是 `AutoCloseable`（JLS §14.20.3）。
+    /// 不确定的类型、类型参数上界和继承链不报。
     fn check_closeable(&mut self, range: TextRange, ty: &Ty) {
         if self.suppress_unresolved {
             return;
@@ -2368,7 +2434,12 @@ impl<'a> InferCtx<'a> {
         else {
             return;
         };
-        if self.certainly_not_subclass(ty, auto_closeable) {
+        let wrong = match ty {
+            Ty::Primitive(_) => true,
+            Ty::TypeParam(_) => self.resource_bounds_exclude(ty, auto_closeable, &mut 64),
+            _ => self.certainly_not_subclass(ty, auto_closeable),
+        };
+        if wrong {
             self.diagnostic(
                 range,
                 InferDiagnosticKind::TypeMismatch {
@@ -2806,10 +2877,15 @@ impl<'a> InferCtx<'a> {
             let is_var = ty_node
                 .as_ref()
                 .is_some_and(|t| self.is_inferred_local_type(t));
-            let declared = match &ty_node {
+            let mut declared = match &ty_node {
                 Some(t) if !is_var => self.lower_ty(t),
                 _ => Ty::Unknown,
             };
+            if !is_var {
+                for _ in 0..declarator.extra_dims() {
+                    declared = Ty::array(declared);
+                }
+            }
             let mut ty = declared.clone();
             // 写出来的类型是确定的；`var` 的类型来自初值，只有初值的类型不依赖目标类型时才敢下结论
             let mut certain = !is_var;

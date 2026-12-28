@@ -50,7 +50,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "ide-db/symbol_index.rs::static_member_owners",
             "ide/assists.rs::add_import",
             "ide/endpoints.rs::combine_endpoints",
-            "ide/endpoints.rs::endpoints",
+            "ide/endpoints.rs::endpoints_in",
+            "ide/hierarchy.rs::subtypes",
             "ide/lib.rs::workspace_files",
             "java-analyzer/handlers.rs::workspace_diagnostic",
         ],
@@ -61,12 +62,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "hir-def/index.rs::sorted_workspace_files",
             "hir-def/index.rs::source_class_index_tracked",
             "hir-def/library_decls.rs::library_source_index_tracked",
+            "ide-db/diamond.rs::files_with_diamond_bodies",
             "ide-db/symbol_index.rs::binary_class_index",
             "ide-db/symbol_index.rs::workspace_source_files",
             "ide/endpoints.rs::has_inheritable_route",
+            "ide/endpoints.rs::module_web_configs",
             "ide/endpoints.rs::related_to_routes",
+            "ide/endpoints.rs::service_modules",
             "ide/lib.rs::apply_change",
             "ide/lib.rs::prime_caches",
+            "ide/usage_cache.rs::references_with_docs",
         ],
     ),
     (
@@ -86,24 +91,15 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "还没有按窗口筛：引用、实现、层次结构、重命名、端点（#968 第 2 个 PR）",
+        "重命名和其他重构还没有按窗口筛，只读的请求已经筛了（#968 第 2 个 PR）",
         &[
             "hir-def/index.rs::source_subclasses",
-            "ide-db/diamond.rs::files_with_diamond_bodies",
             "ide-db/search.rs::search_scope",
             "ide-db/symbol_index.rs::library_enums",
             "ide-db/symbol_index.rs::source_enums_with_constant",
             "ide/change_signature.rs::search_files",
-            "ide/endpoints.rs::endpoints_at",
-            "ide/endpoints.rs::endpoints_of_method",
-            "ide/endpoints.rs::matching_clients",
-            "ide/endpoints.rs::matching_servers",
-            "ide/endpoints.rs::module_web_configs",
-            "ide/endpoints.rs::service_modules",
-            "ide/hierarchy.rs::subtypes",
             "ide/move_class.rs::check_package_access",
             "ide/navigation.rs::all_subclasses",
-            "ide/usage_cache.rs::references_with_docs",
         ],
     ),
     (
@@ -240,9 +236,11 @@ fn enumeration_scan_finds_new_sites() {
 
 /// 按窗口的范围筛的请求。补全里的 Spring 配置键还没有筛，见 [`ALLOWED`]。
 const WINDOW: &[&str] = &[
+    "req::CallHierarchyIncomingCalls",
     "req::CodeActionRequest",
     "req::CodeActionResolveRequest",
     "req::Completion",
+    "req::TypeHierarchySubtypes",
     "req::WorkspaceDiagnosticRequest",
     "req::WorkspaceSymbolRequest",
 ];
@@ -312,7 +310,6 @@ const NOT_YET: &[&str] = &[
     "lsp_ext::SpringBeanMarkers",
     "lsp_ext::SpringConfigAssociations",
     "lsp_ext::SpringEventMarkers",
-    "req::CallHierarchyIncomingCalls",
     "req::CodeLensRequest",
     "req::CodeLensResolve",
     "req::DocumentDiagnosticRequest",
@@ -321,7 +318,6 @@ const NOT_YET: &[&str] = &[
     "req::HoverRequest",
     "req::References",
     "req::Rename",
-    "req::TypeHierarchySubtypes",
     "req::WillRenameFiles",
 ];
 

@@ -443,7 +443,7 @@ pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
                 family.push(o.method);
             }
         }
-        for sub in all_subclasses(db, member.class) {
+        for sub in all_subclasses(db, base_db::WindowScope::All, member.class) {
             let Some(data) = class_data(db, sub) else {
                 continue;
             };
@@ -483,7 +483,7 @@ fn loose_method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
     let roots: Vec<ClassId> = family.iter().map(|m| m.class).collect();
     let mut seen: FxHashSet<MethodId> = family.iter().copied().collect();
     for root in roots {
-        for sub in all_subclasses(db, root) {
+        for sub in all_subclasses(db, base_db::WindowScope::All, root) {
             let Some(data) = class_data(db, sub) else {
                 continue;
             };
@@ -588,7 +588,7 @@ fn check_new_override_relationships(
         .collect();
     let mut checked_classes = FxHashSet::default();
     for &member in family {
-        for sub in all_subclasses(db, member.class) {
+        for sub in all_subclasses(db, base_db::WindowScope::All, member.class) {
             if !checked_classes.insert(sub) {
                 continue;
             }
@@ -905,7 +905,11 @@ pub(crate) fn rename(
             }
             overload::check(db, &family, new_name)?;
             // 菱形匿名类里的覆写（没有登记成类，覆写链里没有它们）
-            for (file, member) in crate::navigation::diamond_anonymous_overrides(db, &family) {
+            for (file, member) in crate::navigation::diamond_anonymous_overrides(
+                db,
+                base_db::WindowScope::All,
+                &family,
+            ) {
                 items.push((file.file_id(db), member.name_range, new_name.to_owned()));
             }
             // 引用搜索按祖先/子孙关系匹配，兄弟实现之间互不匹配：从族里最上层的方法（族里没有

@@ -311,6 +311,7 @@ pub(crate) fn position_file(db: &dyn Db, position: FilePosition) -> Option<Sourc
 
 pub(crate) fn goto_definition(
     db: &dyn Db,
+    scope: WindowScope,
     position: FilePosition,
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
     let file = position_file(db, position)?;
@@ -337,7 +338,8 @@ pub(crate) fn goto_definition(
         });
     }
     // HTTP 客户端方法的声明（名字或映射注解里的路径）：跳到匹配的服务端控制器方法
-    if let Some((range, targets)) = crate::endpoints::goto_server(db, file, position.offset) {
+    if let Some((range, targets)) = crate::endpoints::goto_server(db, scope, file, position.offset)
+    {
         return Some(RangeInfo {
             range,
             info: targets,
@@ -477,15 +479,38 @@ fn reference_expr_ty(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<
     (!ty.contains_unknown() && !matches!(ty, Ty::Void | Ty::Null)).then_some(ty)
 }
 
-/// `class` 的所有（直接和间接）子类型：工作区源码里的，加上依赖库里的。
-pub(crate) fn all_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
+/// `scope` 里和 `class` 同名的库类的那一份：主副本可能是别的窗口的源码，或者别的窗口的 jar 里的。
+pub(crate) fn library_copy_in_scope(
+    db: &dyn Db,
+    scope: WindowScope,
+    platform: hir::Platform,
+    binary_name: &str,
+) -> Option<ClassId> {
+    if scope == WindowScope::All {
+        return Some(ClassId::primary(db, platform, binary_name));
+    }
+    if !scope.has_platform(db, platform.index()) {
+        return None;
+    }
+    ide_db::symbol_index::copy_in_scope(db, scope, platform, binary_name).map(|(class, _)| class)
+}
+
+/// 源码里声明的类 `class` 是否在 `scope` 里。
+pub(crate) fn is_source_in_scope(db: &dyn Db, scope: WindowScope, class: ClassId) -> bool {
+    scope == WindowScope::All
+        || hir::class_source_file(db, class)
+            .is_some_and(|file| scope.has_file(db, file.file_id(db)))
+}
+
+/// `class` 在 `scope` 里的所有（直接和间接）子类型：工作区源码里的，加上依赖库里的。
+pub(crate) fn all_subclasses(db: &dyn Db, scope: WindowScope, class: ClassId) -> Vec<ClassId> {
     let mut res = Vec::new();
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     seen.insert(class);
 
     // 工作区源码里的局部类和匿名类也算（跳转时匿名类用 `new X() {…}` 当名字）
     for candidate in hir::source_subclasses(db, class) {
-        if seen.insert(candidate) {
+        if seen.insert(candidate) && is_source_in_scope(db, scope, candidate) {
             res.push(candidate);
         }
     }
@@ -506,15 +531,22 @@ pub(crate) fn all_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
             if summary.is_anonymous_or_local() {
                 continue;
             }
-            let candidate = ClassId::primary(db, platform, &summary.name);
-            if seen.insert(candidate) {
-                res.push(candidate);
-                queue.push(candidate);
+            // 范围里没有这个类时也接着往下找：范围里的类可能经过它继承
+            let own = library_copy_in_scope(db, scope, platform, &summary.name);
+            if let Some(own) = own.filter(|own| seen.insert(*own)) {
+                res.push(own);
+                queue.push(own);
+            }
+            let primary = ClassId::primary(db, platform, &summary.name);
+            if seen.insert(primary) {
+                queue.push(primary);
             }
         }
         for candidate in source_subs.get(&current).into_iter().flatten() {
             if seen.insert(*candidate) {
-                res.push(*candidate);
+                if is_source_in_scope(db, scope, *candidate) {
+                    res.push(*candidate);
+                }
                 queue.push(*candidate);
             }
         }
@@ -525,6 +557,7 @@ pub(crate) fn all_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
 /// 父类型是 `class`（`direct` 为假时也可以是它的子类）的菱形匿名类的跳转目标。
 pub(crate) fn diamond_anonymous_navs(
     db: &dyn Db,
+    scope: WindowScope,
     class: ClassId,
     direct: bool,
 ) -> Vec<NavigationTarget> {
@@ -534,7 +567,7 @@ pub(crate) fn diamond_anonymous_navs(
         (Some(name), true) => vec![name.as_str()],
         _ => Vec::new(),
     };
-    ide_db::diamond::find_diamond_anonymous(db, &words, |sup| {
+    ide_db::diamond::find_diamond_anonymous(db, scope, &words, |sup| {
         sup == class || (!direct && hir::is_subclass_of(db, sup, class))
     })
     .into_iter()
@@ -556,6 +589,7 @@ pub(crate) fn diamond_anonymous_navs(
 /// 了声明它的类）：`(文件, 方法)`。
 pub(crate) fn diamond_anonymous_overrides(
     db: &dyn Db,
+    scope: WindowScope,
     methods: &[MethodId],
 ) -> Vec<(SourceFile, ide_db::diamond::DiamondMethod)> {
     let keys: Vec<(ClassId, SmolStr, usize)> = methods
@@ -567,13 +601,14 @@ pub(crate) fn diamond_anonymous_overrides(
                 .then(|| (method.class, SmolStr::new(m.name.as_str()), m.params.len()))
         })
         .collect();
-    diamond_anonymous_overrides_by_key(db, &keys)
+    diamond_anonymous_overrides_by_key(db, scope, &keys)
 }
 
 /// 菱形匿名类里覆写"类 `class` 里名为 `name`、有 `arity` 个形参的方法"的方法声明。
 /// 方法的签名刚被改过时，用改之前的名字和参数个数来找。
 pub(crate) fn diamond_anonymous_overrides_by_key(
     db: &dyn Db,
+    scope: WindowScope,
     keys: &[(ClassId, SmolStr, usize)],
 ) -> Vec<(SourceFile, ide_db::diamond::DiamondMethod)> {
     if keys.is_empty() {
@@ -581,7 +616,7 @@ pub(crate) fn diamond_anonymous_overrides_by_key(
     }
     let mut res: Vec<(SourceFile, ide_db::diamond::DiamondMethod)> = Vec::new();
     let words: Vec<&str> = keys.iter().map(|(_, name, _)| name.as_str()).collect();
-    let found = ide_db::diamond::find_diamond_anonymous(db, &words, |sup| {
+    let found = ide_db::diamond::find_diamond_anonymous(db, scope, &words, |sup| {
         keys.iter()
             .any(|(class, _, _)| sup == *class || hir::is_subclass_of(db, sup, *class))
     });
@@ -627,12 +662,13 @@ const LIBRARY_IMPLEMENTATIONS: usize = 100;
 
 pub(crate) fn goto_implementation(
     db: &dyn Db,
+    scope: WindowScope,
     position: FilePosition,
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
     let file = position_file(db, position)?;
     let Some((range, def)) = definition_at(db, file, position.offset) else {
         // 客户端方法映射注解里的路径
-        let (range, targets) = crate::endpoints::goto_server(db, file, position.offset)?;
+        let (range, targets) = crate::endpoints::goto_server(db, scope, file, position.offset)?;
         return Some(RangeInfo {
             range,
             info: targets,
@@ -649,7 +685,7 @@ pub(crate) fn goto_implementation(
             let is_library = |sub: &ClassId| hir::class_source_file(db, *sub).is_none();
             let mut subclasses: Vec<ClassId> = classes
                 .iter()
-                .flat_map(|class| all_subclasses(db, *class))
+                .flat_map(|class| all_subclasses(db, scope, *class))
                 .collect();
             if classes.len() > 1 {
                 subclasses.sort_by_key(is_library);
@@ -669,7 +705,7 @@ pub(crate) fn goto_implementation(
                 targets.extend(to_nav(db, &Definition::Class(sub)));
             }
             for class in classes {
-                targets.extend(diamond_anonymous_navs(db, class, false));
+                targets.extend(diamond_anonymous_navs(db, scope, class, false));
             }
         }
         Definition::Method(_) => {
@@ -692,7 +728,7 @@ pub(crate) fn goto_implementation(
             }
             let mut subclasses: Vec<(ClassId, &Definition)> = Vec::new();
             for (def, method) in &methods {
-                let subs = all_subclasses(db, method.class);
+                let subs = all_subclasses(db, scope, method.class);
                 subclasses.extend(subs.into_iter().map(|sub| (sub, def)));
             }
             if methods.len() > 1 {
@@ -724,7 +760,7 @@ pub(crate) fn goto_implementation(
             }
             for (_, method) in &methods {
                 // 菱形匿名类里的覆写
-                for (file, member) in diamond_anonymous_overrides(db, &[*method]) {
+                for (file, member) in diamond_anonymous_overrides(db, scope, &[*method]) {
                     targets.push(NavigationTarget {
                         file: NavFile::Source(file.file_id(db)),
                         full_range: member.full_range,
@@ -740,7 +776,7 @@ pub(crate) fn goto_implementation(
             }
             // HTTP 客户端方法的"实现"是它调用的服务端控制器方法；控制器本身就实现了
             // 这个方法（契约接口）时，继承关系已经找到它了，不重复列出
-            for server in crate::endpoints::servers_of_method(db, &def) {
+            for server in crate::endpoints::servers_of_method(db, scope, &def) {
                 let duplicate = targets
                     .iter()
                     .any(|t| t.file == server.file && t.focus_range == server.focus_range);

@@ -1,6 +1,6 @@
 //! 和字段有关的重构：内联常量、把表达式提取成字段。
 
-use hir::{class_data, Definition, Ty};
+use hir::{class_data, Definition, Ty, TypeRef};
 use ide_db::{search::find_references, TextEdit};
 use syntax::{
     ast::{self, AstNode},
@@ -20,6 +20,49 @@ fn node_at(root: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
     match root.covering_element(range) {
         NodeOrToken::Node(node) => Some(node),
         NodeOrToken::Token(token) => token.parent(),
+    }
+}
+
+// Java evaluates an expression-qualified static field access even when the
+// field is a compile-time constant (JLS 15.11.1). Only discard qualifiers
+// whose evaluation cannot cause observable effects or throw.
+fn discardable_constant_qualifier(
+    ctx: &AssistCtx<'_>,
+    file: base_db::SourceFile,
+    mut expr: ast::Expr,
+) -> bool {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        let Some(inner) = paren.expr() else {
+            return false;
+        };
+        expr = inner;
+    }
+    match expr {
+        ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) => true,
+        ast::Expr::NameExpr(name) => name
+            .name_ref()
+            .and_then(|name| ctx.sema.classify_name_ref(file, &name))
+            .is_some_and(|def| matches!(def, Definition::Class(_) | Definition::Local(_))),
+        // A qualified type name has no runtime evaluation. Prove every
+        // segment is a package or class, rather than dropping a field read.
+        ast::Expr::FieldAccess(access) => access.syntax().descendants().all(|node| {
+            if ast::Expr::can_cast(node.kind())
+                && !matches!(
+                    node.kind(),
+                    SyntaxKind::FIELD_ACCESS | SyntaxKind::NAME_EXPR
+                )
+            {
+                return false;
+            }
+            let Some(name) = ast::NameRef::cast(node) else {
+                return true;
+            };
+            matches!(
+                ctx.sema.classify_name_ref(file, &name),
+                Some(Definition::Class(_) | Definition::Package(_))
+            )
+        }),
+        _ => false,
     }
 }
 
@@ -110,7 +153,11 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             _ => false,
         }
     });
-    if !stable {
+    // A final field need not be a JLS constant variable. Re-evaluating
+    // its initializer can create a new boxed/string object, change class
+    // initialization, or observe a later value of another final field.
+    // Do not conflate an unknown constant with a proven nonconstant.
+    if !stable || hir::field_certainly_not_constant(db, field) {
         return;
     }
     // 初值里的简单名在使用处不能被同名的局部变量、形参遮蔽
@@ -126,6 +173,31 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .map(|r| r.text().to_string())
         .collect();
     let init_text = init.syntax().text().to_string();
+    // A primitive constant's initializer may have undergone assignment
+    // conversion (e.g. long VALUE = 1, char VALUE = 65). Keep the declared
+    // type and rounded/narrowed value when substituting it at another use.
+    let converted_init = if let TypeRef::Primitive(declared) = &field_data.ty {
+        match ctx.sema.type_of_expr(decl_file, &init) {
+            Some(Ty::Primitive(actual)) if actual == *declared => None,
+            Some(Ty::Primitive(actual))
+                if declared.is_numeric()
+                    && actual.is_numeric()
+                    && hir::field_constant(db, field).is_some() =>
+            {
+                let operand = if is_atomic(&init) {
+                    init_text.clone()
+                } else {
+                    format!("({init_text})")
+                };
+                Some(format!("({}) {operand}", declared.name()))
+            }
+            // Do not guess an assignment conversion from an unknown or
+            // runtime-evaluated initializer.
+            _ => return,
+        }
+    } else {
+        None
+    };
     let references = find_references(db, &Definition::Field(field));
     let decl_text: &str = decl_file.text(db);
     let mut edits: Vec<(FileId, TextEdit)> = vec![(
@@ -177,6 +249,14 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let Some(target_expr) = ast::Expr::cast(target.clone()) else {
             return;
         };
+        if let ast::Expr::FieldAccess(access) = &target_expr {
+            if !access
+                .receiver()
+                .is_some_and(|receiver| discardable_constant_qualifier(ctx, file, receiver))
+            {
+                return;
+            }
+        }
         // 被赋值的位置（不应该出现，final）放弃
         if target
             .parent()
@@ -212,7 +292,13 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             }
             _ => false,
         };
-        let replacement = if is_atomic(&init) || safe_context || binds_tighter {
+        let replacement = if let Some(converted) = &converted_init {
+            if safe_context {
+                converted.clone()
+            } else {
+                format!("({converted})")
+            }
+        } else if is_atomic(&init) || safe_context || binds_tighter {
             init_text.clone()
         } else {
             format!("({init_text})")
@@ -547,7 +633,15 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             let names: Vec<String> = sig.throws.iter().map(|t| t.display(db)).collect();
             format!(" throws {}", names.join(", "))
         };
-        let call = format!("{field_name}.{}({})", method.name, args.join(", "));
+        // A forwarded parameter can have the same name as the backing
+        // field. In that case an unqualified receiver binds the parameter,
+        // not the field (and may even dispatch to a different object).
+        let prefix = if args.contains(&field_name.as_str()) {
+            "this."
+        } else {
+            ""
+        };
+        let call = format!("{prefix}{field_name}.{}({})", method.name, args.join(", "));
         let body = if ret == Ty::Void {
             format!("    {call};")
         } else {

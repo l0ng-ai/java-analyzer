@@ -437,6 +437,7 @@ impl Config {
         LoadOptions {
             jdk_home: self.user.jdk_home.clone(),
             maven_use_cli: self.user.maven.use_cli,
+            maven_in_background: true,
             gradle_allow_run: self.user.gradle.enabled,
             excluded_folders: self.user.excluded_folders.clone(),
         }

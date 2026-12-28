@@ -6,11 +6,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Type checking** is conservative, not a javac equivalent: mismatches are reported only when
   every type involved is known, never through raw types, `var`, implicitly typed lambda parameters
   without a target, members inherited through a raw supertype or unsolved inference variables.
-  `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters, generic
+  `unchecked` warnings skip most `var` declarations (except ordinary locals with a reliable
+  explicitly typed construction or cast initializer), diamonds, inferred generic calls, lambda parameters, generic
   array creation and varargs declarations. Module visibility is checked for imports (including
-  `import module`) and type references in main sources of modules with a `module-info.java`, not
-  against automatic modules; a method reference's target interface is not checked, only a
-  lambda's. Blank `final`
+  `import module`) and type references (including resolved single-interface targets of lambdas
+  and method references) in main sources of modules with a `module-info.java`, not against
+  automatic modules.
+  Blank `final`
   fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
   `extends`, an interface in a class's `extends`, extending an enum or a final class), but
@@ -26,8 +28,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   kind of source root (main vs test / generated) count as one javac invocation, and files outside
   any known source root count as one context together. Generated sources are leniently grouped
   with test roots, so a generated class that collides with a handwritten main-source class is not
-  reported. Top-level type declarations in compact source files are members of the implicit class
-  there and are not lowered, so their duplicates are not reported.
+  reported. Top-level type declarations in compact source files are checked for duplicate member
+  names within their implicit class, as are conflicts with explicit enclosing type declarations.
+  Conflicts with the implicit class's implementation-derived name are not checked.
 - **Explicit constructor invocations** outside a constructor body (in a method, initializer block
   or lambda, including nested classes) are reported, but a call nested inside a statement of a
   constructor body (`if (cond) this();`, a `switch` expression arm, a field initializer like
@@ -40,9 +43,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
   cover only parameters and return values. For library classes, the checker reads defaults from
   the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
-  same container. A try-with-resources resource is checked against `AutoCloseable` only when its
-  type is a fully resolved class; primitives, arrays, type variables and unresolved hierarchies
-  are not reported.
+  same container. A try-with-resources resource is checked against `AutoCloseable` when its
+  type is a primitive, a known array, a fully resolved class or an in-scope type variable with
+  completely resolved upper bounds. Unresolved hierarchies, out-of-scope inferred type variables
+  and uncertain or cyclic bounds are not reported.
 - **Lombok**: of `lombok.config` only the accessor, logger-name, `stopBubbling`,
   `lombok.builder.className`, `lombok.fieldNameConstants` naming and `lombok.fieldDefaults`
   keys are applied, the last ones only to classes with Lombok annotations;
@@ -70,15 +74,19 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   keep its own file name. The dialog reports uses it cannot rewrite as warnings.
   - Moving a type into another class writes its references fully qualified, leaves an unused
     import and the emptied source file (no `DeleteFile`).
-  - Moving a file to another package does not check its own uses of package-private members or
-    types of the old package.
-  - A file that only uses a static import gets an unused import after a move.
-  - `Builder::finish` drops overlapping edits silently.
+  - Checked package moves refuse resolved old-package accesses that would lose package-private
+    or protected access, including incoming references. Protected members remain usable through
+    valid subclass receivers, static access and permitted superclass/anonymous construction;
+    unresolved references are not a proof that every remaining access is safe.
+  - Static-member moves add ordinary imports only for rewritten class-qualified references;
+    existing imports that become unused are not automatically cleaned up.
+  - Compatible nested type-reference and boundary insertion edits are preserved. A checked Move
+    refuses genuine conflicting text edits atomically instead of returning a partial move.
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
     method reference, an instance that cannot be named) as warnings for a manual update instead
     of applying a wrong edit.
-  - Moving a type into a class of the default package imports the enclosing type, which Java does
-    not allow; the import then has to be removed by hand.
+  - Moving a type into a class of the default package refuses references from named packages
+    or imports of its members or wildcards, which cannot be updated to legal imports.
   Extract interface only creates the new interface in the class's own package. Change signature
   refuses method references that no longer fit and explicit type arguments when the method stays
   generic but its type parameter count changes; adding a checked exception updates the
@@ -154,7 +162,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   still reported as unresolved unless the POMs clearly add the directory before the compilation: for
   example not when an execution of `build-helper-maven-plugin` is only managed, has
   `<inherited>false`, is declared in several POMs, configures more than `<sources>` or runs in a
-  late phase, or when the plugin itself has a `<configuration>`. They are also reported when
+  late phase, or when plugin-level configuration is not a plain `<sources>` list on a single
+  `org.codehaus.mojo:build-helper-maven-plugin` declaration with only source-adding goals and
+  no execution-level configuration, custom plugin dependencies or extensions. They are also reported when
   `maven-compiler-plugin` excludes them, although `javac` can still find an excluded class through
   its source path, when its `<includes>` and `<excludes>` belong to one execution or differ between
   POMs, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
@@ -177,7 +187,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
-  assigns only to variables declared in the same code fragment, invokes methods only on threads
+  code fragments support partially sized arrays but assign only to their own declared variables
+  (not array elements or fields). Evaluation invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections show their fields rather than a logical view; function

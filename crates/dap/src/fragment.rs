@@ -487,13 +487,28 @@ impl Checker {
             E::NewExpr(new) if new.qualifier().is_some() => {
                 Some(trs!(" `outer.new Inner()`", "`outer.new Inner()`"))
             }
-            E::ArrayCreationExpr(new)
-                if new.initializer().is_none() && new.dims().any(|dim| dim.expr().is_none()) =>
-            {
-                Some(trs!(
-                    "没有写长度的维度",
-                    "array dimensions without a length"
-                ))
+            E::ArrayCreationExpr(new) => {
+                // Match the evaluator: a nonempty sized prefix may be
+                // followed by unsized dimensions. Initializers instead
+                // require all dimensions to be unsized. Reject malformed
+                // shapes during preflight, before any prior statement runs.
+                let mut has_size = false;
+                let mut has_empty = false;
+                let mut invalid = false;
+                for dim in new.dims() {
+                    if dim.expr().is_some() {
+                        invalid |= has_empty;
+                        has_size = true;
+                    } else {
+                        has_empty = true;
+                    }
+                }
+                invalid |= if new.initializer().is_some() {
+                    has_size || !has_empty
+                } else {
+                    !has_size
+                };
+                invalid.then(|| trs!("无效的数组维度", "invalid array dimensions"))
             }
             E::SuperExpr(_)
                 if expr

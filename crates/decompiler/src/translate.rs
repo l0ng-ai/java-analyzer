@@ -1445,37 +1445,62 @@ impl<'c, 'a> Translator<'c, 'a> {
                 continue;
             }
             let blk = &mut blocks[h];
-            let first_is_store = matches!(
-                blk.stmts.first(),
-                Some(Stmt::Expr(Expr::Assign(lhs, rhs)))
-                    if matches!(**lhs, Expr::Var(_)) && matches!(**rhs, Expr::Caught(_))
-            );
-            let var = if first_is_store {
-                let Stmt::Expr(Expr::Assign(lhs, _)) = blk.stmts.remove(0) else {
-                    unreachable!()
+            let first_store = match blk.stmts.first() {
+                Some(Stmt::Expr(Expr::Assign(lhs, rhs))) if matches!(**rhs, Expr::Caught(_)) => {
+                    match **lhs {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let mut caught_remaining = first_store.is_none();
+            let mut overwritten = false;
+            if let Some(v) = first_store {
+                // dup; astore leaves another copy of the exception on the
+                // operand stack. Do not bind that copy to a mutable local
+                // whose value could change before the copy is consumed.
+                let mut check = |e: &Expr| {
+                    caught_remaining |= matches!(e, Expr::Caught(_));
+                    overwritten |= match e {
+                        Expr::Assign(lhs, _)
+                        | Expr::CompoundAssign(_, lhs, _)
+                        | Expr::IncDec { target: lhs, .. } => **lhs == Expr::Var(v),
+                        _ => false,
+                    };
                 };
-                let Expr::Var(v) = *lhs else { unreachable!() };
+                walk_exprs(&blk.stmts[1..], &mut check);
+                if let Some(e) = blk.term.expr_mut() {
+                    walk_expr_deep(e, &mut check);
+                }
+                overwritten |= self.cx.vars.get(v).is_param;
+            }
+            let var = if let Some(v) = first_store.filter(|_| !caught_remaining || !overwritten) {
+                blk.stmts.remove(0);
                 v
             } else {
-                let v = self.cx.vars.add(VarInfo {
+                // Keep the original store as an ordinary assignment when
+                // a later write would otherwise change the saved exception.
+                self.cx.vars.add(VarInfo {
                     name: None,
                     ty: Some(class_ty(ty.as_deref().unwrap_or("java/lang/Throwable"))),
                     kind: Kind::Ref,
                     named_by_lvt: false,
                     stack_temp: false,
                     is_param: false,
-                });
+                })
+            };
+            if caught_remaining {
                 let mut rw = |e: &mut Expr| {
                     if matches!(e, Expr::Caught(_)) {
-                        *e = Expr::Var(v);
+                        *e = Expr::Var(var);
                     }
                 };
                 rewrite_exprs(&mut blk.stmts, &mut rw);
                 if let Some(e) = blk.term.expr_mut() {
                     rewrite_expr_deep(e, &mut rw);
                 }
-                v
-            };
+            }
             let info = self.cx.vars.get_mut(var);
             if info.ty.is_none() || !info.named_by_lvt {
                 info.ty = Some(class_ty(ty.as_deref().unwrap_or("java/lang/Throwable")));

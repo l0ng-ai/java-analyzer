@@ -862,7 +862,6 @@ pub fn has_versioned_copy(db: &dyn Db, id: ClassId) -> bool {
     }
 }
 
-// 每次探测要把类路径上每个 jar 的每个版本目录都问一遍，按类缓存
 #[salsa::tracked(returns(clone))]
 fn has_versioned_copy_tracked(db: &dyn Db, class: ClassRef) -> bool {
     let id = class.id(db);
@@ -875,9 +874,7 @@ fn has_versioned_copy_tracked(db: &dyn Db, class: ClassRef) -> bool {
         return false;
     };
     let class_path = class_paths.view(platform);
-    !class_path.is_jdk_container(local)
-        && class_path
-            .has_any_resource(&versioned_entries(&format!("{name}.class")).collect::<Vec<_>>())
+    !class_path.is_jdk_container(local) && class_path.has_versioned_class(&name)
 }
 
 /// 类所在的源码文件（二进制类返回 `None`）。

@@ -428,6 +428,129 @@ fn conditionals() {
     }
 }
 
+/// Optimizers can keep the handler's original exception on the operand stack
+/// while storing another copy in a local. Test the actual javac class and
+/// stack-equivalent bytecode rewrites, including writes to the local afterwards.
+#[test]
+fn catch_rethrow_with_duplicated_stack_entry() {
+    let src = r#"
+public class CatchStack {
+    static void boom(Exception exception) throws Exception { throw exception; }
+    static void rethrow(Exception exception) throws Exception {
+        try { boom(exception); } catch (Exception e) { throw e; }
+    }
+    static void multipleUses(Exception exception) throws Exception {
+        try { boom(exception); } catch (Exception e) { Exception copy = e; throw copy; }
+    }
+    static void direct(Exception exception) throws Exception {
+        try { boom(exception); } catch (Exception e) { throw e; }
+    }
+    static void shared(Exception exception) throws Exception {
+        try { boom(exception); }
+        catch (IllegalArgumentException | IllegalStateException e) { throw e; }
+    }
+    static void withOverwrite(Exception exception) throws Exception {
+        try { boom(exception); } catch (Exception e) { Exception original = e; e = null; throw original; }
+    }
+    static void multiple(Exception exception) throws Exception {
+        try { boom(exception); }
+        catch (IllegalArgumentException e) { throw e; }
+        catch (Exception e) { throw e; }
+    }
+    static void nested(Exception exception) throws Exception {
+        try {
+            try { boom(exception); } catch (IllegalArgumentException e) { throw e; }
+        } catch (Exception e) { throw e; }
+    }
+    static void ignore(Exception exception) {
+        try { boom(exception); } catch (Exception e) {}
+    }
+}
+"#;
+    for debug in [true, false] {
+        let Some(classes) = compile("CatchStack.java", src, debug) else {
+            return;
+        };
+        let env = MapEnv { classes };
+        let mut original_stats = DecompileStats::default();
+        let original =
+            decompile_class_text(&env.classes["CatchStack"], &env, &mut original_stats).unwrap();
+        assert!(original_stats.failures.is_empty(), "{original}");
+        let mut d = crate::ClassDecompiler::new(&env.classes["CatchStack"]).unwrap();
+        // Each replacement has the same length and leaves the same exception
+        // object to be thrown. No branch or exception-table offset changes.
+        for m in &mut d.class.methods {
+            let (from, to): (&[u8], &[u8]) = match m.name.as_str() {
+                "rethrow" | "shared" | "multiple" | "nested" => {
+                    // astore_1; aload_1; athrow -> dup; astore_1; athrow
+                    (&[0x4c, 0x2b, 0xbf], &[0x59, 0x4c, 0xbf])
+                }
+                "multipleUses" => {
+                    // Store two copies and throw the original stack value.
+                    (
+                        &[0x4c, 0x2b, 0x4d, 0x2c, 0xbf],
+                        &[0x59, 0x4c, 0x59, 0x4d, 0xbf],
+                    )
+                }
+                "withOverwrite" => {
+                    // Keep the original on the stack across a write of null
+                    // to the catch variable's local slot.
+                    (
+                        &[0x4c, 0x2b, 0x4d, 0x01, 0x4c, 0x2c, 0xbf],
+                        &[0x59, 0x4c, 0x00, 0x01, 0x4c, 0x00, 0xbf],
+                    )
+                }
+                "direct" => (&[0x4c, 0x2b, 0xbf], &[0x00, 0x00, 0xbf]),
+                _ => continue,
+            };
+            let code = m.code.as_mut().unwrap();
+            let mut handlers: Vec<_> = code
+                .exception_table
+                .iter()
+                .map(|handler| handler.handler as usize)
+                .collect();
+            handlers.sort_unstable();
+            handlers.dedup(); // multi-catch shares one handler
+            for h in handlers {
+                assert_eq!(&code.bytecode[h..h + from.len()], from, "{}", m.name);
+                code.bytecode[h..h + to.len()].copy_from_slice(to);
+            }
+            code.max_stack = code.max_stack.max(2);
+        }
+
+        let mut names = crate::NameTable::new("");
+        names.set_top("CatchStack", "CatchStack");
+        let mut rendered = String::from("public class CatchStack {\n");
+        let declared = ["exception".to_owned()];
+        for (i, method) in d.class.methods.iter().enumerate() {
+            if method.name == "<init>" {
+                continue;
+            }
+            let body = d
+                .method_body(i, Some(&declared), &mut names, &env, 1)
+                .unwrap_or_else(|err| panic!("{}: {err:?}", method.name));
+            if method.name != "boom" && method.name != "ignore" {
+                // The thrown value must remain the handler's original binding,
+                // even when the local where it was stored is overwritten.
+                for line in body.lines().filter(|line| line.contains("catch (")) {
+                    let binding = line.split_once("catch (").unwrap().1;
+                    let binding = binding.split_once(')').unwrap().0;
+                    let name = binding.rsplit_once(' ').unwrap().1;
+                    assert!(body.contains(&format!("throw {name};")), "{body}");
+                }
+                assert!(!body.contains("throw null;"), "{body}");
+            }
+            rendered.push_str(&format!(
+                "    static void {}(Exception exception) throws Exception {body}\n",
+                method.name,
+            ));
+        }
+        rendered.push_str("}\n");
+        // A shared catch's inferred local type must also remain source-valid.
+        assert!(compile("CatchStack.java", &rendered, false).is_some());
+    }
+}
+
 const EXC: &str = r#"
 import java.io.IOException;
 import java.io.InputStream;

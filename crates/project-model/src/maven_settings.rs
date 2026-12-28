@@ -9,8 +9,12 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Output, Stdio},
-    sync::RwLock,
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, RwLock,
+    },
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -550,6 +554,114 @@ thread_local! {
 #[cfg(test)]
 pub(crate) type MavenStub = Box<dyn FnMut(&Command) -> String>;
 
+/// 取消后台运行的 Maven（见 [`crate::maven::DeferredMaven::run`]）。各个副本是同一个。
+#[derive(Clone, Default, Debug)]
+pub struct MavenCancel(Arc<CancelState>);
+
+#[derive(Default, Debug)]
+struct CancelState {
+    cancelled: AtomicBool,
+    /// 正在运行的 Maven
+    child: Mutex<Option<Child>>,
+}
+
+thread_local! {
+    /// 当前线程上运行的 Maven 由它取消
+    static CANCEL: std::cell::RefCell<Option<MavenCancel>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 当前线程的 Maven 运行已经取消。
+pub(crate) fn maven_cancelled() -> bool {
+    CANCEL.with_borrow(|cancel| cancel.as_ref().is_some_and(MavenCancel::is_cancelled))
+}
+
+pub(crate) struct CancelScope;
+
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        CANCEL.set(None);
+    }
+}
+
+impl MavenCancel {
+    /// 结束正在运行的 Maven，之后的也不再运行。
+    pub fn cancel(&self) {
+        let mut child = self.child();
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        if let Some(child) = child.as_mut() {
+            kill(child);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 返回值释放之前，当前线程上运行的 Maven 由它取消。
+    pub(crate) fn enter(&self) -> CancelScope {
+        CANCEL.set(Some(self.clone()));
+        CancelScope
+    }
+
+    fn child(&self) -> MutexGuard<'_, Option<Child>> {
+        self.0.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 和 [`Command::output`] 一样，但是可以取消。标准错误不能是管道。
+    #[cfg_attr(test, allow(dead_code))]
+    fn output(&self, command: &mut Command) -> std::io::Result<Output> {
+        let cancelled = || std::io::Error::from(std::io::ErrorKind::Interrupted);
+        let mut stdout = {
+            let mut running = self.child();
+            if self.is_cancelled() {
+                return Err(cancelled());
+            }
+            let mut child = command.spawn()?;
+            let stdout = child.stdout.take();
+            *running = Some(child);
+            stdout
+        };
+        let mut text = Vec::new();
+        let read = stdout.as_mut().map(|out| out.read_to_end(&mut text));
+        // 等的时候不能一直拿着锁，不然取消不了
+        let status = loop {
+            let mut running = self.child();
+            let Some(child) = running.as_mut() else {
+                return Err(cancelled());
+            };
+            match child.try_wait() {
+                Ok(None) => {}
+                result => {
+                    *running = None;
+                    break result?.ok_or_else(cancelled)?;
+                }
+            }
+            drop(running);
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        read.transpose()?;
+        Ok(Output {
+            status,
+            stdout: text,
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// Unix 上 `mvn` 和 `mvnw` 脚本最后都 `exec java`，结束它就是结束 Maven；Windows 上
+/// `mvn.cmd` 另起一个进程，要连它一起结束。
+fn kill(child: &mut Child) {
+    if cfg!(windows) {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
 /// 运行 Maven 并记日志：为什么运行、用了多久、结果。启动不了时返回 `None`。
 pub(crate) fn run_maven(command: &mut Command, reason: &str) -> Option<ExitStatus> {
     Some(run_maven_now(command, reason)?.status)
@@ -625,6 +737,9 @@ fn lines(file: &mut File) -> impl Iterator<Item = String> + '_ {
 
 #[cfg(test)]
 fn run_maven_now(command: &mut Command, _reason: &str) -> Option<Output> {
+    if maven_cancelled() {
+        return None;
+    }
     MAVEN_RUNS.with(|runs| runs.set(runs.get() + 1));
     let stdout = MAVEN_STUB.with(|stub| Some(stub.borrow_mut().as_mut()?(command)))?;
     Some(Output {
@@ -646,7 +761,14 @@ fn run_maven_now(command: &mut Command, reason: &str) -> Option<Output> {
         .map(|d| d.display().to_string())
         .unwrap_or_default();
     let start = std::time::Instant::now();
-    let result = command.output();
+    let result = match CANCEL.with_borrow(Clone::clone) {
+        Some(cancel) => cancel.output(command),
+        None => command.output(),
+    };
+    if maven_cancelled() {
+        tracing::info!("mvn（{reason}）已取消：{line}（在 {dir}）");
+        return None;
+    }
     let ms = start.elapsed().as_millis();
     match &result {
         Ok(output) if output.status.success() => {

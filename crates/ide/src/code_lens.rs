@@ -2,7 +2,7 @@
 //!
 //! 列出 lens 只看语法（便宜）；数量在 resolve 阶段才算，客户端只会为可见的 lens 请求。
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
@@ -90,15 +90,18 @@ pub(crate) fn code_lenses(db: &dyn Db, file: SourceFile) -> Vec<CodeLens> {
 /// lens 上显示的数量。`position` 是声明名字里的任意位置。
 pub(crate) fn code_lens_count(
     db: &dyn Db,
+    scope: WindowScope,
     cache: &UsageCache,
     position: FilePosition,
     kind: CodeLensKind,
 ) -> usize {
     match kind {
-        CodeLensKind::References => references::find_all_refs_cached(db, cache, position, false)
-            .map_or(0, |refs| refs.len()),
+        CodeLensKind::References => {
+            references::find_all_refs_cached(db, scope, cache, position, false)
+                .map_or(0, |refs| refs.len())
+        }
         CodeLensKind::Implementations => {
-            navigation::goto_implementation(db, position).map_or(0, |found| found.info.len())
+            navigation::goto_implementation(db, scope, position).map_or(0, |found| found.info.len())
         }
     }
 }
