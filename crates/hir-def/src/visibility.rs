@@ -76,8 +76,8 @@ struct Sight {
     module_ranks: FxHashMap<(u32, bool), u32>,
     /// 依赖库的类路径容器 → 它在依赖列表里的位置
     container_ranks: FxHashMap<u32, u32>,
-    /// [`base_db::ModuleData::replaced_jars`] 的类路径容器，按依赖列表的顺序
-    replaced: Vec<u32>,
+    /// [`base_db::ModuleData::replaced_jars`] 的（类路径容器，是不是另一个版本），按依赖列表的顺序
+    replaced: Vec<(u32, bool)>,
 }
 
 /// 同名类各副本的先后：本模块的测试代码、本模块的主代码、JDK、依赖（按列表顺序）、散落文件、
@@ -181,14 +181,16 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                 let library = project.libraries.get(id.0 as usize);
                 library.into_iter().flat_map(|lib| containers_at(&lib.jar))
             };
-            for dep in &module.replaced_jars {
+            for replaced in &module.replaced_jars {
+                let dep = replaced.jar;
                 if !test && matches!(dep.scope, Scope::Test | Scope::Runtime) {
                     continue;
                 }
                 if let DependencyTarget::Library(id) = dep.target {
+                    let containers = library_containers(id);
                     sight
                         .replaced
-                        .extend(library_containers(id).map(|c| c as u32));
+                        .extend(containers.map(|c| (c as u32, replaced.other_version)));
                 }
             }
             sight.main.insert(idx);
@@ -523,16 +525,28 @@ fn dependency_compilation(
 
 /// 模块里有 `module-info.java`：类还要可读、所在的包要导出才看得到。
 fn is_named_module(db: &dyn Db, module: ModuleId) -> bool {
-    let chunks = crate::index::workspace_class_names(db);
-    let mut files = chunks.iter().flat_map(|chunk| chunk.files.iter());
-    files.any(|(_, kind, names)| {
-        names.module.is_some()
-            && matches!(kind, FileKind::Workspace { module: Some(owner), .. } if *owner == module)
-    })
+    named_modules(db, workspace(db)).contains(&module)
 }
 
-/// 单类型 import `segments` 在编译 `from` 时能不能指向 [`base_db::ModuleData::replaced_jars`] 里的
-/// 一个顶层类。嵌套类、所在工程模块有 `module-info.java` 的文件说不准，返回 `false`。
+#[salsa::tracked(returns(ref))]
+fn named_modules(db: &dyn Db, _ws: Workspace) -> Vec<ModuleId> {
+    base_db::rely_on_edited_sources(db);
+    let chunks = crate::index::workspace_class_names(db);
+    let files = chunks.iter().flat_map(|chunk| chunk.files.iter());
+    files
+        .filter(|(_, _, names)| names.module.is_some())
+        .filter_map(|(_, kind, _)| match kind {
+            FileKind::Workspace { module, .. } => *module,
+            _ => None,
+        })
+        .collect()
+}
+
+/// 全限定名 `segments` 在编译 `from` 时能不能指向 [`base_db::ModuleData::replaced_jars`] 里的一个顶层类。
+/// 嵌套类、所在工程模块有 `module-info.java` 的文件说不准，返回 `false`。
+///
+/// 工作区里的模块版本相同时，源码比 jar 新，jar 里多出来的类多半是刚删掉的，要报；只有同一个窗口里
+/// 除 `from` 所在的模块之外还有模块有这个类的源码时才算。
 ///
 /// 只能用来不报"不存在"，不能拿来推断类型：它的签名里的类在工作区里是另一个版本。
 pub fn class_in_replaced_jar(db: &dyn Db, from: SourceFile, segments: &[Name]) -> bool {
@@ -544,26 +558,48 @@ pub fn class_in_replaced_jar(db: &dyn Db, from: SourceFile, segments: &[Name]) -
         return false;
     };
     let replaced = &sights[test as usize].replaced;
-    if replaced.is_empty() || is_named_module(db, module) {
+    if replaced.is_empty() {
         return false;
     }
     let name = segments.join("/");
     let platform = Platform::of_file(db, from).index();
     let class_paths = workspace(db).class_paths(db);
     let containers: Vec<u32> = class_paths.containers_of(platform, &name).collect();
-    // 和 javac 一样只看类路径上的第一份，它不能访问时不往后找
-    replaced
+    let copies: Vec<(u32, bool)> = replaced
         .iter()
-        .find(|container| containers.contains(container))
-        .and_then(|&container| class_in_origin(db, &name, ClassOrigin::Binary { container }))
-        .and_then(|class| class_header(db, class))
-        .is_some_and(|data| {
-            // `A$B` 是 `A.B` 的二进制名，源码里不能这样写
-            data.outer.is_none()
-                && segments.last() == Some(&data.name)
-                && (data.flags.visibility() == Visibility::Public
-                    || data.package() == file_scope(db, from).package())
-        })
+        .filter(|(container, _)| containers.contains(container))
+        .copied()
+        .collect();
+    let accessible = |container| {
+        class_in_origin(db, &name, ClassOrigin::Binary { container })
+            .and_then(|class| class_header(db, class))
+            .is_some_and(|data| {
+                // `A$B` 是 `A.B` 的二进制名，源码里不能这样写
+                data.outer.is_none()
+                    && segments.last() == Some(&data.name)
+                    && (data.flags.visibility() == Visibility::Public
+                        || data.package() == file_scope(db, from).package())
+            })
+    };
+    // 另一个版本的只看其中第一份，同版本的只看类路径上的第一份，它不能访问时不往后找
+    let other_version = copies.iter().find(|(_, other_version)| *other_version);
+    (other_version.is_some_and(|(container, _)| accessible(*container))
+        || copies.first().is_some_and(|(container, _)| {
+            has_source_in_another_module(db, module, &name) && accessible(*container)
+        }))
+        && !is_named_module(db, module)
+}
+
+fn has_source_in_another_module(db: &dyn Db, module: ModuleId, binary_name: &str) -> bool {
+    let replaced = &workspace(db).project(db).modules[module.0 as usize].replaced_jars;
+    let window = replaced.iter().find_map(|jar| jar.window.as_deref());
+    // 同一个窗口里的模块可能用不同的 JDK
+    Platform::all(db).any(|platform| {
+        source_class_index(db, platform)
+            .declarations(binary_name)
+            .filter_map(|(file, _)| file_place(db, file))
+            .any(|(owner, _)| owner != module && window.is_none_or(|ids| ids.contains(&owner)))
+    })
 }
 
 impl Sight {

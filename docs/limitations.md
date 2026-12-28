@@ -164,14 +164,18 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   types. A file that is created or changed through another of these paths is loaded under that path
   too until the next import. A link that is removed or retargeted while the server runs is noticed
   when the next file changes or is saved.
-- **Another version of a dependency in the workspace**: a dependency on a module of another
-  workspace folder points to that module's sources, whichever version is checked out. When the
-  build uses the installed jar of another version, importing a top-level class that only this jar
-  has is not reported as unresolved, but uses of the class are not checked, and completion does not
-  offer it. Other ways to name such a class (wildcard and static imports, nested classes, qualified
-  names), code in a module with a `module-info.java`, and a dependency on a Gradle project still
-  report it as unresolved. Members that only one of the two versions has are checked against the
-  sources.
+- **A dependency on another workspace folder**: a dependency on a module of another workspace folder
+  points to that module's sources, even when only another version is checked out, while the build
+  uses the installed jar. When only this jar has a top-level class, its single-type import and its
+  qualified name in an expression (`p.C.m()`, `p.C.class`) are not reported as unresolved if the
+  module has another version, or if it has the same version and a source file of another module
+  declares the class. That module has to be open in every window that opens the project, as of the
+  last import. With the same version and no such source file the class was most likely just deleted,
+  and these two are reported. Uses of such a class, including members and nested classes it does not
+  have, are not checked, and completion does not offer it. Wildcard and static imports, imports of
+  nested classes, calls with explicit type arguments (`p.C.<T>m()`), code in a module with a
+  `module-info.java`, and a dependency on a Gradle project still report it as unresolved. Members
+  that only one of the two versions has are checked against the sources.
 - **Libraries**: sources are analyzed against the project's class path (JDK-internal classes left
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the

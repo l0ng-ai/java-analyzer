@@ -269,6 +269,20 @@ pub(crate) fn definition_at(
     Some((range, def))
 }
 
+/// 同 [`definition_at`]，全限定名指向的类不在依赖里时也找。只用来跳转和显示。
+pub(crate) fn definition_to_show(
+    db: &dyn Db,
+    file: SourceFile,
+    offset: TextSize,
+) -> Option<(TextRange, Definition)> {
+    definition_at(db, file, offset).or_else(|| {
+        let token = pick_ident_token(&base_db::parse(db, file).syntax_node(), offset)?;
+        let name_ref = ast::NameRef::cast(token.parent()?)?;
+        let def = Semantics::new(db).qualified_class_anywhere(file, &name_ref)?;
+        Some((token.text_range(), def))
+    })
+}
+
 /// 局部变量（含 for-each、try 资源、lambda 形参）声明里的 `var`：推断出的类型的类。
 fn var_type(
     db: &dyn Db,
@@ -346,7 +360,7 @@ pub(crate) fn goto_definition(
     if let Some(found) = crate::module_names::goto_definition(db, file, position.offset) {
         return Some(found);
     }
-    let (range, def) = definition_at(db, file, position.offset)?;
+    let (range, def) = definition_to_show(db, file, position.offset)?;
     let targets: Vec<NavigationTarget> = to_nav(db, &def).into_iter().collect();
     Some(RangeInfo {
         range,
@@ -384,7 +398,7 @@ pub(crate) fn goto_declaration(
     if let Some(found) = crate::module_names::goto_definition(db, file, position.offset) {
         return Some(found);
     }
-    let (range, def) = definition_at(db, file, position.offset)?;
+    let (range, def) = definition_to_show(db, file, position.offset)?;
     if let Definition::Method(method) = &def {
         if let Some(sup) = super_methods(db, *method).into_iter().next() {
             let targets: Vec<_> = to_nav(db, &Definition::Method(sup)).into_iter().collect();

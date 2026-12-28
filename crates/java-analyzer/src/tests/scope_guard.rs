@@ -74,7 +74,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &[
             "hir-def/index.rs::lombok_config_files",
             "hir-def/index.rs::lombok_config_tracked",
-            "hir-def/visibility.rs::is_named_module",
+            "hir-def/visibility.rs::named_modules",
             "hir-def/visibility.rs::visibility_index",
             "ide-db/editorconfig.rs::editorconfig_files",
             "ide-db/editorconfig.rs::java_editorconfig_tracked",

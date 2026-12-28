@@ -13,7 +13,7 @@ use syntax::{
 };
 
 use crate::{
-    navigation::{definition_at, position_file, super_methods},
+    navigation::{definition_to_show, position_file, super_methods},
     FilePosition, RangeInfo,
 };
 
@@ -453,7 +453,7 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
     if let Some(found) = crate::module_names::hover(db, file, position.offset) {
         return Some(found);
     }
-    if let Some((range, def)) = definition_at(db, file, position.offset) {
+    if let Some((range, def)) = definition_to_show(db, file, position.offset) {
         let mut info = hover_for_definition(db, &def);
         if let Some(docs) = &info.docs {
             if let Some((doc_file, token)) = def.block_doc_comment(db) {

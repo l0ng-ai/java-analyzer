@@ -1442,8 +1442,7 @@ fn real_path(path: &Path) -> PathBuf {
 /// 把"依赖名为 `group:artifact:version` 的库"改成依赖坐标相同的工作区模块；
 /// 本地仓库里没有、但坐标和另一个根里的模块相同的依赖，补上对那个模块的依赖。
 /// 被链接的模块自己的依赖跟着传递过来（它的 jar 可能没装进本地仓库，传递依赖没有展开）。
-/// 工作区里的是另一个版本时（`versions`：模块目录 → 版本），换掉的 jar 记在 [`ModuleData::replaced_jars`]。
-/// 版本相同时源码才是新的，jar 里多出来的类是已经删掉的，不记。
+/// 换掉的 jar 和是不是另一个版本（`versions`：模块目录 → 版本）记在 [`ModuleData::replaced_jars`]。
 /// 只链接同一个窗口里的模块（`module_windows`：打开各个模块的窗口）。
 fn link_modules_by_coordinates(
     graph: &mut ProjectGraph,
@@ -1498,6 +1497,25 @@ fn link_modules_by_coordinates(
         .iter()
         .map(|lib| lib.jar.to_string_lossy().ends_with("-tests.jar"))
         .collect();
+    let several_windows = module_windows.iter().flatten().any(|window| *window != 0);
+    // 窗口相同的模块共用一份
+    let mut windows: FxHashMap<&[usize], Arc<[base_db::ModuleId]>> = FxHashMap::default();
+    let mut window_of = |own: base_db::ModuleId| {
+        several_windows.then(|| {
+            let shared = windows
+                .entry(&module_windows[own.0 as usize])
+                .or_insert_with(|| {
+                    let ids = (0..module_windows.len() as u32).map(base_db::ModuleId);
+                    let own = &module_windows[own.0 as usize];
+                    ids.filter(|id| {
+                        own.iter()
+                            .all(|w| module_windows[id.0 as usize].contains(w))
+                    })
+                    .collect()
+                });
+            Arc::clone(shared)
+        })
+    };
     for (i, module) in graph.modules.iter_mut().enumerate() {
         for dependency in &mut module.dependencies {
             if let DependencyTarget::Library(lib) = dependency.target {
@@ -1509,8 +1527,12 @@ fn link_modules_by_coordinates(
                     if *target != module_id {
                         let own = &module_versions[target.0 as usize];
                         let wanted = &library_versions[lib.0 as usize];
-                        if own.is_some() && wanted.is_some() && own != wanted {
-                            module.replaced_jars.push(*dependency);
+                        if own.is_some() && wanted.is_some() {
+                            module.replaced_jars.push(base_db::ReplacedJar {
+                                jar: *dependency,
+                                other_version: own != wanted,
+                                window: window_of(module_id),
+                            });
                         }
                         dependency.target = if library_is_tests[lib.0 as usize] {
                             DependencyTarget::ModuleTests(*target)
@@ -2681,21 +2703,29 @@ mod tests {
             "lib".to_owned(),
         )];
         let windows = vec![vec![0], vec![0]];
-        // 只有确定工作区里是另一个版本时才记下换掉的 jar
+        // 两边的版本都知道时才记下换掉的 jar
         for (version, replaced) in [
-            (None, false),
-            (Some("${revision}"), false),
-            (Some("1.0-SNAPSHOT"), false),
-            (Some("1.0-20240101.120000-3"), false),
-            (Some("1.1-SNAPSHOT"), true),
+            (None, None),
+            (Some("${revision}"), None),
+            (Some("1.0-SNAPSHOT"), Some(false)),
+            (Some("1.0-20240101.120000-3"), Some(false)),
+            (Some("1.1-SNAPSHOT"), Some(true)),
         ] {
             let mut graph = graph.clone();
             let versions = version.map(|version| (PathBuf::from("/lib"), version.to_owned()));
             let versions = versions.into_iter().collect();
             link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
             let jar = dep(DependencyTarget::Library(LibraryId(0)));
-            let expected = if replaced { vec![jar] } else { Vec::new() };
-            assert_eq!(graph.modules[1].replaced_jars, expected, "{version:?}");
+            let expected = replaced.map(|other_version| base_db::ReplacedJar {
+                jar,
+                other_version,
+                window: None,
+            });
+            assert_eq!(
+                graph.modules[1].replaced_jars,
+                Vec::from_iter(expected),
+                "{version:?}"
+            );
         }
         link_modules_by_coordinates(
             &mut graph,

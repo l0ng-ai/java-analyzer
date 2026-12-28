@@ -648,18 +648,22 @@ fn unresolved_field(name: &str, receiver: &str) -> (String, DiagnosticCode) {
     )
 }
 
-/// 解析不了的 `name` 是 `X.y`、`X.class`、`X::m` 里的 `X`，由 import 指向 [`hir::class_in_replaced_jar`]。
+/// 解析不了的 `name` 是 `X.y`、`X.class`、`X::m` 里的 `X`，由 import 或者本身就是全限定名，
+/// 指向 [`hir::class_in_replaced_jar`]。
 fn names_class_in_replaced_jar(view: &View<'_>, name: &str, range: TextRange) -> bool {
-    let imported = hir::file_scope(view.db, view.file)
-        .imports()
-        .iter()
-        .any(|import| {
+    let in_replaced_jar = if name.contains('.') {
+        let segments: Vec<hir::Name> = name.split('.').map(hir::Name::new).collect();
+        hir::class_in_replaced_jar(view.db, view.file, &segments)
+    } else {
+        let scope = hir::file_scope(view.db, view.file);
+        scope.imports().iter().any(|import| {
             !import.is_static
                 && !import.is_on_demand
                 && import.segments.last().is_some_and(|last| last == name)
                 && hir::class_in_replaced_jar(view.db, view.file, &import.segments)
-        });
-    if !imported {
+        })
+    };
+    if !in_replaced_jar {
         return false;
     }
     let first = view.root.token_at_offset(range.end()).right_biased();

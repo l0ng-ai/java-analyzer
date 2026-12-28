@@ -804,6 +804,55 @@ fn modules_open_in_another_window_do_not_replace_the_jar() {
     }
 }
 
+/// 装好的 jar 里有、同版本的模块里没有的类：自己的窗口里别处有源码才不报，别的窗口里的不算。
+#[test]
+fn sources_in_another_window_do_not_hide_a_deleted_class() {
+    const USE: &str = "package web;\n\nimport core.Gone;\n\nclass Use {\n    Gone f;\n    Object o = core.Gone.class;\n}\n";
+    let gone = "package core;\n\npublic class Gone {}\n";
+    let web_pom = pom("ja.gone", "", "web", &["core"]).replace(
+        "</version></dependency>",
+        "</version><scope>system</scope><systemPath>${project.basedir}/lib/core.jar</systemPath></dependency>",
+    );
+    let project = project(&[
+        file("web/pom.xml", web_pom),
+        file("web/src/main/java/web/Use.java", USE),
+        file("core/pom.xml", pom("ja.gone", "", "core", &[])),
+        file(
+            "core/src/main/java/core/Kept.java",
+            "package core;\n\npublic class Kept {}\n",
+        ),
+        file("other/pom.xml", pom("ja.gone", "", "other", &[])),
+        file("other/src/main/java/core/Gone.java", gone),
+        file("more/pom.xml", pom("ja.gone", "", "more", &[])),
+    ]);
+    let [web, core, other, more] = ["web", "core", "other", "more"].map(|root| project.path(root));
+    write_jar(
+        &web.join("lib/core.jar"),
+        &[("core/Gone.class", class_bytes("core/Gone"))],
+    );
+    let url = project.url("web/src/main/java/web/Use.java");
+    let errors = |client: &mut Client| {
+        client.open(&url, USE);
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        close(client, &url);
+        let items = report["items"].as_array().unwrap();
+        items.iter().filter(|item| item["severity"] == 1).count()
+    };
+    let daemon = daemon();
+    let mut own = maven_roots(&daemon, &[&web, &core]);
+    let elsewhere = maven_roots(&daemon, &[&other]);
+    assert_eq!(errors(&mut own), 2);
+    // 另一个窗口也打开着 web：诊断是两个窗口共用的
+    let overlapping = maven_roots(&daemon, &[&web, &core, &other, &more]);
+    assert_eq!(errors(&mut own), 2);
+    drop((own, elsewhere, overlapping));
+    daemon.join();
+    assert_eq!(alone(&[&web, &core, &other], errors), 0);
+}
+
 /// 别的窗口里的依赖模块带着很多测试代码和测试依赖：不能占掉自己的名额。
 #[test]
 fn tests_of_a_module_in_another_window_take_no_places() {
