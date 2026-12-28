@@ -5,7 +5,7 @@
 //! 注解类型必须写明了 `@Target`，并且每个取值都认得出来。
 
 use base_db::{Db, SourceFile};
-use hir::{class_header, ClassKind, Semantics, TypeNs, TypeScope};
+use hir::{class_header, AnnotationTargets, ClassKind, Semantics, TypeNs, TypeScope};
 use ide_db::annotations::annotation_site;
 use syntax::ast::{self, AstNode};
 
@@ -41,6 +41,28 @@ pub(crate) fn annotation_target_diagnostics(
             continue;
         }
         let Some(targets) = data.targets else {
+            // Without @Target an annotation is applicable to declaration
+            // contexts, not type-use-only positions (JLS 9.6.4.1).
+            // A qualified or escaped spelling of @Target may not have been
+            // recognized during lowering; keep these cases conservative.
+            if site.accepts == AnnotationTargets::TYPE_USE
+                && data
+                    .annotations
+                    .iter()
+                    .all(|a| a.is_ascii() && !a.contains("Target") && !a.contains('\\'))
+            {
+                out.push(Diagnostic {
+                    range: name.syntax().text_range(),
+                    message: base_db::tr!(
+                        "注解 `@{}` 没有允许类型使用的 @Target",
+                        "Annotation `@{}` has no @Target permitting type use",
+                        data.name
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::AnnotationNotApplicable,
+                    unused: false,
+                });
+            }
             continue;
         };
         if targets.intersects(site.accepts) || !target_is_reliable(db, class, &data) {

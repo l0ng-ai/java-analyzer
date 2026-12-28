@@ -44,6 +44,27 @@ pub fn annotation_site(
         }
         SyntaxKind::ENUM_CONSTANT => AnnotationSite::new(T::FIELD | DECL_TYPE_USE, true),
         SyntaxKind::TYPE_PARAM => AnnotationSite::new(T::TYPE_PARAMETER | DECL_TYPE_USE, true),
+        // The parser keeps annotations on trailing declarator dimensions,
+        // varargs ellipses and new-array dimensions directly on their owner.
+        // They are not declaration annotations.
+        SyntaxKind::VARIABLE_DECLARATOR
+        | SyntaxKind::PARAM
+        | SyntaxKind::METHOD_DECL
+        | SyntaxKind::ARRAY_CREATION_EXPR
+            if parent
+                .children_with_tokens()
+                .skip_while(|e| e.as_node() != Some(annotation))
+                .skip(1)
+                .find(|e| !e.kind().is_trivia() && e.kind() != SyntaxKind::ANNOTATION)
+                .is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        SyntaxKind::L_BRACK | SyntaxKind::ELLIPSIS | SyntaxKind::DIM_EXPR
+                    )
+                }) =>
+        {
+            AnnotationSite::new(T::TYPE_USE, true)
+        }
         // 类型里面的注解：`List<@A String>`、`new @A Foo()`、`String @A []`
         SyntaxKind::CLASS_TYPE
         | SyntaxKind::PRIMITIVE_TYPE
@@ -326,6 +347,14 @@ fn declaration_site(owner: &SyntaxNode) -> Option<AnnotationSite> {
 
 /// 形参（或记录组件，或 lambda / catch / 增强 for 的形参）。
 fn param_site(param: &SyntaxNode) -> Option<AnnotationSite> {
+    // An explicit receiver parameter is not a formal parameter declaration
+    // (JLS 8.4.1). Both `Type this` and `Outer Outer.this` allow only TYPE_USE.
+    if param
+        .children_with_tokens()
+        .any(|e| e.kind() == SyntaxKind::THIS_KW)
+    {
+        return AnnotationSite::new(T::TYPE_USE, true);
+    }
     let list = param.parent()?;
     let record_component = list.kind() == SyntaxKind::PARAM_LIST
         && list
