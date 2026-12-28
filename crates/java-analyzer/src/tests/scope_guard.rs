@@ -63,6 +63,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "hir-def/library_decls.rs::library_source_index_tracked",
             "ide-db/symbol_index.rs::binary_class_index",
             "ide-db/symbol_index.rs::workspace_source_files",
+            "ide/endpoints.rs::has_inheritable_route",
+            "ide/endpoints.rs::related_to_routes",
             "ide/lib.rs::apply_change",
             "ide/lib.rs::prime_caches",
         ],
@@ -87,7 +89,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "还没有按窗口筛：引用、实现、层次结构、重命名、端点（#968 第 2 个 PR）",
         &[
             "hir-def/index.rs::source_subclasses",
-            "ide-db/diamond.rs::find_diamond_anonymous",
+            "ide-db/diamond.rs::files_with_diamond_bodies",
             "ide-db/search.rs::search_scope",
             "ide-db/symbol_index.rs::library_enums",
             "ide-db/symbol_index.rs::source_enums_with_constant",
