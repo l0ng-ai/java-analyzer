@@ -1034,19 +1034,29 @@ impl Analysis<'_> {
                 },
             );
         }
-        let nullness = if contract == NullAnnotation::Nullable && known.is_none() {
-            let explicit_nonnull = self
-                .annotated(&strip_parens(value.clone()))
-                .is_some_and(|a| a.nullness == NullAnnotation::NotNull);
-            Some(if explicit_nonnull {
-                Nullness::NotNull
-            } else {
-                Nullness::MaybeNull
-            })
+        // A value from a non-null member, or one the body checks itself, stays unknown,
+        // as it does for a variable without an annotation.
+        let falls_back = contract == NullAnnotation::Nullable
+            && known.is_none()
+            && !self.annotated_not_null(value)
+            && !self.null_checked_text(&strip_parens(value.clone()));
+        let nullness = if falls_back {
+            Some(Nullness::MaybeNull)
         } else {
             known
         };
         self.set(var, nullness);
+    }
+
+    /// 目标标了 `@NotNull` 的方法调用（包括继承来的和 `@NullMarked` 一类默认的）或字段引用。
+    fn annotated_not_null(&self, expr: &SyntaxNode) -> bool {
+        let expr = strip_parens(expr.clone());
+        let call = ast::MethodCall::cast(expr.clone()).and_then(|c| c.name_ref());
+        let nullness = match call.and_then(|n| self.result.resolution(n.syntax().text_range())) {
+            Some(Resolution::Method(m)) => self.ctx.method(*m).map(|m| m.ret.nullness),
+            _ => self.annotated(&expr).map(|a| a.nullness),
+        };
+        nullness == Some(NullAnnotation::NotNull)
     }
 
     /// 一次可能修改字段的调用之后：判空、赋值得到的字段事实作废。`all` 时连"可能是 null"
@@ -1585,12 +1595,32 @@ impl Analysis<'_> {
             }
             SyntaxKind::DO_WHILE_STMT
             | SyntaxKind::FOR_STMT
-            | SyntaxKind::FOREACH_STMT
             | SyntaxKind::SWITCH_STMT
             | SyntaxKind::SWITCH_EXPR
             | SyntaxKind::LABELED_STMT
             | SyntaxKind::TRY_STMT
             | SyntaxKind::SWITCH_BLOCK => self.opaque(node),
+            SyntaxKind::FOREACH_STMT => {
+                // `for (@Nullable T x : xs)`：每一轮开始时 x 都可能是 null
+                let nullable = ast::ForeachStmt::cast(node.clone())
+                    .and_then(|s| s.param())
+                    .filter(|p| hir::param_null_annotation(p) == NullAnnotation::Nullable)
+                    .and_then(|p| p.name())
+                    .and_then(|n| self.result.local_at_decl(n.syntax().text_range()));
+                if let Some(id) = nullable {
+                    self.local_contracts.insert(id, NullAnnotation::Nullable);
+                }
+                self.kill_assigned_in(node);
+                let entry = self.state.clone();
+                for child in node.children() {
+                    self.state = entry.clone();
+                    if let (Some(id), true) = (nullable, ast::Stmt::can_cast(child.kind())) {
+                        self.set(Var::Local(id), Some(Nullness::MaybeNull));
+                    }
+                    self.node(&child);
+                }
+                self.state = entry;
+            }
 
             // ---- 表达式 ----
             SyntaxKind::VARIABLE_DECLARATOR => {
@@ -2430,5 +2460,69 @@ class A {
             diags,
             [(DiagnosticCode::NullabilityViolation, "null".to_owned())]
         );
+    }
+
+    /// 方法体放进类里，加上几个可以调用的方法。
+    fn nullness_in_body(body: &str) -> Vec<(DiagnosticCode, String)> {
+        nullness(&format!(
+            r#"
+import org.jetbrains.annotations.*;
+import java.util.List;
+class A {{
+    String plain() {{ return ""; }}
+    @NotNull String present() {{ return ""; }}
+    void use(List<String> list) {{ {body} }}
+}}
+"#
+        ))
+    }
+
+    #[test]
+    fn nullable_loop_variable_may_be_null_in_every_round() {
+        for body in [
+            "for (@Nullable String s : list) { s.trim(); }",
+            "for (@Nullable String s : list) { if (s == null) continue; s.trim(); s = plain(); s.trim(); }",
+        ] {
+            assert_eq!(
+                nullness_in_body(body),
+                [(DiagnosticCode::NullableDereference, "s".to_owned())],
+                "{body}"
+            );
+        }
+        for body in [
+            "for (@Nullable String s : list) { if (s != null) s.trim(); }",
+            "for (@Nullable String s : list) { if (s == null) continue; s.trim(); }",
+            "for (String s : list) { s.trim(); }",
+        ] {
+            assert_eq!(nullness_in_body(body), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn nullable_local_with_a_non_null_or_checked_value() {
+        for body in [
+            "@Nullable String s = (present()); s.trim();",
+            // 注解说明不为 null，但不据此断言条件恒定
+            "@Nullable String s = present(); if (s == null) return; s.trim();",
+            "if (plain() != null) { @Nullable String s = plain(); s.trim(); }",
+            "@Nullable String s; if (plain() == null) return; s = plain(); s.trim();",
+        ] {
+            assert_eq!(nullness_in_body(body), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn nullable_local_initialized_by_a_non_null_default() {
+        let diags = nullness(
+            r#"
+import org.jspecify.annotations.*;
+@NullMarked
+class A {
+    String plain() { return ""; }
+    void use() { @Nullable String s = plain(); s.trim(); s = plain(); s.trim(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 }
