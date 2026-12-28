@@ -4192,23 +4192,18 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
     })
 }
 
+/// `project.build.directory`
+fn build_dir(eff: &Effective) -> PathBuf {
+    let dir = eff.build_dir.as_deref().unwrap_or("target");
+    eff.dir.join(interpolate(dir, &eff.properties))
+}
+
 /// 编译输出目录：默认 `target/classes` 和 `target/test-classes`，可被 `<build>` 里的配置覆盖。
 fn output_dirs(eff: &Effective) -> Vec<SourceRoot> {
-    let absolute = |path: String| {
-        let path = PathBuf::from(path);
-        if path.is_absolute() {
-            path
-        } else {
-            eff.dir.join(path)
-        }
-    };
-    let build_dir = absolute(interpolate(
-        eff.build_dir.as_deref().unwrap_or("target"),
-        &eff.properties,
-    ));
+    let build_dir = build_dir(eff);
     let build_dir_text = build_dir.to_string_lossy().into_owned();
     let resolve = |configured: &Option<String>, default: &str| match configured {
-        Some(dir) => absolute(interpolate(
+        Some(dir) => eff.dir.join(interpolate(
             &dir.replace("${project.build.directory}", &build_dir_text),
             &eff.properties,
         )),
@@ -5647,6 +5642,7 @@ fn resolve_once(
                 replaced_jars: Vec::new(),
                 repackaged_jars: Vec::new(),
                 spring_active_profiles: None,
+                artifact: None,
                 transitive_dependencies: false,
             });
             continue;
@@ -5840,6 +5836,10 @@ fn resolve_once(
             },
             preview: eff.preview,
             dependencies,
+            artifact: (eff.packaging.as_deref() != Some("pom")).then(|| {
+                let jar = format!("{}-{}.jar", eff.artifact, eff.version);
+                build_dir(&eff).join(jar)
+            }),
             output_dirs: output_dirs(&eff),
             encoding: eff.encoding.clone(),
             replaced_jars: Vec::new(),

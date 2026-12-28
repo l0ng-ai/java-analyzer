@@ -70,7 +70,10 @@ pub(crate) fn load_or_index(container: &dyn ClassContainer) -> (Option<u64>, Con
 /// 容器和它在磁盘上的文件的标记，见 [`file_key`]。
 pub(crate) fn content_key(container: &dyn ClassContainer) -> Option<u64> {
     let mut hasher = DefaultHasher::new();
-    file_key(container.path())?.hash(&mut hasher);
+    match container.contents() {
+        Some(contents) => (container.path(), contents).hash(&mut hasher),
+        None => file_key(container.path())?.hash(&mut hasher),
+    }
     container.variant().hash(&mut hasher);
     container.is_jdk().hash(&mut hasher);
     Some(hasher.finish())
@@ -124,20 +127,31 @@ fn cache_path(container: &dyn ClassContainer) -> Option<PathBuf> {
 
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
-    stamp.hash(&mut hasher);
+    match container.contents() {
+        Some(contents) => contents.hash(&mut hasher),
+        None => stamp.hash(&mut hasher),
+    }
     container.variant().hash(&mut hasher);
     FORMAT_VERSION.hash(&mut hasher);
     let key = hasher.finish();
 
-    let dir = dirs::cache_dir()?.join("java-analyzer").join("index");
-    Some(dir.join(format!("{key:016x}.idx")))
+    Some(cache_dir()?.join(format!("{key:016x}.idx")))
 }
 
-fn read_cache(path: &std::path::Path) -> Option<ContainerIndex> {
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("java-analyzer").join("index"))
+}
+
+pub(crate) fn read_aligned(path: &Path) -> Option<rkyv::util::AlignedVec<16>> {
     let bytes = fs::read(path).ok()?;
     // rkyv 要求缓冲区按 16 字节对齐，`Vec<u8>` 不保证
     let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
     aligned.extend_from_slice(&bytes);
+    Some(aligned)
+}
+
+fn read_cache(path: &std::path::Path) -> Option<ContainerIndex> {
+    let aligned = read_aligned(path)?;
     let index = rkyv::access::<ArchivedCachedIndex, rancor::Error>(&aligned).ok()?;
     if index.version.to_native() != FORMAT_VERSION {
         return None;
@@ -186,12 +200,16 @@ fn write_cache(path: &std::path::Path, index: &ContainerIndex) -> std::io::Resul
     };
     let bytes = rkyv::to_bytes::<rancor::Error>(&index)
         .map_err(|err| std::io::Error::other(err.to_string()))?;
+    replace_file(path, &bytes)
+}
+
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     // 先写临时文件再改名，避免并发启动的两个进程读到写了一半的缓存
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, &bytes)?;
+    fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)
 }
 

@@ -77,6 +77,14 @@ pub enum Task {
         id: RequestId,
         outcomes: Vec<lsp_ext::GradleReloadOutcome>,
     },
+    /// The class path was built again after jars on it had changed
+    ClassPathReloaded {
+        /// `class_path_reload` and `library_build_generation` when it was started
+        reload: u64,
+        generation: u64,
+        class_path: base_db::ClassPaths,
+        archive_stamps: ArchiveStamps,
+    },
     /// `replaceLibraries` 的新类路径在后台建好了
     LibrariesBuilt {
         client: ClientId,
@@ -110,10 +118,18 @@ fn archive_stamp(path: &Path) -> Option<FileStamp> {
 fn archive_stamps(graph: &ProjectGraph) -> ArchiveStamps {
     let repackaged = graph.modules.iter().flat_map(|m| &m.repackaged_jars);
     let libraries = graph.libraries.iter().map(|lib| &lib.jar);
-    let jars: FxHashSet<&PathBuf> = libraries.chain(repackaged.map(|(jar, _)| jar)).collect();
+    let artifacts = graph
+        .modules
+        .iter()
+        .flat_map(|m| graph.artifacts_used_by(m));
+    let jars: FxHashSet<&Path> = libraries
+        .chain(repackaged.map(|(jar, _)| jar))
+        .map(PathBuf::as_path)
+        .chain(artifacts)
+        .collect();
     jars.into_iter()
         .filter(|jar| !jar.is_dir())
-        .map(|jar| (jar.clone(), archive_stamp(jar)))
+        .map(|jar| (jar.to_owned(), archive_stamp(jar)))
         .collect()
 }
 
@@ -624,6 +640,8 @@ pub struct GlobalState {
     managed_fingerprint: Option<u64>,
     /// `replaceLibraries` 类路径构建的代号：新请求或重新导入后，旧的后台构建结果作废
     library_build_generation: u64,
+    /// Counts the background builds of [`Self::reload_class_path`]: only the last one counts
+    class_path_reload: u64,
     class_path: Arc<base_db::ClassPaths>,
     source_archive_keys: Vec<Option<u64>>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
@@ -733,6 +751,7 @@ impl GlobalState {
             library_snapshot: library_snapshot::Snapshot::default(),
             managed_fingerprint: None,
             library_build_generation: 0,
+            class_path_reload: 0,
             class_path: Arc::new(base_db::ClassPaths::default()),
             source_archive_keys: Vec::new(),
             source_encodings: vfs::SourceEncodings::default(),
@@ -962,6 +981,10 @@ impl GlobalState {
             .iter()
             .flat_map(|module| &self.project.module(*module).repackaged_jars)
             .map(|(jar, _)| jar.as_path())
+            .chain(own.modules.iter().flat_map(|module| {
+                let module = self.project.module(*module);
+                self.project.artifacts_used_by(module)
+            }))
             .collect();
         if !repackaged.is_empty() {
             let first = self.project.libraries.len() as u32;
@@ -2652,7 +2675,14 @@ impl GlobalState {
     }
 
     fn watch_class_path(&mut self, stamps: ArchiveStamps) {
-        let stamps = watched_archives(stamps, &self.class_path);
+        // An artifact with nothing but the classes of its module may get more in the next build
+        let modules = self.project.modules.iter();
+        let artifacts: FxHashSet<&Path> = modules.filter_map(|m| m.artifact.as_deref()).collect();
+        let (artifacts, others): (ArchiveStamps, ArchiveStamps) = stamps
+            .into_iter()
+            .partition(|(jar, _)| artifacts.contains(jar.as_path()));
+        let mut stamps = watched_archives(others, &self.class_path);
+        stamps.extend(artifacts);
         self.archive_watcher = watch_archives(stamps, self.task_tx.clone());
     }
 
@@ -2665,7 +2695,8 @@ impl GlobalState {
         if path.extension().is_some_and(|ext| ext == "jar") {
             let modules = &self.project.modules;
             let mut repackaged = modules.iter().flat_map(|m| &m.repackaged_jars);
-            if repackaged.any(|(jar, _)| jar == path) {
+            let mut artifacts = modules.iter().filter_map(|m| m.artifact.as_deref());
+            if repackaged.any(|(jar, _)| jar == path) || artifacts.any(|jar| jar == path) {
                 return true;
             }
         }
@@ -2686,11 +2717,34 @@ impl GlobalState {
             self.class_path_refresh_at = Some(Instant::now() + Duration::from_secs(2));
             return;
         }
-        let archive_stamps = archive_stamps(&self.project);
-        let class_path = Arc::new(project_model::build_class_paths(
-            &self.project,
-            self.class_path.plan(),
-        ));
+        self.class_path_reload += 1;
+        let (reload, generation) = (self.class_path_reload, self.library_build_generation);
+        let (project, previous) = (self.project.clone(), self.class_path.clone());
+        let tx = self.task_tx.clone();
+        self.pool.spawn(Tier::Background, move || {
+            let archive_stamps = archive_stamps(&project);
+            let plan = previous.plan();
+            let class_path = project_model::rebuild_class_paths(Some(&previous), &project, plan);
+            let _ = tx.send(Task::ClassPathReloaded {
+                reload,
+                generation,
+                class_path,
+                archive_stamps,
+            });
+        });
+    }
+
+    fn on_class_path_reloaded(
+        &mut self,
+        class_path: base_db::ClassPaths,
+        archive_stamps: ArchiveStamps,
+    ) {
+        // Every build writes the jars of the modules, most of them with nothing that is used here
+        if class_path.same_files(&self.class_path) {
+            self.watch_class_path(archive_stamps);
+            return;
+        }
+        let class_path = Arc::new(class_path);
         self.set_class_path(class_path.clone());
         self.watch_class_path(archive_stamps);
         // 物化过的库源码桩来自旧的类，重新打开时再生成
@@ -3923,6 +3977,22 @@ impl GlobalState {
                 );
             }
             Task::FilesChanged(paths) => self.on_paths_changed(paths),
+            Task::ClassPathReloaded {
+                reload,
+                generation,
+                class_path,
+                archive_stamps,
+            } => {
+                if reload != self.class_path_reload {
+                    return;
+                }
+                if self.loading || generation != self.library_build_generation {
+                    // Built for a project or libraries that were replaced meanwhile
+                    self.class_path_refresh_at = Some(Instant::now());
+                    return;
+                }
+                self.on_class_path_reloaded(class_path, archive_stamps);
+            }
             Task::LibrariesBuilt {
                 client,
                 id,
@@ -3964,6 +4034,8 @@ impl GlobalState {
                 };
                 self.library_snapshot = snapshot;
                 if path_changed > 0 || contents_changed {
+                    // A `ClassPathReloaded` on its way was built without the new libraries
+                    self.library_build_generation += 1;
                     self.managed_fingerprint = Some(fingerprint);
                     self.set_project(graph);
                     self.set_class_path(class_path);
@@ -4508,7 +4580,18 @@ mod tests {
         assert_eq!(found(&state), 1);
         std::fs::remove_file(roots[1].join("lib.jar")).unwrap();
         std::os::unix::fs::symlink(roots[0].join("lib.jar"), roots[1].join("lib.jar")).unwrap();
+        // Other libraries arrive while the class path is built: that build is not used, but made again
+        let before = state.class_path.clone();
         state.reload_class_path();
+        state.library_build_generation += 1;
+        let task = state.task_rx.recv().unwrap();
+        state.on_task(task);
+        assert!(Arc::ptr_eq(&before, &state.class_path));
+        assert!(state.class_path_refresh_at.is_some());
+        state.reload_class_path();
+        let task = state.task_rx.recv().unwrap();
+        state.on_task(task);
+        assert!(!Arc::ptr_eq(&before, &state.class_path));
         assert_eq!(found(&state), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

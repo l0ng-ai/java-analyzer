@@ -973,6 +973,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -1664,6 +1665,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -6315,6 +6317,7 @@ class Main {}
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -6400,6 +6403,7 @@ record Pair(int a, int b) {}
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -6793,6 +6797,7 @@ class App {}
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -6942,6 +6947,7 @@ class Main extends spring.Holder {
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -7186,6 +7192,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -8824,6 +8831,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -9029,6 +9037,7 @@ fn nested_types_of_another_library_version_come_last() {
         root: PathBuf::from(format!("/{name}")),
         source_roots: Vec::new(),
         repackaged_jars: Vec::new(),
+        artifact: None,
         compilations: Default::default(),
         language_level: None,
         api_release: None,

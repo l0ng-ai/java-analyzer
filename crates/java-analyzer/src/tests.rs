@@ -5227,6 +5227,145 @@ fn rebuilt_repackaged_jar_is_read_again() {
     client.shutdown();
 }
 
+/// The jar of a Maven module holds a class of the module, one that was deleted since, a relocated
+/// library, and a library that the module declares optional: one class as it was, one rewritten. Then
+/// the jar is half written, rebuilt with less in it, and deleted.
+#[test]
+fn classes_a_maven_module_packages() {
+    let Some(_) = std::env::var_os("JAVA_HOME") else {
+        return;
+    };
+    // The local repository is one for the whole process
+    const CHILD: &str = "JAVA_ANALYZER_TEST_PACKAGED_JAR";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::classes_a_maven_module_packages",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    let pom = |artifact: &str, rest: &str| {
+        format!("<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>1.0</version>{rest}</project>")
+    };
+    let dependency = |artifact: &str, rest: &str| {
+        format!("<dependencies><dependency><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>1.0</version>{rest}</dependency></dependencies>")
+    };
+    let modules =
+        "<packaging>pom</packaging><modules><module>lib</module><module>patch</module><module>app</module></modules>";
+    let optional = dependency("dep", "<optional>true</optional>")
+        + &dependency("whole", "<scope>runtime</scope>");
+    let optional = optional.replace("</dependencies><dependencies>", "");
+    let user = "package app;\nclass Use {\n    int a = lib.Own.own();\n    int b = moved.Dep.dep();\n    int c = orig.Same.same();\n    int d = orig.Changed.after();\n    lib.Gone e;\n    int f = whole.One.one();\n}\n";
+    let own = "package lib;\npublic class Own { public static int own() { return 1; } }\n";
+    // Not a dependency of the module that uses the jar, nor of the one that packages it
+    let patch = "package orig;\npublic class Changed { public static int after() { return 1; } }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", "[maven]\nlocal_repository = \"m2\"\n"),
+        ("pom.xml", &pom("root", modules)),
+        ("lib/pom.xml", &pom("lib", &optional)),
+        ("patch/pom.xml", &pom("patch", "")),
+        ("patch/src/main/java/orig/Changed.java", patch),
+        (
+            "patch/src/main/java/moved/Dep.java",
+            "package moved;\npublic class Dep {}\n",
+        ),
+        ("app/pom.xml", &pom("app", &dependency("lib", ""))),
+        ("m2/com/example/dep/1.0/dep-1.0.pom", &pom("dep", "")),
+        ("m2/com/example/whole/1.0/whole-1.0.pom", &pom("whole", "")),
+        ("lib/src/main/java/lib/Own.java", own),
+        ("app/src/main/java/app/Use.java", user),
+    ]);
+    let method = |class: &str, name: &str| class_bytes_with_static_method(class, name, "()I");
+    write_jar(
+        &project.path("m2/com/example/dep/1.0/dep-1.0.jar"),
+        &[
+            ("orig/Same.class", method("orig/Same", "same")),
+            ("orig/Changed.class", method("orig/Changed", "before")),
+        ],
+    );
+    let whole = ("whole/One.class", method("whole/One", "one"));
+    write_jar(
+        &project.path("m2/com/example/whole/1.0/whole-1.0.jar"),
+        std::slice::from_ref(&whole),
+    );
+    let jar = project.path("lib/target/lib-1.0.jar");
+    let moved = ("moved/Dep.class", method("moved/Dep", "dep"));
+    let packaged = [
+        ("lib/Own.class", method("lib/Own", "old")),
+        ("lib/Gone.class", class_bytes("lib/Gone")),
+        ("orig/Same.class", method("orig/Same", "same")),
+        ("orig/Changed.class", method("orig/Changed", "after")),
+        moved,
+        whole,
+    ];
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "semanticTokens": { "refreshSupport": true } },
+        }),
+        json!({ "downloadSources": false, "maven": { "useCli": false } }),
+    );
+    let url = project.url("app/src/main/java/app/Use.java");
+    client.open(&url, user);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let gone = "Cannot resolve type `lib.Gone`";
+    let missing = [
+        "Cannot resolve symbol `moved.Dep`",
+        "Cannot resolve symbol `orig.Same`",
+        "Cannot resolve symbol `orig.Changed`",
+        gone,
+        "Cannot resolve symbol `whole.One`",
+    ];
+    let wait = |client: &mut Client, expected: &[&str]| {
+        let mut last = Value::Null;
+        for () in polling() {
+            last = client.request_raw(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": url } }),
+            );
+            let items = last["items"].as_array().unwrap();
+            let errors = items.iter().filter(|d| d["severity"] == 1);
+            let errors: Vec<&str> = errors.filter_map(|d| d["message"].as_str()).collect();
+            if errors == expected {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("expected {expected:?}: {last}");
+    };
+    wait(&mut client, &missing);
+    write_jar(&jar, &packaged);
+    wait(&mut client, &[gone]);
+
+    let own_url = project.url("lib/src/main/java/lib/Own.java");
+    assert_eq!(definition_target(&mut client, &url, user, "Own"), own_url);
+    let moved = definition_target(&mut client, &url, user, "Dep");
+    let moved = std::fs::read_to_string(moved.to_file_path().unwrap()).unwrap();
+    assert!(moved.contains("class Dep"), "{moved}");
+
+    let whole = std::fs::read(&jar).unwrap();
+    std::fs::write(&jar, &whole[..whole.len() / 2]).unwrap();
+    wait(&mut client, &missing);
+    std::fs::write(&jar, &whole).unwrap();
+    wait(&mut client, &[gone]);
+    write_jar(&jar, &packaged[..3]);
+    // Only the class that is still in the jar, not the rest of its library
+    wait(&mut client, &[missing[0], missing[2], gone, missing[4]]);
+    std::fs::remove_file(&jar).unwrap();
+    wait(&mut client, &missing);
+    client.shutdown();
+}
+
 /// 依赖 jar 里带着 JDK 的类（`xml-apis` 里旧版的 `org.w3c.dom`、打进 jar 的 `java.util`）：
 /// 和 javac 一样用 JDK 的那一份，jar 里的遮不住它。
 #[test]

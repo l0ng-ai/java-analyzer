@@ -79,6 +79,15 @@ pub trait ClassContainer: Send + Sync {
     fn is_repackaged(&self) -> bool {
         false
     }
+    /// Jars of libraries whose classes this jar has too, unchanged: whoever sees this jar sees them.
+    fn bundled_libraries(&self) -> &[PathBuf] {
+        &[]
+    }
+    /// A hash of the classes, when it is known: every build writes the jar of a module again, mostly
+    /// with the same ones.
+    fn contents(&self) -> Option<u64> {
+        None
+    }
 }
 
 fn parse_module(bytes: &[u8]) -> Option<ModuleDescriptor> {
@@ -137,6 +146,8 @@ pub struct JarContainer {
     /// 只露出这些类（JDK 8 及更早的 `rt.jar` 按 `ct.sym` 筛过，或 [`JarContainer::repackaged`]）；
     /// `None` 时是 jar 里的全部类
     visible: Option<FxHashSet<String>>,
+    bundled_libraries: Vec<PathBuf>,
+    contents: Option<u64>,
 }
 
 impl JarContainer {
@@ -146,6 +157,8 @@ impl JarContainer {
             path,
             jdk: false,
             visible: None,
+            bundled_libraries: Vec::new(),
+            contents: None,
         }
     }
 
@@ -174,6 +187,27 @@ impl JarContainer {
             visible: Some(classes),
             ..JarContainer::new(path)
         }
+    }
+
+    /// What [`bundled`](crate::bundled()) found in the jar.
+    pub fn with_bundled(mut self, libraries: Vec<PathBuf>, contents: u64) -> JarContainer {
+        self.bundled_libraries = libraries;
+        self.contents = Some(contents);
+        self
+    }
+
+    /// [`ClassContainer::class_names`] with the CRC-32 of each class file, from the directory of the jar.
+    pub(crate) fn class_checksums(&self) -> Vec<(String, u32)> {
+        let names = self.class_names();
+        self.with_archive(|archive| {
+            let checksum = |name: String| {
+                let index = archive.index_for_name(&format!("{name}.class"))?;
+                let crc = archive.by_index_data(index).ok()?.crc32();
+                Some((name, crc))
+            };
+            names.into_iter().filter_map(checksum).collect()
+        })
+        .unwrap_or_default()
     }
 
     fn with_archive<T>(&self, f: impl FnOnce(&mut zip::ZipArchive<Reopening>) -> T) -> Option<T> {
@@ -209,6 +243,14 @@ impl ClassContainer for JarContainer {
         !self.jdk && self.visible.is_some()
     }
 
+    fn bundled_libraries(&self) -> &[PathBuf] {
+        &self.bundled_libraries
+    }
+
+    fn contents(&self) -> Option<u64> {
+        self.contents
+    }
+
     fn display_name(&self) -> String {
         self.path
             .file_name()
@@ -228,6 +270,7 @@ impl ClassContainer for JarContainer {
                 classes.sort();
                 let mut hasher = DefaultHasher::new();
                 classes.hash(&mut hasher);
+                self.bundled_libraries.hash(&mut hasher);
                 format!("repackaged {:016x}", hasher.finish())
             }
             None => String::new(),

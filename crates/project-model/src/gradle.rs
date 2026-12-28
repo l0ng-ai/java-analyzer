@@ -1804,6 +1804,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             replaced_jars: Vec::new(),
             repackaged_jars,
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         });
     }

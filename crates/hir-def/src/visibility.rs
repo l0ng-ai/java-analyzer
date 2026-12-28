@@ -116,6 +116,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     let repackaged = project.modules.iter().flat_map(|m| &m.repackaged_jars);
     let library_jars: FxHashSet<&Path> = (project.libraries.iter().map(|l| l.jar.as_path()))
         .chain(repackaged.map(|(jar, _)| jar.as_path()))
+        .chain(project.modules.iter().filter_map(|m| m.artifact.as_deref()))
         .collect();
     let mut shared = BitSet::with_len(container_count);
     for idx in 0..container_count {
@@ -199,6 +200,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
             if test {
                 sight.tests.insert(idx);
             }
+            let mut bundled: Vec<(usize, u32)> = Vec::new();
             for (pos, dep) in module.dependencies.iter().enumerate() {
                 // 主代码的编译类路径不含 test / runtime scope 的依赖
                 if !test && matches!(dep.scope, Scope::Test | Scope::Runtime) {
@@ -209,6 +211,18 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                     DependencyTarget::Module(id) => {
                         sight.main.insert(id.0 as usize);
                         sight.module_ranks.entry((id.0, false)).or_insert(pos);
+                        let artifact = project.artifact_for(module, id);
+                        for container in artifact.into_iter().flat_map(containers_at) {
+                            // Listed as a library elsewhere: it has the classes of the module too
+                            if !class_path.is_repackaged_container(container as u32) {
+                                continue;
+                            }
+                            let pos = REPACKAGED_POSITION + pos;
+                            bundled.push((container, pos));
+                            let libraries = class_path.bundled_libraries(container as u32);
+                            let libraries = libraries.iter().flat_map(|jar| containers_at(jar));
+                            bundled.extend(libraries.map(|c| (c, pos)));
+                        }
                     }
                     DependencyTarget::ModuleTests(id) => {
                         sight.tests.insert(id.0 as usize);
@@ -221,6 +235,11 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                         }
                     }
                 }
+            }
+            // After the libraries that the module itself depends on
+            for (container, pos) in bundled {
+                sight.containers.insert(container);
+                sight.container_ranks.entry(container as u32).or_insert(pos);
             }
             for (pos, (jar, scope)) in module.repackaged_jars.iter().enumerate() {
                 if !test && matches!(scope, Scope::Test | Scope::Runtime) {

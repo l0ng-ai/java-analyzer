@@ -6,6 +6,7 @@
 //!   首次解析后写入磁盘缓存，之后启动直接读取，不再解压任何 class 文件；
 //!   完整的 [`ClassFile`] 则在真正用到某个类时才按需读取。
 
+mod bundled;
 mod cache;
 pub mod code;
 mod container;
@@ -17,6 +18,7 @@ mod zip_file;
 
 use std::{
     collections::hash_map::Entry,
+    path::PathBuf,
     sync::{Arc, OnceLock},
 };
 
@@ -26,6 +28,7 @@ use smol_str::SmolStr;
 
 pub use crate::sources::read_source;
 pub use crate::{
+    bundled::{bundled, Bundled, PackagedJar},
     cache::{file_key, FileStamp},
     container::{
         manifest_class_path, unlisted_classes, ClassContainer, CtSymContainer, DirContainer,
@@ -554,6 +557,12 @@ impl ClassPath {
             .is_some_and(|c| c.is_repackaged())
     }
 
+    /// See [`ClassContainer::bundled_libraries`].
+    pub fn bundled_libraries(&self, idx: u32) -> &[PathBuf] {
+        let container = self.containers.get(idx as usize);
+        container.map_or(&[], |c| c.bundled_libraries())
+    }
+
     /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后，放错路径的在最后。
     pub fn containers_of(&self, binary_name: &str) -> impl Iterator<Item = u32> + '_ {
         self.classes
@@ -853,8 +862,18 @@ mod tests {
         let first = build_jar();
         assert!(!missing.same_files(&first));
         assert!(first.same_files(&build_jar()));
+        let packaged = |contents| {
+            let container = JarContainer::repackaged(jar.clone(), Default::default());
+            build(Arc::new(container.with_bundled(Vec::new(), contents)))
+        };
+        packaged(1);
+        let bundled = packaged(1);
         std::fs::write(&jar, "other").unwrap();
         assert!(!first.same_files(&build_jar()));
+        // The jar of a module, written again with the same classes
+        assert!(bundled.same_files(&packaged(1)));
+        packaged(2);
+        assert!(!bundled.same_files(&packaged(2)));
         // 大小、修改时间都不变的替换
         #[cfg(unix)]
         {
