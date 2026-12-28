@@ -72,6 +72,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "ide-db/diamond.rs::files_with_diamond_bodies",
             "ide-db/symbol_index.rs::binary_class_index",
             "ide-db/symbol_index.rs::workspace_source_files",
+            "ide/beans.rs::uses_spring",
             "ide/endpoints.rs::has_inheritable_route",
             "ide/endpoints.rs::module_web_configs",
             "ide/endpoints.rs::related_to_routes",

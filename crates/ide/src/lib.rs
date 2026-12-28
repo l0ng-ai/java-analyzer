@@ -661,10 +661,16 @@ fn source_warmup_workers(file_count: usize) -> usize {
 }
 
 fn warm_source_declarations(db: &RootDatabase, files: &[(FileId, SourceFile)], workers: usize) {
+    let spring = beans::uses_spring(db, files);
     let warm = |db: &RootDatabase, files: &[(FileId, SourceFile)]| {
-        for (_, file) in files {
+        for &(_, file) in files {
             salsa::Database::unwind_if_revision_cancelled(db);
-            hir::item_tree(db, *file);
+            base_db::sharing_parse(file, || {
+                hir::item_tree(db, file);
+                if spring {
+                    beans::warm_bean_syntax(db, file);
+                }
+            });
         }
     };
     if workers == 1 {

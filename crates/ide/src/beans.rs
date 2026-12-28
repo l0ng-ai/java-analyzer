@@ -126,9 +126,9 @@ pub(crate) fn location(db: &dyn Db, file_id: FileId) -> (Option<ModuleId>, bool)
 }
 
 fn has_annotation_text(text: &str, names: &[SmolStr]) -> bool {
-    names.iter().any(|name| {
-        text.match_indices('@')
-            .any(|(i, _)| text[i + 1..].starts_with(name.as_str()))
+    text.match_indices('@').any(|(i, _)| {
+        let rest = &text[i + 1..];
+        names.iter().any(|name| rest.starts_with(name.as_str()))
     })
 }
 
@@ -239,6 +239,8 @@ pub(crate) fn composed_annotations(db: &dyn Db, seeds: &[&str]) -> Vec<SmolStr> 
 /// checked in the semantic stage, never by simple name alone.
 #[salsa::tracked(returns(clone))]
 fn custom_qualifier_names(db: &dyn Db) -> Arc<Vec<SmolStr>> {
+    // As in [`stereotypes`]
+    base_db::rely_on_edited_sources(db);
     let mut names = composed_annotations(db, &["Qualifier"]);
     names.retain(|name| name != "Qualifier");
     Arc::new(names)
@@ -567,6 +569,8 @@ fn bean_type_qualifiers(db: &dyn Db, class: ClassId, names: &[SmolStr]) -> Vec<C
 /// 让类成为 Bean 的注解：[`STEREOTYPES`]，加上工作区里（直接或间接）被它们标注的注解。
 #[salsa::tracked(returns(clone))]
 fn stereotypes(db: &dyn Db) -> Arc<Vec<SmolStr>> {
+    // Otherwise opening the first file of a large workspace outdates the syntax of every bean
+    base_db::rely_on_edited_sources(db);
     Arc::new(composed_annotations(db, STEREOTYPES))
 }
 
@@ -804,6 +808,40 @@ fn bean_methods(
     res
 }
 
+/// The top-level types below `root` and their member types, in source order: the declarations that
+/// [`Semantics::binary_name_of_decl`] can name. Does not walk through method bodies.
+fn member_type_decls(root: &SyntaxNode) -> Vec<ast::TypeDecl> {
+    fn collect(parent: &SyntaxNode, res: &mut Vec<ast::TypeDecl>) {
+        for decl in parent.children().filter_map(ast::TypeDecl::cast) {
+            res.push(decl.clone());
+            for body in decl.syntax().children() {
+                if body.kind() == SyntaxKind::CLASS_BODY {
+                    collect(&body, res);
+                }
+            }
+        }
+    }
+    let mut res = Vec::new();
+    collect(root, &mut res);
+    res
+}
+
+/// Whether to call [`warm_bean_syntax`] for the workspace. Asks the sources, not the class path, which
+/// may still lack the libraries when the index is built.
+pub(crate) fn uses_spring(db: &dyn Db, files: &[(FileId, SourceFile)]) -> bool {
+    files.iter().any(|(_, file)| {
+        db.unwind_if_revision_cancelled();
+        file.text(db).contains("org.springframework")
+    })
+}
+
+/// Computes what [`workspace_beans`] and [`workspace_injection_points`] take from the syntax of `file`.
+/// The index calls this while it has the tree, so that the first request does not parse again.
+pub(crate) fn warm_bean_syntax(db: &dyn Db, file: SourceFile) {
+    file_bean_syntax(db, file);
+    file_point_syntax(db, file);
+}
+
 /// 文件里声明 Bean 的类型（含 `@Bean` 方法所在的类型）。
 #[salsa::tracked(returns(clone))]
 fn file_bean_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<BeanSyntax>> {
@@ -819,9 +857,9 @@ fn file_bean_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<BeanSyntax>> {
     }
     let qualifier_names = custom_qualifier_names(db);
     let sema = Semantics::new(db);
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_shared(db, file).syntax_node();
     let mut res = Vec::new();
-    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+    for decl in member_type_decls(&root) {
         let Some(binary_name) = sema.binary_name_of_decl(file, &decl) else {
             continue;
         };
@@ -1152,9 +1190,9 @@ fn file_point_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec<Poi
     }
     let qualifier_names = custom_qualifier_names(db);
     let sema = Semantics::new(db);
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_shared(db, file).syntax_node();
     let mut res = Vec::new();
-    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+    for decl in member_type_decls(&root) {
         let Some(binary_name) = sema.binary_name_of_decl(file, &decl) else {
             continue;
         };
