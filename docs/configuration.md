@@ -377,6 +377,7 @@ ij_java_brace_style = end_of_line
 | `ij_continuation_indent_size` or `ij_java_continuation_indent_size` | Two indentation levels (8 with 4-space indent) | Columns of continuation indent. |
 | `ij_java_indent_case_from_switch` | `true` | Indent `case` one level inside `switch`. |
 | `ij_java_do_not_indent_top_level_class_members` | `false` | Disable indentation of top-level class members. |
+| `ij_java_keep_first_column_comment` | `true` | Leave `//` and `/* */` comments that start in the first column there. |
 | `trim_trailing_whitespace` | `true` | Trim trailing whitespace on code lines. Blank lines always lose their whitespace. |
 | `insert_final_newline` | `false` | Add a final newline if missing. The editor can also request one. |
 | `max_line_length` | Unset | Right margin for wrapping. Unset or `off` disables wrapping. |

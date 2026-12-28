@@ -175,6 +175,8 @@ pub struct FormatOptions {
     pub indent_case_from_switch: bool,
     /// 顶层类的成员不缩进
     pub do_not_indent_top_level_class_members: bool,
+    /// 顶格的 `//` 和 `/* */` 注释不缩进：通常是被注释掉的代码
+    pub keep_first_column_comment: bool,
     pub blank_lines: BlankLineOptions,
     pub spacing: SpacingOptions,
     /// 类、接口、枚举、记录的 `{`；`None` 时保持原样
@@ -202,6 +204,7 @@ impl Default for FormatOptions {
             continuation_indent_size: None,
             indent_case_from_switch: true,
             do_not_indent_top_level_class_members: false,
+            keep_first_column_comment: true,
             blank_lines: BlankLineOptions::default(),
             spacing: SpacingOptions::default(),
             class_brace_style: None,
@@ -268,6 +271,9 @@ impl FormatOptions {
         }
         if let Some(value) = config.parse::<bool>("ij_java_do_not_indent_top_level_class_members") {
             options.do_not_indent_top_level_class_members = value;
+        }
+        if let Some(value) = config.parse::<bool>("ij_java_keep_first_column_comment") {
+            options.keep_first_column_comment = value;
         }
         options.blank_lines.apply(config);
         options.spacing.apply(config);
@@ -800,7 +806,18 @@ fn format_impl(
                 }
                 None => 0,
             };
-            new_indent = Some(options.render(indent));
+            let keep_first_column = options.keep_first_column_comment
+                && leading == 0
+                && first.as_ref().is_some_and(|first| {
+                    matches!(
+                        first.kind(),
+                        SyntaxKind::LINE_COMMENT | SyntaxKind::BLOCK_COMMENT
+                    )
+                });
+            new_indent = Some(match keep_first_column {
+                true => String::new(),
+                false => options.render(indent),
+            });
             let info = LineInfo {
                 indent,
                 old_cols: Some(old_cols),
@@ -1625,6 +1642,20 @@ mod tests {
         check(
             "class A {\n/**\n* Doc.\n*/\nString s = \"\"\"\n  keep\n    this\n  \"\"\";\n}\n",
             "class A {\n    /**\n     * Doc.\n     */\n    String s = \"\"\"\n  keep\n    this\n  \"\"\";\n}\n",
+        );
+    }
+
+    #[test]
+    fn comments_on_the_first_column_stay_there() {
+        let input = "class A {\n//    int old;\n/* int older; */\n  // note\n/** Doc. */\nvoid f() {\n//g();\n/*\n * h();\n */\nif (x) {\n//    i();\n}\n}\n}\n";
+        check(
+            input,
+            "class A {\n//    int old;\n/* int older; */\n    // note\n    /** Doc. */\n    void f() {\n//g();\n/*\n * h();\n */\n        if (x) {\n//    i();\n        }\n    }\n}\n",
+        );
+        check_with(
+            &editorconfig("[*.java]\nij_java_keep_first_column_comment = false\n"),
+            "class A {\n//    int old;\n}\n",
+            "class A {\n    //    int old;\n}\n",
         );
     }
 
