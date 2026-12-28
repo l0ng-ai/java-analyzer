@@ -202,11 +202,12 @@ set `preview = true`.
 - **Nested and plain projects.** With no root build or manual configuration, scan up to
   four directory levels for Maven, Gradle and manual project roots. Skip hidden directories,
   `target`, `build`, `node_modules` and symlinks, and stop descending once a project root is
-  found. If no roots are found, use source-directory conventions such as `src/main/java`,
-  `src/test/java` and `src`.
-- **Maven at the workspace root.** Import the reactor and look for standalone Maven projects
-  and manual configurations beside it. The search excludes reactor module directories and
-  `src`, and does not import Gradle builds there. Open a Gradle project as a separate
+  found, except beside a Maven reactor (see the next item). If no roots are found, use
+  source-directory conventions such as `src/main/java`, `src/test/java` and `src`.
+- **Projects beside a Maven reactor.** At the workspace root and in each Maven project found by
+  the scan above, import the reactor and look for standalone Maven projects and manual
+  configurations beside it. The search excludes reactor module directories and `src`, and
+  does not import Gradle builds there. Open a Gradle project as a separate
   workspace folder to import it alongside the reactor. A Gradle root uses its settings
   script to identify subprojects.
 

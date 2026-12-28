@@ -858,41 +858,35 @@ fn load_root(
     }
 }
 
-/// 在工作区根目录 `root` 下查找工程根；找到的根交给它自己的导入器处理。
-///
-/// 找到根就不再往下找：下层的工程由它自己的导入器负责。例外是 `root` 自己就是个 Maven 工程：
-/// 根 POM 只聚合一部分目录、旁边还放着几个独立工程（各自一个 `pom.xml`）的仓库很常见，不把它们
-/// 也当成根，那些目录里的源码就不属于任何模块，跨文件跳转、查找引用全都没有结果。这时接着往下找，
-/// 见 [`discover_beside_reactor`]。
-fn discover_build_roots(root: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
-    let manual = root.join(CONFIG_FILE_NAME).is_file();
-    let gradle = gradle::is_gradle_root(root);
-    if !manual && !gradle && root.join("pom.xml").is_file() {
-        roots.push(root.to_path_buf());
-        let reactor = maven::reactor_module_dirs(root);
-        for dir in subdirs_to_scan(root, excluded) {
-            discover_beside_reactor(&dir, depth.saturating_sub(1), &reactor, excluded, roots);
-        }
-        return;
-    }
-    discover_nested_roots(root, depth, excluded, roots);
-}
+/// 找工程时往下看几层目录，从打开的目录和每个 Maven 工程的根各自算起。
+const SCAN_DEPTH: usize = 4;
 
-/// 没有构建文件的目录里，四层以内找到的每个工程根（手动配置、Gradle、Maven）。
-fn discover_nested_roots(dir: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
+/// 在 `dir` 下 `depth` 层以内查找工程根；找到的根交给它自己的导入器处理。
+///
+/// 找到根就不再往下找：下层的工程由它自己的导入器负责。例外是 Maven 工程：根 POM 只聚合一部分
+/// 目录、旁边还放着几个独立工程（各自一个 `pom.xml`）的仓库很常见，不把它们也当成根，那些目录里的
+/// 源码就不属于任何模块，跨文件跳转、查找引用全都没有结果。这时接着往下找，见
+/// [`discover_beside_reactor`]。打开的是仓库自己还是放着几个仓库的目录，找到的工程一样。
+fn discover_build_roots(dir: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
     if is_project_dir(dir) {
         roots.push(dir.to_path_buf());
+        if !dir.join(CONFIG_FILE_NAME).is_file() && !gradle::is_gradle_root(dir) {
+            let reactor = maven::reactor_module_dirs(dir);
+            for sub in subdirs_to_scan(dir, excluded) {
+                discover_beside_reactor(&sub, SCAN_DEPTH - 1, &reactor, excluded, roots);
+            }
+        }
         return;
     }
     if depth == 0 {
         return;
     }
     for sub in subdirs_to_scan(dir, excluded) {
-        discover_nested_roots(&sub, depth - 1, excluded, roots);
+        discover_build_roots(&sub, depth - 1, excluded, roots);
     }
 }
 
-/// 工作区根是 Maven 工程时，它下面没有跟着 reactor 导入的独立 Maven 工程和手动配置。
+/// 一个 Maven 工程的根下面，没有跟着 reactor 导入的独立 Maven 工程和手动配置。
 ///
 /// - `reactor`：根 POM 的 reactor 里（含嵌套的）各模块目录，整棵子树跳过，不会重复导入；
 /// - 不找 Gradle 工程：示例、工具目录里的 Gradle 构建不该在打开 Maven 工程时就自动运行 Gradle；
@@ -979,8 +973,8 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
 /// 打开的目录 `root` 里的各个工程。
 fn discover_opened_root(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
     let mut discovered = Vec::new();
-    // shortcut: 只找四层目录以内的工程，更深的工程需要显式打开。
-    discover_build_roots(root, 4, excluded, &mut discovered);
+    // shortcut: 只找 `SCAN_DEPTH` 层目录以内的工程，更深的工程需要显式打开。
+    discover_build_roots(root, SCAN_DEPTH, excluded, &mut discovered);
     if discovered.is_empty() {
         discovered.push(root.to_path_buf());
     }
@@ -3520,6 +3514,7 @@ mod tests {
                 dir.join("a"),
                 dir.join("b"),
                 dir.join("b/lib"),
+                dir.join("b/example"),
                 dir.join("worktrees/a")
             ]
         );
@@ -3782,6 +3777,48 @@ mod tests {
             .all_source_roots()
             .contains(&dir.join("extra/src/main/java")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 打开放着几个仓库的目录，找到的工程和分别打开那几个仓库一样。
+    #[test]
+    fn a_folder_of_repositories_has_the_projects_of_each() {
+        let dir = std::env::temp_dir().join(format!("ja-repositories-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pom =
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>";
+        let reactor = "<project><groupId>g</groupId><artifactId>r</artifactId><version>1</version>\
+                       <packaging>pom</packaging><modules><module>core</module></modules></project>";
+        for (path, text) in [
+            ("one/pom.xml", reactor),
+            ("one/core/pom.xml", pom),
+            ("one/src/test/fixture/pom.xml", pom),
+            ("one/tools/settings.gradle", ""),
+            ("one/docs/en/samples/demo/pom.xml", pom),
+            ("group/two/pom.xml", pom),
+            ("group/two/extra/pom.xml", pom),
+            ("three/settings.gradle", ""),
+            ("three/extra/pom.xml", pom),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let repositories = ["group/two", "one", "three"].map(|repository| dir.join(repository));
+        let alone: Vec<PathBuf> = repositories
+            .iter()
+            .flat_map(|repository| discover_opened_root(repository, &[]))
+            .collect();
+        let together = discover_opened_root(&dir, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let expected = [
+            "group/two",
+            "group/two/extra",
+            "one",
+            "one/docs/en/samples/demo",
+            "three",
+        ];
+        assert_eq!(alone, expected.map(|project| dir.join(project)));
+        assert_eq!(together, alone);
     }
 
     #[test]
