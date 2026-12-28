@@ -13208,6 +13208,286 @@ The following files have been resolved:\n\
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn dynamic_parent_range_fixture(repo: &Path) {
+        for v in ["1.0", "1.1", "1.2", "1.3"] {
+            install_version(repo, "leaf", v, "");
+            install_version(
+                repo,
+                "lib",
+                v,
+                &format!("<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>{v}</version></dependency></dependencies>"),
+            );
+        }
+        for (v, range) in [("1", "[1.0,1.2]"), ("2", "[1.1,2.0)"), ("3", "[1.0,1.2]")] {
+            install_version(
+                repo,
+                "parent",
+                v,
+                &format!("<packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>{range}</version></dependency></dependencies></dependencyManagement>"),
+            );
+        }
+    }
+
+    fn dynamic_parent_metadata(repo: &Path, group: &str, versions: &[&str]) {
+        let versions: String = versions
+            .iter()
+            .map(|v| format!("<version>{v}</version>"))
+            .collect();
+        write(
+            &repo.join("g/parent/maven-metadata-local.xml"),
+            &format!("<metadata><groupId>{group}</groupId><artifactId>parent</artifactId><versioning><versions>{versions}</versions></versioning></metadata>"),
+        );
+    }
+
+    fn dynamic_parent_descriptor(repo: &Path, spec: &str) {
+        install_version(
+            repo,
+            "child",
+            "1",
+            &format!("<parent><groupId>g</groupId><artifactId>parent</artifactId><version>{spec}</version><relativePath/></parent><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId></dependency></dependencies>"),
+        );
+    }
+
+    /// Maven 3.9.9 reads local metadata for the descriptor parent, then
+    /// inherits that exact parent's managed range. Retain both the selected
+    /// library and its own version-specific subtree.
+    #[test]
+    fn hard_range_mediates_bounded_descriptor_parent_versions_from_complete_metadata() {
+        let dir = temp_dir("hard-range-bounded-dynamic-parent");
+        let repo = dir.join("repo");
+        dynamic_parent_range_fixture(&repo);
+        dynamic_parent_metadata(&repo, "g", &["1", "2", "3"]);
+        let mut errors = Vec::new();
+        for (spec, direct, expected) in [
+            ("[1,2]", "1.0", "1.3"),
+            ("[1,2)", "1.3", "1.2"),
+            ("(1,3)", "1.0", "1.3"),
+            ("[2]", "1.0", "1.3"),
+        ] {
+            dynamic_parent_descriptor(&repo, spec);
+            let dependency = |name, version| {
+                format!("<dependency><groupId>g</groupId><artifactId>{name}</artifactId><version>{version}</version></dependency>")
+            };
+            for reverse in [false, true] {
+                let direct = dependency("lib", direct);
+                let child = dependency("child", "1");
+                let body = if reverse {
+                    format!("{child}{direct}")
+                } else {
+                    format!("{direct}{child}")
+                };
+                let (actual, resolver) = resolve_root(
+                    &dir,
+                    repo.clone(),
+                    &format!("<dependencies>{body}</dependencies>"),
+                );
+                let want = [
+                    "g:child:1".to_owned(),
+                    format!("g:lib:{expected}"),
+                    format!("g:leaf:{expected}"),
+                ];
+                if actual != want
+                    || !resolver.messages.is_empty()
+                    || !resolver.missing.is_empty()
+                    || !resolver.repository_modules.contains(&Coord {
+                        group: "g".to_owned(),
+                        artifact: "parent".to_owned(),
+                    })
+                {
+                    errors.push(format!(
+                        "{spec}, reverse={reverse}: {actual:?}, want {want:?}, messages {:?}",
+                        resolver.messages
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
+    fn hard_range_dynamic_parent_metadata_mismatch_and_bom_range_stay_approximate() {
+        let dir = temp_dir("hard-range-dynamic-parent-fallback");
+        let repo = dir.join("repo");
+        dynamic_parent_range_fixture(&repo);
+        let root = dir.join("app/pom.xml");
+        write(&root, &pom("g", "app", "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>child</artifactId><version>1</version></dependency>"));
+        for (label, spec, group, versions) in [
+            ("missing metadata", "[1,2]", "g", &[][..]),
+            ("omitted installed", "[1,2]", "g", &["1"][..]),
+            (
+                "missing advertised",
+                "[1,4]",
+                "g",
+                &["1", "2", "3", "4"][..],
+            ),
+            ("wrong coordinate", "[1,2]", "other", &["1", "2"][..]),
+            ("equivalent spelling", "[1,2]", "g", &["1", "1.0", "2"][..]),
+            ("unbounded", "[1,)", "g", &["1", "2", "3"][..]),
+            ("union", "[1,1],[2,2]", "g", &["1", "2", "3"][..]),
+            ("qualifier", "[1,2-sp]", "g", &["1", "2", "3"][..]),
+            ("meta version", "LATEST", "g", &["1", "2", "3"][..]),
+        ] {
+            dynamic_parent_descriptor(&repo, spec);
+            if versions.is_empty() {
+                let _ = std::fs::remove_file(repo.join("g/parent/maven-metadata-local.xml"));
+            } else {
+                dynamic_parent_metadata(&repo, group, versions);
+            }
+            let mut resolver = resolver(repo.clone());
+            let effective = resolver.effective(&root, 0).unwrap();
+            assert!(
+                matches!(
+                    range_graph::collect_and_select(&resolver, &effective),
+                    Err(range_graph::GraphError::Incomplete | range_graph::GraphError::Unsupported)
+                ),
+                "{label}"
+            );
+            assert!(resolver.repository_modules.is_empty(), "{label}");
+            assert!(resolver.messages.is_empty(), "{label}");
+            assert!(resolver.missing.is_empty(), "{label}");
+        }
+        // Maven resolves parent ranges, not an imported BOM's literal range.
+        // Even exact-looking [2] is not a fixed BOM version.
+        dynamic_parent_metadata(&repo, "g", &["1", "2", "3"]);
+        install_version(&repo, "child", "1", "<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>parent</artifactId><version>[2]</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId></dependency></dependencies>");
+        let mut resolver = resolver(repo);
+        let effective = resolver.effective(&root, 0).unwrap();
+        assert!(matches!(
+            range_graph::collect_and_select(&resolver, &effective),
+            Err(range_graph::GraphError::Incomplete | range_graph::GraphError::Unsupported)
+        ));
+        assert!(resolver.repository_modules.is_empty());
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.messages.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cached Maven import must depend on the proof metadata's content,
+    /// even if its size, name and directory listing stay unchanged.
+    #[test]
+    fn hard_range_dynamic_parent_proof_inputs_invalidate_after_changes() {
+        let dir = temp_dir("hard-range-dynamic-parent-inputs");
+        let repo = dir.join("repo");
+        dynamic_parent_range_fixture(&repo);
+        dynamic_parent_descriptor(&repo, "[1,2]");
+        dynamic_parent_metadata(&repo, "g", &["1", "2", "3"]);
+        let root = dir.join("app/pom.xml");
+        write(&root, &pom("g", "app", "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>child</artifactId><version>1</version></dependency>"));
+
+        let collect = || {
+            crate::inputs::record(|| {
+                let mut resolver = resolver(repo.clone());
+                let effective = resolver.effective(&root, 0).unwrap();
+                range_graph::collect_and_select(&resolver, &effective)
+            })
+        };
+        let (valid, inputs) = collect();
+        let inputs = inputs.expect("complete metadata and repository should be reusable");
+        assert!(inputs.unchanged());
+
+        // Same file name and byte length, different metadata coordinate.
+        dynamic_parent_metadata(&repo, "x", &["1", "2", "3"]);
+        assert!(
+            !inputs.unchanged(),
+            "metadata contents must invalidate the import"
+        );
+        assert!(valid.is_ok());
+        let (bad, inputs) = collect();
+        assert!(matches!(bad, Err(range_graph::GraphError::Unsupported)));
+        let inputs = inputs.expect("stable wrong-coordinate metadata is a reusable fallback");
+        assert!(inputs.unchanged());
+
+        dynamic_parent_metadata(&repo, "g", &["1", "2", "3"]);
+        assert!(
+            !inputs.unchanged(),
+            "restoring metadata must invalidate the fallback"
+        );
+        let (valid, inputs) = collect();
+        assert!(valid.is_ok());
+        let inputs = inputs.unwrap();
+        let remote = repo.join("g/parent/maven-metadata-central.xml");
+        write(&remote, "<metadata/>");
+        assert!(
+            !inputs.unchanged(),
+            "new metadata repository identity must invalidate the import"
+        );
+        let (bad, inputs) = collect();
+        assert!(matches!(bad, Err(range_graph::GraphError::Unsupported)));
+        let inputs = inputs.unwrap();
+        std::fs::remove_file(&remote).unwrap();
+        assert!(
+            !inputs.unchanged(),
+            "removing competing metadata must invalidate the fallback"
+        );
+        let (valid, inputs) = collect();
+        assert!(valid.is_ok());
+        let inputs = inputs.unwrap();
+
+        // A once-installed candidate disappearing changes the proof, and the
+        // next model must decline rather than silently use a lower version.
+        let candidate = repo.join("g/parent/2/parent-2.pom");
+        let candidate_bytes = std::fs::read(&candidate).unwrap();
+        std::fs::remove_file(&candidate).unwrap();
+        assert!(
+            !inputs.unchanged(),
+            "missing candidate POM must invalidate the import"
+        );
+        let (bad, inputs) = collect();
+        assert!(matches!(bad, Err(range_graph::GraphError::Unsupported)));
+        let inputs = inputs.unwrap();
+        std::fs::write(&candidate, candidate_bytes).unwrap();
+        assert!(
+            !inputs.unchanged(),
+            "installing a candidate POM must invalidate the fallback"
+        );
+        assert!(collect().0.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_range_dynamic_parent_oversized_metadata_falls_back_without_caching() {
+        let dir = temp_dir("hard-range-dynamic-parent-oversize");
+        let repo = dir.join("repo");
+        dynamic_parent_range_fixture(&repo);
+        dynamic_parent_descriptor(&repo, "[1,2]");
+        let metadata = repo.join("g/parent/maven-metadata-local.xml");
+        dynamic_parent_metadata(&repo, "g", &["1", "2", "3"]);
+        let root = dir.join("app/pom.xml");
+        write(&root, &pom("g", "app", "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>child</artifactId><version>1</version></dependency>"));
+        let collect = || {
+            crate::inputs::record(|| {
+                let mut resolver = resolver(repo.clone());
+                let effective = resolver.effective(&root, 0).unwrap();
+                range_graph::collect_and_select(&resolver, &effective)
+            })
+        };
+        let (valid, inputs) = collect();
+        assert!(valid.is_ok());
+        let inputs = inputs.unwrap();
+        assert!(inputs.unchanged());
+        let mut bytes = std::fs::read(&metadata).unwrap();
+        // Still a valid XML document, but too large to establish the bounded proof.
+        bytes.extend(std::iter::repeat_n(b' ', 64 * 1024));
+        std::fs::write(&metadata, bytes).unwrap();
+        assert!(
+            !inputs.unchanged(),
+            "oversized replacement must invalidate the prior proof"
+        );
+        let (bad, inputs) = collect();
+        assert!(matches!(bad, Err(range_graph::GraphError::Unsupported)));
+        assert!(
+            inputs.is_none(),
+            "oversized contents were not read; do not cache their kind alone"
+        );
+
+        dynamic_parent_metadata(&repo, "g", &["1", "2", "3"]);
+        let (valid, inputs) = collect();
+        assert!(valid.is_ok());
+        assert!(inputs.unwrap().unchanged());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn hard_range_descriptor_facts_are_local_to_selected_occurrences() {
         let dir = temp_dir("hard-range-descriptor-facts");
