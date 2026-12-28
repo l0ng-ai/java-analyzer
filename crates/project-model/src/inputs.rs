@@ -8,7 +8,7 @@ use std::{
     cell::RefCell,
     fs::{DirEntry, Metadata},
     hash::{DefaultHasher, Hash, Hasher},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -19,6 +19,8 @@ enum Ask {
     /// Whether it is a file or a directory
     Kind,
     Content,
+    /// Complete contents only while the file fits the small-input limit.
+    SmallContent,
     /// The names in a directory, and which of them are directories
     List,
     /// The path without symbolic links
@@ -33,7 +35,7 @@ pub(crate) struct Inputs(Box<[(Box<Path>, Ask, Answer)]>);
 #[derive(Default)]
 struct Record {
     /// By [`Ask`]
-    answers: [FxHashMap<PathBuf, Answer>; 4],
+    answers: [FxHashMap<PathBuf, Answer>; 5],
     unsettled: bool,
 }
 
@@ -119,13 +121,19 @@ pub(crate) fn record<T>(f: impl FnOnce() -> T) -> (T, Option<Inputs>) {
     let Some(record) = RECORD.take() else {
         return (result, None);
     };
-    let inputs = [Ask::Kind, Ask::Content, Ask::List, Ask::Real]
-        .into_iter()
-        .zip(record.answers)
-        .flat_map(|(ask, answers)| {
-            let answers = answers.into_iter();
-            answers.map(move |(path, answer)| (path.into_boxed_path(), ask, answer))
-        });
+    let inputs = [
+        Ask::Kind,
+        Ask::Content,
+        Ask::SmallContent,
+        Ask::List,
+        Ask::Real,
+    ]
+    .into_iter()
+    .zip(record.answers)
+    .flat_map(|(ask, answers)| {
+        let answers = answers.into_iter();
+        answers.map(move |(path, answer)| (path.into_boxed_path(), ask, answer))
+    });
     let inputs = (!record.unsettled).then(|| Inputs(inputs.collect()));
     (result, inputs)
 }
@@ -136,6 +144,7 @@ impl Inputs {
             let now = match ask {
                 Ask::Kind => settle(&path.metadata(), kind),
                 Ask::Content => settle(&std::fs::read(path), hash),
+                Ask::SmallContent => settle(&small_content(path), hash),
                 Ask::List => names(&list(path)),
                 Ask::Real => settle(&crate::canonicalize(path), hash),
             };
@@ -147,6 +156,30 @@ impl Inputs {
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     let result = std::fs::read(path);
     note(path, Ask::Content, || settle(&result, hash));
+    result
+}
+
+pub(crate) const MAX_SMALL_INPUT_BYTES: u64 = 64 * 1024;
+
+fn small_content(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_SMALL_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SMALL_INPUT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input exceeds the byte limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read complete bounded contents, including during cache revalidation.
+/// An oversized or otherwise unreliable answer cannot be reused.
+pub(crate) fn read_small(path: &Path) -> io::Result<Vec<u8>> {
+    let result = small_content(path);
+    note(path, Ask::SmallContent, || settle(&result, hash));
     result
 }
 
@@ -162,6 +195,20 @@ pub(crate) fn read_dir(path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
     result.map(|(entries, _)| entries)
 }
 
+/// A directory proof must not treat a partial listing as a complete set.
+/// The ordinary best-effort importer may still use read_dir.
+pub(crate) fn read_dir_complete(path: &Path) -> io::Result<Vec<DirEntry>> {
+    let result = list(path);
+    note(path, Ask::List, || names(&result));
+    result.and_then(|(entries, complete)| {
+        if complete {
+            Ok(entries)
+        } else {
+            Err(io::Error::other("incomplete directory listing"))
+        }
+    })
+}
+
 pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     let result = crate::canonicalize(path);
     note(path, Ask::Real, || settle(&result, hash));
@@ -170,6 +217,14 @@ pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 
 pub(crate) trait Probe {
     fn probe(&self) -> io::Result<Metadata>;
+
+    /// Probe a regular file without discarding errors. The recorded input
+    /// establishes kind, not length; callers that depend on length must also
+    /// record contents or mark the import unsettled.
+    fn probe_file_len(&self) -> io::Result<Option<u64>> {
+        self.probe()
+            .map(|meta| meta.is_file().then_some(meta.len()))
+    }
 
     fn probe_file(&self) -> bool {
         self.probe().is_ok_and(|meta| meta.is_file())

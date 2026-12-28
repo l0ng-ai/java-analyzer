@@ -16,12 +16,12 @@ use std::{
 use base_db::Scope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::inputs::Probe;
+use crate::inputs::{self, Probe};
 
 use super::{
     artifact_extension, artifact_suffix, combine_scope, compare_versions, in_range, interpolate,
     interpolate_dep, is_excluded, maven_scope_rank, parse_range, parse_scope, Coord, Effective,
-    PomRole, RangeBound, RawDep, ResolvedDep, Resolver,
+    PomRole, RangeBound, RawDep, RawParent, ResolvedDep, Resolver,
 };
 
 const MAX_OCCURRENCES: usize = 16_384;
@@ -554,6 +554,181 @@ fn fixed_model_version(version: &str) -> bool {
         && !matches!(version, "LATEST" | "RELEASE")
 }
 
+/// The local graph may trust an already-resolved descriptor parent range only
+/// when its bounded numeric candidate set agrees with installed local metadata.
+/// Maven uses metadata for parent ranges; merely finding a highest POM
+/// directory is not sufficient evidence. BOM ranges remain unsupported.
+fn proved_parent_range(resolver: &Resolver<'_>, parent: &RawParent, model: &Effective) -> bool {
+    fn numeric(version: &str) -> bool {
+        !version.is_empty()
+            && version.split('.').all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && (part.len() == 1 || !part.starts_with('0'))
+            })
+    }
+
+    let coordinate_part = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    if parent.version_inferred
+        || !parent.group.split('.').all(coordinate_part)
+        || !parent.artifact.split('.').all(coordinate_part)
+    {
+        return false;
+    }
+    let spec = parent.version.trim();
+    let Some(ranges) = parse_range(spec) else {
+        return false;
+    };
+    let [(Some((lower, lower_inclusive)), Some((upper, upper_inclusive)))] = ranges.as_slice()
+    else {
+        return false;
+    };
+    // Refuse malformed singleton forms accepted by the best-effort parser,
+    // unions, trailing commas, and all qualifiers. Only an ordinary bounded
+    // interval or [exact] has a proof here.
+    let inner = &spec[1..spec.len() - 1];
+    if inner.contains(['[', ']', '(', ')'])
+        || (!inner.contains(',') && !(spec.starts_with('[') && spec.ends_with(']')))
+        || !numeric(lower)
+        || !numeric(upper)
+        || compare_versions(lower, upper).is_gt()
+        || (compare_versions(lower, upper).is_eq() && (!lower_inclusive || !upper_inclusive))
+    {
+        return false;
+    }
+    let coord = Coord {
+        group: parent.group.clone(),
+        artifact: parent.artifact.clone(),
+    };
+    if resolver.reactor.contains_key(&coord) {
+        return false;
+    }
+
+    let dir = resolver
+        .repo
+        .join(parent.group.replace('.', "/"))
+        .join(&parent.artifact);
+    let local = dir.join("maven-metadata-local.xml");
+    let Ok(entries) = inputs::read_dir_complete(&dir) else {
+        return false;
+    };
+    // Caches for arbitrary remote repository IDs do not establish which
+    // repositories are effective in Maven. A complete local-only decision is
+    // deliberately unavailable if other metadata is present.
+    let mut installed = Vec::new();
+    let mut installed_count = 0;
+    for entry in entries {
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        if name.starts_with("maven-metadata")
+            && name.ends_with(".xml")
+            && name != "maven-metadata-local.xml"
+        {
+            return false;
+        }
+        // Unlike best-effort scanning, an unreadable entry or candidate
+        // invalidates the proof. Record both presence and absence so later
+        // installations or removals invalidate the cached project import.
+        let Ok(kind) = entry.path().probe() else {
+            return false;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let pom = resolver.repo_pom(&parent.group, &parent.artifact, &name);
+        match pom.probe_file_len() {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+        installed_count += 1;
+        if !numeric(&name) || installed_count > MAX_VERSIONS {
+            return false;
+        }
+        if in_range(&name, &ranges[0]) {
+            installed.push(name);
+        }
+    }
+    let Ok(Some(len)) = local.probe_file_len() else {
+        return false;
+    };
+    // Bound the additional proof work; large/partial metadata remains a
+    // normal approximate-import case. A kind-only probe is insufficient for
+    // reusing an oversized-file fallback if that file shrinks.
+    if len > inputs::MAX_SMALL_INPUT_BYTES {
+        inputs::unsettle();
+        return false;
+    }
+    // The file can grow between the kind/size probe and the read. Read at
+    // most limit+1 bytes and reject a truncated proof instead of caching it.
+    let Some(metadata) = inputs::read_small(&local)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| super::xml::parse(&text))
+    else {
+        return false;
+    };
+    if metadata.name != "metadata"
+        || metadata.child_text("groupId") != Some(parent.group.as_str())
+        || metadata.child_text("artifactId") != Some(parent.artifact.as_str())
+        || ["groupId", "artifactId", "versioning"]
+            .iter()
+            .any(|name| metadata.children_named(name).count() != 1)
+    {
+        return false;
+    }
+    let Some(versioning) = metadata.child("versioning") else {
+        return false;
+    };
+    if versioning.children_named("versions").count() != 1 {
+        return false;
+    }
+    let Some(versions) = versioning.child("versions") else {
+        return false;
+    };
+    if versions.children.is_empty() || versions.children.len() > MAX_VERSIONS {
+        return false;
+    }
+    let mut advertised = Vec::new();
+    for entry in &versions.children {
+        if entry.name != "version"
+            || !entry.children.is_empty()
+            || entry.odd_space
+            || !numeric(&entry.text)
+        {
+            return false;
+        }
+        if in_range(&entry.text, &ranges[0]) {
+            advertised.push(entry.text.clone());
+        }
+    }
+    let sort = |versions: &mut Vec<String>| {
+        versions.sort_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)));
+    };
+    sort(&mut advertised);
+    sort(&mut installed);
+    if advertised != installed
+        || advertised
+            .windows(2)
+            .any(|pair| compare_versions(&pair[0], &pair[1]).is_eq())
+    {
+        return false;
+    }
+    let Some(selected) = advertised.last() else {
+        return false;
+    };
+    // The ordinary effective-model builder has already resolved the parent.
+    // Confirm the actual selected POM, not just a fresh independent guess.
+    model.files.get(1) == Some(&resolver.repo_pom(&parent.group, &parent.artifact, selected))
+}
+
 impl Collector<'_, '_> {
     fn collect(
         &mut self,
@@ -773,8 +948,9 @@ impl Collector<'_, '_> {
         }
         if !resolver.repository_modules.is_empty() {
             // Only enable this extension for fully resolved installed
-            // descriptor models. Keep dynamic parent/BOM versions, reactor
-            // model mixing, relocation and all partial models conservative.
+            // descriptor models. Dynamic parent versions require an explicit
+            // local metadata proof; BOM ranges, reactor model mixing,
+            // relocation and all partial models remain conservative.
             if role != PomRole::Descriptor {
                 return Err(GraphError::Unsupported);
             }
@@ -792,9 +968,10 @@ impl Collector<'_, '_> {
                     .read_raw_pom_as(path, *role)
                     .ok_or(GraphError::Incomplete)?;
                 if raw.parent.as_ref().is_some_and(|parent| {
-                    !fixed_model_version(&parent.version)
-                        || parent.group.contains("${")
+                    parent.group.contains("${")
                         || parent.artifact.contains("${")
+                        || (!fixed_model_version(&parent.version)
+                            && !proved_parent_range(resolver, parent, model))
                 }) || model
                     .raw_managed
                     .iter()
