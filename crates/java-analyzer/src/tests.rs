@@ -9305,6 +9305,141 @@ fn references_locations_are_unchanged_for_lombok_accessors() {
     client.shutdown();
 }
 
+#[test]
+fn references_of_binary_lombok_field_include_accessor_calls() {
+    let java_home = std::env::var_os("JAVA_HOME")
+        .map(PathBuf::from)
+        .expect("JAVA_HOME");
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/api-sources.jar\"]\n";
+    let source =
+        "package api;\n\n@lombok.Data\npublic class Bean {\n    private int unavailable;\n}\n";
+    let compiled = "package api; public class Bean { private int unavailable; public int getUnavailable() { return unavailable; } public void setUnavailable(int value) { unavailable = value; } }";
+    let main = "package app;\n\nimport api.Bean;\n\nclass Main {\n    int run(Bean bean) {\n        bean.setUnavailable(1);\n        return bean.getUnavailable();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+        ("build/api/Bean.java", compiled),
+    ]);
+    let status = std::process::Command::new(
+        java_home
+            .join("bin")
+            .join(format!("javac{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .current_dir(project.path("build"))
+    .args(["-g", "-d", "classes", "api/Bean.java"])
+    .status()
+    .unwrap();
+    assert!(status.success());
+    let bytes = std::fs::read(project.path("build/classes/api/Bean.class")).unwrap();
+    let binary = classfile::parse_class(&bytes).unwrap();
+    assert!(binary
+        .methods
+        .iter()
+        .filter(|method| method.name.contains("Unavailable"))
+        .all(|method| method.access & classfile::access::SYNTHETIC == 0));
+    write_jar(&project.path("lib/api.jar"), &[("api/Bean.class", bytes)]);
+    write_jar(
+        &project.path("lib/api-sources.jar"),
+        &[("api/Bean.java", source.as_bytes().to_vec())],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    let main_url = project.url("app/src/app/Main.java");
+    client.open(&main_url, main);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let materialized = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "api.Bean" }),
+    );
+    let source_url: Url = serde_json::from_value(materialized["uri"].clone()).unwrap();
+    client.open(&source_url, source);
+    let field = position_of(source, "private int unavailable", 0, 12);
+    let setter = position_of(main, "bean.setUnavailable", 0, 5);
+    let getter = position_of(main, "bean.getUnavailable", 0, 5);
+    let references = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": source_url },
+            "position": field,
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    let starts = |result: &Value| -> Vec<Value> {
+        result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|location| location["range"]["start"].clone())
+            .collect()
+    };
+    assert_eq!(
+        starts(&references),
+        vec![setter.clone(), getter.clone()],
+        "{references}"
+    );
+    assert!(references
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|location| location["uri"] == main_url.as_str()));
+    for scope in ["sources", "all"] {
+        let usages = client.request_raw(
+            "java-analyzer/findUsages",
+            json!({
+                "textDocument": { "uri": source_url },
+                "position": field,
+                "scope": scope,
+                "includeDeclaration": false,
+            }),
+        );
+        let classified: Vec<_> = usages["usages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|usage| {
+                (
+                    usage["kind"].as_str().unwrap(),
+                    usage["access"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            classified,
+            vec![("setter", "write"), ("getter", "read")],
+            "{usages}"
+        );
+    }
+    let usages_from_setter = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": main_url },
+            "position": setter,
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    assert_eq!(starts(&usages_from_setter), starts(&references));
+    let with_declaration = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": source_url },
+            "position": field,
+            "context": { "includeDeclaration": true },
+        }),
+    );
+    assert_eq!(with_declaration.as_array().unwrap().len(), 3);
+    assert!(with_declaration
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|location| location["uri"] == source_url.as_str()
+            && location["range"]["start"] == field));
+    client.shutdown();
+}
+
 /// `scope: "all"` 搜索类路径上全部依赖库：别的库里没打开过的类对库符号的引用也找得到，
 /// 搜完就卸掉，之后的 `sources` 搜索和从前一样。
 #[test]
