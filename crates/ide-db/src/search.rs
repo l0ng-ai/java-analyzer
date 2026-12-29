@@ -380,13 +380,7 @@ fn search_scope(db: &dyn Db, def: &Definition) -> Vec<(FileId, SourceFile)> {
             let files = workspace(db).files(db);
             let mut res = files.workspace_files();
             // 依赖库里的符号：打开的库源码文件里的用法也算（库源码文件里的高亮、引用）
-            let class = match def {
-                Definition::Class(class) => Some(*class),
-                _ => def.container_class(),
-            };
-            let is_library = class
-                .is_some_and(|class| class_data(db, class).is_some_and(|data| !data.is_source));
-            if is_library {
+            if is_library(db, def) {
                 let mut library: Vec<(FileId, SourceFile)> = files
                     .iter()
                     .filter(|(_, entry)| matches!(entry.kind, FileKind::Library { .. }))
@@ -398,6 +392,20 @@ fn search_scope(db: &dyn Db, def: &Definition) -> Vec<(FileId, SourceFile)> {
             res
         }
     }
+}
+
+fn is_library(db: &dyn Db, def: &Definition) -> bool {
+    let class = match def {
+        Definition::Class(class) => Some(*class),
+        _ => def.container_class(),
+    };
+    class.is_some_and(|class| class_data(db, class).is_some_and(|data| !data.is_source))
+}
+
+/// Whether the search for `def` looks at sources of libraries, where copies of a file count once.
+pub fn searches_libraries(db: &dyn Db, def: &Definition) -> bool {
+    let targets = targets(db, def);
+    targets.iter().any(|target| is_library(db, &target.def))
 }
 
 /// 记录组件对应的私有字段：通过公开的访问器 `p.x()` 在别的文件里也会引用到它。
@@ -703,6 +711,39 @@ fn potential_escaped_names(
     ranges
 }
 
+/// Workspace files in which one of the identifiers `names` may appear, escaped or not.
+pub fn files_naming(db: &dyn Db, names: &[hir::Name]) -> Vec<SourceFile> {
+    let finders: Vec<Finder> = names
+        .iter()
+        .map(|name| Finder::new(name.as_str()))
+        .collect();
+    let part_of_name = |byte: Option<&u8>| {
+        byte.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+    };
+    let files = workspace(db).files(db).workspace_files();
+    files
+        .into_iter()
+        .map(|(_, file)| file)
+        .filter(|file| {
+            db.unwind_if_revision_cancelled();
+            let text = file.text(db).as_bytes();
+            let escapes = potential_escapes(db, *file);
+            finders.iter().any(|finder| {
+                finder.find_iter(text).any(|start| {
+                    let before = start.checked_sub(1).and_then(|at| text.get(at));
+                    let after = text.get(start + finder.needle().len());
+                    // The last digit of an escape is not part of the name
+                    escapes.is_some() || !part_of_name(before) && !part_of_name(after)
+                })
+            }) || escapes.is_some_and(|escapes| {
+                names
+                    .iter()
+                    .any(|name| !potential_escaped_names(text, name, &escapes).is_empty())
+            })
+        })
+        .collect()
+}
+
 fn search_file(
     db: &dyn Db,
     file: SourceFile,
@@ -884,6 +925,7 @@ fn search(
         scope.retain(|(file, _)| window.has_usages_in(db, file.file_id(db)));
     }
     if let Some(files) = only {
+        let files = rustc_hash::FxHashSet::from_iter(files);
         scope.retain(|(file, _)| files.contains(file));
     }
     // 文件多时分块在多个线程上并行搜索（每块一个共享存储的数据库句柄）
