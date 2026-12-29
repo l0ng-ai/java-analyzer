@@ -280,6 +280,8 @@ struct RawPom {
     group: Option<String>,
     artifact: String,
     version: Option<String>,
+    /// `<prerequisites><maven>`（原文；有 `<prerequisites>` 时默认 2.0）
+    prerequisites_maven: Option<String>,
     properties: Vec<(String, String)>,
     modules: Vec<String>,
     /// Maven 4 的 `<subprojects>`：读完 profile 后非空就取代 `modules`
@@ -1228,6 +1230,12 @@ fn parse_raw_pom(
         group: text(&root, "groupId"),
         artifact: text(&root, "artifactId")?,
         version: text(&root, "version"),
+        prerequisites_maven: root.child("prerequisites").map(|prerequisites| {
+            prerequisites
+                .child("maven")
+                .map(|maven| maven.text.clone())
+                .unwrap_or_else(|| "2.0".to_owned())
+        }),
         packaging: text(&root, "packaging"),
         ..RawPom::default()
     };
@@ -1959,6 +1967,8 @@ struct Effective {
     version: String,
     dir: PathBuf,
     properties: FxHashMap<String, String>,
+    /// 不继承的模型字段遮住的普通属性，构建子 POM 时还原。
+    shadowed_properties: Vec<(&'static str, Option<String>)>,
     deps: Vec<RawDep>,
     managed: ManagedTable,
     /// 继承链上没插值的 `<dependencies>` 和 `<dependencyManagement>`，都是自己在前、祖先在后。
@@ -3148,6 +3158,13 @@ impl Resolver<'_> {
         if let Some(parent) = &parent {
             eff.files.extend(parent.files.iter().cloned());
             eff.properties = parent.properties.clone();
+            for (key, value) in &parent.shadowed_properties {
+                if let Some(value) = value {
+                    eff.properties.insert((*key).to_owned(), value.clone());
+                } else {
+                    eff.properties.remove(*key);
+                }
+            }
             eff.raw_deps = parent.raw_deps.clone();
             eff.raw_managed = parent.raw_managed.clone();
             eff.source_dir = parent.source_dir.clone();
@@ -3214,6 +3231,12 @@ impl Resolver<'_> {
                     .insert(format!("{prefix}.artifactId"), parent_artifact.clone());
                 eff.properties
                     .insert(format!("{prefix}.version"), parent_version.clone());
+            }
+        }
+        if let Some(maven) = &raw.prerequisites_maven {
+            for key in ["project.prerequisites.maven", "pom.prerequisites.maven"] {
+                let previous = eff.properties.insert(key.to_owned(), maven.clone());
+                eff.shadowed_properties.push((key, previous));
             }
         }
         eff.version = interpolate(&eff.version, &eff.properties);
@@ -13944,6 +13967,69 @@ The following files have been resolved:\n\
             "{:?}",
             ci_resolver.messages
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maven_prerequisites_interpolate_dependency_version() {
+        let dir = temp_dir("maven-prerequisites");
+        let repo = dir.join("repo");
+        let descriptor = format!(
+            "<prerequisites><maven>3.0</maven></prerequisites>{}",
+            lib_dep("${project.prerequisites.maven}")
+        );
+        install_version(&repo, "a", "1", &descriptor);
+        install_version(&repo, "lib", "3.0", "");
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!("<dependencies>{}</dependencies>", dep("a", "")),
+        );
+        assert_eq!(libs, ["g:a:1", "g:lib:3.0"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maven_prerequisites_are_not_inherited() {
+        let dir = temp_dir("prerequisites-not-inherited");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "3.0", "");
+        install_version(&repo, "lib", "3.1", "");
+        write(
+            &dir.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <packaging>pom</packaging>\
+             <properties><project.prerequisites.maven>3.1</project.prerequisites.maven></properties>\
+             <prerequisites><maven>3.0</maven></prerequisites></project>",
+        );
+        let child = |version| {
+            let body = format!(
+                "<parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent>{}",
+                lib_dep(version)
+            );
+            resolve_root(&dir, repo.clone(), &body)
+        };
+        let (libs, resolver) = child("${pom.prerequisites.maven}");
+        assert!(libs.is_empty(), "{libs:?}");
+        assert!(resolver
+            .missing
+            .iter()
+            .any(|m| m.version == "${pom.prerequisites.maven}"));
+        let (libs, _) = child("${project.prerequisites.maven}");
+        assert_eq!(libs, ["g:lib:3.1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maven_prerequisites_default_when_section_is_present() {
+        let dir = temp_dir("prerequisites-default");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "2.0", "");
+        let body = format!("<prerequisites/>{}", lib_dep("${pom.prerequisites.maven}"));
+        let (libs, _) = resolve_root(&dir, repo, &body);
+        assert_eq!(libs, ["g:lib:2.0"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
