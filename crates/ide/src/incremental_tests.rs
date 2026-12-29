@@ -1947,3 +1947,87 @@ fn new_class_does_not_reparse_bean_files() {
     let moved = crate::beans::bean_markers(&fx.db, first);
     assert_eq!(moved.len(), before.len());
 }
+
+/// 查成员绑定的配置键：结果和键的写法、依赖库里有没有同名配置项无关，也不去读依赖库和元数据文件里的配置项。
+#[test]
+fn config_keys_of_a_member_only_read_source_metadata() {
+    const METADATA: &str = r#"{"properties": [{"name": "db.max-pool-size", "type": "java.lang.Integer"}, {"name": "db.min-idle", "type": "java.lang.Integer"}]}"#;
+    struct Jar;
+    impl classfile::ClassContainer for Jar {
+        fn display_name(&self) -> String {
+            "db.jar".into()
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("/nonexistent/db.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn read_resource(&self, name: &str) -> Option<Vec<u8>> {
+            (name == "META-INF/spring-configuration-metadata.json").then(|| METADATA.into())
+        }
+    }
+
+    let mut fx = fixture(
+        r#"
+//- /p/DbProperties.java
+package p;
+@ConfigurationProperties(prefix = "db")
+class DbProperties {
+    private Integer maxPoolSize;
+    public void setMaxPoolSize(Integer value) { maxPoolSize = value; }
+}
+@interface ConfigurationProperties { String prefix(); }
+"#,
+    );
+    let file = source(&fx, "/p/DbProperties.java");
+    base_db::workspace(&fx.db)
+        .set_class_paths(&mut fx.db)
+        .to(Arc::new(base_db::ClassPaths::single(
+            classfile::ClassPath::build(vec![Arc::new(Jar)]),
+        )));
+    let config = "db.max-pool-size=1\ndb.maxPoolSize=2\ndb.max_pool_size=3\nDB.MAXPOOLSIZE=4\ndb.min-idle=5\n";
+    set_resources(
+        &mut fx.db,
+        &[
+            ("/p", "application.properties", config),
+            ("/p", "spring-configuration-metadata.json", METADATA),
+        ],
+    );
+    let keys = |db: &RootDatabase, member: &str| -> Vec<&str> {
+        let position = crate::FilePosition {
+            file_id: file.file_id(db),
+            offset: syntax::TextSize::from(file.text(db).find(member).unwrap() as u32),
+        };
+        crate::references::config_keys_of(db, WindowScope::All, position)
+            .into_iter()
+            .map(|key| &config[key.range])
+            .collect()
+    };
+    let spellings = [
+        "db.max-pool-size",
+        "db.maxPoolSize",
+        "db.max_pool_size",
+        "DB.MAXPOOLSIZE",
+    ];
+    let (found, executions) = record_executions(&fx.db, || keys(&fx.db, "maxPoolSize"));
+    assert_eq!(found, spellings);
+    assert_eq!(executions.count("library_metadata"), 0, "{executions:?}");
+    assert_eq!(executions.count("resource_metadata"), 0, "{executions:?}");
+    assert_eq!(keys(&fx.db, "setMaxPoolSize"), spellings);
+
+    // 源码里的键改了：结果跟着变
+    replace(&mut fx.db, file, "Integer maxPoolSize", "Integer minIdle");
+    replace(
+        &mut fx.db,
+        file,
+        "setMaxPoolSize(Integer value) { maxPoolSize",
+        "setMinIdle(Integer value) { minIdle",
+    );
+    assert_eq!(keys(&fx.db, "minIdle"), ["db.min-idle"]);
+    replace(&mut fx.db, file, "prefix = \"db\"", "prefix = \"other\"");
+    assert!(keys(&fx.db, "minIdle").is_empty());
+}

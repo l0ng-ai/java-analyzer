@@ -4,7 +4,7 @@ use base_db::{workspace, Db, FileKind, WindowScope};
 use hir::{class_data, AccessorKind, Definition, FieldId, MethodId, Modifiers};
 use ide_db::{
     search::{references_with_docs_in_file, ReferenceKind},
-    spring_metadata::{MetadataSet, PropertyDecl, PropertyMeta},
+    spring_metadata::{source_metadata, PropertyDecl, PropertyMeta},
 };
 use syntax::TextRange;
 
@@ -247,10 +247,11 @@ pub(crate) fn config_keys_of(
         None => false,
     };
     let module = crate::spring_config::workspace_module(db, source.file.file_id(db));
-    let set = MetadataSet::load(db, hir::Platform::of_file(db, source.file));
-    let mut res: Vec<ReferenceItem> = set
-        .properties()
-        .into_iter()
+    // 只有源码里的配置类记着绑定到哪个成员，不用看依赖库和元数据文件里的配置项
+    let platform = hir::Platform::of_file(db, source.file);
+    let mut res: Vec<ReferenceItem> = source_metadata(db, workspace(db), platform)
+        .properties
+        .iter()
         .filter(|property| binds(property))
         .flat_map(|property| ide_db::spring::matching_properties(db, module, &property.name))
         .map(|key| ReferenceItem {
