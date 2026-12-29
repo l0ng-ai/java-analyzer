@@ -360,6 +360,8 @@ pub(crate) struct ClassNamesChunk {
 #[salsa::tracked(returns(clone))]
 fn class_names_chunk(db: &dyn Db, ws: base_db::Workspace, chunk: u32) -> Arc<ClassNamesChunk> {
     let chunk = item_tree_chunk(db, ws, chunk);
+    // 放在后面：先降下来，上面那次调用的键也成了低耐久度，每次编辑都要多核对它
+    base_db::rely_on_edited_sources(db);
     Arc::new(ClassNamesChunk {
         files: chunk
             .files

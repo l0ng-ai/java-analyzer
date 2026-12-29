@@ -784,33 +784,25 @@ fn replacing_libraries_keeps_the_source_symbols() {
     assert_eq!(symbols(&fx.db).count("file_symbols"), 0);
 }
 
-/// 大工程（文件数超过 [`crate::MEDIUM_DURABILITY_FILES`]）里源码导入时是中等耐久度，文件第一次被
-/// 编辑时才降为低耐久度，由它派生的缓存那时要重算（见 [`AnalysisHost::apply_change`]）。
-/// 宿主用 [`Change::opened`] 报告刚打开的文件，耐久度在打开时就降下来：那次重算由打开后的
-/// 第一个请求承担，用户的第一次按键和之后的按键一样快。
-#[test]
-fn opening_a_file_takes_the_first_edit_cost() {
-    let mut text = String::from(MAIN);
+const MAIN_SOURCE: FileKind = FileKind::Workspace {
+    module: None,
+    root: SourceRootKind::Main,
+};
+
+/// fixture 的文件从 FileId(0) 起依次编号，后面补上空类，使文件数超过
+/// [`crate::MEDIUM_DURABILITY_FILES`]：源码以中等耐久度导入。
+fn large_workspace(fixture: &str) -> AnalysisHost {
+    let mut text = String::from(fixture);
     for i in 0..crate::MEDIUM_DURABILITY_FILES {
         text.push_str(&format!("//- /p/filler/F{i}.java\nclass F{i} {{}}\n"));
     }
-    let kind = FileKind::Workspace {
-        module: None,
-        root: SourceRootKind::Main,
-    };
-    let files: Vec<(FileId, Option<FileChange>)> = split_fixture(&text)
+    let files = split_fixture(&text)
         .into_iter()
         .chain(split_fixture(MINICORE))
         .enumerate()
         .map(|(i, (path, content))| {
-            (
-                FileId(i as u32),
-                Some(FileChange::at_path(
-                    &path,
-                    Arc::from(content.as_str()),
-                    kind,
-                )),
-            )
+            let change = FileChange::at_path(&path, Arc::from(content.as_str()), MAIN_SOURCE);
+            (FileId(i as u32), Some(change))
         })
         .collect();
     let mut host = AnalysisHost::new();
@@ -818,6 +810,17 @@ fn opening_a_file_takes_the_first_edit_cost() {
         files,
         ..Change::default()
     });
+    host
+}
+
+/// 大工程（文件数超过 [`crate::MEDIUM_DURABILITY_FILES`]）里源码导入时是中等耐久度，文件第一次被
+/// 编辑时才降为低耐久度，由它派生的缓存那时要重算（见 [`AnalysisHost::apply_change`]）。
+/// 宿主用 [`Change::opened`] 报告刚打开的文件，耐久度在打开时就降下来：那次重算由打开后的
+/// 第一个请求承担，用户的第一次按键和之后的按键一样快。重算只到这个文件所在的那一组为止：
+/// 类名没变，全局类索引不重建。
+#[test]
+fn opening_a_file_takes_the_first_edit_cost() {
+    let mut host = large_workspace(MAIN);
     let (main, other) = (FileId(0), FileId(1));
     let config = DiagnosticsConfig::default();
     for file in [main, other] {
@@ -826,17 +829,24 @@ fn opening_a_file_takes_the_first_edit_cost() {
             .unwrap();
     }
 
-    // 打开：文本不变。耐久度下降引起的重算在这里做掉（类索引重建）
+    // 打开：文本不变。耐久度下降引起的重算在这里做掉
     host.apply_change(Change {
         opened: vec![main],
         ..Change::default()
     });
-    let (_, executed, _) = host
+    let (_, executed, validated) = host
         .analysis(crate::WindowScope::All)
         .record_query_events(|a| a.diagnostics(main, &config));
-    assert!(
-        executed.count("source_class_index_tracked") > 0,
+    assert_eq!(executed.count("class_names_chunk"), 1, "{executed:?}");
+    assert_eq!(
+        executed.count("source_class_index_tracked"),
+        0,
         "{executed:?}"
+    );
+    assert_eq!(
+        validated.count("source_class_index_tracked"),
+        1,
+        "{validated:?}"
     );
     // 内容没变，别的文件的方法体不跟着重新推断
     let (_, executed, _) = host
@@ -844,7 +854,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
         .record_query_events(|a| a.diagnostics(other, &config));
     assert_eq!(executed.count("infer_tracked"), 0, "{executed:?}");
 
-    // 第一次按键：和在编辑过的文件上一样，只重新推断被编辑的那个体，类索引不重建
+    // 第一次按键：和在编辑过的文件上一样，只重新推断被编辑的那个体，类名和类索引都不重算
     let edited: Arc<str> = Arc::from(
         host.analysis(crate::WindowScope::All)
             .file_text(main)
@@ -856,7 +866,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
     host.apply_change(Change {
         files: vec![(
             main,
-            Some(FileChange::at_path("/p/Main.java", edited, kind)),
+            Some(FileChange::at_path("/p/Main.java", edited, MAIN_SOURCE)),
         )],
         ..Change::default()
     });
@@ -864,6 +874,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
         .analysis(crate::WindowScope::All)
         .record_query_events(|a| a.diagnostics(main, &config));
     assert_eq!(executed.count("infer_tracked"), 1, "{executed:?}");
+    assert_eq!(executed.count("class_names_chunk"), 0, "{executed:?}");
     assert_eq!(
         executed.count("source_class_index_tracked"),
         0,
@@ -880,6 +891,64 @@ fn opening_a_file_takes_the_first_edit_cost() {
         .record_query_events(|a| a.diagnostics(main, &config));
     assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
     assert_eq!(validated.0.values().sum::<usize>(), 0, "{validated:?}");
+}
+
+/// 大工程里类名真的变了，类索引就跟着变：改名、不保存就关闭（文本回到磁盘上的内容）、
+/// 换包、没打开过的文件在磁盘上被改、新增、删除。
+#[test]
+fn class_index_follows_the_sources_of_a_large_workspace() {
+    let mut host = large_workspace("//- /p/A.java\npackage p;\nclass A {}\n");
+    // F999 和 A 不在同一组，从没打开过
+    let (a, unopened, added) = (FileId(0), FileId(1000), FileId(1_000_000));
+    let classes = |host: &AnalysisHost| {
+        let platform = hir::Platform::of_workspace(&host.db);
+        ["F999", "OnDisk", "p/A", "p/Added", "p/Renamed", "q/A"]
+            .into_iter()
+            .filter(|name| hir::lookup_class(&host.db, platform, name).is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(classes(&host), ["F999", "p/A"]);
+    host.apply_change(Change {
+        opened: vec![a],
+        ..Change::default()
+    });
+    assert_eq!(classes(&host), ["F999", "p/A"]);
+
+    let steps: [(FileId, &str, &str, &[&str]); 5] = [
+        (
+            a,
+            "/p/A.java",
+            "package p; class Renamed {}",
+            &["F999", "p/Renamed"],
+        ),
+        (a, "/p/A.java", "package p;\nclass A {}\n", &["F999", "p/A"]),
+        (a, "/q/A.java", "package q; class A {}", &["F999", "q/A"]),
+        (
+            unopened,
+            "/p/filler/F999.java",
+            "class OnDisk {}",
+            &["OnDisk", "q/A"],
+        ),
+        (
+            added,
+            "/p/Added.java",
+            "package p; class Added {}",
+            &["OnDisk", "p/Added", "q/A"],
+        ),
+    ];
+    for (file, path, text, expected) in steps {
+        let change = FileChange::at_path(path, Arc::from(text), MAIN_SOURCE);
+        host.apply_change(Change {
+            files: vec![(file, Some(change))],
+            ..Change::default()
+        });
+        assert_eq!(classes(&host), expected);
+    }
+    host.apply_change(Change {
+        files: vec![(a, None)],
+        ..Change::default()
+    });
+    assert_eq!(classes(&host), ["OnDisk", "p/Added"]);
 }
 
 /// AOP 标记按文件缓存：两次编辑之间的重复请求不再重新匹配工作区。
