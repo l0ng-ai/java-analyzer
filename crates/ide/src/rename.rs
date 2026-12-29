@@ -295,6 +295,14 @@ fn is_synthetic_method(db: &dyn Db, method: MethodId) -> bool {
 pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId, AccessorKind)> {
     let data = class_data(db, method.class)?;
     let m = data.methods.get(method.idx as usize)?;
+    if !data.is_source {
+        if let Some((_, field, kind)) = hir::library_accessors(db, method.class)
+            .into_iter()
+            .find(|(accessor, _, _)| *accessor == method)
+        {
+            return Some((field, kind));
+        }
+    }
     if m.is_constructor || !m.flags.contains(Modifiers::SYNTHETIC) {
         return None;
     }
@@ -348,6 +356,14 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
         let Some(class_data) = class_data(db, class) else {
             continue;
         };
+        if !class_data.is_source {
+            res.extend(
+                hir::library_accessors(db, class)
+                    .into_iter()
+                    .filter(|(_, origin, _)| *origin == field)
+                    .map(|(method, _, kind)| (method, kind)),
+            );
+        }
         for (idx, m) in class_data.methods.iter().enumerate() {
             if m.is_constructor
                 || !m.flags.contains(Modifiers::SYNTHETIC)

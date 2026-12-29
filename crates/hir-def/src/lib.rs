@@ -43,7 +43,7 @@ pub use crate::{
         ItemTreeChunk, SourceClassIndex,
     },
     keys::{release_class_keys, ClassKey, ClassRef, SourceClass},
-    library_decls::library_file_owner,
+    library_decls::{library_accessors, library_file_owner},
     library_source::{
         library_class_source, library_method_source, method_param_names, LibraryClassSource,
         LibraryMethodSource,
