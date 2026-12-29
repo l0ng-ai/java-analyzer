@@ -175,6 +175,8 @@ pub(crate) mod score {
     /// 类型和期望类型完全一致（不靠拓宽、装箱或子类型），排在只是可赋值的候选前面（`long y = |` 里 `long` 先于 `int`）。
     /// 比各类来源之间的差距都小，不会改变来源的顺序；比使用频率的加成（最多 6）大
     pub(crate) const EXACT_TYPE: i32 = 8;
+    /// 同名且类型兼容的 getter 优先于仅类型完全一致的候选（含使用频率加成）。
+    pub(crate) const MATCHING_GETTER: i32 = 15;
     /// 以已输入的前缀开头的候选要排在只是模糊匹配上的候选前面（`ret` → `return` 先于 `Deprecated`）
     pub(crate) const EXACT_PREFIX: i32 = 25;
     pub(crate) const DEPRECATED: i32 = -25;
@@ -351,6 +353,24 @@ impl Completions {
         } else {
             0
         }
+    }
+
+    fn matches_setter(ctx: &CompletionContext<'_>, method: &hir::MethodData, ret: &Ty) -> bool {
+        let (Some(suffix), Some(expected)) = (ctx.setter_suffix.as_deref(), &ctx.expected_ty)
+        else {
+            return false;
+        };
+        if method.flags.is_static()
+            || !method.params.is_empty()
+            || ret.is_unknown()
+            || *ret == Ty::Void
+        {
+            return false;
+        }
+        let matches = method.name.strip_prefix("get") == Some(suffix)
+            || (method.name.strip_prefix("is") == Some(suffix)
+                && ret.unboxed(ctx.db) == Some(hir::PrimitiveType::Boolean));
+        matches && is_assignable(ctx.db, ctx.platform, ret, expected)
     }
 
     /// 类型位置有期望类型时（`throw new |`、`catch (|`、`List<T> x = new |`），它的子类排在前面。
@@ -534,11 +554,14 @@ impl Completions {
         let ret = method.ret_ty(db, ctx.platform);
         // `Object` 的方法不因为返回类型合适而提前：它们总是排在接收者自己的成员后面
         let from_object = &*method.id.class.binary_name(db) == "java/lang/Object";
-        let bonus = if from_object {
+        let mut bonus = if from_object {
             0
         } else {
             Self::type_bonus(ctx, &ret)
         };
+        if !from_object && Self::matches_setter(ctx, m, &ret) {
+            bonus += score::MATCHING_GETTER;
+        }
         // 改写已有调用的方法名：形参个数和已有实参个数对得上的排在前面
         let arity = match ctx.call_args {
             Some(args) if !name_only => {
