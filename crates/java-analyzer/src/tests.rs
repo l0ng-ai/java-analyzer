@@ -15,6 +15,7 @@ use lsp_types::{notification::Notification as _, request::Request as _, Url};
 use serde_json::{json, Value};
 
 mod scope_guard;
+mod usages_by_module;
 mod window_scope;
 
 const TIMEOUT: Duration = Duration::from_secs(60);

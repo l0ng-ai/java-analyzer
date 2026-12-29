@@ -106,9 +106,47 @@ struct Target {
     def: Definition,
     /// 只找 `def` 自己，不含和它在同一条覆写链上的方法
     exact: bool,
+    /// The modules worth searching, see [`users_of`]; `None` for all of them
+    users: Option<Vec<bool>>,
+}
+
+/// The modules whose code may call `def`, by index. A call through a supertype counts as well, so
+/// the modules that use an overridden method are included; `None` when that one is in a library.
+/// Only for methods: a qualified name in an annotation resolves to a class, a field or an
+/// annotation element whatever the module depends on.
+fn users_of(db: &dyn Db, def: &Definition) -> Option<Vec<bool>> {
+    let Definition::Method(method) = def else {
+        return None;
+    };
+    if hir::class_header(db, method.class)?.kind == ClassKind::Annotation {
+        return None;
+    }
+    let mut res = (*hir::modules_using(db, method.class)?).clone();
+    for overridden in overridden_methods(db, *method).methods {
+        let users = hir::modules_using(db, overridden.method.class)?;
+        for (known, user) in res.iter_mut().zip(users.iter()) {
+            *known |= user;
+        }
+    }
+    Some(res)
 }
 
 impl Target {
+    /// Whether every match of the name `name` in `file` is something else, going by its module.
+    fn is_out_of_reach(&self, db: &dyn Db, file: SourceFile, name: &str) -> bool {
+        let Some(users) = &self.users else {
+            return false;
+        };
+        let Some(FileKind::Workspace {
+            module: Some(module),
+            ..
+        }) = base_db::file_entry(db, file.file_id(db)).map(|entry| entry.kind)
+        else {
+            return false;
+        };
+        users.get(module.0 as usize) == Some(&false) && !hir::imports_static_member(db, file, name)
+    }
+
     fn matches(&self, db: &dyn Db, found: &Definition) -> bool {
         match self.exact {
             true => *found == self.def,
@@ -120,10 +158,14 @@ impl Target {
 /// 查找 `def` 时各个平台上要找什么：库里的符号在每个平台上的那一份。方法在别的平台上没有那一份时，
 /// 找它在那里覆写的方法：工作区里的方法覆写了库里的方法；JDK 9 才有的 `ByteBuffer.flip()`，
 /// 在 JDK 8 上调用的是 `Buffer.flip()`。静态方法只会隐藏同名的方法，那是另一个方法。
-fn targets(db: &dyn Db, def: &Definition) -> Vec<Target> {
+fn targets(db: &dyn Db, def: &Definition, by_module: bool) -> Vec<Target> {
     let mut res: Vec<Target> = on_all_platforms(db, def)
         .into_iter()
-        .map(|def| Target { def, exact: false })
+        .map(|def| Target {
+            users: by_module.then(|| users_of(db, &def)).flatten(),
+            def,
+            exact: false,
+        })
         .collect();
     let Definition::Method(method) = def else {
         return res;
@@ -160,7 +202,11 @@ fn targets(db: &dyn Db, def: &Definition) -> Vec<Target> {
                     continue;
                 };
                 if !res.iter().any(|target| target.def == def) {
-                    res.push(Target { def, exact: true });
+                    res.push(Target {
+                        def,
+                        exact: true,
+                        users: None,
+                    });
                 }
             }
         }
@@ -589,6 +635,7 @@ fn itself(def: &Definition) -> Target {
     Target {
         def: def.clone(),
         exact: false,
+        users: None,
     }
 }
 
@@ -728,6 +775,9 @@ fn search_file(
     if offsets.peek().is_none() && escaped_matches.is_empty() {
         return Vec::new();
     }
+    if std::str::from_utf8(name).is_ok_and(|name| target.is_out_of_reach(db, file, name)) {
+        return Vec::new();
+    }
     let mut res = Vec::new();
     let root = std::cell::LazyCell::new(|| base_db::parse(db, file).syntax_node());
     if is_constructor(db, def) {
@@ -840,7 +890,7 @@ fn search_file(
 /// 在窗口的范围 `scope` 里找代码里对 `def` 的引用（不含声明本身，不含文档注释里的提及）。
 /// 要按引用改写代码的重构用它。
 pub fn find_references(db: &dyn Db, scope: WindowScope, def: &Definition) -> Vec<Reference> {
-    search(db, scope, def, false, None)
+    search(db, scope, def, false, None, false)
 }
 
 /// 同 [`find_references`]，另外加上文档注释里的 `{@link}`、`@see`、`@param` 等。
@@ -850,16 +900,20 @@ pub fn find_references_with_docs(
     scope: WindowScope,
     def: &Definition,
 ) -> Vec<Reference> {
-    search(db, scope, def, true, None)
+    search(db, scope, def, true, None, false)
 }
 
-/// 同 [`find_references_with_docs`]，不分窗口，只看搜索范围里的 `files`。
-pub fn find_references_with_docs_in(
+/// The usages of `def` in every window, as [`find_references_with_docs`]. With `by_module` without
+/// parsing the files of modules that cannot use it, for a number that is shown: a call on a class that the module of the file
+/// does not depend on, reached through the signature of a jar, is missing, so anything that lists
+/// usages, or changes or removes code, has to pass `false`. `only` limits the search to these files.
+pub fn find_usages(
     db: &dyn Db,
     def: &Definition,
-    files: &[SourceFile],
+    only: Option<&[SourceFile]>,
+    by_module: bool,
 ) -> Vec<Reference> {
-    search(db, WindowScope::All, def, true, Some(files))
+    search(db, WindowScope::All, def, true, only, by_module)
 }
 
 fn search(
@@ -868,6 +922,7 @@ fn search(
     def: &Definition,
     docs: bool,
     only: Option<&[SourceFile]>,
+    by_module: bool,
 ) -> Vec<Reference> {
     let Some(name) = def.name(db) else {
         return Vec::new();
@@ -878,7 +933,7 @@ fn search(
     } else {
         SearchMode::Code
     };
-    let targets = targets(db, def);
+    let targets = targets(db, def, by_module);
     let mut scope = targeted_files(db, &targets);
     if window != WindowScope::All {
         scope.retain(|(file, _)| window.has_usages_in(db, file.file_id(db)));

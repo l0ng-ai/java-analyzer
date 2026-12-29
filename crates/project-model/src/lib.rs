@@ -1581,13 +1581,12 @@ fn link_modules_by_coordinates(
                     if *target != module_id {
                         let own = &module_versions[target.0 as usize];
                         let wanted = &library_versions[lib.0 as usize];
-                        if own.is_some() && wanted.is_some() {
-                            module.replaced_jars.push(base_db::ReplacedJar {
-                                jar: *dependency,
-                                other_version: own != wanted,
-                                window: window_of(module_id),
-                            });
-                        }
+                        let versions = own.as_ref().zip(wanted.as_ref());
+                        module.replaced_jars.push(base_db::ReplacedJar {
+                            jar: *dependency,
+                            other_version: versions.map(|(own, wanted)| own != wanted),
+                            window: window_of(module_id),
+                        });
                         dependency.target = if library_is_tests[lib.0 as usize] {
                             DependencyTarget::ModuleTests(*target)
                         } else {
@@ -2863,8 +2862,7 @@ active_profiles = \"dev\"",
             "lib".to_owned(),
         )];
         let windows = vec![vec![0], vec![0]];
-        // 两边的版本都知道时才记下换掉的 jar
-        for (version, replaced) in [
+        for (version, other_version) in [
             (None, None),
             (Some("${revision}"), None),
             (Some("1.0-SNAPSHOT"), Some(false)),
@@ -2876,16 +2874,12 @@ active_profiles = \"dev\"",
             let versions = versions.into_iter().collect();
             link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
             let jar = dep(DependencyTarget::Library(LibraryId(0)));
-            let expected = replaced.map(|other_version| base_db::ReplacedJar {
+            let expected = base_db::ReplacedJar {
                 jar,
                 other_version,
                 window: None,
-            });
-            assert_eq!(
-                graph.modules[1].replaced_jars,
-                Vec::from_iter(expected),
-                "{version:?}"
-            );
+            };
+            assert_eq!(graph.modules[1].replaced_jars, [expected], "{version:?}");
         }
         link_modules_by_coordinates(
             &mut graph,
@@ -2904,6 +2898,7 @@ active_profiles = \"dev\"",
         );
 
         // A matching checkout must win over an earlier different/unknown version.
+        graph.modules[1].replaced_jars.clear();
         graph.modules[1].dependencies[0].target = DependencyTarget::Library(LibraryId(0));
         graph.modules.push(module("/lib-exact", Vec::new()));
         graph.modules.push(module("/lib-unknown", Vec::new()));
@@ -2942,7 +2937,7 @@ active_profiles = \"dev\"",
                 assert!(!graph.modules[1]
                     .replaced_jars
                     .iter()
-                    .any(|jar| jar.other_version));
+                    .any(|jar| jar.other_version == Some(true)));
             }
         }
         // An exact checkout outside this window cannot affect legacy fallback.
@@ -2957,7 +2952,7 @@ active_profiles = \"dev\"",
             outside.modules[1].replaced_jars,
             [base_db::ReplacedJar {
                 jar: dep(DependencyTarget::Library(LibraryId(0))),
-                other_version: true,
+                other_version: Some(true),
                 window: Some([base_db::ModuleId(0), base_db::ModuleId(1)].into()),
             }]
         );
@@ -2990,7 +2985,7 @@ active_profiles = \"dev\"",
         assert!(!graph.modules[1]
             .replaced_jars
             .iter()
-            .any(|jar| jar.other_version));
+            .any(|jar| jar.other_version == Some(true)));
     }
 
     fn module_deps(graph: &ProjectGraph, name: &str) -> Vec<String> {

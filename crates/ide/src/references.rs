@@ -170,18 +170,28 @@ pub(crate) fn find_all_refs(
         &UsageCache::default(),
         position,
         include_declaration,
+        false,
     )
 }
 
+/// `by_module`: see [`ide_db::search::find_usages`]. Only for a number that is shown.
 pub(crate) fn find_all_refs_cached(
     db: &dyn Db,
     window: WindowScope,
     cache: &UsageCache,
     position: FilePosition,
     include_declaration: bool,
+    by_module: bool,
 ) -> Option<Vec<ReferenceItem>> {
     let def = target_at(db, window, position)?;
-    Some(references_of(db, window, cache, &def, include_declaration))
+    Some(references_of(
+        db,
+        window,
+        cache,
+        &def,
+        include_declaration,
+        by_module,
+    ))
 }
 
 /// 语义查找用法（#181）：与 [`find_all_refs`] 相同，但带上访问方式和用法种类，
@@ -193,9 +203,10 @@ pub(crate) fn find_usages(
     position: FilePosition,
     scope: UsagesScope,
     include_declaration: bool,
+    by_module: bool,
 ) -> Option<FindUsages> {
     let def = target_at(db, window, position)?;
-    let mut usages = references_of(db, window, cache, &def, include_declaration);
+    let mut usages = references_of(db, window, cache, &def, include_declaration, by_module);
     if scope == UsagesScope::Sources {
         let files = workspace(db).files(db);
         usages.retain(|item| {
@@ -295,12 +306,13 @@ fn references_of(
     cache: &UsageCache,
     def: &Definition,
     include_declaration: bool,
+    by_module: bool,
 ) -> Vec<ReferenceItem> {
     let mut res: Vec<ReferenceItem> = Vec::new();
     for (target, usage) in accessor_group(db, def) {
         res.extend(
             cache
-                .references_with_docs(db, &target)
+                .references_with_docs(db, &target, by_module)
                 .into_iter()
                 .map(|reference| {
                     let access = reference_access(reference.kind, usage);

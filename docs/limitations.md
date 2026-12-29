@@ -252,6 +252,17 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   nested classes, calls with explicit type arguments (`p.C.<T>m()`), code in a module with a
   `module-info.java`, and a dependency on a Gradle project still report it as unresolved. Members
   that only one of the two versions has are checked against the sources.
+- **Usage counts** (code lenses without a command, and `java-analyzer/findUsages` with
+  `skipUnrelatedModules`) leave out the modules that cannot use the method, also for the accessors
+  counted with a field. Only these two are affected; Find References, call hierarchy and every
+  refactoring search all modules. Calls are missing from the number when the module of the call does
+  not see the class that declares the method and only gets to it through a method in a jar: javac
+  rejects such code, unless the import missed a dependency that the build has. They are also missing
+  when the only copy of the class is in a jar named by the manifest `Class-Path` of another jar, in
+  a jar with only sources, or below a linked directory inside a source directory listed in
+  `java-analyzer.toml`; when a documentation comment reaches the method through a class in a file
+  outside every module; and when a class directory gains a copy of the class, until the project is
+  imported again or a declaration of the class changes.
 - **Libraries**: sources are analyzed against the project's class path (JDK-internal classes left
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the

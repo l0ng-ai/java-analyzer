@@ -97,7 +97,7 @@ pub(crate) fn code_lens_count(
 ) -> usize {
     match kind {
         CodeLensKind::References => {
-            references::find_all_refs_cached(db, scope, cache, position, false)
+            references::find_all_refs_cached(db, scope, cache, position, false, true)
                 .map_or(0, |refs| refs.len())
         }
         CodeLensKind::Implementations => {

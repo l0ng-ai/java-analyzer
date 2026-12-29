@@ -31,7 +31,8 @@ pub(crate) struct UsageCache(Mutex<State>);
 struct State {
     /// 查过引用之后改过文本的文件，按先后排列
     edits: Vec<Arc<Edit>>,
-    entries: FxHashMap<Definition, Entry>,
+    /// Apart for the searches that leave out modules: their results can be shorter
+    entries: FxHashMap<(Definition, bool), Entry>,
     /// 最近一次保存结果时 `edits` 的长度
     seen: usize,
     /// 编辑过的文件最近一次算出的 [`outline_hash`] 和当时的文本
@@ -86,14 +87,22 @@ impl UsageCache {
         }));
     }
 
-    /// 同 [`search::find_references_with_docs`]。
-    pub(crate) fn references_with_docs(&self, db: &dyn Db, def: &Definition) -> Vec<Reference> {
+    /// 同 [`search::find_usages`]。
+    pub(crate) fn references_with_docs(
+        &self,
+        db: &dyn Db,
+        def: &Definition,
+        by_module: bool,
+    ) -> Vec<Reference> {
         if !search::searches_workspace(db, def) {
             return search::find_references_with_docs(db, WindowScope::All, def);
         }
+        // Modules are only left out for methods
+        let by_module = by_module && matches!(def, Definition::Method(_));
+        let key = (def.clone(), by_module);
         let (cached, edits, now) = {
             let state = self.0.lock().unwrap();
-            let entry = state.entries.get(def);
+            let entry = state.entries.get(&key);
             let edits = entry.map_or_else(Vec::new, |entry| state.edits[entry.seen..].to_vec());
             let cached = entry.map(|entry| entry.references.clone());
             (cached, edits, state.edits.len())
@@ -111,12 +120,12 @@ impl UsageCache {
                     .copied()
                     .filter(|reference| !ids.contains(&reference.file_id))
                     .collect();
-                references.extend(search::find_references_with_docs_in(db, def, &files));
+                references.extend(search::find_usages(db, def, Some(&files), by_module));
                 references
             }
-            None => search::find_references_with_docs(db, WindowScope::All, def),
+            None => search::find_usages(db, def, None, by_module),
         };
-        self.store(def, &references, now);
+        self.store(key, &references, now);
         references
     }
 
@@ -141,11 +150,11 @@ impl UsageCache {
         before != after
     }
 
-    fn store(&self, def: &Definition, references: &[Reference], seen: usize) {
+    fn store(&self, key: (Definition, bool), references: &[Reference], seen: usize) {
         let mut state = self.0.lock().unwrap();
         let cost = references.len() + ENTRY_COST;
         // Replacement must be charged only for its new size, not both sizes.
-        if let Some(old) = state.entries.remove(def) {
+        if let Some(old) = state.entries.remove(&key) {
             state.cost -= old.references.len() + ENTRY_COST;
         }
         // An individual result larger than the cache cannot be retained.
@@ -163,7 +172,7 @@ impl UsageCache {
             references: references.into(),
             seen,
         };
-        state.entries.insert(def.clone(), entry);
+        state.entries.insert(key, entry);
     }
 }
 
@@ -380,20 +389,20 @@ class Far {
                     kind: ReferenceKind::Read,
                 };
                 let refs = vec![reference; MAX_COST / 2 - ENTRY_COST - 1];
-                cache.store(&base, &refs, 0);
-                cache.store(&child, &refs, 0);
+                cache.store((base.clone(), false), &refs, 0);
+                cache.store((child.clone(), false), &refs, 0);
                 let expected_cost = 2 * (refs.len() + ENTRY_COST);
-                assert_eq!(cache.references_with_docs(db, &base), refs);
+                assert_eq!(cache.references_with_docs(db, &base, false), refs);
                 {
                     let state = cache.0.lock().unwrap();
                     assert_eq!(state.entries.len(), 2, "warm hit must not evict child");
                     assert_eq!(state.cost, expected_cost);
                 }
-                cache.store(&base, &refs[..refs.len() - 1], 0);
+                cache.store((base.clone(), false), &refs[..refs.len() - 1], 0);
                 let state = cache.0.lock().unwrap();
                 assert_eq!(state.entries.len(), 2, "replacement still fits");
                 assert_eq!(state.cost, expected_cost - 1);
-                assert!(state.entries.contains_key(&child));
+                assert!(state.entries.contains_key(&(child.clone(), false)));
             })
             .unwrap();
     }
@@ -419,22 +428,26 @@ class Far {
                     range: syntax::TextRange::empty(0.into()),
                     kind: ReferenceKind::Read,
                 };
-                cache.store(&base, &[reference], 0);
-                cache.store(&child, &[reference], 0);
+                cache.store((base.clone(), false), &[reference], 0);
+                cache.store((child.clone(), false), &[reference], 0);
                 let oversized = vec![reference; MAX_COST - ENTRY_COST + 1];
-                cache.store(&base, &oversized, 0);
+                cache.store((base.clone(), false), &oversized, 0);
                 {
                     let state = cache.0.lock().unwrap();
                     assert_eq!(state.entries.len(), 1);
-                    assert!(state.entries.contains_key(&child));
+                    assert!(state.entries.contains_key(&(child.clone(), false)));
                     assert_eq!(state.cost, 1 + ENTRY_COST);
                 }
                 // A result that fits by itself but not alongside other entries
                 // still triggers the original full-cache eviction policy.
-                cache.store(&base, &oversized[..MAX_COST - ENTRY_COST], 0);
+                cache.store(
+                    (base.clone(), false),
+                    &oversized[..MAX_COST - ENTRY_COST],
+                    0,
+                );
                 let state = cache.0.lock().unwrap();
                 assert_eq!(state.entries.len(), 1);
-                assert!(state.entries.contains_key(&base));
+                assert!(state.entries.contains_key(&(base.clone(), false)));
                 assert_eq!(state.cost, MAX_COST);
             })
             .unwrap();
@@ -464,6 +477,35 @@ class Far {
         assert_eq!(found, 6);
         assert_eq!(executed.count("parse"), 1, "{executed:?}");
         assert_eq!(validated.count("parse"), 0, "{validated:?}");
+    }
+
+    /// Only one file can use it, so the modules do not matter.
+    #[test]
+    fn private_method_does_not_look_at_the_modules() {
+        let mut project = Project::new();
+        project.edit(
+            "/p/Base.java",
+            "public void run(String s) {}",
+            "private void own() { own(); } public void run(String s) {}",
+        );
+        let position = FilePosition {
+            file_id: FileId(project.id("/p/Base.java") as u32),
+            offset: (project.files[project.id("/p/Base.java")]
+                .1
+                .find("own()")
+                .unwrap() as u32)
+                .into(),
+        };
+        let (found, executed, _) =
+            project
+                .host
+                .analysis(WindowScope::All)
+                .record_query_events(|a| {
+                    a.code_lens_count(position, CodeLensKind::References)
+                        .unwrap()
+                });
+        assert_eq!(found, 1);
+        assert_eq!(executed.count("modules_using_tracked"), 0, "{executed:?}");
     }
 
     #[test]
@@ -712,5 +754,91 @@ public class Q { public void hit() {} }
         project.check("same kind");
         project.edit("/p/Base.java", "return x + 1;", "return run(x);");
         project.check("edited");
+    }
+
+    #[test]
+    fn modules_that_can_use_a_class() {
+        use base_db::{
+            salsa::Setter, workspace, Compilation, Dependency, DependencyTarget, FileEntry,
+            FileKind, ModuleData, ModuleId, ProjectGraph, Scope, SourceRootKind,
+        };
+        use std::sync::Arc;
+
+        let mut fx = test_fixture::fixture(
+            "//- /core/lib/Core.java\npackage lib;\npublic class Core { int a() { return 1; } }\n",
+        );
+        let ws = workspace(&fx.db);
+        let mut files = (**ws.files(&fx.db)).clone();
+        let core = fx.file_by_path("/core/lib/Core.java");
+        let (id, source) = (core.file_id, core.source);
+        let kind = FileKind::Workspace {
+            module: Some(ModuleId(0)),
+            root: SourceRootKind::Main,
+        };
+        files.insert(id, FileEntry { source, kind });
+        let module = |target: Option<DependencyTarget>, scope| ModuleData {
+            name: String::new(),
+            root: Default::default(),
+            source_roots: Vec::new(),
+            compilations: Default::default(),
+            language_level: None,
+            api_release: None,
+            test_language_level: None,
+            preview: false,
+            dependencies: Vec::from_iter(target.map(|target| Dependency { target, scope })),
+            output_dirs: Vec::new(),
+            encoding: None,
+            replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
+            transitive_dependencies: false,
+        };
+        let on = |id| Some(DependencyTarget::Module(ModuleId(id)));
+        let tests_of = |id| Some(DependencyTarget::ModuleTests(ModuleId(id)));
+        // Of the class directories, only one with another copy of the class counts
+        let dir = std::env::temp_dir().join(format!("ja-modules-using-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("lib/Core.class"), "").unwrap();
+        let with_class_dir = |path: &std::path::Path| {
+            let mut module = module(None, Scope::Compile);
+            module.compilations[0] = Compilation {
+                class_dirs: vec![path.to_owned()],
+                ..Default::default()
+            };
+            module
+        };
+        let project = ProjectGraph {
+            modules: vec![
+                module(on(2), Scope::Compile), // core itself, in a cycle with 2
+                module(tests_of(0), Scope::Test),
+                module(on(1), Scope::Runtime),
+                with_class_dir(&dir.join("resources")),
+                with_class_dir(&dir),
+                module(on(4), Scope::Provided),
+                module(on(3), Scope::Compile),
+            ],
+            ..ProjectGraph::default()
+        };
+        ws.set_files(&mut fx.db).to(Arc::new(files));
+        ws.set_project(&mut fx.db).to(Arc::new(project));
+        let db = &fx.db;
+        let class = hir::class_in_file(db, source, "lib/Core");
+        assert_eq!(
+            *hir::modules_using(db, class).unwrap(),
+            [true, true, true, false, true, true, false]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // They do not depend on method bodies
+        let edited = "package lib;\npublic class Core { int a() { return 2; } }\n";
+        source.set_text(&mut fx.db).to(edited.into());
+        let db = &fx.db;
+        let (users, executed) =
+            ide_db::record_executions(db, || hir::modules_using(db, class).unwrap());
+        assert_eq!(users.len(), 7);
+        assert!(executed.count("item_tree_and_map") > 0, "{executed:?}");
+        assert_eq!(executed.count("modules_using_tracked"), 0, "{executed:?}");
+        // A class of the JDK is for everyone
+        let object = hir::lookup_class(db, hir::Platform::of_workspace(db), "java/lang/Object");
+        assert_eq!(hir::modules_using(db, object.unwrap()), None);
     }
 }

@@ -15,13 +15,18 @@
 //! JDK 模块里的包也不会从类路径上读），依赖 jar 里带的同名类（`xml-apis` 里旧版的
 //! `org.w3c.dom`）遮不住 JDK 的。jar 里放错路径的类 javac 读不到，只有看不到别的时才用。
 
-use std::{path::Path, sync::Arc};
+use std::{
+    hash::BuildHasher,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use base_db::{
     workspace, Db, DependencyTarget, FileKind, ModuleId, Scope, SourceFile, SourceRootKind,
     Workspace,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use classfile::ClassContainer;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::{
     class_header, class_in_origin, file_scope, has_copies, lookup_any_class, package_classes,
@@ -76,8 +81,8 @@ struct Sight {
     module_ranks: FxHashMap<(u32, bool), u32>,
     /// 依赖库的类路径容器 → 它在依赖列表里的位置
     container_ranks: FxHashMap<u32, u32>,
-    /// [`base_db::ModuleData::replaced_jars`] 的（类路径容器，是不是另一个版本），按依赖列表的顺序
-    replaced: Vec<(u32, bool)>,
+    /// [`base_db::ModuleData::replaced_jars`] 的（类路径容器，是不是另一个版本，版本不明时为 `None`），按依赖列表的顺序
+    replaced: Vec<(u32, Option<bool>)>,
 }
 
 /// 同名类各副本的先后：本模块的测试代码、本模块的主代码、JDK、依赖（按列表顺序）、散落文件、
@@ -575,7 +580,7 @@ pub fn class_in_replaced_jar(db: &dyn Db, from: SourceFile, segments: &[Name]) -
     let copies: Vec<(u32, bool)> = replaced
         .iter()
         .filter(|(container, _)| containers.contains(container))
-        .copied()
+        .filter_map(|(container, other_version)| Some((*container, (*other_version)?)))
         .collect();
     let accessible = |container| {
         class_in_origin(db, &name, ClassOrigin::Binary { container })
@@ -674,4 +679,168 @@ pub fn is_preferred_from(db: &dyn Db, from: SourceFile, class: ClassId) -> bool 
         return is_visible_from(db, Some(from), class);
     }
     lookup_class_from(db, Some(from), &name) == Some(class)
+}
+
+/// What [`modules_using`] looks up for every class, by the index of the module.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ModuleLinks {
+    /// The modules that depend on each module, in any scope
+    dependents: Vec<Vec<usize>>,
+    /// The directories with the sources of the modules, without links
+    source_dirs: Vec<(PathBuf, usize)>,
+    /// The class directories, which are not indexed
+    class_dirs: FxHashMap<PathBuf, Vec<usize>>,
+    /// The hashes of the class names in each of the [`base_db::ModuleData::repackaged_jars`]. The
+    /// index leaves out those with a source in the workspace
+    repackaged: Vec<(FxHashSet<u64>, Vec<usize>)>,
+}
+
+#[salsa::tracked(returns(ref))]
+fn module_links(db: &dyn Db, ws: Workspace) -> ModuleLinks {
+    // They are set again when a build rewrites a repackaged jar
+    ws.class_paths(db);
+    let modules = &ws.project(db).modules;
+    let mut links = ModuleLinks {
+        dependents: vec![Vec::new(); modules.len()],
+        ..Default::default()
+    };
+    let mut repackaged: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    for (idx, module) in modules.iter().enumerate() {
+        for dep in &module.dependencies {
+            if let DependencyTarget::Module(id) | DependencyTarget::ModuleTests(id) = dep.target {
+                if let Some(dependents) = links.dependents.get_mut(id.0 as usize) {
+                    dependents.push(idx);
+                }
+            }
+        }
+        let compiled = module.compilations.iter().flat_map(|c| &c.sources);
+        let roots = module.source_roots.iter().map(|root| &root.path);
+        let dirs = roots.chain(compiled.map(|dir| &dir.path));
+        links
+            .source_dirs
+            .extend(dirs.map(|dir| (real_path(dir), idx)));
+        for dir in module.compilations.iter().flat_map(|c| &c.class_dirs) {
+            links.class_dirs.entry(dir.clone()).or_default().push(idx);
+        }
+        for (jar, _) in &module.repackaged_jars {
+            repackaged.entry(jar).or_default().push(idx);
+        }
+    }
+    links.source_dirs.sort();
+    links.source_dirs.dedup();
+    links.repackaged = repackaged
+        .into_iter()
+        .map(|(jar, users)| {
+            let listed = classfile::JarContainer::new(jar.to_owned()).class_names();
+            let (unlisted, _) = classfile::unlisted_classes(jar);
+            let names = listed.iter().chain(&unlisted);
+            (names.map(|name| name_hash(name)).collect(), users)
+        })
+        .collect();
+    links
+}
+
+fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+fn name_hash(name: &str) -> u64 {
+    FxBuildHasher.hash_one(name)
+}
+
+/// Which workspace modules (by index) may contain code that uses a member of `class`: the ones that
+/// depend on its module, directly or not and in any scope, and the ones that see another copy of it.
+/// `None` when any file may use it: it is not a source class of a module, or a jar has it for some
+/// Java versions only.
+pub fn modules_using(db: &dyn Db, class: ClassId) -> Option<Arc<Vec<bool>>> {
+    let Some(ClassOrigin::Source { file, .. }) = crate::class_origin(db, class) else {
+        return None;
+    };
+    let name = class.binary_name(db).to_string();
+    modules_using_tracked(db, workspace(db), file, name)
+}
+
+#[salsa::tracked(returns(clone))]
+fn modules_using_tracked(
+    db: &dyn Db,
+    ws: Workspace,
+    file: SourceFile,
+    name: String,
+) -> Option<Arc<Vec<bool>>> {
+    file_place(db, file)?;
+    let class_paths = ws.class_paths(db);
+    let platforms = || 0..class_paths.platform_count() as u32;
+    let is_versioned = |platform| class_paths.view(platform).has_versioned_class(&name);
+    if platforms().any(is_versioned) {
+        return None;
+    }
+    let links = module_links(db, ws);
+    // A signature in a jar that names a copy of the class resolves to this one, so every module
+    // that compiles some copy, or against one, counts
+    let mut pending: Vec<usize> = Vec::new();
+    let copies: Vec<u32> = platforms()
+        .flat_map(|platform| class_paths.containers_of(platform, &name))
+        .collect();
+    if !copies.is_empty() {
+        // Test code sees the dependencies of every scope
+        for (idx, [_, tests]) in visibility_index(db, ws).modules.iter().enumerate() {
+            let replaced = |c| tests.replaced.iter().any(|(jar, _)| *jar == c);
+            let sees = |c: &u32| tests.containers.contains(*c as usize) || replaced(*c);
+            if tests.all || copies.iter().any(sees) {
+                pending.push(idx);
+            }
+        }
+    }
+    let hash = name_hash(&name);
+    let jars = links.repackaged.iter();
+    pending.extend(
+        jars.filter(|(names, _)| names.contains(&hash))
+            .flat_map(|(_, users)| users),
+    );
+    let entry = format!("{name}.class");
+    let class_dirs = links.class_dirs.iter();
+    pending.extend(
+        class_dirs
+            .filter(|(dir, _)| dir.join(&entry).is_file())
+            .flat_map(|(_, users)| users),
+    );
+    let modules = &ws.project(db).modules;
+    for platform in Platform::all(db) {
+        for (source, _) in source_class_index(db, platform).declarations(&name) {
+            pending.extend(file_place(db, source).map(|(owner, _)| owner.0 as usize));
+            let (dir, file_name) = (source.dir(db), format!("{}.java", source.name(db)));
+            let real_dir = real_path(Path::new(dir));
+            for (root, idx) in &links.source_dirs {
+                if real_dir.starts_with(root) {
+                    pending.push(*idx);
+                }
+            }
+            for (idx, module) in modules.iter().enumerate() {
+                let mut sources = module.compilations.iter().flat_map(|c| &c.sources);
+                if sources.any(|source| source.compiled_as(dir, &file_name).is_some()) {
+                    pending.push(idx);
+                }
+            }
+        }
+    }
+    let mut res = vec![false; links.dependents.len()];
+    while let Some(idx) = pending.pop() {
+        if !std::mem::replace(res.get_mut(idx)?, true) {
+            pending.extend(&links.dependents[idx]);
+        }
+    }
+    Some(Arc::new(res))
+}
+
+/// Whether `file` has an `import static a.B.name;`, which names the member even when the module
+/// of `file` does not depend on the one of `a.B`.
+pub fn imports_static_member(db: &dyn Db, file: SourceFile, name: &str) -> bool {
+    crate::item_tree(db, file).imports.iter().any(|import| {
+        import.is_static
+            && !import.is_on_demand
+            && import
+                .segments
+                .last()
+                .is_some_and(|last| last.as_str() == name)
+    })
 }

@@ -2071,6 +2071,13 @@ impl GlobalState {
             return;
         }
         use lsp_types::request as req;
+        // An editor asks for the counts of a whole page at once, as for references
+        let counts = request.params["skipUnrelatedModules"] == true;
+        let usages_tier = if counts {
+            Tier::Background
+        } else {
+            Tier::Normal
+        };
         let mut dispatcher = Dispatcher {
             state: self,
             request: Some(request),
@@ -2148,7 +2155,7 @@ impl GlobalState {
             .on::<lsp_ext::PushDown>(Tier::Normal, handlers::push_down)
             .on::<lsp_ext::MoveInfo>(Tier::Normal, handlers::move_info)
             .on::<lsp_ext::Move>(Tier::Normal, handlers::move_edit)
-            .on::<lsp_ext::FindUsages>(Tier::Normal, handlers::find_usages)
+            .on::<lsp_ext::FindUsages>(usages_tier, handlers::find_usages)
             .finish();
     }
 

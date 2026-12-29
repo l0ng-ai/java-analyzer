@@ -73,7 +73,7 @@ pub use crate::{
         FileScope, MethodRef,
     },
     visibility::{
-        borrows_sources, class_in_replaced_jar, is_preferred_from, is_visible_from,
-        lookup_class_from, package_visible_from,
+        borrows_sources, class_in_replaced_jar, imports_static_member, is_preferred_from,
+        is_visible_from, lookup_class_from, modules_using, package_visible_from,
     },
 };

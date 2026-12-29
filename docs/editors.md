@@ -1170,7 +1170,8 @@ flag:
   "textDocument": { "uri": "file:///w/src/app/Dog.java" },
   "position": { "line": 4, "character": 16 },
   "scope": "sources",              // "sources" | "all"; default "sources"
-  "includeDeclaration": false
+  "includeDeclaration": false,
+  "skipUnrelatedModules": false    // default false; see below
 }
 ```
 
@@ -1198,6 +1199,14 @@ field query groups the field with its Lombok accessors and builder methods, and 
 record component with its accessor, so `kind` tells them apart. `scope: "sources"`
 searches workspace sources only; `"all"` also searches the dependencies. A position
 without a resolvable symbol returns `null`.
+
+`skipUnrelatedModules: true` is for a usage count shown next to a declaration. For a method, or
+the accessors counted with a field, the search leaves out the modules that neither depend on
+its class nor see another copy of it, which takes much less time in a large workspace. The
+number can be too low (see [Known limitations](limitations.md)), so do not decide with it
+whether code can be deleted or changed, and do not reuse the result for a list of usages.
+`textDocument/references` always searches everything. Servers that do not know the field ignore
+it.
 
 A server that declares `java-analyzer/findUsagesInLibraries` in
 `capabilities.experimental` searches every dependency on the class path for a symbol that
