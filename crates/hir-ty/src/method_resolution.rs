@@ -563,7 +563,27 @@ pub fn resolve_call(
     explicit_type_args: &[Ty],
     extra_owners: &[GenericOwner],
 ) -> Option<Call> {
-    let mut scored: Vec<Scored> = Vec::new();
+    // 大多只有一个适用候选。等到需要比较具体性时才分配列表、代换形参。
+    let mut single = None;
+    let mut scored = Vec::new();
+    let mut score = |call: Call, phase: Phase, len: usize| {
+        let build = |call: Call, phase, len| {
+            let params = (0..len).map(|i| call.param_ty(i)).collect();
+            Scored {
+                call,
+                phase,
+                params,
+            }
+        };
+        if scored.is_empty() {
+            let Some((first, first_phase, first_len)) = single.take() else {
+                single = Some((call, phase, len));
+                return;
+            };
+            scored.push(build(first, first_phase, first_len));
+        }
+        scored.push(build(call, phase, len));
+    };
     // built only when nothing is applicable
     let mut fallback: Option<(usize, bool)> = None;
     let mut fallback_arity_matches = false;
@@ -647,13 +667,8 @@ pub fn resolve_call(
             let loose =
                 strict || (bounds_ok && args_applicable(db, platform, &call, args, true, explicit));
             if loose {
-                let params = (0..args.len()).map(|i| call.param_ty(i)).collect();
                 let phase = if strict { Phase::Strict } else { Phase::Loose };
-                scored.push(Scored {
-                    call,
-                    phase,
-                    params,
-                });
+                score(call, phase, args.len());
                 continue;
             }
         }
@@ -662,14 +677,22 @@ pub fn resolve_call(
             if bounds_satisfied(db, platform, &call)
                 && args_applicable(db, platform, &call, args, true, explicit)
             {
-                let params = (0..args.len().max(n)).map(|i| call.param_ty(i)).collect();
-                scored.push(Scored {
-                    call,
-                    phase: Phase::Varargs,
-                    params,
-                });
+                score(call, Phase::Varargs, args.len().max(n));
             }
         }
+    }
+
+    let finish = |mut call: Call, any_fits: bool| {
+        // 只有一个声明时由后面按目标类型检查 lambda 的地方报错，说得更清楚。
+        if !any_fits && candidates.len() > 1 {
+            call.applicable = false;
+            call.tentative = true;
+        }
+        Some(call)
+    };
+    if let Some((call, _, _)) = single {
+        let fits = candidates.len() == 1 || functional_args_fit(db, platform, &call, args);
+        return finish(call, fits);
     }
 
     // 函数类型对不上写了类型的 lambda 或者方法引用的候选不适用。全都对不上时照旧挑一个，
@@ -689,7 +712,7 @@ pub fn resolve_call(
                     || more_specific(db, platform, candidate, other, args)
             })
         });
-        let mut call = match most_specific {
+        let call = match most_specific {
             Some(best) => best.call.clone(),
             None => {
                 let mut call = in_phase[0].call.clone();
@@ -732,12 +755,7 @@ pub fn resolve_call(
                 call
             }
         };
-        // 只有一个候选时由后面按目标类型检查 lambda 的地方报错，说得更清楚
-        if !any_fits && candidates.len() > 1 {
-            call.applicable = false;
-            call.tentative = true;
-        }
-        return Some(call);
+        return finish(call, any_fits);
     }
 
     // 没有适用的候选：返回参数个数最接近的一个，让跳转、悬停等功能仍然可用

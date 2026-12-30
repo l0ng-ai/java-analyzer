@@ -7588,6 +7588,28 @@ fn constructor_target(text: &str) -> String {
     full.split(')').next().unwrap().to_owned() + ")"
 }
 
+#[test]
+fn scoring_single_and_multiple_applicable_candidates() {
+    for (args, expected) in [
+        ("1", "static void choose(int n)"),
+        ("", "static void choose(String... words)"),
+        ("\"a\", \"b\"", "static void choose(String... words)"),
+        ("\"a\"", "static void choose(Object x)"),
+    ] {
+        let text = format!(
+            r#"
+class Main {{
+    static void choose(String... words) {{}}
+    static void choose(Object x) {{}}
+    static void choose(int n) {{}}
+    void use() {{ cho$0ose({args}); }}
+}}
+"#
+        );
+        assert_eq!(constructor_target(&text), expected);
+    }
+}
+
 /// lambda 体的形状、方法引用的形参个数排除不潜在适用的重载（JLS 15.12.2.1），和声明顺序无关。
 #[test]
 fn functional_arg_shape_picks_the_overload() {
