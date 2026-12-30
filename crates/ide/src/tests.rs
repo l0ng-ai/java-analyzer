@@ -2301,6 +2301,29 @@ fn rename_local_variable() {
 }
 
 #[test]
+fn record_static_accessor_collision() {
+    let fx = fixture("record Point(int $0x) { public static int y() { return 99; } }\n");
+    let err =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "y").unwrap_err();
+    assert!(err.contains("y()"), "{err}");
+    for (src, expected) in [
+        (
+            "record P(int $0x) { static int y(int n) { return n; } }\n",
+            "record P(int y) { static int y(int n) { return n; } }\n",
+        ),
+        (
+            "record P() { static int $0x; static int y() { return 1; } }\n",
+            "record P() { static int y; static int y() { return 1; } }\n",
+        ),
+    ] {
+        let fx = fixture(src);
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "y").unwrap();
+        assert_eq!(apply_change(&fx, &change)[0].1, expected);
+    }
+}
+
+#[test]
 fn rename_field_qualifies_captured_references_in_other_files() {
     let fx = fixture(
         r#"

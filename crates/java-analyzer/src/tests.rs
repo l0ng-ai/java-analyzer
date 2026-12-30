@@ -2955,6 +2955,30 @@ fn edited_signature_offers_to_update_usages() {
 }
 
 #[test]
+fn record_static_rename_is_rejected() {
+    let text = "record Point(int x) { public static int y() { return 99; } }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Point.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Point.java");
+    client.open(&url, text);
+    let id = client.send_request(
+        "textDocument/rename",
+        json!({
+            "textDocument":{"uri":url}, "position":position_of(text, "int x", 0, 4), "newName":"y"
+        }),
+    );
+    let response = client.wait_response(&id);
+    assert!(response.result.is_none());
+    let error = response.error.unwrap();
+    assert_eq!(error.code, lsp_server::ErrorCode::RequestFailed as i32);
+    assert!(error.message.contains("y"), "{error:?}");
+    client.shutdown();
+}
+
+#[test]
 fn reference_code_lens_can_be_turned_off() {
     let project = manual_project();
     let options = json!({ "codeLens": { "references": false } });

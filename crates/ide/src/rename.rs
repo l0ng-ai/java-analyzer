@@ -731,6 +731,13 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                         if m.is_constructor || !m.params.is_empty() {
                             continue;
                         }
+                        // 静态方法不能充当记录组件的实例访问器，返回类型相同也不行。
+                        if m.flags.is_static() {
+                            return Err(base_db::tr!(
+                                "记录的静态方法 {new_name}() 与组件访问器冲突",
+                                "The static method {new_name}() conflicts with the record accessor"
+                            ));
+                        }
                         let sig = method_sig(
                             db,
                             MethodId {

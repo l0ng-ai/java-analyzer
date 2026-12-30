@@ -169,6 +169,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   constructors, method references to the method, and a parameter name that hides or is hidden by
   a symbol of the body. The class has no `equals`, `hashCode` or `toString`; the record has the
   generated ones.
+- **Static methods in records** block a component rename when a zero-argument static method
+  already has the requested name. Such a method cannot serve as an instance accessor.
 - **Package-mismatch quick fixes** for an existing package declaration, and the add-package assist
   for a file without one, use the checked Move refactoring's import and reference rewrites, with the
   same restrictions. Changing the declaration is not offered when the destination type name
