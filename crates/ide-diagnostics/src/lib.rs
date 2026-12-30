@@ -58,6 +58,7 @@ mod optionals;
 mod package_mismatch;
 mod pattern_rules;
 mod pattern_vars;
+mod permitted_args;
 mod placement;
 mod probable_bugs;
 mod raw_types;
@@ -20421,11 +20422,10 @@ class C {
         assert_eq!(found, 1, "{missing:?}");
     }
 
-    /// 泛型 sealed 层次（GADT 写法）：选择器是写明类型的形参或局部变量，它的类型实参和子类型对
-    /// 父类型的参数化都是具体类型而且不同时，那个子类型不用写（javac 接受）。下面这些照旧报：
-    /// 子类型的参数化里有类型变量、原始类型或外层类实参，选择器的实参有类型变量、通配符，
-    /// 选择器的类型是推断出来的，去掉子类型之后仍然证明不了穷尽，或者 sealed 中间类型的子类型
-    /// 全都对不上（javac 仍要求覆盖它）。
+    /// 泛型 sealed 层次（GADT 写法）：子类型对父类型的参数化和选择器的类型实参对不上时，那个
+    /// 子类型不用写（javac 接受）。下面这些照旧报：继承链上有原始类型或外层类实参，选择器的类型是
+    /// 推断出来的，选择器是没有上界的类型变量或 `?`，去掉子类型之后仍然证明不了穷尽，或者 sealed
+    /// 中间类型的子类型全都对不上（javac 仍要求覆盖它）。
     #[test]
     fn exhaustive_switch_over_generic_sealed_hierarchy() {
         let count = |text: &str| {
@@ -20506,6 +20506,52 @@ class C {
         return switch (p) {
             case Q.U -> 1;
             case Q.V -> 2;
+        };
+    }
+}
+"#,
+            // recordComponent
+            r#"
+sealed interface Expr<T> permits Lit, Eq {}
+record Lit(int v) implements Expr<Integer> {}
+record Eq(int a) implements Expr<Boolean> {}
+record Box(Expr<Boolean> e) {}
+class C {
+    int f(Box b) {
+        return switch (b) {
+            case Box(Eq q) -> q.a();
+        };
+    }
+}
+"#,
+            // allImpossible: javac asks for one of the subtypes
+            r#"
+import java.util.List;
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B<X extends Number>(X x) implements F<X> {}
+class C {
+    int f(F<List<String>> s) {
+        return switch (s) {
+            case B<?> b -> 1;
+        };
+    }
+}
+"#,
+            // componentPatternOutsideHierarchy
+            r#"
+sealed interface F<T> permits A, B {}
+record A(E e) implements F<Integer> {}
+record B() implements F<String> {}
+interface Named {}
+sealed interface E permits E1, E2 {}
+record E1() implements E, Named {}
+record E2() implements E {}
+class C {
+    int f(F<Integer> s) {
+        return switch (s) {
+            case A(Named n) -> 1;
+            case A(E2 e) -> 2;
         };
     }
 }
@@ -20713,13 +20759,107 @@ class C {
     }
 }
 "#,
+            // rawBoundedRecord
+            r#"
+sealed interface F<T> permits A, B {}
+record A(int v) implements F<String> {}
+record B(int v) implements F<Integer> {}
+record Bounded<T extends Number>(F<T> f) {}
+class C {
+    int f(Bounded s) {
+        return switch (s) {
+            case Bounded(B b) -> 1;
+        };
+    }
+}
+"#,
+            // wildcardBoundedRecord
+            r#"
+sealed interface F<T> permits A, B {}
+record A(int v) implements F<String> {}
+record B(int v) implements F<Integer> {}
+record Bounded<T extends Number>(F<T> f) {}
+class C {
+    int f(Bounded<?> s) {
+        return switch (s) {
+            case Bounded<?>(B b) -> 1;
+        };
+    }
+}
+"#,
+            // inferredBoundedRecord
+            r#"
+sealed interface F<T> permits A, B {}
+record A(int v) implements F<String> {}
+record B(int v) implements F<Integer> {}
+record Bounded<T extends Number>(F<T> f) {}
+class C {
+    int f(Bounded<?> s) {
+        return switch (s) {
+            case Bounded(B b) -> 1;
+        };
+    }
+}
+"#,
+            // writtenWildcard
+            r#"
+sealed interface F<T> permits A, B, P {}
+record A(int v) implements F<String> {}
+record B(int v) implements F<Integer> {}
+record P<T>(T first, F<T> second) implements F<T> {}
+class C {
+    int f(F<Integer> s) {
+        return switch (s) {
+            case B b -> 1;
+            case P<?>(var a, B b) -> 2;
+            case P<?>(var a, P<?> b) -> 3;
+        };
+    }
+}
+"#,
+            // wildcardAndParameterBounds
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B<X extends Number>(X x) implements F<X> {}
+class C {
+    int f(F<? extends String> s) {
+        return switch (s) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
         ] {
             assert_eq!(count(text), 1, "{text}");
         }
-        // javac 接受，这里保守地照旧报：实参里嵌着通配符，记录组件的类型
-        for text in [
-            // nestedWildcard
-            r#"
+        // 组件的 sealed 类型有很多子类型
+        let names: Vec<String> = (0..300).map(|i| format!("E{i}")).collect();
+        let records: String = names
+            .iter()
+            .map(|n| format!("record {n}() implements E {{}}\n"))
+            .collect();
+        let cases: String = names
+            .iter()
+            .map(|n| format!("            case A({n} e) -> 1;\n"))
+            .collect();
+        let many = format!(
+            "sealed interface F<T> permits A, B {{}}
+record A(E e) implements F<Integer> {{}}
+record B() implements F<String> {{}}
+sealed interface E permits {} {{}}
+{records}class C {{
+    int f(F<Integer> s) {{
+        return switch (s) {{
+{cases}        }};
+    }}
+}}
+",
+            names.join(", ")
+        );
+        assert_eq!(count(&many), 0);
+        // javac 接受，这里保守地照旧报：实参里嵌着通配符
+        let nested_wildcard = r#"
 import java.util.List;
 sealed interface W<T> permits WC, WD {}
 final class WC implements W<List<String>> {}
@@ -20731,24 +20871,8 @@ class C {
         };
     }
 }
-"#,
-            // recordComponent
-            r#"
-sealed interface Expr<T> permits Lit, Eq {}
-record Lit(int v) implements Expr<Integer> {}
-record Eq(int a) implements Expr<Boolean> {}
-record Box(Expr<Boolean> e) {}
-class C {
-    int f(Box b) {
-        return switch (b) {
-            case Box(Eq q) -> q.a();
-        };
-    }
-}
-"#,
-        ] {
-            assert_eq!(count(text), 1, "{text}");
-        }
+"#;
+        assert_eq!(count(nested_wildcard), 1);
     }
 
     /// 选择器是 sealed 类型、子类型里有枚举时，限定名写出的枚举常量全列出也算覆盖了那个枚举
