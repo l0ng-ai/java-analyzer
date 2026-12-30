@@ -12,6 +12,7 @@ mod sources;
 mod xml;
 
 use std::{
+    collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -179,6 +180,9 @@ pub struct LoadedProject {
     pub graph: ProjectGraph,
     /// 导入过程中需要告诉用户的问题（缺失的依赖、失败的命令 …）
     pub messages: Vec<String>,
+    /// 没有导入的工程和依赖不完整的模块，是空的才能相信解析不到的名字真的有错。`messages` 里还有
+    /// 不影响这一点的提醒。没有找到 JDK 时 `graph.jdk` 是 `None`，不在这里
+    pub problems: Vec<ImportProblem>,
     /// 合并完所有的根之后才写进 `messages`
     maven_notes: maven::MavenNotes,
     /// `LoadOptions::maven_in_background` 时缺的依赖和失败的运行不在 `messages` 里：为了用上后台
@@ -190,6 +194,8 @@ pub struct LoadedProject {
     pub build_files: Vec<PathBuf>,
     /// 解析不到的依赖构件，合并多个工作区根时用来链接另一个根里的模块
     unresolved: Vec<UnresolvedDep>,
+    /// 各模块缺的东西，包括 `unresolved`。链接之后用来找出别的根里也缺它们的模块
+    missing: Vec<Missing>,
     /// 导入器报告的模块坐标（Gradle 的 `group` 和 `name`）；Maven 模块的坐标合并时从 pom 读
     coordinates: Vec<(base_db::ModuleId, String, String)>,
     /// 见 [`gradle::GradleImport::task_roots`]，合并时用掉
@@ -202,6 +208,140 @@ pub struct LoadedProject {
     pub platforms: PlatformPlan,
     /// 各个打开的根带来的模块
     pub root_modules: RootModules,
+}
+
+/// 见 [`LoadedProject::problems`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportProblem {
+    /// `path` 处的工程、模块或者配置没有导入
+    NotImported {
+        path: PathBuf,
+        /// 因此按别的方式导入了的模块：依赖不对
+        modules: Vec<base_db::ModuleId>,
+        reason: String,
+    },
+    /// 模块有依赖没有解析成功
+    Unresolved {
+        module: base_db::ModuleId,
+        dependencies: Vec<String>,
+        /// 构建工具说的原因
+        reason: Option<String>,
+    },
+}
+
+impl ImportProblem {
+    /// 类路径不完整的模块。
+    pub fn modules(&self) -> &[base_db::ModuleId] {
+        match self {
+            ImportProblem::NotImported { modules, .. } => modules,
+            ImportProblem::Unresolved { module, .. } => std::slice::from_ref(module),
+        }
+    }
+}
+
+/// 模块缺的一样东西。
+#[derive(Debug, Clone)]
+pub(crate) struct Missing {
+    pub(crate) module: base_db::ModuleId,
+    /// 写成给用户看的样子
+    pub(crate) name: String,
+    /// 不是依赖的（父 POM、源码集的 classpath）没有坐标
+    pub(crate) coord: maven::Coord,
+    pub(crate) scope: Scope,
+    /// 依赖这个模块的模块编译时也要用它：不是 optional 的依赖，也不是没有 reexport 的插件
+    pub(crate) transitive: bool,
+}
+
+impl Missing {
+    /// 模块编号由调用方填。
+    pub(crate) fn new(name: String) -> Missing {
+        Missing {
+            module: base_db::ModuleId(0),
+            name,
+            coord: maven::Coord::default(),
+            scope: Scope::Compile,
+            transitive: true,
+        }
+    }
+}
+
+/// `user` 依赖 `target`，而且导入器没有替它展开 `target` 的依赖。
+pub(crate) struct ModuleLink {
+    pub(crate) user: base_db::ModuleId,
+    pub(crate) target: base_db::ModuleId,
+    pub(crate) scope: Scope,
+    pub(crate) exclusions: Arc<Vec<maven::Coord>>,
+    /// 依赖 `user` 的模块也看得到 `target`
+    pub(crate) transitive: bool,
+    /// `target` 不传递的也看得到
+    pub(crate) sees_all: bool,
+}
+
+/// `missing` 里因为 `links` 而别的模块也缺的，规则和 [`inherit_module_dependencies`] 一样，再加上
+/// optional 和排除项。`has(模块, 缺的东西)`：那个模块自己有。
+pub(crate) fn inherit_missing(
+    missing: &[Missing],
+    links: &[ModuleLink],
+    has: impl Fn(base_db::ModuleId, &Missing) -> bool,
+) -> Vec<Missing> {
+    let mut inherited: Vec<Missing> = Vec::new();
+    if missing.is_empty() || links.is_empty() {
+        return inherited;
+    }
+    let mut modules: FxHashMap<base_db::ModuleId, Vec<Missing>> = FxHashMap::default();
+    for item in missing {
+        modules.entry(item.module).or_default().push(item.clone());
+    }
+    loop {
+        let before = inherited.len();
+        for link in links.iter().filter(|link| link.user != link.target) {
+            let Some(theirs) = modules.get(&link.target) else {
+                continue;
+            };
+            let own = modules.get(&link.user).map_or(&[][..], Vec::as_slice);
+            let known = |new: &Missing| {
+                own.iter().any(|old| {
+                    old.name == new.name
+                        && old.transitive >= new.transitive
+                        && maven::scope_rank(old.scope) >= maven::scope_rank(new.scope)
+                })
+            };
+            let new: Vec<Missing> = theirs
+                .iter()
+                .filter(|item| item.transitive || link.sees_all)
+                .filter(|item| !maven::is_excluded(&link.exclusions, &item.coord))
+                .filter_map(|item| {
+                    Some(Missing {
+                        module: link.user,
+                        scope: maven::combine_scope(link.scope, item.scope)?,
+                        transitive: item.transitive && link.transitive,
+                        ..item.clone()
+                    })
+                })
+                .filter(|item| !known(item) && !has(link.user, item))
+                .collect();
+            inherited.extend(new.iter().cloned());
+            modules.entry(link.user).or_default().extend(new);
+        }
+        if inherited.len() == before {
+            return inherited;
+        }
+    }
+}
+
+/// 每个缺东西的模块一项。
+fn unresolved_problems(missing: &[Missing], reason: Option<&String>) -> Vec<ImportProblem> {
+    let mut modules: BTreeMap<base_db::ModuleId, Vec<String>> = BTreeMap::new();
+    for item in missing {
+        let names = modules.entry(item.module).or_default();
+        names.push(item.name.clone());
+    }
+    let problem = |(module, dependencies)| ImportProblem::Unresolved {
+        module,
+        dependencies: maven::distinct(dependencies),
+        reason: reason.cloned(),
+    };
+    modules.into_iter().map(problem).collect()
 }
 
 /// 每个打开的根带来哪些模块。由导入的结果决定，不看目录：聚合的模块可以在根外面，根里面也可以有
@@ -319,7 +459,31 @@ pub struct UnresolvedDep {
     pub module: base_db::ModuleId,
     pub group: String,
     pub artifact: String,
+    /// `exe`、`zip` 这类只给插件用，缺了不影响编译
+    pub on_class_path: bool,
     pub scope: Scope,
+    pub(crate) exclusions: Arc<Vec<maven::Coord>>,
+    /// 依赖这个模块的模块也用得到：不是 optional
+    pub(crate) transitive: bool,
+}
+
+impl UnresolvedDep {
+    fn name(&self) -> String {
+        format!("{}:{}", self.group, self.artifact)
+    }
+
+    fn missing(&self) -> Option<Missing> {
+        self.on_class_path.then(|| Missing {
+            module: self.module,
+            coord: maven::Coord {
+                group: self.group.clone(),
+                artifact: self.artifact.clone(),
+            },
+            scope: self.scope,
+            transitive: self.transitive,
+            ..Missing::new(self.name())
+        })
+    }
 }
 
 /// 从编译主代码的参数里读出 `--add-reads` 和 `--add-exports`（`--x=值`，或者值是下一个参数）。
@@ -459,7 +623,13 @@ fn read_manual_config(root: &Path, messages: &mut Vec<String>) -> ManualConfig {
     }
 }
 
-fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) -> ProjectGraph {
+/// `incomplete` 记下各模块缺的依赖。
+fn manual_graph(
+    root: &Path,
+    config: &ManualConfig,
+    messages: &mut Vec<String>,
+    incomplete: &mut Vec<Missing>,
+) -> ProjectGraph {
     let mut graph = ProjectGraph::default();
     for (idx, module) in config.modules.iter().enumerate() {
         let module_root = absolutize(root, module.root.as_deref().unwrap_or(Path::new(".")));
@@ -489,6 +659,10 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
                     "classpath 条目没有匹配到任何 jar: {entry}",
                     "Classpath entry matches no jar: {entry}"
                 ));
+                incomplete.push(Missing {
+                    module: base_db::ModuleId(idx as u32),
+                    ..Missing::new(entry.clone())
+                });
             }
             for jar in jars {
                 let id = match graph.libraries.iter().position(|lib| lib.jar == jar) {
@@ -572,6 +746,10 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
                             "Module {} depends on unknown module {name}",
                             graph.modules[idx].name
                         ));
+                        incomplete.push(Missing {
+                            module: base_db::ModuleId(idx as u32),
+                            ..Missing::new(name.clone())
+                        });
                     }
                     found.map(|i| base_db::ModuleId(i as u32))
                 })
@@ -585,6 +763,22 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
             });
         }
     }
+    let links = graph.modules.iter().zip(&ids).flat_map(|(module, &user)| {
+        let targets = module.dependencies.iter();
+        targets.filter_map(move |dependency| match dependency.target {
+            DependencyTarget::Module(target) => Some(ModuleLink {
+                user,
+                target,
+                scope: dependency.scope,
+                exclusions: Arc::default(),
+                transitive: true,
+                sees_all: false,
+            }),
+            _ => None,
+        })
+    });
+    let inherited = inherit_missing(incomplete, &links.collect::<Vec<_>>(), |_, _| false);
+    incomplete.extend(inherited);
     inherit_module_dependencies(&mut graph.modules, &ids);
     graph
 }
@@ -782,6 +976,10 @@ impl RootSetup {
     }
 }
 
+fn cannot_parse(pom: &Path) -> String {
+    base_db::tr!("无法解析 {}", "Cannot parse {}", pom.display())
+}
+
 /// `maven` 是 Maven 工程的导入结果，读不了它的 POM 时是 `None`。
 fn load_root(
     root: &Path,
@@ -796,6 +994,16 @@ fn load_root(
         configured,
     } = setup;
     let mut build_files = vec![root.join(CONFIG_FILE_NAME)];
+    // 到这里为止只有解析不了配置的错误；读不了的（权限、编码）不提示用户
+    let config_error = messages.first().cloned().or_else(|| {
+        let error = std::fs::read_to_string(&build_files[0]).err()?;
+        (error.kind() != std::io::ErrorKind::NotFound).then(|| error.to_string())
+    });
+    let mut incomplete = Vec::new();
+    let mut failure = None;
+    // 工程没有导入的原因
+    let mut fallback: Option<String> = None;
+    let mut problems = Vec::new();
 
     let pom = root.join("pom.xml");
     let mut unresolved = Vec::new();
@@ -807,13 +1015,24 @@ fn load_root(
     let (kind, mut graph) = if !config.modules.is_empty() {
         (
             ProjectKind::Manual,
-            manual_graph(root, &config, &mut messages),
+            manual_graph(root, &config, &mut messages, &mut incomplete),
         )
     } else if pom.is_file() {
         match maven {
             Some(import) => {
                 messages.extend(import.messages);
                 maven_notes = import.notes;
+                incomplete = import.incomplete;
+                failure = import.failure;
+                let unread = import.unread_modules.into_iter();
+                problems.extend(unread.map(|(module, pom)| ImportProblem::NotImported {
+                    reason: match pom.is_file() {
+                        true => cannot_parse(&pom),
+                        false => base_db::trs!("找不到 POM", "the POM does not exist").to_owned(),
+                    },
+                    path: pom,
+                    modules: Vec::from_iter(module),
+                }));
                 for module in &import.modules {
                     build_files.push(module.root.join("pom.xml"));
                 }
@@ -828,11 +1047,9 @@ fn load_root(
                 (ProjectKind::Maven, graph)
             }
             None => {
-                messages.push(base_db::tr!(
-                    "无法解析 {}",
-                    "Cannot parse {}",
-                    pom.display()
-                ));
+                let message = cannot_parse(&pom);
+                fallback = Some(message.clone());
+                messages.push(message);
                 build_files.push(pom);
                 (ProjectKind::Plain, plain_graph(root))
             }
@@ -843,6 +1060,7 @@ fn load_root(
             Some(import) if !import.modules.is_empty() => {
                 messages.extend(import.messages);
                 unresolved = import.unresolved;
+                incomplete = import.incomplete;
                 coordinates = import.coordinates;
                 task_roots = import.task_roots;
                 let graph = ProjectGraph {
@@ -853,17 +1071,45 @@ fn load_root(
                 (ProjectKind::Gradle, graph)
             }
             Some(import) => {
+                fallback = Some(import.messages.first().cloned().unwrap_or_else(|| {
+                    base_db::trs!(
+                        "Gradle 没有报告任何 Java 工程",
+                        "Gradle reported no Java project"
+                    )
+                    .to_owned()
+                }));
                 messages.extend(import.messages);
                 (ProjectKind::Plain, plain_graph(root))
             }
             None => {
-                messages.push(base_db::tr!("Gradle 导入已被禁用且没有可用的缓存，按目录约定加载源码", "Gradle import is disabled and no cache is available; loading sources by directory convention"));
+                let message = base_db::trs!("Gradle 导入已被禁用且没有可用的缓存，按目录约定加载源码", "Gradle import is disabled and no cache is available; loading sources by directory convention").to_owned();
+                fallback = Some(message.clone());
+                messages.push(message);
                 (ProjectKind::Plain, plain_graph(root))
             }
         }
     } else {
         (ProjectKind::Plain, plain_graph(root))
     };
+
+    let modules = (0..graph.modules.len() as u32).map(base_db::ModuleId);
+    let modules: Vec<base_db::ModuleId> = modules.collect();
+    for (path, reason) in [
+        (root.join(CONFIG_FILE_NAME), config_error),
+        (root.to_path_buf(), fallback),
+    ] {
+        problems.extend(reason.map(|reason| ImportProblem::NotImported {
+            path,
+            modules: modules.clone(),
+            reason,
+        }));
+    }
+    let mut missing: Vec<Missing> = unresolved
+        .iter()
+        .filter_map(UnresolvedDep::missing)
+        .collect();
+    missing.append(&mut incomplete);
+    problems.extend(unresolved_problems(&missing, failure.as_ref()));
 
     let profiles = config.spring_active_profiles();
     for module in &mut graph.modules {
@@ -894,11 +1140,13 @@ fn load_root(
         kind,
         graph,
         messages,
+        problems,
         maven_notes,
         maven_messages: Vec::new(),
         deferred_maven: None,
         build_files,
         unresolved,
+        missing,
         coordinates,
         task_roots,
         versions,
@@ -1189,13 +1437,67 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
                 root_windows[import].push(window);
             }
         }
-        link_modules_by_coordinates(
+        let (resolved, links) = link_modules_by_coordinates(
             &mut merged.graph,
             &coordinates,
             &merged.unresolved,
             &merged.versions,
             &module_windows,
         );
+        merged.problems.retain_mut(|problem| match problem {
+            ImportProblem::Unresolved {
+                module,
+                dependencies,
+                ..
+            } => {
+                dependencies.retain(|name| !resolved.contains(&(*module, name.clone())));
+                !dependencies.is_empty()
+            }
+            ImportProblem::NotImported { .. } => true,
+        });
+        // 链接上的模块自己缺的，用它的模块也缺
+        let is_resolved = |module: base_db::ModuleId, name: &String| {
+            !resolved.is_empty() && resolved.contains(&(module, name.clone()))
+        };
+        merged
+            .missing
+            .retain(|item| !is_resolved(item.module, &item.name));
+        let graph = &merged.graph;
+        let inherited = inherit_missing(&merged.missing, &links, |user, item| {
+            let name = format!("{}:{}", item.coord.group, item.coord.artifact);
+            let module = graph.module(user);
+            let replaced = module.replaced_jars.iter().map(|replaced| &replaced.jar);
+            let has_library = |dependency: &Dependency| match dependency.target {
+                DependencyTarget::Library(id) => graph.libraries[id.0 as usize]
+                    .name
+                    .strip_prefix(&name)
+                    .is_some_and(|rest| rest.starts_with(':')),
+                _ => false,
+            };
+            is_resolved(user, &name) || module.dependencies.iter().chain(replaced).any(has_library)
+        });
+        for item in inherited {
+            let own = merged
+                .problems
+                .iter_mut()
+                .find_map(|problem| match problem {
+                    ImportProblem::Unresolved {
+                        module,
+                        dependencies,
+                        ..
+                    } if *module == item.module => Some(dependencies),
+                    _ => None,
+                });
+            match own {
+                Some(dependencies) if dependencies.contains(&item.name) => {}
+                Some(dependencies) => dependencies.push(item.name),
+                None => merged.problems.push(ImportProblem::Unresolved {
+                    module: item.module,
+                    dependencies: vec![item.name],
+                    reason: None,
+                }),
+            }
+        }
         // 补进来的兄弟模块是打开的那个工程的一部分，不分组
         if !configured && opened > 1 {
             merged.platforms = assign_platforms(&merged.graph, &imports, &root_windows);
@@ -1492,17 +1794,21 @@ fn real_path(path: &Path) -> PathBuf {
 /// 被链接的模块自己的依赖跟着传递过来（它的 jar 可能没装进本地仓库，传递依赖没有展开）。
 /// 换掉的 jar 和是不是另一个版本（`versions`：模块目录 → 版本）记在 [`ModuleData::replaced_jars`]。
 /// 只链接同一个窗口里的模块（`module_windows`：打开各个模块的窗口）。
+/// 返回 `unresolved` 里链接上了的（模块，[`UnresolvedDep::name`]），和有依赖换成了模块的模块。
 fn link_modules_by_coordinates(
     graph: &mut ProjectGraph,
     coordinates: &[(base_db::ModuleId, String, String)],
     unresolved: &[UnresolvedDep],
     versions: &FxHashMap<PathBuf, String>,
     module_windows: &[Vec<usize>],
-) {
+) -> (FxHashSet<(base_db::ModuleId, String)>, Vec<ModuleLink>) {
+    let mut resolved = FxHashSet::default();
     if coordinates.is_empty() {
-        return;
+        return (resolved, Vec::new());
     }
     let mut linked: Vec<base_db::ModuleId> = Vec::new();
+    // 只有解析不到的：仓库里有的，导入器已经按它的 POM 展开过
+    let mut links: Vec<ModuleLink> = Vec::new();
     // 不同窗口可以各打开一个坐标相同的模块，所以每个库对应的可能不止一个
     let library_modules: Vec<Vec<base_db::ModuleId>> = graph
         .libraries
@@ -1616,6 +1922,14 @@ fn link_modules_by_coordinates(
         let Some(module) = graph.modules.get_mut(dep.module.0 as usize) else {
             continue;
         };
+        links.push(ModuleLink {
+            user: dep.module,
+            target: *target,
+            scope: dep.scope,
+            exclusions: dep.exclusions.clone(),
+            transitive: dep.transitive,
+            sees_all: false,
+        });
         let target = DependencyTarget::Module(*target);
         if !module.dependencies.iter().any(|d| d.target == target) {
             module.dependencies.push(Dependency {
@@ -1624,10 +1938,12 @@ fn link_modules_by_coordinates(
             });
         }
         linked.push(dep.module);
+        resolved.insert((dep.module, dep.name()));
     }
     linked.sort();
     linked.dedup();
     inherit_module_dependencies(&mut graph.modules, &linked);
+    (resolved, links)
 }
 
 fn load_and_merge(
@@ -1662,11 +1978,13 @@ fn load_and_merge(
             kind: ProjectKind::Plain,
             graph: ProjectGraph::default(),
             messages: Vec::new(),
+            problems: Vec::new(),
             maven_notes: maven::MavenNotes::default(),
             maven_messages: Vec::new(),
             deferred_maven: None,
             build_files: Vec::new(),
             unresolved: Vec::new(),
+            missing: Vec::new(),
             coordinates: Vec::new(),
             task_roots: Vec::new(),
             versions: FxHashMap::default(),
@@ -1719,6 +2037,32 @@ fn load_and_merge(
             }
         }
         merged.messages.extend(project.messages);
+        let modules = &imports[imports.len() - 1].project.modules;
+        for mut item in project.missing {
+            item.module = modules[item.module.0 as usize];
+            if item.module.0 as usize >= module_offset {
+                merged.missing.push(item);
+            }
+        }
+        for mut problem in project.problems {
+            // 重复的模块留下的是先导入的那份
+            let is_own = |module: &base_db::ModuleId| module.0 as usize >= module_offset;
+            match &mut problem {
+                ImportProblem::Unresolved { module, .. } => {
+                    *module = modules[module.0 as usize];
+                    if !is_own(module) {
+                        continue;
+                    }
+                }
+                ImportProblem::NotImported { modules: own, .. } => {
+                    for module in own.iter_mut() {
+                        *module = modules[module.0 as usize];
+                    }
+                    own.retain(is_own);
+                }
+            }
+            merged.problems.push(problem);
+        }
         merged.maven_notes.merge(project.maven_notes);
         merged.versions.extend(project.versions);
         merged.build_files.extend(project.build_files);
@@ -3202,7 +3546,7 @@ active_profiles = \"dev\"",
         )
         .unwrap();
         let mut messages = Vec::new();
-        let graph = manual_graph(&dir, &config, &mut messages);
+        let graph = manual_graph(&dir, &config, &mut messages, &mut Vec::new());
         assert!(messages.is_empty(), "{messages:?}");
         assert!(module_deps(&graph, "base").is_empty());
         // 模块依赖是传递的
@@ -3259,10 +3603,21 @@ active_profiles = \"dev\"",
         assert_eq!(module_deps(graph, "app"), ["lib", "util"]);
         assert_eq!(module_deps(graph, "lib"), ["util"]);
         assert!(module_deps(graph, "unrelated").is_empty());
+        assert_eq!(loaded.problems, []);
         // 两个窗口分别打开 a 和 b：和各开一个进程一样，不链接；其中一个窗口两个都打开了才链接
         let [a, b] = ["a", "b"].map(|root| dir.join(root));
         let separate = load_window_projects(&[vec![a.clone()], vec![b.clone()]], &options);
         assert!(module_deps(&separate.graph, "app").is_empty());
+        let [ImportProblem::Unresolved {
+            module,
+            dependencies,
+            ..
+        }] = &separate.problems[..]
+        else {
+            panic!("{:?}", separate.problems);
+        };
+        assert_eq!(separate.graph.modules[module.0 as usize].name, "app");
+        assert_eq!(dependencies[..], [format!("{group}:lib")]);
         assert_eq!(module_deps(&separate.graph, "lib"), ["util"]);
         let both = load_window_projects(&[vec![b.clone()], vec![a, b]], &options);
         assert_eq!(module_deps(&both.graph, "app"), ["lib", "util"]);
@@ -4443,6 +4798,9 @@ active_profiles = \"dev\"",
             {"name": "core", "group": "ja.test.users", "dir": d("users/core"), "buildDir": d("users/core/build"),
              "sourceSets": [set("main", vec![d("users/api/build/classes/java/main"), d(gson_jar)], vec![])]}
         ]);
+        // core 有一个下载不到的 jar
+        let mut users = users;
+        users[1]["sourceSets"][0]["classpathFailed"] = true.into();
         let mut caches = Vec::new();
         for (root, model) in [("orders", orders), ("users", users)] {
             let cache = gradle::cache_file(&dir.join(root)).expect("没有可用的缓存目录");
@@ -4470,6 +4828,11 @@ active_profiles = \"dev\"",
         let _ = std::fs::remove_dir_all(&dir);
         let graph = &loaded.graph;
         assert_eq!(loaded.kind, ProjectKind::Gradle);
+        // 链接上的 api 不算缺
+        let [ImportProblem::Unresolved { module, .. }] = &loaded.problems[..] else {
+            panic!("{:?}", loaded.problems);
+        };
+        assert_eq!(graph.modules[module.0 as usize].name, "core");
         // 已发布的 jar 换成模块；没发布的依赖补上模块；被链接模块的依赖传递过来
         assert_eq!(
             module_deps(graph, "orders"),

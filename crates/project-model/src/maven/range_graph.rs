@@ -444,6 +444,8 @@ fn scratch_resolver<'a>(source: &Resolver<'a>) -> Resolver<'a> {
         repository_modules: FxHashSet::default(),
         other_parents: FxHashSet::default(),
         missing_direct: Vec::new(),
+        incomplete: Vec::new(),
+        library_poms: Vec::new(),
         missing_bom: false,
         relocations: FxHashMap::default(),
         imported_managed: FxHashMap::default(),

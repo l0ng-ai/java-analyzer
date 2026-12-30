@@ -1,7 +1,7 @@
 //! `java-analyzer`：Java 语言服务器。
 //!
 //! 不带参数（或 `lsp`）时在标准输入输出上说 LSP；`dap` 在标准输入输出上运行调试适配器；
-//! `format` 给提交钩子和 CI 格式化文件；另有几个诊断用的子命令：
+//! `format` 给提交钩子和 CI 格式化文件，`check` 给 CI 检查工程；另有几个诊断用的子命令：
 //! - `java-analyzer parse <路径>`：解析文件或目录，报告语法错误数和耗时；
 //! - `java-analyzer analysis-stats <工程路径>`：导入工程并做全量分析，输出各阶段耗时和类型已知率；
 //! - `java-analyzer decompile <jar> [类名]`：反编译 jar（或 JDK 的 `lib/modules`）里的类。
@@ -50,6 +50,9 @@ java-analyzer - Java 语言服务器
                                       java-analyzer 自己的，不是 google-java-format。--check 不写文件，
                                       只列出需要格式化的。退出码：0 成功，1 --check 发现需要格式化的
                                       文件，2 出错（有语法错误的文件不改动）
+  java-analyzer check <工程>...       导入工程（可能运行 Maven 或 Gradle）并列出错误和警告，每条一行。生成的源码
+                                      要先生成好；不能代替编译器。退出码：0 没有错误，1 有错误，2 无法检查
+                                      （没有 JDK、导入失败、有模块的依赖没有解析成功；其他模块的照样列出）
   java-analyzer parse <路径>          解析文件或目录，报告语法错误
   java-analyzer analysis-stats <路径>... 导入并分析整个工程（多个路径按多根工作区合并），输出统计
   java-analyzer classpath <路径> [模块]
@@ -83,6 +86,11 @@ Usage:
                                       --check writes nothing and lists the files that need formatting.
                                       Exit code: 0 on success, 1 when --check finds such a file, 2 on any
                                       error (a file with syntax errors is left untouched)
+  java-analyzer check <project>...    import a project (this may run Maven or Gradle) and print its errors
+                                      and warnings, one per line. Generate sources first; this does not
+                                      replace the compiler. Exit code: 0 without errors, 1 with errors, 2 when
+                                      it could not check: no JDK, a failed import, or modules with unresolved
+                                      dependencies (the other modules are still reported)
   java-analyzer parse <path>          parse a file or directory and report syntax errors
   java-analyzer analysis-stats <path>... import and analyze a whole project (several paths form a multi-root workspace), print statistics
   java-analyzer classpath <path> [module]
@@ -187,7 +195,11 @@ fn tune_allocator() {
 fn main() {
     tune_allocator();
     // 日志只能写到 stderr：stdout 是 LSP / DAP 的传输通道
-    let filter = std::env::var("JA_LOG").unwrap_or_else(|_| "warn".to_owned());
+    let filter = std::env::var("JA_LOG").unwrap_or_else(|_| {
+        // `check` 自己说明导入的问题，每次运行的输出要相同
+        let is_check = std::env::args_os().nth(1).is_some_and(|arg| arg == "check");
+        if is_check { "error" } else { "warn" }.to_owned()
+    });
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .with_writer(std::io::stderr)
@@ -224,6 +236,9 @@ fn main() {
         Some("format") => std::process::exit(cli::format(
             &std::env::args_os().skip(2).collect::<Vec<_>>(),
         )),
+        Some("check") => {
+            std::process::exit(cli::check(&std::env::args_os().skip(2).collect::<Vec<_>>()))
+        }
         Some("parse") => match args.get(1) {
             Some(path) => cli::parse(&PathBuf::from(path)),
             None => Err(anyhow::anyhow!(base_db::trs!(

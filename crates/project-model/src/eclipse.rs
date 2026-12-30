@@ -104,8 +104,8 @@ fn manifest_headers(text: &str) -> Vec<(String, String)> {
     res
 }
 
-/// 按逗号拆开清单头的各项（引号里的逗号不算），每项只取 `;` 之前的名字。
-fn clause_names(value: &str) -> Vec<String> {
+/// 按逗号拆开清单头的各项（引号里的逗号不算）。
+fn clauses(value: &str) -> Vec<String> {
     let mut res = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -120,25 +120,50 @@ fn clause_names(value: &str) -> Vec<String> {
         }
     }
     res.push(current);
-    res.into_iter()
-        .filter_map(|clause| {
-            let name = clause.split(';').next()?.trim().to_owned();
-            (!name.is_empty()).then_some(name)
-        })
-        .collect()
+    res
 }
 
-/// 插件依赖的其它插件（`Require-Bundle` 和片段的 `Fragment-Host`）的符号名。
-pub(crate) fn required_bundles(dir: &Path) -> Vec<String> {
+/// `;` 之前的名字。
+fn clause_name(clause: &str) -> Option<String> {
+    let name = clause.split(';').next()?.trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// 插件依赖的一个其它插件。
+pub(crate) struct RequiredBundle {
+    pub(crate) name: String,
+    /// `resolution:=optional`：可以没有
+    pub(crate) optional: bool,
+    /// `visibility:=reexport`：依赖这个插件的插件也看得到
+    pub(crate) reexport: bool,
+    /// 片段的宿主：宿主看得到的片段都看得到
+    pub(crate) host: bool,
+}
+
+/// 插件依赖的其它插件（`Require-Bundle` 和片段的 `Fragment-Host`）。
+pub(crate) fn required_bundles(dir: &Path) -> Vec<RequiredBundle> {
     let Ok(text) = inputs::read_to_string(dir.join("META-INF/MANIFEST.MF")) else {
         return Vec::new();
     };
-    let mut res = Vec::new();
+    let mut res: Vec<RequiredBundle> = Vec::new();
     for (name, value) in manifest_headers(&text) {
         if name == "Require-Bundle" || name == "Fragment-Host" {
-            for bundle in clause_names(&value) {
-                if !res.contains(&bundle) {
-                    res.push(bundle);
+            for clause in clauses(&value) {
+                let Some(bundle) = clause_name(&clause) else {
+                    continue;
+                };
+                if !res.iter().any(|seen| seen.name == bundle) {
+                    let has = |name: &str, value: &str| {
+                        let mut directives = clause.split(';').filter_map(|d| d.split_once(":="));
+                        directives
+                            .any(|(n, v)| n.trim() == name && v.trim().trim_matches('"') == value)
+                    };
+                    res.push(RequiredBundle {
+                        optional: has("resolution", "optional"),
+                        reexport: has("visibility", "reexport"),
+                        host: name == "Fragment-Host",
+                        name: bundle,
+                    });
                 }
             }
         }
@@ -152,7 +177,11 @@ pub(crate) fn symbolic_name(dir: &Path) -> Option<String> {
     manifest_headers(&text)
         .into_iter()
         .find(|(name, _)| name == "Bundle-SymbolicName")
-        .and_then(|(_, value)| clause_names(&value).into_iter().next())
+        .and_then(|(_, value)| {
+            clauses(&value)
+                .iter()
+                .find_map(|clause| clause_name(clause))
+        })
 }
 
 /// 版本号按数字段比较（`3.10.0` > `3.9.1`），非数字段按字符串。
@@ -196,7 +225,10 @@ mod tests {
             .map(|(_, v)| v.as_str())
             .unwrap();
         assert_eq!(
-            clause_names(require),
+            clauses(require)
+                .iter()
+                .filter_map(|clause| clause_name(clause))
+                .collect::<Vec<_>>(),
             vec!["org.eclipse.core.runtime", "org.eclipse.jdt.core"]
         );
         assert_eq!(

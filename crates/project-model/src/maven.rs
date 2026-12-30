@@ -39,6 +39,7 @@ use crate::{
         ResolvedSetup, SettingsProfiles,
     },
     xml::{self, XmlNode},
+    Missing, ModuleLink,
 };
 
 #[derive(Default, Clone, Debug)]
@@ -53,6 +54,15 @@ pub struct MavenImport {
     /// 模块目录 → 模块自己的版本
     pub versions: FxHashMap<PathBuf, String>,
     pub(crate) notes: MavenNotes,
+    /// 各模块在 `unresolved` 之外缺的东西，写成给用户看的样子
+    pub(crate) incomplete: Vec<Missing>,
+    /// 读不了的模块：reactor 里列出的没有编号
+    pub(crate) unread_modules: Vec<(Option<ModuleId>, PathBuf)>,
+    /// 这次导入里 Maven 失败的原因
+    pub(crate) failure: Option<String>,
+    /// 模块的依赖库的 POM 继承或导入了本地仓库里没有的 POM。Maven 也找不到时只是跳过，所以只有没能运行
+    /// Maven 去下载时才算进 `incomplete`
+    library_poms: Vec<(ModuleId, String)>,
     facts: CombineFacts,
 }
 
@@ -163,10 +173,10 @@ struct IncompleteModule {
     direct: Vec<MissingArtifact>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Coord {
-    group: String,
-    artifact: String,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Coord {
+    pub(crate) group: String,
+    pub(crate) artifact: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2024,6 +2034,10 @@ struct Effective {
     invalid: bool,
     /// 这个 POM 和它继承的父 POM
     files: Vec<PathBuf>,
+    /// 继承链上找不到的父 POM 和导入的 BOM，写成给用户看的样子
+    missing_poms: Vec<String>,
+    /// 自己的 `<modules>`，不继承
+    modules: Vec<String>,
 }
 
 /// `value` 里 Maven 也肯定插值不出来的 `${..}`。系统属性、环境变量和这里没写进属性表的
@@ -2325,7 +2339,7 @@ pub(crate) fn combine_scope(parent: Scope, child: Scope) -> Option<Scope> {
     })
 }
 
-fn is_excluded(exclusions: &[Coord], coord: &Coord) -> bool {
+pub(crate) fn is_excluded(exclusions: &[Coord], coord: &Coord) -> bool {
     exclusions.iter().any(|e| {
         (e.group == "*" || e.group == coord.group)
             && (e.artifact == "*" || e.artifact == coord.artifact)
@@ -2391,6 +2405,9 @@ struct Resolver<'a> {
     other_parents: FxHashSet<MissingArtifact>,
     /// 正在解析的模块直接声明的依赖里缺的
     missing_direct: Vec<MissingArtifact>,
+    /// 正在解析的模块的 [`MavenImport::incomplete`] 和 [`MavenImport::library_poms`]
+    incomplete: Vec<Missing>,
+    library_poms: Vec<String>,
     /// 工程自己的 POM 导入的 BOM 有找不到的
     missing_bom: bool,
     /// [`Resolver::relocate`] 的结果：(坐标, 版本, `expand_own`) → relocation 之后的 (坐标, 版本)
@@ -3155,7 +3172,13 @@ impl Resolver<'_> {
             ..Effective::default()
         };
         eff.files.push(pom_path.to_path_buf());
+        eff.modules.clone_from(&raw.modules);
+        if let (Some(p), None) = (&raw.parent, &parent) {
+            eff.missing_poms
+                .push(format!("{}:{}:{} (pom)", p.group, p.artifact, p.version));
+        }
         if let Some(parent) = &parent {
+            eff.missing_poms.clone_from(&parent.missing_poms);
             eff.files.extend(parent.files.iter().cloned());
             eff.properties = parent.properties.clone();
             for (key, value) in &parent.shadowed_properties {
@@ -3280,6 +3303,7 @@ impl Resolver<'_> {
                 .as_deref()
                 .map(|v| self.resolve_version(&bom.group, &bom.artifact, v, ".pom"))
             else {
+                eff.missing_poms.push(no_version(&bom));
                 continue;
             };
             self.repository_modules.insert(bom.coord());
@@ -3292,6 +3316,8 @@ impl Resolver<'_> {
             match self.effective_as(&path, depth + 1, bom_role, false) {
                 Some(imported) => {
                     eff.incomplete |= imported.incomplete;
+                    eff.missing_poms
+                        .extend(imported.missing_poms.iter().cloned());
                     if imported.invalid {
                         invalid_bom = Some(format!("{}:{}", bom.group, bom.artifact));
                     }
@@ -3299,8 +3325,14 @@ impl Resolver<'_> {
                 }
                 // 依赖库自己（或它的父 POM）导入的 BOM 只影响它没写版本号的那些传递依赖，
                 // Maven 遇到这种缺件也只是跳过：不算缺件，免得为此去跑 `mvn`
-                None if pom_path.starts_with(&self.repo) => eff.incomplete = true,
+                None if pom_path.starts_with(&self.repo) => {
+                    eff.incomplete = true;
+                    eff.missing_poms
+                        .push(format!("{}:{}:{version} (pom)", bom.group, bom.artifact));
+                }
                 None => {
+                    eff.missing_poms
+                        .push(format!("{}:{}:{version} (pom)", bom.group, bom.artifact));
                     self.missing_bom = true;
                     self.note_missing(MissingArtifact {
                         group: bom.group.clone(),
@@ -3312,6 +3344,8 @@ impl Resolver<'_> {
                 }
             }
         }
+        // 几个 BOM 常常导入同一个
+        eff.missing_poms = distinct(std::mem::take(&mut eff.missing_poms));
         eff.managed.imported = self.imported_managed(imported_boms);
 
         eff.groovy_sources |= raw.groovy_sources;
@@ -3506,13 +3540,23 @@ impl Resolver<'_> {
             PomRole::Descriptor
         };
         let Some(dep_pom) = self.effective_as(&pom_path, 0, role, role == PomRole::Module) else {
+            // 只用来带进它的依赖的 POM 读不了：那些依赖全都缺
+            if pending.dep.kind.as_deref() == Some("pom") && pom_path.probe_file() {
+                self.incomplete.push(Missing {
+                    scope: pending.scope,
+                    transitive: !is_optional(&root.deps[pending.tree_path[0]]),
+                    ..Missing::new(pom_path.display().to_string())
+                });
+            }
             return;
         };
+        self.library_poms
+            .extend(dep_pom.missing_poms.iter().cloned());
         if dep_pom.invalid {
             return;
         }
         for (position, transitive) in dep_pom.deps.iter().enumerate() {
-            if transitive.optional.as_deref().map(str::trim) == Some("true") {
+            if is_optional(transitive) {
                 continue;
             }
             let t_coord = transitive.coord();
@@ -3553,6 +3597,15 @@ impl Resolver<'_> {
                         .map(|_| (String::new(), None))
                 });
             let Some((version, hard_requirement)) = version else {
+                // 依赖库的 POM 写错了时 Maven 也只是跳过
+                if role == PomRole::Module {
+                    self.incomplete.push(Missing {
+                        coord: t_coord,
+                        scope,
+                        transitive: !is_optional(&root.deps[pending.tree_path[0]]),
+                        ..Missing::new(no_version(transitive))
+                    });
+                }
                 continue;
             };
 
@@ -3625,6 +3678,13 @@ impl Resolver<'_> {
                     dep.artifact,
                     root.artifact
                 ));
+                let scope = managed.and_then(|m| m.scope.as_deref());
+                self.incomplete.push(Missing {
+                    coord: dep.coord(),
+                    scope: parse_scope(dep.scope.as_deref().or(scope)),
+                    transitive: !is_optional(dep),
+                    ..Missing::new(no_version(dep))
+                });
                 continue;
             };
             let raw_scope = dep
@@ -3654,6 +3714,7 @@ impl Resolver<'_> {
             });
         }
 
+        let direct_incomplete = self.incomplete.len();
         while let Some(pending) = queue.pop_front() {
             // 老构件在本地仓库里可能只有指向新坐标的 relocation POM：和 Maven 一样改按新坐标找
             let (coord, version) = if pending.system_path.is_some()
@@ -3721,6 +3782,12 @@ impl Resolver<'_> {
                         sources: None,
                         scope: pending.scope,
                     });
+                } else {
+                    self.incomplete.push(Missing {
+                        scope: pending.scope,
+                        transitive: !is_optional(&root.deps[pending.tree_path[0]]),
+                        ..Missing::new(jar.display().to_string())
+                    });
                 }
                 seen.insert(
                     key,
@@ -3782,7 +3849,11 @@ impl Resolver<'_> {
                     result.push(ResolvedDep::Missing {
                         group: coord.group.clone(),
                         artifact: coord.artifact.clone(),
+                        // `exe` 没有自己的扩展名规则，按 jar 算
+                        on_class_path: kind != "exe" && artifact_extension(kind) == "jar",
                         scope: pending.scope,
+                        exclusions: pending.exclusions.clone(),
+                        transitive: !is_optional(&root.deps[pending.tree_path[0]]),
                     });
                 }
             } else if !self
@@ -3790,6 +3861,15 @@ impl Resolver<'_> {
                 .probe_file()
             {
                 // `<type>pom</type>` 的依赖只用来带进它的依赖：POM 不在时那些依赖全都缺，要报出来
+                self.incomplete.push(Missing {
+                    coord: coord.clone(),
+                    scope: pending.scope,
+                    transitive: !is_optional(&root.deps[pending.tree_path[0]]),
+                    ..Missing::new(format!(
+                        "{}:{}:{version} (pom)",
+                        coord.group, coord.artifact
+                    ))
+                });
                 self.note_missing(MissingArtifact {
                     group: coord.group.clone(),
                     artifact: coord.artifact.clone(),
@@ -3814,6 +3894,25 @@ impl Resolver<'_> {
             );
             self.enqueue_transitives(root, &coord, &version, &pending, &mut queue);
         }
+        // 从别的路径拿到了的不缺
+        let found: FxHashSet<Coord> = match self.incomplete.len() > direct_incomplete {
+            true => {
+                let found = seen.keys().filter(|(_, _, kind, _)| *kind != "pom");
+                let coord = |group: &String, artifact: &String| Coord {
+                    group: group.clone(),
+                    artifact: artifact.clone(),
+                };
+                found
+                    .map(|(group, artifact, ..)| coord(group, artifact))
+                    .collect()
+            }
+            false => FxHashSet::default(),
+        };
+        let mut index = 0;
+        self.incomplete.retain(|missing| {
+            index += 1;
+            index <= direct_incomplete || !found.contains(&missing.coord)
+        });
 
         // Do not replay speculative constraints into the old queue: the
         // chosen version can have an entirely different dependency tree. The
@@ -3862,6 +3961,19 @@ impl Resolver<'_> {
         ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
         ordered.into_iter().map(|(_, dep)| dep).collect()
     }
+}
+
+fn is_optional(dep: &RawDep) -> bool {
+    dep.optional.as_deref().map(str::trim) == Some("true")
+}
+
+fn no_version(dep: &RawDep) -> String {
+    base_db::tr!(
+        "{}:{}（没有版本号）",
+        "{}:{} (no version)",
+        dep.group,
+        dep.artifact
+    )
 }
 
 /// 依赖类型对应的文件扩展名。只有 POM 和已知的非 jar 归档类型按类型名取扩展名，
@@ -3959,7 +4071,11 @@ enum ResolvedDep {
     Missing {
         group: String,
         artifact: String,
+        on_class_path: bool,
         scope: Scope,
+        exclusions: Arc<Vec<Coord>>,
+        /// 依赖这个模块的模块也用得到
+        transitive: bool,
     },
 }
 
@@ -4041,13 +4157,19 @@ fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(
     visit(pom_path, &raw);
     let dir = pom_path.parent().unwrap_or(Path::new("."));
     for module in &raw.modules {
-        let mut path = dir.join(module);
-        if path.probe_dir() {
-            path = path.join("pom.xml");
-        }
+        let path = module_pom(dir, module);
         if path.probe_file() {
             visit_reactor(&path, out, visit);
         }
+    }
+}
+
+/// `<module>` 指的 POM：写的是目录，或者 POM 文件自己。
+fn module_pom(dir: &Path, module: &str) -> PathBuf {
+    let path = dir.join(module);
+    match path.probe_dir() {
+        true => path.join("pom.xml"),
+        false => path,
     }
 }
 
@@ -4782,6 +4904,8 @@ struct ResolvedRoot<'a> {
     listing: Option<Listing>,
     /// 有还没让 Maven 下载过的缺件，留到后台
     fetch_deferred: bool,
+    /// 有缺件，但是没能运行 Maven 去下载
+    not_fetched: bool,
 }
 
 struct Listing {
@@ -4873,10 +4997,20 @@ impl ResolvedRoot<'_> {
                 listing.failure = failure;
                 self.import = import(listing.lists.get_or_insert_default());
             }
+            self.import.failure.clone_from(&listing.failure);
             // 列出了依赖之后才失败的（build-classpath）不用提示
             if !self.import.notes.failed.is_empty() {
                 self.import.notes.reasons.extend(listing.failure.take());
             }
+        }
+        if self.not_fetched {
+            let library_poms = std::mem::take(&mut self.import.library_poms);
+            let library_poms = library_poms.into_iter();
+            let missing = library_poms.map(|(module, name)| Missing {
+                module,
+                ..Missing::new(name)
+            });
+            self.import.incomplete.extend(missing);
         }
         tracing::info!(
             "Maven 工程 {} 导入完成，用时 {} ms",
@@ -4918,8 +5052,10 @@ fn resolve_root<'a>(
         start.elapsed().as_millis(),
         missing.len()
     );
+    let not_fetched = std::cell::Cell::new(false);
     let done = |poms, import, listing, fetch_deferred| {
         Some(ResolvedRoot {
+            not_fetched: not_fetched.get(),
             root,
             settings,
             poms,
@@ -4934,6 +5070,7 @@ fn resolve_root<'a>(
     }
     if !root.use_cli {
         tracing::info!("maven.useCli 已关闭，不运行 Maven 下载缺件");
+        not_fetched.set(true);
         return done(poms, import, None, false);
     }
     // 不能直接在模块目录里让 Maven 解析依赖：兄弟模块没有 install 到本地仓库时整个解析都会失败。
@@ -4976,7 +5113,9 @@ fn resolve_root<'a>(
             batch[0].artifact,
             batch[0].version
         );
-        fetch_artifacts(root_pom, &batch, &repositories, setup);
+        if !fetch_artifacts(root_pom, &batch, &repositories, setup) {
+            not_fetched.set(true);
+        }
         if maven_cancelled() {
             // 没有下载完，不能记成下载不到
             return done(poms, import, None, false);
@@ -5407,13 +5546,13 @@ fn fetch_pom(
     pom
 }
 
-/// 让 Maven 把 `artifacts` 下载进本地仓库。
+/// 让 Maven 把 `artifacts` 下载进本地仓库。返回 Maven 有没有运行起来。
 fn fetch_artifacts(
     root_pom: &Path,
     artifacts: &[MissingArtifact],
     repositories: &[(String, String)],
     setup: &ResolvedSetup,
-) {
+) -> bool {
     let root_dir = root_pom.parent().unwrap_or(Path::new("."));
     let dir = temporary_dir("fetch");
     let pom = dir.join("pom.xml");
@@ -5441,7 +5580,7 @@ fn fetch_artifacts(
                 ),
             )
     };
-    if written {
+    let ran = written && {
         // 其中有下载不到的构件时 Maven 会报错，但能下载的那些已经放进了本地仓库；
         // `-fae`：一组失败了也接着下载其他组
         let reason = format!("本地仓库里缺 {} 个构件，让 Maven 下载", artifacts.len());
@@ -5454,9 +5593,11 @@ fn fetch_artifacts(
                 .arg(&pom)
                 .arg("dependency:resolve"),
             &reason,
-        );
-    }
+        )
+        .is_some()
+    };
     let _ = std::fs::remove_dir_all(&dir);
+    ran
 }
 
 fn write_file(path: &Path, text: &str) -> bool {
@@ -5612,6 +5753,8 @@ fn resolve_once(
         repository_modules: FxHashSet::default(),
         other_parents: FxHashSet::default(),
         missing_direct: Vec::new(),
+        incomplete: Vec::new(),
+        library_poms: Vec::new(),
         missing_bom: false,
         relocations: FxHashMap::default(),
         imported_managed: FxHashMap::default(),
@@ -5646,9 +5789,12 @@ fn resolve_once(
 
     // 以 Require-Bundle 依赖了别的工作区插件的模块：插件之间的依赖没有展开传递依赖
     let mut bundle_users: Vec<ModuleId> = Vec::new();
+    let mut bundle_links: Vec<ModuleLink> = Vec::new();
     for pom in poms {
         let missing_before = resolver.missing_hits;
+        let id = ModuleId(import.modules.len() as u32);
         let Some(eff) = resolver.effective(pom, 0) else {
+            import.unread_modules.push((Some(id), pom.clone()));
             // 保持模块下标与 poms 对齐
             import.modules.push(ModuleData {
                 name: pom.display().to_string(),
@@ -5687,6 +5833,20 @@ fn resolve_once(
         let listed = cli_lists
             .filter(|_| module_missing)
             .map(|lists| lists.get(&eff.dir));
+        for module in &eff.modules {
+            let pom = module_pom(&eff.dir, module);
+            if !module_index.contains_key(pom.as_path()) {
+                import.unread_modules.push((None, pom));
+            }
+        }
+        let mut incomplete = std::mem::take(&mut resolver.incomplete);
+        let mut library_poms = std::mem::take(&mut resolver.library_poms);
+        incomplete.extend(eff.missing_poms.iter().cloned().map(Missing::new));
+        if let Some(Some(_)) = listed {
+            // Maven 解析出来了
+            incomplete.clear();
+            library_poms.clear();
+        }
         if let Some(Some(listed)) = listed {
             // Maven 解析出的依赖是完整的、仲裁过的，代替静态解析的结果
             let this = module_index.get(pom.as_path()).copied();
@@ -5717,6 +5877,14 @@ fn resolve_once(
                         continue;
                     }
                     let Some(jar) = dep.file.clone().filter(|f| f.probe_file()) else {
+                        incomplete.push(Missing {
+                            coord,
+                            scope: dep.scope,
+                            ..Missing::new(format!(
+                                "{}:{}:{}",
+                                dep.group, dep.artifact, dep.version
+                            ))
+                        });
                         continue;
                     };
                     let sources =
@@ -5785,19 +5953,26 @@ fn resolve_once(
                 ResolvedDep::Missing {
                     group,
                     artifact,
+                    on_class_path,
                     scope,
+                    exclusions,
+                    transitive,
                 } => import.unresolved.push(crate::UnresolvedDep {
                     module: ModuleId(import.modules.len() as u32),
                     group,
                     artifact,
+                    on_class_path,
                     scope,
+                    exclusions,
+                    transitive,
                 }),
             }
         }
 
         // Eclipse 插件（Tycho）的依赖写在 MANIFEST.MF 里
         let mut missing_bundles: Vec<String> = Vec::new();
-        for bundle in crate::eclipse::required_bundles(&eff.dir) {
+        for required in crate::eclipse::required_bundles(&eff.dir) {
+            let bundle = required.name;
             let target = match bundle_modules.get(&bundle) {
                 Some(&id) if Some(&id) == module_index.get(pom.as_path()) => None,
                 Some(&id) => Some(DependencyTarget::Module(id)),
@@ -5811,8 +5986,16 @@ fn resolve_once(
             };
             match target {
                 Some(target) => {
-                    if matches!(target, DependencyTarget::Module(_)) {
+                    if let DependencyTarget::Module(target) = target {
                         bundle_users.push(ModuleId(import.modules.len() as u32));
+                        bundle_links.push(ModuleLink {
+                            user: ModuleId(import.modules.len() as u32),
+                            target,
+                            scope: Scope::Compile,
+                            exclusions: Arc::default(),
+                            transitive: required.reexport,
+                            sees_all: required.host,
+                        });
                     }
                     if !dependencies.iter().any(|d: &Dependency| d.target == target) {
                         dependencies.push(Dependency {
@@ -5821,7 +6004,15 @@ fn resolve_once(
                         });
                     }
                 }
-                None if !bundle_modules.contains_key(&bundle) => missing_bundles.push(bundle),
+                None if !bundle_modules.contains_key(&bundle) => {
+                    if !required.optional {
+                        incomplete.push(Missing {
+                            transitive: required.reexport,
+                            ..Missing::new(bundle.clone())
+                        });
+                    }
+                    missing_bundles.push(bundle);
+                }
                 None => {}
             }
         }
@@ -5833,6 +6024,16 @@ fn resolve_once(
                 missing_bundles.join(", ")
             ));
         }
+        let incomplete = incomplete.into_iter();
+        let incomplete = incomplete.map(|missing| Missing {
+            module: id,
+            ..missing
+        });
+        import.incomplete.extend(incomplete);
+        let library_poms = distinct(library_poms).into_iter();
+        import
+            .library_poms
+            .extend(library_poms.map(|name| (id, name)));
 
         let mut roots = source_roots(&eff);
         for root in crate::eclipse::source_roots(&eff.dir) {
@@ -5875,6 +6076,8 @@ fn resolve_once(
     // 是否 `visibility:=reexport` 没有区分，宽松地按传递依赖处理
     bundle_users.dedup();
     crate::inherit_module_dependencies(&mut import.modules, &bundle_users);
+    let inherited = crate::inherit_missing(&import.incomplete, &bundle_links, |_, _| false);
+    import.incomplete.extend(inherited);
     import.messages = resolver.messages;
     import.notes.missing = resolver.missing_names;
     import.facts.repository_modules = resolver.repository_modules;
@@ -5912,6 +6115,10 @@ mod tests {
                 toolchain_jdk,
                 versions,
                 notes,
+                incomplete,
+                unread_modules,
+                failure,
+                library_poms,
                 facts,
             } = import;
             let CombineFacts {
@@ -5926,6 +6133,7 @@ mod tests {
                     "{modules:#?} {libraries:#?} {messages:#?} {unresolved:#?} {toolchain_jdk:?}"
                 ),
                 format!("{notes:#?} {incomplete_modules:#?} {unreadable:?}"),
+                format!("{incomplete:#?} {unread_modules:#?} {failure:?} {library_poms:#?}"),
                 sorted(versions).join("\n"),
                 sorted(repository_modules).join("\n"),
                 sorted(files).join("\n"),
@@ -6429,6 +6637,8 @@ mod tests {
             repository_modules: FxHashSet::default(),
             other_parents: FxHashSet::default(),
             missing_direct: Vec::new(),
+            incomplete: Vec::new(),
+            library_poms: Vec::new(),
             missing_bom: false,
             relocations: FxHashMap::default(),
             imported_managed: FxHashMap::default(),
@@ -9733,6 +9943,100 @@ mod tests {
 
     fn needs(list: &str) -> String {
         format!("<dependencies>{list}</dependencies>")
+    }
+
+    fn raw_pom(artifact: &str, body: &str) -> String {
+        format!("<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>{body}</project>")
+    }
+
+    /// 几个 BOM 导入同一个时，它缺的只记一次：否则每多一层就翻倍。
+    #[test]
+    fn shared_boms_report_what_they_miss_once() {
+        let dir = temp_dir("shared-boms");
+        let repo = dir.join("repo");
+        let imports = |names: &[String]| {
+            let import = |name: &String| dep(name, "<type>pom</type><scope>import</scope>");
+            let list: String = names.iter().map(import).collect();
+            format!(
+                "<dependencyManagement><dependencies>{list}</dependencies></dependencyManagement>"
+            )
+        };
+        let layer = |index: usize| ["a", "b"].map(|name| format!("{name}{index}"));
+        for index in 0..6 {
+            let next = match index {
+                5 => vec!["gone".to_owned()],
+                _ => layer(index + 1).to_vec(),
+            };
+            for name in layer(index) {
+                write(
+                    &repo.join(format!("g/{name}/1/{name}-1.pom")),
+                    &raw_pom(&name, &imports(&next)),
+                );
+            }
+        }
+        let app = dir.join("app/pom.xml");
+        write(&app, &raw_pom("app", &imports(&layer(0))));
+        let mut resolver = resolver(repo);
+        let eff = resolver.effective(&app, 0).unwrap();
+        assert_eq!(eff.missing_poms, ["g:gone:1 (pom)"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Maven 运行过之后：列出的依赖代替静态解析的结果，列出来但是不存在的 jar 仍然缺；没有列出的模块
+    /// 带着失败的原因。
+    #[test]
+    fn what_maven_lists_decides_whether_a_module_is_incomplete() {
+        let dir = temp_dir("incomplete-listed");
+        let repo = dir.join("repo");
+        let modules =
+            "<packaging>pom</packaging><modules><module>fine</module><module>gone</module><module>failed</module></modules>";
+        root(&dir, "agg", modules);
+        let agg = dir.join("agg");
+        for name in ["fine", "gone", "failed"] {
+            root(&agg, name, &needs(&dep("absent", "")));
+        }
+        let list = |jar: &Path| {
+            format!(
+                "   g:absent:jar:1:compile:{}
+",
+                jar.display()
+            )
+        };
+        let jar = dir.join("elsewhere/absent-1.jar");
+        write(&jar, "");
+        let lists = vec![
+            (agg.join("fine"), list(&jar)),
+            (agg.join("gone"), list(&dir.join("none.jar"))),
+        ];
+        let answer = (
+            lists,
+            "[ERROR] offline
+"
+            .to_owned(),
+        );
+        let _maven = FakeMaven::new(vec![("agg", answer)], Answer::default());
+        let setup = ResolvedSetup {
+            repo,
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let import = import_with(&agg.join("pom.xml"), true, None, &setup).unwrap();
+        let name = |module: ModuleId| import.modules[module.0 as usize].name.as_str();
+        let incomplete = import.incomplete.iter();
+        let incomplete: Vec<_> = incomplete
+            .map(|missing| (name(missing.module), missing.name.as_str()))
+            .collect();
+        assert_eq!(incomplete, [("gone", "g:absent:1")]);
+        let unresolved: Vec<_> = import
+            .unresolved
+            .iter()
+            .map(|dep| name(dep.module))
+            .collect();
+        assert_eq!(unresolved, ["failed"]);
+        let failure = import.failure.unwrap();
+        assert!(failure.ends_with("offline"), "{failure}");
+        assert!(import.unread_modules.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// issue #821：没有安装的兄弟工程让几个工程都解析不出依赖时，只运行一次 Maven 来确认；重新导入时

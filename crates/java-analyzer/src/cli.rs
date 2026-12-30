@@ -1,8 +1,10 @@
 //! 命令行子命令：不经过 LSP，直接对磁盘上的代码做解析 / 分析并输出统计。
 
+mod check;
 mod completion_stats;
 mod format;
 
+pub use check::check;
 pub use format::format;
 
 use std::{
@@ -220,6 +222,10 @@ pub fn classpath(root: &Path, filter: Option<&str>) -> anyhow::Result<()> {
 
 /// `java-analyzer analysis-stats <工程路径>...`：多个路径按多根工作区合并导入。
 pub fn analysis_stats(roots: &[PathBuf]) -> anyhow::Result<()> {
+    on_analysis_pool(|| analysis_stats_impl(roots))
+}
+
+fn on_analysis_pool<T: Send>(run: impl FnOnce() -> anyhow::Result<T> + Send) -> anyhow::Result<T> {
     // Deep inference recursion blows the default 2 MB thread stack in debug builds on
     // large real sources (the `java.base` tree ends with a stack overflow; release builds
     // are fine). Run the command on a dedicated pool whose workers get a larger stack;
@@ -229,7 +235,105 @@ pub fn analysis_stats(roots: &[PathBuf]) -> anyhow::Result<()> {
         .stack_size(64 * 1024 * 1024)
         .build()
         .map_err(|err| anyhow::anyhow!("failed to build the analysis thread pool: {err}"))?;
-    pool.install(|| analysis_stats_impl(roots))
+    pool.install(run)
+}
+
+/// 导入的工程和它的源码，已经放进分析库。
+struct Workspace {
+    host: AnalysisHost,
+    vfs: Vfs,
+    file_ids: Vec<ide::FileId>,
+    file_kinds: Vec<(ide::FileId, FileKind)>,
+    file_meta: Vec<(ide::FileId, FileChange)>,
+}
+
+impl Workspace {
+    fn new(
+        graph: base_db::ProjectGraph,
+        class_path: base_db::ClassPaths,
+        files: Vec<vfs::LoadedFile>,
+    ) -> Workspace {
+        let graph = Arc::new(graph);
+        let mut vfs = Vfs::default();
+        let mut change = Change {
+            project: Some(graph.clone()),
+            class_paths: Some(Arc::new(class_path)),
+            ..Change::default()
+        };
+        // Spring 配置文件：归到模块根是其最长前缀的那个模块
+        let module_roots: Vec<PathBuf> = graph.modules.iter().map(|m| m.root.clone()).collect();
+        let resources: Vec<base_db::ResourceFile> = vfs::load_spring_configs(&module_roots)
+            .into_iter()
+            .chain(vfs::load_dir_configs(
+                &module_roots,
+                &graph.all_source_roots(),
+            ))
+            .map(|file| {
+                let module = graph
+                    .modules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| file.path.starts_with(&m.root))
+                    .max_by_key(|(_, m)| m.root.components().count())
+                    .map(|(i, _)| base_db::ModuleId(i as u32));
+                base_db::ResourceFile {
+                    file_id: vfs.set_disk_contents(&file.path, Some(file.text.clone())),
+                    name: file
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into())
+                        .unwrap_or_default(),
+                    dir: base_db::file_dir(&file.path.to_string_lossy()),
+                    module,
+                    text: Arc::from(file.text),
+                }
+            })
+            .collect();
+        let loaded: Vec<PathBuf> = resources
+            .iter()
+            .map(|file| Path::new(file.dir.as_str()).join(file.name.as_str()))
+            .collect();
+        change.resources = Some(Arc::new(resources));
+        change.lombok_configs = Some(Arc::new(
+            vfs::load_lombok_configs(&graph.all_source_roots(), &loaded)
+                .into_iter()
+                .map(Arc::from)
+                .collect(),
+        ));
+        let mut file_ids = Vec::with_capacity(files.len());
+        let mut file_kinds = Vec::with_capacity(files.len());
+        // 编辑后延迟的抽样要原样写回文件，记下每个文件的名字和角色
+        let mut file_meta: Vec<(ide::FileId, FileChange)> = Vec::with_capacity(files.len());
+        let source_roots = graph.source_root_index();
+        for file in files {
+            let kind = match source_roots.get(&file.path) {
+                Some(&(module, root)) => FileKind::Workspace {
+                    module: Some(module),
+                    root,
+                },
+                None => FileKind::Workspace {
+                    module: None,
+                    root: SourceRootKind::Main,
+                },
+            };
+            let file_id = vfs.set_disk_contents(&file.path, Some(file.text.clone()));
+            let file_change =
+                FileChange::at_path(&file.path.to_string_lossy(), Arc::from(file.text), kind);
+            file_meta.push((file_id, file_change.clone()));
+            change.files.push((file_id, Some(file_change)));
+            file_ids.push(file_id);
+            file_kinds.push((file_id, kind));
+        }
+        let mut host = AnalysisHost::new();
+        host.apply_change(change);
+        Workspace {
+            host,
+            vfs,
+            file_ids,
+            file_kinds,
+            file_meta,
+        }
+    }
 }
 
 fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
@@ -304,79 +408,13 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
         )
     );
 
-    let graph = Arc::new(project.graph);
-    let mut vfs = Vfs::default();
-    let mut change = Change {
-        project: Some(graph.clone()),
-        class_paths: Some(Arc::new(class_path)),
-        ..Change::default()
-    };
-    // Spring 配置文件：归到模块根是其最长前缀的那个模块
-    let module_roots: Vec<PathBuf> = graph.modules.iter().map(|m| m.root.clone()).collect();
-    let resources: Vec<base_db::ResourceFile> = vfs::load_spring_configs(&module_roots)
-        .into_iter()
-        .chain(vfs::load_dir_configs(
-            &module_roots,
-            &graph.all_source_roots(),
-        ))
-        .map(|file| {
-            let module = graph
-                .modules
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| file.path.starts_with(&m.root))
-                .max_by_key(|(_, m)| m.root.components().count())
-                .map(|(i, _)| base_db::ModuleId(i as u32));
-            base_db::ResourceFile {
-                file_id: vfs.set_disk_contents(&file.path, Some(file.text.clone())),
-                name: file
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into())
-                    .unwrap_or_default(),
-                dir: base_db::file_dir(&file.path.to_string_lossy()),
-                module,
-                text: Arc::from(file.text),
-            }
-        })
-        .collect();
-    let loaded: Vec<PathBuf> = resources
-        .iter()
-        .map(|file| Path::new(file.dir.as_str()).join(file.name.as_str()))
-        .collect();
-    change.resources = Some(Arc::new(resources));
-    change.lombok_configs = Some(Arc::new(
-        vfs::load_lombok_configs(&graph.all_source_roots(), &loaded)
-            .into_iter()
-            .map(Arc::from)
-            .collect(),
-    ));
-    let mut file_ids = Vec::with_capacity(files.len());
-    let mut file_kinds = Vec::with_capacity(files.len());
-    // 编辑后延迟的抽样要原样写回文件，记下每个文件的名字和角色
-    let mut file_meta: Vec<(ide::FileId, FileChange)> = Vec::with_capacity(files.len());
-    let source_roots = graph.source_root_index();
-    for file in files {
-        let kind = match source_roots.get(&file.path) {
-            Some(&(module, root)) => FileKind::Workspace {
-                module: Some(module),
-                root,
-            },
-            None => FileKind::Workspace {
-                module: None,
-                root: SourceRootKind::Main,
-            },
-        };
-        let file_id = vfs.set_disk_contents(&file.path, Some(file.text.clone()));
-        let file_change =
-            FileChange::at_path(&file.path.to_string_lossy(), Arc::from(file.text), kind);
-        file_meta.push((file_id, file_change.clone()));
-        change.files.push((file_id, Some(file_change)));
-        file_ids.push(file_id);
-        file_kinds.push((file_id, kind));
-    }
-    let mut host = AnalysisHost::new();
-    host.apply_change(change);
+    let Workspace {
+        mut host,
+        vfs,
+        file_ids,
+        file_kinds,
+        file_meta,
+    } = Workspace::new(project.graph, class_path, files);
     let analysis = host.analysis(ide::WindowScope::All);
 
     let start = Instant::now();
