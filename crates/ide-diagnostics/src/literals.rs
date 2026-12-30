@@ -59,19 +59,33 @@ fn literal_error(token: &SyntaxToken) -> Option<(TextRange, String)> {
                 }
                 return whole(message);
             }
-            let mut chars = inner.chars();
-            match (token.kind(), chars.next(), chars.next()) {
-                (SyntaxKind::CHAR_LITERAL, Some(c), None) if c.len_utf16() == 2 => {
-                    whole(base_db::tr!(
+            (token.kind() == SyntaxKind::CHAR_LITERAL && multiple_char_units(inner))
+                .then(|| {
+                    base_db::tr!(
                         "字符字面量包含多个 UTF-16 代码单元",
                         "character literal contains more than one UTF-16 code unit"
-                    ))
-                }
-                _ => None,
-            }
+                    )
+                })
+                .and_then(whole)
         }
         _ => None,
     }
+}
+
+/// 已检查转义是否合法。普通转义占两个源码字符；八进制转义最多三位，
+/// 首位大于 3 时最多两位。只需判断第一个码元之后是否还有内容。
+fn multiple_char_units(inner: &str) -> bool {
+    let Some(rest) = inner.strip_prefix('\\') else {
+        return inner.encode_utf16().nth(1).is_some();
+    };
+    let Some(&first) = rest.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(first, b'0'..=b'7') {
+        return rest.len() > 1;
+    }
+    let limit = if first <= b'3' { 3 } else { 2 };
+    rest.len() > limit || !rest.bytes().all(|b| matches!(b, b'0'..=b'7'))
 }
 
 /// `inner` 里第一个非法转义的字节偏移和长度。`\s` 是 Java 15 加的，这里不分语言级别，一律不报。

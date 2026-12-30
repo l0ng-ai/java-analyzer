@@ -3068,6 +3068,41 @@ class Main {
             .collect()
     }
 
+    #[test]
+    fn char_width_after_escapes() {
+        for (inner, invalid) in [
+            ("ab", true),
+            ("水a", true),
+            (r"\nX", true),
+            (r"\400", true),
+            (r"\08", true),
+            (r"\0000", true),
+            (r"a\u0062", true),
+            ("😀", true),
+            (r"\0", false),
+            (r"\77", false),
+            (r"\377", false),
+            (r"\s", false),
+            (r"\'", false),
+            (r"\\", false),
+            ("水", false),
+            (r"\u0061", false),
+        ] {
+            let literal = format!("'{inner}'");
+            let diagnostics = check(&format!("class A {{ char c = {literal}; }}"));
+            let errors: Vec<_> = diagnostics
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::IllegalLiteral)
+                .collect();
+            let expected = if invalid {
+                vec![(DiagnosticCode::IllegalLiteral, literal)]
+            } else {
+                vec![]
+            };
+            assert_eq!(errors, expected, "{inner}");
+        }
+    }
+
     /// 同 [`check`]，但返回 (代码, 诊断文案)，用来断言消息的确切文本。
     fn integer_literal_messages(text: &str) -> Vec<(DiagnosticCode, String)> {
         let fx = fixture(text);

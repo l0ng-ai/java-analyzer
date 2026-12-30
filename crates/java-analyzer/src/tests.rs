@@ -1111,6 +1111,41 @@ fn import_asks_client_to_pull_diagnostics_again() {
 }
 
 #[test]
+fn char_width_diagnostic_covers_the_whole_literal() {
+    let text = r"package app; class Main { char a = 'ab'; char b = '\377'; }";
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({"textDocument":{"diagnostic":{}}}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, MAIN);
+    wait_until_loaded(&mut client, &project);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":url,"version":2}, "contentChanges":[{"text":text}]
+        }),
+    );
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({"textDocument":{"uri":url}}),
+    );
+    let errors: Vec<_> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "illegal-literal")
+        .collect();
+    assert_eq!(errors.len(), 1, "{report}");
+    assert_eq!(errors[0]["severity"], 1);
+    assert_eq!(
+        errors[0]["range"],
+        json!({
+            "start":position_of(text, "'ab'", 0, 0), "end":position_of(text, "'ab'", 0, 4)
+        })
+    );
+    client.shutdown();
+}
+
+#[test]
 fn workspace_diagnostics_cover_closed_files() {
     let project = TempProject::new(&[
         ("java-analyzer.toml", MANUAL_CONFIG),
