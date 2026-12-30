@@ -350,6 +350,10 @@ fn overrides_by_erasure(
     kept: MethodId,
     found: MethodId,
 ) -> bool {
+    // Overloads of one class: most pairs end here, without a `method_sig` lookup
+    if kept.class == found.class {
+        return false;
+    }
     let erased = |method: MethodId| {
         let sig = method_sig(db, method);
         sig.n_type_params == 0
@@ -358,9 +362,6 @@ fn overrides_by_erasure(
                 .iter()
                 .all(|p| !p.contains_unknown() && p.erasure(db, platform) == *p)
     };
-    if kept.class == found.class {
-        return false;
-    }
     let (kept_sig, found_sig) = (method_sig(db, kept), method_sig(db, found));
     if kept_sig.params.len() != found_sig.params.len() || kept_sig.params == found_sig.params {
         return false;
