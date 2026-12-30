@@ -4041,7 +4041,7 @@ fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(
     visit(pom_path, &raw);
     let dir = pom_path.parent().unwrap_or(Path::new("."));
     for module in &raw.modules {
-        let mut path = dir.join(module);
+        let mut path = crate::without_cur_dirs(&dir.join(module));
         if path.probe_dir() {
             path = path.join("pom.xml");
         }
@@ -4053,7 +4053,7 @@ fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(
 
 /// `<sourceDirectory>` 这类配置写的源码目录。
 fn source_path(eff: &Effective, dir: &str) -> PathBuf {
-    eff.dir.join(interpolate(dir, &eff.properties))
+    crate::without_cur_dirs(&eff.dir.join(interpolate(dir, &eff.properties)))
 }
 
 fn without_parent_dirs(path: PathBuf) -> PathBuf {

@@ -406,11 +406,13 @@ pub(crate) fn inherit_module_dependencies(all: &mut [ModuleData], modules: &[bas
 }
 
 fn absolutize(base: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
+    without_cur_dirs(&base.join(path))
+}
+
+/// 去掉路径里的 `.`。`Path` 比较时本来就不看它，但按目录生效的配置和 `lombok.config` 的 `import` 比的
+/// 是字符串，文件事件里的路径也不带它。
+pub(crate) fn without_cur_dirs(path: &Path) -> PathBuf {
+    path.components().collect()
 }
 
 /// 展开 classpath 条目：jar 文件、目录（取其中的 jar）、`dir/*` 或 `dir/*.jar`。
