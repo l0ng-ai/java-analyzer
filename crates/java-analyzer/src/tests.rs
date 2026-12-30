@@ -9542,6 +9542,46 @@ fn references_locations_are_unchanged_for_classified_field_accesses() {
     client.shutdown();
 }
 
+#[test]
+fn escaped_pairs_reference_and_rename_ranges() {
+    let decl = "class A { static int 𐐀value; }";
+    let usage = r"class B { int read() { return A.\uD801\uDC00value; } }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/A.java", decl),
+        ("src/B.java", usage),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let a = project.url("src/A.java");
+    let b = project.url("src/B.java");
+    client.open(&a, decl);
+    client.open(&b, usage);
+    let pos = position_of(decl, "𐐀value", 0, 0);
+    let use_range = json!({"start": position_of(usage, r"\uD801\uDC00value", 0, 0), "end":position_of(usage, ";", 0, 0)});
+    let decl_range = json!({"start":pos, "end":position_of(decl, ";", 0, 0)});
+    let refs = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument":{"uri":a}, "position":pos, "context":{"includeDeclaration":false}
+        }),
+    );
+    assert_eq!(refs, json!([{"uri":b,"range":use_range}]));
+    let edit = client.request_raw(
+        "textDocument/rename",
+        json!({
+            "textDocument":{"uri":a}, "position":pos, "newName":"price"
+        }),
+    );
+    assert_eq!(
+        edit["changes"],
+        json!({
+            (a.as_str()):[{"range":decl_range,"newText":"price"}],
+            (b.as_str()):[{"range":use_range,"newText":"price"}]
+        })
+    );
+    client.shutdown();
+}
+
 /// 方法引用会记为 `Unknown`，但 `textDocument/references` 仍把调用点和 `::` 一起返回。
 #[test]
 fn references_locations_are_unchanged_for_calls_and_method_references() {

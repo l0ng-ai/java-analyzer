@@ -705,6 +705,19 @@ enum SearchMode {
 /// eligibility and whether it is a real identifier are determined later by the
 /// existing parser; admitting extra candidates here is harmless.
 fn potential_escape(text: &[u8], offset: usize) -> Option<(char, usize)> {
+    let (first, end) = potential_unit(text, offset)?;
+    if let Some(ch) = char::from_u32(u32::from(first)) {
+        return Some((ch, end));
+    }
+    // 翻译视图中一对代理项是一个字符；候选位置必须跨过两段原文。
+    if !(0xd800..=0xdbff).contains(&first) {
+        return None;
+    }
+    let (second, end) = potential_unit(text, end)?;
+    Some((char::decode_utf16([first, second]).next()?.ok()?, end))
+}
+
+fn potential_unit(text: &[u8], offset: usize) -> Option<(u16, usize)> {
     if text.get(offset..offset + 2)? != b"\\u" {
         return None;
     }
@@ -722,7 +735,7 @@ fn potential_escape(text: &[u8], offset: usize) -> Option<(char, usize)> {
                 _ => return None,
             };
     }
-    Some((char::from_u32(code)?, hex + 4))
+    Some((code as u16, hex + 4))
 }
 
 /// Store only raw escape locations, ordered by decoded character. Unlike
@@ -1146,6 +1159,24 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn escaped_pairs_in_search_candidates() {
+        let raw = br"a\uuD801\uDC00b";
+        assert_eq!(potential_escape(raw, 1), Some(('𐐀', 14)));
+        assert_eq!(
+            potential_escaped_names(raw, "a𐐀b", &[('𐐀', 1, 14)]),
+            [TextRange::new(0.into(), 15.into())]
+        );
+        for raw in [
+            r"\uD801",
+            r"\uDC00\uD801",
+            r"\uD801\u0041",
+            r"\uD801\\uDC00",
+        ] {
+            assert_eq!(potential_escape(raw.as_bytes(), 0), None);
         }
     }
 

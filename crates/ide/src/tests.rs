@@ -2449,6 +2449,29 @@ fn rename_record_component_rejects_incompatible_accessor() {
     assert!(text.contains("record Point(int y)"), "{text}");
 }
 
+#[test]
+fn escaped_pairs_rename_across_files() {
+    for spelling in [r"\uD801\uDC00value", r"\uuD801\uuDC00v\u0061lue"] {
+        let fx = fixture(&format!("//- /A.java\nclass A {{ static int $0𐐀value; }}\n//- /B.java\nclass B {{ int read() {{ return A.{spelling}; }} }}\n"));
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "price").unwrap();
+        assert_eq!(
+            apply_change(&fx, &change),
+            vec![
+                (
+                    "/A.java".to_owned(),
+                    "class A { static int price; }\n".to_owned()
+                ),
+                (
+                    "/B.java".to_owned(),
+                    "class B { int read() { return A.price; } }\n".to_owned()
+                ),
+            ],
+            "{spelling}"
+        );
+    }
+}
+
 /// Renaming a type parameter to a name already present in the same parameter list
 /// is refused; renaming to a free name still works.
 #[test]
