@@ -13,7 +13,7 @@ mod text_block;
 
 use std::{marker::PhantomData, sync::Arc};
 
-pub use parser::{is_connector_punctuation, translate_span, SyntaxKind, T};
+pub use parser::{is_connector_punctuation, is_ident_continue, translate_span, SyntaxKind, T};
 pub use rowan::{
     Direction, GreenNode, GreenToken, NodeOrToken, TextRange, TextSize, TokenAtOffset, WalkEvent,
 };

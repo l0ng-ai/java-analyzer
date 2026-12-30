@@ -9,6 +9,7 @@
 
 use crate::SyntaxKind::{self, *};
 use std::borrow::Cow;
+use unicode_general_category::{get_general_category, GeneralCategory as G};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
@@ -197,28 +198,66 @@ fn is_java_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C')
 }
 
-fn is_ident_start(c: char) -> bool {
-    c == '$' || is_connector_punctuation(c) || c.is_alphabetic()
-}
-
-fn is_ident_continue(c: char) -> bool {
-    c == '$' || is_connector_punctuation(c) || c.is_alphanumeric()
-}
-
-/// JLS 3.8 按 `Character.isJavaIdentifierStart`，除字母外也接受 Unicode 连接标点（Pc，`_` 是其中之一）。
-pub fn is_connector_punctuation(c: char) -> bool {
+/// JLS 3.8：与 JDK 25 的 Character.isJavaIdentifierStart/Part 一致。
+fn is_start_category(category: G) -> bool {
     matches!(
-        c,
-        '_' | '\u{203F}'
-            | '\u{2040}'
-            | '\u{2054}'
-            | '\u{FE33}'
-            | '\u{FE34}'
-            | '\u{FE4D}'
-            | '\u{FE4E}'
-            | '\u{FE4F}'
-            | '\u{FF3F}'
+        category,
+        G::UppercaseLetter
+            | G::LowercaseLetter
+            | G::TitlecaseLetter
+            | G::ModifierLetter
+            | G::OtherLetter
+            | G::LetterNumber
+            | G::CurrencySymbol
+            | G::ConnectorPunctuation
     )
+}
+
+fn is_ident_start(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphabetic() || matches!(c, '_' | '$')
+    } else {
+        is_start_category(get_general_category(c))
+    }
+}
+
+fn ignorable_control(c: char) -> bool {
+    matches!(c, '\0'..='\x08' | '\x0e'..='\x1b' | '\x7f'..='\u{9f}')
+}
+
+pub fn is_ident_continue(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || ignorable_control(c);
+    }
+    let category = get_general_category(c);
+    is_start_category(category)
+        || matches!(
+            category,
+            G::DecimalNumber | G::SpacingMark | G::NonspacingMark | G::Format
+        )
+        || ignorable_control(c)
+}
+
+pub fn is_connector_punctuation(c: char) -> bool {
+    get_general_category(c) == G::ConnectorPunctuation
+}
+
+/// 保留语法树的原始长度；比较名字、识别关键字时才去掉可忽略字符。
+fn strip_ignorable(mut text: Cow<'_, str>) -> Cow<'_, str> {
+    let ignored =
+        |c: char| ignorable_control(c) || (!c.is_ascii() && get_general_category(c) == G::Format);
+    if text.chars().any(ignored) {
+        text.to_mut().retain(|c| !ignored(c));
+    }
+    text
+}
+
+pub fn identifier_spelling(raw: &str) -> Cow<'_, str> {
+    strip_ignorable(if raw.contains('\\') {
+        Cow::Owned(translate_span(raw))
+    } else {
+        Cow::Borrowed(raw)
+    })
 }
 
 impl Lexer<'_> {
@@ -357,7 +396,7 @@ impl Lexer<'_> {
             c if is_ident_start(c) => {
                 self.eat_while(is_ident_continue);
                 let spelling = self.src.token_text(start, self.pos);
-                SyntaxKind::from_keyword(&spelling).unwrap_or(IDENT)
+                SyntaxKind::from_keyword(&strip_ignorable(spelling)).unwrap_or(IDENT)
             }
             '(' => L_PAREN,
             ')' => R_PAREN,
@@ -763,6 +802,25 @@ mod tests {
         );
         let (_, errors) = tokenize("int a\\u203Fb = 1;");
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn java_identifier_categories_and_ignored_characters() {
+        for text in [
+            "€price",
+            "cafe\u{301}",
+            "a\u{903}",
+            "Ⅳ",
+            "a١",
+            "x\u{200c}y",
+            "a\x01b",
+        ] {
+            assert_eq!(kinds(text), [IDENT], "{text:?}");
+        }
+        assert_eq!(kinds("x²"), [IDENT, ERROR_TOKEN]);
+        assert_eq!(kinds("\u{301}x"), [ERROR_TOKEN, IDENT]);
+        assert_eq!(kinds(r"cl\u200cass"), [CLASS_KW]);
+        assert_eq!(identifier_spelling(r"x\u200cy"), "xy");
     }
 
     /// JLS 3.3：`\u0020` 是空格，在分词之前就应该翻译掉。

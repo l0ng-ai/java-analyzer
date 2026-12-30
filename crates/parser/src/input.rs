@@ -61,14 +61,8 @@ impl Input {
                 let contextual = if token.kind == SyntaxKind::IDENT {
                     // token 文本里的 `\uXXXX`（JLS 3.3）翻译之后再认上下文关键字
                     let raw = &text[offset..end];
-                    let spelling;
-                    let kind_text = if raw.contains('\\') {
-                        spelling = crate::lexer::translate_span(raw);
-                        &spelling
-                    } else {
-                        raw
-                    };
-                    SyntaxKind::from_contextual_keyword(kind_text).unwrap_or(token.kind)
+                    SyntaxKind::from_contextual_keyword(&crate::lexer::identifier_spelling(raw))
+                        .unwrap_or(token.kind)
                 } else {
                     token.kind
                 };

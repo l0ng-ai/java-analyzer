@@ -461,6 +461,10 @@ fn surely_importable(ctx: &AssistCtx<'_>, class: ClassId) -> bool {
             in_source_root(db, file)
                 && file.name(db) == name
                 && class_data(db, class).is_some_and(|data| data.flags.contains(Modifiers::PUBLIC))
+                // 非法字符截断的包名（如 package a²;）不能拿来拼出 a.Message。
+                && base_db::parse(db, file).tree().package().is_some_and(|package| {
+                    package.syntax().last_token().is_some_and(|t| t.kind() == SyntaxKind::SEMICOLON)
+                })
         }
         None => false,
     };

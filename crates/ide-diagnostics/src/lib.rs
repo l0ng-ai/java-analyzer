@@ -18787,6 +18787,29 @@ import lombok.Data;
         );
     }
 
+    /// javac 和 Lombok 将带可忽略字符的注解识别为 NonNull，构造器只接受一个参数。
+    #[test]
+    fn lombok_constructor_count_ignores_format_characters_in_annotation_names() {
+        for (args, expected) in [("", 1), (r#""a""#, 0), (r#""a", 1"#, 1)] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{ void run() {{ new A({args}); }} }}
+//- /app/A.java
+package app;
+import lombok.*;
+@Data class A {{ @Non\u200cNull String s; }}
+"#
+            );
+            let mismatches = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+                .count();
+            assert_eq!(mismatches, expected, "{args}");
+        }
+    }
+
     /// 有一处不认得就不报。
     #[test]
     fn lombok_constructor_count_is_silent_when_uncertain() {
@@ -18832,8 +18855,6 @@ import lombok.Data;
             r#"import lombok.*; import static lombok.AccessLevel.NONE; @AllArgsConstructor(access = NONE) class A { String s; }"#,
             "import lombok.*; @AllArgsConstructor(access = AccessLevel.N\\u004fNE) class A { String s; }",
             r#"import lombok.*; @AllArgsConstructor(staticName = "o" + "f") class A { String s; }"#,
-            // 标识符里可以忽略的字符，解析器不认识
-            "import lombok.*; @Data class A { @Non\\u200cNull String s; }",
         ] {
             let text = format!(
                 r#"

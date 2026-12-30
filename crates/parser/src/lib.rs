@@ -13,7 +13,10 @@ mod syntax_kind;
 
 pub use crate::{
     input::Input,
-    lexer::{is_connector_punctuation, tokenize, translate_span, LexError, Token},
+    lexer::{
+        identifier_spelling, is_connector_punctuation, is_ident_continue, tokenize, translate_span,
+        LexError, Token,
+    },
     output::{Output, Step},
     syntax_kind::SyntaxKind,
 };

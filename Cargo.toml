@@ -31,6 +31,7 @@ test-fixture = { path = "crates/test-fixture" }
 
 # 第三方依赖。版本为手写，尚未经过编译确认，首次构建时可能需要调整。
 anyhow = "1"
+unicode-general-category = "=1.1.0"
 criterion = { version = "0.5", default-features = false }
 crossbeam-channel = "0.5"
 dirs = "5"

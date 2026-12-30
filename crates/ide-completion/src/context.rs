@@ -385,7 +385,7 @@ fn bind_type_param(
 }
 
 fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '$' || syntax::is_connector_punctuation(c)
+    syntax::is_ident_continue(c)
 }
 
 impl<'a> CompletionContext<'a> {

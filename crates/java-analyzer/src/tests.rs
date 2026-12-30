@@ -937,6 +937,32 @@ fn a_byte_order_mark_in_a_closed_file_is_an_error() {
 }
 
 #[test]
+fn java_identifier_definition_preserves_ignored_characters_in_range() {
+    let text = r"class Main { int €caf\u200cé; int get() { return €café; } }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Main.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Main.java");
+    client.open(&url, text);
+    let result = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument":{"uri":url}, "position":position_of(text, "€café", 0, 1)
+        }),
+    );
+    assert_eq!(
+        result,
+        json!([{"uri":url,"range":{
+            "start":position_of(text, "€caf", 0, 0),
+            "end":position_of(text, ";", 0, 0)
+        }}])
+    );
+    client.shutdown();
+}
+
+#[test]
 fn positions_in_a_library_source_do_not_count_the_byte_order_mark() {
     const WIDGET: &str = "package demo; public class Widget {}\n";
     const USE: &str = "package app;\n\nclass Use {\n    demo.Widget widget;\n}\n";
