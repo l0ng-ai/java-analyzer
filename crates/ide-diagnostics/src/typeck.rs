@@ -3195,7 +3195,7 @@ fn inherited_methods_from_ty(
 ) -> Option<Vec<InheritedMethod>> {
     let mut res = Vec::new();
     let raw = raw_inherited_from_ty(db, root);
-    for ty in all_super_tys(db, platform, root) {
+    for ty in hir::member_super_tys(db, platform, root) {
         let Ty::Class(owner, args) = &ty else {
             continue;
         };
@@ -3898,10 +3898,11 @@ fn is_unrelated_overload(
         && certainly_not_overriding(db, concrete.id, abstract_method.id)
 }
 
-/// 父类里的具体方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
+/// 父类里的方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
 /// direct implementation，按方法所在类看到的签名判断）。`B<E extends Number>` 的
 /// `on(Number)` 靠擦除覆写 `A<E>.on(E)`，到 `C extends B<Integer>` 里代换成 `on(Integer)` 后
-/// 形参就对不上了，仍然算实现。
+/// 形参就对不上了，仍然算实现。覆写它的方法自己也是抽象的（`abstract class B<T> implements A<String>`
+/// 重新声明 `put(String)`）时，只要求实现那一个。
 ///
 /// 和 javac 一样只看沿父类链最近的那个覆写方法，在它自己的类里连返回类型一起检查，到子类里
 /// 再查一遍（`Check.checkOverride`）：静态、访问级别更窄、返回类型不兼容的都不算。在子类里
@@ -3932,7 +3933,6 @@ fn implemented_in_superclass(
         return false;
     };
     if concrete.owner == class
-        || concrete.is_abstract()
         || concrete.flags.is_static()
         || param_keys_match(&concrete.keys, &abstract_method.keys)
         || concrete.rank() < abstract_method.rank()

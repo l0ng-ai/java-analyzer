@@ -23,7 +23,7 @@ pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<T
 /// Instance member lookup follows erased supertypes of a raw receiver (JLS 4.8),
 /// rather than substituting its missing arguments with Object. Keep the more
 /// permissive existing subtype traversal independent of member signatures.
-pub(crate) fn member_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
+pub fn member_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
     all_super_tys_impl::<(Ty, bool)>(db, platform, ty)
 }
 
@@ -360,9 +360,7 @@ pub(crate) fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
     if a == b {
         return true;
     }
-    let all_same = |xs: &[Ty], ys: &[Ty]| {
-        xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_type(db, x, y))
-    };
+    let same = |x: &Ty, y: &Ty| same_type(db, x, y);
     match (a, b) {
         // `? extends Object` is `?` (JLS 4.5.1)
         (Ty::Wildcard(Wildcard::Unbounded), Ty::Wildcard(Wildcard::Extends(bound)))
@@ -374,17 +372,82 @@ pub(crate) fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
             // 自己的和两边都有的。本类的实参没写全（原始类型）时仍然算不同
             let n = hir_def::class_header(db, *x).map_or(0, |d| d.type_params.len());
             let common = xs.len().min(ys.len());
-            same_class(db, *x, *y) && common >= n && all_same(&xs[..common], &ys[..common])
+            same_class(db, *x, *y)
+                && common >= n
+                && same_args(db, *x, &xs[..common], &ys[..common], &same)
         }
-        (Ty::Class(x, xs), Ty::Class(y, ys)) => same_class(db, *x, *y) && all_same(xs, ys),
+        (Ty::Class(x, xs), Ty::Class(y, ys)) => {
+            same_class(db, *x, *y) && same_args(db, *x, xs, ys, &same)
+        }
         (Ty::Array(x), Ty::Array(y)) => same_type(db, x, y),
         (Ty::Wildcard(Wildcard::Extends(x)), Ty::Wildcard(Wildcard::Extends(y)))
         | (Ty::Wildcard(Wildcard::Super(x)), Ty::Wildcard(Wildcard::Super(y))) => {
             same_type(db, x, y)
         }
-        (Ty::Intersection(xs), Ty::Intersection(ys)) => all_same(xs, ys),
+        (Ty::Intersection(xs), Ty::Intersection(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| same(x, y))
+        }
         _ => false,
     }
+}
+
+/// `class` 的两组类型实参是否相同，单个实参用 `same` 比。
+///
+/// `?` 的上界是类型参数声明的上界（JLS 4.5.1，javac `Types.containsTypeEquivalent`）：
+/// `class C<T extends Number>` 的 `C<?>` 和 `C<? extends Number>` 是同一个类型。
+pub fn same_args(
+    db: &dyn Db,
+    class: ClassId,
+    xs: &[Ty],
+    ys: &[Ty],
+    same: &dyn Fn(&Ty, &Ty) -> bool,
+) -> bool {
+    let is_declared_bound = |idx: usize, bound: &Ty| {
+        let platform = hir_def::Platform::of_class(db, class);
+        let mut subst = Subst::for_class(db, platform, class, xs);
+        let Some(&(param, _)) = subst.entries.get(idx) else {
+            return false;
+        };
+        subst.entries.retain(|(_, arg)| !arg.is_wildcard());
+        type_param_bounds(db, param)
+            .iter()
+            .any(|declared| is_strict_subtype(db, platform, &declared.subst(&subst), bound))
+    };
+    xs.len() == ys.len() && xs.iter().zip(ys).enumerate().all(|(idx, (x, y))| {
+        same(x, y)
+            || match (x, y) {
+                (Ty::Wildcard(Wildcard::Unbounded), Ty::Wildcard(Wildcard::Extends(bound)))
+                | (Ty::Wildcard(Wildcard::Extends(bound)), Ty::Wildcard(Wildcard::Unbounded)) => {
+                    is_declared_bound(idx, bound)
+                }
+                _ => false,
+            }
+    })
+}
+
+/// `sub` 确定是 `sup` 的子类型。和 [`is_subtype`] 不同，遇到类型参数、原始类型和 `Unknown` 不从宽：
+/// 用来判断两个类型相同，从宽会把重载当成覆写。每次递归 `sup` 都变小，互相引用的上界也会停。
+fn is_strict_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) -> bool {
+    if sub == sup {
+        return true;
+    }
+    let Ty::Class(target, args) = sup else {
+        return false;
+    };
+    let Some(found) = find_super_keeping_raw(db, platform, sub, *target) else {
+        return false;
+    };
+    let found = found.type_args();
+    args.is_empty()
+        || found.len() == args.len()
+            && found.iter().zip(args.iter()).all(|(found, arg)| match arg {
+                Ty::Wildcard(Wildcard::Unbounded) => true,
+                Ty::Wildcard(Wildcard::Extends(bound)) => {
+                    let found = found.upper_bound(db, platform);
+                    is_strict_subtype(db, platform, &found, bound)
+                }
+                _ => found == arg,
+            })
 }
 
 fn type_args_contained(

@@ -3003,6 +3003,124 @@ fn rename_override_does_not_refuse_undecidable_matches() {
     }
 }
 
+/// 实现和接口的方法写法不同、签名却相同的三种情况：跳转到实现、找引用和重命名都要认出来。
+#[test]
+fn override_family_follows_declared_bounds_and_raw_supertypes() {
+    let cases = [
+        (
+            "`C<?>` is `C<? extends the declared bound>`",
+            r#"
+//- /I.java
+class C<T extends Number> {}
+interface I { void run$0(C<? extends Number> c); }
+//- /X.java
+class X implements I { public void run(C<?> c) {} }
+//- /Main.java
+class Main { void f(X x, C<?> c) { x.run(c); } }
+"#,
+        ),
+        (
+            "raw subinterface with a narrower bound",
+            r#"
+//- /I.java
+interface F<V> {}
+interface P<V> extends F<V> {}
+interface I<T extends F<?>> { void run$0(T t); }
+interface J<T extends P<?>> extends I<T> {}
+//- /X.java
+class X implements J { public void run(F f) {} }
+//- /Main.java
+class Main { void f(X x, F c) { x.run(c); } }
+"#,
+        ),
+        (
+            "bounds of a generic method in another order",
+            r#"
+//- /I.java
+interface A {}
+interface B<T> {}
+interface I { <T extends A & B<T>> void run$0(T t); }
+//- /X.java
+class X implements I { public <U extends B<U> & A> void run(U u) {} }
+//- /Main.java
+class Main { <Q extends A & B<Q>> void f(X x, Q c) { x.run(c); } }
+"#,
+        ),
+    ];
+    for (name, src) in cases {
+        let fx = fixture(src);
+        let implementations =
+            navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx))
+                .map_or(0, |result| result.info.len());
+        assert_eq!(implementations, 1, "{name}");
+        let refs = references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), false)
+            .unwrap_or_default();
+        assert_eq!(refs.len(), 1, "{name}: {refs:?}");
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "go").unwrap();
+        let changed = apply_change(&fx, &change);
+        assert_eq!(changed.len(), 3, "{name}: {changed:?}");
+        assert!(
+            changed.iter().all(|(_, text)| !text.contains("run(")),
+            "{name}: {changed:?}"
+        );
+    }
+}
+
+/// 内部类继承外层类、类型实参里又提到外层类的类型参数：上界仍然相同，改名要一起改。
+#[test]
+fn rename_follows_bounds_that_mention_the_enclosing_type_parameter() {
+    let fx = fixture(
+        r#"
+//- /Node.java
+import java.util.List;
+class Node<T> {
+    <U extends T> U pick$0(U u) { return u; }
+    class Same extends Node<T> { @Override <U extends T> U pick(U u) { return u; } }
+    class Wrapped extends Node<List<T>> { @Override <U extends List<T>> U pick(U u) { return u; } }
+}
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "go").unwrap();
+    let changed = apply_change(&fx, &change);
+    assert_eq!(changed[0].1.matches("go(").count(), 3, "{changed:?}");
+}
+
+/// 经由原始类型继承时逐级覆写：实现列表要沿着覆写链追到最下面。
+#[test]
+fn goto_implementation_through_a_raw_superclass() {
+    let fx = fixture(
+        r#"
+//- /Handler.java
+abstract class Handler<T> { abstract void handle$0(T t); }
+abstract class StringHandler extends Handler<String> {}
+class Named<N> extends StringHandler { void handle(String s) {} }
+class Leaf extends Named { @Override void handle(String s) {} }
+"#,
+    );
+    let found =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
+    assert_eq!(found.info.len(), 2, "{:?}", found.info);
+}
+
+/// 类型参数的上界不同就不是覆写：改名只动自己。
+#[test]
+fn rename_keeps_a_method_with_other_type_parameter_bounds() {
+    let fx = fixture(
+        r#"
+//- /P.java
+class P { public <T extends Number> void run$0(T t) {} }
+//- /X.java
+class X extends P { private <T extends Integer> void run(T t) {} void f() { run(1); } }
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "go").unwrap();
+    let changed = apply_change(&fx, &change);
+    assert_eq!(changed.len(), 1, "{changed:?}");
+}
+
 /// 覆写关系按父类型的类型实参、方法的类型参数、擦除、数组元素类型和包访问权限判断：只是同名的
 /// 重载（以及对它们的调用）不跟着改名，静态方法的隐藏不算覆写。每一例改名之后 javac 都能编译。
 #[test]

@@ -462,7 +462,7 @@ pub fn type_param_name(db: &dyn Db, id: TypeParamId) -> String {
 /// 类型参数 → 类型 的替换。条目很少，线性查找即可。
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Subst {
-    entries: Vec<(TypeParamId, Ty)>,
+    pub(crate) entries: Vec<(TypeParamId, Ty)>,
 }
 
 impl Subst {
