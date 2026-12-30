@@ -9482,6 +9482,46 @@ fn move_instance_method_to_a_parameter() {
     client.shutdown();
 }
 
+#[test]
+fn java_identifiers_reference_and_rename_ranges() {
+    let decl = "class A { static int value; }";
+    let usage = r"class B { int read() { return A.v\u200Calue; } }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/A.java", decl),
+        ("src/B.java", usage),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let a = project.url("src/A.java");
+    let b = project.url("src/B.java");
+    client.open(&a, decl);
+    client.open(&b, usage);
+    let pos = position_of(decl, "value", 0, 0);
+    let use_range = json!({"start": position_of(usage, r"v\u200Calue", 0, 0), "end":position_of(usage, ";", 0, 0)});
+    let decl_range = json!({"start":pos, "end":position_of(decl, ";", 0, 0)});
+    let refs = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument":{"uri":a}, "position":pos, "context":{"includeDeclaration":false}
+        }),
+    );
+    assert_eq!(refs, json!([{"uri":b,"range":use_range}]));
+    let edit = client.request_raw(
+        "textDocument/rename",
+        json!({
+            "textDocument":{"uri":a}, "position":pos, "newName":"price"
+        }),
+    );
+    assert_eq!(
+        edit["changes"],
+        json!({
+            (a.as_str()):[{"range":decl_range,"newText":"price"}],
+            (b.as_str()):[{"range":use_range,"newText":"price"}]
+        })
+    );
+    client.shutdown();
+}
+
 /// 引用分类（#181）只改内部元数据：`textDocument/references` 仍以普通 `Location` 返回
 /// 读、写、复合赋值和 `++` 的全部位置，顺序按位置。
 #[test]

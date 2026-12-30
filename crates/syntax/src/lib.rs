@@ -13,7 +13,10 @@ mod text_block;
 
 use std::{marker::PhantomData, sync::Arc};
 
-pub use parser::{is_connector_punctuation, is_ident_continue, translate_span, SyntaxKind, T};
+pub use parser::{
+    is_connector_punctuation, is_ident_continue, is_ident_start, is_identifier_ignorable,
+    translate_span, SyntaxKind, T,
+};
 pub use rowan::{
     Direction, GreenNode, GreenToken, NodeOrToken, TextRange, TextSize, TokenAtOffset, WalkEvent,
 };
@@ -39,6 +42,32 @@ impl rowan::Language for JavaLanguage {
     fn kind_to_raw(kind: SyntaxKind) -> rowan::SyntaxKind {
         rowan::SyntaxKind(kind as u16)
     }
+}
+
+/// 仅在可能含可忽略字符的文件中调用，只分词，不构建语法树。
+pub fn identifiers_with_ignorable(text: &str) -> Vec<(SmolStr, TextRange)> {
+    let mut found = Vec::new();
+    let mut offset = 0;
+    for token in parser::tokenize(text).0 {
+        let start = offset;
+        offset += token.len;
+        if token.kind != SyntaxKind::IDENT {
+            continue;
+        }
+        let raw = &text[start as usize..offset as usize];
+        let translated = if raw.contains('\\') {
+            std::borrow::Cow::Owned(translate_span(raw))
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        if translated.chars().any(is_identifier_ignorable) {
+            found.push((
+                SmolStr::new(parser::identifier_spelling(raw)),
+                TextRange::new(start.into(), offset.into()),
+            ));
+        }
+    }
+    found
 }
 
 pub type SyntaxNode = rowan::SyntaxNode<JavaLanguage>;

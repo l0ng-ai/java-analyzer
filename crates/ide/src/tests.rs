@@ -2630,6 +2630,29 @@ class Main { String f(I<String> i, X x) { return i.m("x") + x.m(1) + x.mm(1); } 
     );
 }
 
+#[test]
+fn java_identifiers_rename_across_files() {
+    for spelling in [r"v\u200Calue", r"va‌lu\u0065\u200C"] {
+        let fx = fixture(&format!("//- /A.java\nclass A {{ static int $0value; }}\n//- /B.java\nclass B {{ int read() {{ return A.{spelling}; }} }}\n"));
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "price").unwrap();
+        assert_eq!(
+            apply_change(&fx, &change),
+            vec![
+                (
+                    "/A.java".to_owned(),
+                    "class A { static int price; }\n".to_owned()
+                ),
+                (
+                    "/B.java".to_owned(),
+                    "class B { int read() { return A.price; } }\n".to_owned()
+                ),
+            ],
+            "{spelling}"
+        );
+    }
+}
+
 /// 覆写族里别的成员所在的类已经有同签名的新名字方法：拒绝，而不是生成编译不过的修改。
 #[test]
 fn rename_override_rejects_conflict_in_sibling() {
@@ -2981,6 +3004,20 @@ class Main { String f() { return A.m(1) + B.m(1); } }
             assert!(all.contains(part), "{what}: missing `{part}` in\n{all}");
         }
     }
+}
+
+#[test]
+fn java_identifiers_use_java_categories_for_rename_targets() {
+    let fx = fixture("class Main { int $0price; int get() { return price; } }\n");
+    for name in ["€price", "cafe\u{301}", "a‿b"] {
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), name).unwrap();
+        assert_eq!(
+            apply_change(&fx, &change)[0].1,
+            format!("class Main {{ int {name}; int get() {{ return {name}; }} }}\n")
+        );
+    }
+    assert!(crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "x²").is_err());
 }
 
 #[test]

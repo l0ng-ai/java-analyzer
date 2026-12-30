@@ -93,10 +93,11 @@ pub(crate) fn is_valid_identifier(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_alphabetic() || first == '_' || first == '$') {
+    if !syntax::is_ident_start(first) {
         return false;
     }
-    if !chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+    // 冲突检查按语义名字比较，不能把可忽略字符当作区分两个新名字的依据。
+    if !chars.all(|c| syntax::is_ident_continue(c) && !syntax::is_identifier_ignorable(c)) {
         return false;
     }
     // 借解析器排除关键字：`class <name> {}` 必须能无错误地解析

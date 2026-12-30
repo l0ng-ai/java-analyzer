@@ -213,7 +213,7 @@ fn is_start_category(category: G) -> bool {
     )
 }
 
-fn is_ident_start(c: char) -> bool {
+pub fn is_ident_start(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphabetic() || matches!(c, '_' | '$')
     } else {
@@ -242,12 +242,14 @@ pub fn is_connector_punctuation(c: char) -> bool {
     get_general_category(c) == G::ConnectorPunctuation
 }
 
+pub fn is_identifier_ignorable(c: char) -> bool {
+    ignorable_control(c) || (!c.is_ascii() && get_general_category(c) == G::Format)
+}
+
 /// 保留语法树的原始长度；比较名字、识别关键字时才去掉可忽略字符。
 fn strip_ignorable(mut text: Cow<'_, str>) -> Cow<'_, str> {
-    let ignored =
-        |c: char| ignorable_control(c) || (!c.is_ascii() && get_general_category(c) == G::Format);
-    if text.chars().any(ignored) {
-        text.to_mut().retain(|c| !ignored(c));
+    if text.chars().any(is_identifier_ignorable) {
+        text.to_mut().retain(|c| !is_identifier_ignorable(c));
     }
     text
 }
