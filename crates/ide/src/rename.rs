@@ -991,6 +991,7 @@ pub(crate) fn rename(
                     }
                 }
             }
+            qualified = capture::method_rename(db, window, &family, &items, &old_name, new_name)?;
         }
         Definition::Class(class) => {
             add_declaration(&def, &mut items);
@@ -1094,6 +1095,14 @@ pub(crate) fn rename(
                             add_declaration(&method, &mut items);
                         }
                         add_references(&method, &mut items);
+                        qualified.extend(capture::method_rename(
+                            db,
+                            window,
+                            &[accessor],
+                            &items,
+                            &old_name,
+                            new_name,
+                        )?);
                     }
                 }
             }
