@@ -1447,6 +1447,20 @@ class F{i} {{}}
     assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
 }
 
+/// 命令行整个跑在自己的 rayon 线程池里，那里也要并行预热。
+#[test]
+fn source_warmup_is_parallel_on_a_rayon_pool() {
+    let workers = |threads: usize, files: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        let pool = pool.build().unwrap();
+        pool.install(|| super::source_warmup_workers(files))
+    };
+    assert_eq!(workers(8, 512), 4);
+    assert_eq!(workers(3, 512), 2);
+    assert_eq!(workers(1, 512), 1);
+    assert_eq!(workers(8, 511), 1);
+}
+
 #[test]
 fn parallel_source_warmup_preserves_symbol_order_and_observes_edits() {
     fn host() -> AnalysisHost {

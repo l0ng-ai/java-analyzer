@@ -664,8 +664,7 @@ const MAX_WARMUP_WORKERS: usize = 4;
 const WARMUP_BATCH_FILES: usize = 32;
 
 fn source_warmup_workers(file_count: usize) -> usize {
-    // 从 Rayon 任务中调用时不嵌套并行，避免占满共享线程池。
-    if file_count < MIN_PARALLEL_WARMUP_FILES || rayon::current_thread_index().is_some() {
+    if file_count < MIN_PARALLEL_WARMUP_FILES {
         return 1;
     }
     // 给共享线程池的其他工作留一个空位。
