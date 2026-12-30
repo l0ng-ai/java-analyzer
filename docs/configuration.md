@@ -510,7 +510,7 @@ unstaged on purpose.
 ## Check from the command line
 
 `java-analyzer check` imports the projects it is given, like opening them in an editor, and prints
-their errors and warnings, for CI:
+their errors and warnings, for CI and commit hooks:
 
 ```sh
 java-analyzer check .
@@ -519,6 +519,18 @@ java-analyzer check .
 ```text
 src/main/java/com/example/Main.java:12:9: error[unresolved-type] Cannot resolve type `Missing`
 ```
+
+A path selects what is printed, not what is imported. For a module, a source directory or a file, the
+project it belongs to is imported as a whole and named on standard error, and only the diagnostics in the
+path are printed. The directory of a module stands for that module: its source roots elsewhere are included,
+modules in directories below it are not. To check the files of a commit, as they are in the working tree:
+
+```sh
+git diff --cached --name-only --diff-filter=ACMR -z -- '*.java' | xargs -0 -r java-analyzer check
+```
+
+A change can break a file that is not in the list, so still check the whole project in CI. `xargs` exits
+with 123 when `check` finds an error or could not check something.
 
 Each line is `path:line:column: severity[code] message`, sorted by path and position. Paths below the
 current directory are relative to it, columns count UTF-8 bytes from 1. Hints, such as unused imports,
@@ -531,10 +543,17 @@ are not printed. The diagnostics are those of the language server with its defau
 | 1 | At least one error |
 | 2 | Something could not be checked. The reason goes to standard error: bad arguments, no usable JDK, no Java files, a project that could not be imported, or a module with dependencies that could not be resolved. The diagnostics of such modules are not printed, those of the others are |
 
-- Give it the root directory of each project, the one with `pom.xml`, `settings.gradle` or
-  `java-analyzer.toml`. If neither the directory nor one below it has a build file, as in `src`,
-  it is checked as plain sources without dependencies, and the names from libraries are reported as
-  unresolved.
+- The project of a path is the outermost one that includes it, among the directories above it with
+  `java-analyzer.toml`, `pom.xml` or a Gradle build file and the POMs beside a module that list it. The
+  search goes up to the directory with `.git` or, outside a repository, the current directory, and it
+  imports a project to see what that includes. When an outer project cannot be imported and an inner one
+  is used instead, the reason goes to standard error.
+- Files in no source root of the project, such as templates, are skipped with a note. Exit code 2 when
+  nothing is left to check.
+- With paths inside a project, unresolved dependencies matter only in the modules of these paths and those
+  they use.
+- If there is no build file above a directory, in it or below it, it is checked as plain sources without
+  dependencies, and the names from libraries are reported as unresolved.
 - Generate sources first, for example with `mvn generate-sources generate-test-sources`. `check` does not
   know that they are missing and reports the names in them as unresolved.
 - Exit code 2 covers what the import notices. A few incomplete class paths go unnoticed, such as a missing

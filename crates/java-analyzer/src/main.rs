@@ -50,9 +50,11 @@ java-analyzer - Java 语言服务器
                                       java-analyzer 自己的，不是 google-java-format。--check 不写文件，
                                       只列出需要格式化的。退出码：0 成功，1 --check 发现需要格式化的
                                       文件，2 出错（有语法错误的文件不改动）
-  java-analyzer check <工程>...       导入工程（可能运行 Maven 或 Gradle）并列出错误和警告，每条一行。生成的源码
-                                      要先生成好；不能代替编译器。退出码：0 没有错误，1 有错误，2 无法检查
-                                      （没有 JDK、导入失败、有模块的依赖没有解析成功；其他模块的照样列出）
+  java-analyzer check <路径>...       导入工程（可能运行 Maven 或 Gradle）并列出错误和警告，每条一行。给工程里的
+                                      目录或文件时照样导入整个工程，只列出其中的；改一个文件可能弄坏没有列出
+                                      的文件。生成的源码要先生成好；不能代替编译器。退出码：0 没有错误，
+                                      1 有错误，2 无法检查（没有 JDK、导入失败、路径所在的模块或它们用到的模块
+                                      有依赖没有解析成功；其他模块的照样列出）
   java-analyzer parse <路径>          解析文件或目录，报告语法错误
   java-analyzer analysis-stats <路径>... 导入并分析整个工程（多个路径按多根工作区合并），输出统计
   java-analyzer classpath <路径> [模块]
@@ -86,11 +88,14 @@ Usage:
                                       --check writes nothing and lists the files that need formatting.
                                       Exit code: 0 on success, 1 when --check finds such a file, 2 on any
                                       error (a file with syntax errors is left untouched)
-  java-analyzer check <project>...    import a project (this may run Maven or Gradle) and print its errors
-                                      and warnings, one per line. Generate sources first; this does not
-                                      replace the compiler. Exit code: 0 without errors, 1 with errors, 2 when
-                                      it could not check: no JDK, a failed import, or modules with unresolved
-                                      dependencies (the other modules are still reported)
+  java-analyzer check <path>...       import a project (this may run Maven or Gradle) and print its errors
+                                      and warnings, one per line. For a directory or file inside a project,
+                                      the whole project is imported and only what is in the path is printed;
+                                      a change can also break files that are not in it. Generate sources
+                                      first; this does not replace the compiler. Exit code: 0 without errors,
+                                      1 with errors, 2 when it could not check: no JDK, a failed import, or
+                                      unresolved dependencies in the modules of the paths or those they use
+                                      (the other modules are still reported)
   java-analyzer parse <path>          parse a file or directory and report syntax errors
   java-analyzer analysis-stats <path>... import and analyze a whole project (several paths form a multi-root workspace), print statistics
   java-analyzer classpath <path> [module]

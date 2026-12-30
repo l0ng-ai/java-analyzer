@@ -197,7 +197,7 @@ fn bad_arguments_and_projects_without_java_cannot_be_checked() {
         (&[], "at least one project"),
         (&["--json", "."], "--json"),
         (&["nowhere"], "nowhere"),
-        (&["sub/A.java"], "is not a directory"),
+        (&["sub/A.java"], "it is in no project"),
         (&["sub", "empty"], "No .java files under"),
     ];
     for (args, expected) in bad {
@@ -729,4 +729,771 @@ fn the_language_server_reports_the_same() {
     printed.sort();
     lines.sort();
     assert_eq!(printed, lines);
+}
+
+/// A path selects what is reported, the project around it is what is imported.
+#[test]
+fn only_the_given_paths_are_checked() {
+    let modules =
+        "<packaging>pom</packaging><modules><module>app</module><module>lib</module></modules>";
+    let app = "package app;\n\nclass App {\n    lib.Lib lib;\n    Missing missing;\n}\n";
+    let dir = Dir::maven(&[
+        ("pom.xml", &pom("root", modules)),
+        ("app/pom.xml", &pom("app", &dependency("lib", V1))),
+        ("lib/pom.xml", &pom("lib", "")),
+        ("app/src/main/java/app/App.java", app),
+        (
+            "app/src/main/java/app/Other.java",
+            "package app;\n\nclass Other {\n    Gone gone;\n}\n",
+        ),
+        ("app/src/test/resources/Template.java", "class ${name} {}\n"),
+        (
+            "lib/src/main/java/lib/Lib.java",
+            "package lib;\n\npublic class Lib {\n    Lost lost;\n}\n",
+        ),
+    ]);
+    let places = |args: &[&str]| {
+        let (code, out, err) = dir.check(args);
+        let files = out
+            .lines()
+            .map(|line| line.split(':').next().unwrap().to_owned());
+        (code, files.collect::<Vec<_>>(), err)
+    };
+    let (app, other, lib) = (
+        "app/src/main/java/app/App.java",
+        "app/src/main/java/app/Other.java",
+        "lib/src/main/java/lib/Lib.java",
+    );
+    // One line each: the other module is known, `lib.Lib` is not an error
+    let cases: [(&[&str], &[&str]); 7] = [
+        (&["."], &[app, other, lib]),
+        (&[app], &[app]),
+        (&[app, lib], &[app, lib]),
+        (&["app"], &[app, other]),
+        (&["app/src"], &[app, other]),
+        (&["app", app], &[app, other]),
+        (&["lib/src/main/java/lib"], &[lib]),
+    ];
+    for (args, expected) in cases {
+        let (code, files, err) = places(args);
+        assert_eq!(code, 1, "{args:?}: {err}");
+        assert_eq!(files, expected, "{args:?}");
+        // The project that was found is named once
+        let notes = err
+            .lines()
+            .filter(|line| line.contains(" belongs to the project "));
+        assert_eq!(notes.count(), usize::from(args != ["."]), "{args:?}: {err}");
+        assert_eq!(err.lines().count(), usize::from(args != ["."]), "{err}");
+    }
+
+    let template = "app/src/test/resources/Template.java";
+    let (code, files, err) = places(&[template, lib]);
+    assert_eq!((code, files.as_slice()), (1, &[lib.to_owned()][..]));
+    let skipped = err.lines().find(|line| line.starts_with("skipped "));
+    assert!(skipped.is_some_and(|line| line.contains(template)), "{err}");
+    assert_eq!(places(&[template]).0, 2);
+
+    // What another module lacks does not matter, unless the module of the path uses it
+    write(
+        &dir.path("app/pom.xml"),
+        pom("app", &dependency("gone", V1)),
+    );
+    let (code, files, err) = places(&["lib"]);
+    assert_eq!((code, files.as_slice()), (1, &[lib.to_owned()][..]));
+    assert!(!err.contains("error: "), "{err}");
+    let (code, files, err) = places(&[app]);
+    assert_eq!((code, files.len()), (2, 0), "{err}");
+    write(&dir.path("app/pom.xml"), pom("app", &dependency("lib", V1)));
+    write(
+        &dir.path("lib/pom.xml"),
+        pom("lib", &dependency("gone", V1)),
+    );
+    let (code, files, err) = places(&[app]);
+    assert_eq!((code, files.len()), (2, 0), "{err}");
+    assert!(err.contains("module app ("), "{err}");
+}
+
+/// Modules beside each other: the POM that lists them is in none of the directories above.
+#[test]
+fn flat_modules_are_checked_alone() {
+    let parent = "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>";
+    let modules =
+        "<packaging>pom</packaging><modules><module>../a</module><module>../b</module></modules>";
+    let config = "[maven]\nlocal_repository = \"../../m2\"\n";
+    let uses_b = "package app;\n\nclass App {\n    b.B b;\n    Missing missing;\n}\n";
+    let b = "package b;\n\npublic class B {\n    Lost lost;\n}\n";
+    // With the POM that lists them, and with modules that only share a parent from the repository
+    for listed in [true, false] {
+        let dir = Dir::new(&[
+            ("parent/java-analyzer.toml", config),
+            (
+                "a/pom.xml",
+                &pom("a", &(parent.to_owned() + &dependency("b", V1))),
+            ),
+            ("b/pom.xml", &pom("b", parent)),
+            ("a/src/main/java/app/App.java", uses_b),
+            ("b/src/main/java/b/B.java", b),
+        ]);
+        if listed {
+            write(&dir.path("parent/pom.xml"), pom("parent", modules));
+        } else {
+            write(&dir.path("a/java-analyzer.toml"), config);
+            write(&dir.path("b/java-analyzer.toml"), config);
+            dir.install("parent", &pom("parent", "<packaging>pom</packaging>"));
+        }
+        for args in ["a", "a/src/main/java/app/App.java"] {
+            let (code, out, err) = dir.check(&[args]);
+            assert_eq!(code, 1, "{listed} {args}: {err}");
+            assert_eq!(out.lines().count(), 1, "{listed} {args}: {out}");
+            assert!(out.starts_with("a/src/main/java/app/App.java:5:"), "{out}");
+            assert_eq!(err.contains("/parent"), listed, "{args}: {err}");
+        }
+        if listed {
+            // Also when another POM lists the one that lists them
+            let all = "<packaging>pom</packaging><modules><module>parent</module></modules>";
+            write(&dir.path("pom.xml"), pom("all", all));
+            let (code, out, err) = dir.check(&["parent"]);
+            assert_eq!((code, out.lines().count()), (1, 2), "{err}");
+            assert_eq!(err, "");
+            fs::remove_file(dir.path("pom.xml")).unwrap();
+        }
+        // The one that is used does not have to be given when a POM lists it
+        write(&dir.path("c/pom.xml"), pom("c", parent));
+        write(
+            &dir.path("c/src/main/java/C.java"),
+            "class C {\n    Lost lost;\n}\n",
+        );
+        if listed {
+            let modules = modules.replace("</modules>", "<module>../c</module></modules>");
+            write(&dir.path("parent/pom.xml"), pom("parent", &modules));
+        } else {
+            write(&dir.path("c/java-analyzer.toml"), config);
+        }
+        let (code, out, err) = files(&dir, &["a", "c"]);
+        let both = ["a/src/main/java/app/App.java", "c/src/main/java/C.java"];
+        let expected = if listed {
+            (1, &both[..])
+        } else {
+            (2, &both[1..])
+        };
+        assert_eq!(code, expected.0, "{listed}: {err}");
+        assert_eq!(out, expected.1, "{listed}");
+        // What only the other module lacks does not matter
+        write(
+            &dir.path("a/pom.xml"),
+            pom("a", &(parent.to_owned() + &dependency("gone", V1))),
+        );
+        let (code, out, err) = dir.check(&["b"]);
+        assert_eq!((code, out.lines().count()), (1, 1), "{listed}: {err}");
+        assert!(!err.contains("error: "), "{listed}: {err}");
+        assert_eq!(dir.check(&["a"]).0, 2, "{listed}");
+    }
+}
+
+/// A module of the build that has no usable POM only matters to the paths in it.
+#[test]
+fn modules_that_were_not_imported_matter_to_their_paths() {
+    let modules =
+        "<packaging>pom</packaging><modules><module>good</module><module>torn</module></modules>";
+    let (good, torn) = (format!("good/{APP}"), format!("torn/{APP}"));
+    let dir = Dir::maven(&[
+        ("pom.xml", &pom("root", modules)),
+        ("good/pom.xml", &pom("good", "")),
+        ("torn/pom.xml", "<project>"),
+        (&good, BROKEN),
+        (&torn, BROKEN),
+    ]);
+    write(
+        &dir.path("user/pom.xml"),
+        pom("user", &dependency("torn", V1)),
+    );
+    write(&dir.path(&format!("user/{APP}")), BROKEN);
+    let with_user = modules.replace("</modules>", "<module>user</module></modules>");
+    write(&dir.path("pom.xml"), pom("root", &with_user));
+    assert_eq!(dir.check(&["user"]).0, 2);
+    for (path, expected) in [(".", 2), ("good", 1), (&good, 1), ("torn", 2), (&torn, 2)] {
+        let (code, _, err) = dir.check(&[path]);
+        assert_eq!(code, expected, "{path}: {err}");
+        assert_eq!(
+            err.contains("was not imported"),
+            expected == 2,
+            "{path}: {err}"
+        );
+    }
+}
+
+/// Only the paths of one project are looked for in it when several are given.
+#[test]
+fn a_project_and_a_file_of_another_one() {
+    let config = "[[module]]\nname = \"app\"\nsources = [\"src/main/java\"]\ndependencies = []\n";
+    let other = "[[module]]\nname = \"other\"\nsources = [\"other\"]\nclasspath = [\"none.jar\"]\n";
+    let (a, b) = (format!("a/{APP}"), format!("b/{APP}"));
+    let dir = Dir::new(&[
+        ("a/java-analyzer.toml", config),
+        ("b/java-analyzer.toml", &format!("{config}\n{other}")),
+        (&a, BROKEN),
+        (&b, BROKEN),
+        (
+            "b/other/Other.java",
+            "class Other {\n    Missing missing;\n}\n",
+        ),
+    ]);
+    let (code, out, err) = dir.check(&["a", &b]);
+    assert_eq!((code, out.lines().count()), (1, 2), "{out}{err}");
+    assert_eq!(dir.check(&["a", "b"]).0, 2);
+}
+
+/// Which of the build files above a path is that of its project.
+#[test]
+fn the_nearest_build_is_imported() {
+    let manual = "[[module]]\nsources = [\"src\"]\n";
+    let dir = Dir::new(&[
+        ("pom.xml", &pom("root", "")),
+        ("src/A.java", "class A {\n}\n"),
+        ("src/it/fixture/pom.xml", "<project>"),
+        ("src/it/fixture/src/main/java/F.java", "class F {\n}\n"),
+        ("src/module/pom.xml", &pom("module", "")),
+        ("src/module/src/main/java/N.java", "class N {\n}\n"),
+        ("gradle/build.gradle", ""),
+        ("gradle/src/main/java/G.java", "class G {\n}\n"),
+        ("manual/java-analyzer.toml", manual),
+        ("manual/src/M.java", "class M {\n}\n"),
+    ]);
+    let project = |path: &str| {
+        let (_, _, err) = dir.check(&[path]);
+        let line = err
+            .lines()
+            .find(|line| line.contains(" belongs to the project "));
+        let root = line.map(|line| line.rsplit(' ').next().unwrap().to_owned());
+        root.map(|root| root.rsplit('/').next().unwrap().to_owned())
+    };
+    for (path, expected) in [
+        // Neither a fixture nor a Gradle build is part of the Maven project around it
+        ("src/it/fixture/src/main/java/F.java", Some("project")),
+        ("src/it/fixture", None),
+        ("src/module/src/main/java/N.java", Some("module")),
+        ("gradle/src/main/java/G.java", Some("gradle")),
+        // Imported with the Maven project around it, as in a check of all of it
+        ("manual/src/M.java", Some("project")),
+        (".", None),
+    ] {
+        assert_eq!(project(path).as_deref(), expected, "{path}");
+    }
+}
+
+/// Exit code, printed files and stderr.
+fn files(dir: &Dir, args: &[&str]) -> (i32, Vec<String>, String) {
+    let (code, out, err) = dir.check(args);
+    let files = out
+        .lines()
+        .map(|line| line.split(':').next().unwrap().to_owned());
+    (code, files.collect(), err)
+}
+
+/// The build above a path is only used when it has the path; what a directory holds is found as before.
+#[test]
+fn builds_that_do_not_have_the_path_are_passed_over() {
+    let module = "[[module]]\nname = \"app\"\nsources = [\"app/src/main/java\"]\n";
+    let (app, inner) = (format!("app/{APP}"), format!("examples/inner/{APP}"));
+    let example = format!("example/{APP}");
+    for outer in ["pom.xml", "java-analyzer.toml", "settings.gradle"] {
+        let outer_pom = pom("outer", "");
+        let text = match outer {
+            "pom.xml" => outer_pom.as_str(),
+            "java-analyzer.toml" => module,
+            _ => "",
+        };
+        let dir = Dir::new(&[
+            (outer, text),
+            ("examples/inner/pom.xml", &pom("inner", "")),
+            (&inner, BROKEN),
+            // A POM comes before a Gradle build in the same directory
+            ("example/pom.xml", &pom("example", "")),
+            ("example/build.gradle", ""),
+            (&example, BROKEN),
+            ("app/build.gradle", ""),
+            (&app, BROKEN),
+        ]);
+        for (path, file) in [
+            ("examples", &inner),
+            ("example", &example),
+            (&example, &example),
+        ] {
+            let (code, files, err) = files(&dir, &[path]);
+            assert_eq!(
+                (code, &files),
+                (1, &vec![file.clone()]),
+                "{outer} {path}: {err}"
+            );
+        }
+        // The configuration has the module, so Gradle does not have to run
+        let expected = if outer == "java-analyzer.toml" { 1 } else { 2 };
+        assert_eq!(files(&dir, &["app"]).0, expected, "{outer}");
+        assert_eq!(files(&dir, &[&app, &inner]).0, expected, "{outer}");
+    }
+}
+
+/// The modules of a profile that is active in the import.
+#[test]
+fn modules_of_active_profiles_belong_to_the_project() {
+    let profile = |activation: &str| {
+        let modules = "<modules><module>app</module><module>lib</module></modules>";
+        format!("<packaging>pom</packaging><profiles><profile><id>p</id>{activation}{modules}</profile></profiles>")
+    };
+    let app = "package app;\n\nclass App {\n    lib.Lib lib;\n}\n";
+    for (activation, config) in [
+        ("<activation><jdk>1.8</jdk></activation>", ""),
+        ("", "profiles = [\"p\"]\n"),
+    ] {
+        let dir = Dir::maven(&[
+            ("pom.xml", &pom("root", &profile(activation))),
+            ("app/pom.xml", &pom("app", &dependency("lib", V1))),
+            ("lib/pom.xml", &pom("lib", "")),
+            ("app/src/main/java/app/App.java", app),
+            (
+                "lib/src/main/java/lib/Lib.java",
+                "package lib;\n\npublic class Lib {\n    Lost lost;\n}\n",
+            ),
+        ]);
+        let text = format!("[maven]\nlocal_repository = \"../m2\"\n{config}");
+        write(&dir.path("java-analyzer.toml"), text);
+        let (code, out, err) = files(&dir, &["app"]);
+        assert_eq!((code, out.len()), (0, 0), "{activation}: {err}");
+    }
+}
+
+/// A module compiles a directory outside its own.
+#[test]
+fn sources_beside_a_module_are_those_of_the_module() {
+    let plugin = "<build><plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><executions><execution><goals><goal>add-source</goal></goals><configuration><sources><source>../generated</source></sources></configuration></execution></executions></plugin></plugins></build>";
+    let modules =
+        "<packaging>pom</packaging><modules><module>app</module><module>lib</module></modules>";
+    let dir = Dir::maven(&[
+        ("pom.xml", &pom("root", modules)),
+        (
+            "app/pom.xml",
+            &pom("app", &(dependency("lib", V1) + plugin)),
+        ),
+        ("lib/pom.xml", &pom("lib", "")),
+        (
+            "generated/Made.java",
+            "class Made {\n    Missing missing;\n}\n",
+        ),
+        (
+            "lib/src/main/java/Lib.java",
+            "class Lib {\n    Missing missing;\n}\n",
+        ),
+    ]);
+    let (code, out, err) = files(&dir, &["app"]);
+    assert_eq!((code, out.len()), (1, 1), "{err}");
+    assert!(out[0].ends_with("generated/Made.java"), "{out:?}");
+    assert_eq!(files(&dir, &["lib"]).1, ["lib/src/main/java/Lib.java"]);
+}
+
+/// What could not be imported is not passed over when another path can be checked.
+#[test]
+fn a_failed_import_is_not_a_skipped_path() {
+    let broken = format!("broken/app/{APP}");
+    let good = format!("good/{APP}");
+    let modules =
+        "<packaging>pom</packaging><modules><module>lib</module><module>gone</module></modules>";
+    let lib = format!("partial/lib/{APP}");
+    let dir = Dir::new(&[
+        ("good/pom.xml", &pom("good", "")),
+        (&good, "package app;\n\nclass App {\n}\n"),
+        ("broken/settings.gradle", ""),
+        (&broken, BROKEN),
+        ("partial/pom.xml", &pom("partial", modules)),
+        ("partial/lib/pom.xml", &pom("lib", "")),
+        (&lib, "package app;\n\nclass App {\n}\n"),
+    ]);
+    let (code, _, err) = files(&dir, &["good", &broken]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("was not imported"), "{err}");
+    // A listed module without a directory does not matter to the others
+    for args in [
+        &["partial/lib"][..],
+        &["good", "partial/lib"],
+        &["good", &lib],
+    ] {
+        assert_eq!(files(&dir, args).0, 0, "{args:?}");
+    }
+    assert_eq!(files(&dir, &["good", "partial"]).0, 2);
+    // Now it has sources, but no POM
+    write(
+        &dir.path("partial/gone/src/main/java/G.java"),
+        "class G {\n}\n",
+    );
+    for path in [
+        "partial/gone",
+        "partial/gone/src",
+        "partial/gone/src/main/java/G.java",
+    ] {
+        let (code, _, err) = files(&dir, &["good", path]);
+        assert_eq!(code, 2, "{path}: {err}");
+        assert!(err.contains("the POM does not exist"), "{path}: {err}");
+    }
+}
+
+/// Files outside every project do not stop the check of the others.
+#[test]
+fn files_without_a_project_are_skipped() {
+    let dir = Dir::new(&[
+        ("one/pom.xml", &pom("one", "")),
+        (&format!("one/{APP}"), BROKEN),
+        ("other/Template.java", "a template\n"),
+    ]);
+    let (code, out, err) = files(&dir, &["other/Template.java", "one"]);
+    assert_eq!((code, out.len()), (1, 1), "{err}");
+    assert!(err.starts_with("skipped "), "{err}");
+    assert_eq!(files(&dir, &["other/Template.java"]).0, 2);
+}
+
+/// The file that is committed is the one that a link in the sources leads to.
+#[cfg(unix)]
+#[test]
+fn linked_sources_are_found_by_both_paths() {
+    let dir = Dir::new(&[
+        ("java-analyzer.toml", "[[module]]\nsources = [\"src\"]\n"),
+        ("src/Ok.java", "class Ok {\n}\n"),
+        ("shared/A.java", "class A {\n    Missing missing;\n}\n"),
+        ("../outside/B.java", "class B {\n    Missing missing;\n}\n"),
+    ]);
+    std::os::unix::fs::symlink("../shared", dir.path("src/link")).unwrap();
+    std::os::unix::fs::symlink("../../outside", dir.path("src/out")).unwrap();
+    for (path, file) in [
+        ("shared/A.java", "src/link/A.java"),
+        ("src/link/A.java", "src/link/A.java"),
+        ("src/out/B.java", "src/out/B.java"),
+        ("src/out", "src/out/B.java"),
+    ] {
+        let (code, out, err) = files(&dir, &[path, "src/Ok.java"]);
+        assert_eq!((code, out), (1, vec![file.to_owned()]), "{path}: {err}");
+    }
+}
+
+/// A build above that is not in the repository or below the current directory is not run.
+#[test]
+fn builds_outside_the_current_directory_are_not_imported() {
+    let dir = Dir::new(&[("../settings.gradle", ""), ("A.java", BROKEN)]);
+    for args in [".", "A.java", "../project"] {
+        let (_, _, err) = dir.check(&[args]);
+        assert!(!err.contains("Gradle"), "{args}: {err}");
+    }
+    assert_eq!(dir.check(&["."]).0, 1);
+
+    // Nor is a POM beside it that lists it
+    let list = "<packaging>pom</packaging><modules><module>../project</module></modules>";
+    let dir = Dir::new(&[
+        ("../parent/pom.xml", &pom("parent", list)),
+        ("pom.xml", &pom("app", "")),
+        (APP, BROKEN),
+    ]);
+    let (code, _, err) = dir.check(&["."]);
+    assert_eq!((code, err.as_str()), (1, ""));
+    write(&dir.0.join(".git/HEAD"), "");
+    assert!(dir.check(&["."]).2.contains("/parent"));
+}
+
+/// The POM that lists the modules does not have to be their parent.
+#[test]
+fn flat_modules_without_the_parent_are_checked_alone() {
+    let list = "<packaging>pom</packaging><modules><module>../a</module><module>../b</module><module>../torn</module></modules>";
+    let other = format!("other/{APP}");
+    let dir = Dir::new(&[
+        ("all/pom.xml", &pom("all", list)),
+        ("a/pom.xml", &pom("a", &dependency("b", V1))),
+        ("b/pom.xml", &pom("b", "")),
+        ("torn/pom.xml", "<project>"),
+        ("a/src/main/java/A.java", "class A {\n    b.B b;\n}\n"),
+        (
+            "b/src/main/java/b/B.java",
+            "package b;\n\npublic class B {\n    Lost lost;\n}\n",
+        ),
+        ("other/pom.xml", &pom("other", "")),
+        (&other, BROKEN),
+    ]);
+    assert_eq!(files(&dir, &["a"]).0, 0, "{}", files(&dir, &["a"]).2);
+    let (code, out, err) = files(&dir, &["other", "a"]);
+    assert_eq!((code, out), (1, vec![other.clone()]), "{err}");
+    assert_eq!(files(&dir, &["other", "torn"]).0, 2);
+    assert_eq!(files(&dir, &["all"]).0, 2);
+}
+
+/// Modules and projects in the directories of others.
+#[test]
+fn nested_modules_and_projects() {
+    let modules = "<packaging>pom</packaging><modules><module>app</module><module>app/lib</module><module>examples/one</module></modules>";
+    let manual = "[[module]]\nname = \"two\"\nsources = [\"src\"]\n";
+    let (app, lib) = (format!("app/{APP}"), format!("app/lib/{APP}"));
+    let one = format!("examples/one/{APP}");
+    let dir = Dir::maven(&[
+        ("pom.xml", &pom("root", modules)),
+        ("app/pom.xml", &pom("app", "")),
+        ("app/lib/pom.xml", &pom("lib", &dependency("gone", V1))),
+        ("examples/one/pom.xml", &pom("one", "")),
+        ("examples/two/java-analyzer.toml", manual),
+        (
+            "examples/two/src/Two.java",
+            "class Two {\n    Missing missing;\n}\n",
+        ),
+        ("examples/three/build.gradle", ""),
+        (&app, BROKEN),
+        (&lib, BROKEN),
+        (&one, BROKEN),
+    ]);
+    // What the other module lacks does not matter either
+    assert_eq!(
+        files(&dir, &["app"]),
+        (1, vec![app.clone()], files(&dir, &["app"]).2)
+    );
+    assert_eq!(files(&dir, &["app/lib"]).0, 2);
+    // The Gradle build cannot run
+    let (code, out, err) = files(&dir, &["examples"]);
+    let two = "examples/two/src/Two.java".to_owned();
+    assert_eq!((code, &out), (2, &vec![one, two]), "{err}");
+    assert!(err.contains("examples/three was not imported"), "{err}");
+}
+
+/// A project below the root that cannot be imported only matters to what is in it.
+#[test]
+fn unrelated_projects_that_were_not_imported_do_not_matter() {
+    let modules = "<packaging>pom</packaging><modules><module>app</module></modules>";
+    let dir = Dir::new(&[
+        ("pom.xml", &pom("root", modules)),
+        ("app/pom.xml", &pom("app", "")),
+        (&format!("app/{APP}"), BROKEN),
+        ("data/broken/pom.xml", "<project>"),
+        (&format!("data/broken/{APP}"), BROKEN),
+    ]);
+    for (path, expected) in [
+        (".", 2),
+        ("app", 1),
+        ("app/src", 1),
+        ("data", 2),
+        ("data/broken/src", 2),
+    ] {
+        let (code, _, err) = files(&dir, &[path]);
+        assert_eq!(code, expected, "{path}: {err}");
+    }
+}
+
+/// A flat module can list modules of its own.
+#[test]
+fn flat_modules_with_modules() {
+    let list = "<packaging>pom</packaging><modules><module>../group</module><module>../web</module></modules>";
+    let group = "<packaging>pom</packaging><modules><module>api</module></modules>";
+    let up = |body: &str| {
+        let parent = "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>";
+        format!("{parent}{body}")
+    };
+    let (api, web) = (format!("group/api/{APP}"), format!("web/{APP}"));
+    let dir = Dir::new(&[
+        ("parent/pom.xml", &pom("parent", list)),
+        ("group/pom.xml", &pom("group", &up(group))),
+        ("group/api/pom.xml", &pom("api", "")),
+        ("web/pom.xml", &pom("web", &up(&dependency("api", V1)))),
+        (&api, BROKEN),
+        (&web, BROKEN),
+    ]);
+    let both = vec![api.clone(), web.clone()];
+    for args in [
+        &["parent", "group"][..],
+        &["group", "parent"],
+        &["group/api", "web"],
+        &[&api, &web],
+    ] {
+        let (code, out, err) = files(&dir, args);
+        assert_eq!((code, &out), (1, &both), "{args:?}: {err}");
+    }
+    let (_, out, err) = files(&dir, &[&api]);
+    assert_eq!(out, [api]);
+    assert!(err.trim_end().ends_with("/parent"), "{err}");
+}
+
+/// A POM that lists only some modules of a project beside it is not the project of the others.
+#[test]
+fn projects_that_are_listed_in_part() {
+    let group = "<packaging>pom</packaging><modules><module>a</module><module>b</module></modules>";
+    let list = "<packaging>pom</packaging><modules><module>../group/a</module></modules>";
+    let (a, b) = (format!("group/a/{APP}"), format!("group/b/{APP}"));
+    let dir = Dir::new(&[
+        ("group/pom.xml", &pom("group", group)),
+        ("group/a/pom.xml", &pom("a", "")),
+        ("group/b/pom.xml", &pom("b", "")),
+        ("dist/pom.xml", &pom("dist", list)),
+        (&a, BROKEN),
+        (&b, BROKEN),
+    ]);
+    let both = vec![a, b];
+    for args in [
+        &["."][..],
+        &["group"],
+        &["group", "dist"],
+        &[&both[0], &both[1]],
+    ] {
+        let (code, out, err) = files(&dir, args);
+        assert_eq!((code, &out), (1, &both), "{args:?}: {err}");
+    }
+}
+
+/// Gradle builds `buildSrc` on its own, other directories without settings are part of the build above.
+#[test]
+fn build_src_is_a_build_of_its_own() {
+    let dir = Dir::new(&[
+        ("settings.gradle", ""),
+        ("buildSrc/build.gradle", ""),
+        ("buildSrc/src/main/java/B.java", "class B {\n}\n"),
+        ("app/build.gradle", ""),
+        ("app/src/main/java/A.java", "class A {\n}\n"),
+    ]);
+    // There is no Gradle to run
+    for (path, root) in [("buildSrc/src", "project/buildSrc"), ("app/src", "project")] {
+        let (code, _, err) = files(&dir, &[path]);
+        assert_eq!(code, 2, "{path}: {err}");
+        let line = err
+            .lines()
+            .find(|line| line.contains(" belongs to the project "));
+        assert!(
+            line.is_some_and(|line| line.ends_with(root)),
+            "{path}: {err}"
+        );
+    }
+}
+
+/// Test fixtures are not checked in place of the project when it cannot be imported.
+#[test]
+fn fixtures_do_not_stand_in_for_the_project() {
+    let dir = Dir::new(&[
+        ("settings.gradle", ""),
+        (APP, BROKEN),
+        ("src/test/resources/example/pom.xml", &pom("example", "")),
+        (
+            "src/test/resources/example/src/main/java/E.java",
+            "class E {\n}\n",
+        ),
+    ]);
+    for path in ["src", "src/main", APP] {
+        let (code, _, err) = files(&dir, &[path]);
+        assert_eq!(code, 2, "{path}: {err}");
+        assert!(err.contains("was not imported"), "{path}: {err}");
+    }
+}
+
+/// The build that is imported decides, not the kind of the nearest build file.
+#[test]
+fn modules_with_several_build_files() {
+    let modules =
+        "<packaging>pom</packaging><modules><module>app</module><module>lib</module></modules>";
+    let app = "package app;\n\nclass App {\n    lib.Lib lib;\n}\n";
+    for (file, text) in [
+        ("settings.gradle", ""),
+        ("java-analyzer.toml", "[maven]\nprofiles = [\"p\"]\n"),
+    ] {
+        let dir = Dir::maven(&[
+            ("pom.xml", &pom("root", modules)),
+            ("app/pom.xml", &pom("app", &dependency("lib", V1))),
+            (&format!("app/{file}"), text),
+            ("lib/pom.xml", &pom("lib", "")),
+            (APP.replacen("src", "app/src", 1).as_str(), app),
+            (
+                "lib/src/main/java/lib/Lib.java",
+                "package lib;\n\npublic class Lib {\n}\n",
+            ),
+        ]);
+        for path in ["app", "app/src"] {
+            assert_eq!(
+                files(&dir, &[path]).0,
+                0,
+                "{file} {path}: {}",
+                files(&dir, &[path]).2
+            );
+        }
+    }
+    // Broken settings do not hide which project the module is in
+    let dir = Dir::new(&[
+        ("java-analyzer.toml", "[maven"),
+        ("pom.xml", &pom("root", modules)),
+        ("app/pom.xml", &pom("app", "")),
+        ("app/src/main/java/A.java", "class A {\n}\n"),
+        ("lib/pom.xml", &pom("lib", "")),
+    ]);
+    for path in ["app", "app/src/main/java/A.java"] {
+        let (code, _, err) = files(&dir, &[path]);
+        assert_eq!(code, 2, "{path}: {err}");
+        assert!(
+            err.contains("java-analyzer.toml was not imported"),
+            "{path}: {err}"
+        );
+    }
+    let dir = Dir::new(&[
+        ("java-analyzer.toml", "[[module]]\nsources = [\"a/gen\"]\n"),
+        ("a/pom.xml", &pom("a", "")),
+        ("a/gen/G.java", "class G {\n    Missing missing;\n}\n"),
+    ]);
+    assert_eq!(files(&dir, &["a/gen"]).1, ["a/gen/G.java"]);
+}
+
+/// Two modules compile one directory, one of them through a link.
+#[cfg(unix)]
+#[test]
+fn source_roots_can_be_links() {
+    let config = "[[module]]\nname = \"m\"\nsources = [\"src\"]\n";
+    let dir = Dir::new(&[
+        ("a/java-analyzer.toml", config),
+        ("a/src/A.java", "class A {\n    Missing missing;\n}\n"),
+        ("a/own/O.java", "class O {\n}\n"),
+        ("b/java-analyzer.toml", config),
+        ("c/java-analyzer.toml", config),
+        ("c/gen/C.java", "class C {\n    Missing missing;\n}\n"),
+    ]);
+    std::os::unix::fs::symlink("../a/src", dir.path("b/src")).unwrap();
+    std::os::unix::fs::symlink("gen", dir.path("c/src")).unwrap();
+    for args in [
+        &["b"][..],
+        &["b", "a/own"],
+        &["c/gen"],
+        &["c/gen/C.java", "a/own/O.java"],
+    ] {
+        let (code, out, err) = files(&dir, args);
+        assert_eq!((code, out.len()), (1, 1), "{args:?}: {err}");
+    }
+}
+
+/// A file that cannot be read was not checked.
+#[cfg(unix)]
+#[test]
+fn files_that_cannot_be_read_are_not_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new(&[
+        ("java-analyzer.toml", "[[module]]\nsources = [\"src\"]\n"),
+        ("src/Ok.java", "class Ok {\n}\n"),
+        ("src/Closed.java", "class Closed {\n}\n"),
+    ]);
+    let closed = dir.path("src/Closed.java");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // root can read it
+    if fs::File::open(&closed).is_err() {
+        let (code, _, err) = files(&dir, &["src/Closed.java", "src/Ok.java"]);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("Closed.java: "), "{err}");
+    }
+}
+
+/// The search for the project stops at the repository.
+#[test]
+fn the_project_is_searched_up_to_the_repository() {
+    let dir = Dir::new(&[
+        ("java-analyzer.toml", "[[module]]\nsources = [\"src\"]\n"),
+        ("src/A.java", "class A {\n    Missing missing;\n}\n"),
+        ("nested/.git/HEAD", ""),
+        ("nested/B.java", "class B {\n    Missing missing;\n}\n"),
+    ]);
+    assert_eq!(dir.check(&["src/A.java"]).0, 1);
+    let (code, _, err) = dir.check(&["nested/B.java"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("it is in no project"), "{err}");
+    let (code, out, _) = dir.check(&["nested"]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("nested/B.java:2:"), "{out}");
 }

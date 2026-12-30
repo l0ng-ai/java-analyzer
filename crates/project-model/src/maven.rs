@@ -1019,6 +1019,22 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
     })
 }
 
+/// `parent` 的子目录里的聚合 POM 和它们的 reactor（见 [`reactor_module_dirs`]），按路径排序。
+pub(crate) fn aggregators_in(parent: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let entries = inputs::read_dir(parent).into_iter().flatten();
+    let mut dirs: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
+    dirs.sort();
+    dirs.retain(|dir| {
+        read_raw_pom(&dir.join("pom.xml")).is_some_and(|pom| !pom.modules.is_empty())
+    });
+    dirs.into_iter()
+        .map(|dir| {
+            let reactor = reactor_module_dirs(&dir);
+            (dir, reactor)
+        })
+        .collect()
+}
+
 /// A relative path is only a hint. Maven checks the candidate's raw GAV
 /// (including group and version inherited from its own parent), and otherwise
 /// resolves the declared parent from the repository. Version ranges may match
