@@ -21,8 +21,8 @@ use std::sync::Arc;
 use base_db::{Db, SourceFile};
 use hir_def::{
     class_data, class_decl_file, class_header, file_scope, local_class_owner, lower_type,
-    source_map, ClassId, ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, Platform,
-    TypeParamId, TypeScope,
+    source_map, ClassId, ClassKind, DeclIdx, FieldId, MethodId, Name, Platform, TypeParamId,
+    TypeScope,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -860,8 +860,6 @@ pub(crate) struct InferCtx<'a> {
     db: &'a dyn Db,
     /// 体的语法（相对位置）和其中的声明
     source: &'a BodySource,
-    /// 文件的 import 等
-    file_scope: FileScope,
     scope: TypeScope,
     /// 这个体所在文件的平台：体里的 JDK 名字在这里解析
     platform: Platform,
@@ -946,6 +944,25 @@ pub(crate) enum CallReceiver {
     Implicit,
 }
 
+// 各个体初始化时只依赖 this 的类型和扩展方法开关。新增无关成员或导入时，
+// 类头和文件作用域会变，这两项不变就无需重新推断。
+#[salsa::tracked(returns(clone))]
+fn body_class_context<'db>(db: &'db dyn Db, key: hir_def::ClassKey<'db>) -> (Ty, bool) {
+    let class = key.id(db);
+    (
+        this_ty(db, class),
+        expr::class_or_outer_has_lombok_annotation(db, class, Some("ExtensionMethod")),
+    )
+}
+
+#[salsa::tracked(returns(ref))]
+fn static_imports(db: &dyn Db, file: SourceFile) -> Vec<hir_def::Import> {
+    // 单个导入在前，同一类导入保留源码顺序。普通 import 改动不影响静态查找。
+    let mut imports: Vec<_> = file_scope(db, file).static_imports().cloned().collect();
+    imports.sort_by_key(|import| import.is_on_demand);
+    imports
+}
+
 impl<'a> InferCtx<'a> {
     fn new(db: &'a dyn Db, source: &'a BodySource, body: BodyId) -> InferCtx<'a> {
         let class = body.class();
@@ -955,18 +972,18 @@ impl<'a> InferCtx<'a> {
         };
         let platform = Platform::of_file(db, source.file);
         let no_jdk = Ty::object(db, platform).is_unknown();
-        let file_scope = file_scope(db, source.file);
+        let (receiver, extension_methods) =
+            body_class_context(db, hir_def::ClassKey::new(db, class));
         InferCtx {
             db,
             source,
-            file_scope,
             scope,
             platform,
             class,
             static_field: matches!(body, BodyId::Field(f)
                 if crate::lower::field_data(db, f).is_some_and(|f| f.flags.contains(hir_def::Modifiers::STATIC))),
             frames: vec![Frame {
-                this_ty: this_ty(db, class),
+                this_ty: receiver,
                 anonymous: false,
                 saved_scope: scope,
             }],
@@ -981,11 +998,7 @@ impl<'a> InferCtx<'a> {
             yield_expected: Vec::new(),
             solver_rejects: Vec::new(),
             suppress_unresolved: no_jdk,
-            extension_methods: expr::class_or_outer_has_lombok_annotation(
-                db,
-                class,
-                Some("ExtensionMethod"),
-            ),
+            extension_methods,
             no_jdk,
             local_type_names: FxHashMap::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),

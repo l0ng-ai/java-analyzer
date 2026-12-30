@@ -1294,7 +1294,7 @@ impl InferCtx<'_> {
         }
         // 单个导入解析不了时，查找会退到同一个包里的类
         let path = target.binary_name(db).replace(['/', '$'], ".");
-        self.file_scope
+        hir_def::file_scope(self.db, self.source.file)
             .imports()
             .iter()
             .filter(|i| !i.is_on_demand && i.segments.last() == Some(name))
@@ -2189,10 +2189,8 @@ impl InferCtx<'_> {
 
     /// 可能带进静态成员 `name` 的类，以及是否来自按需导入（单个导入在前）。
     fn static_import_classes_with_kind(&self, name: &str) -> Vec<(ClassId, bool)> {
-        let mut imports: Vec<_> = self.file_scope.static_imports().collect();
-        imports.sort_by_key(|import| import.is_on_demand);
-        imports
-            .into_iter()
+        super::static_imports(self.db, self.source.file)
+            .iter()
             .filter_map(|import| {
                 let class = if import.is_on_demand {
                     resolve_qualified_class_from(
@@ -2900,15 +2898,17 @@ impl InferCtx<'_> {
             outer = self.outer_class(class);
         }
         // 有解析不了的 static import 时，名字可能就来自它
-        self.file_scope.static_imports().all(|import| {
-            let class_path = if import.is_on_demand {
-                &import.segments[..]
-            } else {
-                &import.segments[..import.segments.len().saturating_sub(1)]
-            };
-            resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
-                .is_some_and(|class| !check_import_hierarchy || ok(class))
-        })
+        super::static_imports(self.db, self.source.file)
+            .iter()
+            .all(|import| {
+                let class_path = if import.is_on_demand {
+                    &import.segments[..]
+                } else {
+                    &import.segments[..import.segments.len().saturating_sub(1)]
+                };
+                resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
+                    .is_some_and(|class| !check_import_hierarchy || ok(class))
+            })
     }
 
     // ---- 调用 ----
@@ -5116,7 +5116,7 @@ impl InferCtx<'_> {
         let db = self.db;
         let header = class_header(db, class)?;
         // Lombok 会凭空生成成员：不拿它下结论
-        if self.file_scope.imports_lombok() {
+        if hir_def::file_scope(self.db, self.source.file).imports_lombok() {
             return None;
         }
         // 类型变量作限定符（`T.super.m()`）：不是外层类，但这里不拿它下结论

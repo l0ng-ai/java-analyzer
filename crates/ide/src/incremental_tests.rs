@@ -2419,3 +2419,64 @@ class DbProperties {
     replace(&mut fx.db, file, "prefix = \"db\"", "prefix = \"other\"");
     assert!(keys(&fx.db, "minIdle").is_empty());
 }
+
+#[test]
+fn body_bindings_follow_method_and_import_edits() {
+    let input = r#"
+//- /p/A.java
+package p;
+class A {
+    int stable() { return 1; }
+    int call() { return answer(); }
+    int field() { return VALUE; }
+}
+//- /q/B.java
+package q;
+public class B { public static final int VALUE = 2; }
+"#;
+    let mut fx = fixture(input);
+    let file = source(&fx, "/p/A.java");
+    let mut expected = input.to_owned();
+    let mut previous = diagnostics_of(&fx.db, file).0;
+    for (from, to) in [
+        ("\n}", "\n    int answer() { return 42; }\n}"),
+        ("package p;", "package p; import static q.B.VALUE;"),
+        (" import static q.B.VALUE;", ""),
+        ("    int answer() { return 42; }\n", ""),
+    ] {
+        replace(&mut fx.db, file, from, to);
+        expected = expected.replacen(from, to, 1);
+        let fresh = fixture(&expected);
+        let current = diagnostics_of(&fx.db, file).0;
+        assert_ne!(previous, current);
+        assert_eq!(
+            current,
+            diagnostics_of(&fresh.db, source(&fresh, "/p/A.java")).0
+        );
+        previous = current;
+    }
+}
+
+#[test]
+fn body_reuse_after_unrelated_method_and_import() {
+    let mut fx = fixture("//- /A.java\nclass A { int stable() { return 1; } }");
+    let file = source(&fx, "/A.java");
+    diagnostics_of(&fx.db, file);
+    replace(&mut fx.db, file, "} }", "} void other() {} }");
+    let (_, added) = diagnostics_of(&fx.db, file);
+    replace(
+        &mut fx.db,
+        file,
+        "class A",
+        "import java.util.List; class A",
+    );
+    let (_, imported) = diagnostics_of(&fx.db, file);
+    assert_eq!(
+        (
+            added.count("infer_tracked"),
+            imported.count("infer_tracked")
+        ),
+        (1, 0),
+        "{added:?} {imported:?}"
+    );
+}
