@@ -1474,32 +1474,41 @@ fn unresolved_segment(path: &[ast::NameRef], name: &ast::NameRef) -> Diagnostic 
 /// `@see Foo`、`@throws Foo` 的第一段）。普通注释里的词不算：注释掉的代码不再用到它导入的类。
 pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     let mut used = FxHashSet::default();
-    let tokens = cu
-        .syntax()
-        .descendants_with_tokens()
-        .filter_map(|element| element.into_token());
-    for token in tokens {
-        match token.kind() {
-            SyntaxKind::IDENT => {
-                let in_import = token
-                    .parent_ancestors()
-                    .any(|n| n.kind() == SyntaxKind::IMPORT_DECL);
-                if !in_import {
+    // 只需要名字和是否位于 import 内，直接遍历绿树，不为每个 token 创建游标。
+    let green = cu.syntax().green();
+    let mut stack = vec![(green.children(), false)];
+    while let Some((children, in_import)) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        let in_import = *in_import;
+        let kind = SyntaxKind::from_u16(child.kind().0);
+        match child {
+            syntax::NodeOrToken::Node(node) => {
+                stack.push((
+                    node.children(),
+                    in_import || kind == SyntaxKind::IMPORT_DECL,
+                ));
+            }
+            syntax::NodeOrToken::Token(token) if kind == SyntaxKind::IDENT && !in_import => {
+                if !used.contains(token.text()) {
                     used.insert(token.text().to_owned());
                 }
             }
-            kind if kind.is_trivia()
-                && token.text().starts_with("/**")
-                && token.text() != "/**/" =>
+            syntax::NodeOrToken::Token(token)
+                if kind.is_trivia()
+                    && token.text().starts_with("/**")
+                    && token.text() != "/**/" =>
             {
-                for segment in ide_db::doc_links::doc_segments(&token) {
-                    let ty = match &segment.target {
+                for target in ide_db::doc_links::doc_targets(token.text()) {
+                    let ty = match target {
                         ide_db::doc_links::DocTarget::Type(path) => path,
                         ide_db::doc_links::DocTarget::Member { ty, .. } => ty,
                         _ => continue,
                     };
-                    if let Some(first) = ty.first() {
-                        used.insert(first.clone());
+                    if let Some(first) = ty.into_iter().next() {
+                        used.insert(first);
                     }
                 }
             }
@@ -8672,6 +8681,27 @@ class Main { Map<String, String> m; }
         assert!(
             !diags.iter().any(|(_, text)| text.contains("Map")),
             "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn import_usage_keeps_only_distinct_code_and_doc_names() {
+        let cu = ast::CompilationUnit::parse(
+            r#"
+import a.Unused;
+import static b.C.helper;
+/** {@link Link#run()} and {@link Link} */
+class Main {
+    // NotUsed
+    void run(Thing item) { item.run(); item.run(); }
+}
+"#,
+        )
+        .tree();
+        let expected = ["Link", "Main", "Thing", "item", "run"].map(str::to_owned);
+        assert_eq!(
+            used_identifiers(&cu),
+            expected.into_iter().collect::<FxHashSet<_>>()
         );
     }
 
