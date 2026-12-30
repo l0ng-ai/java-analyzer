@@ -584,6 +584,38 @@ fn is_build_file(path: &Path) -> bool {
     ) || name == "maven.config" && path.parent().and_then(Path::file_name) == Some(".mvn".as_ref())
 }
 
+/// 作为资源文件交给分析器的文件，包括 `lombok.config` 导入的。
+fn is_resource_file(path: &Path, lombok_imports: &FxHashSet<PathBuf>) -> bool {
+    vfs::is_resource_file(path) || lombok_imports.contains(path)
+}
+
+/// 各个 `lombok.config` 直接或间接导入的文件，同时按磁盘上的内容更新它们。
+fn load_lombok_imports(vfs: &mut Vfs) -> FxHashSet<PathBuf> {
+    let mut pending: Vec<PathBuf> = vfs
+        .iter()
+        .filter(|(_, path)| vfs::is_lombok_config(path))
+        .map(|(_, path)| path.to_owned())
+        .collect();
+    let mut imports = FxHashSet::default();
+    while let Some(path) = pending.pop() {
+        let Some(text) = vfs.file_id(&path).and_then(|id| vfs.file_contents(id)) else {
+            continue;
+        };
+        for import in vfs::lombok_import_paths(&path, text) {
+            if !imports.insert(import.clone()) {
+                continue;
+            }
+            let is_file = import.is_file();
+            let contents = is_file.then(|| vfs::read_file_lossy(&import)).flatten();
+            if contents.is_some() || vfs.file_id(&import).is_some() {
+                vfs.set_disk_contents(&import, contents);
+            }
+            pending.push(import);
+        }
+    }
+    imports
+}
+
 /// 重新导入之后 VFS 里不再属于新工程的文件：新加载的源文件、配置文件和依赖库物化出来的文件
 /// 除外。打开着的文件也会列出来：调用方只清掉它的磁盘内容，覆盖层保留，编辑器关闭时按删除处理。
 fn stale_paths(
@@ -678,6 +710,8 @@ pub struct GlobalState {
     pending_opens: Vec<FileId>,
     /// 没放进数据库的文件：见 [`Vfs::duplicate_spellings`]
     duplicate_spellings: FxHashSet<FileId>,
+    /// `lombok.config` 直接或间接导入的文件，包括还不存在的。名字不限，也作为资源文件交给分析器
+    lombok_imports: FxHashSet<PathBuf>,
     loading: bool,
     reload_requested: bool,
     /// 上次导入先用了静态解析的结果，Maven 还在后台运行
@@ -782,6 +816,7 @@ impl GlobalState {
             open_files: FxHashMap::default(),
             pending_opens: Vec::new(),
             duplicate_spellings: FxHashSet::default(),
+            lombok_imports: FxHashSet::default(),
             loading: false,
             reload_requested: false,
             maven_run: None,
@@ -1836,7 +1871,8 @@ impl GlobalState {
             "**/bootstrap*.properties",
             "**/bootstrap*.yml",
             "**/bootstrap*.yaml",
-            "**/lombok.config",
+            // `lombok.config` 和它导入的文件
+            "**/*.config",
             "**/.editorconfig",
             "**/META-INF/*spring-configuration-metadata.json",
         ];
@@ -2651,10 +2687,11 @@ impl GlobalState {
             } else if self.is_class_path_entry(&path) {
                 class_path_changed = true;
             } else if path.extension().is_some_and(|ext| ext == "java")
-                || vfs::is_resource_file(&path)
+                || is_resource_file(&path, &self.lombok_imports)
+                || self.is_linked_lombok_import(&path)
             {
                 for path in self.changed_copies(path) {
-                    let excluded = || match vfs::is_resource_file(&path) {
+                    let excluded = || match is_resource_file(&path, &self.lombok_imports) {
                         true => self.is_excluded_resource(&path),
                         false => is_excluded_source(
                             &self.project,
@@ -2684,6 +2721,16 @@ impl GlobalState {
         if reload {
             self.start_project_load();
         }
+    }
+
+    /// `path` 就是某个 `lombok.config` 经目录链接、按别的路径导入的文件。
+    fn is_linked_lombok_import(&self, path: &Path) -> bool {
+        !self.lombok_imports.is_empty()
+            && self
+                .linked_dirs
+                .spellings(path)
+                .iter()
+                .any(|(copy, _)| self.lombok_imports.contains(copy))
     }
 
     /// `path` 变了以后要更新的文件：`path` 自己，以及同一个文件经链接从别的路径已经加载的每一份。
@@ -2831,6 +2878,8 @@ impl GlobalState {
                     !in_git
                         && (is_build_file(path)
                             || vfs::is_resource_file(path)
+                            // `lombok.config` 可能导入的文件，收到后再看是不是
+                            || path.extension().is_some_and(|ext| ext == "config")
                             || path.extension().is_some_and(|ext| ext == "java")
                             || class_path.container_index(path).is_some()
                             || linked_dirs.contains(path))
@@ -3002,6 +3051,17 @@ impl GlobalState {
     fn take_file_changes(&mut self) -> FileChanges {
         let mut vfs = self.vfs_mut();
         let mut changes = vfs.take_changes();
+        let lombok_config_changed = changes.iter().any(|changed| {
+            let path = vfs.file_path(changed.file_id);
+            vfs::is_lombok_config(path) || self.lombok_imports.contains(path)
+        });
+        let lombok_imports = if lombok_config_changed {
+            let imports = load_lombok_imports(&mut vfs);
+            changes.extend(vfs.take_changes());
+            imports
+        } else {
+            self.lombok_imports.clone()
+        };
         // 同一个磁盘文件只有一种写法进数据库；换了留下的那个时，两边都要更新
         let duplicates = vfs.duplicate_spellings();
         if !duplicates.is_empty() || !self.duplicate_spellings.is_empty() {
@@ -3028,13 +3088,13 @@ impl GlobalState {
             !self.open_files.contains_key(&changed.file_id)
                 // `.editorconfig` 只影响格式化；源码根以外的 Java 文件只在打开时属于工程
                 && !vfs::is_editorconfig(path)
-                && (vfs::is_resource_file(path) || self.source_roots.get(path).is_some())
+                && (is_resource_file(path, &lombok_imports) || self.source_roots.get(path).is_some())
                 // 关闭从没读过磁盘的文件（刚保存、监听事件还没到）也记成删除，那不是磁盘上的改动
                 && !(matches!(changed.kind, ChangeKind::Delete) && path.exists())
         });
         let (configs, changes): (Vec<_>, Vec<_>) = changes
             .into_iter()
-            .partition(|changed| vfs::is_resource_file(vfs.file_path(changed.file_id)));
+            .partition(|changed| is_resource_file(vfs.file_path(changed.file_id), &lombok_imports));
         let configs_changed = !configs.is_empty();
         let files = changes
             .into_iter()
@@ -3058,6 +3118,7 @@ impl GlobalState {
             .collect();
         drop(vfs);
         self.duplicate_spellings = duplicates;
+        self.lombok_imports = lombok_imports;
         let opened = std::mem::take(&mut self.pending_opens);
         let resources = configs_changed.then(|| self.all_resources());
         (files, opened, resources, unseen)
@@ -3069,7 +3130,7 @@ impl GlobalState {
         let list = vfs
             .iter()
             .filter(|(id, path)| {
-                vfs::is_resource_file(path)
+                is_resource_file(path, &self.lombok_imports)
                     && !self.duplicate_spellings.contains(id)
                     && !self.is_excluded_resource(path)
             })

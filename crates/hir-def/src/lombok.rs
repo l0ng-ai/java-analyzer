@@ -674,22 +674,23 @@ impl LombokConfig {
         })
     }
 
+    /// 叠加一个导入了读不到的文件的 `lombok.config`：那些文件可能改掉外层的值，不再按外层的
+    /// 推断实例日志器和额外的私有构造器。
+    pub fn apply_file_with_unknown_imports(&mut self, text: &str) {
+        self.log_field_is_instance = false;
+        self.extra_private_no_args = false;
+        self.apply_file(text);
+    }
+
     /// 按顺序叠加一个 `lombok.config` 文件的内容。和 Lombok 一样，键不分大小写，值和 `clear` 照原样。
+    /// 它导入的文件由调用者先行叠加。
     pub fn apply_file(&mut self, text: &str) {
         for line in config_lines(text) {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // Imported config files may override inherited values. Until imports
-            // are resolved, do not infer an instance logger or an extra
-            // private constructor from an older file.
-            if line
-                .strip_prefix("import")
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-            {
-                self.log_field_is_instance = false;
-                self.extra_private_no_args = false;
+            if is_import(line) {
                 continue;
             }
             let cleared = line.strip_prefix("clear");
@@ -784,6 +785,12 @@ impl LombokConfig {
     fn builder_template(&self) -> &str {
         self.builder_class_name.as_deref().unwrap_or("*Builder")
     }
+}
+
+/// `import <文件>`
+pub(crate) fn is_import(line: &str) -> bool {
+    line.strip_prefix("import")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
 }
 
 // Lombok splits configuration on Java line terminators, not only LF.
@@ -2443,11 +2450,13 @@ mod tests {
 
         // An unmodelled imported config can restore the static default.
         config.apply_file("lombok.log.fieldIsStatic = false");
-        config.apply_file("import settings.config");
+        config.apply_file_with_unknown_imports("import settings.config");
         assert!(flags(&lower(text, &config), "LOGGER").is_static());
 
         // Local explicit values override imports and inherited values.
-        config.apply_file("import settings.config\nlombok.log.fieldIsStatic = false");
+        config.apply_file_with_unknown_imports(
+            "import settings.config\nlombok.log.fieldIsStatic = false",
+        );
         let declared = lower(
             "@lombok.extern.java.Log class A { static int LOGGER; }",
             &config,
@@ -3294,9 +3303,11 @@ mod tests {
         config.apply_file(r#"lombok.noArgsConstructor.extraPrivate = "true""#);
         check(&config, false);
         config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
-        config.apply_file("import unknown.config");
+        config.apply_file_with_unknown_imports("import unknown.config");
         check(&config, false);
-        config.apply_file("import unknown.config\nlombok.noArgsConstructor.extraPrivate = true");
+        config.apply_file_with_unknown_imports(
+            "import unknown.config\nlombok.noArgsConstructor.extraPrivate = true",
+        );
         check(&config, true);
     }
 

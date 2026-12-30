@@ -87,7 +87,6 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "只取一个目录、一个文件或一个模块能看到的那部分",
         &[
             "hir-def/index.rs::lombok_config_files",
-            "hir-def/index.rs::lombok_config_tracked",
             "hir-def/visibility.rs::modules_using_tracked",
             "hir-def/visibility.rs::named_modules",
             "hir-def/visibility.rs::visibility_index",

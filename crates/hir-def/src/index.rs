@@ -60,23 +60,60 @@ pub fn lower_source(
 // 没有参数的追踪函数，salsa 会把单元键驻留（intern），每次查询都要拿一次驻留表的分片锁；
 // 单元键的哈希值固定，所有线程的查询都落在同一把锁上，并行分析时互相等待。
 // 带上工作区单例作参数后，查询按它直接取键，不再经过驻留表。
-/// 工作区里的 `lombok.config`：`(所在目录, 文本)`，按目录排序。只读资源文件；结果不变时
-/// （改的是 Spring 配置文件）salsa 不会让下游失效。
+/// 工作区里的 `lombok.config`，按目录排序，后面是它们直接或间接导入的其他文件。只读资源文件；
+/// 结果不变时（改的是 Spring 配置文件）salsa 不会让下游失效。
 #[salsa::tracked(returns(ref))]
-fn lombok_config_files(db: &dyn Db, _ws: base_db::Workspace) -> Vec<(SmolStr, Arc<str>)> {
-    let mut files: Vec<(SmolStr, Arc<str>)> = workspace(db)
-        .resources(db)
+fn lombok_config_files(db: &dyn Db, _ws: base_db::Workspace) -> Vec<LombokConfigFile> {
+    let resources = workspace(db).resources(db);
+    let file = |r: &base_db::ResourceFile| LombokConfigFile {
+        dir: r.dir.clone(),
+        name: r.name.clone(),
+        text: r.text.clone(),
+        imports: Vec::new(),
+        has_unknown_imports: false,
+    };
+    let mut files: Vec<LombokConfigFile> = resources
         .iter()
         .filter(|r| r.name == "lombok.config")
-        .map(|r| (r.dir.clone(), r.text.clone()))
+        .map(file)
         .collect();
-    files.sort();
+    files.sort_by(|a, b| (&a.dir, &a.text).cmp(&(&b.dir, &b.text)));
+    let mut next = 0;
+    while next < files.len() {
+        for path in base_db::lombok_config_imports(&files[next].dir, &files[next].text) {
+            let target = path.as_deref().and_then(|path| path.rsplit_once('/'));
+            let target = target.and_then(|(dir, name)| {
+                let known = files.iter().position(|f| f.dir == dir && f.name == name);
+                known.or_else(|| {
+                    let resource = resources.iter().find(|r| r.dir == dir && r.name == name)?;
+                    files.push(file(resource));
+                    Some(files.len() - 1)
+                })
+            });
+            match target {
+                Some(target) => files[next].imports.push(target),
+                None => files[next].has_unknown_imports = true,
+            }
+        }
+        next += 1;
+    }
     files
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LombokConfigFile {
+    dir: SmolStr,
+    name: SmolStr,
+    text: Arc<str>,
+    /// 导入的文件在列表里的下标，按书写顺序
+    imports: Vec<usize>,
+    /// 有的 `import` 没有找到对应的文件
+    has_unknown_imports: bool,
 }
 
 /// 目录 `dir` 里的源文件看到的 Lombok 配置：从这个目录往上找 `lombok.config`，遇到
 /// `config.stopBubbling = true` 的为止，再从最外层往里叠加（里层的覆盖外层的，`+=` / `-=` /
-/// `clear` 按顺序作用）。
+/// `clear` 按顺序作用）。一个文件导入的文件垫在它下面，先写的在最下面。
 ///
 /// 按目录缓存：某个 `lombok.config` 改了，只有它管辖的目录的结果会变，别处的条目树都不失效。
 pub fn lombok_config(db: &dyn Db, dir: SmolStr) -> &crate::lombok::LombokConfig {
@@ -93,16 +130,29 @@ fn lombok_config_tracked(
 ) -> crate::lombok::LombokConfig {
     let files = lombok_config_files(db, workspace(db));
     // 由近及远
-    let mut chain: Vec<&(SmolStr, Arc<str>)> = files
-        .iter()
-        .filter(|(config_dir, _)| base_db::dir_is_within(&dir, config_dir))
+    let mut chain: Vec<usize> = (0..files.len())
+        .filter(|&idx| {
+            files[idx].name == "lombok.config" && base_db::dir_is_within(&dir, &files[idx].dir)
+        })
         .collect();
-    chain.sort_by_key(|(config_dir, _)| std::cmp::Reverse(config_dir.len()));
-    if let Some(stop) = chain
-        .iter()
-        .position(|(_, text)| crate::lombok::LombokConfig::stops_bubbling(text))
-    {
-        chain.truncate(stop + 1);
+    chain.sort_by_key(|&idx| std::cmp::Reverse(files[idx].dir.len()));
+    // 优先的在前。每个文件只在最优先的位置上算一次，循环导入也到此为止
+    let mut order: Vec<usize> = Vec::new();
+    for config in chain {
+        let start = order.len();
+        let mut pending = vec![config];
+        while let Some(idx) = pending.pop() {
+            if !order.contains(&idx) {
+                order.push(idx);
+                pending.extend(&files[idx].imports);
+            }
+        }
+        if order[start..]
+            .iter()
+            .any(|&idx| crate::lombok::LombokConfig::stops_bubbling(&files[idx].text))
+        {
+            break;
+        }
     }
     let mut config = crate::lombok::LombokConfig {
         unknown_constructors: !lombok_configs_are_harmless(db, workspace(db), Known::Constructors),
@@ -110,8 +160,12 @@ fn lombok_config_tracked(
         sets_accessors: lombok_configs_set_accessors(db, workspace(db)),
         ..Default::default()
     };
-    for (_, text) in chain.iter().rev() {
-        config.apply_file(text);
+    for file in order.iter().rev().map(|&idx| &files[idx]) {
+        if file.has_unknown_imports {
+            config.apply_file_with_unknown_imports(&file.text);
+        } else {
+            config.apply_file(&file.text);
+        }
     }
     config
 }
@@ -121,9 +175,11 @@ fn lombok_config_tracked(
 fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace, what: Known) -> bool {
     lombok_config_files(db, ws)
         .iter()
-        .map(|(_, text)| text)
-        .chain(ws.lombok_configs(db).iter())
-        .all(|text| crate::lombok_constructors::config_is_harmless(text, what))
+        .map(|file| (&file.text, !file.has_unknown_imports))
+        .chain(ws.lombok_configs(db).iter().map(|text| (text, false)))
+        .all(|(text, imports_are_known)| {
+            crate::lombok_constructors::config_is_harmless(text, imports_are_known, what)
+        })
 }
 
 /// 找得到的 `lombok.config` 里有 `lombok.accessors.*`。和上面一样不按目录分。
@@ -131,7 +187,7 @@ fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace, what: Known)
 fn lombok_configs_set_accessors(db: &dyn Db, ws: base_db::Workspace) -> bool {
     lombok_config_files(db, ws)
         .iter()
-        .map(|(_, text)| text)
+        .map(|file| &file.text)
         .chain(ws.lombok_configs(db).iter())
         .any(|text| crate::lombok::config_key(text).contains("lombok.accessors."))
 }

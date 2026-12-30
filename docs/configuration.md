@@ -335,6 +335,12 @@ The server reads configuration from the repository and module roots down to the 
 file's directory. Inner files override outer ones. `+=` and `-=` update inherited
 values, `clear` removes one, and `config.stopBubbling = true` stops lookup above
 that directory. Edits affect files in the corresponding subtree.
+`import` lines at the top of a file are followed as Lombok does: the file's own keys win over
+the ones it imports, and a later import wins over an earlier one. Edits made outside
+the editor are noticed at once for `*.config` files in the workspace, and for other imported files
+when a `lombok.config` changes or the project is reloaded. Imports of `.properties` and YAML files,
+imports that point into a `.zip` or `.jar`, and those that use `~` or `<ENVIRONMENT_VARIABLE>` are
+not followed.
 `lombok.noArgsConstructor.extraPrivate = true` also adds the private zero-argument
 constructor for `@Data` and `@Value` classes with an omitted superclass or one
 written as `Object` / `java.lang.Object`, unless a zero-argument constructor

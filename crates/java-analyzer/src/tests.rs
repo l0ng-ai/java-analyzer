@@ -1681,6 +1681,102 @@ fn a_byte_order_mark_stays_in_config_files() {
     client.shutdown();
 }
 
+/// 经目录链接加载的 `lombok.config` 导入的文件：变更按实际路径报告时也要更新。
+#[cfg(unix)]
+#[test]
+fn lombok_configs_imported_through_a_link_follow_the_disk() {
+    const USE: &str = "package app;\n\nclass Use {\n    void run(Model model) {\n        model.getSize();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/lombok/Data.java",
+            "package lombok;\n\npublic @interface Data {}\n",
+        ),
+        ("real/team.config", "lombok.accessors.fluent = true\n"),
+        ("real/lombok.config", "import team.config\n"),
+        (
+            "real/Model.java",
+            "package app;\n\n@lombok.Data\nclass Model {\n    private int size;\n}\n",
+        ),
+        ("real/Use.java", USE),
+    ]);
+    std::os::unix::fs::symlink(project.path("real"), project.path("src/app")).unwrap();
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Use.java");
+    client.open(&url, USE);
+    let params =
+        |name| json!({ "textDocument": { "uri": url }, "position": position_of(USE, name, 0, 1) });
+    request_until_found(&mut client, "textDocument/definition", &params("Model"));
+    let getter = client.request_raw("textDocument/definition", params("getSize"));
+    assert!(
+        getter.as_array().is_none_or(|found| found.is_empty()),
+        "{getter}"
+    );
+    std::fs::write(project.path("real/team.config"), "").unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("real/team.config"), "type": 2 }] }),
+    );
+    request_until_found(&mut client, "textDocument/definition", &params("getSize"));
+    client.shutdown();
+}
+
+/// `lombok.config` 导入的文件不叫这个名字也跟踪：改了、换了、后来才有，生成的成员都跟着变。
+#[test]
+fn imported_lombok_configs_follow_the_disk() {
+    const USE: &str = "package app;\n\nclass Use {\n    void run(Model model) {\n        model.getSize();\n        model.size();\n    }\n}\n";
+    const FLUENT: &str = "lombok.accessors.fluent = true\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/lombok/Data.java",
+            "package lombok;\n\npublic @interface Data {}\n",
+        ),
+        ("config/team.config", FLUENT),
+        ("src/app/lombok.config", "import ../../config/team.config\n"),
+        (
+            "src/app/Model.java",
+            "package app;\n\n@lombok.Data\nclass Model {\n    private int size;\n}\n",
+        ),
+        ("src/app/Use.java", USE),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Use.java");
+    client.open(&url, USE);
+    let expect = |client: &mut Client, found: &str, missing: &str| {
+        let params = |name| json!({ "textDocument": { "uri": url }, "position": position_of(USE, name, 0, 1) });
+        request_until_found(client, "textDocument/definition", &params(found));
+        let other = client.request_raw("textDocument/definition", params(missing));
+        assert!(
+            other.as_array().is_none_or(|found| found.is_empty()),
+            "{missing}: {other}"
+        );
+    };
+    let write = |client: &mut Client, path: &str, text: &str| {
+        let kind = if project.path(path).exists() { 2 } else { 1 };
+        std::fs::write(project.path(path), text).unwrap();
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": project.url(path), "type": kind }] }),
+        );
+    };
+    expect(&mut client, "size()", "getSize");
+    write(&mut client, "config/team.config", "");
+    expect(&mut client, "getSize", "size()");
+    write(&mut client, "config/team.config", "import later.config\n");
+    write(&mut client, "config/later.config", FLUENT);
+    expect(&mut client, "size()", "getSize");
+    write(&mut client, "src/app/lombok.config", "");
+    expect(&mut client, "getSize", "size()");
+    write(
+        &mut client,
+        "src/app/lombok.config",
+        "import ../../config/later.config\n",
+    );
+    expect(&mut client, "size()", "getSize");
+    client.shutdown();
+}
+
 /// A decoded editor overlay must resolve closed files from the same Maven
 /// source root, even when their UTF-16 bytes happen to be valid UTF-8.
 #[test]

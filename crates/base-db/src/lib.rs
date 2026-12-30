@@ -23,7 +23,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{ast, Parse};
 
 pub use salsa;
-pub use vfs::FileId;
+pub use vfs::{lombok_config_imports, FileId};
 
 pub use crate::{
     class_paths::{ClassPaths, ModulePlatforms, PlatformPlan},

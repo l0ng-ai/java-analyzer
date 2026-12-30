@@ -1,7 +1,7 @@
 //! 从磁盘批量加载源码文件。
 
 use std::cmp::Reverse;
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -503,9 +503,98 @@ pub fn is_resource_file(path: &Path) -> bool {
     is_spring_resource(path) || is_lombok_config(path) || is_editorconfig(path)
 }
 
+/// 目录 `dir`（用 `/` 分隔）里的 Lombok 配置文件开头的 `import`，按书写顺序：指向的文件的路径，用 `/`
+/// 分隔。在 zip、jar 里的，用了 `~` 或环境变量的，`.properties` 和 YAML 文件，以及 Lombok 也不认的
+/// 是 `None`。
+/// 第一个配置项之后的 `import` Lombok 不读，这里也不算。
+pub fn lombok_config_imports(dir: &str, text: &str) -> Vec<Option<String>> {
+    let mut imports = Vec::new();
+    for line in text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        let line = line.trim_matches([' ', '\t']);
+        if line.starts_with('#') {
+            continue;
+        }
+        let keyword = |word| {
+            line.strip_prefix(word)
+                .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        };
+        if let Some(target) = keyword("import") {
+            imports.push(resolve_lombok_import(dir, target.trim_start()));
+            continue;
+        }
+        // 不成形的行 Lombok 只给一个警告，后面的 `import` 仍然有效
+        let is_entry = match line.split_once('=') {
+            Some((key, _)) => !key
+                .strip_suffix(['+', '-'])
+                .unwrap_or(key)
+                .trim_end()
+                .contains(char::is_whitespace),
+            None => keyword("clear").is_some(),
+        };
+        if is_entry {
+            break;
+        }
+    }
+    imports
+}
+
+/// Lombok 把相对路径当作 URI 解析：空格、`%`、`#` 之类的字符不能直接写。绝对路径没有这个限制。
+fn resolve_lombok_import(dir: &str, target: &str) -> Option<String> {
+    let is_drive = |path: &str| {
+        let bytes = path.as_bytes();
+        bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let is_absolute = target.starts_with('/') || is_drive(target);
+    let path = target.get(2..).filter(|_| is_drive(target));
+    if path.unwrap_or(target).contains([':', '!', '<'])
+        || target.starts_with('~')
+        // 源文件另有来路；后三种会被当作 Spring 的配置文件
+        || [".zip", ".jar", ".java", ".properties", ".yml", ".yaml"].iter().any(|ext| target.ends_with(ext))
+        || !is_absolute
+            && target.contains(|c: char| {
+                c.is_whitespace() || c.is_control() || "%?#[]\"\\>^`{|}".contains(c)
+            })
+    {
+        return None;
+    }
+    let target = target.replace('\\', "/");
+    let mut parts: Vec<&str> = if is_absolute {
+        Vec::new()
+    } else {
+        dir.split('/').collect()
+    };
+    for (idx, part) in target.split('/').enumerate() {
+        match part {
+            // 绝对路径的第一段是根（空的或盘符），`..` 不能越过它
+            _ if is_absolute && idx == 0 => parts.push(part),
+            "" | "." => {}
+            ".." if parts.len() > 1 => {
+                parts.pop();
+            }
+            ".." => return None,
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// 配置文件 `path` 导入的文件的路径（见 [`lombok_config_imports`]），认不出来的不算。
+pub fn lombok_import_paths(path: &Path, text: &str) -> Vec<PathBuf> {
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    let dir = dir.to_string_lossy().replace('\\', "/");
+    lombok_config_imports(dir.trim_end_matches('/'), text)
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .collect()
+}
+
 /// 按目录生效的配置文件：`lombok.config`（Lombok 从源文件所在目录逐级往上找）和
 /// `.editorconfig`（代码风格）。读入各模块根以及它们往上的目录里的（遇到 `.git` 所在的目录
-/// 为止），以及源码根下各级目录里的。按路径排序，外层目录的在前。
+/// 为止），以及源码根下各级目录里的。按路径排序，外层目录的在前。最后是 `lombok.config` 直接或
+/// 间接导入的其他文件，名字不限。
 pub fn load_dir_configs(module_roots: &[PathBuf], source_roots: &[PathBuf]) -> Vec<LoadedFile> {
     const NAMES: [&str; 2] = ["lombok.config", ".editorconfig"];
     let mut paths: Vec<PathBuf> = NAMES
@@ -519,13 +608,21 @@ pub fn load_dir_configs(module_roots: &[PathBuf], source_roots: &[PathBuf]) -> V
     }
     paths.sort();
     paths.dedup();
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let text = read_file_lossy(&path)?;
-            Some(LoadedFile { path, text })
-        })
-        .collect()
+    let mut seen: HashSet<PathBuf> = paths.iter().cloned().collect();
+    let mut files: Vec<LoadedFile> = Vec::new();
+    let mut queue = VecDeque::from(paths);
+    while let Some(path) = queue.pop_front() {
+        let Some(text) = read_file_lossy(&path) else {
+            continue;
+        };
+        if !is_editorconfig(&path) {
+            let imports = lombok_import_paths(&path, &text);
+            let imports = imports.into_iter().filter(|path| path.is_file());
+            queue.extend(imports.filter(|path| seen.insert(path.clone())));
+        }
+        files.push(LoadedFile { path, text });
+    }
+    files
 }
 
 /// Lombok 编译 `source_roots` 里的文件时可能读到的所有 `lombok.config` 的文本。比 [`load_dir_configs`]
@@ -680,6 +777,94 @@ mod tests {
             let root = expected.map(|i| Path::new(roots[i].0));
             assert_eq!(index.find(path).map(|(root, _)| root), root, "{path:?}");
         }
+    }
+
+    #[test]
+    fn lombok_imports_resolve_like_uris() {
+        for (target, expected) in [
+            ("other.config", Some("/w/app/other.config")),
+            ("./a/../b", Some("/w/app/b")),
+            ("../../top.config  ", Some("/top.config")),
+            ("../../../above", None),
+            ("/abs/with space.config", Some("/abs/with space.config")),
+            ("with space.config", None),
+            ("with%20space.config", None),
+            ("shared.config # note", None),
+            ("..\\shared.config", None),
+            ("C:\\x\\shared.config", Some("C:/x/shared.config")),
+            ("~/shared.config", None),
+            ("<HOME>/shared.config", None),
+            ("rules.jar", None),
+            ("rules.zip!base.config", None),
+            ("Main.java", None),
+            ("lombok.properties", None),
+        ] {
+            assert_eq!(
+                lombok_config_imports("/w/app", &format!("import {target}\n")),
+                [expected.map(str::to_owned)],
+                "{target}"
+            );
+        }
+        assert_eq!(
+            lombok_config_imports("C:/w", "import ../x\rimport ../../x"),
+            [Some("C:/x".to_owned()), None]
+        );
+        assert_eq!(
+            lombok_config_imports("", "import x.config"),
+            [Some("/x.config".to_owned())]
+        );
+        // 第一个配置项之后的不算；注释和不成形的行不是配置项
+        for (text, count) in [
+            ("# note\n\n\timport a\r\nnot an entry\nimport\tb", 2),
+            ("importa\nimport\u{a0}a\nimport a", 1),
+            ("unknown.key = x\nimport a", 0),
+            ("lombok.accessors.prefix += m\nimport a", 0),
+            ("clear lombok.accessors.chain\nimport a", 0),
+        ] {
+            assert_eq!(lombok_config_imports("/w", text).len(), count, "{text}");
+        }
+    }
+
+    #[test]
+    fn imported_lombok_configs_are_loaded_once() {
+        let dir = TempDir::new("lombok-imports");
+        let module = dir.0.join("app");
+        std::fs::create_dir_all(&module).unwrap();
+        for (path, text) in [
+            (
+                "app/lombok.config",
+                "import ../shared.settings\nimport missing.config\n",
+            ),
+            ("app/.editorconfig", "import ../unrelated\n"),
+            (
+                "shared.settings",
+                "import nested\nimport app/lombok.config\n",
+            ),
+            ("nested", "import shared.settings\n"),
+            ("unrelated", ""),
+        ] {
+            std::fs::write(dir.0.join(path), text).unwrap();
+        }
+        std::fs::create_dir(module.join(".git")).unwrap();
+        let names: Vec<_> = load_dir_configs(&[module], &[])
+            .iter()
+            .map(|file| {
+                file.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ".editorconfig",
+                "lombok.config",
+                "shared.settings",
+                "nested"
+            ]
+        );
     }
 
     #[test]

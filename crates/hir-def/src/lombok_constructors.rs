@@ -17,7 +17,10 @@ use syntax::{
     SyntaxKind,
 };
 
-use crate::{data::Import, lombok::config_key};
+use crate::{
+    data::Import,
+    lombok::{config_key, is_import},
+};
 
 /// 要确定的是 Lombok 往类里加的哪些成员。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -220,7 +223,7 @@ const CONFIG_SWITCHES: &[&str] = &[
 
 /// `lombok.config` 里每一行都认得，并且都不影响 `what` 是否确定。不管 `stopBubbling`：多看几个外层的文件
 /// 只会更保守。
-pub(crate) fn config_is_harmless(text: &str, what: Known) -> bool {
+pub(crate) fn config_is_harmless(text: &str, imports_are_known: bool, what: Known) -> bool {
     let for_count = what == Known::Constructors;
     let harmless = |key: &str| {
         CONFIG_KEYS.contains(&key)
@@ -236,6 +239,9 @@ pub(crate) fn config_is_harmless(text: &str, what: Known) -> bool {
     .map(str::trim)
     .filter(|line| !line.is_empty() && !line.starts_with('#'))
     .all(|line| {
+        if is_import(line) {
+            return imports_are_known;
+        }
         let Some((key, value)) = line.split_once('=') else {
             // `clear <键>`
             return line
@@ -931,7 +937,7 @@ mod tests {
             ("something.new = true", false),
         ] {
             assert_eq!(
-                config_is_harmless(text, Known::Constructors),
+                config_is_harmless(text, false, Known::Constructors),
                 harmless,
                 "{text}"
             );
@@ -939,7 +945,7 @@ mod tests {
         for separator in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}"] {
             let text = format!("# x{separator}lombok.fieldDefaults.defaultFinal = true");
             assert!(
-                !config_is_harmless(&text, Known::Constructors),
+                !config_is_harmless(&text, false, Known::Constructors),
                 "{separator:?}"
             );
         }
@@ -950,7 +956,11 @@ mod tests {
             ("lombok.fieldDefaults.defaultFinal = false", false),
             ("clear lombok.accessors.chain", false),
         ] {
-            assert_eq!(config_is_harmless(text, Known::Members), harmless, "{text}");
+            assert_eq!(
+                config_is_harmless(text, false, Known::Members),
+                harmless,
+                "{text}"
+            );
         }
     }
 
