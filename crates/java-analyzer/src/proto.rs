@@ -780,12 +780,9 @@ impl SemanticTokenCursor {
 }
 
 fn use_linear_token_positions(doc: &Doc) -> bool {
-    // 短行直接换算即可；很长的行用游标，避免每个 token 都重扫行首前缀。
+    // 大文件里即使只有一行很长，逐个 token 重扫行首前缀也会退化为平方开销。
     const MIN_DENSE_BYTES: usize = 4 * 1024;
-    const MIN_BYTES_PER_LINE: usize = 256;
-    matches!(doc.encoding, PositionEncoding::Utf16)
-        && doc.text.len() >= MIN_DENSE_BYTES
-        && doc.text.len() / doc.index.line_count() as usize >= MIN_BYTES_PER_LINE
+    matches!(doc.encoding, PositionEncoding::Utf16) && doc.text.len() >= MIN_DENSE_BYTES
 }
 
 pub fn semantic_tokens(doc: &Doc, ranges: Vec<HlRange>) -> Vec<lsp_types::SemanticToken> {
@@ -978,6 +975,26 @@ mod tests {
         assert_eq!(
             semantic_tokens(&doc, ranges.into_iter().rev().collect()),
             expected
+        );
+    }
+
+    #[test]
+    fn semantic_token_cursor_handles_one_long_line_between_short_lines() {
+        let text = format!("{}{}\r\nend", "x\n".repeat(500), "😀水a".repeat(1024));
+        let doc = Doc::new(text.into(), PositionEncoding::Utf16);
+        assert!(use_linear_token_positions(&doc));
+        let ranges: Vec<_> = doc
+            .text
+            .match_indices('a')
+            .map(|(offset, _)| HlRange {
+                range: TextRange::at(TextSize::from(offset as u32), 1.into()),
+                tag: HlTag::Keyword,
+                mods: HlMods::default(),
+            })
+            .collect();
+        assert_eq!(
+            semantic_tokens(&doc, ranges.clone()),
+            encode_semantic_tokens(&doc, ranges, false)
         );
     }
 

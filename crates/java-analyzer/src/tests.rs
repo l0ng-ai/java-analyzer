@@ -13131,3 +13131,31 @@ fn reimport_follows_another_language_level() {
         |_, config| config.replace("language_level = 8", "language_level = 17"),
     );
 }
+
+#[test]
+fn semantic_tokens_keep_utf16_columns_on_one_long_line() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Main.java");
+    let prefix = format!("class Main {{ /*{}*/ int ", "😀".repeat(1100));
+    let text = format!("{}{prefix}field; }}", "\n".repeat(500));
+    client.open(&url, &text);
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument":{"uri":url}}),
+    );
+    let mut line = 0;
+    let mut col = 0;
+    let mut positions = Vec::new();
+    for token in full["data"].as_array().unwrap().chunks(5) {
+        let delta = token[0].as_u64().unwrap();
+        line += delta;
+        col = if delta == 0 { col } else { 0 } + token[1].as_u64().unwrap();
+        positions.push((line, col, token[2].as_u64().unwrap()));
+    }
+    assert!(
+        positions.contains(&(500, prefix.encode_utf16().count() as u64, 5)),
+        "{positions:?}"
+    );
+    client.shutdown();
+}
