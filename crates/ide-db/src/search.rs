@@ -541,10 +541,7 @@ fn explicit_constructor_calls(
     let mut res = Vec::new();
     for keyword in ["super", "this"] {
         for (offset, _) in text.match_indices(keyword) {
-            let Some(token) = root
-                .token_at_offset(TextSize::from(offset as u32))
-                .right_biased()
-            else {
+            let Some(token) = token_at_match(root, TextSize::from(offset as u32)) else {
                 continue;
             };
             if !matches!(token.kind(), SyntaxKind::SUPER_KW | SyntaxKind::THIS_KW) {
@@ -863,6 +860,13 @@ pub fn files_naming(db: &dyn Db, names: &[hir::Name]) -> Vec<SourceFile> {
         .collect()
 }
 
+/// 每个候选至少占一个字节。用首字节的非空范围直接下降到右侧 token，
+/// 不必沿途为前面的兄弟节点和边界左边的 token 分配游标。这里不切割字符串。
+fn token_at_match(root: &SyntaxNode, offset: TextSize) -> Option<syntax::SyntaxToken> {
+    root.covering_element(TextRange::at(offset, 1.into()))
+        .into_token()
+}
+
 fn search_file(
     db: &dyn Db,
     file: SourceFile,
@@ -922,7 +926,7 @@ fn search_file(
         if offset < last_doc_end {
             continue;
         }
-        let Some(token) = root.token_at_offset(offset).right_biased() else {
+        let Some(token) = token_at_match(&root, offset) else {
             continue;
         };
         if token.kind() == SyntaxKind::DOC_COMMENT && mode == SearchMode::WithDocs {
@@ -986,7 +990,7 @@ fn search_file(
     }
     let before_escaped = res.len();
     for range in escaped_matches {
-        let Some(token) = root.token_at_offset(range.start()).right_biased() else {
+        let Some(token) = token_at_match(&root, range.start()) else {
             continue;
         };
         if token.kind() != SyntaxKind::IDENT || token.text_range() != range {
@@ -1037,17 +1041,18 @@ pub fn find_references_with_docs(
     search(db, scope, def, true, None, false)
 }
 
-/// The usages of `def` in every window, as [`find_references_with_docs`]. With `by_module` without
+/// The usages of `def` in `window`, as [`find_references_with_docs`]. With `by_module` without
 /// parsing the files of modules that cannot use it, for a number that is shown: a call on a class that the module of the file
 /// does not depend on, reached through the signature of a jar, is missing, so anything that lists
 /// usages, or changes or removes code, has to pass `false`. `only` limits the search to these files.
 pub fn find_usages(
     db: &dyn Db,
+    window: WindowScope,
     def: &Definition,
     only: Option<&[SourceFile]>,
     by_module: bool,
 ) -> Vec<Reference> {
-    search(db, WindowScope::All, def, true, only, by_module)
+    search(db, window, def, true, only, by_module)
 }
 
 fn search(
@@ -1123,13 +1128,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn match_ranges_keep_right_biased_tokens() {
+        let text = r"/** {@link Ω} */ class Ω { int x; void f(){ this.x=\u0078; x. } }";
+        let root = ast::CompilationUnit::parse(text).syntax_node();
+        for (byte, _) in text.char_indices() {
+            let at = TextSize::from(byte as u32);
+            assert_eq!(
+                token_at_match(&root, at),
+                root.token_at_offset(at).right_biased()
+            );
+        }
+    }
+
+    #[test]
     fn restricted_scope_matches_full_file_set_order_and_identity() {
         use crate::RootDatabase;
         use base_db::{FileEntry, FileSet, SourceRootKind};
         use std::sync::Arc;
 
         let db = RootDatabase::new();
-        let source = |id| SourceFile::new(&db, FileId(id), Arc::from(""), "C".into(), "/".into());
+        let source = |id| {
+            SourceFile::new(
+                &db,
+                FileId(id),
+                Arc::from(""),
+                "C".into(),
+                "/".into(),
+                Arc::from(""),
+            )
+        };
         let mut files = FileSet::default();
         let values: Vec<_> = (0..16)
             .map(|id| {

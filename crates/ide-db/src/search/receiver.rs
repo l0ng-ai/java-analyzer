@@ -386,7 +386,32 @@ fn visible_local(name: &SyntaxNode, node: &SyntaxNode) -> Local {
 
 fn variables(member: &SyntaxNode) -> FxHashMap<String, Vec<SyntaxNode>> {
     let mut res: FxHashMap<String, Vec<SyntaxNode>> = FxHashMap::default();
-    for name in member.descendants().filter_map(ast::Name::cast) {
+    // 深度优先遍历绿树，只有声明名字需要带父指针的语法节点。
+    // 用显式栈避免深层表达式耗尽调用栈。
+    let green = member.green();
+    let mut stack = vec![green.children()];
+    let mut offset = member.text_range().start();
+    while let Some(children) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        let syntax::NodeOrToken::Node(node) = child else {
+            offset += child.text_len();
+            continue;
+        };
+        stack.push(node.children());
+        if SyntaxKind::from_u16(node.kind().0) != SyntaxKind::NAME || node.text_len() == 0.into() {
+            continue;
+        }
+        let range = syntax::TextRange::at(offset, node.text_len());
+        let Some(name) = member
+            .covering_element(range)
+            .ancestors()
+            .find_map(ast::Name::cast)
+        else {
+            continue;
+        };
         let declares_variable = name.syntax().parent().is_some_and(|parent| {
             !ast::TypeDecl::can_cast(parent.kind())
                 && !matches!(

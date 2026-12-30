@@ -7506,6 +7506,7 @@ fn lombok_may_add_overridden(db: &dyn Db, own: &OwnMethod) -> bool {
                 .any(|m| m.name == own.name && matches(m))
         })
     };
+    base_db::rely_on_edited_text(db);
     // 导入可以写成 Unicode 转义，光看文本不够
     let mentions_lombok = |class: ClassId| {
         lombok_involved(db, class)
@@ -11125,6 +11126,7 @@ fn annotation_type_decl_of(
     db: &dyn Db,
     class: ClassId,
 ) -> Option<(SourceFile, ast::AnnotationTypeDecl)> {
+    base_db::rely_on_edited_text(db);
     let source = Definition::Class(class).source(db)?;
     let root = base_db::parse(db, source.file).syntax_node();
     // 声明占满整个文件时，编译单元的范围和它相同

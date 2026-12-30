@@ -70,11 +70,11 @@ pub struct MavenImport {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct MavenNotes {
     /// 本地仓库里没有的构件
-    missing: Vec<String>,
+    pub(crate) missing: Vec<String>,
     /// Maven 没有给出依赖的模块
-    failed: Vec<String>,
+    pub(crate) failed: Vec<String>,
     /// Maven 说的失败原因
-    reasons: Vec<String>,
+    pub(crate) reasons: Vec<String>,
 }
 
 impl MavenNotes {
@@ -4166,7 +4166,7 @@ fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(
 
 /// `<module>` 指的 POM：写的是目录，或者 POM 文件自己。
 fn module_pom(dir: &Path, module: &str) -> PathBuf {
-    let path = dir.join(module);
+    let path = crate::without_cur_dirs(&dir.join(module));
     match path.probe_dir() {
         true => path.join("pom.xml"),
         false => path,
@@ -4175,7 +4175,7 @@ fn module_pom(dir: &Path, module: &str) -> PathBuf {
 
 /// `<sourceDirectory>` 这类配置写的源码目录。
 fn source_path(eff: &Effective, dir: &str) -> PathBuf {
-    eff.dir.join(interpolate(dir, &eff.properties))
+    crate::without_cur_dirs(&eff.dir.join(interpolate(dir, &eff.properties)))
 }
 
 fn without_parent_dirs(path: PathBuf) -> PathBuf {
@@ -4636,14 +4636,19 @@ pub struct DeferredMaven {
 pub struct MavenOutcome {
     /// 和静态解析的结果不同，要重新导入
     pub changed: bool,
-    /// 要告诉用户的问题：仍然缺的依赖、失败的运行
-    pub messages: Vec<String>,
+    /// 每个工程的目录和要告诉用户的问题：仍然缺的依赖、失败的运行
+    pub(crate) messages: Vec<(PathBuf, (Vec<String>, MavenNotes))>,
 }
 
 /// 后台运行一次只有一个：被取代的那个可能还在收尾，两个会写同一个输出文件。
 static BACKGROUND_RUN: Mutex<()> = Mutex::new(());
 
 impl DeferredMaven {
+    /// 一起导入的工程的目录：运行完之前，它们都还没有提示。
+    pub(crate) fn projects(&self) -> impl Iterator<Item = &Path> {
+        self.roots.iter().filter_map(|root| root.pom.parent())
+    }
+
     /// 等 Maven 结果的那些工程的模块目录。
     pub fn module_dirs(&self) -> &[PathBuf] {
         &self.module_dirs
@@ -4659,16 +4664,13 @@ impl DeferredMaven {
         }
         let after = imports.iter().map(|i| i.as_ref().map(Resolution::of));
         let changed = !after.eq(self.before);
-        let mut messages = Vec::new();
-        let mut notes = MavenNotes::default();
-        for import in imports.into_iter().flatten() {
-            messages.extend(import.messages);
-            notes.merge(import.notes);
-        }
-        messages.extend(notes.into_messages());
+        let messages = self.roots.iter().zip(imports).filter_map(|(root, import)| {
+            let (dir, import) = (root.pom.parent()?.to_path_buf(), import?);
+            Some((dir, (import.messages, import.notes)))
+        });
         Some(MavenOutcome {
             changed,
-            messages: distinct(messages),
+            messages: messages.collect(),
         })
     }
 }
@@ -11955,7 +11957,9 @@ mod tests {
         let outcome = deferred.unwrap().run(&MavenCancel::default()).unwrap();
         assert_eq!(maven_runs(), before + 2);
         assert!(outcome.changed);
-        assert!(outcome.messages[0].contains("g:absent:1"));
+        let (dir_of_messages, (_, notes)) = &outcome.messages[0];
+        assert_eq!(Some(&**dir_of_messages), root.parent());
+        assert!(notes.missing[0].contains("g:absent:1"));
 
         // 下次导入直接用它的结果
         let (import, deferred) = import_deferring(&root, &setup);
@@ -12105,7 +12109,8 @@ mod tests {
         let (_, deferred) = import_deferring(&root, &setup);
         let outcome = deferred.unwrap().run(&MavenCancel::default()).unwrap();
         assert!(!outcome.changed);
-        assert_eq!(outcome.messages.len(), 2, "{:?}", outcome.messages);
+        let messages = outcome.messages[0].1 .1.clone().into_messages();
+        assert_eq!(messages.len(), 2, "{messages:?}");
         let (_, deferred) = import_deferring(&root, &setup);
         assert!(deferred.is_none());
         let _ = std::fs::remove_dir_all(&dir);

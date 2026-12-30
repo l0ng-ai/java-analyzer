@@ -138,12 +138,14 @@ pub fn fixture(text: &str) -> Fixture {
         });
         let file_id = FileId(next_id);
         next_id += 1;
+        let text: Arc<str> = Arc::from(content);
         let source = SourceFile::new(
             &db,
             file_id,
-            Arc::from(content),
+            text.clone(),
             base_db::file_stem(&path),
             base_db::file_dir(&path),
+            text,
         );
         set.insert(file_id, FileEntry { source, kind });
         let file = FixtureFile {
@@ -160,12 +162,14 @@ pub fn fixture(text: &str) -> Fixture {
     for (path, content) in split_fixture(MINICORE) {
         let file_id = FileId(next_id);
         next_id += 1;
+        let text: Arc<str> = Arc::from(content);
         let source = SourceFile::new(
             &db,
             file_id,
-            Arc::from(content),
+            text.clone(),
             base_db::file_stem(&path),
             base_db::file_dir(&path),
+            text,
         );
         set.insert(file_id, FileEntry { source, kind });
     }

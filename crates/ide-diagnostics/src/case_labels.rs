@@ -304,6 +304,7 @@ fn literal_initialized_field(db: &dyn Db, field: hir::FieldId) -> bool {
     if data.constant.is_some() {
         return true;
     }
+    base_db::rely_on_edited_text(db);
     hir::body_syntax(db, BodyId::Field(field))
         .and_then(|(_, node)| ast::VariableDeclarator::cast(node))
         .and_then(|decl| decl.initializer())

@@ -1904,6 +1904,11 @@ fn imported_lombok_configs_follow_the_disk() {
     write(&mut client, "config/team.config", "");
     expect(&mut client, "getSize", "size()");
     write(&mut client, "config/team.config", "import later.config\n");
+    // The server reads the `import` before the file exists
+    client.request_raw(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": url } }),
+    );
     write(&mut client, "config/later.config", FLUENT);
     expect(&mut client, "size()", "getSize");
     write(&mut client, "src/app/lombok.config", "");
@@ -1915,6 +1920,62 @@ fn imported_lombok_configs_follow_the_disk() {
     );
     expect(&mut client, "size()", "getSize");
     client.shutdown();
+}
+
+/// Build files can write directories with `.`. The `import` of a `lombok.config` and file events name
+/// the same files without it.
+#[test]
+fn lombok_imports_are_found_in_directories_written_with_a_dot() {
+    const USE: &str = "package app;\n\nclass Use {\n    int run(Model model) {\n        return model.getSize() + model.size();\n    }\n}\n";
+    const MODEL: &str = "package app;\n\n@lombok.Data\nclass Model {\n    private int size;\n}\n";
+    let pom = |more: &str| {
+        format!("<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version>{more}</project>")
+    };
+    let module = "<packaging>pom</packaging><modules><module>./lib</module></modules>";
+    let sources = "<build><sourceDirectory>./src</sourceDirectory></build>";
+    let entry = "<classpath><classpathentry kind=\"src\" path=\"./src\"/></classpath>";
+    let cases = [
+        ("lib/src/main/java", pom(module), ""),
+        ("src", pom(sources), ""),
+        ("src", pom("<packaging>eclipse-plugin</packaging>"), entry),
+    ];
+    for (dir, root, classpath) in &cases {
+        let name = |path: &str| format!("{dir}/{path}");
+        let lib = pom("").replace("<artifactId>a<", "<artifactId>lib<");
+        let project = TempProject::new(&[
+            ("pom.xml", root),
+            ("lib/pom.xml", &lib),
+            (".classpath", classpath),
+            (
+                &name("lombok/Data.java"),
+                "package lombok;\n\npublic @interface Data {}\n",
+            ),
+            (&name("app/lombok.config"), "import team.config\n"),
+            (&name("app/Model.java"), MODEL),
+            (&name("app/Use.java"), USE),
+        ]);
+        let mut client = Client::start(&project.root, json!({}));
+        let url = project.url(&name("app/Use.java"));
+        client.open(&url, USE);
+        let wait_for = |client: &mut Client, target: &str| {
+            let position = position_of(USE, target, 0, 1);
+            let params = json!({ "textDocument": { "uri": url }, "position": position });
+            request_until_found(client, "textDocument/definition", &params);
+        };
+        // The server reads the `import` before the file exists
+        wait_for(&mut client, "getSize");
+        std::fs::write(
+            project.path(&name("app/team.config")),
+            "lombok.accessors.fluent = true\n",
+        )
+        .unwrap();
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": project.url(&name("app/team.config")), "type": 1 }] }),
+        );
+        wait_for(&mut client, "size()");
+        client.shutdown();
+    }
 }
 
 /// A decoded editor overlay must resolve closed files from the same Maven
@@ -3227,6 +3288,39 @@ fn documents_links_in_comments() {
         links[0]["range"]["start"],
         json!({ "line": 2, "character": 8 })
     );
+    client.shutdown();
+}
+
+#[test]
+fn erased_overloads_resolve_to_the_child_declarations() {
+    let text = "class Box<T> {} class Parent { void accept(Box<Box<?>> b) {} }
+class Main extends Parent {
+    void accept(Box b) {}
+    void accept(int n) {}
+    void run(Box<Box<?>> b) { accept(b); accept(1); }
+}";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Main.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Main.java");
+    client.open(&url, text);
+    for (call, decl) in [(3, 1), (4, 2)] {
+        let result = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument":{"uri":url}, "position":position_of(text, "accept", call, 1)
+            }),
+        );
+        assert_eq!(
+            result,
+            json!([{"uri":url,"range":{
+                "start":position_of(text, "accept", decl, 0),
+                "end":position_of(text, "accept", decl, 6)
+            }}])
+        );
+    }
     client.shutdown();
 }
 

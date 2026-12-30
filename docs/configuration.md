@@ -133,6 +133,7 @@ regardless of its version.
 | Windows | Java, Eclipse Adoptium, Eclipse Foundation, AdoptOpenJDK, Microsoft, Zulu, Amazon Corretto, BellSoft and Semeru under Program Files |
 | Linux | `/usr/lib/jvm` |
 | User directories | SDKMAN (`~/.sdkman/candidates/java`), `~/.jdks`, Gradle toolchains (`~/.gradle/jdks`), mise and asdf |
+| Same installation directory | the sibling directories of a valid `JAVA_HOME` and of the JDK that provides the first `java` on `PATH` (on macOS expanded through `Contents/Home`) |
 
 The version comes from the JDK's `release` file or, for JDK 6 and the `jre` directory of JDK 8, the
 `rt.jar` manifest. A JDK

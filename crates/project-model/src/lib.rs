@@ -178,16 +178,14 @@ pub enum ProjectKind {
 pub struct LoadedProject {
     pub kind: ProjectKind,
     pub graph: ProjectGraph,
-    /// 导入过程中需要告诉用户的问题（缺失的依赖、失败的命令 …）
+    /// 导入过程中需要告诉用户的问题（缺失的依赖、失败的命令 …）。一个窗口自己的见
+    /// [`RootModules::warnings`]
     pub messages: Vec<String>,
     /// 没有导入的工程和依赖不完整的模块，是空的才能相信解析不到的名字真的有错。`messages` 里还有
     /// 不影响这一点的提醒。没有找到 JDK 时 `graph.jdk` 是 `None`，不在这里
     pub problems: Vec<ImportProblem>,
     /// 合并完所有的根之后才写进 `messages`
     maven_notes: maven::MavenNotes,
-    /// `LoadOptions::maven_in_background` 时缺的依赖和失败的运行不在 `messages` 里：为了用上后台
-    /// 运行的结果重新导入时，[`MavenOutcome::messages`] 已经提示过
-    pub maven_messages: Vec<String>,
     /// `LoadOptions::maven_in_background` 时要在后台运行的 Maven
     pub deferred_maven: Option<DeferredMaven>,
     /// 这些文件变化后需要重新导入
@@ -353,6 +351,8 @@ pub struct RootModules {
     /// 工程 → 只打开它一个时补进来的兄弟模块（都是导入的下标）
     siblings: FxHashMap<usize, Vec<usize>>,
     imports: Vec<ImportedProject>,
+    /// 等后台运行的 Maven 结果的工程
+    awaiting_maven: FxHashSet<PathBuf>,
     /// 导入时的 [`LoadOptions::excluded_folders`]
     excluded: Vec<PathBuf>,
 }
@@ -365,11 +365,81 @@ pub struct ImportedProject {
     /// 合并后的编号，包括因为重复没有留下的那些（记的是留下的那个）
     pub modules: Vec<base_db::ModuleId>,
     pub libraries: Vec<LibraryId>,
+    messages: Vec<String>,
+    notes: maven::MavenNotes,
+    /// 别的工程先导入了的模块：那个工程和模块的名字。Maven 在那里运行，失败也记在那里
+    imported_by: Vec<(usize, String)>,
     /// 它的源码根里、文件可能归了别的导入的那个模块的目录
     pub shared_roots: Vec<(base_db::ModuleId, PathBuf)>,
 }
 
+/// 导入时要告诉用户的一条提示。
+pub struct Warning {
+    pub text: String,
+    /// 说的是哪些工程的什么问题：不同工程的提示，文字可以一样
+    pub about: Vec<(PathBuf, String)>,
+}
+
 impl RootModules {
+    /// 打开了 `roots` 的窗口自己的工程的提示。Maven 还在后台运行时没有它的，见 [`Self::add_maven`]。
+    pub fn warnings(&self, roots: &[PathBuf]) -> Vec<Warning> {
+        let mut warnings: Vec<Warning> = Vec::new();
+        let mut same_text: FxHashMap<&str, usize> = FxHashMap::default();
+        let (mut missing, mut failed) =
+            (maven::MavenNotes::default(), maven::MavenNotes::default());
+        let (mut about_missing, mut about_failed) = (Vec::new(), Vec::new());
+        for project in self.projects_of(roots) {
+            let about = |item: &String| (project.root.clone(), item.clone());
+            for text in &project.messages {
+                let index = *same_text.entry(text).or_insert(warnings.len());
+                if index == warnings.len() {
+                    let (text, about) = (text.clone(), Vec::new());
+                    warnings.push(Warning { text, about });
+                }
+                warnings[index].about.push(about(text));
+            }
+            about_missing.extend(project.notes.missing.iter().map(about));
+            missing.missing.extend_from_slice(&project.notes.missing);
+            let elsewhere = project.imported_by.iter();
+            let elsewhere = elsewhere.map(|(import, name)| (&self.imports[*import].notes, name));
+            let elsewhere = elsewhere.filter(|(notes, name)| notes.failed.contains(name));
+            let own = project
+                .notes
+                .failed
+                .iter()
+                .map(|name| (&project.notes, name));
+            for (notes, name) in own.chain(elsewhere) {
+                about_failed.push(about(name));
+                failed.failed.push(name.clone());
+                failed.reasons.extend_from_slice(&notes.reasons);
+            }
+        }
+        for (notes, about) in [(missing, about_missing), (failed, about_failed)] {
+            let texts = notes.into_messages().into_iter();
+            warnings.extend(texts.map(|text| Warning {
+                text,
+                about: about.clone(),
+            }));
+        }
+        warnings
+    }
+
+    pub fn awaits_maven(&self, project: &Path) -> bool {
+        self.awaiting_maven.contains(project)
+    }
+
+    /// 后台运行的 Maven 结束了：补上它的提示。
+    pub fn add_maven(&mut self, outcome: MavenOutcome) {
+        self.awaiting_maven.clear();
+        let mut outcome: FxHashMap<PathBuf, _> = outcome.messages.into_iter().collect();
+        for project in &mut self.imports {
+            if let Some((messages, notes)) = outcome.remove(&project.root) {
+                project.messages.extend(messages);
+                project.notes = notes;
+            }
+        }
+    }
+
     /// 打开了 `roots` 的窗口的各次导入。
     fn imports_of(&self, roots: &[PathBuf]) -> Vec<usize> {
         let mut imports: Vec<usize> = roots
@@ -570,11 +640,13 @@ pub(crate) fn inherit_module_dependencies(all: &mut [ModuleData], modules: &[bas
 }
 
 fn absolutize(base: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
+    without_cur_dirs(&base.join(path))
+}
+
+/// 去掉路径里的 `.`。`Path` 比较时本来就不看它，但按目录生效的配置和 `lombok.config` 的 `import` 比的
+/// 是字符串，文件事件里的路径也不带它。
+pub(crate) fn without_cur_dirs(path: &Path) -> PathBuf {
+    path.components().collect()
 }
 
 /// 展开 classpath 条目：jar 文件、目录（取其中的 jar）、`dir/*` 或 `dir/*.jar`。
@@ -1142,7 +1214,6 @@ fn load_root(
         messages,
         problems,
         maven_notes,
-        maven_messages: Vec::new(),
         deferred_maven: None,
         build_files,
         unresolved,
@@ -1389,6 +1460,19 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
     );
     let (mut merged, imports) = load_and_merge(roots, options, &window_roots);
     root_modules.imports = imported_projects(&imports);
+    if let Some(deferred) = &merged.deferred_maven {
+        root_modules.awaiting_maven = deferred.projects().map(Path::to_path_buf).collect();
+    }
+    let mut first: FxHashMap<base_db::ModuleId, usize> = FxHashMap::default();
+    for (import, project) in root_modules.imports.iter_mut().enumerate() {
+        for module in &project.modules {
+            let owner = *first.entry(*module).or_insert(import);
+            if owner != import {
+                let name = merged.graph.module(*module).name.clone();
+                project.imported_by.push((owner, name));
+            }
+        }
+    }
     if roots.len() > 1 {
         let configured_jdk = roots.iter().find_map(|root| {
             let mut ignored = Vec::new();
@@ -1505,11 +1589,7 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
     }
     warn_if_jdk_too_old(&merged.graph, &merged.platforms);
     let notes = std::mem::take(&mut merged.maven_notes);
-    if options.maven_in_background {
-        merged.maven_messages = notes.into_messages();
-    } else {
-        merged.messages.extend(notes.into_messages());
-    }
+    merged.messages.extend(notes.into_messages());
     merged.messages = maven::distinct(merged.messages);
     merged.root_modules = root_modules;
     merged
@@ -1553,6 +1633,9 @@ impl RootImport {
                     .map(base_db::ModuleId)
                     .collect(),
                 libraries: (0..graph.libraries.len() as u32).map(LibraryId).collect(),
+                messages: project.messages.clone(),
+                notes: project.maven_notes.clone(),
+                imported_by: Vec::new(),
                 shared_roots: Vec::new(),
             },
             source_roots: graph
@@ -1980,7 +2063,6 @@ fn load_and_merge(
             messages: Vec::new(),
             problems: Vec::new(),
             maven_notes: maven::MavenNotes::default(),
-            maven_messages: Vec::new(),
             deferred_maven: None,
             build_files: Vec::new(),
             unresolved: Vec::new(),

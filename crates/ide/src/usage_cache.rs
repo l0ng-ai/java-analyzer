@@ -44,7 +44,7 @@ struct State {
     /// 查过引用之后改过文本的文件，按先后排列
     edits: Vec<Arc<Edit>>,
     /// Apart for the searches that leave out modules: their results can be shorter
-    entries: FxHashMap<(Key, bool), Entry>,
+    entries: FxHashMap<(Key, bool, WindowScope), Entry>,
     /// 最近一次保存结果时 `edits` 的长度
     seen: usize,
     /// 编辑过的文件最近一次算出的 [`Outline`] 和当时的文本
@@ -172,15 +172,16 @@ impl UsageCache {
     pub(crate) fn references_with_docs(
         &self,
         db: &dyn Db,
+        window: WindowScope,
         def: &Definition,
         by_module: bool,
     ) -> Vec<Reference> {
         if !search::searches_workspace(db, def) {
-            return search::find_references_with_docs(db, WindowScope::All, def);
+            return search::find_references_with_docs(db, window, def);
         }
         // Modules are only left out for methods
         let by_module = by_module && matches!(def, Definition::Method(_));
-        let key = (Key::new(db, def), by_module);
+        let key = (Key::new(db, def), by_module, window);
         let (cached, edits, now) = {
             let state = self.0.lock().unwrap();
             let entry = state.entries.get(&key);
@@ -200,10 +201,16 @@ impl UsageCache {
                     .copied()
                     .filter(|reference| !ids.contains(&reference.file_id))
                     .collect();
-                references.extend(search::find_usages(db, def, Some(&files), by_module));
+                references.extend(search::find_usages(
+                    db,
+                    window,
+                    def,
+                    Some(&files),
+                    by_module,
+                ));
                 references
             }
-            None => search::find_usages(db, def, None, by_module),
+            None => search::find_usages(db, window, def, None, by_module),
         };
         self.store(key, &references, now);
         references
@@ -319,7 +326,7 @@ impl UsageCache {
         (others(before) == others(&after)).then(|| names.into_iter().cloned().collect())
     }
 
-    fn store(&self, key: (Key, bool), references: &[Reference], seen: usize) {
+    fn store(&self, key: (Key, bool, WindowScope), references: &[Reference], seen: usize) {
         let mut state = self.0.lock().unwrap();
         let cost = references.len() + ENTRY_COST;
         // Replacement must be charged only for its new size, not both sizes.
@@ -629,26 +636,39 @@ class Far {
                     kind: ReferenceKind::Read,
                 };
                 let refs = vec![reference; MAX_COST / 2 - ENTRY_COST - 1];
-                cache.store((Key::Other(base.clone()), false), &refs, 0);
-                cache.store((Key::Other(child.clone()), false), &refs, 0);
+                cache.store(
+                    (Key::Other(base.clone()), false, WindowScope::All),
+                    &refs,
+                    0,
+                );
+                cache.store(
+                    (Key::Other(child.clone()), false, WindowScope::All),
+                    &refs,
+                    0,
+                );
                 let expected_cost = 2 * (refs.len() + ENTRY_COST);
-                assert_eq!(cache.references_with_docs(db, &base, false), refs);
+                assert_eq!(
+                    cache.references_with_docs(db, WindowScope::All, &base, false),
+                    refs
+                );
                 {
                     let state = cache.0.lock().unwrap();
                     assert_eq!(state.entries.len(), 2, "warm hit must not evict child");
                     assert_eq!(state.cost, expected_cost);
                 }
                 cache.store(
-                    (Key::Other(base.clone()), false),
+                    (Key::Other(base.clone()), false, WindowScope::All),
                     &refs[..refs.len() - 1],
                     0,
                 );
                 let state = cache.0.lock().unwrap();
                 assert_eq!(state.entries.len(), 2, "replacement still fits");
                 assert_eq!(state.cost, expected_cost - 1);
-                assert!(state
-                    .entries
-                    .contains_key(&(Key::Other(child.clone()), false)));
+                assert!(state.entries.contains_key(&(
+                    Key::Other(child.clone()),
+                    false,
+                    WindowScope::All
+                )));
             })
             .unwrap();
     }
@@ -674,30 +694,46 @@ class Far {
                     range: syntax::TextRange::empty(0.into()),
                     kind: ReferenceKind::Read,
                 };
-                cache.store((Key::Other(base.clone()), false), &[reference], 0);
-                cache.store((Key::Other(child.clone()), false), &[reference], 0);
+                cache.store(
+                    (Key::Other(base.clone()), false, WindowScope::All),
+                    &[reference],
+                    0,
+                );
+                cache.store(
+                    (Key::Other(child.clone()), false, WindowScope::All),
+                    &[reference],
+                    0,
+                );
                 let oversized = vec![reference; MAX_COST - ENTRY_COST + 1];
-                cache.store((Key::Other(base.clone()), false), &oversized, 0);
+                cache.store(
+                    (Key::Other(base.clone()), false, WindowScope::All),
+                    &oversized,
+                    0,
+                );
                 {
                     let state = cache.0.lock().unwrap();
                     assert_eq!(state.entries.len(), 1);
-                    assert!(state
-                        .entries
-                        .contains_key(&(Key::Other(child.clone()), false)));
+                    assert!(state.entries.contains_key(&(
+                        Key::Other(child.clone()),
+                        false,
+                        WindowScope::All
+                    )));
                     assert_eq!(state.cost, 1 + ENTRY_COST);
                 }
                 // A result that fits by itself but not alongside other entries
                 // still triggers the original full-cache eviction policy.
                 cache.store(
-                    (Key::Other(base.clone()), false),
+                    (Key::Other(base.clone()), false, WindowScope::All),
                     &oversized[..MAX_COST - ENTRY_COST],
                     0,
                 );
                 let state = cache.0.lock().unwrap();
                 assert_eq!(state.entries.len(), 1);
-                assert!(state
-                    .entries
-                    .contains_key(&(Key::Other(base.clone()), false)));
+                assert!(state.entries.contains_key(&(
+                    Key::Other(base.clone()),
+                    false,
+                    WindowScope::All
+                )));
                 assert_eq!(state.cost, MAX_COST);
             })
             .unwrap();
@@ -774,7 +810,13 @@ class Library { int use(Base b) { return b.run(b.field); } }
                         vec![library, a, base_source, z],
                         vec![z, a, base_source],
                     ] {
-                        let restricted = ide_db::search::find_usages(db, &def, Some(&only), false);
+                        let restricted = ide_db::search::find_usages(
+                            db,
+                            WindowScope::All,
+                            &def,
+                            Some(&only),
+                            false,
+                        );
                         let expected: Vec<_> = full
                             .iter()
                             .copied()
@@ -812,7 +854,8 @@ class Library { int use(Base b) { return b.run(b.field); } }
         project.edit("/p/Base.java", "int x = a + size;", "int x = run(a - 1);");
         let (found, executed, validated) = count(&project);
         assert_eq!(found, 6);
-        assert_eq!(executed.count("parse"), 1, "{executed:?}");
+        // 编辑过的文件换文本时已经解析，别的文件不解析也不核对
+        assert_eq!(executed.count("parse"), 0, "{executed:?}");
         assert_eq!(validated.count("parse"), 0, "{validated:?}");
     }
 
@@ -1428,7 +1471,8 @@ public class B { public void bar() {} static B self() { return null; } void use(
         assert_eq!(count(&project), (5, 1));
         // Annotations in a body, and an edit that changed no declaration
         project.edit("/p/Base.java", "int x = a", "@Deprecated int x = a");
-        assert_eq!(count(&project), (5, 1));
+        // The edited file was parsed as its text was replaced
+        assert_eq!(count(&project), (5, 0));
         {
             let state = project.host.usages.0.lock().unwrap();
             let outlines: Vec<_> = state.edits.iter().filter_map(|e| e.outline.get()).collect();
@@ -1724,9 +1768,15 @@ public class Q { public void hit() {} }
             [true, true, true, false, true, true, false]
         );
         std::fs::remove_dir_all(&dir).unwrap();
-        // They do not depend on method bodies
-        let edited = "package lib;\npublic class Core { int a() { return 2; } }\n";
-        source.set_text(&mut fx.db).to(edited.into());
+        // They do not depend on methods
+        let edited =
+            "package lib;\npublic class Core { int a() { return 2; } int b() { return 3; } }\n";
+        hir::edit_text(
+            &mut fx.db,
+            source,
+            edited.into(),
+            base_db::salsa::Durability::LOW,
+        );
         let db = &fx.db;
         let (users, executed) =
             ide_db::record_executions(db, || hir::modules_using(db, class).unwrap());
@@ -1736,5 +1786,66 @@ public class Q { public void hit() {} }
         // A class of the JDK is for everyone
         let object = hir::lookup_class(db, hir::Platform::of_workspace(db), "java/lang/Object");
         assert_eq!(hir::modules_using(db, object.unwrap()), None);
+    }
+
+    #[test]
+    fn each_window_searches_and_caches_only_its_own_files() {
+        use crate::usage_cache::{Key, UsageCache};
+        use base_db::{ScopeContents, WindowFiles, WindowProject};
+        use hir::Definition;
+        use rustc_hash::FxHashSet;
+        use std::sync::Arc;
+
+        let project = Project::new();
+        project
+            .host
+            .analysis(WindowScope::All)
+            .with_db(|db| {
+                let window = |root: &str| {
+                    WindowScope::Window(
+                        ScopeContents::builder(
+                            Arc::new(WindowProject::default()),
+                            Arc::new(WindowFiles {
+                                roots: vec![root.into()],
+                                open: FxHashSet::default(),
+                            }),
+                        )
+                        .new(db),
+                    )
+                };
+                let p_window = window("/p");
+                let q_window = window("/q");
+                let platform = hir::Platform::of_workspace(db);
+                let base = hir::lookup_class(db, platform, "p/Base").unwrap();
+                let q_far = base_db::file_entry(db, FileId(project.id("/q/Far.java") as u32))
+                    .unwrap()
+                    .source;
+                let cache = UsageCache::default();
+                let in_p =
+                    |file_id| base_db::file_entry(db, file_id).unwrap().source.dir(db) == "/p";
+
+                let refs_p =
+                    cache.references_with_docs(db, p_window, &Definition::Class(base), false);
+                assert!(!refs_p.is_empty());
+                assert!(
+                    refs_p.iter().all(|r| in_p(r.file_id)),
+                    "the /p window must not pick up usages from /q"
+                );
+
+                let refs_q =
+                    cache.references_with_docs(db, q_window, &Definition::Class(base), false);
+                assert!(
+                    refs_q.iter().any(|r| r.file_id == q_far.file_id(db)),
+                    "the /q window still finds q/Far's usages of p/Base"
+                );
+
+                let state = cache.0.lock().unwrap();
+                let entry = &state.entries[&(Key::Other(Definition::Class(base)), false, p_window)];
+                assert!(
+                    entry.references.iter().all(|r| in_p(r.file_id)),
+                    "the /p entry must hold only the files the /p window searched"
+                );
+            })
+            .unwrap();
     }
 }

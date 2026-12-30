@@ -16,6 +16,7 @@ fn keys(code: DiagnosticCode) -> &'static [&'static str] {
         UnusedLocal | UnusedPrivateMember | UnusedParameter => {
             &["unused", "UnusedDeclaration", "UNUSED_SYMBOL"]
         }
+        UnreachableCode => &["UnreachableStatement"],
         UnusedImport => &["UnusedImport", "unused"],
         UnusedAssignment => &["UnusedAssignment", "unused", "UNUSED_VALUE"],
         DeprecatedUsage => &["deprecation", "removal"],
@@ -253,12 +254,24 @@ fn is_suppressed_at(root: &SyntaxNode, range: TextRange, code: DiagnosticCode) -
 }
 
 /// 去掉被压制的警告。
-pub(crate) fn remove_suppressed(root: &SyntaxNode, diagnostics: &mut Vec<Diagnostic>) {
-    // 文件里根本没写压制时不用逐条检查
-    let text = root.text().to_string();
+pub(crate) fn remove_suppressed_in_file(
+    db: &dyn base_db::Db,
+    file: base_db::SourceFile,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !diagnostics.iter().any(suppressible) {
+        return;
+    }
+    // 直接检查原文，避免为没有压制标记的文件遍历整棵树并拼接字符串。
+    let text = file.text(db);
     if !text.contains("SuppressWarnings") && !text.contains("noinspection") {
         return;
     }
+    let root = base_db::parse(db, file).syntax_node();
+    remove_suppressed(&root, diagnostics);
+}
+
+fn remove_suppressed(root: &SyntaxNode, diagnostics: &mut Vec<Diagnostic>) {
     diagnostics.retain(|d| !(suppressible(d) && is_suppressed_at(root, d.range, d.code)));
 }
 
@@ -277,5 +290,76 @@ mod tests {
             .find(|n| n.kind() == SyntaxKind::LOCAL_VAR_DECL)
             .unwrap();
         assert_eq!(noinspection_keys(&stmt), vec!["unused", "DataFlowIssue"]);
+    }
+
+    fn unreachable_warning(range: TextRange) -> Diagnostic {
+        Diagnostic {
+            range,
+            message: String::new(),
+            severity: Severity::Warning,
+            code: DiagnosticCode::UnreachableCode,
+            unused: true,
+        }
+    }
+
+    fn local_var_range(root: &SyntaxNode) -> TextRange {
+        root.descendants()
+            .find(|n| n.kind() == SyntaxKind::LOCAL_VAR_DECL)
+            .unwrap()
+            .text_range()
+    }
+
+    #[test]
+    fn unreachable_code_accepts_its_idea_key() {
+        assert_eq!(
+            keys(DiagnosticCode::UnreachableCode),
+            &["UnreachableStatement"]
+        );
+        assert!(accepts(
+            DiagnosticCode::UnreachableCode,
+            "UnreachableStatement"
+        ));
+        assert!(accepts(
+            DiagnosticCode::UnreachableCode,
+            "unreachablestatement"
+        ));
+        assert!(accepts(DiagnosticCode::UnreachableCode, "unreachable-code"));
+        assert!(!accepts(
+            DiagnosticCode::UnreachableCode,
+            "OverlyStrongTypeCast"
+        ));
+    }
+
+    #[test]
+    fn unreachable_statement_annotation_removes_a_warning() {
+        let parse = ast::CompilationUnit::parse(
+            "class A {\n    @SuppressWarnings(\"UnreachableStatement\") void f() {\n        int x = 1;\n    }\n}\n",
+        );
+        let root = parse.syntax_node();
+        let mut diags = vec![unreachable_warning(local_var_range(&root))];
+        remove_suppressed(&root, &mut diags);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn unreachable_statement_noinspection_removes_a_warning() {
+        let parse = ast::CompilationUnit::parse(
+            "class A {\n    void f() {\n        //noinspection UnreachableStatement\n        int x = 1;\n    }\n}\n",
+        );
+        let root = parse.syntax_node();
+        let mut diags = vec![unreachable_warning(local_var_range(&root))];
+        remove_suppressed(&root, &mut diags);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn unrelated_keys_do_not_remove_an_unreachable_warning() {
+        let parse = ast::CompilationUnit::parse(
+            "class A {\n    @SuppressWarnings(\"unused\") void f() {\n        int x = 1;\n    }\n}\n",
+        );
+        let root = parse.syntax_node();
+        let mut diags = vec![unreachable_warning(local_var_range(&root))];
+        remove_suppressed(&root, &mut diags);
+        assert_eq!(diags.len(), 1);
     }
 }

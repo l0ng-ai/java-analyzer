@@ -263,7 +263,7 @@ impl Modifiers {
     pub const ANONYMOUS: u32 = 1 << 23;
     /// 类的成员上有会让 Lombok 往类里加成员类型或静态字段的注解（见 [`crate::lombok`]）
     pub const LOMBOK_MEMBER_GENERATES: u32 = 1 << 24;
-    /// 类：Lombok 生成哪些构造器、各有几个形参是确定的（见 `lombok_constructors`）
+    /// 类：Lombok 生成哪些构造器、各有哪些形参是确定的（见 `lombok_constructors`）
     pub const LOMBOK_KNOWN_CONSTRUCTORS: u32 = 1 << 25;
     /// 类：自己或者它的方法、构造器带 `@Builder` / `@SuperBuilder`。生成的成员类型叫什么不一定建模对了
     pub const LOMBOK_BUILDER: u32 = 1 << 26;
@@ -276,6 +276,8 @@ impl Modifiers {
     pub const LOMBOK_KNOWN_BUILDER: u32 = 1 << 29;
     /// 类：Lombok 往类里加的成员类型和静态工厂方法叫什么都是确定的（没用 Lombok 的类也算）
     pub const LOMBOK_KNOWN_STATICS: u32 = 1 << 30;
+    /// 方法带 Lombok 的 `@Tolerate`：Lombok 生成同名方法时当作没有它
+    pub const LOMBOK_TOLERATED: u32 = 1 << 31;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {

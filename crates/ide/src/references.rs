@@ -314,7 +314,7 @@ fn references_of(
     for (target, usage) in accessor_group(db, def) {
         res.extend(
             cache
-                .references_with_docs(db, &target, by_module)
+                .references_with_docs(db, window, &target, by_module)
                 .into_iter()
                 .map(|reference| {
                     let access = reference_access(reference.kind, usage);
@@ -352,7 +352,8 @@ fn references_of(
             is_declaration: false,
         });
     }
-    // 缓存的结果所有窗口共用，取出来再筛。结果按文件连着排，同一个文件只查一次
+    // 缓存的结果已经按请求的窗口查过；端点、注入点这些不走缓存的补充结果在这里按窗口筛。
+    // 结果按文件连着排，同一个文件只查一次
     let mut last = None;
     res.retain(|item| match last {
         Some((file_id, visible)) if file_id == item.file_id => visible,

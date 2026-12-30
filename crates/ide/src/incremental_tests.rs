@@ -55,7 +55,7 @@ fn replace(db: &mut RootDatabase, file: SourceFile, from: &str, to: &str) {
     let text = file.text(db).to_string();
     assert!(text.contains(from), "文件里没有 {from:?}");
     let new: Arc<str> = Arc::from(text.replacen(from, to, 1));
-    file.set_text(db).to(new);
+    hir::edit_text(db, file, new, base_db::salsa::Durability::LOW);
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn window_scopes_are_reused_and_do_not_invalidate() {
 }
 
 /// 预热时对全部文件算条目树，不经过 `parse` 查询：语法树用完即丢，不会留到下一个 revision。
-/// 最近解析过的文件（正在编辑的）仍然走 `parse`，编辑后复用块级增量重解析。
+/// 编辑时宿主已经解析过（[`hir::edit_text`]）：方法体内的编辑不重建条目树，声明变了才重建，都不再解析。
 #[test]
 fn item_trees_of_cold_files_keep_no_syntax_trees() {
     let mut fx = fixture(MAIN);
@@ -162,8 +162,13 @@ fn item_trees_of_cold_files_keep_no_syntax_trees() {
     base_db::parse(&fx.db, main);
     replace(&mut fx.db, main, "a + 1", "a + 2");
     let (_, executions) = record_executions(&fx.db, || hir::item_tree(&fx.db, main));
+    assert_eq!(executions.count("item_tree_and_map"), 0, "{executions:?}");
+    assert_eq!(executions.count("parse"), 0, "{executions:?}");
+
+    replace(&mut fx.db, main, "class Main {", "class Main { int added;");
+    let (_, executions) = record_executions(&fx.db, || hir::item_tree(&fx.db, main));
     assert_eq!(executions.count("item_tree_and_map"), 1, "{executions:?}");
-    assert_eq!(executions.count("parse"), 1, "{executions:?}");
+    assert_eq!(executions.count("parse"), 0, "{executions:?}");
 }
 
 fn warm(fx: &Fixture) {
@@ -790,10 +795,10 @@ const MAIN_SOURCE: FileKind = FileKind::Workspace {
 };
 
 /// fixture 的文件从 FileId(0) 起依次编号，后面补上空类，使文件数超过
-/// [`crate::MEDIUM_DURABILITY_FILES`]：源码以中等耐久度导入。
+/// [`crate::LARGE_WORKSPACE_FILES`]：源码以高耐久度导入。
 fn large_workspace(fixture: &str) -> AnalysisHost {
     let mut text = String::from(fixture);
-    for i in 0..crate::MEDIUM_DURABILITY_FILES {
+    for i in 0..crate::LARGE_WORKSPACE_FILES {
         text.push_str(&format!("//- /p/filler/F{i}.java\nclass F{i} {{}}\n"));
     }
     let files = split_fixture(&text)
@@ -813,8 +818,8 @@ fn large_workspace(fixture: &str) -> AnalysisHost {
     host
 }
 
-/// 大工程（文件数超过 [`crate::MEDIUM_DURABILITY_FILES`]）里源码导入时是中等耐久度，文件第一次被
-/// 编辑时才降为低耐久度，由它派生的缓存那时要重算（见 [`AnalysisHost::apply_change`]）。
+/// 大工程（文件数超过 [`crate::LARGE_WORKSPACE_FILES`]）里源码导入时是高耐久度，文件第一次被
+/// 编辑时才降低，由它派生的缓存那时要重算（见 [`AnalysisHost::apply_change`]）。
 /// 宿主用 [`Change::opened`] 报告刚打开的文件，耐久度在打开时就降下来：那次重算由打开后的
 /// 第一个请求承担，用户的第一次按键和之后的按键一样快。重算只到这个文件所在的那一组为止：
 /// 类名没变，全局类索引不重建。
@@ -1445,6 +1450,20 @@ class F{i} {{}}
             }
         });
     assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
+}
+
+/// 命令行整个跑在自己的 rayon 线程池里，那里也要并行预热。
+#[test]
+fn source_warmup_is_parallel_on_a_rayon_pool() {
+    let workers = |threads: usize, files: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        let pool = pool.build().unwrap();
+        pool.install(|| super::source_warmup_workers(files))
+    };
+    assert_eq!(workers(8, 512), 4);
+    assert_eq!(workers(3, 512), 2);
+    assert_eq!(workers(1, 512), 1);
+    assert_eq!(workers(8, 511), 1);
 }
 
 #[test]
@@ -2159,10 +2178,10 @@ fn index_does_not_look_for_beans_without_spring() {
     assert_eq!(executed.count("file_point_syntax"), 0, "{executed:?}");
 }
 
-/// A large workspace is imported with medium durability; opening a file lowers that of its text.
+/// A large workspace is imported with high durability; opening a file lowers its own.
 #[test]
 fn opening_a_file_keeps_the_bean_syntax_of_the_others() {
-    let mut host = bean_host(bean_files(&bean_sources(crate::MEDIUM_DURABILITY_FILES)));
+    let mut host = bean_host(bean_files(&bean_sources(crate::LARGE_WORKSPACE_FILES)));
     prime(&host);
     host.apply_change(Change {
         opened: vec![FileId(1)],
@@ -2418,4 +2437,200 @@ class DbProperties {
     assert_eq!(keys(&fx.db, "minIdle"), ["db.min-idle"]);
     replace(&mut fx.db, file, "prefix = \"db\"", "prefix = \"other\"");
     assert!(keys(&fx.db, "minIdle").is_empty());
+}
+
+/// 大工程里打开文件之后改声明：别的文件要看到新的声明，改回来也一样；没打开就改的也是。
+#[test]
+fn declarations_of_opened_files_reach_other_files_in_large_workspaces() {
+    let mut text = String::from("//- /p/Main.java\npackage p;\nclass Main { int f; }\n//- /p/Other.java\npackage p;\nclass Other { Fresh a; int g(Main m) { return m.f + m.late(); } }\n");
+    for i in 0..crate::LARGE_WORKSPACE_FILES {
+        text.push_str(&format!("//- /p/filler/F{i}.java\nclass F{i} {{}}\n"));
+    }
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    let change = |i: usize, path: &str, content: &str| {
+        let change = FileChange::at_path(path, Arc::from(content), kind);
+        (FileId(i as u32), Some(change))
+    };
+    for open in [true, false] {
+        let files = split_fixture(&text)
+            .into_iter()
+            .chain(split_fixture(MINICORE))
+            .enumerate()
+            .map(|(i, (path, content))| change(i, &path, &content))
+            .collect();
+        let mut host = AnalysisHost::new();
+        host.apply_change(Change {
+            files,
+            ..Change::default()
+        });
+        let errors = |host: &AnalysisHost| {
+            host.analysis(WindowScope::All)
+                .diagnostics(FileId(1), &DiagnosticsConfig::default())
+                .unwrap()
+                .iter()
+                .filter(|d| format!("{:?}", d.code).contains("Unresolved"))
+                .count()
+        };
+        assert_eq!(errors(&host), 2);
+        if open {
+            host.apply_change(Change {
+                opened: vec![FileId(0)],
+                ..Change::default()
+            });
+            assert_eq!(errors(&host), 2);
+        }
+        for (main, expected) in [
+            ("package p;\nclass Main { int f; void b() { int x; } }\n", 2),
+            (
+                "package p;\nclass Main { int f; int late() { return 1; } }\n",
+                1,
+            ),
+            (
+                "package p;\nclass Main { int f; int late() { return 1; } }\nclass Fresh {}\n",
+                0,
+            ),
+            (
+                "package p;\nclass Main { int f; int late() { return 2; } }\nclass Fresh {}\n",
+                0,
+            ),
+            (
+                "package p;\nclass Main { int f; int late() { return 2; } }\n",
+                1,
+            ),
+            ("package p;\nclass Main { int f; }\n", 2),
+        ] {
+            host.apply_change(Change {
+                files: vec![change(0, "/p/Main.java", main)],
+                ..Change::default()
+            });
+            assert_eq!(errors(&host), expected, "open {open}: {main}");
+        }
+    }
+}
+
+/// What other files read of an opened or moved file stays as it was, so their diagnostics are kept.
+#[test]
+fn opening_and_moving_files_keeps_the_diagnostics_of_others() {
+    let mut host = large_workspace(
+        "//- /p/Main.java\npackage p; public class Main { Object m(Object obj) { return obj; } \
+         static final int VALUE = 1; @org.jetbrains.annotations.NotNull Object field; \
+         static void all(java.util.List<String>... lists) {} }\n\
+         //- /p/package-info.java\n@org.jspecify.annotations.NullMarked package p;\n\
+         //- /p/Client.java\npackage p; class Client { \
+         Object use(Main a, int i, java.util.List<String> list) { \
+         a.field = null; Main.all(list, list); \
+         switch (i) { case Main.VALUE: break; case 2: break; } return a.m(null); } }\n\
+         //- /p/Moved.java\nclass Moved {}\n",
+    );
+    let diagnose = |host: &AnalysisHost| {
+        host.analysis(WindowScope::All)
+            .record_executions(|a| {
+                a.diagnostics(FileId(2), &DiagnosticsConfig::default())
+                    .unwrap()
+            })
+            .1
+    };
+    diagnose(&host);
+    let open = |file| Change {
+        opened: vec![FileId(file)],
+        ..Change::default()
+    };
+    let moved = FileChange::at_path("/q/Moved.java", Arc::from("class Moved {}\n"), MAIN_SOURCE);
+    let moved = Change {
+        files: vec![(FileId(3), Some(moved))],
+        ..Change::default()
+    };
+    for change in [open(0), open(1), moved] {
+        host.apply_change(change);
+        let executed = diagnose(&host);
+        assert_eq!(executed.count("default_diagnostics"), 0, "{executed:?}");
+        // The initializer of the constant
+        assert!(executed.count("infer_tracked") <= 1, "{executed:?}");
+    }
+}
+
+/// The text decides once a Lombok setting changes, also where it did not matter to other files before.
+#[test]
+fn lombok_settings_apply_to_edited_bodies() {
+    let dto = "package a; @lombok.Data(staticConstructor = \"of\") class Dto { final int id; \
+        @lombok.experimental.Tolerate Dto() { id = 0; } \
+        static final Runnable JOB = new Runnable() { \
+        public void run() { @org.jetbrains.annotations.NotNull String s = \"\"; } }; }";
+    let client = "package a; class Use { Dto d = Dto.of(1); }";
+    let mut host = host_with(&[
+        ("/a/Dto.java".to_string(), dto.to_string()),
+        ("/a/Use.java".to_string(), client.to_string()),
+    ]);
+    let configure = |host: &mut AnalysisHost, configs: Vec<Arc<str>>| {
+        let resource = |text: &Arc<str>| base_db::ResourceFile {
+            file_id: FileId(30000),
+            name: "lombok.config".into(),
+            dir: "/a".into(),
+            module: None,
+            text: text.clone(),
+        };
+        host.apply_change(Change {
+            resources: Some(Arc::new(configs.iter().map(resource).collect())),
+            lombok_configs: Some(Arc::new(configs)),
+            ..Change::default()
+        });
+    };
+    let at = crate::FilePosition {
+        file_id: FileId(1),
+        offset: (client.find("of(").unwrap() as u32).into(),
+    };
+    let target = |host: &AnalysisHost| {
+        let file = base_db::source_file(&host.db, FileId(0)).unwrap();
+        base_db::parse(&host.db, file);
+        let found = host.analysis(WindowScope::All).goto_definition(at).unwrap();
+        found.map_or(0, |found| found.info.len())
+    };
+    configure(
+        &mut host,
+        vec!["lombok.fieldDefaults.defaultFinal = true".into()],
+    );
+    target(&host);
+    let edited = dto.replace("@org.jetbrains.annotations.NotNull ", "");
+    set_file(&mut host, 0, "/a/Dto.java", &edited);
+    target(&host);
+    configure(&mut host, vec![]);
+    assert_eq!(target(&host), 1);
+}
+
+/// Another branch replaces many files at once: that alone computes nothing.
+#[test]
+fn replacing_files_nobody_reads_is_lazy() {
+    let mut sources = bean_sources(20);
+    let mut host = bean_host(bean_files(&sources));
+    prime(&host);
+    // Nor is anything for a file that was parsed, deleted and created again with another text
+    let id = sources
+        .iter()
+        .position(|(_, text)| text.contains("return "))
+        .unwrap();
+    base_db::parse(
+        &host.db,
+        base_db::source_file(&host.db, FileId(id as u32)).unwrap(),
+    );
+    sources[id].1.push(' ');
+    for file in [None, bean_files(&sources).swap_remove(id).1] {
+        host.apply_change(Change {
+            files: vec![(FileId(id as u32), file)],
+            ..Change::default()
+        });
+    }
+    for (_, text) in &mut sources {
+        *text = text.replace("return ", "int i = 0; return ");
+    }
+    let (_, executed, _) = ide_db::record_query_events_in(|| {
+        host.apply_change(Change {
+            files: bean_files(&sources),
+            ..Change::default()
+        });
+        ((), &host.db)
+    });
+    assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
 }

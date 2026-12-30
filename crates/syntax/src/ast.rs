@@ -44,7 +44,8 @@ pub mod support {
     use crate::{SyntaxKind, SyntaxNode, SyntaxToken};
 
     pub fn child<N: AstNode>(parent: &SyntaxNode) -> Option<N> {
-        parent.children().find_map(N::cast)
+        // 先在绿树上筛选，只为命中的子节点构造游标。
+        parent.first_child_by_kind(&N::can_cast).and_then(N::cast)
     }
 
     pub fn nth_child<N: AstNode>(parent: &SyntaxNode, n: usize) -> Option<N> {
@@ -57,9 +58,8 @@ pub mod support {
 
     pub fn token(parent: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
         parent
-            .children_with_tokens()
-            .filter_map(|it| it.into_token())
-            .find(|it| it.kind() == kind)
+            .first_child_or_token_by_kind(&|k| k == kind)?
+            .into_token()
     }
 
     pub fn has_token(parent: &SyntaxNode, kind: SyntaxKind) -> bool {
@@ -77,9 +77,8 @@ pub mod support {
     /// 第一个非空白、非注释的直接子 token。
     pub fn first_significant_token(parent: &SyntaxNode) -> Option<SyntaxToken> {
         parent
-            .children_with_tokens()
-            .filter_map(|it| it.into_token())
-            .find(|it| !it.kind().is_trivia())
+            .first_child_or_token_by_kind(&|k| k.is_token() && !k.is_trivia())?
+            .into_token()
     }
 
     /// 子树里的第一个有效 token（会进入子节点，例如声明开头的修饰符列表）。

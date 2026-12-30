@@ -2599,7 +2599,7 @@ fn compute_diagnostics(
         });
     }
     timing::timed("suppress::remove_suppressed", || {
-        suppress::remove_suppressed(&base_db::parse(db, file).syntax_node(), &mut res)
+        suppress::remove_suppressed_in_file(db, file, &mut res)
     });
     // 各组的诊断拼在一起，顺序和检查的先后无关：同一个范围上的按内容排
     res.sort_by(|a, b| {
@@ -2960,6 +2960,29 @@ mod tests {
     use test_fixture::fixture;
 
     use super::*;
+
+    #[test]
+    fn suppression_markers_only_affect_their_own_declarations() {
+        for prefix in [
+            "",
+            "// SuppressWarnings noinspection\n",
+            "@SuppressWarnings(\"unused\") ",
+            "//noinspection unused\n",
+        ] {
+            let text =
+                format!("class A {{ void f() {{\n{prefix}int first = 1;\nint second = 2;\n}} }}");
+            let unused: Vec<_> = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UnusedLocal)
+                .map(|(_, name)| name)
+                .collect();
+            if prefix.starts_with('@') || prefix.starts_with("//noinspection") {
+                assert_eq!(unused, ["second"]);
+            } else {
+                assert_eq!(unused, ["first", "second"]);
+            }
+        }
+    }
 
     fn check(text: &str) -> Vec<(DiagnosticCode, String)> {
         check_fixture(fixture(text))
@@ -18442,7 +18465,7 @@ public interface Logger { void info(String message); }
         );
     }
 
-    /// 字段访问器的形参是确定的，实参个数或类型不对要报；构建器和带 `@Delegate` 的类仍然不报。
+    /// 字段访问器和确定的构建器的形参是确定的，实参个数或类型不对要报；带 `@Delegate` 的类仍然不报。
     #[test]
     fn lombok_accessor_with_wrong_arguments() {
         let diags = check(
@@ -18508,7 +18531,7 @@ public @interface Delegate {}
         );
         assert_eq!(
             diags,
-            ["setId", "getId", "withId", "setId", "User"]
+            ["setId", "getId", "withId", "setId", "User", "id"]
                 .map(|name| (DiagnosticCode::ArgumentMismatch, name.to_owned())),
             "{diags:?}"
         );
@@ -18803,7 +18826,7 @@ class Main {
         new Validated("a");
         new Built("a", 1);
         new Built("a");
-        // 只报普通的 new
+        // 不报带类体的、静态工厂方法和带限定词的
         new Mutable("a") {};
         Factory.of();
         outer.new Inner();
@@ -18868,10 +18891,12 @@ import lombok.Data;
             [
                 "Mutable",
                 "Required",
+                "Required",
                 "Everything",
                 "Qualified",
                 "Validated",
-                "Built"
+                "Built",
+                "super"
             ],
             "{diags:?}"
         );
@@ -18950,7 +18975,8 @@ import lombok.*;
                 r#"
 //- /app/Main.java
 package app;
-class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
+class Main {{ void run() {{ new A(); new A("a"); new A(1); new A("a", 1); }} }}
+class Sub extends A {{ Sub() {{ super(1); }} }}
 //- /app/A.java
 package app; {class}
 "#

@@ -1,4 +1,4 @@
-//! 哪些类的 Lombok 构造器可以确定个数：参数个数不对的 `new` 只在这些类上报（见
+//! 哪些类的 Lombok 构造器可以确定：实参的个数或类型不对的构造器调用只在这些类上报（见
 //! [`Modifiers::LOMBOK_KNOWN_CONSTRUCTORS`]）。
 //!
 //! 合成构造器时（[`crate::lombok`]）注解只按简单名匹配，参数和配置也有没建模的。这里反过来，只承认
@@ -25,7 +25,7 @@ use crate::{
 /// 要确定的是 Lombok 往类里加的哪些成员。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Known {
-    /// 有哪些构造器、各有几个形参
+    /// 有哪些构造器、各有哪些形参
     Constructors,
     /// 全部成员，包括方法叫什么（字段的访问器除外，它们还受 `lombok.accessors.*` 影响）
     Members,
@@ -834,6 +834,20 @@ pub(crate) fn only_tolerated_constructors(class: &ast::TypeDecl) -> bool {
     !constructors.is_empty()
         && constructors.iter().all(tolerated)
         && in_plain_file(class, Known::Constructors)
+}
+
+/// `method` 上写成 `annotation` 的注解是不是 Lombok 的 `@Tolerate`。
+pub(crate) fn is_tolerate(
+    annotation: &str,
+    method: &ast::MethodDecl,
+    imports: &Imports<'_>,
+) -> bool {
+    annotation.rsplit('.').next() == Some("Tolerate")
+        && method
+            .syntax()
+            .ancestors()
+            .find_map(ast::TypeDecl::cast)
+            .is_some_and(|class| may_be_lombok(annotation, &class, imports))
 }
 
 /// `class` 所在的文件符合 [`file_is_plain`]。

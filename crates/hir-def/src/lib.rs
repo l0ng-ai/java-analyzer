@@ -6,6 +6,7 @@
 mod binary;
 mod binary_nullness;
 mod data;
+mod edit;
 mod index;
 mod keys;
 mod library_decls;
@@ -79,3 +80,5 @@ pub use crate::{
         modules_using, package_visible_from, place_of, window_group,
     },
 };
+pub use edit::{declare_text, edit_text};
+pub use index::{workspace_chunk_count, workspace_file_chunk};

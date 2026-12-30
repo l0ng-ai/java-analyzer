@@ -180,7 +180,7 @@ fn lambda_values(lambda: &ast::LambdaExpr) -> Vec<ast::Expr> {
 pub(crate) type Pending = FxHashMap<TextRange, (Call, Vec<ast::Expr>)>;
 
 /// The names in scope where an argument stands.
-pub(crate) type Scopes = Vec<FxHashMap<hir_def::Name, crate::infer::LocalId>>;
+pub(crate) type Scopes = Vec<crate::infer::Scope>;
 
 /// What the body of a lambda gave when it was last inferred. A nested call looks at the same body again with
 /// the same parameter types.

@@ -296,6 +296,29 @@ class Sub extends Arr {
 "#;
 
 #[test]
+fn erased_overloads_keep_the_override_and_the_overload() {
+    let fx = fixture(
+        r#"
+class Box<T> {}
+class Parent { void accept(Box<String> box) {} }
+class Child extends Parent {
+    @Override void accept(Box box) {}
+    void accept(int n) {}
+    void run(Box<String> value) {
+        accept(value);
+        accept(1);
+    }
+}
+"#,
+    );
+    assert_eq!(reference_lines(&fx, "accept(int n)", false), ["accept(1);"]);
+    assert_eq!(
+        reference_lines(&fx, "accept(Box box)", false),
+        ["accept(value);"]
+    );
+}
+
+#[test]
 fn references_separate_array_element_overloads() {
     let fx = fixture(ARRAY_OVERLOADS);
     assert_eq!(
@@ -384,6 +407,30 @@ class User {
     assert_eq!(refs.iter().filter(|r| r.is_write).count(), 1);
     let user = fx.file_by_path("/a/User.java").file_id;
     assert!(refs.iter().any(|r| r.file_id == user));
+}
+
+#[test]
+fn reference_receiver_scopes_preserve_shadowing() {
+    let fx = fixture(
+        r#"
+class A { void ping() {} }
+class B { void ping() {} }
+class Use {
+    void f(A first, B second) {
+        { A target = first;
+          target.ping(); // A
+        }
+        { B target = second;
+          target.ping(); // B
+        }
+    }
+}
+"#,
+    );
+    assert_eq!(
+        reference_lines(&fx, "ping() {}", false),
+        ["target.ping(); // A"]
+    );
 }
 
 #[test]

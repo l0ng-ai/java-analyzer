@@ -145,6 +145,7 @@ the build files cannot describe can be configured with a `java-analyzer.toml`. S
 | [Features](docs/features.md) | Everything the server does, by area |
 | [Editors](docs/editors.md) | VS Code, Neovim, Helix, Zed, Claude Code and the debugger |
 | [Configuration](docs/configuration.md) | Server options, `java-analyzer.toml`, language levels, code style |
+| [Suppressions](docs/inspections.md) | Diagnostic codes, `@SuppressWarnings` and `//noinspection` keys, IDEA inspection names |
 | [Measurements](docs/measurements.md) | Speed and accuracy on the JDK and real projects |
 | [Limitations](docs/limitations.md) | What is deliberately not checked, and why |
 | [Architecture](docs/architecture.md) | How the analysis is put together |

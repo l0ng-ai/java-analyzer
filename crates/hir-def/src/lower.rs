@@ -505,7 +505,7 @@ impl Ctx<'_> {
                 Known::Constructors => self.lombok_config.unknown_constructors,
                 Known::Members | Known::Statics => self.lombok_config.unknown_members,
             };
-            kind == ClassKind::Class
+            (kind == ClassKind::Class || kind == ClassKind::Enum && what == Known::Constructors)
                 && !unknown_config
                 && crate::lombok_constructors::is_known(decl, &self.imports, what)
         };
@@ -590,7 +590,21 @@ impl Ctx<'_> {
                 }
                 ast::Member::MethodDecl(method) => {
                     let idx = self.alloc_decl(method.syntax());
-                    data.methods.push(lower_method(&method, kind, idx));
+                    let mut lowered = lower_method(&method, kind, idx);
+                    let is_tolerate = |name: &str| {
+                        crate::lombok_constructors::is_tolerate(name, &method, &self.imports)
+                    };
+                    if method
+                        .modifier_list()
+                        .iter()
+                        .flat_map(|list| list.annotations())
+                        .filter_map(|annotation| annotation.name())
+                        .any(|name| is_tolerate(&name.text()))
+                        || annotated_after_type_params(&method, is_tolerate)
+                    {
+                        lowered.flags.insert(Modifiers::LOMBOK_TOLERATED);
+                    }
+                    data.methods.push(lowered);
                     lombok.builder_methods.extend(builder_method(
                         data.methods.len() - 1,
                         method.modifier_list(),

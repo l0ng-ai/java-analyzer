@@ -310,6 +310,41 @@ mod tests {
     use super::*;
     use crate::ast::{AstNode, CompilationUnit};
 
+    #[test]
+    fn direct_child_access_matches_traversal() {
+        use ast::support;
+        for text in [
+            "@Deprecated class C { int f(int x) { return x /* comment */ + x; } }",
+            "class C { void f( { a. /* incomplete */ }",
+        ] {
+            let root = CompilationUnit::parse(text).syntax_node();
+            for node in root.descendants() {
+                assert_eq!(
+                    support::child::<ast::Expr>(&node),
+                    node.children().find_map(ast::Expr::cast)
+                );
+                let tokens = || {
+                    node.children_with_tokens()
+                        .filter_map(NodeOrToken::into_token)
+                };
+                assert_eq!(
+                    support::first_significant_token(&node),
+                    tokens().find(|t| !t.kind().is_trivia())
+                );
+                for kind in [
+                    SyntaxKind::IDENT,
+                    SyntaxKind::L_PAREN,
+                    SyntaxKind::WHITESPACE,
+                ] {
+                    assert_eq!(
+                        support::token(&node, kind),
+                        tokens().find(|t| t.kind() == kind)
+                    );
+                }
+            }
+        }
+    }
+
     fn check_ok(text: &str) -> SyntaxNode {
         let parse = CompilationUnit::parse(text);
         let node = parse.syntax_node();

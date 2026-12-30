@@ -10255,6 +10255,14 @@ fn lambdas_and_method_references_are_compiled() {
         ("calls", "1"),
         ("Runnable r = () -> touch(); r.run(); calls", "2"),
         ("Supplier<Object> s = () -> null; s.get()", "null"),
+        // 捕获几个值、lambda 里的 lambda、构造器和可变参数方法的引用、还要实现别的接口
+        ("long wide = 5; double half = 0.5; LongFunction<Object> f = v -> v + wide + half + prefix; f.apply(1)", "\"6.5p\""),
+        ("Function<Integer, Function<Integer, Integer>> f = a -> b -> a * b + numbers[0]; f.apply(2).apply(5)", "13"),
+        ("Function<Integer, Open> f = Open::new; f.apply(7).size", "7"),
+        ("Function<Object[], List<Object>> f = Arrays::asList; f.apply(new Object[]{1, 2}).size()", "2"),
+        // 继承来的方法：引用里的类和捕获的变量的类型不一样
+        ("ArrayList<Integer> l = new ArrayList<>(); Supplier<String> s = l::toString; s.get()", "\"[]\""),
+        ("Runnable r = (Runnable & java.io.Serializable) () -> touch(); r instanceof java.io.Serializable", "true"),
     ] {
         assert_eq!(watch(&mut client, frame, expression), expected, "{expression}");
     }
@@ -10337,11 +10345,9 @@ fn lambdas_and_method_references_are_compiled() {
 
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
-    assert!(
-        client.output.contains("scope\nhello alice"),
-        "{}",
-        client.output
-    );
+    // Windows 上 println 输出的是 \r\n
+    let output = client.output.replace("\r\n", "\n");
+    assert!(output.contains("scope\nhello alice"), "{output}");
     client.finish();
     std::fs::remove_dir_all(dir).ok();
 }

@@ -247,7 +247,7 @@ fn projects_can_share_sources() {
     );
     for args in [&["a", "b"][..], &["b", "a"], &["c"]] {
         let (code, out, err) = dir.check(args);
-        let out = out.replace("c/./", "b/./");
+        let out = out.replace("c/../", "b/../");
         assert_eq!((code, &out), (2, &expected), "{args:?}: {err}");
         assert!(err.contains("module app ("), "{err}");
     }
