@@ -4,7 +4,7 @@ use hir::{class_data, Definition, Ty, TypeRef};
 use ide_db::{search::find_references, TextEdit};
 use syntax::{
     ast::{self, AstNode},
-    NodeOrToken, SyntaxKind, SyntaxNode, TextRange, TextSize,
+    NodeOrToken, SyntaxKind, SyntaxNode, TextRange,
 };
 
 use super::{
@@ -510,16 +510,9 @@ fn loses_boolean_flow(ctx: &AssistCtx<'_>, expr: &ast::Expr, member: &SyntaxNode
 /// 否则在当前语句前面给字段赋值。
 pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
-    if ctx.range.is_empty() {
+    let Some(range) = ctx.trimmed_selection() else {
         return;
-    }
-    let selected = &ctx.text[usize::from(ctx.range.start())..usize::from(ctx.range.end())];
-    let leading = selected.len() - selected.trim_start().len();
-    let trailing = selected.len() - selected.trim_end().len();
-    let range = TextRange::new(
-        ctx.range.start() + TextSize::from(leading as u32),
-        ctx.range.end() - TextSize::from(trailing as u32),
-    );
+    };
     let Some(expr) = node_at(&ctx.root, range)
         .and_then(|n| n.ancestors().find_map(ast::Expr::cast))
         .filter(|e| e.syntax().text_range() == range)

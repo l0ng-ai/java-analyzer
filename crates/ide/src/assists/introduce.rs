@@ -8,7 +8,7 @@ use hir::{class_data, Definition, LocalKind, Ty, Visibility};
 use ide_db::{search::find_references, TextEdit};
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, SyntaxNode, TextRange, TextSize,
+    SyntaxKind, SyntaxNode, TextRange,
 };
 
 use super::{
@@ -16,23 +16,6 @@ use super::{
     Assist, AssistCtx, AssistKind,
 };
 use crate::FileId;
-
-/// 去掉选区两端的空白。
-fn trimmed_selection(ctx: &AssistCtx<'_>) -> Option<TextRange> {
-    if ctx.range.is_empty() {
-        return None;
-    }
-    let selected = &ctx.text[usize::from(ctx.range.start())..usize::from(ctx.range.end())];
-    let leading = selected.len() - selected.trim_start().len();
-    let trailing = selected.len() - selected.trim_end().len();
-    if leading + trailing >= selected.len() {
-        return None;
-    }
-    Some(TextRange::new(
-        ctx.range.start() + TextSize::from(leading as u32),
-        ctx.range.end() - TextSize::from(trailing as u32),
-    ))
-}
 
 /// 表达式里用到的名字。
 enum Use {
@@ -484,7 +467,7 @@ fn evaluated_at_entry(ctx: &AssistCtx<'_>, expr: &ast::Expr, method: &ast::Metho
 
 pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
-    let Some(selection) = trimmed_selection(ctx) else {
+    let Some(selection) = ctx.trimmed_selection() else {
         return;
     };
     let Some(expr) = syntax::algo::find_node_at_range::<ast::Expr>(&ctx.root, selection) else {

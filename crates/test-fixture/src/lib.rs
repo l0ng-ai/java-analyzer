@@ -83,6 +83,7 @@ impl Fixture {
                 replaced_jars: Vec::new(),
                 repackaged_jars: Vec::new(),
                 spring_active_profiles: None,
+                artifact: None,
                 transitive_dependencies: false,
             }],
             ..ProjectGraph::default()

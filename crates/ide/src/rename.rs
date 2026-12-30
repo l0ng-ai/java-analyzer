@@ -295,6 +295,14 @@ fn is_synthetic_method(db: &dyn Db, method: MethodId) -> bool {
 pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId, AccessorKind)> {
     let data = class_data(db, method.class)?;
     let m = data.methods.get(method.idx as usize)?;
+    if !data.is_source {
+        if let Some((_, field, kind)) = hir::library_accessors(db, method.class)
+            .into_iter()
+            .find(|(accessor, _, _)| *accessor == method)
+        {
+            return Some((field, kind));
+        }
+    }
     if m.is_constructor || !m.flags.contains(Modifiers::SYNTHETIC) {
         return None;
     }
@@ -315,7 +323,7 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
             // 构建器里存放设置项的合成字段和设置方法同一个声明位置，不是访问器的来源
             .filter(|(_, f)| f.decl == Some(decl) && !f.flags.contains(Modifiers::SYNTHETIC))
             .find_map(|(idx, f)| {
-                AccessorKind::of(f, m).map(|kind| {
+                AccessorKind::of_in_class(db, owner, f, m).map(|kind| {
                     (
                         FieldId {
                             class: owner,
@@ -330,11 +338,22 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
 
 /// 字段的全部合成访问器（包括 Lombok 构建器类上的同名方法）。
 pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, AccessorKind)> {
+    field_accessors_checked(db, field, false).unwrap_or_default()
+}
+
+// Configured capitalization can expose accessors that were previously not
+// resolved. Do not return a partial rename when the generated name depends on
+// a builder prefix, a singular collection, or another unmodeled transformation.
+fn field_accessors_checked(
+    db: &dyn Db,
+    field: FieldId,
+    reject_unmapped: bool,
+) -> Option<Vec<(MethodId, AccessorKind)>> {
     let Some(data) = class_data(db, field.class) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let Some(field_data) = data.fields.get(field.idx as usize) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let mut classes = vec![field.class];
     // 构建器的类名可以由 `lombok.config` 或 `builderClassName` 改掉，不按名字找
@@ -348,6 +367,14 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
         let Some(class_data) = class_data(db, class) else {
             continue;
         };
+        if !class_data.is_source {
+            res.extend(
+                hir::library_accessors(db, class)
+                    .into_iter()
+                    .filter(|(_, origin, _)| *origin == field)
+                    .map(|(method, _, kind)| (method, kind)),
+            );
+        }
         for (idx, m) in class_data.methods.iter().enumerate() {
             if m.is_constructor
                 || !m.flags.contains(Modifiers::SYNTHETIC)
@@ -356,7 +383,7 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
             {
                 continue;
             }
-            if let Some(kind) = AccessorKind::of(field_data, m) {
+            if let Some(kind) = AccessorKind::of_in_class(db, field.class, field_data, m) {
                 res.push((
                     MethodId {
                         class,
@@ -364,10 +391,12 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
                     },
                     kind,
                 ));
+            } else if reject_unmapped {
+                return None;
             }
         }
     }
-    res
+    Some(res)
 }
 
 /// 手写的构建器里 Lombok 为字段 `field` 补的私有字段，以及它的名字比字段名多出的后缀
@@ -837,7 +866,7 @@ pub(crate) fn rename(
                     .and_then(|d| d.fields.get(field.idx as usize).cloned())
                     .ok_or(base_db::trs!("找不到字段", "Cannot find the field"))?;
                 let field_name = kind
-                    .field_name_for(&field_data, new_name)
+                    .field_name_for_in_class(db, field.class, &field_data, new_name)
                     .filter(|name| is_valid_identifier(name))
                     .ok_or_else(|| {
                         base_db::tr!(
@@ -976,8 +1005,19 @@ pub(crate) fn rename(
                     name: Name::new(new_name),
                     ..field_data
                 };
-                for (accessor, kind) in field_accessors(db, *field) {
-                    let accessor_name = kind.name_for(&renamed);
+                let accessors = field_accessors_checked(
+                    db,
+                    *field,
+                    AccessorKind::uses_beanspec_in_class(db, field.class),
+                )
+                .ok_or_else(|| {
+                    base_db::trs!(
+                        "无法安全重命名这个字段生成的所有访问器",
+                        "Cannot safely rename all generated accessors of this field"
+                    )
+                })?;
+                for (accessor, kind) in accessors {
+                    let accessor_name = kind.name_for_in_class(db, field.class, &renamed);
                     add_references_as(&Definition::Method(accessor), &accessor_name, &mut items);
                 }
                 for (builder_field, suffix) in builder_fields(db, *field) {

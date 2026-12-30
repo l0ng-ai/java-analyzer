@@ -155,6 +155,16 @@ impl Following {
     }
 }
 
+/// 只看直接包住成员访问的单实参调用，不穿过嵌套调用或其他表达式。
+fn setter_suffix(access: &SyntaxNode) -> Option<SmolStr> {
+    let args = ast::ArgList::cast(access.parent()?)?;
+    let call = ast::MethodCall::cast(args.syntax().parent()?)?;
+    let name = call.name_ref()?.text();
+    let suffix = name.strip_prefix("set")?;
+    (suffix.starts_with(char::is_uppercase) && args.args().count() == 1)
+        .then(|| SmolStr::new(suffix))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ContextKind {
     /// `receiver.|` 或 `receiver::|`
@@ -294,6 +304,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) local_classes: Vec<ClassId>,
     pub(crate) body: Option<BodyId>,
     pub(crate) expected_ty: Option<Ty>,
+    /// 在 `target.setName(source.|)` 这样的实参里，记录 setter 的属性后缀 `Name`。
+    pub(crate) setter_suffix: Option<SmolStr>,
     /// 实参位置上重载方法 / 构造器各自在这个位置的形参类型（按已写的实参和个数筛过、去重）；
     /// 只有调用有多个候选时才有值，此时 `expected_ty` 只是其中之一的猜测
     pub(crate) overload_expected_tys: Vec<Ty>,
@@ -551,6 +563,7 @@ impl<'a> CompletionContext<'a> {
             local_classes,
             body,
             expected_ty: None,
+            setter_suffix: None,
             overload_expected_tys: Vec::new(),
             method_ref_targets: Vec::new(),
             in_static_context,
@@ -1072,11 +1085,14 @@ impl<'a> CompletionContext<'a> {
     }
 
     fn dot_context(
-        &self,
+        &mut self,
         access: &SyntaxNode,
         fake_receiver: ast::Expr,
         method_ref: bool,
     ) -> ContextKind {
+        if !method_ref && self.expected_ty.is_some() && self.call_args.unwrap_or(0) == 0 {
+            self.setter_suffix = setter_suffix(access);
+        }
         let receiver_range = fake_receiver.syntax().text_range();
         let statement_level = access
             .parent()

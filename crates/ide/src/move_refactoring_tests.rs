@@ -3033,3 +3033,107 @@ class B {
         "{error:?}"
     );
 }
+
+#[test]
+fn type_move_reuses_rewritten_direct_import_only_when_the_binding_is_unambiguous() {
+    let fx = fixture(
+        r#"
+//- /a/Outer.java
+package a;
+public class Outer<T> { public static class Inner {} }
+//- /a/Anchor.java
+package a;
+public class Anchor {}
+//- /b/Target.java
+package b;
+public class Target {}
+//- /c/User.java
+package c;
+import a.Outer; // keep
+class User { Outer<String> value; }
+//- /d/Shadowed.java
+package d;
+import a.Outer;
+class Shadowed {
+    static class Outer {}
+    a.Outer<String> moved;
+    Outer local;
+}
+//- /e/Wildcard.java
+package e;
+import a.*;
+class Wildcard { Outer<String> moved; Anchor keep; }
+//- /f/Suffix.java
+package f;
+import a.Outer.Inner;
+class Suffix { Inner nested; }
+"#,
+    );
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        crate::WindowScope::All,
+        at_in(&fx, "/a/Outer.java", "class Outer"),
+        &choice("class", "b.Target"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let user = text(&applied, "/c/User.java");
+    assert!(user.contains("import b.Target.Outer; // keep"), "{user}");
+    assert!(
+        user.contains("class User { Outer<String> value; }"),
+        "{user}"
+    );
+    assert_eq!(user.matches("import b.Target.Outer;").count(), 1, "{user}");
+    let shadowed = text(&applied, "/d/Shadowed.java");
+    assert!(
+        shadowed.contains("b.Target.Outer<String> moved;"),
+        "{shadowed}"
+    );
+    assert!(shadowed.contains("Outer local;"), "{shadowed}");
+    let wildcard = text(&applied, "/e/Wildcard.java");
+    assert!(wildcard.contains("import a.*;"), "{wildcard}");
+    assert!(wildcard.contains("Anchor keep;"), "{wildcard}");
+    let suffix = text(&applied, "/f/Suffix.java");
+    assert!(suffix.contains("import b.Target.Outer.Inner;"), "{suffix}");
+    assert!(suffix.contains("Inner nested;"), "{suffix}");
+}
+
+#[test]
+fn type_move_to_new_file_reuses_direct_import_without_duplicate() {
+    let fx = fixture(
+        r#"
+//- /a/Outer.java
+package a;
+public class Outer { public static class Inner {} }
+//- /c/User.java
+package c;
+import a.Outer.Inner; // keep
+class User { Inner value; }
+//- /d/Shadowed.java
+package d;
+import a.Outer.Inner;
+class Shadowed {
+    static class Inner {}
+    a.Outer.Inner moved;
+    Inner local;
+}
+"#,
+    );
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        crate::WindowScope::All,
+        at_in(&fx, "/a/Outer.java", "class Inner"),
+        &named_choice("newFile", "newFile", "Inner"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let user = text(&applied, "/c/User.java");
+    assert!(user.contains("import a.Inner; // keep"), "{user}");
+    assert_eq!(user.matches("import a.Inner;").count(), 1, "{user}");
+    assert!(user.contains("Inner value;"), "{user}");
+    let shadowed = text(&applied, "/d/Shadowed.java");
+    assert!(shadowed.contains("a.Inner moved;"), "{shadowed}");
+    assert!(shadowed.contains("Inner local;"), "{shadowed}");
+}

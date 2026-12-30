@@ -493,6 +493,113 @@ pub fn conditional_literal_promotion(then: &ast::Expr, other: &ast::Expr) -> Opt
     (a != b).then(|| if widens_to(a, b) { b } else { a })
 }
 
+/// Primitive numeric casts whose target type is known from syntax.
+pub(crate) fn numeric_cast_tag(ty: &ast::Type) -> Option<u8> {
+    Some(match ty.syntax().text().to_string().as_str() {
+        "byte" => b'B',
+        "short" => b'S',
+        "char" => b'C',
+        "int" => b'I',
+        "long" => b'J',
+        "float" => b'F',
+        "double" => b'D',
+        _ => return None,
+    })
+}
+
+/// Evaluate a syntactically constant primitive expression without accessing
+/// the debuggee at all. A local/field name can be a Java constant variable
+/// even if its debug metadata does not establish that; do not guess its value.
+/// Unsupported expression forms or abrupt completion stay unknown.
+pub(crate) fn conditional_primitive_constant(expr: &ast::Expr) -> Option<Value> {
+    match expr {
+        ast::Expr::Literal(expr) => match literal(&expr.token()?).ok()? {
+            Lit::Value(value) => Some(value),
+            _ => None,
+        },
+        ast::Expr::ParenExpr(expr) => conditional_primitive_constant(&expr.expr()?),
+        ast::Expr::UnaryExpr(expr) => unary(
+            expr.op_token()?.kind(),
+            conditional_primitive_constant(&expr.operand()?)?,
+        )
+        .ok(),
+        ast::Expr::BinaryExpr(expr) => binary(
+            expr.op_kind()?,
+            conditional_primitive_constant(&expr.lhs()?)?,
+            conditional_primitive_constant(&expr.rhs()?)?,
+        )
+        .ok(),
+        ast::Expr::CastExpr(expr) => convert_primitive(
+            conditional_primitive_constant(&expr.expr()?)?,
+            numeric_cast_tag(&expr.ty()?)?,
+        )
+        .ok(),
+        _ => None,
+    }
+}
+
+/// Syntax that cannot be a JLS constant expression, regardless of the
+/// debuggee's runtime values. In particular, an explicit int cast of a
+/// method invocation cannot be implicitly narrowed by a conditional.
+fn definitely_not_constant(expr: &ast::Expr) -> bool {
+    expr.syntax().descendants().any(|node| {
+        matches!(
+            node.kind(),
+            SyntaxKind::METHOD_CALL
+                | SyntaxKind::NEW_EXPR
+                | SyntaxKind::ARRAY_CREATION_EXPR
+                | SyntaxKind::ARRAY_ACCESS
+                | SyntaxKind::ASSIGN_EXPR
+                | SyntaxKind::POSTFIX_EXPR
+        ) || ast::UnaryExpr::cast(node).is_some_and(|unary| {
+            unary.op_token().is_some_and(|op| {
+                matches!(op.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)
+            })
+        })
+    })
+}
+
+/// Numeric conditional type for two known primitive operands (JLS 15.25.2).
+/// Unlike binary numeric promotion, byte/short yields short and a representable
+/// int constant can keep the other operand's byte, short or char type.
+/// When the int operand's constant status cannot be established, preserve the
+/// existing conservative behavior instead of guessing a narrower/wider type.
+pub(crate) fn conditional_primitive_promotion(
+    then: &ast::Expr,
+    a: u8,
+    other: &ast::Expr,
+    b: u8,
+) -> Option<u8> {
+    let narrow = |tag| matches!(tag, b'B' | b'S' | b'C');
+    if a == b {
+        return None;
+    }
+    if matches!((a, b), (b'B', b'S') | (b'S', b'B')) {
+        return Some(b'S');
+    }
+    if (a == b'I' && narrow(b)) || (b == b'I' && narrow(a)) {
+        let (expr, tag) = if a == b'I' { (then, b) } else { (other, a) };
+        if let Some(Value::Int(value)) = conditional_primitive_constant(expr) {
+            let representable = match tag {
+                b'B' => i8::try_from(value).is_ok(),
+                b'S' => i16::try_from(value).is_ok(),
+                b'C' => u16::try_from(value).is_ok(),
+                _ => false,
+            };
+            return Some(if representable { tag } else { b'I' });
+        }
+        return definitely_not_constant(expr).then_some(b'I');
+    }
+    // Binary numeric promotion for the remaining mixed primitive types.
+    Some(
+        b"DFJ"
+            .iter()
+            .copied()
+            .find(|&tag| a == tag || b == tag)
+            .unwrap_or(b'I'),
+    )
+}
+
 /// 实参的基本类型能否不经装箱拓宽成形参的基本类型。
 pub fn widens_to(from: u8, to: u8) -> bool {
     if from == to {

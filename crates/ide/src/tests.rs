@@ -973,6 +973,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -1664,6 +1665,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -4540,6 +4542,22 @@ fn switch_arrow_keeps_inline_statement_spans_and_combined_null_default() {
     assert!(text.contains("case null, default ->"), "{text}");
 }
 
+/// 只选中空白（一行的缩进、两条语句之间）时没有可以提取的东西，也不能崩溃。
+#[test]
+fn assists_on_a_whitespace_selection() {
+    let source = "class C {\r\n\tvoid f(int a) {\r\n\t\tint b = a + 1;\r\n\t\t\r\n\t}\r\n}\r\n";
+    for needle in ["\t\t", "\r\n\t\t\r\n\t", " ", "\r\n"] {
+        for id in ["extract_variable", "extract_field", "extract_method"] {
+            assert!(
+                assist_on_selection(source, needle, id).is_none(),
+                "{id} {needle:?}"
+            );
+        }
+    }
+    // 表达式两端多选的空白不影响提取
+    assert!(assist_on_selection(source, " a + 1", "extract_variable").is_some());
+}
+
 #[test]
 fn assist_extract_variable_keeps_evaluation_order() {
     let tail = "    static int count;\n    static int first() { count = 1; return 0; }\n    static int second() { return count; }\n    static void use(int a, int b) {}\n    static void use(String a, int b) {}\n}\n";
@@ -5930,6 +5948,59 @@ fn shared_negation_preserves_nan_in_demorgan_and_simplification() {
 }
 
 #[test]
+fn code_lens_lists_only_declarations_outside_excluded_subtrees() {
+    let fx = fixture(
+        r#"
+abstract class Outer {
+    Outer() {}
+    abstract void implement();
+    Object field = new Object() { void hiddenFieldMethod() {} };
+    Runnable lambda = () -> { class HiddenLambda { void hiddenLambdaMethod() {} } };
+    { class HiddenInit { void hiddenInitMethod() {} } }
+    static { class HiddenStatic { void hiddenStaticMethod() {} } }
+    void body() {
+        class HiddenLocal { void hiddenLocalMethod() {} }
+        Object o = new Object() { void hiddenBodyMethod() {} };
+    }
+    class Member { void memberMethod() {} }
+    interface Contract {
+        void contractMethod();
+        default void defaultMethod() { class HiddenDefault {} }
+        static void staticMethod() {}
+    }
+}
+"#,
+    );
+    let file = fx.file();
+    let lenses = crate::code_lens::code_lenses(&fx.db, file.source);
+    let text = file.source.text(&fx.db);
+    let actual: Vec<_> = lenses
+        .iter()
+        .map(|lens| (&text[lens.range], lens.kind))
+        .collect();
+    use crate::CodeLensKind::{Implementations as I, References as R};
+    assert_eq!(
+        actual,
+        [
+            ("Outer", R),
+            ("Outer", I),
+            ("Outer", R),
+            ("implement", R),
+            ("implement", I),
+            ("body", R),
+            ("Member", R),
+            ("memberMethod", R),
+            ("Contract", R),
+            ("Contract", I),
+            ("contractMethod", R),
+            ("contractMethod", I),
+            ("defaultMethod", R),
+            ("staticMethod", R),
+        ]
+    );
+}
+
+#[test]
 fn code_lens_counts_references_and_implementations() {
     let fx = fixture(
         r#"
@@ -6315,6 +6386,7 @@ class Main {}
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -6400,6 +6472,7 @@ record Pair(int a, int b) {}
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -6793,6 +6866,7 @@ class App {}
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -6942,6 +7016,7 @@ class Main extends spring.Holder {
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -7186,6 +7261,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -8824,6 +8900,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         replaced_jars: Vec::new(),
         repackaged_jars: Vec::new(),
         spring_active_profiles: None,
+        artifact: None,
         transitive_dependencies: false,
     };
     let project = ProjectGraph {
@@ -9029,6 +9106,7 @@ fn nested_types_of_another_library_version_come_last() {
         root: PathBuf::from(format!("/{name}")),
         source_roots: Vec::new(),
         repackaged_jars: Vec::new(),
+        artifact: None,
         compilations: Default::default(),
         language_level: None,
         api_release: None,

@@ -4,9 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["disk-cache"]
+disk-cache = ["base-db/disk-cache", "classfile/disk-cache"]
+
 [dependencies]
-base-db.workspace = true
-classfile.workspace = true
+base-db = { path = "../base-db", default-features = false }
+classfile = { path = "../classfile", default-features = false }
 rustc-hash.workspace = true
 salsa.workspace = true
 smol_str.workspace = true

@@ -9,14 +9,15 @@ mod semantics;
 
 pub use base_db::{Db, FileId, SourceFile};
 pub use hir_def::{
-    all_supers, binary_class, binary_module_annotations, binary_null_annotations,
-    binary_package_annotations, borrowed_member_type, borrowed_qualified_type,
-    borrowed_simple_type, borrows_sources, class_at_decl, class_by_key, class_copies, class_data,
-    class_decl_file, class_header, class_in_file, class_in_origin, class_in_replaced_jar,
-    class_in_scope, class_origin, class_source_file, classes_on, constructor_indices, decl_header,
-    direct_supers, field_named, file_scope, has_copies, has_module_info_file, has_source_modules,
-    has_versioned_copy, imports_static_member, is_compact_source, is_on_earlier_platform,
-    is_preferred_from, is_subclass_of, is_visible_from, item_tree, jdk_class_by_key,
+    all_supers, binary_class, binary_field_annotation_names, binary_module_annotations,
+    binary_null_annotations, binary_package_annotations, borrowed_member_type,
+    borrowed_qualified_type, borrowed_simple_type, borrows_sources, class_at_decl, class_by_key,
+    class_copies, class_data, class_decl_file, class_header, class_in_file, class_in_origin,
+    class_in_replaced_jar, class_in_scope, class_origin, class_source_file, classes_on,
+    constructor_indices, decl_header, direct_supers, explicit_import_in_replaced_jar, field_named,
+    file_scope, has_copies, has_module_info_file, has_source_modules, has_versioned_copy,
+    imports_static_member, is_compact_source, is_on_earlier_platform, is_preferred_from,
+    is_subclass_of, is_visible_from, item_tree, jdk_class_by_key, library_accessors,
     library_class_source, library_file_owner, library_identity, library_method_source,
     local_class_declared_later, local_class_owner, local_null_annotation, lombok_onx_element,
     lookup_any_class, lookup_class, lookup_class_from, lower_modifiers, lower_param_type,

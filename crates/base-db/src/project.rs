@@ -178,6 +178,8 @@ fn pattern_matches(pattern: &str, path: &[&str]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReplacedJar {
     pub jar: Dependency,
+    /// 换成的模块
+    pub module: ModuleId,
     /// 工作区里的是另一个版本；两边的版本不都知道时为 `None`
     pub other_version: Option<bool>,
     /// 打开了依赖它的模块的每个编辑器窗口都打开着的模块，同一个模块的各项相同；只有一个窗口时为 `None`
@@ -210,6 +212,10 @@ pub struct ModuleData {
     /// they are in, or not at all. Only for the classes in them that no module compiles, such as a
     /// relocated library, and only where nothing else has the name. An entry may repeat
     pub repackaged_jars: Vec<(PathBuf, Scope)>,
+    /// The jar that Maven packages the module into. The modules that depend on this one compile against
+    /// it, so they see what a plugin put in: relocated classes, and libraries they do not depend on.
+    /// The sources of the module still win over it. It may not exist yet
+    pub artifact: Option<PathBuf>,
     /// 编译输出目录（`kind` 为 `Main` 或 `Test`），例如 Maven 的 `target/classes`、
     /// Gradle 的 `build/classes/java/main`。调试器拼运行时类路径时用；目录不一定已经存在
     pub output_dirs: Vec<SourceRoot>,
@@ -270,6 +276,26 @@ impl ProjectGraph {
 
     pub fn library(&self, id: LibraryId) -> &LibraryData {
         &self.libraries[id.0 as usize]
+    }
+
+    /// The [artifacts](ModuleData::artifact) of the modules that `module` depends on.
+    pub fn artifacts_used_by<'a>(
+        &'a self,
+        module: &'a ModuleData,
+    ) -> impl Iterator<Item = &'a Path> + 'a {
+        module.dependencies.iter().filter_map(|d| match d.target {
+            DependencyTarget::Module(id) => self.artifact_for(module, id),
+            _ => None,
+        })
+    }
+
+    /// The artifact of `id` for `user`, which depends on it. None when `user` is built with another version.
+    pub fn artifact_for(&self, user: &ModuleData, id: ModuleId) -> Option<&Path> {
+        let mut replaced = user.replaced_jars.iter();
+        if replaced.any(|jar| jar.other_version == Some(true) && jar.module == id) {
+            return None;
+        }
+        self.modules.get(id.0 as usize)?.artifact.as_deref()
     }
 
     /// 几个模块的源码目录里有链接指向同一个目录时，文件只按其中一个路径加载（见

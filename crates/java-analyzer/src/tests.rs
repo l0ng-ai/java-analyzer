@@ -5228,6 +5228,145 @@ fn rebuilt_repackaged_jar_is_read_again() {
     client.shutdown();
 }
 
+/// The jar of a Maven module holds a class of the module, one that was deleted since, a relocated
+/// library, and a library that the module declares optional: one class as it was, one rewritten. Then
+/// the jar is half written, rebuilt with less in it, and deleted.
+#[test]
+fn classes_a_maven_module_packages() {
+    let Some(_) = std::env::var_os("JAVA_HOME") else {
+        return;
+    };
+    // The local repository is one for the whole process
+    const CHILD: &str = "JAVA_ANALYZER_TEST_PACKAGED_JAR";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::classes_a_maven_module_packages",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    let pom = |artifact: &str, rest: &str| {
+        format!("<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>1.0</version>{rest}</project>")
+    };
+    let dependency = |artifact: &str, rest: &str| {
+        format!("<dependencies><dependency><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>1.0</version>{rest}</dependency></dependencies>")
+    };
+    let modules =
+        "<packaging>pom</packaging><modules><module>lib</module><module>patch</module><module>app</module></modules>";
+    let optional = dependency("dep", "<optional>true</optional>")
+        + &dependency("whole", "<scope>runtime</scope>");
+    let optional = optional.replace("</dependencies><dependencies>", "");
+    let user = "package app;\nclass Use {\n    int a = lib.Own.own();\n    int b = moved.Dep.dep();\n    int c = orig.Same.same();\n    int d = orig.Changed.after();\n    lib.Gone e;\n    int f = whole.One.one();\n}\n";
+    let own = "package lib;\npublic class Own { public static int own() { return 1; } }\n";
+    // Not a dependency of the module that uses the jar, nor of the one that packages it
+    let patch = "package orig;\npublic class Changed { public static int after() { return 1; } }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", "[maven]\nlocal_repository = \"m2\"\n"),
+        ("pom.xml", &pom("root", modules)),
+        ("lib/pom.xml", &pom("lib", &optional)),
+        ("patch/pom.xml", &pom("patch", "")),
+        ("patch/src/main/java/orig/Changed.java", patch),
+        (
+            "patch/src/main/java/moved/Dep.java",
+            "package moved;\npublic class Dep {}\n",
+        ),
+        ("app/pom.xml", &pom("app", &dependency("lib", ""))),
+        ("m2/com/example/dep/1.0/dep-1.0.pom", &pom("dep", "")),
+        ("m2/com/example/whole/1.0/whole-1.0.pom", &pom("whole", "")),
+        ("lib/src/main/java/lib/Own.java", own),
+        ("app/src/main/java/app/Use.java", user),
+    ]);
+    let method = |class: &str, name: &str| class_bytes_with_static_method(class, name, "()I");
+    write_jar(
+        &project.path("m2/com/example/dep/1.0/dep-1.0.jar"),
+        &[
+            ("orig/Same.class", method("orig/Same", "same")),
+            ("orig/Changed.class", method("orig/Changed", "before")),
+        ],
+    );
+    let whole = ("whole/One.class", method("whole/One", "one"));
+    write_jar(
+        &project.path("m2/com/example/whole/1.0/whole-1.0.jar"),
+        std::slice::from_ref(&whole),
+    );
+    let jar = project.path("lib/target/lib-1.0.jar");
+    let moved = ("moved/Dep.class", method("moved/Dep", "dep"));
+    let packaged = [
+        ("lib/Own.class", method("lib/Own", "old")),
+        ("lib/Gone.class", class_bytes("lib/Gone")),
+        ("orig/Same.class", method("orig/Same", "same")),
+        ("orig/Changed.class", method("orig/Changed", "after")),
+        moved,
+        whole,
+    ];
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "semanticTokens": { "refreshSupport": true } },
+        }),
+        json!({ "downloadSources": false, "maven": { "useCli": false } }),
+    );
+    let url = project.url("app/src/main/java/app/Use.java");
+    client.open(&url, user);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let gone = "Cannot resolve type `lib.Gone`";
+    let missing = [
+        "Cannot resolve symbol `moved.Dep`",
+        "Cannot resolve symbol `orig.Same`",
+        "Cannot resolve symbol `orig.Changed`",
+        gone,
+        "Cannot resolve symbol `whole.One`",
+    ];
+    let wait = |client: &mut Client, expected: &[&str]| {
+        let mut last = Value::Null;
+        for () in polling() {
+            last = client.request_raw(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": url } }),
+            );
+            let items = last["items"].as_array().unwrap();
+            let errors = items.iter().filter(|d| d["severity"] == 1);
+            let errors: Vec<&str> = errors.filter_map(|d| d["message"].as_str()).collect();
+            if errors == expected {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("expected {expected:?}: {last}");
+    };
+    wait(&mut client, &missing);
+    write_jar(&jar, &packaged);
+    wait(&mut client, &[gone]);
+
+    let own_url = project.url("lib/src/main/java/lib/Own.java");
+    assert_eq!(definition_target(&mut client, &url, user, "Own"), own_url);
+    let moved = definition_target(&mut client, &url, user, "Dep");
+    let moved = std::fs::read_to_string(moved.to_file_path().unwrap()).unwrap();
+    assert!(moved.contains("class Dep"), "{moved}");
+
+    let whole = std::fs::read(&jar).unwrap();
+    std::fs::write(&jar, &whole[..whole.len() / 2]).unwrap();
+    wait(&mut client, &missing);
+    std::fs::write(&jar, &whole).unwrap();
+    wait(&mut client, &[gone]);
+    write_jar(&jar, &packaged[..3]);
+    // Only the class that is still in the jar, not the rest of its library
+    wait(&mut client, &[missing[0], missing[2], gone, missing[4]]);
+    std::fs::remove_file(&jar).unwrap();
+    wait(&mut client, &missing);
+    client.shutdown();
+}
+
 /// 依赖 jar 里带着 JDK 的类（`xml-apis` 里旧版的 `org.w3c.dom`、打进 jar 的 `java.util`）：
 /// 和 javac 一样用 JDK 的那一份，jar 里的遮不住它。
 #[test]
@@ -5348,7 +5487,7 @@ fn imports_of_classes_only_the_replaced_jar_has() {
     };
     // （jar 的路径，源码）：安装在本地仓库里的版本
     let installed = [
-        ("common/1.0/common-1.0", "p/Outer", "package p; public class Outer { public class Inner {} public static class Valid {} private static class Secret {} }"),
+        ("common/1.0/common-1.0", "p/Outer", "package p; public class Outer { public class Inner {} public static class Valid { public static class Deep {} } private static class Secret {} }"),
         ("common/1.0/common-1.0", "p/Lib", "package p; public class Lib { private static final int KEY = 1; static final int NUMBER = 2; protected static final int PROT = 3; private static void hidden() {} static void func() {} protected static void run() {} private static class Secret {} static class Local {} protected static class Protected {} }"),
         ("common/1.0/common-1.0", "q/Base", "package q; public class Base { public static class Kid {} }"),
         ("common/1.0/common-1.0", "q/Both", "package q; public class Both extends Base { public class Inner {} }"),
@@ -5384,8 +5523,21 @@ fn imports_of_classes_only_the_replaced_jar_has() {
         // javac 接受，但这些写法不处理，照常报
         ("app/src/main/java/a/Star.java", "package a; import t.*; class Star { Old f; }", &["Cannot resolve import `t`", "Cannot resolve type `Old`"]),
         ("app/src/main/java/a/MovedStatic.java", "package a; import static z.Moved.N; class MovedStatic { int n = N; }", &["Cannot resolve import `z.Moved.N`"]),
-        ("app/src/main/java/a/Nested.java", "package a; import p.Outer.Valid; class Nested { Valid f; }", &["Cannot resolve import `p.Outer.Valid`"]),
-        ("app/src/main/java/a/Static.java", "package a; import static t.Old.N; class Static { int n = N; }", &["Cannot resolve import `t.Old.N`"]),
+        ("app/src/main/java/a/Nested.java", "package a; import p.Outer.Valid; class Nested { Valid f; Class<?> c = Valid.class; }", &[]),
+        ("app/src/main/java/a/NestedDeep.java", "package a; import p.Outer.Valid.Deep; class NestedDeep { Deep f; }", &[]),
+        ("app/src/main/java/a/NestedInner.java", "package a; import p.Outer.Inner; class NestedInner { Inner f; }", &[]),
+        ("app/src/main/java/a/Static.java", "package a; import static t.Old.N; class Static { int n = N; }", &[]),
+        ("app/src/main/java/a/StaticMethod.java", "package a; import static t.Old.run; class StaticMethod { void m() { run(); } }", &[]),
+        ("app/src/main/java/a/StaticType.java", "package a; import static p.Outer.Valid; class StaticType { Valid f; Class<?> c = Valid.class; }", &[]),
+        ("app/src/main/java/a/StaticDeep.java", "package a; import static p.Outer.Valid.Deep; class StaticDeep { Deep f; }", &[]),
+        ("app/src/main/java/p/PackageAccess.java", "package p; import static p.Lib.NUMBER; import static p.Lib.func; import p.Lib.Local; class PackageAccess { int n = NUMBER; Local f; void m() { func(); } }", &[]),
+        ("app/src/main/java/a/MissingNested.java", "package a; import p.Outer.Missing; class MissingNested {}", &["Cannot resolve import `p.Outer.Missing`"]),
+        ("app/src/main/java/a/PrivateNested.java", "package a; import p.Outer.Secret; class PrivateNested {}", &["Cannot resolve import `p.Outer.Secret`"]),
+        ("app/src/main/java/a/StaticNonStatic.java", "package a; import static p.Outer.Inner; class StaticNonStatic {}", &["Cannot resolve import `p.Outer.Inner`"]),
+        ("app/src/main/java/a/StaticMissing.java", "package a; import static t.Old.MISSING; class StaticMissing {}", &["Cannot resolve import `t.Old.MISSING`"]),
+        ("app/src/main/java/a/StaticValueAsType.java", "package a; import static t.Old.N; class StaticValueAsType { N f; }", &["Cannot resolve type `N`"]),
+        ("app/src/main/java/a/StaticOtherVersion.java", "package a; import static p.Outer.OnlyInNewer; class StaticOtherVersion {}", &["Cannot resolve import `p.Outer.OnlyInNewer`"]),
+        ("app/src/main/java/a/StaticTestJar.java", "package a; import static p.Outer.OnlyInTests; class StaticTestJar {}", &["Cannot resolve import `p.Outer.OnlyInTests`"]),
         ("app/src/main/java/a/StaticNested.java", "package a; import static p.Outer.*; class StaticNested { Valid f; }", &["Cannot resolve import `p.Outer`", "Cannot resolve type `Valid`"]),
         // 版本相同：工作区的源码比装好的 jar 新，类已经删掉了
         ("app/src/main/java/a/SameVersion.java", "package a; import z.Deleted; class SameVersion { Deleted f; }", &["Cannot resolve import `z.Deleted`"]),
@@ -9303,6 +9455,141 @@ fn references_locations_are_unchanged_for_lombok_accessors() {
     )];
     expected.extend(starts(&without_declaration));
     assert_eq!(starts(&with_declaration), expected, "{with_declaration}");
+    client.shutdown();
+}
+
+#[test]
+fn references_of_binary_lombok_field_include_accessor_calls() {
+    let java_home = std::env::var_os("JAVA_HOME")
+        .map(PathBuf::from)
+        .expect("JAVA_HOME");
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/api-sources.jar\"]\n";
+    let source =
+        "package api;\n\n@lombok.Data\npublic class Bean {\n    private int unavailable;\n}\n";
+    let compiled = "package api; public class Bean { private int unavailable; public int getUnavailable() { return unavailable; } public void setUnavailable(int value) { unavailable = value; } }";
+    let main = "package app;\n\nimport api.Bean;\n\nclass Main {\n    int run(Bean bean) {\n        bean.setUnavailable(1);\n        return bean.getUnavailable();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+        ("build/api/Bean.java", compiled),
+    ]);
+    let status = std::process::Command::new(
+        java_home
+            .join("bin")
+            .join(format!("javac{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .current_dir(project.path("build"))
+    .args(["-g", "-d", "classes", "api/Bean.java"])
+    .status()
+    .unwrap();
+    assert!(status.success());
+    let bytes = std::fs::read(project.path("build/classes/api/Bean.class")).unwrap();
+    let binary = classfile::parse_class(&bytes).unwrap();
+    assert!(binary
+        .methods
+        .iter()
+        .filter(|method| method.name.contains("Unavailable"))
+        .all(|method| method.access & classfile::access::SYNTHETIC == 0));
+    write_jar(&project.path("lib/api.jar"), &[("api/Bean.class", bytes)]);
+    write_jar(
+        &project.path("lib/api-sources.jar"),
+        &[("api/Bean.java", source.as_bytes().to_vec())],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    let main_url = project.url("app/src/app/Main.java");
+    client.open(&main_url, main);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let materialized = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "api.Bean" }),
+    );
+    let source_url: Url = serde_json::from_value(materialized["uri"].clone()).unwrap();
+    client.open(&source_url, source);
+    let field = position_of(source, "private int unavailable", 0, 12);
+    let setter = position_of(main, "bean.setUnavailable", 0, 5);
+    let getter = position_of(main, "bean.getUnavailable", 0, 5);
+    let references = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": source_url },
+            "position": field,
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    let starts = |result: &Value| -> Vec<Value> {
+        result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|location| location["range"]["start"].clone())
+            .collect()
+    };
+    assert_eq!(
+        starts(&references),
+        vec![setter.clone(), getter.clone()],
+        "{references}"
+    );
+    assert!(references
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|location| location["uri"] == main_url.as_str()));
+    for scope in ["sources", "all"] {
+        let usages = client.request_raw(
+            "java-analyzer/findUsages",
+            json!({
+                "textDocument": { "uri": source_url },
+                "position": field,
+                "scope": scope,
+                "includeDeclaration": false,
+            }),
+        );
+        let classified: Vec<_> = usages["usages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|usage| {
+                (
+                    usage["kind"].as_str().unwrap(),
+                    usage["access"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            classified,
+            vec![("setter", "write"), ("getter", "read")],
+            "{usages}"
+        );
+    }
+    let usages_from_setter = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": main_url },
+            "position": setter,
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    assert_eq!(starts(&usages_from_setter), starts(&references));
+    let with_declaration = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": source_url },
+            "position": field,
+            "context": { "includeDeclaration": true },
+        }),
+    );
+    assert_eq!(with_declaration.as_array().unwrap().len(), 3);
+    assert!(with_declaration
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|location| location["uri"] == source_url.as_str()
+            && location["range"]["start"] == field));
     client.shutdown();
 }
 

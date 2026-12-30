@@ -42,8 +42,7 @@ pub enum Task {
         url: Url,
         version: Option<i32>,
         diagnostics: Vec<lsp_types::Diagnostic>,
-        /// 本次诊断要推给哪些客户端（各客户端的 pullDiagnostics 能力可能不同）
-        clients: Vec<ClientId>,
+        client: ClientId,
     },
     ProjectLoaded(Box<ProjectLoad>),
     /// 后台运行的 Maven 结束了；取消了时没有结果
@@ -76,6 +75,14 @@ pub enum Task {
         client: ClientId,
         id: RequestId,
         outcomes: Vec<lsp_ext::GradleReloadOutcome>,
+    },
+    /// The class path was built again after jars on it had changed
+    ClassPathReloaded {
+        /// `class_path_reload` and `library_build_generation` when it was started
+        reload: u64,
+        generation: u64,
+        class_path: base_db::ClassPaths,
+        archive_stamps: ArchiveStamps,
     },
     /// `replaceLibraries` 的新类路径在后台建好了
     LibrariesBuilt {
@@ -110,10 +117,18 @@ fn archive_stamp(path: &Path) -> Option<FileStamp> {
 fn archive_stamps(graph: &ProjectGraph) -> ArchiveStamps {
     let repackaged = graph.modules.iter().flat_map(|m| &m.repackaged_jars);
     let libraries = graph.libraries.iter().map(|lib| &lib.jar);
-    let jars: FxHashSet<&PathBuf> = libraries.chain(repackaged.map(|(jar, _)| jar)).collect();
+    let artifacts = graph
+        .modules
+        .iter()
+        .flat_map(|m| graph.artifacts_used_by(m));
+    let jars: FxHashSet<&Path> = libraries
+        .chain(repackaged.map(|(jar, _)| jar))
+        .map(PathBuf::as_path)
+        .chain(artifacts)
+        .collect();
     jars.into_iter()
         .filter(|jar| !jar.is_dir())
-        .map(|jar| (jar.clone(), archive_stamp(jar)))
+        .map(|jar| (jar.to_owned(), archive_stamp(jar)))
         .collect()
 }
 
@@ -307,6 +322,7 @@ pub struct Snapshot {
     /// 请求的是排除的目录里的文件：`analysis` 里只有它自己和 JDK、依赖库
     pub excluded: bool,
     awaiting_maven: Arc<AwaitingMaven>,
+    pending_roots: Option<Arc<vfs::SourceRootIndex<bool>>>,
     isolated: Arc<Mutex<Option<IsolatedFile>>>,
 }
 
@@ -426,14 +442,29 @@ impl Snapshot {
         vfs.file_path(file_id).to_path_buf()
     }
 
-    /// 文件的诊断。所在模块的类路径还在等 Maven 时不报解析不到的名字。
+    /// 新打开的目录还没导入时只查语法。等 Maven 补全类路径时，先不报解析不到的名字。
     pub fn diagnostics(
         &self,
         file_id: FileId,
         config: &ide::DiagnosticsConfig,
     ) -> anyhow::Result<Vec<ide::Diagnostic>> {
+        let path = self.vfs_path(file_id);
+        if self.excluded
+            || self
+                .pending_roots
+                .as_ref()
+                .is_some_and(|roots| roots.get(&path) == Some(&true))
+        {
+            let syntax_only = ide::DiagnosticsConfig {
+                semantic: false,
+                unused_imports: false,
+                unused_symbols: false,
+                inspections: false,
+            };
+            return Ok(self.analysis.diagnostics(file_id, &syntax_only)?);
+        }
         let mut diagnostics = self.analysis.diagnostics(file_id, config)?;
-        if self.awaiting_maven.contains(&self.vfs_path(file_id)) {
+        if self.awaiting_maven.contains(&path) {
             diagnostics.retain(|d| !d.code.as_str().starts_with("unresolved-"));
         }
         Ok(diagnostics)
@@ -605,6 +636,8 @@ pub struct GlobalState {
     roots: Vec<PathBuf>,
     /// 每个客户端声明的根目录：某个根不再被任何客户端引用时卸载它对应的工程
     client_roots: FxHashMap<ClientId, Vec<PathBuf>>,
+    /// 每个窗口里，哪些目录还在等第一次导入。
+    pending_roots: FxHashMap<ClientId, Arc<vfs::SourceRootIndex<bool>>>,
     /// 各个窗口的范围，见 [`Self::update_scopes`]
     windows: FxHashMap<ClientId, (Arc<WindowProject>, WindowFiles)>,
     /// 每个打开的文件由哪些客户端打开：最后一个关闭或断开时才放掉编辑器里的文本
@@ -624,6 +657,8 @@ pub struct GlobalState {
     managed_fingerprint: Option<u64>,
     /// `replaceLibraries` 类路径构建的代号：新请求或重新导入后，旧的后台构建结果作废
     library_build_generation: u64,
+    /// Counts the background builds of [`Self::reload_class_path`]: only the last one counts
+    class_path_reload: u64,
     class_path: Arc<base_db::ClassPaths>,
     source_archive_keys: Vec<Option<u64>>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
@@ -723,6 +758,7 @@ impl GlobalState {
             signatures: Arc::default(),
             roots: Vec::new(),
             client_roots: FxHashMap::default(),
+            pending_roots: FxHashMap::default(),
             windows: FxHashMap::default(),
             open_by: FxHashMap::default(),
             unload_roots: Vec::new(),
@@ -733,6 +769,7 @@ impl GlobalState {
             library_snapshot: library_snapshot::Snapshot::default(),
             managed_fingerprint: None,
             library_build_generation: 0,
+            class_path_reload: 0,
             class_path: Arc::new(base_db::ClassPaths::default()),
             source_archive_keys: Vec::new(),
             source_encodings: vfs::SourceEncodings::default(),
@@ -789,6 +826,7 @@ impl GlobalState {
         state.client_configs.insert(ClientId(0), config);
         state.client_roots.insert(ClientId(0), roots.clone());
         state.roots = roots;
+        state.update_scopes();
         state
     }
 
@@ -816,6 +854,7 @@ impl GlobalState {
             signatures: self.signatures.clone(),
             excluded: false,
             awaiting_maven: self.awaiting_maven.clone(),
+            pending_roots: None,
             isolated: self.isolated.clone(),
         }
     }
@@ -856,6 +895,9 @@ impl GlobalState {
         if let Some(config) = self.client_configs.get(&client) {
             snapshot.config = config.clone();
         }
+        if self.loading {
+            snapshot.pending_roots = self.pending_roots.get(&client).cloned();
+        }
         snapshot.lang = self
             .client_langs
             .get(&client)
@@ -877,6 +919,28 @@ impl GlobalState {
     /// 按各个窗口现在的根更新它们的范围。根变了当场就更新，不等重新导入：
     /// 别的窗口已经导入的根马上看得到，移除的根马上看不到。
     fn update_scopes(&mut self) {
+        self.pending_roots.clear();
+        for (&client, roots) in &self.client_roots {
+            let pending = |root: &PathBuf| {
+                let mut imports = self.root_modules.projects_of(std::slice::from_ref(root));
+                imports.next().is_none()
+            };
+            if !roots.iter().any(pending) {
+                continue;
+            }
+            // 已导入的源码根优先，其余文件按最近的工作区目录判断。
+            let imported = self
+                .root_modules
+                .projects_of(roots)
+                .flat_map(|project| &project.modules)
+                .flat_map(|module| &self.project.module(*module).source_roots)
+                .map(|root| (root.path.clone(), true, false));
+            let folders = roots
+                .iter()
+                .map(|root| (root.clone(), false, pending(root)));
+            let index = vfs::SourceRootIndex::new(imported.chain(folders));
+            self.pending_roots.insert(client, Arc::new(index));
+        }
         if !self.daemon {
             return;
         }
@@ -962,6 +1026,10 @@ impl GlobalState {
             .iter()
             .flat_map(|module| &self.project.module(*module).repackaged_jars)
             .map(|(jar, _)| jar.as_path())
+            .chain(own.modules.iter().flat_map(|module| {
+                let module = self.project.module(*module);
+                self.project.artifacts_used_by(module)
+            }))
             .collect();
         if !repackaged.is_empty() {
             let first = self.project.libraries.len() as u32;
@@ -1622,7 +1690,7 @@ impl GlobalState {
         }
     }
 
-    /// 通知所有客户端：共享工作区时诊断等结果要广播，不能只发给主窗口。
+    /// 通知所有客户端，不能只发给主窗口。
     fn notify_all<N: lsp_types::notification::Notification>(&self, params: N::Params) {
         let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
         let message = Message::Notification(Notification {
@@ -2377,7 +2445,8 @@ impl GlobalState {
                 let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
                     return;
                 };
-                self.open_by
+                let opened_here = self
+                    .open_by
                     .entry(path.clone())
                     .or_default()
                     .insert(self.current_client.unwrap_or(ClientId(0)));
@@ -2385,12 +2454,10 @@ impl GlobalState {
                 let file_id = self
                     .vfs_mut()
                     .set_overlay(&path, Some(p.text_document.text));
-                let first_open = self
-                    .open_files
-                    .insert(file_id, p.text_document.version)
-                    .is_none();
-                // 内容和磁盘上一致时 VFS 不记变更；打开本身要告诉分析层（ide::Change::opened）
-                if first_open && path.extension().is_some_and(|ext| ext == "java") {
+                self.open_files.insert(file_id, p.text_document.version);
+                // 内容和磁盘上一致时 VFS 不记变更；打开本身要告诉分析层（ide::Change::opened）。
+                // 同一个文件在另一个窗口打开时，文本没变也要给它推送诊断。
+                if opened_here && path.extension().is_some_and(|ext| ext == "java") {
                     self.pending_opens.push(file_id);
                 }
                 self.signatures
@@ -2659,7 +2726,14 @@ impl GlobalState {
     }
 
     fn watch_class_path(&mut self, stamps: ArchiveStamps) {
-        let stamps = watched_archives(stamps, &self.class_path);
+        // An artifact with nothing but the classes of its module may get more in the next build
+        let modules = self.project.modules.iter();
+        let artifacts: FxHashSet<&Path> = modules.filter_map(|m| m.artifact.as_deref()).collect();
+        let (artifacts, others): (ArchiveStamps, ArchiveStamps) = stamps
+            .into_iter()
+            .partition(|(jar, _)| artifacts.contains(jar.as_path()));
+        let mut stamps = watched_archives(others, &self.class_path);
+        stamps.extend(artifacts);
         self.archive_watcher = watch_archives(stamps, self.task_tx.clone());
     }
 
@@ -2672,7 +2746,8 @@ impl GlobalState {
         if path.extension().is_some_and(|ext| ext == "jar") {
             let modules = &self.project.modules;
             let mut repackaged = modules.iter().flat_map(|m| &m.repackaged_jars);
-            if repackaged.any(|(jar, _)| jar == path) {
+            let mut artifacts = modules.iter().filter_map(|m| m.artifact.as_deref());
+            if repackaged.any(|(jar, _)| jar == path) || artifacts.any(|jar| jar == path) {
                 return true;
             }
         }
@@ -2693,11 +2768,34 @@ impl GlobalState {
             self.class_path_refresh_at = Some(Instant::now() + Duration::from_secs(2));
             return;
         }
-        let archive_stamps = archive_stamps(&self.project);
-        let class_path = Arc::new(project_model::build_class_paths(
-            &self.project,
-            self.class_path.plan(),
-        ));
+        self.class_path_reload += 1;
+        let (reload, generation) = (self.class_path_reload, self.library_build_generation);
+        let (project, previous) = (self.project.clone(), self.class_path.clone());
+        let tx = self.task_tx.clone();
+        self.pool.spawn(Tier::Background, move || {
+            let archive_stamps = archive_stamps(&project);
+            let plan = previous.plan();
+            let class_path = project_model::rebuild_class_paths(Some(&previous), &project, plan);
+            let _ = tx.send(Task::ClassPathReloaded {
+                reload,
+                generation,
+                class_path,
+                archive_stamps,
+            });
+        });
+    }
+
+    fn on_class_path_reloaded(
+        &mut self,
+        class_path: base_db::ClassPaths,
+        archive_stamps: ArchiveStamps,
+    ) {
+        // Every build writes the jars of the modules, most of them with nothing that is used here
+        if class_path.same_files(&self.class_path) {
+            self.watch_class_path(archive_stamps);
+            return;
+        }
+        let class_path = Arc::new(class_path);
         self.set_class_path(class_path.clone());
         self.watch_class_path(archive_stamps);
         // 物化过的库源码桩来自旧的类，重新打开时再生成
@@ -3029,32 +3127,29 @@ impl GlobalState {
         }
     }
 
-    /// push 模型：为所有打开的文件重新计算诊断，只推给不支持拉取的客户端。
+    /// push 模型：只推给打开着该文件且不支持拉取的客户端。
     fn push_diagnostics(&mut self) {
-        let targets: Vec<ClientId> = self
-            .clients
-            .lock()
-            .unwrap()
-            .keys()
-            .copied()
-            .filter(|client| {
-                self.client_config(*client)
-                    .is_some_and(|cfg| !cfg.pull_diagnostics)
-            })
-            .collect();
-        if targets.is_empty() {
+        if !self.any_client_config(|cfg| !cfg.pull_diagnostics) {
             return;
         }
-        let open: Vec<(FileId, i32)> = self.open_files.iter().map(|(id, v)| (*id, *v)).collect();
-        for target in targets {
-            // 不同客户端的语言/配置可能不同，各算各的诊断；只推给这一个客户端。
-            for (file_id, version) in &open {
-                let mut snap = self.snapshot_for(target);
+        for (&file_id, &version) in &self.open_files {
+            let owners = {
+                let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                self.open_by.get(vfs.file_path(file_id))
+            };
+            let Some(owners) = owners else { continue };
+            for &client in owners {
+                if self
+                    .client_config(client)
+                    .is_none_or(|cfg| cfg.pull_diagnostics)
+                {
+                    continue;
+                }
+                let mut snap = self.snapshot_for(client);
                 let isolate = (!self.excluded_folders.is_empty())
-                    .then(|| self.isolation_of(snap.vfs_path(*file_id)))
+                    .then(|| self.isolation_of(snap.vfs_path(file_id)))
                     .flatten();
                 let tx = self.task_tx.clone();
-                let (file_id, version) = (*file_id, *version);
                 self.pool.spawn(Tier::Normal, move || {
                     base_db::set_lang(snap.lang);
                     if let Some(isolate) = isolate {
@@ -3068,7 +3163,7 @@ impl GlobalState {
                             url,
                             version: Some(version),
                             diagnostics,
-                            clients: vec![target],
+                            client,
                         });
                     }
                 });
@@ -3852,42 +3947,38 @@ impl GlobalState {
                 url,
                 version,
                 diagnostics,
-                clients,
+                client,
             } => {
-                // 过期的结果（文件在计算期间又被改了）直接丢弃
-                let current = proto::url_to_path(&url)
+                // 计算期间这个窗口可能已经关掉文件，另一个窗口还开着同一版本。
+                let Ok(path) = proto::url_to_path(&url) else {
+                    return;
+                };
+                let current = self
+                    .vfs
+                    .read()
                     .ok()
-                    .and_then(|path| self.vfs.read().ok()?.file_id(&path))
+                    .and_then(|vfs| vfs.file_id(&path))
                     .and_then(|id| self.open_files.get(&id).copied());
-                if version.is_some() && current != version {
+                if current != version
+                    || !self
+                        .open_by
+                        .get(&path)
+                        .is_some_and(|owners| owners.contains(&client))
+                    || self.shutting_down.contains(&client)
+                    || self
+                        .client_config(client)
+                        .is_none_or(|cfg| cfg.pull_diagnostics)
+                {
                     return;
                 }
-                let params = serde_json::to_value(lsp_types::PublishDiagnosticsParams {
-                    uri: url,
-                    diagnostics,
-                    version,
-                })
-                .unwrap_or(serde_json::Value::Null);
-                let message = Message::Notification(Notification {
-                    method: lsp_types::notification::PublishDiagnostics::METHOD.to_owned(),
-                    params,
-                });
-                let senders: Vec<Sender<Message>> = {
-                    let map = self.clients.lock().unwrap();
-                    clients
-                        .iter()
-                        .filter(|client| {
-                            !self.shutting_down.contains(client)
-                                && self
-                                    .client_config(**client)
-                                    .is_some_and(|cfg| !cfg.pull_diagnostics)
-                        })
-                        .filter_map(|client| map.get(client).cloned())
-                        .collect()
-                };
-                for sender in senders {
-                    let _ = sender.send(message.clone());
-                }
+                self.notify_to::<lsp_types::notification::PublishDiagnostics>(
+                    client,
+                    lsp_types::PublishDiagnosticsParams {
+                        uri: url,
+                        diagnostics,
+                        version,
+                    },
+                );
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
             Task::MavenFinished {
@@ -3930,6 +4021,22 @@ impl GlobalState {
                 );
             }
             Task::FilesChanged(paths) => self.on_paths_changed(paths),
+            Task::ClassPathReloaded {
+                reload,
+                generation,
+                class_path,
+                archive_stamps,
+            } => {
+                if reload != self.class_path_reload {
+                    return;
+                }
+                if self.loading || generation != self.library_build_generation {
+                    // Built for a project or libraries that were replaced meanwhile
+                    self.class_path_refresh_at = Some(Instant::now());
+                    return;
+                }
+                self.on_class_path_reloaded(class_path, archive_stamps);
+            }
             Task::LibrariesBuilt {
                 client,
                 id,
@@ -3971,6 +4078,8 @@ impl GlobalState {
                 };
                 self.library_snapshot = snapshot;
                 if path_changed > 0 || contents_changed {
+                    // A `ClassPathReloaded` on its way was built without the new libraries
+                    self.library_build_generation += 1;
                     self.managed_fingerprint = Some(fingerprint);
                     self.set_project(graph);
                     self.set_class_path(class_path);
@@ -4363,6 +4472,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // 先让第一个目录导入完，再打开第二个。暂不处理第二次导入的结果，确保能检查导入期间的诊断。
+    fn check_import(
+        other: ClientId,
+        files: &[(&str, &str)],
+        (first, added, file): (&str, &str, &str),
+        during: &[&str],
+        after: &[&str],
+    ) {
+        if std::env::var_os("JAVA_HOME").is_none() {
+            return;
+        }
+        let project = crate::tests::TempProject::new(files);
+        let config = Config::new(&Default::default(), &serde_json::Value::Null, None);
+        let mut state =
+            GlobalState::new_daemon(config, Default::default(), Duration::from_secs(60));
+        let add = |state: &mut GlobalState, client, root| {
+            state.current_client = Some(client);
+            let uri = proto::path_to_url(&project.path(root)).unwrap();
+            state.on_notification(Notification::new(
+                lsp_types::notification::DidChangeWorkspaceFolders::METHOD.to_owned(),
+                serde_json::json!({"event": {"added": [{"uri": uri, "name": root}], "removed": []}}),
+            ));
+            assert!(state.loading);
+        };
+        let finish = |state: &mut GlobalState| {
+            while state.loading {
+                let task = state.task_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+                state.on_task(task);
+            }
+        };
+        let codes = |state: &GlobalState, client, path: &str| -> Vec<_> {
+            let snap = state.snapshot_for(client);
+            let url = proto::path_to_url(&project.path(path)).unwrap();
+            let file = snap.file_id(&url).unwrap();
+            snap.diagnostics(file, &Default::default())
+                .unwrap()
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect()
+        };
+        add(&mut state, ClientId(1), "one");
+        finish(&mut state);
+        let original = codes(&state, ClientId(1), first);
+        add(&mut state, other, added);
+        let path = project.path(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        state.vfs_mut().set_overlay(&path, Some(text));
+        state.process_changes();
+        assert_eq!(codes(&state, ClientId(1), first), original);
+        assert_eq!(codes(&state, other, file), during);
+        finish(&mut state);
+        assert_eq!(codes(&state, other, file), after);
+        assert_eq!(codes(&state, ClientId(1), first), original);
+    }
+
+    const IMPORT_CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
+
+    const IMPORT_PATHS: (&str, &str, &str) = ("one/src/app/A.java", "two", "two/src/app/Use.java");
+
+    #[test]
+    fn unresolved_names_wait_for_the_windows_first_import() {
+        check_import(
+            ClientId(2),
+            &[
+                ("one/java-analyzer.toml", IMPORT_CONFIG),
+                ("one/src/app/A.java", "package app; class A { Unknown x; }"),
+                ("two/java-analyzer.toml", IMPORT_CONFIG),
+                (
+                    "two/src/app/Use.java",
+                    "package app; class Use { Local value; Missing other; }",
+                ),
+                ("two/src/app/Local.java", "package app; class Local {}"),
+            ],
+            IMPORT_PATHS,
+            &[],
+            &["unresolved-type"],
+        );
+    }
+
+    #[test]
+    fn another_checkout_cannot_supply_types_during_import() {
+        check_import(
+            ClientId(2),
+            &[
+                ("one/java-analyzer.toml", IMPORT_CONFIG),
+                (
+                    "one/src/app/Api.java",
+                    "package app; public interface Api { int old(); }",
+                ),
+                (
+                    "one/src/app/A.java",
+                    "package app; class A implements Api { public int old() { return 1; } }",
+                ),
+                ("two/java-analyzer.toml", IMPORT_CONFIG),
+                (
+                    "two/src/app/Api.java",
+                    "package app; public interface Api { String fresh(); }",
+                ),
+                (
+                    "two/src/app/Use.java",
+                    r#"package app; class Use implements Api { @Override public String fresh() { return ""; } }"#,
+                ),
+            ],
+            IMPORT_PATHS,
+            &[],
+            &[],
+        );
+    }
+
+    #[test]
+    fn adding_a_folder_only_delays_its_own_semantic_diagnostics() {
+        check_import(
+            ClientId(1),
+            &[
+                ("one/java-analyzer.toml", IMPORT_CONFIG),
+                ("one/src/app/A.java", "package app; class A { Unknown x; }"),
+                ("two/java-analyzer.toml", IMPORT_CONFIG),
+                (
+                    "two/src/app/Use.java",
+                    "package app; class Use { Local value; int n = ; }",
+                ),
+                ("two/src/app/Local.java", "package app; class Local {}"),
+            ],
+            IMPORT_PATHS,
+            &["syntax-error"],
+            &["syntax-error"],
+        );
+    }
+
+    #[test]
+    fn adding_an_imported_maven_module_keeps_its_diagnostics() {
+        let file = "one/app/src/main/java/app/Use.java";
+        check_import(
+            ClientId(1),
+            &[
+                (
+                    "one/pom.xml",
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>
+                     <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>
+                     <modules><module>app</module></modules></project>",
+                ),
+                (
+                    "one/app/pom.xml",
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>
+                     <artifactId>app</artifactId><version>1</version></project>",
+                ),
+                (file, "package app; class Use { Missing x; }"),
+            ],
+            (file, "one/app", file),
+            &["unresolved-type"],
+            &["unresolved-type"],
+        );
+    }
+
     #[test]
     fn gradle_reload_responses_keep_their_detached_client_and_request_id() {
         let config = Config::new(
@@ -4515,7 +4778,18 @@ mod tests {
         assert_eq!(found(&state), 1);
         std::fs::remove_file(roots[1].join("lib.jar")).unwrap();
         std::os::unix::fs::symlink(roots[0].join("lib.jar"), roots[1].join("lib.jar")).unwrap();
+        // Other libraries arrive while the class path is built: that build is not used, but made again
+        let before = state.class_path.clone();
         state.reload_class_path();
+        state.library_build_generation += 1;
+        let task = state.task_rx.recv().unwrap();
+        state.on_task(task);
+        assert!(Arc::ptr_eq(&before, &state.class_path));
+        assert!(state.class_path_refresh_at.is_some());
+        state.reload_class_path();
+        let task = state.task_rx.recv().unwrap();
+        state.on_task(task);
+        assert!(!Arc::ptr_eq(&before, &state.class_path));
         assert_eq!(found(&state), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

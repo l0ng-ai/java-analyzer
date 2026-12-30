@@ -62,6 +62,8 @@ pub mod event_kind {
     pub const THREAD_DEATH: u8 = 7;
     pub const CLASS_PREPARE: u8 = 8;
     pub const CLASS_UNLOAD: u8 = 9;
+    pub const FIELD_ACCESS: u8 = 20;
+    pub const FIELD_MODIFICATION: u8 = 21;
     pub const VM_START: u8 = 90;
     pub const VM_DEATH: u8 = 99;
 }

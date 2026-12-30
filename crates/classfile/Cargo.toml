@@ -4,14 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["disk-cache"]
+disk-cache = ["dep:dirs", "dep:rkyv"]
+
 [dependencies]
-dirs.workspace = true
+dirs = { workspace = true, optional = true }
 hashlink.workspace = true
 memchr.workspace = true
 memmap2.workspace = true
 miniz_oxide.workspace = true
 rayon.workspace = true
-rkyv.workspace = true
+rkyv = { workspace = true, optional = true }
 rustc-hash.workspace = true
 smol_str.workspace = true
 tracing.workspace = true

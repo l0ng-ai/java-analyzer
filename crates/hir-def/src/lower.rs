@@ -432,7 +432,35 @@ impl Ctx<'_> {
         }
 
         // 字段上的注解、带 `@Builder` 的方法（Lombok 需要）
-        let mut lombok = crate::lombok::LombokInput::default();
+        let extra_private_no_args = self.lombok_config.extra_private_no_args
+            && kind == ClassKind::Class
+            && decl.extends_clause().is_none_or(|clause| {
+                let mut types = clause.types();
+                let Some(ty) = types.next() else {
+                    return false;
+                };
+                if types.next().is_some() {
+                    return false;
+                }
+                // Lombok checks the written superclass, not its resolved type.
+                // Ignore trivia but keep annotations and type arguments, which
+                // make the spelling different from plain java.lang.Object.
+                let mut spelling = String::new();
+                for token in ty
+                    .syntax()
+                    .descendants_with_tokens()
+                    .filter_map(|it| it.into_token())
+                {
+                    if !token.kind().is_trivia() {
+                        spelling.push_str(token.text());
+                    }
+                }
+                matches!(spelling.as_str(), "Object" | "java.lang.Object")
+            });
+        let mut lombok = crate::lombok::LombokInput {
+            extra_private_no_args,
+            ..Default::default()
+        };
         if let Some(body) = decl.body() {
             for constant in body.enum_constants() {
                 let Some(cname) = constant.name().map(|n| n.text()) else {
