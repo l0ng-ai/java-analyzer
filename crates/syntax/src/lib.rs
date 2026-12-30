@@ -999,6 +999,17 @@ class A {
     }
 
     #[test]
+    fn parser_buffers_preserve_forward_parents_and_errors() {
+        let body = "a.b().c(x + y * z);".repeat(128);
+        let old = format!("class A {{ void f() {{ {body} int n = 0; }} }}");
+        check_ok(&old);
+        check_reparse(&old, &old.replace("n = 0", "n = 1"), true);
+        check_reparse(&old, &old.replace("n = 0", "n = "), true);
+        let large = format!("class A {{ void f() {{ {} }} }}", body.repeat(12));
+        check_ok(&large);
+    }
+
+    #[test]
     fn reparse_inside_method_body() {
         let old = "class A {\n  void f() { int x = 1; }\n  void g() { foo(; }\n}\n";
         // 方法体内的插入、删除、替换

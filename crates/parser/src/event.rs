@@ -33,7 +33,8 @@ impl Event {
 }
 
 pub(crate) fn process(mut events: Vec<Event>) -> Output {
-    let mut res = Output::default();
+    // 每个事件至多生成一条指令。提前处理的父节点会留下占位符。
+    let mut res = Output::with_capacity(events.len());
     let mut forward_parents = Vec::new();
 
     for i in 0..events.len() {
