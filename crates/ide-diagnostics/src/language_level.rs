@@ -259,6 +259,7 @@ impl Checker<'_> {
         let name = match base_db::lang() {
             base_db::Lang::Zh => feature.zh,
             base_db::Lang::En => feature.en,
+            base_db::Lang::ZhHant => &base_db::to_zh_hant(feature.zh),
         };
         let level = current.level;
         let message = match feature.since {

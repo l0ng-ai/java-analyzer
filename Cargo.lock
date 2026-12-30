@@ -57,6 +57,8 @@ dependencies = [
  "smol_str",
  "syntax",
  "vfs",
+ "zh-hant",
+ "zh-hant-macros",
 ]
 
 [[package]]
@@ -2151,6 +2153,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zh-hant"
+version = "0.3.40"
+dependencies = [
+ "encoding_rs",
+ "proc-macro2",
+]
+
+[[package]]
+name = "zh-hant-macros"
+version = "0.3.40"
+dependencies = [
+ "zh-hant",
 ]
 
 [[package]]

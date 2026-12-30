@@ -3775,6 +3775,7 @@ impl InferCtx<'_> {
                         args: base_db::LocalizedText::new(
                             shown("方法引用"),
                             shown("method reference"),
+                            shown(base_db::zh_hant!("方法引用")),
                         ),
                     };
                     if !construction {

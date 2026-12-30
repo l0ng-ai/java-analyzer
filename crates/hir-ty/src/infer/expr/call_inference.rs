@@ -391,8 +391,11 @@ impl InferCtx<'_> {
                     };
                     args.iter().map(show).collect::<Vec<_>>().join(", ")
                 };
-                let args =
-                    base_db::LocalizedText::new(shown("方法引用"), shown("method reference"));
+                let args = base_db::LocalizedText::new(
+                    shown("方法引用"),
+                    shown("method reference"),
+                    shown(base_db::zh_hant!("方法引用")),
+                );
                 self.refuted_calls.insert(range);
                 if !self.follows_refuted_call(arg_list) {
                     self.diagnostic(

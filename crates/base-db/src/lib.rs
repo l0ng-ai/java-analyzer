@@ -383,7 +383,11 @@ pub fn line_index(db: &dyn Db, file: SourceFile) -> Arc<LineIndex> {
 pub enum Lang {
     Zh,
     En,
+    ZhHant,
 }
+
+pub use zh_hant::convert as to_zh_hant;
+pub use zh_hant_macros::{zh_format, zh_hant};
 
 /// 进程的界面语言：线程没有自己设过时用它。
 static DEFAULT_LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -398,7 +402,8 @@ pub fn lang() -> Lang {
     LANG.with(|lang| lang.get()).unwrap_or_else(|| {
         match DEFAULT_LANG.load(std::sync::atomic::Ordering::Relaxed) {
             0 => Lang::Zh,
-            _ => Lang::En,
+            1 => Lang::En,
+            _ => Lang::ZhHant,
         }
     })
 }
@@ -414,40 +419,106 @@ pub fn set_default_lang(lang: Lang) {
     DEFAULT_LANG.store(lang as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 客户端在 `initialize` 里声明的 `locale` 对应的界面语言：`zh` 开头的用中文，其余（包括没有声明的）
-/// 用英文。
+/// 客户端在 `initialize` 里声明的 `locale`（或 `LANG` 这类环境变量）对应的界面语言：`zh` 开头的用中文，
+/// 其余（包括没有声明的）用英文。中文里写明 `Hant`，或没写字体而地区是台湾、香港、澳门的用繁体。
 pub fn lang_of_locale(locale: Option<&str>) -> Lang {
-    match locale {
-        Some(locale) if locale.to_ascii_lowercase().starts_with("zh") => Lang::Zh,
-        _ => Lang::En,
+    let locale = locale.unwrap_or_default().to_ascii_lowercase();
+    if !locale.starts_with("zh") {
+        return Lang::En;
+    }
+    // 单个字符的一段（zh-CN-x-tw 的 x）后面是扩展，不是字体或地区
+    let has = |tag: &str| {
+        locale
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .take_while(|part| part.len() > 1)
+            .any(|part| part == tag)
+    };
+    let hant = has("hant") || ["tw", "hk", "mo"].into_iter().any(has) && !has("hans");
+    if hant {
+        Lang::ZhHant
+    } else {
+        Lang::Zh
     }
 }
 
 /// 按界面语言格式化一条文案：`tr!("无法解析符号 `{}`", "Cannot resolve symbol `{}`", name)`。
-/// 两种语言的占位符必须一一对应。
+/// 两种语言的占位符必须一一对应。繁体由简体文案转换（词汇表在 `zh-hant`），填进去的内容不变。
 #[macro_export]
 macro_rules! tr {
     ($zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {
         match $crate::lang() {
-            $crate::Lang::Zh => format!($zh $(, $arg)*),
             $crate::Lang::En => format!($en $(, $arg)*),
+            _ => $crate::zh_format!(($crate::chinese) $zh $(, $arg)*),
         }
     };
 }
 
-/// 同一条文案的中文和英文两份，供不能依赖当前线程语言的缓存结果使用。
-/// 构造时两种语言都准备好，展示时再按界面语言取用。
+/// 中文文案里填进去的内容的边界：`zh_format!` 在每个占位符前后各放一个，它什么都不输出，只记下现在写的是
+/// 文案本身还是填进去的内容。简体和繁体因此共用一份格式化代码，只有文案本身会转换成繁体。
+#[derive(Default)]
+pub struct Filled(std::cell::Cell<bool>);
+
+impl std::fmt::Display for Filled {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.set(!self.0.get());
+        Ok(())
+    }
+}
+
+/// 格式化一次，写出简体和繁体两份。
+struct ChineseWriter<'a> {
+    filled: &'a Filled,
+    zh: String,
+    zh_hant: String,
+}
+
+impl std::fmt::Write for ChineseWriter<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.zh.push_str(text);
+        if self.filled.0.get() {
+            self.zh_hant.push_str(text);
+        } else {
+            self.zh_hant.push_str(&to_zh_hant(text));
+        }
+        Ok(())
+    }
+}
+
+/// [`tr!`] 的中文：当前线程是繁体时转换文案，否则原样。
+pub fn chinese(filled: &Filled, text: std::fmt::Arguments<'_>) -> String {
+    if lang() == Lang::ZhHant {
+        chinese_both(filled, text).1
+    } else {
+        std::fmt::format(text)
+    }
+}
+
+/// [`tr_both!`] 的简体和繁体。
+pub fn chinese_both(filled: &Filled, text: std::fmt::Arguments<'_>) -> (String, String) {
+    let mut out = ChineseWriter {
+        filled,
+        zh: String::new(),
+        zh_hant: String::new(),
+    };
+    std::fmt::Write::write_fmt(&mut out, text).expect("a formatting trait returned an error");
+    (out.zh, out.zh_hant)
+}
+
+/// 同一条文案的简体、英文和繁体三份，供不能依赖当前线程语言的缓存结果使用。
+/// 构造时各种语言都准备好，展示时再按界面语言取用。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LocalizedText {
     zh: String,
     en: String,
+    zh_hant: String,
 }
 
 impl LocalizedText {
-    pub fn new(zh: impl Into<String>, en: impl Into<String>) -> Self {
+    pub fn new(zh: impl Into<String>, en: impl Into<String>, zh_hant: impl Into<String>) -> Self {
         Self {
             zh: zh.into(),
             en: en.into(),
+            zh_hant: zh_hant.into(),
         }
     }
 
@@ -456,17 +527,19 @@ impl LocalizedText {
         match lang() {
             Lang::Zh => &self.zh,
             Lang::En => &self.en,
+            Lang::ZhHant => &self.zh_hant,
         }
     }
 }
 
-/// 同时生成中英文两份文案，返回 [`LocalizedText`]。用于会随查询结果缓存、之后在别的
+/// 同时生成各种语言的文案，返回 [`LocalizedText`]。用于会随查询结果缓存、之后在别的
 /// 界面语言下复用的文本，不能在这里读取当前线程语言。
 #[macro_export]
 macro_rules! tr_both {
-    ($zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {
-        $crate::LocalizedText::new(format!($zh $(, $arg)*), format!($en $(, $arg)*))
-    };
+    ($zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {{
+        let (zh, zh_hant) = $crate::zh_format!(($crate::chinese_both) $zh $(, $arg)*);
+        $crate::LocalizedText::new(zh, format!($en $(, $arg)*), zh_hant)
+    }};
 }
 
 /// 不带参数的文案，结果是 `&'static str`。
@@ -476,6 +549,7 @@ macro_rules! trs {
         match $crate::lang() {
             $crate::Lang::Zh => $zh,
             $crate::Lang::En => $en,
+            $crate::Lang::ZhHant => $crate::zh_hant!($zh),
         }
     };
 }
@@ -483,8 +557,10 @@ macro_rules! trs {
 /// 语法错误的文案。解析器（不依赖界面语言）产出中文，界面语言是英文时在这里翻译。
 /// 语言服务器的语法诊断和调试器的表达式求值共用。
 pub fn syntax_error_message(message: &str, lang: Lang) -> String {
-    if lang == Lang::Zh {
-        return message.to_owned();
+    match lang {
+        Lang::Zh => return message.to_owned(),
+        Lang::ZhHant => return to_zh_hant(message),
+        Lang::En => {}
     }
     let fixed = match message {
         "注释未闭合" => Some("Unterminated comment"),
@@ -537,7 +613,7 @@ mod tests {
 
     #[test]
     fn syntax_errors_follow_language() {
-        use super::Lang::{En, Zh};
+        use super::Lang::{En, Zh, ZhHant};
         let msg = super::syntax_error_message;
         assert_eq!(msg("此处应为成员名", En), "Expected a member name");
         assert_eq!(msg("此处应为 `;` 或 `}`", En), "Expected `;` or `}`");
@@ -549,6 +625,149 @@ mod tests {
         assert_eq!(msg("此处应为表达式", En), "Expected an expression");
         assert_eq!(msg("文本块未闭合", En), "Unterminated text block");
         assert_eq!(msg("此处应为成员名", Zh), "此处应为成员名");
+        assert_eq!(msg("此处应为 `;` 或 `}`", ZhHant), "此處應為 `;` 或 `}`");
+        assert_eq!(msg("文本块未闭合", ZhHant), "文字區塊未閉合");
+    }
+
+    #[test]
+    fn locale_selects_language() {
+        use super::Lang::{En, Zh, ZhHant};
+        for (locale, lang) in [
+            ("zh-TW", ZhHant),
+            ("zh-tw", ZhHant),
+            ("zh-HK", ZhHant),
+            ("zh-MO", ZhHant),
+            ("zh-Hant", ZhHant),
+            ("zh-Hant-TW", ZhHant),
+            ("zh-Hant-CN", ZhHant),
+            ("zh_TW.UTF-8", ZhHant),
+            ("zh_HK.UTF-8", ZhHant),
+            ("zh_TW@radical", ZhHant),
+            ("zh-TW-x-hans", ZhHant),
+            ("zh-CN-x-tw", Zh),
+            ("zh-Hans-TW-x-hant", Zh),
+            ("zh", Zh),
+            ("zh-CN", Zh),
+            ("zh-SG", Zh),
+            ("zh-Hans", Zh),
+            ("zh-Hans-TW", Zh),
+            ("zh-Hans-HK", Zh),
+            ("zh_CN.UTF-8", Zh),
+            ("en", En),
+            ("ja-JP", En),
+            ("C", En),
+            ("", En),
+        ] {
+            assert_eq!(super::lang_of_locale(Some(locale)), lang, "{locale}");
+        }
+        assert_eq!(super::lang_of_locale(None), En);
+    }
+
+    /// Only the template is converted: names, paths and the output of other tools keep their characters.
+    #[test]
+    fn traditional_chinese_keeps_what_is_filled_in() {
+        let before = super::lang();
+        super::set_lang(super::Lang::ZhHant);
+        let name = "类型体";
+        let path = "/项目/源码/数据.java";
+        let output = "错误: 找不到符号";
+        assert_eq!(
+            crate::tr!("找不到类型 `{}`", "{}", name),
+            "找不到型別 `类型体`"
+        );
+        assert_eq!(crate::tr!("找不到类型 `{name}`", ""), "找不到型別 `类型体`");
+        assert_eq!(
+            crate::tr!("{path} 编译失败：{output}", ""),
+            "/项目/源码/数据.java 編譯失敗：错误: 找不到符号"
+        );
+        assert_eq!(
+            crate::tr_both!("找不到类型 `{}`", "{}", name).localize(),
+            "找不到型別 `类型体`"
+        );
+        assert_eq!(crate::trs!("找不到类型", ""), "找不到型別");
+        super::set_lang(before);
+    }
+
+    /// Simplified Chinese and English are what `format!` writes, whatever the placeholder and whatever is filled in.
+    #[test]
+    fn messages_are_formatted_as_written() {
+        /// Writes a message of its own while the message around it is being written.
+        struct Inner;
+        impl std::fmt::Display for Inner {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.pad(&crate::tr!("类型 {}", "type {}", "类"))
+            }
+        }
+        let before = super::lang();
+        // Every kind of placeholder and escape, and filled-in text with invisible and private characters and braces.
+        let odd = "\u{0}\u{2}类\u{200b}\u{e000}型\u{e001}{__filled}{}";
+        let width = 4;
+        let filled = |lang| {
+            super::set_lang(lang);
+            [
+                crate::tr!("类型{}类型{{类型}}{:?}", "{}{:?}", odd, "类"),
+                crate::tr!("{0}\u{7c7b}型{0:>1$}{odd}\"\n类型", "{0}{1}", "类", width),
+                crate::tr!(r#"类型 "{odd}"{{{}}}"#, "{}", 1),
+                crate::tr!("类型", ""),
+                crate::tr!(
+                    "类型 {:>5}|{:<5.1}|{:>5?} 类型",
+                    "{:>5}|{:<5.1}|{:>5?}",
+                    "类",
+                    "类型",
+                    "类"
+                ),
+                crate::tr!(
+                    "类型 {} 和 {} 类型",
+                    "{} {}",
+                    "类",
+                    crate::tr!("找不到类型 {}", "no {}", "类")
+                ),
+                crate::tr!("类型 {:>9} 类型 {} 类型", "{:>9} {}", Inner, "类"),
+                crate::tr_both!("类型 {} 类型 {}", "{} {}", Inner, "类")
+                    .localize()
+                    .to_owned(),
+            ]
+        };
+        assert_eq!(
+            filled(super::Lang::En),
+            [
+                format!("{odd}\"类\""),
+                "类4".to_owned(),
+                "1".to_owned(),
+                String::new(),
+                "    类|类    |\"类\"".to_owned(),
+                "类 no 类".to_owned(),
+                "   type 类 类".to_owned(),
+                "type 类 类".to_owned(),
+            ]
+        );
+        assert_eq!(
+            filled(super::Lang::Zh),
+            [
+                format!("类型{}类型{{类型}}{:?}", odd, "类"),
+                format!("{0}\u{7c7b}型{0:>1$}{odd}\"\n类型", "类", width),
+                format!(r#"类型 "{odd}"{{{}}}"#, 1),
+                "类型".to_owned(),
+                format!("类型 {:>5}|{:<5.1}|{:>5?} 类型", "类", "类型", "类"),
+                "类型 类 和 找不到类型 类 类型".to_owned(),
+                "类型      类型 类 类型 类 类型".to_owned(),
+                "类型 类型 类 类型 类".to_owned(),
+            ]
+        );
+        assert_eq!(
+            filled(super::Lang::ZhHant),
+            [
+                format!("型別{odd}型別{{型別}}\"类\""),
+                format!("类型別   类{odd}\"\n型別"),
+                format!("型別 \"{odd}\"{{1}}"),
+                "型別".to_owned(),
+                format!("型別 {:>5}|{:<5.1}|{:>5?} 型別", "类", "类型", "类"),
+                "型別 类 和 找不到型別 类 型別".to_owned(),
+                "型別      型別 类 型別 类 型別".to_owned(),
+                "型別 型別 类 型別 类".to_owned(),
+            ]
+        );
+        super::set_lang(before);
     }
 
     #[test]

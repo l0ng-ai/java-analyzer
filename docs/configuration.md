@@ -468,5 +468,6 @@ can be removed and will be rebuilt as needed.
 ## Interface language
 
 Diagnostics and other user-facing messages are in Chinese for locales starting with `zh`
-and in English otherwise. The language server uses the client's `initialize.locale`.
+and in English otherwise. Locales for Taiwan, Hong Kong and Macau (`zh-TW`, `zh-HK`, `zh-MO`) and
+`zh-Hant` get Traditional Chinese, the others Simplified Chinese. The language server uses the client's `initialize.locale`.
 Command-line tools use `LC_ALL`, `LC_MESSAGES` or `LANG`.

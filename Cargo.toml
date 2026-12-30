@@ -28,6 +28,8 @@ ide-completion = { path = "crates/ide-completion" }
 ide-diagnostics = { path = "crates/ide-diagnostics" }
 ide = { path = "crates/ide" }
 test-fixture = { path = "crates/test-fixture" }
+zh-hant = { path = "crates/zh-hant" }
+zh-hant-macros = { path = "crates/zh-hant-macros" }
 
 # 第三方依赖。版本为手写，尚未经过编译确认，首次构建时可能需要调整。
 anyhow = "1"

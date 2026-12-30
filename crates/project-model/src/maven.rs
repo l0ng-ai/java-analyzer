@@ -6114,7 +6114,7 @@ mod tests {
             ("the language", &|| {
                 let other = match base_db::lang() {
                     base_db::Lang::Zh => base_db::Lang::En,
-                    base_db::Lang::En => base_db::Lang::Zh,
+                    _ => base_db::Lang::Zh,
                 };
                 base_db::set_lang(other)
             }),

@@ -95,10 +95,11 @@ Environment:
                                   disconnects, in milliseconds (default 30000)
 ";
 
-fn usage() -> &'static str {
+fn usage() -> std::borrow::Cow<'static, str> {
     match base_db::lang() {
-        base_db::Lang::Zh => USAGE_ZH,
-        base_db::Lang::En => USAGE_EN,
+        base_db::Lang::Zh => USAGE_ZH.into(),
+        base_db::Lang::En => USAGE_EN.into(),
+        base_db::Lang::ZhHant => base_db::to_zh_hant(USAGE_ZH).into(),
     }
 }
 
@@ -111,7 +112,7 @@ fn lang_from_env(fallback: base_db::Lang) -> base_db::Lang {
         .filter_map(|key| std::env::var(key).ok())
         .find(|value| !value.is_empty());
     match locale {
-        Some(value) if value.starts_with("zh") => base_db::Lang::Zh,
+        Some(value) if value.starts_with("zh") => base_db::lang_of_locale(Some(&value)),
         Some(_) => base_db::Lang::En,
         None => fallback,
     }

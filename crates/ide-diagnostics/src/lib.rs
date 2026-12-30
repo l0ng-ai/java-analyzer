@@ -2878,15 +2878,21 @@ fn body_in_langs<'db>(db: &'db dyn Db, key: hir::BodyKey<'db>) -> [BodyInLang<'d
     [base_db::Lang::Zh, base_db::Lang::En].map(|lang| BodyInLang::new(db, key.id(db), lang))
 }
 
+/// 繁体中文的键单独建：只在用到时才有，不给其他语言的每个体多占一份内存。
+#[salsa::tracked(returns(clone))]
+fn body_in_zh_hant<'db>(db: &'db dyn Db, key: hir::BodyKey<'db>) -> BodyInLang<'db> {
+    BodyInLang::new(db, key.id(db), base_db::Lang::ZhHant)
+}
+
 fn body_in_lang<'db>(
     db: &'db dyn Db,
     key: hir::BodyKey<'db>,
     lang: base_db::Lang,
 ) -> BodyInLang<'db> {
-    let [zh, en] = body_in_langs(db, key);
     match lang {
-        base_db::Lang::Zh => zh,
-        base_db::Lang::En => en,
+        base_db::Lang::Zh => body_in_langs(db, key)[0],
+        base_db::Lang::En => body_in_langs(db, key)[1],
+        base_db::Lang::ZhHant => body_in_zh_hant(db, key),
     }
 }
 

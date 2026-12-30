@@ -57,12 +57,17 @@ pub fn parse(path: &Path) -> anyhow::Result<()> {
                 .iter()
                 .map(|err| {
                     let pos = index.line_col(err.range.start());
+                    // 原样输出解析器的中文，界面语言是繁体时转换
+                    let message = match base_db::lang() {
+                        base_db::Lang::ZhHant => base_db::to_zh_hant(&err.message),
+                        _ => err.message.to_string(),
+                    };
                     format!(
                         "{}:{}:{}: {}",
                         file.path.display(),
                         pos.line + 1,
                         pos.col + 1,
-                        err.message
+                        message
                     )
                 })
                 .collect();

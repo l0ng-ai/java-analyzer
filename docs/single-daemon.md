@@ -159,7 +159,7 @@ Without `--shared` a process serves one window and nothing is filtered.
   messages; per-body diagnostic caches include `Lang` in the cache key, so clients with
   different locales do not receive diagnostics in another language. Inference-cache
   diagnostic arguments and reasons (e.g., argument mismatch, cannot infer variable type,
-  invalid method reference) are stored in both Chinese and English when computed, and the
+  invalid method reference) are stored in every language when computed, and the
   final diagnostics pick the current client's language, so background inference on
   rayon/task-pool threads is independent of the thread's current language.
 - macOS comparison requested by the maintainers (2026-12-23, same release build `47c7f6d`,

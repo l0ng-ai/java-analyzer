@@ -1,0 +1,9 @@
+[package]
+name = "zh-hant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+encoding_rs.workspace = true
+proc-macro2 = "1"

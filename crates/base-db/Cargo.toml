@@ -15,3 +15,5 @@ salsa.workspace = true
 smol_str.workspace = true
 syntax.workspace = true
 vfs.workspace = true
+zh-hant.workspace = true
+zh-hant-macros.workspace = true

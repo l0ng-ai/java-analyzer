@@ -1,0 +1,11 @@
+[package]
+name = "zh-hant-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+zh-hant.workspace = true

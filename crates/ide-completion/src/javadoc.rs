@@ -127,18 +127,19 @@ pub(crate) fn javadoc_tags(
         JAVADOC_BLOCK_TAGS
     };
     for (rank, (tag, zh, en)) in tags.iter().enumerate() {
-        let detail = match base_db::lang() {
-            base_db::Lang::Zh => zh,
-            base_db::Lang::En => en,
-        };
         if !Completions::matches(ctx, tag) || !tag_applies(tag, owner) {
             continue;
         }
+        let detail = match base_db::lang() {
+            base_db::Lang::Zh => (*zh).to_owned(),
+            base_db::Lang::En => (*en).to_owned(),
+            base_db::Lang::ZhHant => base_db::to_zh_hant(zh),
+        };
         acc.add(CompletionItem {
             label: (*tag).to_owned(),
             kind: CompletionItemKind::Keyword,
             label_detail: None,
-            detail: Some((*detail).to_owned()),
+            detail: Some(detail),
             lookup: (*tag).to_owned(),
             insert_text: (*tag).to_owned(),
             is_snippet: false,
