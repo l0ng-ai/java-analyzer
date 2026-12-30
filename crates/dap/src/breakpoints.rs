@@ -16,6 +16,7 @@ use crate::{
         event_kind, signature_to_type_name, suspend_policy, type_name_to_signature, LineTable,
         Location, Modifier, Vm, CLASS_STATUS_PREPARED,
     },
+    launch::is_class_pattern,
     session::Session,
     sources::SourceClasses,
 };
@@ -84,6 +85,8 @@ impl SourceBreakpoints {
 pub(crate) enum ExceptionBreakMode {
     Never,
     Always,
+    /// 只停被捕获的异常（DAP 之外的扩展）
+    Caught,
     Unhandled,
     UserUnhandled,
 }
@@ -94,6 +97,7 @@ impl ExceptionBreakMode {
         match self {
             ExceptionBreakMode::Never => (false, false),
             ExceptionBreakMode::Always => (true, true),
+            ExceptionBreakMode::Caught => (true, false),
             ExceptionBreakMode::Unhandled => (false, true),
             // JDWP `ExceptionOnly` 不区分 user-unhandled，按 uncaught 处理
             ExceptionBreakMode::UserUnhandled => (false, true),
@@ -118,6 +122,10 @@ struct ExceptionOptionArgs {
     #[serde(default)]
     path: Option<Vec<ExceptionPathSegment>>,
     break_mode: ExceptionBreakMode,
+    #[serde(default)]
+    class_filters: Vec<String>,
+    #[serde(default)]
+    class_exclusion_filters: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +142,10 @@ pub(crate) struct ExceptionBreakpoint {
     pub target: ExceptionTarget,
     pub caught: bool,
     pub uncaught: bool,
+    /// 抛出位置所在的类要符合其中一个模式（空：不限）
+    pub class_filters: Vec<String>,
+    /// 抛出位置所在的类不能符合任何一个模式
+    pub class_exclusion_filters: Vec<String>,
     /// 已注册的 `ClassPrepare` 请求
     pub prepare_requests: Vec<i32>,
     /// 已装上的 JDWP `Exception` 请求
@@ -145,6 +157,49 @@ pub(crate) struct ExceptionBreakpoint {
 impl ExceptionBreakpoint {
     fn is_active(&self) -> bool {
         self.caught || self.uncaught
+    }
+
+    fn same_setting(&self, other: &ExceptionBreakpoint) -> bool {
+        self.target == other.target
+            && (self.caught, self.uncaught) == (other.caught, other.uncaught)
+            && self.class_filters == other.class_filters
+            && self.class_exclusion_filters == other.class_exclusion_filters
+    }
+
+    /// 一个异常类（0：所有异常）要装的 JDWP 请求。同一请求里的多个 `ClassMatch` 要同时符合，
+    /// 所以每个 `class_filters` 模式各一个请求；同一次抛出符合几个时，事件在同一个事件集里，只停一次。
+    fn request_modifiers(&self, class: u64) -> Vec<Vec<Modifier>> {
+        let mut base = vec![Modifier::ExceptionOnly {
+            class,
+            caught: self.caught,
+            uncaught: self.uncaught,
+        }];
+        base.extend(
+            self.class_exclusion_filters
+                .iter()
+                .cloned()
+                .map(Modifier::ClassExclude),
+        );
+        if self.class_filters.is_empty() {
+            return vec![base];
+        }
+        self.class_filters
+            .iter()
+            .map(|pattern| {
+                let mut modifiers = base.clone();
+                modifiers.push(Modifier::ClassMatch(pattern.clone()));
+                modifiers
+            })
+            .collect()
+    }
+
+    /// 装上 `class`（0：所有异常）的请求。
+    fn install_requests(&mut self, vm: &Vm, class: u64) -> anyhow::Result<()> {
+        for modifiers in self.request_modifiers(class) {
+            let request = vm.set_event(event_kind::EXCEPTION, suspend_policy::ALL, &modifiers)?;
+            self.requests.push(request);
+        }
+        Ok(())
     }
 
     fn matches_class(&self, class_name: &str) -> bool {
@@ -181,6 +236,19 @@ pub(crate) fn parse_exception_options(args: &Value) -> anyhow::Result<Vec<Except
     })?;
     let mut out = Vec::with_capacity(options.len());
     for option in options {
+        for pattern in option
+            .class_filters
+            .iter()
+            .chain(&option.class_exclusion_filters)
+        {
+            anyhow::ensure!(
+                is_class_pattern(pattern),
+                tr!(
+                    "无效的 exceptionOptions 类名模式 `{pattern}`：只支持完整类名，或开头/结尾的单个 `*`",
+                    "Invalid exceptionOptions class pattern `{pattern}`: expected an exact class name or a single leading or trailing `*`"
+                )
+            );
+        }
         let (caught, uncaught) = option.break_mode.to_flags();
         let target = match option.path {
             None => ExceptionTarget::All,
@@ -211,6 +279,8 @@ pub(crate) fn parse_exception_options(args: &Value) -> anyhow::Result<Vec<Except
             target,
             caught,
             uncaught,
+            class_filters: option.class_filters,
+            class_exclusion_filters: option.class_exclusion_filters,
             prepare_requests: Vec::new(),
             requests: Vec::new(),
             examined: Vec::new(),
@@ -219,7 +289,7 @@ pub(crate) fn parse_exception_options(args: &Value) -> anyhow::Result<Vec<Except
     Ok(out)
 }
 
-/// 每个旧项对应新设置里第一个还没被对应、完全相同（目标、caught、uncaught）的有效项，返回它的 ID。
+/// 每个旧项对应新设置里第一个还没被对应、完全相同（目标、caught、uncaught、类名过滤）的有效项，返回它的 ID。
 fn pair_identical_entries(
     old: &[ExceptionBreakpoint],
     new: &[ExceptionBreakpoint],
@@ -227,12 +297,8 @@ fn pair_identical_entries(
     let mut taken = vec![false; new.len()];
     old.iter()
         .map(|bp| {
-            let i = (0..new.len()).find(|&i| {
-                !taken[i]
-                    && new[i].is_active()
-                    && (&new[i].target, new[i].caught, new[i].uncaught)
-                        == (&bp.target, bp.caught, bp.uncaught)
-            })?;
+            let i = (0..new.len())
+                .find(|&i| !taken[i] && new[i].is_active() && new[i].same_setting(bp))?;
             taken[i] = true;
             Some(new[i].id)
         })
@@ -245,19 +311,8 @@ fn install_exception_class(vm: &Vm, bp: &mut ExceptionBreakpoint, class: u64) ->
         return false;
     }
     bp.examined.push(class);
-    match vm.set_event(
-        event_kind::EXCEPTION,
-        suspend_policy::ALL,
-        &[Modifier::ExceptionOnly {
-            class,
-            caught: bp.caught,
-            uncaught: bp.uncaught,
-        }],
-    ) {
-        Ok(request) => {
-            bp.requests.push(request);
-            true
-        }
+    match bp.install_requests(vm, class) {
+        Ok(()) => true,
         Err(err) => {
             tracing::warn!("设置异常断点失败: {err:#}");
             false
@@ -273,16 +328,7 @@ fn install_exception_breakpoint(vm: &Vm, bp: &mut ExceptionBreakpoint) -> anyhow
     match &bp.target {
         ExceptionTarget::All => {
             if bp.requests.is_empty() {
-                let request = vm.set_event(
-                    event_kind::EXCEPTION,
-                    suspend_policy::ALL,
-                    &[Modifier::ExceptionOnly {
-                        class: 0,
-                        caught: bp.caught,
-                        uncaught: bp.uncaught,
-                    }],
-                )?;
-                bp.requests.push(request);
+                bp.install_requests(vm, 0)?;
             }
         }
         ExceptionTarget::Classes(names) => {
@@ -1008,6 +1054,7 @@ mod tests {
     fn exception_break_mode_maps_to_caught_and_uncaught() {
         assert_eq!(ExceptionBreakMode::Never.to_flags(), (false, false));
         assert_eq!(ExceptionBreakMode::Always.to_flags(), (true, true));
+        assert_eq!(ExceptionBreakMode::Caught.to_flags(), (true, false));
         assert_eq!(ExceptionBreakMode::Unhandled.to_flags(), (false, true));
         assert_eq!(ExceptionBreakMode::UserUnhandled.to_flags(), (false, true));
     }
@@ -1094,6 +1141,81 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("negate"), "{err}");
+
+        // 类名模式只支持开头或结尾的单个 *
+        for field in ["classFilters", "classExclusionFilters"] {
+            for bad in ["", "**", "a*b", "demo.*.Helper", "demo.* "] {
+                let err = parse_exception_options(&json!({
+                    "exceptionOptions": [{ "breakMode": "always", field: ["demo.*", bad] }]
+                }))
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.contains("exceptionOptions") && err.contains(&format!("`{bad}`")),
+                    "{field} {bad}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn class_filters_become_one_request_per_included_pattern() {
+        let modifiers = |option: Value| {
+            parse_exception_options(&json!({ "exceptionOptions": [option] })).unwrap()[0]
+                .request_modifiers(5)
+        };
+        let only = |caught, uncaught| Modifier::ExceptionOnly {
+            class: 5,
+            caught,
+            uncaught,
+        };
+        let matching = |pattern: &str| Modifier::ClassMatch(pattern.to_owned());
+        let excluding = |pattern: &str| Modifier::ClassExclude(pattern.to_owned());
+
+        // 没带过滤字段：和标准选项的请求一样
+        assert_eq!(
+            modifiers(json!({ "breakMode": "always" })),
+            vec![vec![only(true, true)]]
+        );
+        assert_eq!(
+            modifiers(
+                json!({ "breakMode": "caught", "classExclusionFilters": ["*Test", "a.B$C"] })
+            ),
+            vec![vec![
+                only(true, false),
+                excluding("*Test"),
+                excluding("a.B$C")
+            ]]
+        );
+        assert_eq!(
+            modifiers(json!({
+                "breakMode": "unhandled",
+                "classFilters": ["org.a.*", "org.a.b.*"],
+                "classExclusionFilters": ["*Test"],
+            })),
+            vec![
+                vec![only(false, true), excluding("*Test"), matching("org.a.*")],
+                vec![only(false, true), excluding("*Test"), matching("org.a.b.*")],
+            ]
+        );
+    }
+
+    #[test]
+    fn entries_with_other_class_filters_are_not_identical() {
+        let parse = |options: Value| {
+            parse_exception_options(&json!({ "exceptionOptions": options })).unwrap()
+        };
+        let entry = |include: &str, exclude: &str| json!({ "breakMode": "always", "classFilters": [include], "classExclusionFilters": [exclude] });
+        let old = parse(json!([
+            entry("a.*", "*T"),
+            entry("b.*", "*T"),
+            entry("a.*", "*U")
+        ]));
+        let new = parse(json!([{ "breakMode": "always" }, entry("a.*", "*T")]));
+        assert_eq!(
+            pair_identical_entries(&old, &new),
+            vec![Some(0), None, None]
+        );
     }
 
     #[test]

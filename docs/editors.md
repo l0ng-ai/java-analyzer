@@ -1370,6 +1370,21 @@ The adapter advertises `supportsExceptionOptions: true`. In addition to the glob
 | `path` | Put fully qualified names in `path[].names` and use `$` for nested classes, as in `com.example.Outer$AppException`. An absent or empty path matches all exceptions. JDWP includes subclasses automatically. `negate: true` is unsupported. |
 | `breakMode` | `always` stops on caught and uncaught exceptions, `unhandled` and `userUnhandled` stop on uncaught exceptions, and `never` does not stop. |
 
+The adapter also advertises `supportsExtendedExceptionOptions: true` for these additions to
+standard DAP. An entry without them behaves as described above.
+
+| Field | Description |
+|---|---|
+| `classFilters` | Array of patterns for the class whose code throws. The adapter stops only if one matches. |
+| `classExclusionFilters` | Array of patterns for the class whose code throws. The adapter does not stop if one matches. |
+| `breakMode: "caught"` | Stops on caught exceptions only. An exception a framework catches is caught. |
+
+As in `stepFilters`, a pattern is an exact class name (`$` for nested classes) or has a single
+`*` at the start or end. An invalid pattern fails the request and keeps the previous settings.
+An entry uses one JVM exception request per `classFilters` pattern (one if there are none) for each
+loaded class it names in `path`, or in total if it has no `path`. A class loaded by several class
+loaders counts once for each.
+
 A class that is already loaded gets a verified breakpoint immediately. A class awaiting
 load is reported with `verified: false` and `reason: "pending"`. When it loads, the
 adapter sends a `breakpoint` event. Each request gives the complete desired filter and

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     thread::JoinHandle,
@@ -208,6 +208,21 @@ impl Client {
             let message = self.next();
             if message["event"] == event {
                 return message["body"].clone();
+            }
+            self.backlog.push(message);
+        }
+    }
+
+    /// 等到其中任意一种事件，返回整条消息。
+    fn wait_any_event(&mut self, events: &[&str]) -> Value {
+        let wanted = |m: &Value| m["event"].as_str().is_some_and(|e| events.contains(&e));
+        if let Some(i) = self.backlog.iter().position(wanted) {
+            return self.backlog.remove(i);
+        }
+        loop {
+            let message = self.next();
+            if wanted(&message) {
+                return message;
             }
             self.backlog.push(message);
         }
@@ -6027,6 +6042,8 @@ struct JdwpProxy {
     arrivals: Receiver<bool>,
     /// 放行全部扣住的包
     releases: Sender<()>,
+    /// 适配器装上、还没有清掉的异常事件请求数
+    exception_requests: Arc<AtomicI64>,
 }
 
 impl JdwpProxy {
@@ -6037,6 +6054,8 @@ impl JdwpProxy {
         let (arrivals_tx, arrivals) = crossbeam_channel::unbounded();
         let (releases, releases_rx) = crossbeam_channel::unbounded();
         let hold_flag = Arc::clone(&hold);
+        let exception_requests = Arc::new(AtomicI64::new(0));
+        let requests = Arc::clone(&exception_requests);
         std::thread::spawn(move || {
             let Ok((adapter, _)) = listener.accept() else {
                 return;
@@ -6047,11 +6066,26 @@ impl JdwpProxy {
             let (Ok(adapter_read), Ok(jvm_write)) = (adapter.try_clone(), jvm.try_clone()) else {
                 return;
             };
-            // 适配器 → JVM 原样转发
+            // 适配器 → JVM 原样转发，顺便数异常事件请求
             std::thread::spawn(move || {
-                let mut from = adapter_read;
+                let mut from = BufReader::new(adapter_read);
                 let mut to = jvm_write;
-                let _ = std::io::copy(&mut from, &mut to);
+                let mut handshake = [0u8; 14];
+                if from.read_exact(&mut handshake).is_err() || to.write_all(&handshake).is_err() {
+                    return;
+                }
+                while let Ok(packet) = read_jdwp_packet(&mut from) {
+                    // EventRequest（命令集 15）的 Set（1）和 Clear（2），内容都以事件种类开头；异常是 4
+                    match (packet[9], packet[10], packet.get(JDWP_HEADER_LEN)) {
+                        (15, 1, Some(&4)) => requests.fetch_add(1, Ordering::SeqCst),
+                        (15, 2, Some(&4)) => requests.fetch_sub(1, Ordering::SeqCst),
+                        _ => 0,
+                    };
+                    if to.write_all(&packet).is_err() {
+                        return;
+                    }
+                }
+                let _ = to.shutdown(std::net::Shutdown::Write);
             });
             forward_events(jvm, adapter, hold_flag, arrivals_tx, releases_rx);
         });
@@ -6060,6 +6094,7 @@ impl JdwpProxy {
             hold,
             arrivals,
             releases,
+            exception_requests,
         }
     }
 
@@ -6374,6 +6409,214 @@ fn exception_options_filter_by_class_and_defer_unloaded() {
     let exited = client.wait_event("exited");
     assert_eq!(exited["exitCode"], json!(1));
     client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const EXCEPTION_APP_JAVA: &str = r#"package demo.app;
+
+import demo.app.inner.Service;
+import demo.lib.Library;
+
+public class ExceptionApp {
+    static class Nested {
+        static void fail() { throw new IllegalStateException("nested"); }
+    }
+
+    static void caught(Runnable body) {
+        try {
+            body.run();
+        } catch (RuntimeException ignored) {}
+    }
+
+    static void round() throws Exception {
+        caught(Library::fail);
+        caught(() -> { throw new IllegalStateException("app"); });
+        caught(Service::fail);
+        caught(Nested::fail);
+        Thread worker = new Thread(() -> { throw new IllegalStateException("uncaught"); });
+        worker.setUncaughtExceptionHandler((thread, error) -> {});
+        worker.start();
+        worker.join();
+    }
+
+    public static void main(String[] args) throws Exception {
+        round();
+    }
+}
+"#;
+
+/// 运行 `ExceptionApp`，返回每次停下的异常消息。
+fn exception_app_stops(
+    client: &mut Client,
+    jdk: &Path,
+    dir: &Path,
+    out: &Path,
+    options: Value,
+) -> Vec<String> {
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.app.ExceptionApp",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setExceptionBreakpoints",
+        json!({ "filters": [], "exceptionOptions": options }),
+    );
+    client.request("configurationDone", json!({}));
+    let mut stops = Vec::new();
+    loop {
+        let event = client.wait_any_event(&["stopped", "terminated"]);
+        if event["event"] == json!("terminated") {
+            return stops;
+        }
+        let thread = event["body"]["threadId"].as_i64().unwrap();
+        let info = client.request("exceptionInfo", json!({ "threadId": thread }));
+        stops.push(info["description"].as_str().unwrap().to_owned());
+        client.request("continue", json!({ "threadId": thread }));
+    }
+}
+
+fn compile_exception_app(jdk: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let dir = temp_dir(name);
+    let app = dir.join("src/demo/app/ExceptionApp.java");
+    let service = dir.join("src/demo/app/inner/Service.java");
+    let library = dir.join("src/demo/lib/Library.java");
+    write(&app, EXCEPTION_APP_JAVA);
+    write(
+        &service,
+        "package demo.app.inner; public class Service { public static void fail() { throw new IllegalStateException(\"inner\"); } }",
+    );
+    write(
+        &library,
+        "package demo.lib; public class Library { public static void fail() { throw new IllegalStateException(\"lib\"); } }",
+    );
+    let out = dir.join("out");
+    javac(jdk, &out, &[&app, &service, &library]);
+    (dir, out)
+}
+
+#[test]
+fn exception_options_filter_by_throwing_class() {
+    let jdk = require_jdk!();
+    let (dir, out) = compile_exception_app(&jdk, "exception-class-filters");
+    let ise = json!([{ "names": ["java.lang.IllegalStateException"] }]);
+    for (options, expected) in [
+        // 没带新字段：全部停
+        (
+            json!([{ "path": ise, "breakMode": "always" }]),
+            vec!["lib", "app", "inner", "nested", "uncaught"],
+        ),
+        // 重叠的模式同一次抛出只停一次
+        (
+            json!([{ "path": ise, "breakMode": "always", "classFilters": ["demo.app.*", "demo.app.inner.*"] }]),
+            vec!["app", "inner", "nested", "uncaught"],
+        ),
+        // 所有异常
+        (
+            json!([{ "breakMode": "always", "classFilters": ["demo.app.*", "demo.app.inner.*"] }]),
+            vec!["app", "inner", "nested", "uncaught"],
+        ),
+        // 完整类名不含嵌套类，嵌套类用 $
+        (
+            json!([{ "path": ise, "breakMode": "always", "classFilters": ["demo.app.ExceptionApp"] }]),
+            vec!["app", "uncaught"],
+        ),
+        (
+            json!([{ "path": ise, "breakMode": "always", "classFilters": ["demo.app.ExceptionApp$Nested", "*Library"] }]),
+            vec!["lib", "nested"],
+        ),
+        (
+            json!([{ "path": ise, "breakMode": "always", "classFilters": ["demo.*"], "classExclusionFilters": ["*.Service", "demo.lib.*"] }]),
+            vec!["app", "nested", "uncaught"],
+        ),
+        (
+            json!([{ "path": ise, "breakMode": "caught", "classFilters": ["demo.app.*"] }]),
+            vec!["app", "inner", "nested"],
+        ),
+        // 同一个异常类另有没过滤的断点：照常停，每次抛出仍只停一次
+        (
+            json!([
+                { "path": ise, "breakMode": "always", "classFilters": ["demo.app.*"] },
+                { "path": ise, "breakMode": "always" },
+            ]),
+            vec!["lib", "app", "inner", "nested", "uncaught"],
+        ),
+    ] {
+        let mut client = Client::start();
+        assert_eq!(client.caps["supportsExtendedExceptionOptions"], json!(true));
+        let stops = exception_app_stops(&mut client, &jdk, &dir, &out, options.clone());
+        assert_eq!(stops, expected, "{options}");
+        client.finish();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn replaced_class_filters_leave_no_event_requests() {
+    let jdk = require_jdk!();
+    let (dir, out) = compile_exception_app(&jdk, "exception-class-filters-replace");
+    let (mut child, port) = spawn_suspended(&jdk, &out, "demo.app.ExceptionApp");
+    let proxy = JdwpProxy::start(port);
+    let mut client = Client::start();
+    client.request(
+        "attach",
+        json!({ "hostName": "127.0.0.1", "port": proxy.port, "projectRoot": dir }),
+    );
+    client.wait_event("initialized");
+    let set = |client: &mut Client, options: Value| {
+        client.request(
+            "setExceptionBreakpoints",
+            json!({ "filters": [], "exceptionOptions": options }),
+        );
+        proxy.exception_requests.load(Ordering::SeqCst)
+    };
+    let option = |mode: &str, include: &[&str]| {
+        json!([{
+            "path": [{ "names": ["java.lang.RuntimeException"] }],
+            "breakMode": mode,
+            "classFilters": include,
+            "classExclusionFilters": ["demo.lib.*"],
+        }])
+    };
+    // 异常类先加载好：设置断点时就装上请求
+    set(&mut client, option("always", &["demo.app.*"]));
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("exception");
+    for _ in 0..5 {
+        assert_eq!(
+            set(
+                &mut client,
+                option("always", &["demo.app.*", "demo.*", "*Service"])
+            ),
+            3
+        );
+        assert_eq!(
+            set(&mut client, option("caught", &["demo.app.*", "demo.*"])),
+            2
+        );
+        assert_eq!(set(&mut client, option("always", &[])), 1);
+        assert_eq!(set(&mut client, option("never", &["demo.app.*"])), 0);
+        // 无效的模式让请求失败，原来的设置不变
+        assert_eq!(set(&mut client, option("always", &["demo.app.*"])), 1);
+        let failed = client.response(
+            "setExceptionBreakpoints",
+            json!({ "filters": [], "exceptionOptions": option("always", &["demo.*.Service"]) }),
+        );
+        assert_eq!(failed["success"], json!(false), "{failed}");
+        assert_eq!(proxy.exception_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(set(&mut client, json!([])), 0);
+    }
+    client.request("continue", json!({ "threadId": thread }));
+    let event = client.wait_any_event(&["stopped", "terminated"]);
+    assert_eq!(event["event"], json!("terminated"), "{event}");
+    child.kill().ok();
+    child.wait().ok();
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }

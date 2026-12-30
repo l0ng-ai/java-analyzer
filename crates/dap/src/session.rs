@@ -466,6 +466,8 @@ impl Session {
             "supportsTerminateRequest": true,
             "supportsExceptionInfoRequest": true,
             "supportsExceptionOptions": true,
+            // `exceptionOptions` 的扩展：`classFilters`、`classExclusionFilters` 和 `breakMode: "caught"`
+            "supportsExtendedExceptionOptions": true,
             "supportTerminateDebuggee": true,
             "supportsDelayedStackTraceLoading": true,
             // 自定义请求 `redefineClasses`（热替换）

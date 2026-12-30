@@ -96,17 +96,21 @@ impl StepFilterSettings {
     }
 }
 
-/// 检查单条 `stepFilters` 模式是否符合 JDWP `ClassExclude` 语义：
-/// 非空，最多一个 `*`，且只能在开头或结尾（允许单独的 `*`）。
-pub fn validate_step_filter(pattern: &str) -> anyhow::Result<()> {
-    let valid = !pattern.is_empty()
+/// 是否是 JDWP `ClassMatch` / `ClassExclude` 支持的类名模式。
+pub(crate) fn is_class_pattern(pattern: &str) -> bool {
+    !pattern.is_empty()
         && match pattern.matches('*').count() {
             0 => true,
             1 => pattern.starts_with('*') || pattern.ends_with('*'),
             _ => false,
-        };
+        }
+}
+
+/// 检查单条 `stepFilters` 模式是否符合 JDWP `ClassExclude` 语义：
+/// 非空，最多一个 `*`，且只能在开头或结尾（允许单独的 `*`）。
+pub fn validate_step_filter(pattern: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        valid,
+        is_class_pattern(pattern),
         tr!(
             "无效的 stepFilters 模式 `{pattern}`：只支持完整类名，或开头/结尾的单个 `*`",
             "Invalid stepFilters pattern `{pattern}`: expected an exact class name or a single leading or trailing `*`"
