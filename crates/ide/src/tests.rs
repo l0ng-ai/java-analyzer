@@ -2434,7 +2434,7 @@ fn rename_record_component_rejects_conflict_in_canonical_constructor() {
 
 /// A new name that collides with an existing zero-parameter method whose return
 /// type differs from the component makes the implicit accessor invalid: refuse.
-/// An explicit accessor with the same return type as the component stays legal: rename.
+/// 即使返回类型相同，已有的实例方法也不能接管组件访问器。
 #[test]
 fn rename_record_component_rejects_incompatible_accessor() {
     let fx = fixture("record Point(int $0x) {\n    String y() { return \"\"; }\n}\n");
@@ -2442,11 +2442,21 @@ fn rename_record_component_rejects_incompatible_accessor() {
         .expect_err("conflict with an existing accessor");
     assert!(err.contains("y"), "{err}");
 
-    let fx = fixture("record Point(int $0x) {\n    int y() { return 1; }\n}\n");
+    for visibility in ["", "public ", "private "] {
+        let fx = fixture(&format!("record Point(int $0x) {{ {visibility}int y() {{ return 99; }} int read() {{ return x(); }} }}\n"));
+        let err =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "y").unwrap_err();
+        assert!(err.contains("y()"), "{err}");
+    }
+    let fx = fixture(
+        "record Point(int $0x) { int y(int n) { return n; } int read() { return x(); } }\n",
+    );
     let change =
         crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "y").unwrap();
-    let text = &apply_change(&fx, &change)[0].1;
-    assert!(text.contains("record Point(int y)"), "{text}");
+    assert_eq!(
+        apply_change(&fx, &change)[0].1,
+        "record Point(int y) { int y(int n) { return n; } int read() { return y(); } }\n"
+    );
 }
 
 /// Renaming a type parameter to a name already present in the same parameter list

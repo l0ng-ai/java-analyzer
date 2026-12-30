@@ -714,10 +714,7 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                     "The class already has a field named `{new_name}`"
                 ));
             }
-            // Renaming a record component introduces an implicit accessor `new_name()`:
-            // an existing zero-parameter method with the same name and a different return
-            // type makes that accessor invalid. An explicit accessor with the component's
-            // exact type matches the implicit declaration and stays legal.
+            // 同返回类型的实例方法也会接管改名后的访问器调用，可能改变返回值。
             if let Some(data) = class_data(db, field.class) {
                 let is_component = data.kind == ClassKind::Record
                     && data
@@ -738,6 +735,12 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                                 idx,
                             },
                         );
+                        if !m.flags.is_static() && sig.ret == component_ty {
+                            return Err(base_db::tr!(
+                                "记录中已有实例方法 {new_name}()，改名会改变访问器调用的目标",
+                                "The existing instance method {new_name}() would capture calls to the record accessor"
+                            ));
+                        }
                         if sig.ret != component_ty {
                             clash = true;
                             break;

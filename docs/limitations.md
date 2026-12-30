@@ -111,6 +111,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   explicit forced list wrapping/newline preferences take precedence). Range and on-type formatting
   retain line breaks. It wraps only at list, chain, operator and `=` boundaries (filling
   lines, not one element per line) and never splits string literals.
+- **Record accessor collisions** prevent renaming a component to an existing zero-argument
+  instance method, even when the return types match. Otherwise calls can silently change targets.
 - **Refactorings** have dialog requests for extract interface, change signature, invert boolean,
   introduce parameter object, pull up, push down and move. Pull up moves the members a method uses up with it; push down only targets direct
   source subclasses and refuses abstract methods. Move covers files to a package, types into a
