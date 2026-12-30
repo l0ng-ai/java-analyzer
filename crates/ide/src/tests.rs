@@ -2292,6 +2292,43 @@ class User { Moved value; }
 }
 
 #[test]
+fn record_reserved_component_names() {
+    let fx = fixture("record Point(int $0x) { int read() { return x(); } }\n");
+    for name in [
+        "clone",
+        "finalize",
+        "getClass",
+        "hashCode",
+        "notify",
+        "notifyAll",
+        "toString",
+        "wait",
+    ] {
+        let err = crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), name)
+            .unwrap_err();
+        assert!(err.contains(name), "{err}");
+    }
+    for (src, name, expected) in [
+        (
+            "record P(int $0x) {}\n",
+            "equals",
+            "record P(int equals) {}\n",
+        ),
+        (
+            "record P() { static int $0x; }\n",
+            "hashCode",
+            "record P() { static int hashCode; }\n",
+        ),
+        ("class P { int $0x; }\n", "wait", "class P { int wait; }\n"),
+    ] {
+        let fx = fixture(src);
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), name).unwrap();
+        assert_eq!(apply_change(&fx, &change)[0].1, expected);
+    }
+}
+
+#[test]
 fn rename_local_variable() {
     let fx = fixture("class Main {\n    int f() {\n        int co$0unt = 1;\n        count++;\n        return count;\n    }\n}\n");
     let change =

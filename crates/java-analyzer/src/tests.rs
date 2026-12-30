@@ -990,6 +990,27 @@ fn positions_in_a_library_source_do_not_count_the_byte_order_mark() {
 }
 
 #[test]
+fn record_reserved_rename_is_rejected() {
+    let text = "record Point(int x) {}";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Point.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Point.java");
+    client.open(&url, text);
+    let id = client.send_request("textDocument/rename", json!({
+        "textDocument":{"uri":url}, "position":position_of(text, "int x", 0, 4), "newName":"hashCode"
+    }));
+    let response = client.wait_response(&id);
+    assert!(response.result.is_none());
+    let error = response.error.unwrap();
+    assert_eq!(error.code, lsp_server::ErrorCode::RequestFailed as i32);
+    assert!(error.message.contains("hashCode"), "{error:?}");
+    client.shutdown();
+}
+
+#[test]
 fn incremental_edits_and_pushed_diagnostics() {
     let project = manual_project();
     // 没有声明 pull 诊断能力：服务器应当主动推送

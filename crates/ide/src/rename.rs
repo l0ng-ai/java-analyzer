@@ -725,6 +725,23 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                         .get(field.idx as usize)
                         .is_some_and(|f| !f.flags.is_static());
                 if is_component {
+                    // JLS 8.10.1：这些 Object 方法名不能用作记录组件名。
+                    if matches!(
+                        new_name,
+                        "clone"
+                            | "finalize"
+                            | "getClass"
+                            | "hashCode"
+                            | "notify"
+                            | "notifyAll"
+                            | "toString"
+                            | "wait"
+                    ) {
+                        return Err(base_db::tr!(
+                            "记录组件不能命名为 {new_name}",
+                            "{new_name} is not a legal record component name"
+                        ));
+                    }
                     let component_ty = hir::field_ty(db, *field);
                     let mut clash = false;
                     for (idx, m) in data.methods_named(new_name) {

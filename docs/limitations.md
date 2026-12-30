@@ -49,6 +49,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   At supported language levels, for a syntactically complete compact source file without a
   package or module declaration, conflicts with the analyzer's actual implicit class name
   (the filename-derived name) are checked too. Incomplete compact source syntax retains conservative recovery.
+- **Record component names** cannot be changed to `clone`, `finalize`, `getClass`, `hashCode`,
+  `notify`, `notifyAll`, `toString` or `wait` (JLS 8.10.1).
 - **Explicit constructor invocations** must be direct statements of their own constructor body.
   Misplaced ordinary calls are diagnosed, including calls nested in other statements, initializers,
   and lambdas. Unqualified invocations with explicit type arguments (`<T>this(...)` and
