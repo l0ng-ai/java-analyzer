@@ -505,7 +505,7 @@ impl Ctx<'_> {
                 Known::Constructors => self.lombok_config.unknown_constructors,
                 Known::Members | Known::Statics => self.lombok_config.unknown_members,
             };
-            kind == ClassKind::Class
+            (kind == ClassKind::Class || kind == ClassKind::Enum && what == Known::Constructors)
                 && !unknown_config
                 && crate::lombok_constructors::is_known(decl, &self.imports, what)
         };

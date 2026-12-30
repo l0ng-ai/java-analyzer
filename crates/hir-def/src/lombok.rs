@@ -648,6 +648,8 @@ pub struct LombokConfig {
     pub default_private: bool,
     /// `lombok.noArgsConstructor.extraPrivate`: add an extra private no-args constructor.
     pub extra_private_no_args: bool,
+    /// `lombok.singular.useGuava`：`java.util` 的 `@Singular` 集合也用 Guava 的不可变集合实现
+    pub guava_singular: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
     /// 同上，可能改变生成的其他成员
@@ -712,6 +714,7 @@ impl LombokConfig {
                     "lombok.fielddefaults.defaultfinal" => self.default_final = false,
                     "lombok.fielddefaults.defaultprivate" => self.default_private = false,
                     "lombok.noargsconstructor.extraprivate" => self.extra_private_no_args = false,
+                    "lombok.singular.useguava" => self.guava_singular = false,
                     _ => {}
                 }
                 continue;
@@ -776,6 +779,9 @@ impl LombokConfig {
                 }
                 ("lombok.noargsconstructor.extraprivate", '=') => {
                     self.extra_private_no_args = raw.eq_ignore_ascii_case("true")
+                }
+                ("lombok.singular.useguava", '=') => {
+                    self.guava_singular = raw.eq_ignore_ascii_case("true")
                 }
                 _ => {}
             }
@@ -1371,8 +1377,9 @@ fn add_setters(
     params: Vec<BuilderParam>,
     prefix: &str,
     ret: &TypeRef,
-    capitalization: Capitalization,
+    config: &LombokConfig,
 ) {
+    let capitalization = config.capitalization;
     add_builder_fields(builder, &params);
     let setter = |name: &str| -> Name {
         if prefix.is_empty() {
@@ -1421,8 +1428,14 @@ fn add_setters(
             if let Some(single) = &single {
                 push(setter(single), vec![param(single, item.clone())], p.decl);
             }
+            // Guava 的集合整批添加时收 Iterable
+            let bulk = if config.guava_singular || type_name.starts_with("Immutable") {
+                "java/lang/Iterable"
+            } else {
+                "java/util/Collection"
+            };
             let collection = TypeRef::Class {
-                name: SmolStr::new("java/util/Collection"),
+                name: SmolStr::new(bulk),
                 args: vec![extends(item)],
             };
             push(setter(&p.name), vec![param(&p.name, collection)], p.decl);
@@ -1444,7 +1457,7 @@ fn add_builder(
     spec: BuilderSpec<'_>,
     params: Vec<BuilderParam>,
     out: &mut Vec<ClassData>,
-    capitalization: Capitalization,
+    config: &LombokConfig,
 ) {
     const KIND: &str = "Builder";
     let ann = spec.annotations;
@@ -1463,7 +1476,7 @@ fn add_builder(
     );
     let builder_ty = applied(&builder.binary_name, &spec.type_params);
     let prefix = option(ann, KIND, "setterPrefix").unwrap_or("");
-    add_setters(&mut builder, params, prefix, &builder_ty, capitalization);
+    add_setters(&mut builder, params, prefix, &builder_ty, config);
     let build_name = text_option(ann, KIND, "buildMethodName").unwrap_or("build");
     builder.methods.push(method(
         Name::new(build_name),
@@ -1562,7 +1575,7 @@ fn add_super_builder(
     params: Vec<BuilderParam>,
     members: &mut [Option<ClassData>],
     out: &mut Vec<ClassData>,
-    capitalization: Capitalization,
+    config: &LombokConfig,
 ) {
     const KIND: &str = "SuperBuilder";
     let class_name = template.replace('*', &data.name);
@@ -1594,7 +1607,7 @@ fn add_super_builder(
         builder.superclass = Some(parent);
     }
     let prefix = option(ann, KIND, "setterPrefix").unwrap_or("");
-    add_setters(&mut builder, params, prefix, &type_var(&b), capitalization);
+    add_setters(&mut builder, params, prefix, &type_var(&b), config);
     let abstract_flags = |bits: u32| Modifiers(bits | Modifiers::ABSTRACT | Modifiers::SYNTHETIC);
     let mut self_method = method(
         Name::new("self"),
@@ -2333,13 +2346,7 @@ pub(crate) fn apply(
                 decl: data.decl,
                 allow_to_builder: true,
             };
-            add_builder(
-                data,
-                spec,
-                field_params(),
-                &mut generated,
-                config.capitalization,
-            );
+            add_builder(data, spec, field_params(), &mut generated, config);
         } else if super_builder && data.kind == ClassKind::Class {
             add_super_builder(
                 data,
@@ -2348,7 +2355,7 @@ pub(crate) fn apply(
                 field_params(),
                 members,
                 &mut generated,
-                config.capitalization,
+                config,
             );
         }
     }
@@ -2401,7 +2408,7 @@ pub(crate) fn apply(
             decl: m.decl,
             allow_to_builder: m.is_constructor,
         };
-        add_builder(data, spec, params, &mut generated, config.capitalization);
+        add_builder(data, spec, params, &mut generated, config);
     }
     generated
 }
@@ -3050,6 +3057,29 @@ mod tests {
                 "withSize/1",
             ]
         );
+    }
+
+    #[test]
+    fn singular_bulk_adder_parameter_type() {
+        let text = "@lombok.Builder class C { @lombok.Singular java.util.List<String> names; @lombok.Singular com.google.common.collect.ImmutableList<String> tags; @lombok.Singular java.util.Map<String, String> entries; }";
+        let bulk = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(text).tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            let builder = tree.classes.iter().find(|c| c.name.as_str() == "CBuilder");
+            ["names", "tags", "entries"].map(|name| {
+                let method = builder.unwrap().methods.iter().find(|m| m.name == name);
+                super::type_parts(&method.unwrap().params[0].ty)
+                    .unwrap()
+                    .0
+                    .to_owned()
+            })
+        };
+        let mut config = super::LombokConfig::default();
+        assert_eq!(bulk(&config), ["Collection", "Iterable", "Map"]);
+        config.apply_file("lombok.singular.useGuava = true");
+        assert_eq!(bulk(&config), ["Iterable", "Iterable", "Map"]);
+        config.apply_file("clear lombok.singular.useGuava");
+        assert_eq!(bulk(&config), ["Collection", "Iterable", "Map"]);
     }
 
     #[test]

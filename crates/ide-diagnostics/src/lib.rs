@@ -18442,7 +18442,7 @@ public interface Logger { void info(String message); }
         );
     }
 
-    /// 字段访问器的形参是确定的，实参个数或类型不对要报；构建器和带 `@Delegate` 的类仍然不报。
+    /// 字段访问器和确定的构建器的形参是确定的，实参个数或类型不对要报；带 `@Delegate` 的类仍然不报。
     #[test]
     fn lombok_accessor_with_wrong_arguments() {
         let diags = check(
@@ -18508,7 +18508,7 @@ public @interface Delegate {}
         );
         assert_eq!(
             diags,
-            ["setId", "getId", "withId", "setId", "User"]
+            ["setId", "getId", "withId", "setId", "User", "id"]
                 .map(|name| (DiagnosticCode::ArgumentMismatch, name.to_owned())),
             "{diags:?}"
         );
@@ -18803,7 +18803,7 @@ class Main {
         new Validated("a");
         new Built("a", 1);
         new Built("a");
-        // 只报普通的 new
+        // 不报带类体的、静态工厂方法和带限定词的
         new Mutable("a") {};
         Factory.of();
         outer.new Inner();
@@ -18868,10 +18868,12 @@ import lombok.Data;
             [
                 "Mutable",
                 "Required",
+                "Required",
                 "Everything",
                 "Qualified",
                 "Validated",
-                "Built"
+                "Built",
+                "super"
             ],
             "{diags:?}"
         );
@@ -18950,7 +18952,8 @@ import lombok.*;
                 r#"
 //- /app/Main.java
 package app;
-class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
+class Main {{ void run() {{ new A(); new A("a"); new A(1); new A("a", 1); }} }}
+class Sub extends A {{ Sub() {{ super(1); }} }}
 //- /app/A.java
 package app; {class}
 "#
