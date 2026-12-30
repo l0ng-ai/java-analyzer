@@ -16,23 +16,6 @@ use syntax::{
 use super::{Assist, AssistCtx, AssistKind};
 use crate::{rename::SourceChange, FileId};
 
-/// 去掉选区两端的空白。
-fn trimmed_selection(ctx: &AssistCtx<'_>) -> Option<TextRange> {
-    if ctx.range.is_empty() {
-        return None;
-    }
-    let selected = &ctx.text[usize::from(ctx.range.start())..usize::from(ctx.range.end())];
-    let leading = selected.len() - selected.trim_start().len();
-    let trailing = selected.len() - selected.trim_end().len();
-    if leading + trailing >= selected.len() {
-        return None;
-    }
-    Some(TextRange::new(
-        ctx.range.start() + TextSize::from(leading as u32),
-        ctx.range.end() - TextSize::from(trailing as u32),
-    ))
-}
-
 /// 表达式原样放进别的表达式里不需要加括号。
 pub(super) fn is_atomic(expr: &ast::Expr) -> bool {
     matches!(
@@ -964,7 +947,7 @@ fn reindent(text: &str, old_indent: &str, new_indent: &str) -> String {
 }
 
 pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
-    let Some(selection) = trimmed_selection(ctx) else {
+    let Some(selection) = ctx.trimmed_selection() else {
         return;
     };
     let name = "extracted";
@@ -1209,7 +1192,7 @@ fn render_method(
 
 /// 选中的、不依赖任何变量的表达式提取成 `private static final` 常量。
 pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
-    let Some(selection) = trimmed_selection(ctx) else {
+    let Some(selection) = ctx.trimmed_selection() else {
         return;
     };
     let Some(expr) = syntax::algo::find_node_at_range::<ast::Expr>(&ctx.root, selection) else {

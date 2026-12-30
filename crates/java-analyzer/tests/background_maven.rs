@@ -41,6 +41,19 @@ fn class_file(name: &str) -> Vec<u8> {
     bytes
 }
 
+/// A jar with the classes `lib.<Class>`.
+fn write_jar(path: &Path, classes: &[&str]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut jar = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for class in classes {
+        jar.start_file(format!("lib/{class}.class"), options)
+            .unwrap();
+        jar.write_all(&class_file(&format!("lib/{class}"))).unwrap();
+    }
+    jar.finish().unwrap();
+}
+
 fn pom(artifact: &str, dependencies: &[&str]) -> String {
     let dependencies: String = dependencies
         .iter()
@@ -77,13 +90,7 @@ impl Workspace {
         for (artifact, class) in remote {
             let base = dir.join(format!("remote/g/{artifact}/1/{artifact}-1"));
             write(&base.with_extension("pom"), pom(artifact, &[]));
-            let jar = std::fs::File::create(base.with_extension("jar")).unwrap();
-            let mut jar = zip::ZipWriter::new(jar);
-            let options = zip::write::SimpleFileOptions::default();
-            jar.start_file(format!("lib/{class}.class"), options)
-                .unwrap();
-            jar.write_all(&class_file(&format!("lib/{class}"))).unwrap();
-            jar.finish().unwrap();
+            write_jar(&base.with_extension("jar"), &[class]);
         }
         Workspace { dir }
     }
@@ -641,4 +648,46 @@ fn the_class_path_command_waits_for_maven() {
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("thing-1.jar"), "{text}");
+}
+
+/// The jar of a module has a part of a library in it that Maven downloads only now. The users of the
+/// jar see that part, not the whole library.
+#[test]
+fn packaged_library_arrives_later() {
+    let packer = pom("packer", &["dep"]).replace(
+        "</version></dependency>",
+        "</version><optional>true</optional></dependency>",
+    );
+    let root = pom("root", &[]).replace(
+        "<dependencies>",
+        "<packaging>pom</packaging><modules><module>packer</module><module>app</module></modules><dependencies>",
+    );
+    let user = "import lib.Original;\nimport lib.Extra;\nimport lib.Moved;\nimport lib.Missing;\nclass Use {}\n";
+    let ws = Workspace::new(
+        "packaged",
+        &[
+            ("pom.xml", &root),
+            ("packer/pom.xml", &packer),
+            ("packer/src/main/java/Own.java", "class Own {}"),
+            ("app/pom.xml", &pom("app", &["packer"])),
+            ("app/src/main/java/Use.java", user),
+        ],
+        &[("dep", "Original")],
+    );
+    write_jar(
+        &ws.dir.join("remote/g/dep/1/dep-1.jar"),
+        &["Original", "Extra"],
+    );
+    write_jar(
+        &ws.file("packer/target/packer-1.jar"),
+        &["Original", "Moved"],
+    );
+    let mut server = Server::start(&ws);
+    ws.wait_for_run();
+    let user = ws.file("app/src/main/java/Use.java");
+    server.open(&user);
+    ws.finish_maven();
+    server.wait_for("load end", 2);
+    assert_eq!(server.unresolved(&user), ["Extra", "Missing"]);
+    server.exit();
 }

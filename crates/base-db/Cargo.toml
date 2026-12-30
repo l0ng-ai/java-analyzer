@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["disk-cache"]
+disk-cache = ["classfile/disk-cache"]
+
 [dependencies]
-classfile.workspace = true
+classfile = { path = "../classfile", default-features = false }
 rustc-hash.workspace = true
 salsa.workspace = true
 smol_str.workspace = true

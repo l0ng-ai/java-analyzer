@@ -4,7 +4,7 @@ use base_db::{workspace, Db, FileKind, WindowScope};
 use hir::{class_data, AccessorKind, Definition, FieldId, MethodId, Modifiers};
 use ide_db::{
     search::{references_with_docs_in_file, ReferenceKind},
-    spring_metadata::{MetadataSet, PropertyDecl, PropertyMeta},
+    spring_metadata::{source_metadata, PropertyDecl, PropertyMeta},
 };
 use syntax::TextRange;
 
@@ -170,18 +170,28 @@ pub(crate) fn find_all_refs(
         &UsageCache::default(),
         position,
         include_declaration,
+        false,
     )
 }
 
+/// `by_module`: see [`ide_db::search::find_usages`]. Only for a number that is shown.
 pub(crate) fn find_all_refs_cached(
     db: &dyn Db,
     window: WindowScope,
     cache: &UsageCache,
     position: FilePosition,
     include_declaration: bool,
+    by_module: bool,
 ) -> Option<Vec<ReferenceItem>> {
     let def = target_at(db, window, position)?;
-    Some(references_of(db, window, cache, &def, include_declaration))
+    Some(references_of(
+        db,
+        window,
+        cache,
+        &def,
+        include_declaration,
+        by_module,
+    ))
 }
 
 /// 语义查找用法（#181）：与 [`find_all_refs`] 相同，但带上访问方式和用法种类，
@@ -193,9 +203,10 @@ pub(crate) fn find_usages(
     position: FilePosition,
     scope: UsagesScope,
     include_declaration: bool,
+    by_module: bool,
 ) -> Option<FindUsages> {
     let def = target_at(db, window, position)?;
-    let mut usages = references_of(db, window, cache, &def, include_declaration);
+    let mut usages = references_of(db, window, cache, &def, include_declaration, by_module);
     if scope == UsagesScope::Sources {
         let files = workspace(db).files(db);
         usages.retain(|item| {
@@ -247,10 +258,11 @@ pub(crate) fn config_keys_of(
         None => false,
     };
     let module = crate::spring_config::workspace_module(db, source.file.file_id(db));
-    let set = MetadataSet::load(db, hir::Platform::of_file(db, source.file));
-    let mut res: Vec<ReferenceItem> = set
-        .properties()
-        .into_iter()
+    // 只有源码里的配置类记着绑定到哪个成员，不用看依赖库和元数据文件里的配置项
+    let platform = hir::Platform::of_file(db, source.file);
+    let mut res: Vec<ReferenceItem> = source_metadata(db, workspace(db), platform)
+        .properties
+        .iter()
         .filter(|property| binds(property))
         .flat_map(|property| ide_db::spring::matching_properties(db, module, &property.name))
         .map(|key| ReferenceItem {
@@ -295,12 +307,13 @@ fn references_of(
     cache: &UsageCache,
     def: &Definition,
     include_declaration: bool,
+    by_module: bool,
 ) -> Vec<ReferenceItem> {
     let mut res: Vec<ReferenceItem> = Vec::new();
     for (target, usage) in accessor_group(db, def) {
         res.extend(
             cache
-                .references_with_docs(db, &target)
+                .references_with_docs(db, &target, by_module)
                 .into_iter()
                 .map(|reference| {
                     let access = reference_access(reference.kind, usage);

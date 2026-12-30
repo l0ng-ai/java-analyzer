@@ -103,6 +103,14 @@ fn is_nested(call: &SyntaxNode) -> bool {
     false
 }
 
+/// `T` of `T[][]`; a type that is no array itself.
+fn innermost(mut ty: &Ty) -> &Ty {
+    while let Ty::Array(element) = ty {
+        ty = element;
+    }
+    ty
+}
+
 /// The result expressions of a switch expression.
 fn switch_values(switch: &ast::SwitchExpr) -> Vec<ast::Expr> {
     let mut values = Vec::new();
@@ -672,6 +680,7 @@ impl InferCtx<'_> {
             .filter(|i| i.choice_certain)
         {
             info.throws = Some(call.throws());
+            info.varargs_expanded = info.chosen == Some(call.method) && call.varargs_expanded;
         }
         for (idx, arg) in args.iter().enumerate() {
             let target = call.param_ty(idx);
@@ -896,12 +905,19 @@ impl InferCtx<'_> {
                     | ast::Expr::MethodRef(_)
                     | ast::Expr::MethodCall(_)
                     | ast::Expr::ConditionalExpr(_)
+                    | ast::Expr::SwitchExpr(_)
                     | ast::Expr::ParenExpr(_)
             ) || is_diamond_new_expr(a)
         });
         // a raw argument can need an unchecked conversion, which erases the return type (JLS 15.12.2.6)
-        let raw_args = args.iter().any(|a| matches!(self.result.type_of(a.syntax().text_range()), Some(Ty::Class(c, own)) if own.is_empty() && crate::subtype::involves_raw(self.db, &Ty::class(*c))))
-            && call.sig.params.iter().any(|p| !p.subst(&call.receiver_subst).type_args().is_empty());
+        let raw_args = args.iter().any(|a| {
+            let ty = self.result.type_of(a.syntax().text_range());
+            matches!(ty.map(innermost), Some(Ty::Class(c, own)) if own.is_empty()
+                && crate::subtype::involves_raw(self.db, &Ty::class(*c)))
+        }) && call.sig.params.iter().any(|p| {
+            let formal = p.subst(&call.receiver_subst);
+            !innermost(&formal).type_args().is_empty()
+        });
         if !generic && !poly && !raw_args {
             return Outcome {
                 solutions: Some(Solutions::default()),

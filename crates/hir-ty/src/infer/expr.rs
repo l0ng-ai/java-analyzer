@@ -1615,8 +1615,10 @@ impl InferCtx<'_> {
             }
             ast::Expr::MethodCall(it) => self.infer_method_call(it, expected),
             ast::Expr::ExplicitConstructorCall(it) => {
-                if let Some(qualifier) = it.qualified_generic_super_receiver() {
-                    self.infer_expr(&qualifier, None);
+                if let Some(ast::Expr::SuperExpr(target)) = it.target() {
+                    if let Some(qualifier) = target.qualifier() {
+                        self.infer_expr(&qualifier, None);
+                    }
                 }
                 let key = it.target().map(|t| t.syntax().text_range());
                 let ty = if it.is_super() {
@@ -3809,6 +3811,8 @@ impl InferCtx<'_> {
                 candidates,
                 throws,
                 choice_certain: resolution_certain,
+                // Set once the call around it is solved.
+                varargs_expanded: false,
             },
         );
 

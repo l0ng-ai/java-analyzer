@@ -36,9 +36,11 @@ mod cmd {
     pub const RT_METHODS: (u8, u8) = (2, 5);
     pub const RT_GET_VALUES: (u8, u8) = (2, 6);
     pub const RT_SOURCE_FILE: (u8, u8) = (2, 7);
+    pub const RT_NESTED_TYPES: (u8, u8) = (2, 8);
     pub const RT_STATUS: (u8, u8) = (2, 9);
     pub const RT_INTERFACES: (u8, u8) = (2, 10);
     pub const RT_CLASS_OBJECT: (u8, u8) = (2, 11);
+    pub const RT_FIELDS_WITH_GENERIC: (u8, u8) = (2, 14);
     pub const CT_SUPERCLASS: (u8, u8) = (3, 1);
     pub const CT_SET_VALUES: (u8, u8) = (3, 2);
     pub const CT_INVOKE_METHOD: (u8, u8) = (3, 3);
@@ -266,6 +268,11 @@ pub enum Modifier {
         caught: bool,
         uncaught: bool,
     },
+    FieldOnly {
+        declaring: u64,
+        field: u64,
+    },
+    InstanceOnly(u64),
     /// 线程执行下一条字节码指令
     NextInstruction(u64),
     Step {
@@ -290,6 +297,15 @@ pub enum Event {
         request: i32,
         thread: u64,
         location: Location,
+    },
+    FieldWatchpoint {
+        request: i32,
+        thread: u64,
+        location: Location,
+        kind: u8,
+        owner: u64,
+        field: u64,
+        object: Option<u64>,
     },
     Exception {
         request: i32,
@@ -321,6 +337,7 @@ impl Event {
             Event::VmStart { thread }
             | Event::SingleStep { thread, .. }
             | Event::Breakpoint { thread, .. }
+            | Event::FieldWatchpoint { thread, .. }
             | Event::Exception { thread, .. }
             | Event::ThreadStart { thread }
             | Event::ThreadDeath { thread }
@@ -404,6 +421,17 @@ impl Vm {
         let mut r = Reader::new(&data, self.sizes);
         let description = r.string()?;
         Ok(description.lines().next().unwrap_or_default().to_owned())
+    }
+
+    /// The JVM implementation name from VirtualMachine.Version, not the JDWP agent description.
+    pub fn vm_name(&self) -> anyhow::Result<String> {
+        let data = self.send(cmd::VM_VERSION, Vec::new())?;
+        let mut r = Reader::new(&data, self.sizes);
+        let _description = r.string()?;
+        let _major = r.i32()?;
+        let _minor = r.i32()?;
+        let _version = r.string()?;
+        r.string()
     }
 
     /// 已加载的、签名完全相同的类：`(类型标签, 类型 ID, 状态)`。
@@ -546,6 +574,12 @@ impl Vm {
                 } => {
                     w.u8(8).ref_type(*class).bool(*caught).bool(*uncaught);
                 }
+                Modifier::FieldOnly { declaring, field } => {
+                    w.u8(9).ref_type(*declaring).field(*field);
+                }
+                Modifier::InstanceOnly(object) => {
+                    w.u8(11).object(*object);
+                }
                 Modifier::NextInstruction(thread) => {
                     w.u8(10).object(*thread).i32(0).i32(StepDepth::Into as i32);
                 }
@@ -589,6 +623,29 @@ impl Vm {
                     thread: r.object()?,
                     location: r.location()?,
                 },
+                event_kind::FIELD_ACCESS | event_kind::FIELD_MODIFICATION => {
+                    let thread = r.object()?;
+                    let location = r.location()?;
+                    let _type_tag = r.u8()?;
+                    let owner = r.ref_type()?;
+                    let field = r.field()?;
+                    let object = match r.value()? {
+                        Value::Object { id, .. } => (id != 0).then_some(id),
+                        _ => anyhow::bail!("Invalid watchpoint object"),
+                    };
+                    if kind == event_kind::FIELD_MODIFICATION {
+                        let _new_value = r.value()?;
+                    }
+                    Event::FieldWatchpoint {
+                        request,
+                        thread,
+                        location,
+                        kind,
+                        owner,
+                        field,
+                        object,
+                    }
+                }
                 event_kind::EXCEPTION => {
                     let thread = r.object()?;
                     let location = r.location()?;
@@ -985,6 +1042,45 @@ impl Vm {
         let fields = Rc::new(fields);
         self.classes.borrow_mut().entry(class).or_default().fields = Some(fields.clone());
         Ok(fields)
+    }
+
+    /// ReferenceType.FieldsWithGeneric, JDWP 1.5+. Keep this separate from
+    /// ordinary cached field reads, which only need the erased signature.
+    pub(crate) fn field_has_generic_signature(
+        &self,
+        class: u64,
+        field: u64,
+    ) -> anyhow::Result<bool> {
+        let mut w = self.writer();
+        w.ref_type(class);
+        let data = self.send(cmd::RT_FIELDS_WITH_GENERIC, w.finish())?;
+        let mut r = Reader::new(&data, self.sizes);
+        for _ in 0..r.count()? {
+            let id = r.field()?;
+            let _name = r.string()?;
+            let _signature = r.string()?;
+            let generic = r.string()?;
+            let _modifiers = r.i32()?;
+            if id == field {
+                return Ok(!generic.is_empty());
+            }
+        }
+        anyhow::bail!("No generic metadata for resolved field")
+    }
+
+    /// ReferenceType.NestedTypes: proof for a qualified lexical receiver.
+    pub(crate) fn is_directly_nested_type(&self, outer: u64, inner: u64) -> anyhow::Result<bool> {
+        let mut w = self.writer();
+        w.ref_type(outer);
+        let data = self.send(cmd::RT_NESTED_TYPES, w.finish())?;
+        let mut r = Reader::new(&data, self.sizes);
+        for _ in 0..r.count()? {
+            let _tag = r.u8()?;
+            if r.ref_type()? == inner {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 父类；接口、`java.lang.Object` 和数组类型返回 `None`。

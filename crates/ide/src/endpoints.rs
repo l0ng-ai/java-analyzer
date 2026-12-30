@@ -464,6 +464,8 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
 enum Role {
     /// 带 Spring MVC / JAX-RS 映射、没有 `@FeignClient` 的接口
     Contract,
+    /// An unannotated interface may bridge a shared contract to a controller/client.
+    ContractBridge,
     /// 实现接口的具体类（控制器、JAX-RS 资源类）
     Implementation,
     /// 抽象基类：具体子类继承它的处理方法（抽象类本身不会被注册成端点）
@@ -479,6 +481,8 @@ enum Role {
 struct MethodShape {
     name: SmolStr,
     params: usize,
+    private_method: bool,
+    static_method: bool,
     full_range: TextRange,
     focus_range: TextRange,
     /// 方法自己带的映射（`verbs` 为空表示没有）
@@ -568,9 +572,16 @@ fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Op
     for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
         let Some(name) = method.name() else { continue };
         let mapping = mvc_mapping(&annotations(method.syntax()), true);
+        let modifiers = method.syntax().children().find_map(ast::ModifierList::cast);
         methods.push(MethodShape {
             name: SmolStr::new(name.text()),
             params: method.param_list().map_or(0, |l| l.params().count()),
+            private_method: modifiers
+                .as_ref()
+                .is_some_and(|m| m.has(SyntaxKind::PRIVATE_KW)),
+            static_method: modifiers
+                .as_ref()
+                .is_some_and(|m| m.has(SyntaxKind::STATIC_KW)),
             full_range: method.syntax().text_range(),
             focus_range: name.syntax().text_range(),
             verbs: mapping.verbs,
@@ -596,10 +607,16 @@ fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Op
         );
         Role::Feign { service, base }
     } else if is_interface {
-        if find("HttpExchange").is_some() || !methods.iter().any(|m| !m.verbs.is_empty()) {
+        if find("HttpExchange").is_some() {
             return None;
         }
-        Role::Contract
+        if methods.iter().any(|m| !m.verbs.is_empty()) {
+            Role::Contract
+        } else if has_supers {
+            Role::ContractBridge
+        } else {
+            return None;
+        }
     } else {
         let is_abstract = decl
             .syntax()
@@ -850,20 +867,41 @@ impl<'a, 's> RouteShapeIndex<'a, 's> {
         self.by_name.get(link.name.as_str())?.first().copied()
     }
 
+    fn direct_contracts(
+        &self,
+        shape: &ResolvedShape<'s>,
+        allow_fallback: bool,
+    ) -> Vec<&'a ResolvedShape<'s>> {
+        let resolved = shape
+            .supers
+            .iter()
+            .filter_map(|(id, _)| self.by_class.get(id).copied());
+        let fallback = shape
+            .shape
+            .contract_links()
+            .filter_map(|link| allow_fallback.then(|| self.fallback(shape, link)).flatten());
+        resolved
+            .chain(fallback)
+            .filter(|candidate| {
+                matches!(candidate.shape.role, Role::Contract | Role::ContractBridge)
+            })
+            .collect()
+    }
+
     fn contracts(&self, shape: &ResolvedShape<'s>) -> Vec<&'a ResolvedShape<'s>> {
         let mut contracts = Vec::new();
         let mut seen = FxHashSet::default();
-        for candidate in shape
-            .supers
-            .iter()
-            .filter_map(|(id, _)| self.by_class.get(id).copied())
-            .chain(
-                shape
-                    .shape
-                    .contract_links()
-                    .filter_map(|link| self.fallback(shape, link)),
-            )
-        {
+        // Traverse the resolved interface graph breadth-first. Keep the old
+        // unique-source incomplete fallback for a direct mapped contract,
+        // but never chase unresolved links through intermediate interfaces.
+        let mut queue: std::collections::VecDeque<_> = self.direct_contracts(shape, false).into();
+        while let Some(candidate) = queue.pop_front() {
+            if seen.insert(candidate.key()) {
+                contracts.push(candidate);
+                queue.extend(self.direct_contracts(candidate, false));
+            }
+        }
+        for candidate in self.direct_contracts(shape, true) {
             if candidate.shape.role == Role::Contract && seen.insert(candidate.key()) {
                 contracts.push(candidate);
             }
@@ -917,12 +955,44 @@ fn contract_endpoints(
         let Role::Feign { service, base } = &shape.role else {
             continue;
         };
-        for contract in index.contracts(record) {
-            let contract_prefixes = contract
-                .shape
-                .prefixes
-                .clone()
-                .unwrap_or_else(|| vec![String::new()]);
+        let contracts = index.contracts(record);
+        let direct: FxHashSet<_> = index
+            .direct_contracts(record, true)
+            .into_iter()
+            .map(ResolvedShape::key)
+            .collect();
+        let method_ids = std::cell::OnceCell::<FxHashMap<_, _>>::new();
+        let id = |owner: &ResolvedShape<'_>, method: &MethodShape| {
+            method_ids
+                .get_or_init(|| {
+                    std::iter::once(record)
+                        .chain(contracts.iter().copied())
+                        .map(|item| (item.key(), route_method_ids(db, item)))
+                        .collect()
+                })
+                .get(&owner.key())?
+                .get(&method.full_range)
+                .copied()
+        };
+        for contract in &contracts {
+            if contract.shape.role != Role::Contract {
+                continue;
+            }
+            let Some(contract_prefixes) = nearest_contract_prefix(db, &contracts, contract) else {
+                continue;
+            };
+            // The Spring Feign contract parser rejects inherited type-level
+            // RequestMapping; do not invent a new transitive endpoint from
+            // such a client. Retain existing direct-contract behavior.
+            if !direct.contains(&contract.key())
+                && contracts.iter().any(|owner| {
+                    owner.shape.prefixes.is_some()
+                        && (owner.key() == contract.key()
+                            || contract_descends_from(db, owner, contract))
+                })
+            {
+                continue;
+            }
             let prefixes: Vec<String> = shape
                 .prefixes
                 .clone()
@@ -937,8 +1007,41 @@ fn contract_endpoints(
                 .shape
                 .methods
                 .iter()
-                .filter(|m| !m.verbs.is_empty())
+                .filter(|m| !m.verbs.is_empty() && !m.private_method && !m.static_method)
             {
+                let shadowed = std::iter::once(record)
+                    .chain(contracts.iter().copied())
+                    .filter(|other| other.key() != contract.key())
+                    .any(|other| {
+                        other
+                            .shape
+                            .methods
+                            .iter()
+                            .filter(|m| {
+                                !m.private_method && !m.static_method && same_arity_method(cm, m)
+                            })
+                            .any(|m| {
+                                if contract_descends_from(db, contract, other) {
+                                    return false;
+                                }
+                                let Some(root) = record.class else {
+                                    return !direct.contains(&contract.key());
+                                };
+                                let Some(own) = id(contract, cm) else {
+                                    return !direct.contains(&contract.key());
+                                };
+                                let Some(competing) = id(other, m) else {
+                                    return !direct.contains(&contract.key());
+                                };
+                                // A closer redeclaration (even without a mapping) or
+                                // unrelated competing signature can hide this Feign
+                                // method. Do not guess reflection enumeration order.
+                                route_overrides(db, root, competing).contains(&own)
+                            })
+                    });
+                if shadowed {
+                    continue;
+                }
                 push_endpoints(
                     out,
                     contract.file_id,
@@ -959,7 +1062,7 @@ fn contract_endpoints(
         .iter()
         .filter(|s| s.shape.role == Role::Implementation)
     {
-        inherited_endpoints(&index, shape, &mut inherited);
+        inherited_endpoints(db, &index, shape, &mut inherited);
     }
     if inherited.is_empty() {
         return;
@@ -997,8 +1100,162 @@ fn class_chain<'a, 's>(
     chain
 }
 
+/// Exact source declaration identity, using the already lowered declaration map.
+fn route_method_ids(
+    db: &dyn Db,
+    record: &ResolvedShape<'_>,
+) -> FxHashMap<TextRange, hir::MethodId> {
+    let Some(class) = record.class else {
+        return FxHashMap::default();
+    };
+    let Some(data) = hir::class_data(db, class) else {
+        return FxHashMap::default();
+    };
+    let Some(file) = workspace(db)
+        .files(db)
+        .get(record.file_id)
+        .map(|entry| entry.source)
+    else {
+        return FxHashMap::default();
+    };
+    let map = hir::source_map(db, file);
+    data.methods
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, method)| {
+            let ptr = map.get(method.decl?)?;
+            Some((
+                ptr.text_range(),
+                hir::MethodId {
+                    class,
+                    idx: idx as u32,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// An inherited implementation may satisfy a contract introduced by the
+/// concrete controller, not by the class declaring that method. Compare its
+/// parameters as seen from the controller before using Java override rules.
+fn route_overrides(
+    db: &dyn Db,
+    root: hir::ClassId,
+    method: hir::MethodId,
+) -> FxHashSet<hir::MethodId> {
+    use ide_db::overrides::{self, OverrideSource};
+    let matches = if root == method.class {
+        overrides::overridden_methods(db, method)
+    } else {
+        let Some(decl) = hir::method_data(db, method) else {
+            return FxHashSet::default();
+        };
+        if decl.flags.visibility() == hir::Visibility::Package {
+            let same_package = |class: hir::ClassId| {
+                let binary = class.binary_name(db);
+                binary
+                    .rsplit_once('/')
+                    .map(|(package, _)| package.to_owned())
+            };
+            if same_package(root) != same_package(method.class) {
+                return FxHashSet::default();
+            }
+        }
+        let root_ty = hir::this_ty(db, root);
+        let platform = hir::Platform::of_class(db, root);
+        let Some(args) = hir::all_super_tys(db, platform, &root_ty)
+            .into_iter()
+            .find_map(|ty| {
+                if let hir::Ty::Class(class, args) = ty {
+                    (class == method.class).then_some(args)
+                } else {
+                    None
+                }
+            })
+        else {
+            return FxHashSet::default();
+        };
+        let subst = hir::Subst::for_class(db, platform, method.class, &args);
+        let erase = overrides::raw_inherited_from_ty(db, &root_ty).contains(&method.class);
+        let signature = hir::method_sig(db, method);
+        let params: Vec<_> = signature
+            .params
+            .iter()
+            .map(|param| overrides::erase_if(db, platform, param.subst(&subst), erase))
+            .collect();
+        overrides::overridden_methods_of(
+            db,
+            &OverrideSource {
+                root: &root_ty,
+                class: root,
+                root_is_self: true,
+                name: &decl.name,
+                params: &params,
+                n_type_params: decl.type_params.len(),
+                method: Some(method),
+                is_anonymous: false,
+            },
+        )
+    };
+    matches
+        .methods
+        .into_iter()
+        .map(|m| m.method)
+        .filter(|id| *id != method)
+        .collect()
+}
+
+/// Declaration ancestry is checked only when two actual interface shapes
+/// compete for a route or type-level prefix.
+fn contract_descends_from(
+    db: &dyn Db,
+    child: &ResolvedShape<'_>,
+    ancestor: &ResolvedShape<'_>,
+) -> bool {
+    child
+        .class
+        .zip(ancestor.class)
+        .is_some_and(|(child, ancestor)| {
+            child != ancestor && hir::all_supers(db, child).contains(&ancestor)
+        })
+}
+
+/// A nearer interface-level prefix overrides the method owner's prefix.
+/// Incomparable conflicting prefixes have no reliable static winner.
+fn nearest_contract_prefix(
+    db: &dyn Db,
+    contracts: &[&ResolvedShape<'_>],
+    owner: &ResolvedShape<'_>,
+) -> Option<Vec<String>> {
+    let candidates: Vec<_> = contracts
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            candidate.shape.prefixes.is_some()
+                && (candidate.key() == owner.key() || contract_descends_from(db, candidate, owner))
+        })
+        .collect();
+    let mut nearest = candidates.iter().copied().filter(|candidate| {
+        !candidates
+            .iter()
+            .any(|other| contract_descends_from(db, other, candidate))
+    });
+    let Some(first) = nearest.next() else {
+        return Some(vec![String::new()]);
+    };
+    let prefixes = first.shape.prefixes.as_ref()?;
+    nearest
+        .all(|candidate| candidate.shape.prefixes.as_ref() == Some(prefixes))
+        .then(|| prefixes.clone())
+}
+
+fn same_arity_method(a: &MethodShape, b: &MethodShape) -> bool {
+    a.name == b.name && a.params == b.params
+}
+
 /// 具体控制器 `shape` 从父类链继承的端点：父类上带映射的方法、覆写继承的映射、契约的映射。
 fn inherited_endpoints<'a, 's>(
+    db: &dyn Db,
     index: &RouteShapeIndex<'a, 's>,
     shape: &'a ResolvedShape<'s>,
     out: &mut Vec<Endpoint>,
@@ -1009,46 +1266,106 @@ fn inherited_endpoints<'a, 's>(
     let prefix = chain
         .iter()
         .find_map(|record| record.shape.prefixes.clone());
-    // 链上任一类型实现的契约
-    let implemented: Vec<&TypeShape> = chain
+    let mut seen_contracts = FxHashSet::default();
+    let implemented: Vec<_> = chain
         .iter()
         .flat_map(|record| index.contracts(record))
-        .map(|contract| contract.shape)
+        .filter(|record| seen_contracts.insert(record.key()))
         .collect();
-    if chain.len() == 1 && implemented.is_empty() {
+    if chain.len() == 1
+        && !implemented
+            .iter()
+            .any(|contract| contract.shape.role == Role::Contract)
+    {
         return;
     }
-    // 每个签名只处理链上最近的声明：更近的覆写挡住更远的同名同参数方法
-    let mut seen: FxHashSet<(SmolStr, usize)> = FxHashSet::default();
+    // Ordinary inheritance with no potentially overriding declaration needs
+    // no signature or source-method queries at all.
+    let method_ids = std::cell::OnceCell::<FxHashMap<_, _>>::new();
+    let id = |record: &ResolvedShape<'_>, method: &MethodShape| {
+        method_ids
+            .get_or_init(|| {
+                chain
+                    .iter()
+                    .copied()
+                    .chain(implemented.iter().copied())
+                    .map(|record| (record.key(), route_method_ids(db, record)))
+                    .collect()
+            })
+            .get(&record.key())?
+            .get(&method.full_range)
+            .copied()
+    };
+    let resolved_ancestors = std::cell::OnceCell::new();
+    // Only an actual overriding declaration hides an ancestor method: same
+    // arity overloads must remain independent route targets.
+    let mut covered = FxHashSet::default();
     for (depth, current) in chain.iter().enumerate() {
         for method in &current.shape.methods {
-            if !seen.insert((method.name.clone(), method.params)) {
+            if covered.contains(&(current.key(), method.full_range)) {
                 continue;
+            }
+            let ancestors = &chain[depth + 1..];
+            let candidates = ancestors.iter().copied().chain(implemented.iter().copied());
+            let has_candidate = !method.private_method
+                && candidates.clone().any(|record| {
+                    record.shape.methods.iter().any(|candidate| {
+                        !candidate.private_method
+                            && method.static_method == candidate.static_method
+                            && (record.shape.is_class() || !candidate.verbs.is_empty())
+                            && same_arity_method(method, candidate)
+                    })
+                });
+            let matched = if has_candidate {
+                shape
+                    .class
+                    .zip(id(current, method))
+                    .map(|(root, own)| route_overrides(db, root, own))
+                    .unwrap_or_default()
+            } else {
+                FxHashSet::default()
+            };
+            let matches = |record: &ResolvedShape<'_>, candidate: &MethodShape| {
+                if method.private_method
+                    || candidate.private_method
+                    || method.static_method != candidate.static_method
+                    || !same_arity_method(method, candidate)
+                {
+                    return false;
+                }
+                if id(record, candidate).is_some_and(|id| matched.contains(&id)) {
+                    return true;
+                }
+                // The existing unique-source incomplete type heuristic can
+                // still pair parameterless methods: no unresolved parameter
+                // types can silently turn them into different overloads.
+                method.params == 0
+                    && record.class.is_none_or(|class| {
+                        resolved_ancestors
+                            .get_or_init(|| shape.class.map(|class| hir::all_supers(db, class)))
+                            .as_ref()
+                            .is_none_or(|known| !known.contains(&class))
+                    })
+            };
+            let mut inherited = None;
+            for record in ancestors {
+                for candidate in &record.shape.methods {
+                    if matches(record, candidate) {
+                        covered.insert((record.key(), candidate.full_range));
+                        if inherited.is_none() && !candidate.verbs.is_empty() {
+                            inherited = Some(candidate);
+                        }
+                    }
+                }
             }
             // 自己声明的映射由 `type_endpoints` 处理
             if depth == 0 && !method.verbs.is_empty() {
                 continue;
             }
-            let inherited = chain[depth + 1..]
-                .iter()
-                .flat_map(|a| a.shape.methods.iter())
-                .find(|m| {
-                    m.name == method.name && m.params == method.params && !m.verbs.is_empty()
-                });
-            if !method.verbs.is_empty() {
-                let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
-                push_endpoints(
-                    out,
-                    current.file_id,
-                    module,
-                    Side::Server,
-                    &shape.shape.name,
-                    method,
-                    method,
-                    &prefixes,
-                    Vec::new(),
-                );
-            } else if let Some(mapping) = inherited {
+            if !method.verbs.is_empty() || inherited.is_some() {
+                let mapping = inherited
+                    .filter(|_| method.verbs.is_empty())
+                    .unwrap_or(method);
                 let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
                 push_endpoints(
                     out,
@@ -1062,29 +1379,61 @@ fn inherited_endpoints<'a, 's>(
                     Vec::new(),
                 );
             } else {
-                for contract in &implemented {
-                    let Some(cm) = contract.methods.iter().find(|m| {
-                        m.name == method.name && m.params == method.params && !m.verbs.is_empty()
-                    }) else {
+                let candidates: Vec<_> = implemented
+                    .iter()
+                    .filter_map(|contract| {
+                        contract
+                            .shape
+                            .methods
+                            .iter()
+                            .find(|m| matches(contract, m) && !m.verbs.is_empty())
+                            .map(|m| (*contract, m))
+                    })
+                    .collect();
+                let mut selected: Option<(&MethodShape, Vec<String>)> = None;
+                let mut conflict = false;
+                for (contract, cm) in &candidates {
+                    // The nearer mapped override wins; an unannotated
+                    // override in an interface still inherits MVC metadata.
+                    if candidates
+                        .iter()
+                        .any(|(other, _)| contract_descends_from(db, other, contract))
+                    {
                         continue;
-                    };
-                    let contract_prefixes = contract
-                        .prefixes
+                    }
+                    let Some(prefixes) = prefix
                         .clone()
-                        .unwrap_or_else(|| vec![String::new()]);
-                    // 类自己的 `@RequestMapping` 优先，没有时用接口上的
-                    let prefixes = prefix.clone().unwrap_or(contract_prefixes);
-                    push_endpoints(
-                        out,
-                        current.file_id,
-                        module,
-                        Side::Server,
-                        &shape.shape.name,
-                        method,
-                        cm,
-                        &prefixes,
-                        Vec::new(),
-                    );
+                        .or_else(|| nearest_contract_prefix(db, &implemented, contract))
+                    else {
+                        conflict = true;
+                        break;
+                    };
+                    if let Some((previous, previous_prefixes)) = &selected {
+                        if previous.verbs != cm.verbs
+                            || previous.paths != cm.paths
+                            || previous_prefixes != &prefixes
+                        {
+                            conflict = true;
+                            break;
+                        }
+                    } else {
+                        selected = Some((*cm, prefixes));
+                    }
+                }
+                if !conflict {
+                    if let Some((cm, prefixes)) = selected {
+                        push_endpoints(
+                            out,
+                            current.file_id,
+                            module,
+                            Side::Server,
+                            &shape.shape.name,
+                            method,
+                            cm,
+                            &prefixes,
+                            Vec::new(),
+                        );
+                    }
                 }
             }
         }
@@ -2502,6 +2851,295 @@ interface Unique { String value(); }
         assert!(super::endpoints(&host.db, host.window_scope(2)).is_empty());
         assert!(super::endpoints(&host.db, host.window_scope(3)).is_empty());
         assert!(super::endpoints(&host.db, base_db::WindowScope::All).is_empty());
+    }
+
+    #[test]
+    fn inherited_routes_match_same_arity_overloads_by_java_signature() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Api.java
+package p;
+interface Api<T> {
+    @GetMapping("/sig/int") String find(int n);
+    @GetMapping("/sig/ref") String find(Arg a);
+    @GetMapping("/sig/generic") String generic(T t);
+    @GetMapping("/sig/fixed") String generic(int n);
+    @GetMapping("/sig/varargs") String many(Arg... values);
+    @GetMapping("/sig/array-int") String many(int[] values);
+}
+class Arg {}
+//- /p/Controller.java
+package p;
+@RestController class Controller implements Api<Arg> {
+    public String find(int n) { return ""; }
+    public String find(Arg a) { return ""; }
+    public String find(long n) { return ""; }
+    public String generic(Arg t) { return ""; }
+    public String generic(int n) { return ""; }
+    public String many(Arg[] values) { return ""; }
+    public String many(int[] values) { return ""; }
+}
+//- /p/Base.java
+package p;
+abstract class Base<T> {
+    @GetMapping("/base-int") public String get(int n) { return ""; }
+    @GetMapping("/base-ref") public String get(Arg a) { return ""; }
+    @GetMapping("/base-generic") public String generic(T t) { return ""; }
+    @GetMapping("/base-fixed") public String generic(int n) { return ""; }
+}
+//- /p/Child.java
+package p;
+@RestController @RequestMapping("/sig/child") class Child extends Base<Arg> {
+    @Override @PostMapping("/own-int") public String get(int n) { return ""; }
+    @Override public String generic(Arg t) { return ""; }
+    public String get(long n) { return ""; }
+}
+//- /p/InheritedApi.java
+package p;
+interface InheritedApi<T> { @GetMapping("/sig/add-interface") String inherited(T value); }
+//- /p/OtherBase.java
+package p;
+abstract class OtherBase<T> {
+    @GetMapping("/unrelated") public String other() { return ""; }
+    public String inherited(T value) { return ""; }
+}
+//- /p/OtherChild.java
+package p;
+@RestController class OtherChild extends OtherBase<Arg> implements InheritedApi<Arg> {}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let actual: Vec<_> = all
+            .iter()
+            .filter(|e| !e.is_client() && e.path.starts_with("/sig/"))
+            .collect();
+        let expected = [
+            ("GET /sig/int", "/p/Controller.java", "find(int"),
+            ("GET /sig/ref", "/p/Controller.java", "find(Arg"),
+            ("GET /sig/generic", "/p/Controller.java", "generic(Arg"),
+            ("GET /sig/fixed", "/p/Controller.java", "generic(int"),
+            ("GET /sig/varargs", "/p/Controller.java", "many(Arg"),
+            ("GET /sig/array-int", "/p/Controller.java", "many(int"),
+            ("POST /sig/child/own-int", "/p/Child.java", "get(int"),
+            ("GET /sig/child/base-ref", "/p/Base.java", "get(Arg"),
+            (
+                "GET /sig/child/base-generic",
+                "/p/Child.java",
+                "generic(Arg",
+            ),
+            ("GET /sig/child/base-fixed", "/p/Base.java", "generic(int"),
+            ("GET /sig/add-interface", "/p/OtherBase.java", "inherited(T"),
+        ];
+        for (route, file, marker) in expected {
+            let at = at(&fx, file, marker);
+            assert!(
+                actual.iter().any(|e| e.route() == route
+                    && e.file_id == at.file_id
+                    && e.focus_range.start() == at.offset),
+                "missing {route} {file} {marker}: {actual:?}"
+            );
+        }
+        assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    }
+
+    #[test]
+    fn unresolved_and_unrelated_same_arity_methods_do_not_inherit_routes() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /a/Arg.java
+package a; public class Arg {}
+//- /b/Arg.java
+package b; public class Arg {}
+//- /p/Api.java
+package p;
+interface Api {
+    @GetMapping("/sig/correct") String find(a.Arg a);
+    @GetMapping("/sig/unknown-a") String find(Missing a);
+}
+//- /p/Controller.java
+package p;
+@RestController abstract class Controller implements Api {
+    public String find(b.Arg a) { return ""; }
+    public String find(Unknown a) { return ""; }
+}
+//- /p/Child.java
+package p;
+@RestController class Child extends Controller {
+    public String find(a.Arg a) { return ""; }
+}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let actual: Vec<_> = all
+            .iter()
+            .filter(|e| !e.is_client() && e.path.starts_with("/sig/"))
+            .collect();
+        assert_eq!(actual.len(), 1, "{actual:?}");
+        assert_eq!(actual[0].route(), "GET /sig/correct");
+        assert_eq!(actual[0].file_id, fx.file_by_path("/p/Child.java").file_id);
+    }
+
+    #[test]
+    fn transitive_generic_diamond_contracts_deduplicate_and_override_routes() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Root.java
+package p;
+interface Root<T> {
+    @GetMapping("/trans/root") String read(T value);
+    @GetMapping("/trans/fixed") String read(int value);
+    @GetMapping("/trans/old") String changed(T value);
+    @GetMapping("/trans/plain") String plain(T value);
+}
+class Arg {}
+//- /p/Middle.java
+package p;
+interface Middle<T> extends Root<T> {
+    @Override @GetMapping("/trans/new") String changed(T value);
+}
+//- /p/Left.java
+package p; interface Left<T> extends Middle<T> {}
+//- /p/Right.java
+package p; interface Right<T> extends Middle<T> {}
+//- /p/Diamond.java
+package p; interface Diamond extends Left<Arg>, Right<Arg> {}
+//- /p/Controller.java
+package p;
+@RestController class Controller implements Diamond {
+    public String read(Arg value){ return ""; }
+    public String read(int value){ return ""; }
+    public String changed(Arg value){ return ""; }
+    public String plain(Arg value){ return ""; }
+}
+//- /p/Client.java
+package p;
+@FeignClient("svc") interface Client extends Left<Arg> {}
+//- /p/DiamondClient.java
+package p;
+@FeignClient("svc") interface DiamondClient extends Diamond {}
+//- /p/RejectedClient.java
+package p;
+@FeignClient("svc") interface RejectedClient extends Root<Arg> {
+    @Override String plain(Arg value);
+}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let routes = ["/trans/root", "/trans/fixed", "/trans/new", "/trans/plain"];
+        for name in ["Controller", "Client", "DiamondClient"] {
+            let found: Vec<_> = all
+                .iter()
+                .filter(|e| e.class_name.as_deref() == Some(name))
+                .collect();
+            assert_eq!(found.len(), routes.len(), "{name}: {found:?}");
+            for path in routes {
+                assert!(
+                    found.iter().any(|e| e.path == path),
+                    "{name} missing {path}: {found:?}"
+                );
+            }
+        }
+        assert!(
+            !all.iter()
+                .any(|e| e.class_name.as_deref() == Some("RejectedClient")
+                    && e.path == "/trans/plain"),
+            "{all:?}"
+        );
+        let source = fx.file_by_path("/p/Middle.java").file_id;
+        assert!(
+            all.iter()
+                .filter(|e| e.is_client() && e.path == "/trans/new")
+                .all(|e| e.file_id == source),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn transitive_conflicting_sibling_routes_are_not_guessed_and_nearer_prefix_wins() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/First.java
+package p;
+interface First { @GetMapping("/conflict/first") String read(int value); }
+//- /p/Second.java
+package p;
+interface Second { @GetMapping("/conflict/second") String read(int value); }
+//- /p/Both.java
+package p; interface Both extends First, Second {}
+//- /p/ConflictController.java
+package p;
+@RestController class ConflictController implements Both { public String read(int value){return "";} }
+//- /p/ConflictClient.java
+package p;
+@FeignClient("svc") interface ConflictClient extends Both {}
+//- /p/PrefixRoot.java
+package p;
+@RequestMapping("/root-prefix") interface PrefixRoot { @GetMapping("/value") String read(int value); }
+//- /p/PrefixMiddle.java
+package p;
+@RequestMapping("/middle-prefix") interface PrefixMiddle extends PrefixRoot {}
+//- /p/PrefixLeaf.java
+package p; interface PrefixLeaf extends PrefixMiddle {}
+//- /p/PrefixController.java
+package p;
+@RestController class PrefixController implements PrefixLeaf { public String read(int value){return "";} }
+//- /p/PrefixClient.java
+package p;
+@FeignClient("svc") interface PrefixClient extends PrefixLeaf {}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        // Runtime MVC and Feign choose different sibling declarations; do
+        // not invent both routes or rely on reflection enumeration order.
+        assert!(
+            !all.iter().any(|e| e.path.starts_with("/conflict/")),
+            "{all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|e| e.path == "/middle-prefix/value" && !e.is_client()),
+            "{all:?}"
+        );
+        assert!(
+            !all.iter().any(|e| e.path == "/root-prefix/value"
+                || e.path == "/middle-prefix/value" && e.is_client()),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn transitive_unannotated_redeclarations_and_unresolved_bridges_remain_safe() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Root.java
+package p;
+interface Root { @GetMapping("/plain/value") String value(int n); }
+//- /p/Bridge.java
+package p;
+interface Bridge extends Root { @Override String value(int n); }
+//- /p/Leaf.java
+package p; interface Leaf extends Bridge {}
+//- /p/Controller.java
+package p;
+@RestController class Controller implements Leaf { public String value(int n){return "";} }
+//- /p/Client.java
+package p;
+@FeignClient("svc") interface Client extends Leaf {}
+//- /p/Unknown.java
+package p;
+@RestController class Unknown implements missing.Leaf { public String value(int n){return "";} }
+//- /p/Unresolved.java
+package p;
+@RestController class Unresolved implements UnresolvedBridge { public String value(int n){return "";} }
+//- /other/UnresolvedBridge.java
+package other; public interface UnresolvedBridge extends p.Leaf {}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let found: Vec<_> = all.iter().filter(|e| e.path == "/plain/value").collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(!found[0].is_client());
+        assert_eq!(found[0].class_name.as_deref(), Some("Controller"));
     }
 
     /// #182：抽象基类上的处理方法，用具体子类的类级前缀，端点在基类的方法声明上。

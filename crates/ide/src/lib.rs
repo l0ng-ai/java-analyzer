@@ -39,6 +39,8 @@ mod move_refactoring;
 #[cfg(test)]
 mod move_refactoring_tests;
 mod navigation;
+#[cfg(test)]
+mod reference_receiver_tests;
 mod references;
 mod rename;
 mod signature_help;
@@ -661,10 +663,16 @@ fn source_warmup_workers(file_count: usize) -> usize {
 }
 
 fn warm_source_declarations(db: &RootDatabase, files: &[(FileId, SourceFile)], workers: usize) {
+    let spring = beans::uses_spring(db, files);
     let warm = |db: &RootDatabase, files: &[(FileId, SourceFile)]| {
-        for (_, file) in files {
+        for &(_, file) in files {
             salsa::Database::unwind_if_revision_cancelled(db);
-            hir::item_tree(db, *file);
+            base_db::sharing_parse(file, || {
+                hir::item_tree(db, file);
+                if spring {
+                    beans::warm_bean_syntax(db, file);
+                }
+            });
         }
     };
     if workers == 1 {
@@ -947,6 +955,7 @@ impl Analysis {
                 &self.usages,
                 position,
                 include_declaration,
+                false,
             )
             .map(|mut refs| {
                 refs.extend(references::config_keys_of(db, self.scope, position));
@@ -971,11 +980,13 @@ impl Analysis {
     }
 
     /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
+    /// `skip_unrelated_modules`: see [`ide_db::search::find_usages`]
     pub fn find_usages(
         &self,
         position: FilePosition,
         scope: UsagesScope,
         include_declaration: bool,
+        skip_unrelated_modules: bool,
     ) -> Cancellable<Option<FindUsages>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration)
@@ -990,6 +1001,7 @@ impl Analysis {
                 position,
                 scope,
                 include_declaration,
+                skip_unrelated_modules,
             )
             .map(|mut found| {
                 found
@@ -1583,7 +1595,8 @@ impl Analysis {
         })
     }
 
-    /// 一个 code lens 的数量。
+    /// 一个 code lens 的数量。The list of [`Self::find_all_refs`] can be longer: this one leaves out the
+    /// modules that cannot use the declaration.
     pub fn code_lens_count(
         &self,
         position: FilePosition,

@@ -88,6 +88,15 @@ impl AssistCtx<'_> {
         hir::Platform::of_file(self.db, self.file)
     }
 
+    /// 去掉两端空白的选区。没有选区或者只选了空白时为 `None`。
+    fn trimmed_selection(&self) -> Option<TextRange> {
+        let selected = &self.text[usize::from(self.range.start())..usize::from(self.range.end())];
+        let trimmed = selected.trim_start();
+        let start = self.range.start() + TextSize::of(selected) - TextSize::of(trimmed);
+        let range = TextRange::at(start, TextSize::of(trimmed.trim_end()));
+        (!range.is_empty()).then_some(range)
+    }
+
     fn assist(
         &self,
         id: &'static str,
@@ -1095,16 +1104,9 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         (expr, range)
     } else {
         // 选区去掉两端空白后必须正好是一个表达式
-        let selected = &ctx.text[usize::from(ctx.range.start())..usize::from(ctx.range.end())];
-        let leading = selected.len() - selected.trim_start().len();
-        let trailing = selected.len() - selected.trim_end().len();
-        let range = TextRange::new(
-            ctx.range.start() + TextSize::from(leading as u32),
-            ctx.range.end() - TextSize::from(trailing as u32),
-        );
-        if range.is_empty() {
+        let Some(range) = ctx.trimmed_selection() else {
             return;
-        }
+        };
         let Some(expr) = syntax::algo::find_node_at_range::<ast::Expr>(&ctx.root, range) else {
             return;
         };

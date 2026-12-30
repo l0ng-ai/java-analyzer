@@ -472,6 +472,9 @@ pub struct CallInfo {
     /// (see [`Call::tentative`]). Diagnostics that need a definite callee must check
     /// this, navigation (hover, signature help) is fine with guesses.
     pub choice_certain: bool,
+    /// A definitely selected invocation used variable arity, rather than
+    /// passing an existing array in the fixed-arity phase.
+    pub varargs_expanded: bool,
 }
 
 /// 一个体的推断结果，范围都相对于推断时用的子树（见 [`BodySource`]）：体之外的编辑

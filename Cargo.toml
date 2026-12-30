@@ -5,7 +5,7 @@ members = ["crates/*", "xtask"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.3.38"
+version = "0.3.39"
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"
@@ -20,8 +20,8 @@ classfile = { path = "crates/classfile" }
 dap = { path = "crates/dap" }
 decompiler = { path = "crates/decompiler" }
 project-model = { path = "crates/project-model" }
-hir-def = { path = "crates/hir-def" }
-hir-ty = { path = "crates/hir-ty" }
+hir-def = { path = "crates/hir-def", default-features = false }
+hir-ty = { path = "crates/hir-ty", default-features = false }
 hir = { path = "crates/hir" }
 ide-db = { path = "crates/ide-db" }
 ide-completion = { path = "crates/ide-completion" }

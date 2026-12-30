@@ -1,7 +1,7 @@
 //! 代码片段求值：`evaluate` 请求（悬停除外）里的声明、块、`if`、循环、`break` / `continue`、
 //! `return` 和表达式语句。条件断点、日志断点和悬停只接受单个表达式，不走这里。
 //!
-//! - 单个表达式仍然走 `Session::eval_text`；只有不能当作一个表达式解析的文本才按片段解析。
+//! - 单个表达式仍然走 `Session::eval_text`（显式 REPL 赋值除外）；不能当作单表达式解析的文本才按片段解析。
 //! - 执行之前先检查整个片段（`Checker`）：有不支持的语法、或者给片段以外的变量赋值时，什么都不执行就报错。
 //! - 片段的局部变量存在调试器这边，只在这次求值里有效，遮蔽栈帧里的同名变量。
 //! - 整个片段共用一个时限，语句之间、每次循环、每次调用方法都检查。
@@ -533,6 +533,19 @@ impl Checker {
     }
 }
 
+/// Accept only an outer assignment, optionally parenthesized. The
+/// evaluator restricts compound writes to primitive frame locals.
+fn program_assignment(mut expr: ast::Expr) -> Option<ast::AssignExpr> {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        expr = paren.expr()?;
+    }
+    let ast::Expr::AssignExpr(assignment) = expr else {
+        return None;
+    };
+    let op = assignment.op_token()?.kind();
+    (op == SyntaxKind::EQ || compound_operator(op).is_some()).then_some(assignment)
+}
+
 fn is_final(modifiers: Option<ast::ModifierList>) -> bool {
     modifiers.is_some_and(|m| m.has(SyntaxKind::FINAL_KW))
 }
@@ -565,7 +578,7 @@ fn assigned(expr: &ast::Expr) -> Option<Option<ast::Expr>> {
 }
 
 /// `x` 或 `(x)` 里的名字。
-fn variable_name(expr: &ast::Expr) -> Option<String> {
+pub(crate) fn variable_name(expr: &ast::Expr) -> Option<String> {
     match expr {
         ast::Expr::ParenExpr(paren) => variable_name(&paren.expr()?),
         ast::Expr::NameExpr(name) => Some(name.name_ref()?.text().to_string()),
@@ -616,8 +629,36 @@ fn incompatible(from: &str, to: &str) -> String {
 // ---------------------------------------------------------------
 
 impl Session {
+    /// A single explicit console assignment is a debugger write, unlike a
+    /// watch or a fragment. Check both operands before executing any part of
+    /// an unsupported syntax expression (e.g. a nested assignment).
+    fn eval_repl_assignment(
+        &mut self,
+        cx: &mut Cx,
+        assignment: &ast::AssignExpr,
+    ) -> anyhow::Result<Val> {
+        let checker = Checker::default();
+        checker
+            .expression(assignment.lhs())
+            .map_err(anyhow::Error::msg)?;
+        checker
+            .expression(assignment.rhs())
+            .map_err(anyhow::Error::msg)?;
+        let op = assignment.op_token().context(incomplete())?.kind();
+        if let Some(binary) = compound_operator(op) {
+            self.compound_assign_local(cx, assignment, binary)
+        } else {
+            self.assign_in_program(cx, assignment)
+        }
+    }
+
     /// 求值一个表达式或者一个代码片段。
-    pub(crate) fn eval_source(&mut self, cx: &mut Cx, text: &str) -> anyhow::Result<Val> {
+    pub(crate) fn eval_source(
+        &mut self,
+        cx: &mut Cx,
+        text: &str,
+        repl: bool,
+    ) -> anyhow::Result<Val> {
         // 适配器求值时不处理别的请求，整个片段（连同检查）最多占用它和一次方法调用一样久
         let deadline = Instant::now() + INVOKE_TIMEOUT;
         let error = match eval::parse(text) {
@@ -631,8 +672,29 @@ impl Session {
             {
                 String::new()
             }
-            Ok(_) => return self.eval_text(cx, text),
-            Err(error) => error,
+            Ok(expr) => {
+                if repl {
+                    if let Some(assignment) = program_assignment(expr) {
+                        return self.eval_repl_assignment(cx, &assignment);
+                    }
+                }
+                return self.eval_text(cx, text);
+            }
+            Err(error) => {
+                // A single optional trailing semicolon is normal console input,
+                // but do not enable program writes in multi-statement fragments.
+                if repl {
+                    if let Some(assignment) = text
+                        .trim_end()
+                        .strip_suffix(';')
+                        .and_then(|text| eval::parse(text).ok())
+                        .and_then(program_assignment)
+                    {
+                        return self.eval_repl_assignment(cx, &assignment);
+                    }
+                }
+                error
+            }
         };
         let statements = parse(text, error).map_err(anyhow::Error::msg)?;
         cx.fragment = Some(Fragment {

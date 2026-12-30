@@ -3,7 +3,7 @@
 use hir_def::{GenericOwner, MethodId};
 use syntax::ast::{self, AstNode};
 
-use super::{bounds::*, lambda_values, poly_args::*};
+use super::{bounds::*, lambda_values, poly_args::*, switch_values};
 use crate::{
     infer::{
         expr::{is_diamond_new_expr, lambda_shape_fits, unparen_lambda},
@@ -496,6 +496,9 @@ impl InferCtx<'_> {
                         .into_iter()
                         .flatten()
                         .any(|e| self.is_poly_call(&e))
+            }
+            ast::Expr::SwitchExpr(switch) => {
+                switch_values(switch).iter().any(|e| self.is_poly_call(e))
             }
             ast::Expr::MethodCall(c) if c.type_arg_list().is_none() => c
                 .arg_list()

@@ -101,6 +101,48 @@ fn close(client: &Client, url: &Url) {
     );
 }
 
+/// 两个窗口各自收到自己打开的文件的诊断。同一个文件可以同时在两个窗口打开。
+#[test]
+fn pushed_diagnostics_follow_open_documents() {
+    let text = "package app; class A { Missing value; }";
+    let project = TempProject::new(&[
+        ("one/java-analyzer.toml", CONFIG),
+        ("one/src/app/A.java", text),
+        ("two/java-analyzer.toml", CONFIG),
+        (
+            "two/src/app/B.java",
+            "package app; class B { Other value; }",
+        ),
+    ]);
+    let daemon = daemon();
+    let mut one = connect(&daemon, &project.path("one"));
+    let a = project.url("one/src/app/A.java");
+    let b = project.url("two/src/app/B.java");
+    let publish = "textDocument/publishDiagnostics";
+    one.open(&a, text);
+    one.wait_notification(publish, |p| p["uri"] == json!(a));
+
+    let mut two = connect(&daemon, &project.path("two"));
+    two.open(&b, "package app; class B { Other value; }");
+    two.wait_notification(publish, |p| p["uri"] == json!(b));
+    wait_imported(&mut one, &project.path("one"));
+    for (client, own) in [(&one, &a), (&two, &b)] {
+        for n in &client.notifications {
+            if n.method == publish {
+                assert_eq!(n.params["uri"], json!(own));
+            }
+        }
+    }
+
+    // 文本没有变化，新打开它的窗口也要收到一份。
+    two.open(&a, text);
+    two.wait_notification(publish, |p| p["uri"] == json!(a));
+    close(&two, &a);
+    two.wait_notification(publish, |p| p["uri"] == json!(a) && p["version"].is_null());
+    drop((one, two));
+    daemon.join();
+}
+
 /// 另一个窗口里排在前面的类、端点超过一次返回的上限时，不能把自己的挤掉。
 #[test]
 fn symbols_and_endpoints_are_not_crowded_out() {

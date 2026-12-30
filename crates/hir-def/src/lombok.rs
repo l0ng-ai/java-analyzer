@@ -331,6 +331,92 @@ fn capitalize(name: &str) -> String {
     }
 }
 
+// Lombok capitalizes Java UTF-16 code units, not a Unicode string's
+// full uppercase expansion. Java's simple uppercase/titlecase mappings
+// differ from Rust's full uppercase for a handful of BMP characters.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Capitalization {
+    #[default]
+    Basic,
+    BeanSpec,
+}
+
+impl Capitalization {
+    fn capitalize(self, name: &str) -> String {
+        let mut chars = name.chars();
+        let Some(first) = chars.next() else {
+            return String::new();
+        };
+        if first.len_utf16() != 1 || !first.is_lowercase() {
+            return name.to_owned();
+        }
+        let rest = chars.as_str();
+        let second = chars.next();
+        let second_upper = second.is_some_and(|c| c.len_utf16() == 1 && c.is_uppercase());
+        if self == Self::BeanSpec && second_upper {
+            return name.to_owned();
+        }
+        let use_upper = chars.next().is_some()
+            && (second.is_some_and(is_titlecase) || self == Self::Basic && second_upper);
+        let c = if use_upper {
+            java_simple_uppercase(first)
+        } else {
+            java_simple_titlecase(first)
+        };
+        let mut result = String::with_capacity(name.len());
+        result.push(c);
+        result.push_str(rest);
+        result
+    }
+}
+
+fn is_titlecase(c: char) -> bool {
+    matches!(c, '\u{1c5}' | '\u{1c8}' | '\u{1cb}' | '\u{1f2}'
+        | '\u{1f88}'..='\u{1f8f}' | '\u{1f98}'..='\u{1f9f}' | '\u{1fa8}'..='\u{1faf}'
+        | '\u{1fbc}' | '\u{1fcc}' | '\u{1ffc}')
+}
+
+fn java_simple_uppercase(c: char) -> char {
+    match c {
+        // Greek vowels with ypogegrammeni have a one-character uppercase
+        // even though their full uppercase mapping expands.
+        '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' => {
+            char::from_u32(c as u32 + 8).unwrap_or(c)
+        }
+        '\u{1fb3}' => '\u{1fbc}',
+        '\u{1fc3}' => '\u{1fcc}',
+        '\u{1ff3}' => '\u{1ffc}',
+        _ => {
+            let mut upper = c.to_uppercase();
+            let first = upper.next().unwrap_or(c);
+            if upper.next().is_none() {
+                first
+            } else {
+                c
+            }
+        }
+    }
+}
+
+fn java_simple_titlecase(c: char) -> char {
+    match c {
+        // Latin digraphs have distinct titlecase characters.
+        '\u{1c6}' => '\u{1c5}',
+        '\u{1c9}' => '\u{1c8}',
+        '\u{1cc}' => '\u{1cb}',
+        '\u{1f3}' => '\u{1f2}',
+        // Mkhedruli has an uppercase form but no titlecase mapping.
+        '\u{10d0}'..='\u{10fa}' | '\u{10fd}'..='\u{10ff}' => c,
+        _ => java_simple_uppercase(c),
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AccessorNaming {
+    no_is_prefix: bool,
+    capitalization: Capitalization,
+}
+
 fn is_boolean(ty: &TypeRef) -> bool {
     matches!(ty, TypeRef::Primitive(PrimitiveType::Boolean))
 }
@@ -346,27 +432,43 @@ fn boolean_property(name: &str) -> Option<&str> {
     .then_some(rest)
 }
 
-pub(crate) fn getter_name(field: &FieldData) -> Name {
-    if is_boolean(&field.ty) {
+fn getter_name(field: &FieldData, naming: AccessorNaming) -> Name {
+    if is_boolean(&field.ty) && !naming.no_is_prefix {
         match boolean_property(&field.name) {
             Some(_) => field.name.clone(),
-            None => Name::new(format!("is{}", capitalize(&field.name))),
+            None => Name::new(format!(
+                "is{}",
+                naming.capitalization.capitalize(&field.name)
+            )),
         }
     } else {
-        Name::new(format!("get{}", capitalize(&field.name)))
+        Name::new(format!(
+            "get{}",
+            naming.capitalization.capitalize(&field.name)
+        ))
     }
 }
 
-pub(crate) fn setter_name(field: &FieldData) -> Name {
-    let property = match boolean_property(&field.name) {
-        Some(rest) if is_boolean(&field.ty) => rest.to_owned(),
-        _ => capitalize(&field.name),
-    };
-    Name::new(format!("set{property}"))
+fn accessor_suffix(field: &FieldData, naming: AccessorNaming) -> String {
+    match boolean_property(&field.name) {
+        Some(rest) if is_boolean(&field.ty) && !naming.no_is_prefix => rest.to_owned(),
+        _ => naming.capitalization.capitalize(&field.name),
+    }
 }
 
-fn with_name(field: &FieldData) -> Name {
-    Name::new(format!("with{}", capitalize(&field.name)))
+fn setter_name(field: &FieldData, naming: AccessorNaming) -> Name {
+    Name::new(format!("set{}", accessor_suffix(field, naming)))
+}
+
+fn with_name(field: &FieldData, naming: AccessorNaming) -> Name {
+    Name::new(format!("with{}", accessor_suffix(field, naming)))
+}
+
+// Use the same per-file naming configuration for synthesis and refactoring.
+fn accessor_naming_in_class(db: &dyn base_db::Db, class: crate::data::ClassId) -> AccessorNaming {
+    crate::index::class_source_file(db, class).map_or_else(AccessorNaming::default, |file| {
+        crate::index::lombok_config(db, file.dir(db).clone()).accessor_naming()
+    })
 }
 
 /// 从字段合成出来的访问器的种类（名字怎样由字段名推出来）。
@@ -383,14 +485,37 @@ pub enum AccessorKind {
 }
 
 impl AccessorKind {
+    /// A field rename must not leave configured generated names behind when
+    /// it cannot determine how to rename a particular accessor.
+    pub fn uses_beanspec_in_class(db: &dyn base_db::Db, class: crate::data::ClassId) -> bool {
+        accessor_naming_in_class(db, class).capitalization == Capitalization::BeanSpec
+    }
+
     /// 合成方法 `method` 是字段 `field` 的哪种访问器。
     pub fn of(field: &FieldData, method: &MethodData) -> Option<AccessorKind> {
+        Self::of_with_config(field, method, AccessorNaming::default())
+    }
+
+    pub fn of_in_class(
+        db: &dyn base_db::Db,
+        class: crate::data::ClassId,
+        field: &FieldData,
+        method: &MethodData,
+    ) -> Option<Self> {
+        Self::of_with_config(field, method, accessor_naming_in_class(db, class))
+    }
+
+    fn of_with_config(
+        field: &FieldData,
+        method: &MethodData,
+        naming: AccessorNaming,
+    ) -> Option<Self> {
         let arity = method.params.len();
-        if arity == 0 && method.name == getter_name(field) {
+        if arity == 0 && method.name == getter_name(field, naming) {
             Some(AccessorKind::Getter)
-        } else if arity == 1 && method.name == setter_name(field) {
+        } else if arity == 1 && method.name == setter_name(field, naming) {
             Some(AccessorKind::Setter)
-        } else if arity == 1 && method.name == with_name(field) {
+        } else if arity == 1 && method.name == with_name(field, naming) {
             Some(AccessorKind::Wither)
         } else if arity <= 1 && method.name == field.name {
             Some(AccessorKind::SameName)
@@ -401,10 +526,23 @@ impl AccessorKind {
 
     /// 字段（按它的名字和类型）对应的这种访问器的名字。
     pub fn name_for(self, field: &FieldData) -> Name {
+        self.name_for_with_config(field, AccessorNaming::default())
+    }
+
+    pub fn name_for_in_class(
+        self,
+        db: &dyn base_db::Db,
+        class: crate::data::ClassId,
+        field: &FieldData,
+    ) -> Name {
+        self.name_for_with_config(field, accessor_naming_in_class(db, class))
+    }
+
+    fn name_for_with_config(self, field: &FieldData, naming: AccessorNaming) -> Name {
         match self {
-            AccessorKind::Getter => getter_name(field),
-            AccessorKind::Setter => setter_name(field),
-            AccessorKind::Wither => with_name(field),
+            AccessorKind::Getter => getter_name(field, naming),
+            AccessorKind::Setter => setter_name(field, naming),
+            AccessorKind::Wither => with_name(field, naming),
             AccessorKind::SameName => field.name.clone(),
         }
     }
@@ -412,15 +550,34 @@ impl AccessorKind {
     /// 反推：要让这种访问器叫 `accessor`，字段应当叫什么。推不出来（前缀不对、
     /// 剩下的部分为空）时返回 `None`。`field` 提供类型和原来的命名风格。
     pub fn field_name_for(self, field: &FieldData, accessor: &str) -> Option<Name> {
+        self.field_name_for_with_config(field, accessor, AccessorNaming::default())
+    }
+
+    pub fn field_name_for_in_class(
+        self,
+        db: &dyn base_db::Db,
+        class: crate::data::ClassId,
+        field: &FieldData,
+        accessor: &str,
+    ) -> Option<Name> {
+        self.field_name_for_with_config(field, accessor, accessor_naming_in_class(db, class))
+    }
+
+    fn field_name_for_with_config(
+        self,
+        field: &FieldData,
+        accessor: &str,
+        naming: AccessorNaming,
+    ) -> Option<Name> {
         let rest = match self {
             AccessorKind::SameName => return Some(Name::new(accessor)),
             AccessorKind::Getter => accessor
                 .strip_prefix("get")
-                .filter(|_| !is_boolean(&field.ty))
+                .filter(|_| !is_boolean(&field.ty) || naming.no_is_prefix)
                 .or_else(|| {
                     accessor
                         .strip_prefix("is")
-                        .filter(|_| is_boolean(&field.ty))
+                        .filter(|_| is_boolean(&field.ty) && !naming.no_is_prefix)
                 }),
             AccessorKind::Setter => accessor.strip_prefix("set"),
             AccessorKind::Wither => accessor.strip_prefix("with"),
@@ -443,13 +600,17 @@ impl AccessorKind {
         } else {
             [plain, prefixed]
         };
-        candidates.into_iter().map(Name::new).find(|candidate| {
-            let renamed = FieldData {
-                name: candidate.clone(),
-                ..field.clone()
-            };
-            self.name_for(&renamed) == accessor
-        })
+        candidates
+            .into_iter()
+            .chain((naming.capitalization == Capitalization::BeanSpec).then(|| rest.to_owned()))
+            .map(Name::new)
+            .find(|candidate| {
+                let renamed = FieldData {
+                    name: candidate.clone(),
+                    ..field.clone()
+                };
+                self.name_for_with_config(&renamed, naming) == accessor
+            })
     }
 }
 
@@ -465,7 +626,9 @@ pub struct LombokConfig {
     pub fluent: Option<bool>,
     /// `lombok.accessors.prefix`（`+=` 追加、`-=` 删除、`clear` 清空）
     pub prefixes: Vec<String>,
-    /// `lombok.getter.noIsPrefix`：boolean 字段的 getter 也用 `get` 前缀
+    /// `lombok.accessors.capitalization` (basic by default).
+    pub(crate) capitalization: Capitalization,
+    /// `lombok.getter.noIsPrefix`：boolean 字段的 getter、setter、wither 命名同普通字段
     pub no_is_prefix: bool,
     /// `lombok.log.fieldName`
     pub log_field_name: Option<String>,
@@ -483,6 +646,8 @@ pub struct LombokConfig {
     pub default_final: bool,
     /// `lombok.fieldDefaults.defaultPrivate`：没写 `@FieldDefaults(level = ...)` 时包级访问的实例字段是私有的
     pub default_private: bool,
+    /// `lombok.noArgsConstructor.extraPrivate`: add an extra private no-args constructor.
+    pub extra_private_no_args: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
     /// 同上，可能改变生成的其他成员
@@ -492,6 +657,13 @@ pub struct LombokConfig {
 }
 
 impl LombokConfig {
+    fn accessor_naming(&self) -> AccessorNaming {
+        AccessorNaming {
+            no_is_prefix: self.no_is_prefix,
+            capitalization: self.capitalization,
+        }
+    }
+
     /// 文件里写了 `config.stopBubbling = true`：再往上的目录里的 `lombok.config` 不再生效。
     pub fn stops_bubbling(text: &str) -> bool {
         config_lines(text).any(|line| {
@@ -510,12 +682,14 @@ impl LombokConfig {
                 continue;
             }
             // Imported config files may override inherited values. Until imports
-            // are resolved, do not infer an instance logger from an older file.
+            // are resolved, do not infer an instance logger or an extra
+            // private constructor from an older file.
             if line
                 .strip_prefix("import")
                 .is_some_and(|rest| rest.starts_with(char::is_whitespace))
             {
                 self.log_field_is_instance = false;
+                self.extra_private_no_args = false;
                 continue;
             }
             let cleared = line.strip_prefix("clear");
@@ -524,6 +698,9 @@ impl LombokConfig {
                     "lombok.accessors.chain" => self.chain = None,
                     "lombok.accessors.fluent" => self.fluent = None,
                     "lombok.accessors.prefix" => self.prefixes.clear(),
+                    "lombok.accessors.capitalization" => {
+                        self.capitalization = Capitalization::Basic
+                    }
                     "lombok.getter.noisprefix" => self.no_is_prefix = false,
                     "lombok.log.fieldname" => self.log_field_name = None,
                     "lombok.log.fieldisstatic" => self.log_field_is_instance = false,
@@ -533,6 +710,7 @@ impl LombokConfig {
                     "lombok.fieldnameconstants.uppercase" => self.uppercase_constants = false,
                     "lombok.fielddefaults.defaultfinal" => self.default_final = false,
                     "lombok.fielddefaults.defaultprivate" => self.default_private = false,
+                    "lombok.noargsconstructor.extraprivate" => self.extra_private_no_args = false,
                     _ => {}
                 }
                 continue;
@@ -552,6 +730,13 @@ impl LombokConfig {
             match (config_key(key).as_str(), op) {
                 ("lombok.accessors.chain", '=') => self.chain = Some(flag),
                 ("lombok.accessors.fluent", '=') => self.fluent = Some(flag),
+                ("lombok.accessors.capitalization", '=') => match raw {
+                    "BASIC" | "basic" | "Basic" => self.capitalization = Capitalization::Basic,
+                    "BEANSPEC" | "beanspec" | "Beanspec" => {
+                        self.capitalization = Capitalization::BeanSpec;
+                    }
+                    _ => {} // Invalid enum values leave inherited configuration intact.
+                },
                 ("lombok.accessors.prefix", '+') => {
                     if !self.prefixes.iter().any(|p| p == value) {
                         self.prefixes.push(value.to_owned());
@@ -559,7 +744,9 @@ impl LombokConfig {
                 }
                 ("lombok.accessors.prefix", '-') => self.prefixes.retain(|p| p != value),
                 ("lombok.accessors.prefix", '=') => self.prefixes = vec![value.to_owned()],
-                ("lombok.getter.noisprefix", '=') => self.no_is_prefix = flag,
+                ("lombok.getter.noisprefix", '=') => {
+                    self.no_is_prefix = raw.eq_ignore_ascii_case("true")
+                }
                 ("lombok.log.fieldname", '=') if !value.is_empty() => {
                     self.log_field_name = Some(value.to_owned())
                 }
@@ -585,6 +772,9 @@ impl LombokConfig {
                 }
                 ("lombok.fielddefaults.defaultprivate", '=') => {
                     self.default_private = raw.eq_ignore_ascii_case("true")
+                }
+                ("lombok.noargsconstructor.extraprivate", '=') => {
+                    self.extra_private_no_args = raw.eq_ignore_ascii_case("true")
                 }
                 _ => {}
             }
@@ -626,6 +816,8 @@ pub(crate) fn config_key(key: &str) -> String {
 /// 降级时收集的、`ClassData` 里没有而 Lombok 需要的信息。
 #[derive(Default)]
 pub(crate) struct LombokInput {
+    /// Config enabled and superclass spelled as Object, java.lang.Object, or omitted.
+    pub(crate) extra_private_no_args: bool,
     pub(crate) class: Vec<SmolStr>,
     pub(crate) fields: Vec<FieldExtra>,
     pub(crate) builder_methods: Vec<BuilderMethod>,
@@ -692,6 +884,50 @@ fn declared(data: &ClassData, name: &str, arity: usize) -> bool {
     data.methods
         .iter()
         .any(|m| !m.is_constructor && m.name == name && m.params.len() == arity)
+}
+
+// Lombok checks for existing methods without regard to case for ordinary
+// accessors, unlike the builder's exact-name check. Keep the existing ASCII
+// basic-mode behavior, but do not introduce phantom methods when beanspec or
+// Java's Unicode capitalization changes the generated spelling.
+fn declared_accessor(
+    data: &ClassData,
+    name: &str,
+    arity: usize,
+    capitalization: Capitalization,
+) -> bool {
+    if capitalization == Capitalization::Basic && name.is_ascii() {
+        return declared(data, name, arity);
+    }
+    let same_name = |other: &str| {
+        if name.eq_ignore_ascii_case(other) {
+            return true;
+        }
+        if name.is_ascii() && other.is_ascii() {
+            return false;
+        }
+        let mut a = name.chars();
+        let mut b = other.chars();
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) => {
+                    let upper_a = java_simple_uppercase(a);
+                    let upper_b = java_simple_uppercase(b);
+                    if a != b
+                        && upper_a != upper_b
+                        && upper_a.to_lowercase().next() != upper_b.to_lowercase().next()
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    };
+    data.methods
+        .iter()
+        .any(|m| !m.is_constructor && m.params.len() == arity && same_name(&m.name))
 }
 
 fn method(
@@ -1123,13 +1359,19 @@ fn add_builder_fields(builder: &mut ClassData, params: &[BuilderParam]) {
 }
 
 /// 构建器上每个设置项的方法（`@Singular` 的是逐个添加、整批添加和清空三个），都返回 `ret`。
-fn add_setters(builder: &mut ClassData, params: Vec<BuilderParam>, prefix: &str, ret: &TypeRef) {
+fn add_setters(
+    builder: &mut ClassData,
+    params: Vec<BuilderParam>,
+    prefix: &str,
+    ret: &TypeRef,
+    capitalization: Capitalization,
+) {
     add_builder_fields(builder, &params);
     let setter = |name: &str| -> Name {
         if prefix.is_empty() {
             Name::new(name)
         } else {
-            Name::new(format!("{prefix}{}", capitalize(name)))
+            Name::new(format!("{prefix}{}", capitalization.capitalize(name)))
         }
     };
     let mut push = |name: Name, params: Vec<ParamData>, decl: Option<u32>| {
@@ -1179,7 +1421,7 @@ fn add_setters(builder: &mut ClassData, params: Vec<BuilderParam>, prefix: &str,
             push(setter(&p.name), vec![param(&p.name, collection)], p.decl);
         }
         push(
-            Name::new(format!("clear{}", capitalize(&p.name))),
+            Name::new(format!("clear{}", capitalization.capitalize(&p.name))),
             Vec::new(),
             p.decl,
         );
@@ -1195,6 +1437,7 @@ fn add_builder(
     spec: BuilderSpec<'_>,
     params: Vec<BuilderParam>,
     out: &mut Vec<ClassData>,
+    capitalization: Capitalization,
 ) {
     const KIND: &str = "Builder";
     let ann = spec.annotations;
@@ -1213,7 +1456,7 @@ fn add_builder(
     );
     let builder_ty = applied(&builder.binary_name, &spec.type_params);
     let prefix = option(ann, KIND, "setterPrefix").unwrap_or("");
-    add_setters(&mut builder, params, prefix, &builder_ty);
+    add_setters(&mut builder, params, prefix, &builder_ty, capitalization);
     let build_name = text_option(ann, KIND, "buildMethodName").unwrap_or("build");
     builder.methods.push(method(
         Name::new(build_name),
@@ -1312,6 +1555,7 @@ fn add_super_builder(
     params: Vec<BuilderParam>,
     members: &mut [Option<ClassData>],
     out: &mut Vec<ClassData>,
+    capitalization: Capitalization,
 ) {
     const KIND: &str = "SuperBuilder";
     let class_name = template.replace('*', &data.name);
@@ -1343,7 +1587,7 @@ fn add_super_builder(
         builder.superclass = Some(parent);
     }
     let prefix = option(ann, KIND, "setterPrefix").unwrap_or("");
-    add_setters(&mut builder, params, prefix, &type_var(&b));
+    add_setters(&mut builder, params, prefix, &type_var(&b), capitalization);
     let abstract_flags = |bits: u32| Modifiers(bits | Modifiers::ABSTRACT | Modifiers::SYNTHETIC);
     let mut self_method = method(
         Name::new("self"),
@@ -1806,12 +2050,10 @@ pub(crate) fn apply(
         if let Some(bits) = getter.and_then(Level::bits) {
             let name = if style.fluent {
                 property.name.clone()
-            } else if config.no_is_prefix && is_boolean(&property.ty) {
-                Name::new(format!("get{}", capitalize(&property.name)))
             } else {
-                getter_name(&property)
+                getter_name(&property, config.accessor_naming())
             };
-            if !declared(data, &name, 0) {
+            if !declared_accessor(data, &name, 0, config.capitalization) {
                 data.methods.push(method(
                     name,
                     Vec::new(),
@@ -1826,9 +2068,9 @@ pub(crate) fn apply(
             let name = if style.fluent {
                 property.name.clone()
             } else {
-                setter_name(&property)
+                setter_name(&property, config.accessor_naming())
             };
-            if !declared(data, &name, 1) {
+            if !declared_accessor(data, &name, 1, config.capitalization) {
                 // 链式设置方法返回 `this`；静态字段的设置方法没有 `this` 可返回
                 let ret = if style.chain && !is_static {
                     self_ty.clone()
@@ -1847,8 +2089,26 @@ pub(crate) fn apply(
         // 有初值的 final 字段没法 with
         let withable = !is_static && !(field.flags.is_final() && initialized(*idx));
         if let Some(bits) = wither.and_then(Level::bits).filter(|_| withable) {
-            let name = with_name(&property);
-            if !declared(data, &name, 1) {
+            let name = with_name(&property, config.accessor_naming());
+            // Lombok checks both withReady and withIsReady before generating the
+            // default wither for boolean isReady, but only withIsReady when
+            // noIsPrefix is set.
+            let alternate_exists = !config.no_is_prefix
+                && is_boolean(&property.ty)
+                && boolean_property(&property.name).is_some()
+                && declared_accessor(
+                    data,
+                    &with_name(
+                        &property,
+                        AccessorNaming {
+                            no_is_prefix: true,
+                            capitalization: config.capitalization,
+                        },
+                    ),
+                    1,
+                    config.capitalization,
+                );
+            if !alternate_exists && !declared_accessor(data, &name, 1, config.capitalization) {
                 data.methods.push(method(
                     name,
                     vec![field_param(field)],
@@ -1984,6 +2244,18 @@ pub(crate) fn apply(
         if class_builder && implied {
             add_constructor(data, to_params(&builder_args), Level::Package, None);
         }
+        // Lombok can add a private zero-argument constructor even if another
+        // constructor is handwritten or synthesized. An already present
+        // zero-argument constructor keeps its own visibility. Explicit
+        // constructor annotations can make the result depend on handler order;
+        // do not guess those cases.
+        if data.kind == ClassKind::Class
+            && input.extra_private_no_args
+            && (is_data ^ is_value)
+            && !ctor_annotation
+        {
+            add_constructor(data, Vec::new(), Level::Private, None);
+        }
 
         // `@StandardException`：异常的四个标准构造器
         if data.kind == ClassKind::Class && has(&class_ann, "StandardException") {
@@ -2040,7 +2312,13 @@ pub(crate) fn apply(
                 decl: data.decl,
                 allow_to_builder: true,
             };
-            add_builder(data, spec, field_params(), &mut generated);
+            add_builder(
+                data,
+                spec,
+                field_params(),
+                &mut generated,
+                config.capitalization,
+            );
         } else if super_builder && data.kind == ClassKind::Class {
             add_super_builder(
                 data,
@@ -2049,6 +2327,7 @@ pub(crate) fn apply(
                 field_params(),
                 members,
                 &mut generated,
+                config.capitalization,
             );
         }
     }
@@ -2101,7 +2380,7 @@ pub(crate) fn apply(
             decl: m.decl,
             allow_to_builder: m.is_constructor,
         };
-        add_builder(data, spec, params, &mut generated);
+        add_builder(data, spec, params, &mut generated, config.capitalization);
     }
     generated
 }
@@ -2418,6 +2697,100 @@ mod tests {
                 "set$y/1", "set1/1", "setIs/1", "setIs2/1", "setIsx/1", "set_x/1",
             ]
         );
+    }
+
+    #[test]
+    fn boolean_accessor_names_follow_no_is_prefix() {
+        // Signatures independently checked with Lombok 1.18.48 and javap.
+        let parse = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(
+                r#"@lombok.Getter @lombok.Setter @lombok.With @lombok.AllArgsConstructor class A {
+                    boolean isReady;
+                    boolean is1;
+                    Boolean isBoxed;
+                    boolean enabled;
+                    boolean islower;
+                    @lombok.experimental.Accessors(prefix = "m") boolean mIsRunning;
+                    @lombok.experimental.Accessors(fluent = true) boolean isFluent;
+                }"#,
+            )
+            .tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            let mut methods: Vec<_> = tree.classes[0]
+                .methods
+                .iter()
+                .filter(|m| !m.is_constructor)
+                .map(|m| format!("{}/{}", m.name, m.params.len()))
+                .collect();
+            methods.sort();
+            methods
+        };
+        let default = [
+            "getIsBoxed/0",
+            "is1/0",
+            "isEnabled/0",
+            "isFluent/0",
+            "isFluent/1",
+            "isIslower/0",
+            "isReady/0",
+            "isRunning/0",
+            "set1/1",
+            "setEnabled/1",
+            "setIsBoxed/1",
+            "setIslower/1",
+            "setReady/1",
+            "setRunning/1",
+            "with1/1",
+            "withEnabled/1",
+            "withFluent/1",
+            "withIsBoxed/1",
+            "withIslower/1",
+            "withReady/1",
+            "withRunning/1",
+        ];
+        let configured = [
+            "getEnabled/0",
+            "getIs1/0",
+            "getIsBoxed/0",
+            "getIsReady/0",
+            "getIsRunning/0",
+            "getIslower/0",
+            "isFluent/0",
+            "isFluent/1",
+            "setEnabled/1",
+            "setIs1/1",
+            "setIsBoxed/1",
+            "setIsReady/1",
+            "setIsRunning/1",
+            "setIslower/1",
+            "withEnabled/1",
+            "withIs1/1",
+            "withIsBoxed/1",
+            "withIsFluent/1",
+            "withIsReady/1",
+            "withIsRunning/1",
+            "withIslower/1",
+        ];
+        let mut config = super::LombokConfig::default();
+        assert_eq!(parse(&config), default);
+        config.apply_file("lombok.getter.noIsPrefix = true");
+        assert_eq!(parse(&config), configured);
+        config.apply_file("clear LOMBOK.GETTER.NOISPREFIX");
+        assert_eq!(parse(&config), default);
+        config.apply_file("lombok.getter.noIsPrefix = true");
+        config.apply_file(r#"lombok.getter.noIsPrefix = "true""#);
+        assert_eq!(parse(&config), default);
+    }
+
+    #[test]
+    fn alternate_boolean_wither_blocks_generation() {
+        let methods = methods_of(
+            "@lombok.With @lombok.AllArgsConstructor class A { boolean isReady; A withIsReady(boolean value) { return this; } }",
+            "A",
+        );
+        // Lombok checks the alternate spelling, even though it would normally
+        // generate withReady(boolean).
+        assert_eq!(methods, ["<init>/1", "withIsReady/1"]);
     }
 
     #[test]
@@ -2833,6 +3206,361 @@ mod tests {
             tree.classes.iter().filter(|c| c.name == "KBuilder").count(),
             1
         );
+    }
+
+    #[test]
+    fn configured_extra_private_no_args_constructors() {
+        let source = r#"
+            @lombok.Data class DataFinal { final int x; }
+            @lombok.Value class ValueFinal { String x; }
+            @lombok.Data class DataMutable { String x; }
+            @lombok.Value class Empty {}
+            @lombok.Data class Explicit { final int x; Explicit(int x) { this.x = x; } }
+            @lombok.Data class ExplicitZero { final int x; ExplicitZero() { x = 1; } }
+            @lombok.Data @lombok.NoArgsConstructor(force = true) class ExplicitNoArgs { final int x; }
+            @lombok.Data @lombok.RequiredArgsConstructor class Required { final int x; }
+            @lombok.Value @lombok.AllArgsConstructor class AllNonzero { String x; }
+            @lombok.Data @lombok.NoArgsConstructor(access = lombok.AccessLevel.NONE)
+            class DisabledNoArgs { final int x; DisabledNoArgs(int x) { this.x = x; } }
+            @lombok.Value @lombok.Builder class ValueBuilder { String x; }
+            @lombok.Data @lombok.Builder class EmptyBuilder {}
+            @lombok.Data @lombok.experimental.SuperBuilder class SuperBuilt { final int x; }
+            class Base {}
+            @lombok.Data class Sub extends Base { final int x; }
+            @lombok.Data class SimpleObject extends Object { final int x; }
+            @lombok.Data class ExplicitObject extends java.lang.Object { final int x; }
+            @lombok.Getter class GetterOnly { final int x; GetterOnly(int x) { this.x = x; } }
+            @lombok.Data(staticConstructor = "of") class StaticFactory { final int x; }
+            @lombok.Data class Varargs { final int x; Varargs(int... xs) { x = xs.length; } }
+        "#;
+        let lower = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(source).tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            tree
+        };
+        // Compare visibility and arity to Lombok 1.18.48's actual class files.
+        use Visibility::{Package, Private, Protected, Public};
+        type ConstructorCase = (&'static str, &'static [(usize, Visibility)], bool);
+        let cases: &[ConstructorCase] = &[
+            ("DataFinal", &[(1, Public)], true),
+            ("ValueFinal", &[(1, Public)], true),
+            ("DataMutable", &[(0, Public)], false),
+            ("Empty", &[(0, Public)], false),
+            ("Explicit", &[(1, Package)], true),
+            ("ExplicitZero", &[(0, Package)], false),
+            ("ExplicitNoArgs", &[(0, Public)], false),
+            ("Required", &[(1, Public)], false),
+            ("AllNonzero", &[(1, Public)], false),
+            ("DisabledNoArgs", &[(1, Package)], false),
+            ("ValueBuilder", &[(1, Package)], true),
+            ("EmptyBuilder", &[(0, Package)], false),
+            ("SuperBuilt", &[(1, Protected)], true),
+            ("Sub", &[(1, Public)], false),
+            ("SimpleObject", &[(1, Public)], true),
+            ("ExplicitObject", &[(1, Public)], true),
+            ("GetterOnly", &[(1, Package)], false),
+            ("StaticFactory", &[(1, Private)], true),
+            ("Varargs", &[(1, Package)], true),
+        ];
+        let check = |config: &super::LombokConfig, enabled: bool| {
+            let tree = lower(config);
+            for (name, ordinary, extra) in cases {
+                let class = tree.classes.iter().find(|c| c.name == *name).unwrap();
+                let mut actual: Vec<_> = class
+                    .methods
+                    .iter()
+                    .filter(|m| m.is_constructor)
+                    .map(|m| (m.params.len(), m.flags.visibility()))
+                    .collect();
+                let mut expected = ordinary.to_vec();
+                if enabled && *extra {
+                    expected.push((0, Private));
+                }
+                actual.sort_by_key(|v| v.0);
+                expected.sort_by_key(|v| v.0);
+                assert_eq!(actual, expected, "{name}");
+            }
+        };
+        let mut config = super::LombokConfig::default();
+        check(&config, false);
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        check(&config, true);
+        config.apply_file("LOMBOK.NOARGSCONSTRUCTOR.EXTRAPRIVATE = FaLsE");
+        check(&config, false);
+        config.apply_file("LOMBOK.NOARGSCONSTRUCTOR.EXTRAPRIVATE = TRUE");
+        check(&config, true);
+        config.apply_file("clear lombok.noArgsConstructor.extraPrivate");
+        check(&config, false);
+        config.apply_file(r#"lombok.noArgsConstructor.extraPrivate = "true""#);
+        check(&config, false);
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        config.apply_file("import unknown.config");
+        check(&config, false);
+        config.apply_file("import unknown.config\nlombok.noArgsConstructor.extraPrivate = true");
+        check(&config, true);
+    }
+
+    #[test]
+    fn extra_private_no_args_requires_plain_object_superclass() {
+        let source = r#"
+            @lombok.Data class Qualified extends java /* comment */ .lang.Object { final int x; }
+            @lombok.Data class Annotated extends @T Object { final int x; }
+            @lombok.Data class OtherObject extends other.Object { final int x; }
+        "#;
+        let mut config = super::LombokConfig::default();
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        let root = CompilationUnit::parse(source).tree();
+        let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), &config);
+        for (name, expected) in [
+            ("Qualified", true),
+            ("Annotated", false),
+            ("OtherObject", false),
+        ] {
+            let class = tree.classes.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(
+                class
+                    .methods
+                    .iter()
+                    .any(|m| m.is_constructor && m.params.is_empty()),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn accessor_capitalization_matches_lombok() {
+        // These actual method names were obtained from Lombok 1.18.48 + javap.
+        let parse = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(
+                r#"@lombok.Getter @lombok.Setter @lombok.With @lombok.AllArgsConstructor class A {
+                    String uShaped;
+                    String nA;
+                    String URL;
+                    String éXample;
+                    String xÉclair;
+                    String ǳValue;
+                    String ǳname;
+                    String qǅName;
+                    String ßharp;
+                    String აname;
+                    String აValue;
+                    String ᾀname;
+                    String 𐐨Value;
+                    boolean iReady;
+                    boolean isReady;
+                    Boolean iBoxed;
+                    @lombok.experimental.Accessors(prefix = "m") String mTShaped;
+                    @lombok.experimental.Accessors(fluent = true) String qName;
+                }"#,
+            )
+            .tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            ClassData::clone(&tree.classes[0])
+        };
+        let check = |config: &super::LombokConfig, beanspec: bool| {
+            let data = parse(config);
+            let has_method = |name: &str, arity| {
+                assert!(
+                    data.methods
+                        .iter()
+                        .any(|m| m.name == name && m.params.len() == arity),
+                    "{name}/{arity} missing"
+                );
+            };
+            let fields = [
+                ("UShaped", "uShaped"),
+                ("NA", "nA"),
+                ("URL", "URL"),
+                ("ÉXample", "éXample"),
+                ("XÉclair", "xÉclair"),
+                ("ǱValue", "ǳValue"),
+                ("ǲname", "ǲname"),
+                ("QǅName", "QǅName"),
+                ("ßharp", "ßharp"),
+                ("აname", "აname"),
+                ("ᲐValue", "აValue"),
+                ("ᾈname", "ᾈname"),
+                ("𐐨Value", "𐐨Value"),
+                ("IBoxed", "iBoxed"),
+                ("TShaped", "tShaped"),
+            ];
+            for (basic, bean) in fields {
+                let suffix = if beanspec { bean } else { basic };
+                has_method(&format!("get{suffix}"), 0);
+                has_method(&format!("set{suffix}"), 1);
+                has_method(&format!("with{suffix}"), 1);
+            }
+            let suffix = if beanspec { "iReady" } else { "IReady" };
+            has_method(&format!("is{suffix}"), 0);
+            has_method(&format!("set{suffix}"), 1);
+            has_method(&format!("with{suffix}"), 1);
+            has_method("isReady", 0);
+            has_method("setReady", 1);
+            has_method("withReady", 1);
+            has_method("qName", 0);
+            has_method("qName", 1);
+            has_method(if beanspec { "withqName" } else { "withQName" }, 1);
+            assert_eq!(
+                data.methods.iter().filter(|m| !m.is_constructor).count(),
+                54
+            );
+        };
+        let mut config = super::LombokConfig::default();
+        check(&config, false);
+        config.apply_file("lombok.accessors.capitalization = beanspec");
+        check(&config, true);
+        config.apply_file("LOMBOK.ACCESSORS.CAPITALIZATION = BASIC");
+        check(&config, false);
+        config.apply_file("lombok.accessors.capitalization = Beanspec");
+        check(&config, true);
+        // Invalid enum values do not override the inherited setting.
+        config.apply_file(r#"lombok.accessors.capitalization = "basic""#);
+        check(&config, true);
+        config.apply_file("lombok.accessors.capitalization = bAsIc");
+        check(&config, true);
+        config.apply_file("clear lombok.accessors.capitalization");
+        check(&config, false);
+        config.apply_file(
+            "lombok.accessors.capitalization = beanspec
+lombok.getter.noIsPrefix = true",
+        );
+        let configured = parse(&config);
+        for name in [
+            "getiReady",
+            "setiReady",
+            "withiReady",
+            "getIsReady",
+            "setIsReady",
+            "withIsReady",
+        ] {
+            assert!(
+                configured.methods.iter().any(|m| m.name == name),
+                "{name} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn beanspec_preserves_manual_accessor_collisions() {
+        let root = CompilationUnit::parse(
+            r#"@lombok.Getter @lombok.Setter @lombok.With @lombok.AllArgsConstructor class A {
+                String uShaped;
+                String éXample;
+                public String getUShaped() { return uShaped; }
+                public void setUShaped(String x) {}
+                public A withUShaped(String x) { return this; }
+                public String getÉXample() { return éXample; }
+                public void setÉXample(String x) {}
+                public A withÉXample(String x) { return this; }
+            }
+            @lombok.Builder(setterPrefix = "set") class B {
+                String uShaped;
+                public static class BBuilder {
+                    public BBuilder setUShaped(String x) { return this; }
+                }
+            }"#,
+        )
+        .tree();
+        let mut config = super::LombokConfig::default();
+        config.apply_file("lombok.accessors.capitalization = beanspec");
+        let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), &config);
+        let a = tree.classes.iter().find(|c| c.name == "A").unwrap();
+        assert_eq!(a.methods.iter().filter(|m| !m.is_constructor).count(), 6);
+        for name in [
+            "getUShaped",
+            "setUShaped",
+            "withUShaped",
+            "getÉXample",
+            "setÉXample",
+            "withÉXample",
+        ] {
+            assert!(a.methods.iter().any(|m| m.name == name), "{name} missing");
+        }
+        let b = tree.classes.iter().find(|c| c.name == "BBuilder").unwrap();
+        // Unlike ordinary accessors, the builder compares user methods by
+        // exact name and still generates setuShaped.
+        for name in ["setUShaped", "setuShaped"] {
+            assert!(b.methods.iter().any(|m| m.name == name), "{name} missing");
+        }
+    }
+
+    #[test]
+    fn builder_capitalization_matches_lombok() {
+        let source = r#"
+            @lombok.Builder(setterPrefix = "set") class A {
+                String uShaped;
+                @lombok.Singular("xItem") java.util.List<String> xItems;
+            }
+            @lombok.experimental.SuperBuilder(setterPrefix = "add") class B {
+                String uShaped;
+                @lombok.Singular("xItem") java.util.List<String> xItems;
+            }
+            class C {
+                @lombok.Builder(setterPrefix = "assign") static String make(String uShaped) { return uShaped; }
+            }
+            @lombok.Builder class D { String uShaped; @lombok.Singular("xItem") java.util.List<String> xItems; }
+        "#;
+        let parse = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(source).tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            tree
+        };
+        let check = |config: &super::LombokConfig, beanspec: bool| {
+            let tree = parse(config);
+            let (u, x, xs) = if beanspec {
+                ("uShaped", "xItem", "xItems")
+            } else {
+                ("UShaped", "XItem", "XItems")
+            };
+            for (class, prefix) in [
+                ("ABuilder", "set"),
+                ("BBuilder", "add"),
+                ("StringBuilder", "assign"),
+                ("DBuilder", ""),
+            ] {
+                let data = tree.classes.iter().find(|c| c.name == class).unwrap();
+                let expect = |name: String, arity| {
+                    assert!(
+                        data.methods
+                            .iter()
+                            .any(|m| m.name == name && m.params.len() == arity),
+                        "{class}.{name} missing"
+                    );
+                };
+                expect(
+                    if prefix.is_empty() {
+                        "uShaped".into()
+                    } else {
+                        format!("{prefix}{u}")
+                    },
+                    1,
+                );
+                if class != "StringBuilder" {
+                    expect(
+                        if prefix.is_empty() {
+                            "xItem".into()
+                        } else {
+                            format!("{prefix}{x}")
+                        },
+                        1,
+                    );
+                    expect(
+                        if prefix.is_empty() {
+                            "xItems".into()
+                        } else {
+                            format!("{prefix}{xs}")
+                        },
+                        1,
+                    );
+                    expect(format!("clear{xs}"), 0);
+                }
+            }
+        };
+        let mut config = super::LombokConfig::default();
+        check(&config, false);
+        config.apply_file("lombok.accessors.capitalization = BEANSPEC");
+        check(&config, true);
     }
 
     #[test]

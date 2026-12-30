@@ -726,10 +726,17 @@ impl InferCtx<'_> {
             {
                 s.doubt |= !self.certainly_incompatible(sub, sup);
                 s.fail();
-            } else if let (Ty::Class(..), Ty::Class(class, args)) = (sub, sup) {
+                return;
+            }
+            // `I[]` to `I<String>[]` converts the elements
+            let (mut from, mut to) = (sub, sup);
+            while let (Ty::Array(a), Ty::Array(b)) = (from, to) {
+                (from, to) = (a, b);
+            }
+            if let (Ty::Class(..), Ty::Class(class, args)) = (from, to) {
                 s.unchecked |= !args.iter().all(|a| {
                     crate::subtype::same_type(self.db, a, &Ty::Wildcard(Wildcard::Unbounded))
-                }) && find_super_keeping_raw(db, self.platform, sub, *class)
+                }) && find_super_keeping_raw(db, self.platform, from, *class)
                     .is_some_and(|t| t.type_args().is_empty());
             }
             return;

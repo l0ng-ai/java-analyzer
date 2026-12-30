@@ -163,6 +163,42 @@ fn lower(file: &ClassFile) -> BinaryNullAnnotations {
     }
 }
 
+/// Exact annotation identities at a binary field's declaration or root type.
+/// The field reader has already discarded type argument/array/inner paths.
+/// For nested reference types even a zero-length type path can annotate the
+/// enclosing type instead of the field reference: leave those conservative.
+///
+/// Called from the cached field-contract query only for candidate annotated
+/// reference writes, so method-default queries do not allocate field metadata
+/// for every library class.
+pub fn binary_field_annotation_names(db: &dyn Db, field: crate::FieldId) -> Option<Vec<SmolStr>> {
+    let ClassOrigin::Binary { container } = class_origin(db, field.class)? else {
+        return None;
+    };
+    let name = field.class.binary_name(db);
+    let class = workspace(db).class_paths(db).load_from(container, &name)?;
+    // Same filter and order as lower_class_file. Open library sources
+    // can append fields but never reorder the real binary declarations.
+    let raw = class
+        .fields
+        .iter()
+        .filter(|f| f.access & access::SYNTHETIC == 0)
+        .nth(field.idx as usize)?;
+    let data = crate::class_data(db, field.class)?;
+    if raw.name != data.fields.get(field.idx as usize)?.name.as_str()
+        || !raw.descriptor.starts_with('L')
+        || raw.descriptor.contains('$')
+    {
+        return None;
+    }
+    Some(
+        raw.annotations
+            .iter()
+            .map(|desc| binary_name_of(desc))
+            .collect(),
+    )
+}
+
 /// 类路径上的类所在的包在同一个容器里的 `package-info.class` 上的注解。
 pub fn binary_package_annotations(db: &dyn Db, class: ClassId) -> Arc<Vec<BinaryAnnotation>> {
     let Some(ClassOrigin::Binary { container }) = class_origin(db, class) else {

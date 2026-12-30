@@ -807,8 +807,14 @@ fn bound_violation(db: &dyn Db, platform: hir_def::Platform, call: &Call) -> Opt
                     .owners
                     .iter()
                     .any(|owner| bound.mentions_params_of(*owner));
-            (!unclear && !is_subtype(db, platform, binding, &bound))
-                .then(|| (binding.clone(), bound))
+            // 还没定下来的只是上界的类型实参时，它们是什么都不影响绑定是不是这个类的子类型：
+            // `P extends Proxy<P, T>` 绑定成 `Class<User>` 时，`T` 未知也不满足
+            let bound = match bound {
+                Ty::Class(class, _) if unclear => Ty::class(class),
+                _ if unclear => return None,
+                bound => bound,
+            };
+            (!is_subtype(db, platform, binding, &bound)).then(|| (binding.clone(), bound))
         })
     })
 }

@@ -8,7 +8,7 @@ use serde_json::{json, Value as Json};
 use syntax::{ast, SyntaxKind};
 
 use crate::{
-    eval,
+    big_numbers, eval,
     evaluator::{incomplete, is_subtype, Cx, Val, OBJECT},
     hibernate::{self, Lazy},
     jdwp::{self, signature_to_type_name, simple_name, tag, FieldInfo, Value, Vm},
@@ -107,7 +107,7 @@ pub(crate) struct Described {
     lazy: bool,
 }
 
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -134,7 +134,7 @@ fn char_display(unit: u16) -> String {
     }
 }
 
-fn primitive_display(value: &Value) -> Option<(String, &'static str)> {
+pub(crate) fn primitive_display(value: &Value) -> Option<(String, &'static str)> {
     Some(match *value {
         Value::Byte(v) => (v.to_string(), "byte"),
         Value::Char(v) => (char_display(v), "char"),
@@ -215,7 +215,37 @@ impl Session {
         }
         let class = vm.object_type(id)?;
         let signature = vm.class_signature(class)?;
+        if crate::temporal_values::supports(&signature) {
+            let type_name = signature_to_type_name(&signature);
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = crate::temporal_values::summary(vm, id, class, &signature) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
+            });
+        }
         let type_name = signature_to_type_name(&signature);
+        // Local ISO date/time summaries are passive and always retain raw fields.
+        if crate::local_datetime::supports(&signature) {
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = crate::local_datetime::summary(vm, id, class, &signature) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
+            });
+        }
         if value_tag == tag::ARRAY || signature.starts_with('[') {
             let len = vm.array_length(id)?;
             let display = type_name.replacen("[]", &format!("[{len}]"), 1);
@@ -224,6 +254,22 @@ impl Session {
                 type_name,
                 reference: Some(VarRef::Array { id, signature }),
                 indexed: Some(len as i64),
+                lazy: false,
+            });
+        }
+        // Read the fields of exact JDK UUIDs and atomic holders without invoking
+        // target code. Even if the layout is unknown, keep raw-field expansion.
+        if crate::jdk_value_summaries::supported(&signature) {
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = crate::jdk_value_summaries::summary(vm, id, class, &signature) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
                 lazy: false,
             });
         }
@@ -240,6 +286,25 @@ impl Session {
                     });
                 }
             }
+        }
+        // Big-number summaries are exclusively passive; even unsupported values
+        // stay expandable and do not fall through to method-based collection views.
+        if matches!(
+            signature.as_str(),
+            "Ljava/math/BigDecimal;" | "Ljava/math/BigInteger;"
+        ) {
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = big_numbers::summary(vm, id, class, &signature) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
+            });
         }
         let not_initialized = match hibernate::classify(vm, id, class, &signature)? {
             // 加载过的代理显示成它代理的实体
@@ -289,6 +354,20 @@ impl Session {
                 }),
                 indexed: None,
                 lazy,
+            });
+        }
+        if signature == crate::optional_summary::SIGNATURE {
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = crate::optional_summary::summary(vm, id, class) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
             });
         }
         let chain = vm.class_chain(class)?;
@@ -1003,10 +1082,11 @@ impl Session {
             ))?,
         };
         // 悬停时只读：不调用方法、不新建对象，也不执行代码片段
-        let allow_invoke = args.get("context").and_then(Json::as_str) != Some("hover");
+        let context = args.get("context").and_then(Json::as_str);
+        let allow_invoke = context != Some("hover");
         let mut cx = Cx::new(vm.clone(), frame, allow_invoke);
         let val = if allow_invoke {
-            self.eval_source(&mut cx, expression)?
+            self.eval_source(&mut cx, expression, context == Some("repl"))?
         } else {
             self.eval_text(&mut cx, expression)?
         };

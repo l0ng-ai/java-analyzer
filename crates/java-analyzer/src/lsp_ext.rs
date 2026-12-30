@@ -916,6 +916,10 @@ pub struct FindUsagesParams {
     pub scope: UsagesScope,
     #[serde(default)]
     pub include_declaration: bool,
+    /// Leave out the modules that cannot use the method. Faster, for a number that is shown; it can
+    /// miss usages, so not for a decision to change or delete code.
+    #[serde(default)]
+    pub skip_unrelated_modules: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]

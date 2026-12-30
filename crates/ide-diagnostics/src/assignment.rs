@@ -4,14 +4,15 @@
 //! 读取时不在前一个集合里就是“可能尚未初始化”，赋值时不在后一个集合里就是“可能已经赋值”。走不到的地方
 //! 两个集合都是全集，所以既不报错，合并时也不影响别的路径。
 //!
-//! 要跟踪哪些变量只由 [`Vars`] 决定：没有初值的局部变量，和没有初值的 `final` 字段。走访从两处开始：
+//! 要跟踪哪些变量只由 [`Vars`] 决定：没有初值的局部变量，没有初值的 `final` 字段，
+//! 以及被赋值又被捕获的局部变量和形参（判断是不是 effectively final）。走访从两处开始：
 //! - [`check_body`]：一个体。跟踪体里的局部变量，以及体里声明的类（局部类、匿名类和它们的成员类）的字段；
 //! - [`check_classes`]：一个成员类的初始化器和构造器。跟踪这个类自己的字段。
 
 use std::sync::Arc;
 
 use hir::{ClassId, FieldId, InferenceResult, LocalId, Resolution};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     SmolStr, SyntaxKind, SyntaxNode, TextRange, TextSize,
@@ -50,7 +51,7 @@ struct Vars {
 const MAX_VARS: usize = u64::BITS as usize;
 
 /// 走到某处时的状态：两个集合，以及这里能不能走到（JLS §14.22，只用来判断 `finally` 能否正常结束）。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct State {
     assigned: u64,
     unassigned: u64,
@@ -117,6 +118,7 @@ enum Jump {
 }
 
 /// 还没走到目标的跳转。
+#[derive(Clone)]
 struct Exit {
     jump: Jump,
     state: Branches,
@@ -145,6 +147,8 @@ enum Missing {
 struct Found {
     missing: Vec<(usize, TextRange, Missing)>,
     again: Vec<(usize, TextRange)>,
+    /// 可能重复赋值的非 `final` 局部变量
+    reassigned: u64,
 }
 
 impl Found {
@@ -152,6 +156,9 @@ impl Found {
         self.missing.len() + self.again.len()
     }
 }
+
+/// 影响一个循环走访结果的状态：循环的范围、[`Walk`] 的 `state`、`unassigned_in_try`、`scope` 和 `dead`。
+type LoopEntry = (TextRange, State, u64, u64, u64);
 
 struct Walk<'a, 'db> {
     view: &'a View<'db>,
@@ -175,6 +182,9 @@ struct Walk<'a, 'db> {
     /// 在紧凑构造器里：组件的简单名是形参
     in_compact: bool,
     found: Found,
+    /// 走过而没有新错误的循环：走完的 `state`、`unassigned_in_try` 和留给外面的跳转。
+    /// 外层循环走第二轮时不再重走，否则嵌套多深就要走 2 的多少次方遍
+    loops: FxHashMap<LoopEntry, (State, u64, Vec<Exit>)>,
 }
 
 fn has_modifier(node: &SyntaxNode, kind: SyntaxKind) -> bool {
@@ -199,25 +209,32 @@ fn is_unqualified_this(expr: &ast::Expr) -> bool {
 }
 
 impl Vars {
-    /// 没有初值的局部变量。
-    fn add_local(&mut self, declarator: &ast::VariableDeclarator, result: &InferenceResult) {
-        let blank = declarator.initializer().is_none();
-        let decl = declarator.syntax().parent();
+    /// `declaration` 是声明符或者形参。有初值的只在 `captured` 里（用来判断它是不是 effectively final）
+    /// 或者直接写在 `switch` 的语句组里时才跟踪。
+    fn add_local(
+        &mut self,
+        declaration: &SyntaxNode,
+        result: &InferenceResult,
+        captured: &FxHashSet<LocalId>,
+    ) {
+        let blank = ast::VariableDeclarator::cast(declaration.clone())
+            .is_some_and(|d| d.initializer().is_none());
+        let decl = declaration.parent();
         // 直接跳到后面的语句组时没有执行初值
         let in_group = decl
             .as_ref()
             .and_then(|decl| decl.parent())
             .is_some_and(|p| p.kind() == SyntaxKind::SWITCH_CASE);
-        if !blank && !in_group {
-            return;
-        }
-        let Some(name) = declarator.name() else {
+        let Some(name) = declaration.children().find_map(ast::Name::cast) else {
             return;
         };
         let range = name.syntax().text_range();
         let Some(id) = result.local_at_decl(range) else {
             return;
         };
+        if !blank && !in_group && !captured.contains(&id) {
+            return;
+        }
         self.vars.push(Var {
             component: false,
             keys: vec![Key::Local(id)],
@@ -317,7 +334,8 @@ impl Vars {
         bodies: &[&FileBody],
         run: impl Fn(&mut Walk<'_, '_>),
         out: &mut Vec<Diagnostic>,
-    ) {
+    ) -> FxHashSet<LocalId> {
+        let mut locals = FxHashSet::default();
         let mut rest = self.vars;
         rest.sort_by_key(|v| v.range.start());
         while !rest.is_empty() {
@@ -351,9 +369,22 @@ impl Vars {
                 in_constructor: false,
                 in_compact: false,
                 found: Found::default(),
+                loops: FxHashMap::default(),
             };
             run(&mut walk);
-            let Found { missing, again } = walk.found;
+            let Found {
+                missing,
+                again,
+                reassigned,
+            } = walk.found;
+            locals.extend(
+                rest.iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| match v.keys[..] {
+                        [Key::Local(id)] if reassigned & (1 << i) != 0 => Some(id),
+                        _ => None,
+                    }),
+            );
             out.extend(
                 missing
                     .iter()
@@ -366,6 +397,7 @@ impl Vars {
             );
             rest = tail;
         }
+        locals
     }
 }
 
@@ -471,11 +503,50 @@ impl Walk<'_, '_> {
         self.state.assigned |= bit;
     }
 
+    /// Do not add a missing-initialization error to a field reference already
+    /// rejected by the static-context rules. Check only would-be diagnostics,
+    /// and use the same receiver proof as that check so an inherited field of
+    /// an anonymous subclass in a static initializer is not mistaken for an
+    /// illegal capture of an enclosing instance.
+    fn read_expr(&mut self, expr: &SyntaxNode, var: (usize, TextRange)) {
+        let (i, range) = var;
+        let bit = 1 << i;
+        if (self.scope | self.locals) & bit != 0 && self.state.assigned & bit == 0 {
+            if let Some((_, is_static)) = self.vars[i].field {
+                let forbidden = match expr.kind() {
+                    SyntaxKind::NAME_EXPR if !is_static => match self.result.resolution(range) {
+                        Some(Resolution::Field(field)) => {
+                            crate::typeck::instance_available(
+                                self.view.db,
+                                &self.view.sema,
+                                self.view.file,
+                                expr,
+                                field.class,
+                                false,
+                            ) == Some(false)
+                        }
+                        _ => false,
+                    },
+                    SyntaxKind::FIELD_ACCESS => {
+                        // var() accepts only an unqualified `this` receiver.
+                        !crate::typeck::innermost_instance_available(expr)
+                    }
+                    _ => false,
+                };
+                if forbidden {
+                    return;
+                }
+            }
+        }
+        self.read(var, Missing::Read);
+    }
+
     fn assign(&mut self, (i, range): (usize, TextRange)) {
         let bit = 1 << i;
         if self.scope & bit == 0 {
             // 在方法、局部类里给外面的变量赋值：字段由“能不能在这里赋值”的检查报
-            if self.locals & bit != 0 {
+            // 非 `final` 的由捕获检查在赋值的地方报，变量仍然是 effectively final
+            if self.locals & bit != 0 && self.vars[i].is_final {
                 self.report_again(i, range);
             }
             return;
@@ -494,7 +565,11 @@ impl Walk<'_, '_> {
 
     fn report_again(&mut self, i: usize, range: TextRange) {
         // `x++`：读取已经报过
-        if !self.vars[i].is_final || self.found.missing.iter().any(|m| m.0 == i && m.1 == range) {
+        if !self.vars[i].is_final {
+            self.found.reassigned |= 1 << i;
+            return;
+        }
+        if self.found.missing.iter().any(|m| m.0 == i && m.1 == range) {
             return;
         }
         if !self.found.again.contains(&(i, range)) {
@@ -530,12 +605,12 @@ impl Walk<'_, '_> {
             | SyntaxKind::LITERAL => {}
             SyntaxKind::NAME_EXPR => {
                 if let Some(var) = self.var(node) {
-                    self.read(var, Missing::Read);
+                    self.read_expr(node, var);
                 }
             }
             SyntaxKind::FIELD_ACCESS => {
                 if let Some(var) = self.var(node) {
-                    self.read(var, Missing::Read);
+                    self.read_expr(node, var);
                 } else if let Some(receiver) =
                     ast::FieldAccess::cast(node.clone()).and_then(|a| a.receiver())
                 {
@@ -812,6 +887,19 @@ impl Walk<'_, '_> {
         start: TextSize,
         round: impl Fn(&mut Self) -> Option<State>,
     ) {
+        let key = (
+            node.text_range(),
+            self.state,
+            self.unassigned_in_try,
+            self.scope,
+            self.dead,
+        );
+        if let Some((state, in_try, exits)) = self.loops.get(&key) {
+            self.state = *state;
+            self.unassigned_in_try = *in_try;
+            self.exits.extend(exits.iter().cloned());
+            return;
+        }
         let outer = std::mem::take(&mut self.exits);
         let errors = self.found.len();
         let before = !(self.declared_after(start) & self.locals);
@@ -844,6 +932,10 @@ impl Walk<'_, '_> {
         });
         self.resolve(node, false);
         let inner = std::mem::replace(&mut self.exits, outer);
+        if self.found.len() == errors {
+            let after = (self.state, self.unassigned_in_try, inner.clone());
+            self.loops.insert(key, after);
+        }
         self.exits.extend(inner);
     }
 
@@ -1263,6 +1355,120 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// The compiler treats a definitely failing immediate initializer read as
+    /// recovered outside the anonymous creation as well. Only recover enclosing
+    /// blank-final fields that are still definitely unassigned (a read, not an
+    /// assignment, changed the assigned bit). A conditional read or a deferred
+    /// lambda/method body cannot establish this fact at the creation's exit.
+    fn anonymous_outer_read_recovery(&self, body: &SyntaxNode, entry: State, scope: u64) -> u64 {
+        let range = body.text_range();
+        let candidates = self.state.assigned
+            & self.state.unassigned
+            & !entry.assigned
+            & entry.unassigned
+            & scope
+            & !self.locals;
+        if candidates == 0 || !self.state.alive {
+            return 0;
+        }
+        let immediate = |read: TextRange| {
+            let node = match body.covering_element(read) {
+                syntax::NodeOrToken::Node(node) => Some(node),
+                syntax::NodeOrToken::Token(token) => token.parent(),
+            };
+            node.is_some_and(|node| {
+                node.ancestors()
+                    .take_while(|ancestor| ancestor != body)
+                    .all(|ancestor| {
+                        !matches!(
+                            ancestor.kind(),
+                            SyntaxKind::LAMBDA_EXPR
+                                | SyntaxKind::METHOD_DECL
+                                | SyntaxKind::CONSTRUCTOR_DECL
+                        ) && !ast::TypeDecl::can_cast(ancestor.kind())
+                    })
+            })
+        };
+        let mut recovered = self
+            .found
+            .missing
+            .iter()
+            .filter(|&&(i, read, kind)| {
+                candidates & (1 << i) != 0
+                    && kind == Missing::Read
+                    && range.contains_range(read)
+                    && self.vars[i]
+                        .field
+                        .is_some_and(|(owner, _)| owner != range && owner.contains_range(range))
+                    && immediate(read)
+            })
+            .fold(0, |recovered, &(i, _, _)| recovered | (1 << i));
+        // A qualified illegal assignment is treated as vacuous by this walker:
+        // both assigned and unassigned become set. Unknown same-named references
+        // can do the same. Do not propagate either kind of recovery, even when
+        // a different path contained an actual read. Scan only diagnosed bodies.
+        if recovered == 0 {
+            return 0;
+        }
+        for node in body.descendants() {
+            let target = match node.kind() {
+                SyntaxKind::ASSIGN_EXPR => {
+                    ast::AssignExpr::cast(node.clone()).and_then(|assign| assign.lhs())
+                }
+                SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR
+                    if node.children_with_tokens().any(|token| {
+                        matches!(
+                            token.kind(),
+                            SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS
+                        )
+                    }) =>
+                {
+                    node.children().find_map(ast::Expr::cast)
+                }
+                _ => None,
+            };
+            let name = target
+                .and_then(|target| ast::Expr::cast(strip_parens(target.syntax())))
+                .and_then(|expr| match expr {
+                    ast::Expr::NameExpr(name) => name.name_ref(),
+                    ast::Expr::FieldAccess(access) => access.name_ref(),
+                    _ => None,
+                })
+                .or_else(|| {
+                    ast::NameRef::cast(node)
+                        .filter(|name| self.result.resolution(name.syntax().text_range()).is_none())
+                });
+            let Some(name) = name else {
+                continue;
+            };
+            let key = match self.result.resolution(name.syntax().text_range()) {
+                Some(Resolution::Field(field)) => Some(Key::Field(*field)),
+                Some(Resolution::Local(local)) => Some(Key::Local(*local)),
+                Some(_) => continue,
+                None => None,
+            };
+            match key {
+                Some(key) => {
+                    if let Some(&i) = self.by_key.get(&key) {
+                        recovered &= !(1 << i);
+                    }
+                }
+                None => {
+                    let text = name.text();
+                    for (i, var) in self.vars.iter().enumerate() {
+                        if var.name == text {
+                            recovered &= !(1 << i);
+                        }
+                    }
+                }
+            }
+            if recovered == 0 {
+                break;
+            }
+        }
+        recovered
+    }
+
     fn class(&mut self, body: &SyntaxNode, named: bool) {
         let range = body.text_range();
         // 记录的组件声明在类体前面
@@ -1329,10 +1535,14 @@ impl Walk<'_, '_> {
         let is_record = body
             .parent()
             .is_some_and(|p| p.kind() == SyntaxKind::RECORD_DECL);
+        let mut recovered_outer_reads = 0;
         if !has_constructor && !is_record {
             let state = self.state;
             self.in_constructor = true;
             self.constructor_called(true, range);
+            if !named {
+                recovered_outer_reads = self.anonymous_outer_read_recovery(body, outer, scope);
+            }
             self.check(instance, |var| var.range, Missing::DefaultConstructor);
             self.in_constructor = false;
             self.state = state;
@@ -1362,8 +1572,11 @@ impl Walk<'_, '_> {
             self.state = state;
         }
         (self.scope, self.in_constructor, self.dead) = (scope, in_constructor, dead);
-        // 类体里不能给外面的变量赋值
+        // Class bodies cannot assign enclosing variables. Carry out only the
+        // verified anonymous-initializer read recovery, not assignments, dead
+        // paths or the flow state of deferred bodies.
         self.state = outer;
+        self.state.assigned |= recovered_outer_reads;
         self.class = outer_class;
         self.exits = exits;
     }
@@ -1525,17 +1738,82 @@ fn assigned_again(var: &Var, range: TextRange) -> Diagnostic {
     }
 }
 
-/// 检查一个体里的局部变量，和体里声明的类的字段。
-pub(crate) fn check_body(view: &View<'_>, body: &FileBody, out: &mut Vec<Diagnostic>) {
+/// 作为 try 的资源引用的变量名。
+pub(crate) fn is_resource_name(name: &SyntaxNode) -> bool {
+    name.parent()
+        .filter(|p| p.kind() == SyntaxKind::NAME_EXPR)
+        .and_then(|p| p.parent())
+        .is_some_and(|p| p.kind() == SyntaxKind::RESOURCE)
+}
+
+/// 体里被赋值，又在声明外面的 lambda、内部类、guard 里或者作为 try 的资源引用的局部变量。
+fn captured_and_assigned(body: &SyntaxNode, result: &InferenceResult) -> FxHashSet<LocalId> {
+    let local = |name: &SyntaxNode| match result.resolution(name.text_range()) {
+        Some(Resolution::Local(id)) => Some(*id),
+        _ => None,
+    };
+    let mut captured = FxHashSet::default();
+    // 所在的各层 lambda、类体、guard。声明在最里面一层之外就是捕获
+    let mut regions: Vec<TextRange> = Vec::new();
+    for node in body.descendants().skip(1) {
+        let range = node.text_range();
+        while regions.last().is_some_and(|r| r.end() <= range.start()) {
+            regions.pop();
+        }
+        if matches!(
+            node.kind(),
+            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY | SyntaxKind::GUARD
+        ) {
+            regions.push(range);
+        } else if node.kind() == SyntaxKind::NAME_REF {
+            let resource = is_resource_name(&node);
+            if regions.is_empty() && !resource {
+                continue;
+            }
+            captured.extend(local(&node).filter(|&id| {
+                let decl = result.local(id).decl_range;
+                resource || regions.last().is_some_and(|r| !r.contains_range(decl))
+            }));
+        }
+    }
+    if captured.is_empty() {
+        return captured;
+    }
+    let assigned: FxHashSet<LocalId> = crate::typeck::assignment_targets(body)
+        .iter()
+        .filter_map(|target| {
+            local(
+                &target
+                    .children()
+                    .find(|c| c.kind() == SyntaxKind::NAME_REF)?,
+            )
+        })
+        .collect();
+    captured.retain(|id| assigned.contains(id));
+    captured
+}
+
+/// 检查一个体里的局部变量，和体里声明的类的字段。返回可能重复赋值、因此不是 effectively final 的局部变量
+/// （只看被赋值又被捕获的）。
+pub(crate) fn check_body(
+    view: &View<'_>,
+    body: &FileBody,
+    out: &mut Vec<Diagnostic>,
+) -> FxHashSet<LocalId> {
     let result = body.result(view);
+    let captured = captured_and_assigned(&body.node, &result);
     let mut vars = Vars::default();
     for node in body.node.descendants().skip(1) {
         match node.kind() {
             SyntaxKind::LOCAL_VAR_DECL => {
-                for declarator in node.children().filter_map(ast::VariableDeclarator::cast) {
-                    vars.add_local(&declarator, &result);
+                for declarator in node
+                    .children()
+                    .filter(|c| c.kind() == SyntaxKind::VARIABLE_DECLARATOR)
+                {
+                    vars.add_local(&declarator, &result, &captured);
                 }
             }
+            SyntaxKind::PARAM if !captured.is_empty() => vars.add_local(&node, &result, &captured),
             SyntaxKind::CLASS_BODY => {
                 let owner = match node.parent().and_then(ast::TypeDecl::cast) {
                     Some(decl) => view.sema.local_class_of_decl(view.file, &decl),
@@ -1546,7 +1824,7 @@ pub(crate) fn check_body(view: &View<'_>, body: &FileBody, out: &mut Vec<Diagnos
             _ => {}
         }
     }
-    vars.walk(view, &result, &[], |walk| walk.children(&body.node), out);
+    vars.walk(view, &result, &[], |walk| walk.children(&body.node), out)
 }
 
 /// 检查各个成员类的字段。`view` 是整个文件。
