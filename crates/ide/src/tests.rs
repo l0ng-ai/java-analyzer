@@ -2349,6 +2349,37 @@ class Sub extends Mid { int f() { return count + n; } }
 }
 
 #[test]
+fn record_explicit_accessor_renames_body_and_calls() {
+    let fx = fixture(
+        r#"//- /Point.java
+record Point(int $0x) {
+    public int x() { return x + 1; }
+    int x(int n) { return x() + n; }
+}
+//- /Use.java
+class Use { int read(Point p) { return p.x() + p.x(2); } }
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "y").unwrap();
+    assert_eq!(apply_change(&fx, &change), vec![
+        ("/Point.java".to_owned(), "record Point(int y) {\n    public int y() { return y + 1; }\n    int x(int n) { return y() + n; }\n}\n".to_owned()),
+        ("/Use.java".to_owned(), "class Use { int read(Point p) { return p.y() + p.x(2); } }\n".to_owned()),
+    ]);
+}
+
+#[test]
+fn record_explicit_accessor_protects_dispatch() {
+    for contract in ["int x();", "default int y() { return 2; }"] {
+        let fx = fixture(&format!("interface I {{ {contract} }}\nrecord Point(int $0x) implements I {{ public int x() {{ return x + 1; }} }}\n"));
+        assert!(
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "y").is_err(),
+            "{contract}"
+        );
+    }
+}
+
+#[test]
 fn rename_method_updates_overrides_and_callers() {
     let fx = fixture(
         r#"

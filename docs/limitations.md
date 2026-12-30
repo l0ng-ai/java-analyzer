@@ -105,6 +105,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `lombok.noArgsConstructor.extraPrivate` is modeled for `@Data` and `@Value`
   with a plain or omitted Object superclass, when no explicit constructor
   annotations are present; order-dependent annotation combinations are not guessed.
+- **Explicit record accessors** follow component renames. A component rename is refused if
+  it would detach the accessor from a supertype method or introduce a new override.
 - **Formatting** preserves existing line breaks by default. With `ij_java_keep_line_breaks=false` and
   a positive `max_line_length`, whole-file formatting joins only complete fitting argument/parameter
   lists at safe delimiter gaps (no comments, text blocks, blank lines or internal expression breaks;

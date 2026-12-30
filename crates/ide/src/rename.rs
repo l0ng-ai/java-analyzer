@@ -1030,15 +1030,41 @@ pub(crate) fn rename(
             }
             // 记录组件的访问器与组件同名
             if let Some(data) = class_data(db, field.class) {
-                if data.kind == ClassKind::Record {
+                if data.kind == ClassKind::Record
+                    && data
+                        .fields
+                        .get(field.idx as usize)
+                        .is_some_and(|f| !f.flags.is_static())
+                {
                     let accessor = data.methods.iter().position(|m| {
                         !m.is_constructor && m.name == old_name && m.params.is_empty()
                     });
                     if let Some(idx) = accessor {
-                        let method = Definition::Method(MethodId {
+                        let accessor = MethodId {
                             class: field.class,
                             idx: idx as u32,
-                        });
+                        };
+                        let method = Definition::Method(accessor);
+                        // 显式访问器必须连同声明一起改名，否则调用会绕过原来的方法体。
+                        if !is_synthetic_method(db, accessor) {
+                            check_renameable(db, &method)?;
+                            check_conflicts(db, &method, new_name)?;
+                            if !overridden_methods(db, accessor).methods.is_empty() {
+                                return Err(base_db::tr!(
+                                    "记录访问器 {old_name}() 覆写了父类型的方法，不能单独重命名组件",
+                                    "Record accessor {old_name}() overrides a supertype method and cannot be renamed with the component alone"
+                                ));
+                            }
+                            check_new_override_relationships(
+                                db,
+                                window,
+                                &[accessor],
+                                &old_name,
+                                new_name,
+                            )?;
+                            overload::check(db, window, &[accessor], new_name)?;
+                            add_declaration(&method, &mut items);
+                        }
                         add_references(&method, &mut items);
                     }
                 }

@@ -10239,6 +10239,32 @@ fn find_usages_classifies_lombok_accessors() {
     client.shutdown();
 }
 
+#[test]
+fn record_explicit_accessor_rename_edits_the_declaration() {
+    let text =
+        "record Point(int x) { public int x() { return x + 1; } int read() { return x(); } }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Point.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Point.java");
+    client.open(&url, text);
+    let edit = client.request_raw(
+        "textDocument/rename",
+        json!({
+            "textDocument":{"uri":url}, "position":position_of(text, "int x", 0, 4), "newName":"y"
+        }),
+    );
+    let changes = edit["changes"].as_object().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        apply_lsp_edits(text, &changes[url.as_str()]),
+        "record Point(int y) { public int y() { return y + 1; } int read() { return y(); } }"
+    );
+    client.shutdown();
+}
+
 /// 记录组件的访问器调用既是字段用法也是访问器用法，声明标记在组件上。
 #[test]
 fn find_usages_covers_record_accessors() {
