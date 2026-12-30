@@ -861,8 +861,8 @@ mod tests {
                 }
             ]
         );
-        assert_eq!(translate_span(text), "𐐀x;");
-        assert_eq!(translate_span(r"\uD83D\uDE00"), "😀");
+        assert_eq!(translate_span(text), "\u{10400}x;");
+        assert_eq!(translate_span(r"\uD83D\uDE00"), "\u{1F600}");
         for raw in [
             r"\uD801",
             r"\uDC00",
