@@ -84,6 +84,31 @@ pub fn translate_span(text: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// 从反斜杠后读取一个 UTF-16 码元，返回码元和原文结束位置。
+fn escape_unit(text: &str, start: usize) -> Option<(u16, usize)> {
+    let bytes = text.as_bytes();
+    let hex = start + bytes[start..].iter().take_while(|&&b| b == b'u').count();
+    if hex == start || !bytes.get(hex..hex + 4)?.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    Some((u16::from_str_radix(&text[hex..hex + 4], 16).ok()?, hex + 4))
+}
+
+/// 相邻的高、低代理项合成一个逻辑字符，保留两段转义的总长度。
+/// 孤立代理项仍保留原文，供字面量处理。
+fn escape_char(text: &str, start: usize) -> Option<(char, usize)> {
+    let (first, end) = escape_unit(text, start)?;
+    if let Some(ch) = char::from_u32(u32::from(first)) {
+        return Some((ch, end));
+    }
+    if !(0xd800..=0xdbff).contains(&first) || text.as_bytes().get(end) != Some(&b'\\') {
+        return None;
+    }
+    let (second, end) = escape_unit(text, end + 1)?;
+    let ch = char::decode_utf16([first, second]).next()?.ok()?;
+    Some((ch, end))
+}
+
 fn translate_into(text: &str, chars: &mut Vec<char>, raw: &mut Vec<u32>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -96,28 +121,17 @@ fn translate_into(text: &str, chars: &mut Vec<char>, raw: &mut Vec<u32>) {
             let n = i - run;
             // 只有串长为奇数（最后一个 `\` 前面有偶数个 `\`）且后面紧跟
             // 一个或多个 `u`（`\uu0041` 也合法）+ 4 个十六进制位时，最后一个 `\` 才开启一个合格的转义
-            let hex_start = i + bytes[i..].iter().take_while(|&&b| b == b'u').count();
-            let eligible = n % 2 == 1
-                && hex_start > i
-                && bytes
-                    .get(hex_start..hex_start + 4)
-                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
-            if eligible {
-                let hex = std::str::from_utf8(&bytes[hex_start..hex_start + 4]).unwrap();
-                let code = u32::from_str_radix(hex, 16).unwrap();
-                if let Some(ch) = char::from_u32(code) {
+            if n % 2 == 1 {
+                if let Some((ch, end)) = escape_char(text, i) {
                     for _ in 0..n - 1 {
                         chars.push('\\');
                         raw.push(1);
                     }
                     chars.push(ch);
-                    // 转义占的原始字节：`\`、所有的 `u` 和 4 个十六进制位
-                    raw.push((hex_start + 4 - i + 1) as u32);
-                    i = hex_start + 4;
+                    raw.push((end - i + 1) as u32);
+                    i = end;
                     continue;
                 }
-                // 代理区的码点单独成不了 `char`：保留原文。字符和字符串字面量里
-                // （`'\uD800'`、`"\uD83D\uDE00"`）照旧按转义序列跳过，在代码位置则报错误字符。
             }
             for _ in 0..n {
                 chars.push('\\');
@@ -827,6 +841,38 @@ mod tests {
         let (_, errors) = tokenize("// \\u000A int x;");
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(kinds("// \\u000A int x;"), vec![INT_KW, IDENT, SEMICOLON]);
+    }
+
+    #[test]
+    fn escaped_surrogate_pairs_preserve_source_offsets() {
+        let text = r"\uuD801\uuDC00x;";
+        let (tokens, errors) = tokenize(text);
+        assert!(errors.is_empty());
+        assert_eq!(
+            tokens,
+            [
+                Token {
+                    kind: IDENT,
+                    len: 15
+                },
+                Token {
+                    kind: SEMICOLON,
+                    len: 1
+                }
+            ]
+        );
+        assert_eq!(translate_span(text), "𐐀x;");
+        assert_eq!(translate_span(r"\uD83D\uDE00"), "😀");
+        for raw in [
+            r"\uD801",
+            r"\uDC00",
+            r"\uDC00\uD801",
+            r"\uD801\\uDC00",
+            r"\\uD801\uDC00",
+        ] {
+            assert_eq!(translate_span(raw), raw);
+        }
+        assert_eq!(translate_span(r"\uD801\u0041"), r"\uD801A");
     }
 
     /// 资格规则：`\u` 前面紧挨着偶数个 `\` 时才翻译。

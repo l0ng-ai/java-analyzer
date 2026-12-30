@@ -779,6 +779,32 @@ fn will_rename_files_edits_even_with_fully_qualified_references() {
 }
 
 #[test]
+fn escaped_pair_definition_uses_raw_source_range() {
+    let text = r"class Main { int \uD801\uDC00x; int get() { return 𐐀x; } }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Main.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Main.java");
+    client.open(&url, text);
+    let result = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument":{"uri":url}, "position":position_of(text, "𐐀x", 0, 0)
+        }),
+    );
+    assert_eq!(
+        result,
+        json!([{"uri":url,"range":{
+            "start":position_of(text, r"\uD801", 0, 0),
+            "end":position_of(text, "x;", 0, 1)
+        }}])
+    );
+    client.shutdown();
+}
+
+#[test]
 fn positions_in_closed_files_do_not_count_the_byte_order_mark() {
     const LIB: &str = "package app; public class Lib { public void hi() {} }\n";
     const USE: &str = "package app; import java.util.List; class Use { void m(Lib l) { l.hi(); } }\r\nclass Second { Lib lib; }\r\n";
