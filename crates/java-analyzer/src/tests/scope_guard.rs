@@ -141,6 +141,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "只决定哪些文件要重查：查的时候仍按窗口筛",
+        &["ide/usage_cache.rs::outdated"],
+    ),
+    (
         "只决定要不要做：都没有时不必按窗口再看",
         &[
             "ide-db/spring.rs::workspace_has_spring_config",

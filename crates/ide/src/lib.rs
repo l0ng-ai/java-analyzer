@@ -452,10 +452,16 @@ impl AnalysisHost {
 
         // 离开了工作区的文件
         let mut left = Vec::new();
+        // Library sources opened or closed
+        let mut changed_library = Vec::new();
         for (file_id, file_change) in changed_files {
             match file_change {
                 None => {
                     if let Some(entry) = files.get(file_id) {
+                        others |= matches!(entry.kind, FileKind::Workspace { .. });
+                        if let FileKind::Library { container } = entry.kind {
+                            changed_library.push((entry.source, container));
+                        }
                         left.push(entry.source);
                         Arc::make_mut(&mut files).remove(file_id);
                     }
@@ -494,6 +500,7 @@ impl AnalysisHost {
                             hir::declare_text(&mut self.db, entry.source, declared);
                         }
                         if entry.kind != kind {
+                            others = true;
                             if !matches!(kind, FileKind::Workspace { .. }) {
                                 left.push(entry.source);
                             }
@@ -514,6 +521,12 @@ impl AnalysisHost {
                         let source = SourceFile::builder(file_id, text.clone(), name, dir, text)
                             .durability(durability)
                             .new(&self.db);
+                        match kind {
+                            FileKind::Library { container } => {
+                                changed_library.push((source, container));
+                            }
+                            FileKind::Workspace { .. } => others = true,
+                        }
                         Arc::make_mut(&mut files).insert(file_id, FileEntry { source, kind });
                         if durability == salsa::Durability::LOW {
                             self.low_durability_files.insert(file_id);
@@ -566,8 +579,20 @@ impl AnalysisHost {
             }
         }
 
+        // Nothing is stored, so there is nothing to keep: the classes are not read
+        others |= !changed_library.is_empty() && self.usages.is_empty();
+        others |= changed_library.len() > usage_cache::MAX_LIBRARY_FILES;
+        let mut libraries = Vec::new();
+        if !others {
+            let known = changed_library
+                .iter()
+                .map(|(file, container)| usage_cache::Library::new(&self.db, *file, *container));
+            match known.collect::<Option<_>>() {
+                Some(known) => libraries = known,
+                None => others = true,
+            }
+        }
         if !Arc::ptr_eq(&files, ws.files(&self.db)) {
-            others = true;
             ws.set_files(&mut self.db)
                 .with_durability(salsa::Durability::HIGH)
                 .to(files);
@@ -636,6 +661,9 @@ impl AnalysisHost {
         } else {
             for (file, before) in edited {
                 self.usages.edited(file, before);
+            }
+            for library in libraries {
+                self.usages.library_file_changed(library);
             }
         }
     }
