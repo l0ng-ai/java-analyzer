@@ -1,6 +1,9 @@
 //! 命令行子命令：不经过 LSP，直接对磁盘上的代码做解析 / 分析并输出统计。
 
 mod completion_stats;
+mod format;
+
+pub use format::format;
 
 use std::{
     path::{Path, PathBuf},

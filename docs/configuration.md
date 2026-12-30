@@ -458,6 +458,48 @@ fallback. Wrapped lines use continuation indentation. Each line takes as many it
 fit, and deeper breakpoints are considered for lines still over the limit. String literals
 stay intact. On-type formatting skips wrapping.
 
+### Format from the command line
+
+`java-analyzer format` formats the files it is given, for commit hooks and CI. It does not import
+a project or need a JDK.
+
+```sh
+java-analyzer format src/main/java/com/example/Main.java           # rewrite the file
+java-analyzer format --check src/main/java/com/example/Main.java   # write nothing, list files that need formatting
+```
+
+The style is java-analyzer's own, not google-java-format. Indentation and the options above come
+from the `.editorconfig` files in each file's directory and its parent directories, up to the one
+that contains `.git`. Without any, the defaults above apply with an indentation of 4 spaces.
+Editor settings and the server's `format` object are not used. Files must be UTF-8.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | `--check` found files that need formatting |
+| 2 | Bad arguments, or a file could not be formatted: it has syntax errors, is not UTF-8, or could not be read or written. The reason goes to standard error, the other files are still processed |
+
+A file with syntax errors is left untouched, and a file that is already formatted is not rewritten.
+Others are replaced through a temporary file in the same directory. If the process is killed, a
+`.java-analyzer-<pid>.tmp` file can be left there; the original is still complete.
+
+A `.git/hooks/pre-commit` that refuses commits with unformatted files:
+
+```sh
+#!/bin/sh
+# Check a copy of the staged files: the working tree can differ from what is committed
+dir=$(mktemp -d) || exit 1
+trap 'rm -rf "$dir"' EXIT
+mkdir "$dir/.git" || exit 1  # the search for .editorconfig ends here
+git ls-files -z -- '*.editorconfig' | git checkout-index -z --stdin --prefix="$dir/" || exit 1
+git diff --cached --name-only --diff-filter=ACMR -z -- '*.java' >"$dir/.git/files" || exit 1
+git checkout-index -z --stdin --prefix="$dir/" <"$dir/.git/files" || exit 1
+cd "$dir" && xargs -0 -r java-analyzer format --check <.git/files
+```
+
+Rewriting the files from the hook and staging the result would also commit changes left
+unstaged on purpose.
+
 ## Caches
 
 The `java-analyzer/` directory under the system cache directory holds `index/` for class

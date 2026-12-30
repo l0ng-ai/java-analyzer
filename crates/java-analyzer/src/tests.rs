@@ -2608,6 +2608,84 @@ fn formatting_uses_the_configured_code_style() {
     client.shutdown();
 }
 
+/// `java-analyzer format` 写出的内容和经 LSP 用同样的选项格式化同一个文件的结果相同。
+#[test]
+fn format_command_matches_lsp_formatting() {
+    const BODY: &str = "import java.util.*;\n\n\n\n\nclass Demo<T>{\n  // 中文注释 𝄞\n      @Override public String toString(){return \"甲\"+call(1,2,3);}\n  int call(int first,int second,int third){\n if(first>0){ return first; }\n    else {\n switch(second){\n case 1: return 2;\n default:\n }\n }\n   /* 块\n   注释 */\n    return first+second*third+call(first+second,second+third,third+first)+call(third,second,first);   \n  }\n}";
+    let crlf = BODY.replace('\n', "\r\n");
+    let project = TempProject::new(&[
+        // 不受临时目录上级的 `.editorconfig` 影响
+        (".git/HEAD", ""),
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/plain/Demo.java", BODY),
+        ("src/plain/Crlf.java", &crlf),
+        (
+            "src/styled/.editorconfig",
+            "[*.java]\nindent_size = 2\nmax_line_length = 60\ninsert_final_newline = true\nij_java_brace_style = next_line\n",
+        ),
+        ("src/styled/Demo.java", BODY),
+        ("src/styled/Crlf.java", &crlf),
+        ("src/styled/tabs/.editorconfig", "[*]\nindent_style = tab\n"),
+        ("src/styled/tabs/Demo.java", BODY),
+        ("src/styled/own/.editorconfig", "root = true\n[*]\nindent_size = 3\n"),
+        ("src/styled/own/Demo.java", BODY),
+    ]);
+    // 测试按字节套用修改
+    let mut client = Client::start(
+        &project.root,
+        json!({ "general": { "positionEncodings": ["utf-8"] } }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+
+    let files = [
+        "src/plain/Demo.java",
+        "src/plain/Crlf.java",
+        "src/styled/Demo.java",
+        "src/styled/Crlf.java",
+        "src/styled/tabs/Demo.java",
+        "src/styled/own/Demo.java",
+    ];
+    let expected: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let text = std::fs::read_to_string(project.path(file)).unwrap();
+            let url = project.url(file);
+            client.open(&url, &text);
+            let edits = client.request_raw(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": url },
+                    "options": { "tabSize": 4, "insertSpaces": true },
+                }),
+            );
+            let formatted = apply_lsp_edits(&text, &edits);
+            assert_ne!(formatted, text, "{file}");
+            formatted
+        })
+        .collect();
+    client.shutdown();
+    // 每份 `.editorconfig` 都起了作用
+    for (i, indent) in [
+        (0, "\n    int"),
+        (2, "\n  int"),
+        (4, "\n\tint"),
+        (5, "\n   int"),
+    ] {
+        assert!(expected[i].contains(indent), "{}", expected[i]);
+    }
+
+    let args: Vec<std::ffi::OsString> =
+        files.iter().map(|file| project.path(file).into()).collect();
+    assert_eq!(crate::cli::format(&args), 0);
+    for (file, expected) in files.iter().zip(expected) {
+        let written = std::fs::read_to_string(project.path(file)).unwrap();
+        assert_eq!(written, expected, "{file}");
+    }
+}
+
 /// `textDocument/codeAction` 在 `needle` 处返回的操作。
 fn code_actions_at(client: &mut Client, url: &Url, text: &str, needle: &str) -> Vec<Value> {
     let position = position_of(text, needle, 0, 1);

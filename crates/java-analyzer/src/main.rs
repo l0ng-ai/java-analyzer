@@ -1,7 +1,7 @@
 //! `java-analyzer`：Java 语言服务器。
 //!
 //! 不带参数（或 `lsp`）时在标准输入输出上说 LSP；`dap` 在标准输入输出上运行调试适配器；
-//! 另有两个诊断用的子命令：
+//! `format` 给提交钩子和 CI 格式化文件；另有几个诊断用的子命令：
 //! - `java-analyzer parse <路径>`：解析文件或目录，报告语法错误数和耗时；
 //! - `java-analyzer analysis-stats <工程路径>`：导入工程并做全量分析，输出各阶段耗时和类型已知率；
 //! - `java-analyzer decompile <jar> [类名]`：反编译 jar（或 JDK 的 `lib/modules`）里的类。
@@ -45,6 +45,11 @@ java-analyzer - Java 语言服务器
   java-analyzer --shared              多窗口共享模式：各窗口把标准输入输出转发给同一个独立后台
                                       分析进程（首个窗口按需启动，daemon 脱离窗口进程组）
   java-analyzer dap                   在标准输入输出上运行调试适配器（Debug Adapter Protocol）
+  java-analyzer format [--check] <文件>...
+                                      格式化 Java 文件。缩进取自 .editorconfig，默认 4 个空格；风格是
+                                      java-analyzer 自己的，不是 google-java-format。--check 不写文件，
+                                      只列出需要格式化的。退出码：0 成功，1 --check 发现需要格式化的
+                                      文件，2 出错（有语法错误的文件不改动）
   java-analyzer parse <路径>          解析文件或目录，报告语法错误
   java-analyzer analysis-stats <路径>... 导入并分析整个工程（多个路径按多根工作区合并），输出统计
   java-analyzer classpath <路径> [模块]
@@ -72,6 +77,12 @@ Usage:
   java-analyzer --shared              share one analysis daemon between windows: each window
                                       forwards stdin/stdout to it (started detached on demand)
   java-analyzer dap                   run the debug adapter (Debug Adapter Protocol) over stdio
+  java-analyzer format [--check] <file>...
+                                      format Java files. Indentation comes from .editorconfig and defaults
+                                      to 4 spaces; the style is java-analyzer's own, not google-java-format.
+                                      --check writes nothing and lists the files that need formatting.
+                                      Exit code: 0 on success, 1 when --check finds such a file, 2 on any
+                                      error (a file with syntax errors is left untouched)
   java-analyzer parse <path>          parse a file or directory and report syntax errors
   java-analyzer analysis-stats <path>... import and analyze a whole project (several paths form a multi-root workspace), print statistics
   java-analyzer classpath <path> [module]
@@ -184,7 +195,11 @@ fn main() {
 
     raise_open_file_limit();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `args` 遇到不是 Unicode 的参数会 panic
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     // 调试适配器多半由图形界面的编辑器启动，拿不到 locale 环境变量：这时在 `initialize` 之前用英文
     let fallback = match args.first().map(String::as_str) {
         Some("dap") => base_db::Lang::En,
@@ -205,6 +220,9 @@ fn main() {
             print!("{}", usage());
             Ok(())
         }
+        Some("format") => std::process::exit(cli::format(
+            &std::env::args_os().skip(2).collect::<Vec<_>>(),
+        )),
         Some("parse") => match args.get(1) {
             Some(path) => cli::parse(&PathBuf::from(path)),
             None => Err(anyhow::anyhow!(base_db::trs!(
