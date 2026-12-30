@@ -7,6 +7,7 @@ mod lombok;
 mod lower;
 mod members;
 mod method_resolution;
+mod record_pattern;
 mod subtype;
 mod ty;
 

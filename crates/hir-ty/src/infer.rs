@@ -34,6 +34,7 @@ use syntax::{
 use crate::{
     lower::{class_supertypes, field_ty, lower_type_ref, method_sig, this_ty},
     members::MethodCandidate,
+    record_pattern::infer_type_args,
     subtype::{find_super, is_assignable, lub},
     ty::Ty,
 };
@@ -2992,8 +2993,7 @@ impl<'a> InferCtx<'a> {
             }
             ast::Pattern::RecordPattern(it) => {
                 let record_ty = it.ty().map_or(Ty::Unknown, |t| self.lower_ty(&t));
-                // 记录组件 = 该类按声明顺序的实例字段。模式写成原始类型（没写类型实参）时，
-                // 组件类型按选择器到该记录类的父类型的类型实参算：
+                // 记录组件 = 该类按声明顺序的实例字段。模式没写类型实参时从选择器的类型推断：
                 // `Box<String> b instanceof Box(var v)` 里的 `v` 是 String。
                 let mut components: Vec<Ty> = Vec::new();
                 let mut is_record = false;
@@ -3002,22 +3002,20 @@ impl<'a> InferCtx<'a> {
                     if let Some(data) = class_data(self.db, *class) {
                         if data.kind == ClassKind::Record {
                             is_record = true;
-                            let selector_super = if args.is_empty() {
-                                find_super(self.db, self.platform, matched, *class)
-                            } else {
-                                None
-                            };
+                            let inferred;
                             let effective: &[Ty] = if args.is_empty() {
-                                selector_super.as_ref().map_or(&[], |ty| ty.type_args())
+                                inferred = infer_type_args(self.db, self.platform, matched, *class);
+                                &inferred
                             } else {
                                 args
                             };
-                            let subst = crate::ty::Subst::for_class(
+                            let subst = crate::ty::Subst::for_member_access(
                                 self.db,
                                 self.platform,
                                 *class,
                                 effective,
                             );
+                            let raw = effective.is_empty() && !data.type_params.is_empty();
                             components = data
                                 .fields
                                 .iter()
@@ -3031,7 +3029,18 @@ impl<'a> InferCtx<'a> {
                                             idx: idx as u32,
                                         },
                                     )
-                                    .subst(&subst)
+                                })
+                                .map(|component| {
+                                    if raw {
+                                        component.erasure(self.db, self.platform)
+                                    } else {
+                                        let component = component.subst(&subst);
+                                        expr::call_inference::projected(
+                                            self.db,
+                                            self.platform,
+                                            &component,
+                                        )
+                                    }
                                 })
                                 .collect();
                         } else {
