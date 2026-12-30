@@ -326,6 +326,20 @@ fn file_place(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
     }
 }
 
+/// Whether a build file says what `file` is compiled with. It does not see what only an open library file
+/// declares then; other files, which have no such list, do.
+pub(crate) fn has_known_class_path(db: &dyn Db, file: SourceFile) -> bool {
+    file_place(db, file).is_some_and(|(module, test)| {
+        let project = workspace(db).project(db);
+        let module = project.modules.get(module.0 as usize);
+        // The classes of the class directories are not in the index of the class path
+        module.is_none_or(|module| {
+            let compilation = &module.compilations[test as usize];
+            !compilation.without_build && compilation.class_dirs.is_empty()
+        })
+    })
+}
+
 fn with_sight<R>(db: &dyn Db, from: SourceFile, f: impl FnOnce(&Sight) -> R) -> Option<R> {
     let FileSight::Module(module, test) = file_sight(db, from)? else {
         return None;
@@ -400,9 +414,10 @@ pub fn lookup_class_from(
     let source = index.get_with_kind(binary_name);
     let in_class_path = class_path.contains(binary_name);
     if source.is_none() && !in_class_path {
-        // 只出现在打开的库源码文件里的类不受限制
+        // Only an open library file can declare it
         return crate::library_decls::library_source_index(db, platform)
             .get(binary_name)
+            .filter(|_| !from.is_some_and(|from| has_known_class_path(db, from)))
             .map(|_| ClassId::primary(db, platform, binary_name));
     }
     let primary = ClassId::primary(db, platform, binary_name);

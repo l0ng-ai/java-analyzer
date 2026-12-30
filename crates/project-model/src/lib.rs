@@ -651,7 +651,10 @@ fn plain_graph(root: &Path) -> ProjectGraph {
                 .unwrap_or_else(|| "root".to_owned()),
             root: root.to_path_buf(),
             source_roots,
-            compilations: Default::default(),
+            compilations: [(); 2].map(|()| base_db::Compilation {
+                without_build: true,
+                ..Default::default()
+            }),
             language_level: None,
             api_release: None,
             test_language_level: None,

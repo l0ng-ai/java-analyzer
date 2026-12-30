@@ -6,7 +6,8 @@
 //! - class 文件里的成员按名字和形参对到源码里的声明上，记进 `decl`，于是方法体可以推断、
 //!   声明处可以查引用；
 //! - 源码里有、class 文件里没有的成员（`ct.sym` 只保留公开 API，私有方法都被去掉了）补在末尾；
-//! - 只出现在库源码里的类（私有嵌套类、包私有的辅助类）也能按二进制名找到。
+//! - 只出现在库源码里的类（私有嵌套类、包私有的辅助类）也能按二进制名找到，但类路径已知的模块里的文件看不到它们：
+//!   打开一个文件不能让类路径多出一个类（见 [`only_in_library_file`]）。
 //!
 //! 库源码只读：这些类的 `is_source` 始终为 `false`，不参与工作区的类索引和诊断。
 
@@ -384,4 +385,24 @@ fn binary_accessor_pairs(
         }
     }
     pairs
+}
+
+/// Whether `from` cannot use `class` because only an open library file declares it: `from` is compiled
+/// with a known class path, and the class is neither there nor in the sources of the workspace.
+/// [`crate::lookup_class`] finds such a class whoever asks, so a diagnostic that asks whether a class
+/// exists has to leave it out. A nested class goes with its outermost class, as it does in an import.
+pub fn only_in_library_file(db: &dyn Db, from: SourceFile, class: ClassId) -> bool {
+    let platform = Platform::of_class(db, class);
+    let name = crate::outermost_class(db, class).binary_name(db);
+    !workspace(db)
+        .class_paths(db)
+        .view(platform.index())
+        .contains(&name)
+        && source_class_index(db, platform)
+            .get_with_kind(&name)
+            .is_none()
+        && library_source_index(db, platform)
+            .get(name.as_str())
+            .is_some()
+        && crate::visibility::has_known_class_path(db, from)
 }

@@ -9919,6 +9919,343 @@ fn assist_extract_variable_replace_all_not_before_constructor_call() {
     );
 }
 
+/// A class that only an open library file declares is not on the class path: files of a module do not
+/// see it, other library files and files outside the modules do.
+#[test]
+fn classes_of_open_library_files_are_not_visible_to_modules() {
+    use base_db::{salsa::Setter, workspace, FileKind, ModuleId, SourceRootKind};
+    use std::sync::Arc;
+
+    let mut fx = fixture(
+        r#"
+//- /app/Single.java
+import api.Gone;
+class Single { Gone gone; }
+//- /app/OnDemand.java
+import api.*;
+class OnDemand { Gone gone; }
+//- /app/Members.java
+import api.Gone.*;
+class Members { Part part; }
+//- /app/Static.java
+import static api.Gone.make;
+class Static { Object gone = make(); }
+//- /app/Qualified.java
+class Qualified { api.Gone gone; }
+//- /loose/Loose.java
+import api.Gone;
+class Loose { Gone gone; }
+//- /lib/api/User.java
+package api;
+public class User { Helper helper; Object gone = Gone.make(); }
+//- /lib/api/Gone.java
+package api;
+public class Gone {
+    public static Object make() { return null; }
+    public static class Part {}
+}
+class Helper {}
+"#,
+    );
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    let mut without_library = files.clone();
+    for file in &fx.files {
+        let mut entry = files.get(file.file_id).unwrap();
+        entry.kind = match &file.path {
+            path if path.starts_with("/lib/") => FileKind::Library { container: None },
+            path if path.starts_with("/app/") => FileKind::Workspace {
+                module: Some(ModuleId(0)),
+                root: SourceRootKind::Main,
+            },
+            _ => entry.kind,
+        };
+        if file.path.starts_with("/lib/") {
+            without_library.remove(file.file_id);
+        } else {
+            without_library.insert(file.file_id, entry);
+        }
+        files.insert(file.file_id, entry);
+    }
+    let errors = |fx: &Fixture, dir: &str| {
+        let files = fx.files.iter().filter(|file| file.path.starts_with(dir));
+        let config = ide_diagnostics::DiagnosticsConfig::default();
+        let messages = files.map(|file| {
+            let all = ide_diagnostics::diagnostics(&fx.db, file.source, &config);
+            all.into_iter().map(|d| d.message).collect::<Vec<_>>()
+        });
+        messages.collect::<Vec<_>>()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(without_library));
+    let closed = [errors(&fx, "/app/"), errors(&fx, "/loose/")];
+    assert_eq!(closed.concat().len(), 6);
+    assert!(closed.concat().iter().all(|e| !e.is_empty()), "{closed:?}");
+
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    assert_eq!(errors(&fx, "/app/"), closed[0]);
+    assert_eq!(errors(&fx, "/loose/"), [Vec::<String>::new()]);
+    for needle in ["Helper helper", "Gone.make()"] {
+        let position = position_at(&fx, needle);
+        let target = navigation::goto_definition(&fx.db, crate::WindowScope::All, position);
+        assert_eq!(target.unwrap().info.len(), 1, "{needle}");
+    }
+    let make = position_at(&fx, "make() {");
+    let usages = references::find_all_refs(&fx.db, crate::WindowScope::All, make, false);
+    let usages = usages.unwrap();
+    assert_eq!(usages.len(), 2, "{usages:?}");
+}
+
+/// A module compiled with a class directory, whose classes are not in the index of the class path: a tab
+/// with the source of one of them is all that is known about it.
+#[test]
+fn class_directories_leave_open_library_files_visible() {
+    use base_db::{
+        salsa::Setter, workspace, Compilation, FileKind, ModuleData, ModuleId, ProjectGraph,
+        SourceRootKind,
+    };
+    use std::sync::Arc;
+
+    let mut fx = fixture(
+        r#"
+//- /app/User.java
+import api.Same;
+class User { int id = Same.id(); }
+//- /lib/api/Same.java
+package api;
+public class Same { public static int id() { return 1; } }
+"#,
+    );
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for (file, kind) in fx.files.iter().zip([
+        FileKind::Workspace {
+            module: Some(ModuleId(0)),
+            root: SourceRootKind::Main,
+        },
+        FileKind::Library { container: None },
+    ]) {
+        let mut entry = files.get(file.file_id).unwrap();
+        entry.kind = kind;
+        files.insert(file.file_id, entry);
+    }
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    for (class_dirs, errors) in [(Vec::new(), 2), (vec!["/classes".into()], 0)] {
+        let compilation = Compilation {
+            class_dirs,
+            ..Default::default()
+        };
+        let module = ModuleData {
+            name: "app".to_owned(),
+            root: "/app".into(),
+            source_roots: Vec::new(),
+            compilations: [compilation.clone(), compilation],
+            language_level: None,
+            api_release: None,
+            test_language_level: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
+            artifact: None,
+            transitive_dependencies: false,
+        };
+        ws.set_project(&mut fx.db).to(Arc::new(ProjectGraph {
+            modules: vec![module],
+            ..Default::default()
+        }));
+        let config = ide_diagnostics::DiagnosticsConfig::default();
+        let found = ide_diagnostics::diagnostics(&fx.db, fx.files[0].source, &config);
+        assert_eq!(found.len(), errors, "{found:?}");
+    }
+}
+
+/// A window without a project has no class path, not even the JDK: an open library file still finds the
+/// types that the language itself refers to among the open library files.
+#[test]
+fn library_files_find_implicit_types_without_a_class_path() {
+    use base_db::{salsa::Setter, workspace, ClassPaths, FileKind};
+    use std::sync::Arc;
+
+    let mut fx = fixture(
+        r#"
+//- /lib/java/lang/String.java
+package java.lang;
+public final class String {
+    public String repeat(int count) { return this; }
+    String twice() { return " ".repeat(2); }
+}
+//- /lib/java/lang/Iterable.java
+package java.lang;
+public interface Iterable<T> {
+    default void each(Iterable<String> values) { values.fo; }
+}
+"#,
+    );
+    let ws = workspace(&fx.db);
+    let all = (**ws.files(&fx.db)).clone();
+    let mut files = all.clone();
+    // The fixture brings sources of a small JDK
+    for (id, mut entry) in all.iter() {
+        files.remove(id);
+        if fx.files.iter().any(|file| file.file_id == id) {
+            entry.kind = FileKind::Library { container: None };
+            files.insert(id, entry);
+        }
+    }
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_class_paths(&mut fx.db)
+        .to(Arc::new(ClassPaths::default()));
+
+    let call = position_at(&fx, "repeat(2)");
+    let target = navigation::goto_definition(&fx.db, crate::WindowScope::All, call);
+    assert_eq!(target.expect("definition").info.len(), 1);
+    let declaration = position_at(&fx, "repeat(int");
+    let usages = references::find_all_refs(&fx.db, crate::WindowScope::All, declaration, false);
+    assert_eq!(usages.expect("usages").len(), 1);
+    for (path, before, offered) in [
+        ("/lib/java/lang/String.java", r#"" ".rep"#, "repeat"),
+        ("/lib/java/lang/Iterable.java", "values.fo", "for"),
+    ] {
+        let file = fx.files.iter().find(|file| file.path == path).unwrap();
+        let offset = file.source.text(&fx.db).find(before).unwrap() + before.len();
+        let list = ide_completion::completions(
+            &fx.db,
+            file.source,
+            syntax::TextSize::from(offset as u32),
+            &ide_completion::CompletionConfig::default(),
+            crate::WindowScope::All,
+        );
+        let found = list.items.iter().any(|item| item.lookup == offered);
+        assert!(found, "{path}: {offered}");
+    }
+}
+
+/// A loose file in a window without a project: with the source of a JDK class open it finds the class,
+/// and the class finds its usage there, whichever was opened first.
+#[test]
+fn loose_files_find_classes_of_open_library_files_without_a_class_path() {
+    use base_db::{salsa::Setter, workspace, ClassPaths, FileKind};
+    use std::sync::Arc;
+
+    for library_first in [true, false] {
+        let mut fx = fixture(
+            r#"
+//- /loose/Test.java
+class Test { boolean f(String text) { return Boolean.parseBoolean(text); } }
+//- /lib/java/lang/Boolean.java
+package java.lang;
+public final class Boolean {
+    public static boolean parseBoolean(String s) { return "true".equalsIgnoreCase(s); }
+}
+//- /lib/java/lang/String.java
+package java.lang;
+public final class String {
+    public boolean equalsIgnoreCase(String other) { return true; }
+}
+"#,
+        );
+        let ws = workspace(&fx.db);
+        let all = (**ws.files(&fx.db)).clone();
+        let mut opened = all.clone();
+        // The fixture brings sources of a small JDK
+        for (id, _) in all.iter() {
+            opened.remove(id);
+        }
+        ws.set_class_paths(&mut fx.db)
+            .to(Arc::new(ClassPaths::default()));
+        for library in [library_first, !library_first] {
+            for file in &fx.files {
+                if file.path.starts_with("/lib/") == library {
+                    let mut entry = all.get(file.file_id).unwrap();
+                    if library {
+                        entry.kind = FileKind::Library { container: None };
+                    }
+                    opened.insert(file.file_id, entry);
+                }
+            }
+            ws.set_files(&mut fx.db).to(Arc::new(opened.clone()));
+            let call = fx
+                .files
+                .iter()
+                .find(|file| file.path == "/loose/Test.java")
+                .unwrap();
+            // Ask in between, so that the second opening has answers to update
+            ide_diagnostics::diagnostics(
+                &fx.db,
+                call.source,
+                &ide_diagnostics::DiagnosticsConfig::default(),
+            );
+        }
+        for needle in ["Boolean.parse", "parseBoolean(text)", "String text"] {
+            let hover = hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, needle));
+            assert!(hover.is_some(), "{needle}, library first: {library_first}");
+        }
+        for (needle, count) in [
+            ("Boolean {", 1),
+            ("parseBoolean(String", 1),
+            ("String {", 3),
+            ("equalsIgnoreCase(String", 1),
+        ] {
+            let at = position_at(&fx, needle);
+            let usages = references::find_all_refs(&fx.db, crate::WindowScope::All, at, false);
+            let found = usages.map_or(0, |usages| usages.len());
+            assert_eq!(found, count, "{needle}, library first: {library_first}");
+        }
+    }
+}
+
+/// A project for which no JDK was found has no diagnostics about types, and an open tab with the source of a
+/// JDK class does not make it look as if there were one.
+#[test]
+fn open_jdk_source_does_not_stand_for_a_jdk() {
+    use base_db::{salsa::Setter, workspace, ClassPaths, FileKind, ModuleId, SourceRootKind};
+    use std::sync::Arc;
+
+    let mut fx = fixture(
+        r#"
+//- /app/User.java
+import java.util.List;
+class User { String name; Object key; List<String> names; int size() { return name.length(); } }
+//- /lib/java/lang/Object.java
+package java.lang;
+public class Object {}
+//- /lib/java/lang/String.java
+package java.lang;
+public final class String { public int length() { return 0; } }
+"#,
+    );
+    let ws = workspace(&fx.db);
+    let all = (**ws.files(&fx.db)).clone();
+    let mut files = all.clone();
+    // The fixture brings sources of a small JDK
+    for (id, _) in all.iter() {
+        files.remove(id);
+    }
+    let user = fx.files[0].source;
+    ws.set_class_paths(&mut fx.db)
+        .to(Arc::new(ClassPaths::default()));
+    for file in &fx.files {
+        let mut entry = all.get(file.file_id).unwrap();
+        entry.kind = if file.path.starts_with("/lib/") {
+            FileKind::Library { container: None }
+        } else {
+            FileKind::Workspace {
+                module: Some(ModuleId(0)),
+                root: SourceRootKind::Main,
+            }
+        };
+        files.insert(file.file_id, entry);
+        ws.set_files(&mut fx.db).to(Arc::new(files.clone()));
+        let config = ide_diagnostics::DiagnosticsConfig::default();
+        let found = ide_diagnostics::diagnostics(&fx.db, user, &config);
+        let messages: Vec<_> = found.into_iter().map(|d| d.message).collect();
+        assert_eq!(messages, Vec::<String>::new(), "after {}", file.path);
+    }
+}
+
 #[test]
 fn fix_all_does_not_change_stream_evaluation_or_drop_static_receiver_effects() {
     let fx = fixture(

@@ -5117,6 +5117,179 @@ fn repackaged_jar_does_not_affect_other_modules() {
     client.shutdown();
 }
 
+const LIBRARY_USER: &str = "import api.Same;\nclass User { int id = Same.id(); }\n";
+const MODULE_WITHOUT_LIBRARIES: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
+
+/// A project whose `src/User.java` uses a class of a jar, and the file that shows the source of the class.
+fn project_with_library_file() -> (TempProject, Url, String) {
+    let config = format!("{MODULE_WITHOUT_LIBRARIES}classpath = [\"lib/same.jar\"]\n");
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config.as_str()),
+        ("src/User.java", LIBRARY_USER),
+    ]);
+    let class = class_bytes_with_static_method("api/Same", "id", "()I");
+    write_jar(&project.path("lib/same.jar"), &[("api/Same.class", class)]);
+    let mut client = start_for_library_file(&project);
+    let user = project.url("src/User.java");
+    client.open(&user, LIBRARY_USER);
+    let found = wait_definition(&mut client, &user, LIBRARY_USER, "Same", |result| {
+        !definition_is_empty(result)
+    });
+    let library = definition_uri(&found);
+    let text = std::fs::read_to_string(library.to_file_path().unwrap()).unwrap();
+    client.shutdown();
+    (project, library, text)
+}
+
+fn start_for_library_file(project: &TempProject) -> Client {
+    Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    )
+}
+
+/// The number of errors in `user`, whether its `Same` has a hover, and the lines of `user` where the
+/// declaration in the library file finds usages.
+fn library_use(
+    client: &mut Client,
+    user: &Url,
+    library: &Url,
+    text: &str,
+) -> (usize, bool, Vec<u64>) {
+    let document = json!({ "uri": user });
+    let errors = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": document }),
+    );
+    let at = position_of(LIBRARY_USER, "Same", 1, 1);
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({ "textDocument": document, "position": at }),
+    );
+    let usages = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": library },
+            "position": position_of(text, "class Same", 0, 7),
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    let mut lines: Vec<u64> = usages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|usage| usage["uri"] == json!(user))
+        .map(|usage| usage["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    lines.sort();
+    (
+        errors["items"].as_array().unwrap().len(),
+        !hover.is_null(),
+        lines,
+    )
+}
+
+/// A tab with the source of a library stays open when the library leaves the class path: its classes
+/// are as unresolved in the project as without the tab. Only a build file that can be read says so.
+#[test]
+fn open_library_file_does_not_hide_a_removed_library() {
+    let (project, library, text) = project_with_library_file();
+    let user = project.url("src/User.java");
+    let config = project.path("java-analyzer.toml");
+    // The import still leads to the open file by its full name
+    let without_library = (2, false, vec![0]);
+    let as_open = (0, true, vec![0, 1]);
+
+    std::fs::write(&config, MODULE_WITHOUT_LIBRARIES).unwrap();
+    let mut client = start_for_library_file(&project);
+    client.open(&user, LIBRARY_USER);
+    client.open(&library, &text);
+    for (text_of_config, expected) in [
+        (MODULE_WITHOUT_LIBRARIES, &without_library),
+        ("[[module", &as_open),
+        (MODULE_WITHOUT_LIBRARIES, &without_library),
+    ] {
+        std::fs::write(&config, text_of_config).unwrap();
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": project.url("java-analyzer.toml"), "type": 2 }] }),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = library_use(&mut client, &user, &library, &text);
+            if found == *expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "found {found:?}, expected {expected:?}: {text_of_config}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    client.shutdown();
+}
+
+/// The class path has the outer class but not the nested one that the open file declares: the import of its
+/// members stays as it is, and the other names of the file are still checked.
+#[test]
+fn nested_class_of_open_library_file_leaves_other_names_checked() {
+    let (project, library, text) = project_with_library_file();
+    let user = "import static api.Same.State.*;\nclass User { Object on = ON; Missing missing; }\n";
+    let mut client = start_for_library_file(&project);
+    client.open(&project.url("src/User.java"), user);
+    let end = text.rfind('}').unwrap();
+    let with_nested = format!("{}public enum State {{ ON }}\n}}\n", &text[..end]);
+    client.open(&library, &with_nested);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": project.url("src/User.java") } }),
+    );
+    let errors = report["items"].as_array().unwrap().iter();
+    let errors: Vec<_> = errors
+        .filter(|d| d["severity"] == 1)
+        .map(|d| &d["message"])
+        .collect();
+    assert_eq!(errors, ["Cannot resolve type `Missing`"]);
+    client.shutdown();
+}
+
+/// Without a build file that can be read, nothing says what the class path is: a file finds the class of
+/// an open library file, and is found from there.
+#[test]
+fn open_library_file_is_visible_without_a_build() {
+    let (project, library, text) = project_with_library_file();
+    std::fs::write(project.path("java-analyzer.toml"), "[[module").unwrap();
+    let no_build = TempProject::new(&[("src/User.java", LIBRARY_USER)]);
+    let loose = TempProject::new(&[("User.java", LIBRARY_USER)]);
+    for (root, user) in [
+        (&project, project.url("src/User.java")),
+        (&no_build, no_build.url("src/User.java")),
+        (&project, loose.url("User.java")),
+    ] {
+        for library_first in [true, false] {
+            let mut client = start_for_library_file(root);
+            let mut tabs = [(&library, text.as_str()), (&user, LIBRARY_USER)];
+            if !library_first {
+                tabs.reverse();
+            }
+            for (url, text) in tabs {
+                client.open(url, text);
+            }
+            client.wait_server_request("workspace/semanticTokens/refresh");
+            let found = library_use(&mut client, &user, &library, &text);
+            assert_eq!(
+                found,
+                (0, true, vec![0, 1]),
+                "{user}, library first: {library_first}"
+            );
+            client.shutdown();
+        }
+    }
+}
+
 /// Simple names follow javac, which has the jar on the class path: a class of the package goes before
 /// one from an on-demand import, and two on-demand imports of the same name are ambiguous.
 #[test]

@@ -1040,7 +1040,8 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
     let tree = hir::item_tree(db, file);
     let on_demand_ok = tree.imports.iter().filter(|i| i.is_on_demand).all(|i| {
         package_exists(db, platform, &i.segments.join("/"))
-            || resolve_qualified_class(db, platform, &i.segments).is_some()
+            || resolve_qualified_class(db, platform, &i.segments)
+                .is_some_and(|class| !hir::only_in_library_file(db, file, class))
     });
     on_demand_ok
         && tree
@@ -1423,6 +1424,7 @@ fn unresolved_qualified_names(
             Prefix::Package(package, true) => {
                 let qualified = format!("{package}/{text}");
                 if let Some(class) = hir::lookup_class(db, platform, &qualified)
+                    .filter(|&class| !hir::only_in_library_file(db, file, class))
                     .or_else(|| hir::lookup_class_from(db, Some(file), &qualified))
                 {
                     Prefix::Class(class)
@@ -2511,7 +2513,8 @@ fn compute_diagnostics(
         .get(file.file_id(db))
         .is_some_and(|entry| matches!(entry.kind, FileKind::Workspace { .. }));
     // 没有 JDK 时连 `String` 都解析不了，语义诊断没有意义
-    let has_jdk = hir::lookup_class(db, platform, "java/lang/Object").is_some();
+    let has_jdk = hir::lookup_class(db, platform, "java/lang/Object")
+        .is_some_and(|class| !hir::only_in_library_file(db, file, class));
 
     // 各个整文件检查共用一次体节点定位和同一份语义缓存。
     let view = std::cell::LazyCell::new(|| View::file(db, file));

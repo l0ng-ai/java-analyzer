@@ -74,6 +74,8 @@ pub struct Compilation {
     pub add_reads: Vec<(String, String)>,
     /// `--add-exports` 的 `(模块/包, 导出给的模块)`。只有 main 的
     pub add_exports: Vec<(String, String)>,
+    /// There is no build file, or it could not be read: the class path is not known to be complete
+    pub without_build: bool,
 }
 
 /// 交给 javac 的一个源码目录。
