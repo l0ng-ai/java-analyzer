@@ -1101,7 +1101,16 @@ mod tests {
         use std::sync::Arc;
 
         let db = RootDatabase::new();
-        let source = |id| SourceFile::new(&db, FileId(id), Arc::from(""), "C".into(), "/".into());
+        let source = |id| {
+            SourceFile::new(
+                &db,
+                FileId(id),
+                Arc::from(""),
+                "C".into(),
+                "/".into(),
+                Arc::from(""),
+            )
+        };
         let mut files = FileSet::default();
         let values: Vec<_> = (0..16)
             .map(|id| {

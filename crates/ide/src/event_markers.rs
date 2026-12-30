@@ -923,18 +923,7 @@ fn workspace_events(
     _ws: base_db::Workspace,
     group: WindowGroup,
 ) -> Arc<Vec<(FileId, Arc<FileEvents>)>> {
-    let mut res = Vec::new();
-    for (file_id, file) in workspace(db).files(db).workspace_files() {
-        db.unwind_if_revision_cancelled();
-        if !group.has_file(db, file) {
-            continue;
-        }
-        let events = file_events(db, file);
-        if !events.publishers.is_empty() || !events.listeners.is_empty() {
-            res.push((file_id, events));
-        }
-    }
-    Arc::new(res)
+    Arc::new(crate::chunks::by_chunk(db, group, events_chunk))
 }
 
 /// 发布的事件 `event` 会不会送到监听 `listened` 的监听器。
@@ -1064,3 +1053,10 @@ pub(crate) fn event_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<EventMarke
     res.sort_by_key(|marker| (marker.range.start(), marker.range.end(), marker.direction));
     Arc::new(res)
 }
+
+impl FileEvents {
+    fn is_empty(&self) -> bool {
+        self.publishers.is_empty() && self.listeners.is_empty()
+    }
+}
+crate::chunks::chunk_query!(events_chunk, file_events, Arc<FileEvents>);

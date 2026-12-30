@@ -2033,6 +2033,7 @@ impl<'a> InferCtx<'a> {
             return Some(i64::from(value));
         }
         let file = class_decl_file(self.db, field.class)?;
+        base_db::rely_on_edited_text(self.db);
         let root = base_db::parse(self.db, file).syntax_node();
         let node = source_map(self.db, file).to_node(data.decl?, &root)?;
         let declarator = ast::VariableDeclarator::cast(node)?;

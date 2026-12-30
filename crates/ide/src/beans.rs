@@ -192,11 +192,11 @@ fn find<'a>(list: &'a [(String, ast::Annotation)], names: &[&str]) -> Option<&'a
 /// 文件里的注解类型：名字和它身上注解的简单名。
 #[salsa::tracked(returns(clone))]
 fn file_annotation_types(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec<SmolStr>)>> {
-    let text: &str = file.text(db);
+    let text: &str = file.declared(db);
     if !text.contains("@interface") {
         return Arc::new(Vec::new());
     }
-    let root = base_db::parse_uncached(db, file).syntax_node();
+    let root = base_db::parse_declared(db, file).syntax_node();
     Arc::new(
         root.descendants()
             .filter(|n| n.kind() == SyntaxKind::ANNOTATION_TYPE_DECL)
@@ -220,12 +220,8 @@ pub(crate) fn composed_annotations(
 ) -> Vec<SmolStr> {
     let mut res: Vec<SmolStr> = seeds.iter().map(SmolStr::new).collect();
     let mut decls = Vec::new();
-    for (_, file) in workspace(db).files(db).workspace_files() {
-        db.unwind_if_revision_cancelled();
-        if !group.has_file(db, file) {
-            continue;
-        }
-        decls.extend(file_annotation_types(db, file).iter().cloned());
+    for (_, found) in crate::chunks::by_chunk(db, group, annotation_types_chunk) {
+        decls.extend(found.iter().cloned());
     }
     loop {
         let before = res.len();
@@ -1109,17 +1105,8 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
 /// `group` 里的全部 Bean 定义。
 #[salsa::tracked(returns(clone))]
 fn workspace_beans(db: &dyn Db, _ws: base_db::Workspace, group: WindowGroup) -> Arc<Vec<Bean>> {
-    let files = workspace(db).files(db);
     let mut res = Vec::new();
-    for (file_id, file) in files.workspace_files() {
-        db.unwind_if_revision_cancelled();
-        if !group.has_file(db, file) {
-            continue;
-        }
-        let found = file_beans(db, file);
-        if found.is_empty() {
-            continue;
-        }
+    for (file_id, found) in crate::chunks::by_chunk(db, group, beans_chunk) {
         let (module, test) = location(db, file_id);
         res.extend(found.iter().cloned().map(|mut bean| {
             bean.module = module;
@@ -1434,17 +1421,8 @@ fn workspace_injection_points(
     _ws: base_db::Workspace,
     group: WindowGroup,
 ) -> Arc<Vec<InjectionPoint>> {
-    let files = workspace(db).files(db);
     let mut res = Vec::new();
-    for (file_id, file) in files.workspace_files() {
-        db.unwind_if_revision_cancelled();
-        if !group.has_file(db, file) {
-            continue;
-        }
-        let found = file_injection_points(db, file);
-        if found.is_empty() {
-            continue;
-        }
+    for (file_id, found) in crate::chunks::by_chunk(db, group, injection_points_chunk) {
         let (module, test) = location(db, file_id);
         res.extend(found.iter().cloned().map(|mut point| {
             point.module = module;
@@ -2576,3 +2554,15 @@ class Consumer {
         assert_eq!(decapitalize(""), "");
     }
 }
+
+crate::chunks::chunk_query!(
+    annotation_types_chunk,
+    file_annotation_types,
+    Arc<Vec<(SmolStr, Vec<SmolStr>)>>
+);
+crate::chunks::chunk_query!(beans_chunk, file_beans, Arc<Vec<Bean>>);
+crate::chunks::chunk_query!(
+    injection_points_chunk,
+    file_injection_points,
+    Arc<Vec<InjectionPoint>>
+);

@@ -70,6 +70,9 @@ fn worker(queues: Vec<Receiver<Job>>, private: Receiver<Job>) {
     }
 }
 
+/// 类型推断和语法树的递归可能很深
+pub const STACK_SIZE: usize = 16 * 1024 * 1024;
+
 impl TaskPool {
     pub fn new() -> TaskPool {
         let threads = thread::available_parallelism()
@@ -91,8 +94,7 @@ impl TaskPool {
             private.push(private_tx);
             thread::Builder::new()
                 .name(name)
-                // 类型推断的递归可能很深
-                .stack_size(16 * 1024 * 1024)
+                .stack_size(STACK_SIZE)
                 .spawn(move || worker(queues, private_rx))
                 .expect("无法创建工作线程");
         };

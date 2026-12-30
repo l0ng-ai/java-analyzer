@@ -2428,7 +2428,6 @@ class Circle implements Example { public void area() {} }
     #[test]
     fn related_files_survive_unrelated_edits() {
         use super::*;
-        use base_db::salsa::Setter;
         let mut fx = test_fixture::fixture(
             r#"
 //- /p/Api.java
@@ -2487,8 +2486,12 @@ class Another { Object o = new Api() { public String api() { return ""; } }; }
             let file = fx.file_by_path(path).source;
             let text = file.text(&fx.db).to_string();
             assert!(text.contains(from), "{from}");
-            file.set_text(&mut fx.db)
-                .to(text.replacen(from, to, 1).into());
+            hir::edit_text(
+                &mut fx.db,
+                file,
+                text.replacen(from, to, 1).into(),
+                base_db::salsa::Durability::LOW,
+            );
             assert_eq!(related(&fx), expected, "{from} -> {to}");
         }
     }
@@ -2722,7 +2725,6 @@ package p;
     #[test]
     fn same_name_endpoint_import_edits_rebind_without_shape_changes() {
         use super::{file_shapes, Endpoint, Scan};
-        use base_db::salsa::Setter;
         use std::sync::Arc;
         let mut fx = test_fixture::fixture(
             r#"
@@ -2756,7 +2758,12 @@ import a.Shared;
             let text = source
                 .text(&fx.db)
                 .replace("import a.Shared;", "import b.Shared;");
-            source.set_text(&mut fx.db).to(Arc::from(text));
+            hir::edit_text(
+                &mut fx.db,
+                source,
+                Arc::from(text),
+                base_db::salsa::Durability::LOW,
+            );
             // Names, declaration ranges, and syntax-only fallback flags are
             // identical. The Java type resolution dependency must invalidate.
             assert_eq!(before, file_shapes(&fx.db, source, Scan::Workspace));
@@ -3391,7 +3398,6 @@ public interface OrderClient {
     #[test]
     fn related_files_follow_edits() {
         use crate::hover;
-        use base_db::salsa::Setter;
         let mut fx = test_fixture::fixture(
             r#"
 //- /p/Api.java
@@ -3420,7 +3426,12 @@ class Plain {}
             let file = fx.file_by_path(path).source;
             let text = file.text(&fx.db).to_string();
             assert!(text.contains(from), "{from}");
-            file.set_text(&mut fx.db).to(text.replace(from, to).into());
+            hir::edit_text(
+                &mut fx.db,
+                file,
+                text.replace(from, to).into(),
+                base_db::salsa::Durability::LOW,
+            );
         };
         assert!(!route(&fx));
         edit(
@@ -3447,7 +3458,6 @@ class Plain {}
     #[test]
     fn gate_follows_edits() {
         use crate::hover;
-        use base_db::salsa::Setter;
         let mut fx = test_fixture::fixture(
             r#"
 //- /p/Api.java
@@ -3470,13 +3480,13 @@ class A { void alpha() {} }
 
         let api = fx.file_by_path("/p/Api.java").source;
         let edited: std::sync::Arc<str> = api.text(&fx.db).replace("/x", "/y").into();
-        api.set_text(&mut fx.db).to(edited);
+        hir::edit_text(&mut fx.db, api, edited, base_db::salsa::Durability::LOW);
         let a = fx.file_by_path("/p/A.java").source;
         let edited: std::sync::Arc<str> = a
             .text(&fx.db)
             .replace("class A {", "@RestController class A { @GetMapping(\"/a\")")
             .into();
-        a.set_text(&mut fx.db).to(edited);
+        hir::edit_text(&mut fx.db, a, edited, base_db::salsa::Durability::LOW);
 
         let route = docs(&fx, "/p/Api.java", "route");
         assert!(route.contains("GET /y") && !route.contains("/x"), "{route}");
@@ -3488,7 +3498,6 @@ class A { void alpha() {} }
     #[test]
     fn edit_rechecks_only_the_edited_file() {
         use crate::hover;
-        use base_db::salsa::Setter;
         let mut fx = test_fixture::fixture(
             r#"
 //- /p/Api.java
@@ -3509,7 +3518,7 @@ class B { void beta() {} }
         }
         let a = fx.file_by_path("/p/A.java").source;
         let edited: std::sync::Arc<str> = a.text(&fx.db).replace("{}", "{ int i = 0; }").into();
-        a.set_text(&mut fx.db).to(edited);
+        hir::edit_text(&mut fx.db, a, edited, base_db::salsa::Durability::LOW);
 
         let (_, executions) = ide_db::record_executions(&fx.db, || {
             hover::hover(

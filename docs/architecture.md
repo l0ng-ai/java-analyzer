@@ -23,8 +23,9 @@ contains its ID, text, file stem and directory. The singleton `Workspace` contai
 file set, project graph, binary class path and resource files such as Spring configuration.
 
 An `ItemTree` captures a source file's declaration signatures independently of its method
-bodies and source locations. A body edit can rerun lowering while leaving the `ItemTree`
-equal, so queries that depend on the unchanged declaration data can reuse their results.
+bodies and source locations. It is computed from the text the file had when something that
+other files can see last changed (`SourceFile::declared`), so queries that depend on
+declarations stay valid after an edit inside a method body.
 Inference is lazy per `BodyId`, which can identify a method, field initializer or initializer
 block. Body queries can also reuse results when an edit elsewhere shifts a body's location.
 Recent syntax trees are held in an LRU cache. Declaration and signature data are cached

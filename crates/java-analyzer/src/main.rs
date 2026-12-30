@@ -492,11 +492,22 @@ fn configure_mimalloc_purge_delay() {
     unsafe { mi_option_set_default(PURGE_DELAY, 1) };
 }
 
+/// Runs the main loop with the stack of a worker thread: it parses edited files too, and the main thread
+/// has only 1 MB on Windows. A panic goes on in the caller, so the process still fails.
+fn on_large_stack(run: impl FnOnce() -> anyhow::Result<()> + Send + 'static) -> anyhow::Result<()> {
+    std::thread::Builder::new()
+        .name("ja-main".to_owned())
+        .stack_size(task_pool::STACK_SIZE)
+        .spawn(run)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 fn run_server() -> anyhow::Result<()> {
     configure_mimalloc_purge_delay();
 
     let (connection, io_threads) = Connection::stdio();
-    serve(connection)?;
+    on_large_stack(move || serve(connection))?;
     io_threads.join()?;
     Ok(())
 }
@@ -544,7 +555,7 @@ fn run_daemon_process() -> anyhow::Result<()> {
     // 才删路径，可能误删刚抢到锁的新 daemon 绑定的 socket。
     let _lock = lock;
     let _guard = platform::SocketGuard(endpoint);
-    run_daemon(listener)
+    on_large_stack(move || run_daemon(listener))
 }
 
 /// 独立 daemon：不占用任何窗口的 stdio，所有窗口都通过平台 IPC 接入。

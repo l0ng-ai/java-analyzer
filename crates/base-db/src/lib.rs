@@ -72,6 +72,11 @@ pub struct SourceFile {
     /// 所在的目录（见 [`file_dir`]）。按目录生效的配置（`lombok.config`）用它
     #[returns(ref)]
     pub dir: smol_str::SmolStr,
+    /// The text as of the last edit that other files can see, which the item tree is computed from: an edit
+    /// inside a method body leaves it. Change the text with `hir::edit_text` only, as `set_text` alone
+    /// makes this stale.
+    #[returns(ref)]
+    pub declared: Arc<str>,
 }
 
 /// 路径的文件名去掉 `.java` 后缀：`/a/b/Main.java` → `Main`。
@@ -223,6 +228,8 @@ pub struct Workspace {
     pub window_groups: WindowGroups,
     /// 从不改变，只有耐久度有意义，见 [`rely_on_edited_sources`]
     pub edited_sources: (),
+    /// The same for [`rely_on_edited_text`]
+    pub edited_text: (),
 }
 
 /// 一个资源文件：配置文件的文本和它所属的模块。
@@ -254,8 +261,7 @@ pub fn workspace(db: &dyn Db) -> Workspace {
 pub fn init_workspace(db: &dyn Db) -> Workspace {
     match Workspace::try_get(db) {
         Some(ws) => ws,
-        // 工作区的各项很少变：至少是中等耐久度，编辑源码文件（低耐久度）后依赖它们的缓存
-        // 不必逐个核对（宿主设置工程结构、类路径时还会再提高）
+        // 工作区的各项很少变：高耐久度，编辑源码文件后依赖它们的缓存不必逐个核对
         None => Workspace::builder(
             Arc::new(FileSet::default()),
             Arc::new(ProjectGraph::default()),
@@ -265,19 +271,27 @@ pub fn init_workspace(db: &dyn Db) -> Workspace {
             Arc::new(Vec::new()),
             WindowGroups::default(),
             (),
+            (),
         )
-        .durability(salsa::Durability::MEDIUM)
-        .edited_sources_durability(salsa::Durability::LOW)
+        .durability(salsa::Durability::HIGH)
+        .edited_sources_durability(salsa::Durability::MEDIUM)
+        .edited_text_durability(salsa::Durability::LOW)
         .new(db),
     }
 }
 
-/// 让当前查询从一开始就是低耐久度，供依赖源码文本、又被别的文件的方法体直接读取的查询使用。
+/// 让当前查询从一开始就是中等耐久度，供依赖源码声明、又被别的文件的方法体直接读取的查询使用。
 ///
-/// 大工程里导入的源码是中等耐久度，打开或编辑一个文件时把它降为低。耐久度下降的结果就算相等，
+/// 大工程里导入的源码是高耐久度，打开或编辑一个文件时把它的声明降为中等。耐久度下降的结果就算相等，
 /// salsa 也当作变了：不先降下来，第一次打开文件会让推断过的方法体全部重算。
 pub fn rely_on_edited_sources(db: &dyn Db) {
     workspace(db).edited_sources(db);
+}
+
+/// [`rely_on_edited_sources`] for queries that read the text itself, which has low durability once the file
+/// is open.
+pub fn rely_on_edited_text(db: &dyn Db) {
+    workspace(db).edited_text(db);
 }
 
 pub fn file_entry(db: &dyn Db, file_id: FileId) -> Option<FileEntry> {
@@ -324,7 +338,8 @@ pub fn parse_uncached(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUn
     if db.parse_cache().contains(file.file_id(db)) {
         return parse(db, file);
     }
-    shared_parse(db, file).unwrap_or_else(|| ast::CompilationUnit::parse(file.text(db)))
+    let text = file.text(db);
+    shared_parse(file, text).unwrap_or_else(|| ast::CompilationUnit::parse(text))
 }
 
 type SharedParse = (SourceFile, Option<(Arc<str>, Parse<ast::CompilationUnit>)>);
@@ -351,12 +366,12 @@ pub fn parse_shared(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit
     if db.parse_cache().contains(file.file_id(db)) {
         return parse(db, file);
     }
-    shared_parse(db, file).unwrap_or_else(|| parse(db, file))
+    shared_parse(file, file.text(db)).unwrap_or_else(|| parse(db, file))
 }
 
-fn shared_parse(db: &dyn Db, file: SourceFile) -> Option<Parse<ast::CompilationUnit>> {
-    // Read by every caller, so that a query served from the shared tree still depends on the text
-    let text = file.text(db);
+/// `text` is read from the database by every caller, so that a query served from the shared tree still
+/// depends on it.
+fn shared_parse(file: SourceFile, text: &Arc<str>) -> Option<Parse<ast::CompilationUnit>> {
     SHARED.with_borrow_mut(|shared| {
         let (_, tree) = shared.as_mut().filter(|(of, _)| *of == file)?;
         // A tree of another text, after an edit or from another database, is of no use
@@ -367,6 +382,16 @@ fn shared_parse(db: &dyn Db, file: SourceFile) -> Option<Parse<ast::CompilationU
         *tree = Some((text.clone(), parse.clone()));
         Some(parse)
     })
+}
+
+/// Parses [`SourceFile::declared`], or takes the tree of an equal text parsed just before. As with
+/// [`parse_uncached`] the tree is not kept.
+pub fn parse_declared(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {
+    let text = file.declared(db);
+    match db.parse_cache().get(file.file_id(db)) {
+        Some((parsed, parse)) if Arc::ptr_eq(&parsed, text) => parse,
+        _ => shared_parse(file, text).unwrap_or_else(|| ast::CompilationUnit::parse(text)),
+    }
 }
 
 #[salsa::tracked(returns(clone))]

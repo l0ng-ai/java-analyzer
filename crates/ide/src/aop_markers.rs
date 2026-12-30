@@ -468,14 +468,9 @@ fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
 /// 工作区里所有切面的 advice。
 #[salsa::tracked(returns(clone))]
 fn workspace_advices(db: &dyn Db, _ws: base_db::Workspace, group: WindowGroup) -> Arc<Vec<Advice>> {
-    let files = workspace(db).files(db);
     let mut res = Vec::new();
-    for (_, file) in files.workspace_files() {
-        db.unwind_if_revision_cancelled();
-        if !group.has_file(db, file) {
-            continue;
-        }
-        res.extend(file_aspects(db, file).iter().cloned());
+    for (_, found) in crate::chunks::by_chunk(db, group, aspects_chunk) {
+        res.extend(found.iter().cloned());
     }
     Arc::new(res)
 }
@@ -525,14 +520,9 @@ fn workspace_pointcuts(
     _ws: base_db::Workspace,
     group: WindowGroup,
 ) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
-    let files = workspace(db).files(db);
     let mut res = Vec::new();
-    for (_, file) in files.workspace_files() {
-        db.unwind_if_revision_cancelled();
-        if !group.has_file(db, file) {
-            continue;
-        }
-        res.extend(file_pointcuts(db, file).iter().cloned());
+    for (_, found) in crate::chunks::by_chunk(db, group, pointcuts_chunk) {
+        res.extend(found.iter().cloned());
     }
     Arc::new(res)
 }
@@ -700,19 +690,14 @@ fn workspace_join_points(
     _ws: base_db::Workspace,
     group: WindowGroup,
 ) -> Arc<Vec<JoinPoint>> {
-    let files = workspace(db).files(db);
     let beans: rustc_hash::FxHashSet<ClassId> = bean_classes(db, workspace(db), group)
         .iter()
         .copied()
         .collect();
     let mut res = Vec::new();
-    for (_, file) in files.workspace_files() {
-        db.unwind_if_revision_cancelled();
-        if !group.has_file(db, file) {
-            continue;
-        }
+    for (_, found) in crate::chunks::by_chunk(db, group, join_points_chunk) {
         res.extend(
-            file_join_points(db, file)
+            found
                 .iter()
                 .filter(|point| beans.contains(&point.class))
                 .cloned(),
@@ -983,3 +968,11 @@ mod tests {
         assert_eq!(ORDERED, "org/springframework/core/Ordered");
     }
 }
+
+crate::chunks::chunk_query!(aspects_chunk, file_aspects, Arc<Vec<Advice>>);
+crate::chunks::chunk_query!(
+    pointcuts_chunk,
+    file_pointcuts,
+    Arc<Vec<(String, SmolStr, Pointcut)>>
+);
+crate::chunks::chunk_query!(join_points_chunk, file_join_points, Arc<Vec<JoinPoint>>);

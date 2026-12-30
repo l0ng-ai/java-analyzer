@@ -812,7 +812,8 @@ class Library { int use(Base b) { return b.run(b.field); } }
         project.edit("/p/Base.java", "int x = a + size;", "int x = run(a - 1);");
         let (found, executed, validated) = count(&project);
         assert_eq!(found, 6);
-        assert_eq!(executed.count("parse"), 1, "{executed:?}");
+        // 编辑过的文件换文本时已经解析，别的文件不解析也不核对
+        assert_eq!(executed.count("parse"), 0, "{executed:?}");
         assert_eq!(validated.count("parse"), 0, "{validated:?}");
     }
 
@@ -1428,7 +1429,8 @@ public class B { public void bar() {} static B self() { return null; } void use(
         assert_eq!(count(&project), (5, 1));
         // Annotations in a body, and an edit that changed no declaration
         project.edit("/p/Base.java", "int x = a", "@Deprecated int x = a");
-        assert_eq!(count(&project), (5, 1));
+        // The edited file was parsed as its text was replaced
+        assert_eq!(count(&project), (5, 0));
         {
             let state = project.host.usages.0.lock().unwrap();
             let outlines: Vec<_> = state.edits.iter().filter_map(|e| e.outline.get()).collect();
@@ -1724,9 +1726,15 @@ public class Q { public void hit() {} }
             [true, true, true, false, true, true, false]
         );
         std::fs::remove_dir_all(&dir).unwrap();
-        // They do not depend on method bodies
-        let edited = "package lib;\npublic class Core { int a() { return 2; } }\n";
-        source.set_text(&mut fx.db).to(edited.into());
+        // They do not depend on methods
+        let edited =
+            "package lib;\npublic class Core { int a() { return 2; } int b() { return 3; } }\n";
+        hir::edit_text(
+            &mut fx.db,
+            source,
+            edited.into(),
+            base_db::salsa::Durability::LOW,
+        );
         let db = &fx.db;
         let (users, executed) =
             ide_db::record_executions(db, || hir::modules_using(db, class).unwrap());

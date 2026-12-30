@@ -404,6 +404,7 @@ mod tests {
                 Arc::from(*content),
                 base_db::file_stem(path),
                 base_db::file_dir(path),
+                Arc::from(*content),
             );
             let kind = FileKind::Workspace {
                 module: None,

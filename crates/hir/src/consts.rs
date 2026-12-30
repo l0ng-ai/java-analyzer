@@ -982,6 +982,7 @@ pub fn field_constant(db: &dyn Db, field: FieldId) -> Option<Constant> {
 // 编辑）不会让它们失效。引用链在内部按深度展开（不经过这个查询），循环定义不会成为查询的环。
 #[salsa::tracked(returns(clone))]
 fn field_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: FieldId) -> Value {
+    base_db::rely_on_edited_text(db);
     constant_of_field(db, field, 0, &Seen::default())
 }
 

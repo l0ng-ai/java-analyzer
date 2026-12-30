@@ -42,7 +42,7 @@ pub enum ClassOrigin {
 #[salsa::tracked(returns(clone))]
 pub fn item_tree_and_map(db: &dyn Db, file: SourceFile) -> (Arc<ItemTree>, Arc<SourceMap>) {
     // 预热时对全部文件算条目树：不把语法树留到下一个 revision
-    let parse = base_db::parse_uncached(db, file);
+    let parse = base_db::parse_declared(db, file);
     let (tree, map) = lower_source(db, file, &parse.tree());
     (Arc::new(tree), Arc::new(map))
 }
@@ -136,6 +136,24 @@ fn lombok_configs_set_accessors(db: &dyn Db, ws: base_db::Workspace) -> bool {
         .any(|text| crate::lombok::config_key(text).contains("lombok.accessors."))
 }
 
+/// The files of a group of [`workspace_item_trees`].
+pub fn workspace_file_chunk(db: &dyn Db, ws: base_db::Workspace, chunk: u32) -> Vec<SourceFile> {
+    let files = sorted_workspace_files(db, ws);
+    files
+        .chunks(CHUNK_SIZE)
+        .nth(chunk as usize)
+        .unwrap_or_default()
+        .iter()
+        .map(|(file, _)| *file)
+        .collect()
+}
+
+pub fn workspace_chunk_count(db: &dyn Db) -> u32 {
+    sorted_workspace_files(db, workspace(db))
+        .len()
+        .div_ceil(CHUNK_SIZE) as u32
+}
+
 /// 文件的签名级摘要。方法体内的编辑不会改变返回值，salsa 因此不会让下游失效。
 #[salsa::tracked(returns(clone))]
 pub fn item_tree(db: &dyn Db, file: SourceFile) -> Arc<ItemTree> {
@@ -144,7 +162,21 @@ pub fn item_tree(db: &dyn Db, file: SourceFile) -> Arc<ItemTree> {
 
 #[salsa::tracked(returns(clone))]
 pub fn source_map(db: &dyn Db, file: SourceFile) -> Arc<SourceMap> {
-    item_tree_and_map(db, file).1
+    if Arc::ptr_eq(file.text(db), file.declared(db)) {
+        return item_tree_and_map(db, file).1;
+    }
+    edited_tree_and_map(db, file).1
+}
+
+/// [`item_tree_and_map`] of the current text, for a file whose [`SourceFile::declared`] is older.
+#[salsa::tracked(returns(clone))]
+pub(crate) fn edited_tree_and_map(
+    db: &dyn Db,
+    file: SourceFile,
+) -> (Arc<ItemTree>, Arc<SourceMap>) {
+    let parse = base_db::parse_uncached(db, file);
+    let (tree, map) = lower_source(db, file, &parse.tree());
+    (Arc::new(tree), Arc::new(map))
 }
 
 /// 声明的"头部"（修饰符、注解、类型、形参……）：去掉方法体、类体之后的语法子树，位置从 0 开始。
@@ -157,7 +189,7 @@ pub fn decl_header(db: &dyn Db, file: SourceFile, decl: DeclIdx) -> Option<synta
 
 #[salsa::tracked(returns(clone))]
 fn decl_header_tracked(db: &dyn Db, file: SourceFile, decl: DeclIdx) -> Option<syntax::GreenNode> {
-    base_db::rely_on_edited_sources(db);
+    base_db::rely_on_edited_text(db);
     let root = base_db::parse(db, file).syntax_node();
     let node = source_map(db, file).to_node(decl, &root)?;
     Some(syntax::algo::green_without_children(
@@ -360,7 +392,7 @@ pub(crate) struct ClassNamesChunk {
 #[salsa::tracked(returns(clone))]
 fn class_names_chunk(db: &dyn Db, ws: base_db::Workspace, chunk: u32) -> Arc<ClassNamesChunk> {
     let chunk = item_tree_chunk(db, ws, chunk);
-    // 放在后面：先降下来，上面那次调用的键也成了低耐久度，每次编辑都要多核对它
+    // 放在后面：先降下来，上面那次调用的键也成了中等耐久度，每次改声明都要多核对它
     base_db::rely_on_edited_sources(db);
     Arc::new(ClassNamesChunk {
         files: chunk

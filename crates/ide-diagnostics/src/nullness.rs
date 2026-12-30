@@ -305,7 +305,7 @@ fn scope_defaults_at(db: &dyn Db, _ws: base_db::Workspace, place: Place) -> Arc<
 /// `group` 里的 `package-info.java` 和 `module-info.java` 规定的默认值。
 #[salsa::tracked(returns(clone))]
 fn scope_defaults(db: &dyn Db, _ws: base_db::Workspace, group: WindowGroup) -> Arc<ScopeDefaults> {
-    base_db::rely_on_edited_sources(db);
+    base_db::rely_on_edited_text(db);
     let mut res = ScopeDefaults::default();
     for &(file_id, file) in scope_files(db) {
         if !group.has_file(db, file) {
@@ -941,6 +941,7 @@ fn explicit_known_annotation(
 /// declaration's syntax or class-file metadata to every caller's inference dependencies.
 #[salsa::tracked]
 fn known_nonnull_field_contract<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>, idx: u32) -> bool {
+    base_db::rely_on_edited_text(db);
     let class = key.id(db);
     let prove = || -> Option<bool> {
         if !hir::class_header(db, class)?.is_source {
@@ -1080,7 +1081,7 @@ struct JspecifyScopes {
 /// the approximate legacy default map used by method/parameter flow checks.
 #[salsa::tracked(returns(clone))]
 fn jspecify_scope_marks(db: &dyn Db) -> Arc<JspecifyScopes> {
-    base_db::rely_on_edited_sources(db);
+    base_db::rely_on_edited_text(db);
     let mut scopes = JspecifyScopes::default();
     for &(_, file) in scope_files(db) {
         let Some((context, root)) = jspecify_compilation(db, file) else {
@@ -2923,7 +2924,6 @@ import java.lang.annotation.*;
 
     #[test]
     fn jspecify_package_field_defaults_are_exact_and_follow_edits() {
-        use base_db::salsa::Setter;
         use std::sync::Arc;
 
         let mut fx = fixture(
@@ -3009,13 +3009,21 @@ import java.lang.annotation.*;
             assert_eq!(count(&fx, path), 0, "{path}");
         }
         let descriptor = fx.file_by_path("/left/demo/package-info.java").source;
-        descriptor.set_text(&mut fx.db).to(Arc::from(
-            "@org.jspecify.annotations.NullUnmarked package demo;",
-        ));
+        let text = Arc::from("@org.jspecify.annotations.NullUnmarked package demo;");
+        hir::edit_text(
+            &mut fx.db,
+            descriptor,
+            text,
+            base_db::salsa::Durability::LOW,
+        );
         assert_eq!(count(&fx, "/left/demo/A.java"), 1);
-        descriptor.set_text(&mut fx.db).to(Arc::from(
-            "@org.jspecify.annotations.NullMarked package demo;",
-        ));
+        let text = Arc::from("@org.jspecify.annotations.NullMarked package demo;");
+        hir::edit_text(
+            &mut fx.db,
+            descriptor,
+            text,
+            base_db::salsa::Durability::LOW,
+        );
         assert_eq!(count(&fx, "/left/demo/A.java"), 4);
     }
 

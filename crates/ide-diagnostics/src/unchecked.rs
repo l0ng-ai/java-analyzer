@@ -446,6 +446,7 @@ pub(crate) fn varargs_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Dia
 /// only for calls that would otherwise need a generic-array warning.
 #[salsa::tracked]
 fn known_safe_varargs<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>, idx: u32) -> Option<bool> {
+    base_db::rely_on_edited_text(db);
     let class = key.id(db);
     let method = MethodId { class, idx };
     let data = hir::method_data(db, method)?;
