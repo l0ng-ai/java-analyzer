@@ -8,17 +8,23 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
-    path::{Path, PathBuf},
+    path::Path,
     time::SystemTime,
 };
 
-use rkyv::{rancor, Archive, Deserialize, Serialize};
-use smol_str::SmolStr;
+use crate::{index_container, ClassContainer, ContainerIndex};
+#[cfg(feature = "disk-cache")]
+use {
+    crate::ClassSummary,
+    rkyv::{rancor, Archive, Deserialize, Serialize},
+    smol_str::SmolStr,
+    std::path::PathBuf,
+};
 
-use crate::{index_container, ClassContainer, ClassSummary, ContainerIndex};
-
+#[cfg(feature = "disk-cache")]
 const FORMAT_VERSION: u32 = 3;
 
+#[cfg(feature = "disk-cache")]
 #[derive(Archive, Serialize, Deserialize)]
 struct CachedSummary {
     name: String,
@@ -29,8 +35,10 @@ struct CachedSummary {
 
 /// `CachedSummary::access` 里表示 `!at_own_path` 的位。class 文件只有模块描述符会用到它
 /// （`ACC_MODULE`），描述符不进索引；单独存一个字段每个类要多占 4 字节。
+#[cfg(feature = "disk-cache")]
 const MISPLACED: u16 = 0x8000;
 
+#[cfg(feature = "disk-cache")]
 #[derive(Archive, Serialize, Deserialize)]
 struct CachedIndex {
     version: u32,
@@ -45,7 +53,9 @@ struct CachedIndex {
 pub(crate) fn load_or_index(container: &dyn ClassContainer) -> (Option<u64>, ContainerIndex) {
     // 标记在读内容之前取：之后文件再变，下次比较会不同
     let key = content_key(container);
+    #[cfg(feature = "disk-cache")]
     let cache_path = cache_path(container);
+    #[cfg(feature = "disk-cache")]
     if let Some(path) = &cache_path {
         if let Some(index) = read_cache(path) {
             return (key, index);
@@ -59,18 +69,30 @@ pub(crate) fn load_or_index(container: &dyn ClassContainer) -> (Option<u64>, Con
         index.classes.len(),
         start.elapsed()
     );
+    #[cfg(feature = "disk-cache")]
     if let Some(path) = &cache_path {
         if let Err(err) = write_cache(path, &index) {
             tracing::debug!("写索引缓存 {} 失败: {err}", path.display());
         }
     }
-    (key.filter(|_| cache_path.is_none()), index)
+    #[cfg(feature = "disk-cache")]
+    {
+        (key.filter(|_| cache_path.is_none()), index)
+    }
+    #[cfg(not(feature = "disk-cache"))]
+    {
+        // There is no cached copy to replace a freshly indexed container.
+        (key, index)
+    }
 }
 
 /// 容器和它在磁盘上的文件的标记，见 [`file_key`]。
 pub(crate) fn content_key(container: &dyn ClassContainer) -> Option<u64> {
     let mut hasher = DefaultHasher::new();
-    file_key(container.path())?.hash(&mut hasher);
+    match container.contents() {
+        Some(contents) => (container.path(), contents).hash(&mut hasher),
+        None => file_key(container.path())?.hash(&mut hasher),
+    }
     container.variant().hash(&mut hasher);
     container.is_jdk().hash(&mut hasher);
     Some(hasher.finish())
@@ -114,6 +136,7 @@ pub fn file_key(path: &Path) -> Option<u64> {
     Some(hasher.finish())
 }
 
+#[cfg(feature = "disk-cache")]
 fn cache_path(container: &dyn ClassContainer) -> Option<PathBuf> {
     let path = container.path();
     // 目录的 mtime 只在增删条目时变化，替换同名 class 文件不会；目录索引又很便宜，不缓存
@@ -124,20 +147,34 @@ fn cache_path(container: &dyn ClassContainer) -> Option<PathBuf> {
 
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
-    stamp.hash(&mut hasher);
+    match container.contents() {
+        Some(contents) => contents.hash(&mut hasher),
+        None => stamp.hash(&mut hasher),
+    }
     container.variant().hash(&mut hasher);
     FORMAT_VERSION.hash(&mut hasher);
     let key = hasher.finish();
 
-    let dir = dirs::cache_dir()?.join("java-analyzer").join("index");
-    Some(dir.join(format!("{key:016x}.idx")))
+    Some(cache_dir()?.join(format!("{key:016x}.idx")))
 }
 
-fn read_cache(path: &std::path::Path) -> Option<ContainerIndex> {
+#[cfg(feature = "disk-cache")]
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("java-analyzer").join("index"))
+}
+
+#[cfg(feature = "disk-cache")]
+pub(crate) fn read_aligned(path: &Path) -> Option<rkyv::util::AlignedVec<16>> {
     let bytes = fs::read(path).ok()?;
     // rkyv 要求缓冲区按 16 字节对齐，`Vec<u8>` 不保证
     let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
     aligned.extend_from_slice(&bytes);
+    Some(aligned)
+}
+
+#[cfg(feature = "disk-cache")]
+fn read_cache(path: &std::path::Path) -> Option<ContainerIndex> {
+    let aligned = read_aligned(path)?;
     let index = rkyv::access::<ArchivedCachedIndex, rancor::Error>(&aligned).ok()?;
     if index.version.to_native() != FORMAT_VERSION {
         return None;
@@ -166,6 +203,7 @@ fn read_cache(path: &std::path::Path) -> Option<ContainerIndex> {
     })
 }
 
+#[cfg(feature = "disk-cache")]
 fn write_cache(path: &std::path::Path, index: &ContainerIndex) -> std::io::Result<()> {
     let index = CachedIndex {
         version: FORMAT_VERSION,
@@ -186,16 +224,21 @@ fn write_cache(path: &std::path::Path, index: &ContainerIndex) -> std::io::Resul
     };
     let bytes = rkyv::to_bytes::<rancor::Error>(&index)
         .map_err(|err| std::io::Error::other(err.to_string()))?;
+    replace_file(path, &bytes)
+}
+
+#[cfg(feature = "disk-cache")]
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     // 先写临时文件再改名，避免并发启动的两个进程读到写了一半的缓存
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, &bytes)?;
+    fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "disk-cache"))]
 mod tests {
     use super::*;
 

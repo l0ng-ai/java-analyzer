@@ -318,7 +318,49 @@ pub fn parse_uncached(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUn
     if db.parse_cache().contains(file.file_id(db)) {
         return parse(db, file);
     }
-    ast::CompilationUnit::parse(file.text(db))
+    shared_parse(db, file).unwrap_or_else(|| ast::CompilationUnit::parse(file.text(db)))
+}
+
+type SharedParse = (SourceFile, Option<(Arc<str>, Parse<ast::CompilationUnit>)>);
+
+thread_local! {
+    static SHARED: std::cell::RefCell<Option<SharedParse>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, in which [`parse_uncached`] and [`parse_shared`] parse `file` at most once on this
+/// thread. The tree is dropped afterwards, and not built when nothing in `f` needs it.
+pub fn sharing_parse<T>(file: SourceFile, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<SharedParse>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED.set(self.0.take());
+        }
+    }
+    let _restore = Restore(SHARED.replace(Some((file, None))));
+    f()
+}
+
+/// The tree shared by [`sharing_parse`] if it is for `file`, else [`parse`].
+pub fn parse_shared(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {
+    if db.parse_cache().contains(file.file_id(db)) {
+        return parse(db, file);
+    }
+    shared_parse(db, file).unwrap_or_else(|| parse(db, file))
+}
+
+fn shared_parse(db: &dyn Db, file: SourceFile) -> Option<Parse<ast::CompilationUnit>> {
+    // Read by every caller, so that a query served from the shared tree still depends on the text
+    let text = file.text(db);
+    SHARED.with_borrow_mut(|shared| {
+        let (_, tree) = shared.as_mut().filter(|(of, _)| *of == file)?;
+        // A tree of another text, after an edit or from another database, is of no use
+        if let Some((_, parse)) = tree.as_ref().filter(|(of, _)| Arc::ptr_eq(of, text)) {
+            return Some(parse.clone());
+        }
+        let parse = ast::CompilationUnit::parse(text);
+        *tree = Some((text.clone(), parse.clone()));
+        Some(parse)
+    })
 }
 
 #[salsa::tracked(returns(clone))]

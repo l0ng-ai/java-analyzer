@@ -334,6 +334,625 @@ public class Main {
 }
 "#;
 
+// Function breakpoints must stop at method entry, even without source/line metadata.
+#[test]
+fn function_breakpoints_match_overloads_and_late_classes_without_debug_info() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("function-breakpoints-no-debug");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+public class Main implements MainContract {
+    static int value;
+    public void other() {}
+    static void tick(int n) { value += n; }
+    static void tick(String s) { value += s.length(); }
+    static class Nested { static void own() { value += 10; } }
+    public static void main(String[] args) {
+        tick(1); tick("abc"); tick(2); Nested.own();
+        new Main().defaultMethod(); System.out.println(value);
+    }
+}
+interface MainContract {
+    void other();
+    default void defaultMethod() { Main.value += 100; }
+}
+"#,
+    );
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    assert!(Command::new(tool(&jdk, "javac"))
+        .arg("-g:none")
+        .arg("-d")
+        .arg(&out)
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let mut client = Client::start();
+    assert_eq!(client.caps["supportsFunctionBreakpoints"], json!(true));
+    // The list can be sent before launch and must survive VM connection.
+    let set = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints": [
+            {"name": "demo.Main.tick(int)", "hitCondition": "2"},
+            {"name": "demo.Main$Nested.own"},
+            {"name": "demo.MainContract.defaultMethod()"},
+            {"name": "demo.Main.tick", "hitCondition": "3"},
+            {"name": "demo.Main.tick(boolean)"},
+            {"name": "demo.MainContract.other()"},
+            {"name": "demo.Main.noSuchMethod"},
+            {"name": "tick"},
+            {"name": "java.lang.System.nanoTime()"}
+        ]}),
+    );
+    let ids: Vec<i64> = set["breakpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            assert_eq!(b["verified"], json!(false));
+            b["id"].as_i64().unwrap()
+        })
+        .collect();
+    assert_eq!(ids.len(), 9);
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main", "projectRoot":dir,
+        "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request("configurationDone", json!({}));
+    for (index, method) in [
+        "demo.Main.tick",
+        "demo.Main$Nested.own",
+        "demo.MainContract.defaultMethod",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let stop = client.wait_event("stopped");
+        assert_eq!(stop["reason"], json!("breakpoint"), "{stop}");
+        let mut hits = stop["hitBreakpointIds"].as_array().unwrap().clone();
+        hits.sort_by_key(|id| id.as_i64().unwrap());
+        let expected = if index == 0 {
+            json!([ids[0], ids[3]])
+        } else {
+            json!([ids[index]])
+        };
+        assert_eq!(json!(hits), expected, "{stop}");
+        let thread = stop["threadId"].as_i64().unwrap();
+        let (_, name, _, _) = client.top_frame(thread);
+        assert_eq!(&name, method);
+        client.request("continue", json!({"threadId":thread}));
+    }
+    client.wait_event("terminated");
+    assert!(
+        client.output.lines().any(|line| line.trim() == "116"),
+        "{}",
+        client.output
+    );
+    for id in &ids[..4] {
+        assert!(
+            client.transcript.iter().any(|m| m["event"] == "breakpoint"
+                && m["body"]["breakpoint"]["id"] == json!(id)
+                && m["body"]["breakpoint"]["verified"] == json!(true)),
+            "never verified {id}"
+        );
+    }
+    assert!(!client.transcript.iter().any(|m| m["event"] == "breakpoint"
+        && ids[4..]
+            .iter()
+            .any(|id| m["body"]["breakpoint"]["id"] == json!(id))
+        && m["body"]["breakpoint"]["verified"] == json!(true)));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn function_breakpoints_condition_replacement_and_source_overlap() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("function-breakpoints-replace");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+public class Main {
+    static int sum;
+    static void hit(int n) { sum += n; }
+    static void hit(String s) { sum += s.length(); }
+    public static void main(String[] args) {
+        hit(1); hit(2); hit("abc"); hit(3); hit("abcd");
+        System.out.println(sum);
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let first = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints":[{"name":"demo.Main.hit(int)","condition":"n == 2"}]}),
+    );
+    let first_id = first["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("configurationDone", json!({}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([first_id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Main.hit");
+    assert_eq!(client.evaluate(frame, "n"), "2");
+    assert_eq!(client.evaluate(frame, "sum"), "1");
+    let second = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints":[{"name":"demo.Main.hit(java.lang.String)"}]}),
+    );
+    assert_eq!(second["breakpoints"][0]["verified"], json!(true));
+    let second_id = second["breakpoints"][0]["id"].as_i64().unwrap();
+    // A source breakpoint and function breakpoint at the same code index must
+    // report both IDs, and removing functions must not clear source requests.
+    let line = client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":5}]}),
+    );
+    let source_id = line["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    let mut ids = stop["hitBreakpointIds"].as_array().unwrap().clone();
+    ids.sort_by_key(|x| x.as_i64().unwrap());
+    assert_eq!(
+        ids,
+        json!([second_id, source_id]).as_array().unwrap().clone()
+    );
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "s"), "\"abc\"");
+    client.request("setFunctionBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([source_id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "s"), "\"abcd\"");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.lines().any(|line| line.trim() == "13"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn data_breakpoints_follow_selected_field_identity_and_access_type() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("data-breakpoints");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+public class Main {
+    static int global;
+    static class Base { int inherited; int shadow; }
+    static class Box extends Base {
+        int shadow;
+        void self() { inherited++; }
+        void changeOther(Box other) { other.inherited += 5; }
+        int peek() { return inherited; }
+    }
+    static void staticMutate(Box x) { x.inherited += 2; }
+    public static void main(String[] args) {
+        Box a = new Box(), b = new Box();
+        int[] arr = {1};
+        int marker = 0;
+        a.self(); b.self(); staticMutate(a); staticMutate(b);
+        a.changeOther(b); b.changeOther(a);
+        global++;
+        System.out.println(a.inherited + ":" + b.inherited + ":" + global);
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":15}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.caps["supportsDataBreakpoints"], json!(true));
+    let scopes = client.request("scopes", json!({"frameId":frame}));
+    let locals_ref = scopes["scopes"][0]["variablesReference"].as_i64().unwrap();
+    let statics_ref = scopes["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Static")
+        .unwrap()["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let locals = client.variables(locals_ref);
+    let a = value_of(&locals, "a").2;
+    let b = value_of(&locals, "b").2;
+    let array = value_of(&locals, "arr").2;
+    let info = |c: &mut Client, r: i64, name: &str| {
+        c.request(
+            "dataBreakpointInfo",
+            json!({"variablesReference":r,"name":name}),
+        )
+    };
+    let a_info = info(&mut client, a, "inherited");
+    let a_id = a_info["dataId"].as_str().unwrap().to_owned();
+    assert_eq!(a_info["canPersist"], json!(false));
+    let modes = a_info["accessTypes"].as_array().unwrap();
+    for mode in ["read", "write", "readWrite"] {
+        assert!(modes.contains(&json!(mode)), "{modes:?}");
+    }
+    let b_id = info(&mut client, b, "inherited")["dataId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(a_id, b_id);
+    let global_id = info(&mut client, statics_ref, "global")["dataId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (reference, name) in [
+        (a, "shadow"),
+        (a, "missing"),
+        (array, "[0]"),
+        (locals_ref, "a"),
+        (9_999_999, "inherited"),
+    ] {
+        assert!(
+            info(&mut client, reference, name)["dataId"].is_null(),
+            "{name}"
+        );
+    }
+    assert!(client.request(
+        "dataBreakpointInfo",
+        json!({"frameId":frame,"name":"a.inherited"})
+    )["dataId"]
+        .is_null());
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[
+            {"dataId":a_id,"accessType":"write","hitCondition":"2"},
+            {"dataId":a_id,"accessType":"write","condition":"false"},
+            {"dataId":global_id,"accessType":"readWrite"},
+            {"dataId":"forged-id","accessType":"write"}
+        ]}),
+    );
+    for i in 0..3 {
+        assert_eq!(set["breakpoints"][i]["verified"], json!(true), "{set}");
+    }
+    assert_eq!(set["breakpoints"][3]["verified"], json!(false));
+    let a_first = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"), "{stop}");
+    assert_eq!(stop["hitBreakpointIds"], json!([a_first]), "{stop}");
+    assert_eq!(stop["description"], json!("Field write"));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Main.staticMutate");
+    // The modification notification stops before the assignment.
+    assert_eq!(client.evaluate(frame, "x.inherited"), "1");
+    // The previously active data IDs can be kept in the replacement list;
+    // the merely queried, never installed B data ID expired on continue.
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[
+            {"dataId":a_id,"accessType":"read"},
+            {"dataId":global_id,"accessType":"readWrite"},
+            {"dataId":b_id,"accessType":"write"}
+        ]}),
+    );
+    assert_eq!(set["breakpoints"][0]["verified"], json!(true), "{set}");
+    assert_eq!(set["breakpoints"][1]["verified"], json!(true), "{set}");
+    assert_eq!(set["breakpoints"][2]["verified"], json!(false), "{set}");
+    let a_read = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["hitBreakpointIds"], json!([a_read]));
+    assert_eq!(stop["description"], json!("Field read"));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Main$Box.changeOther");
+    // The caller's this is B, but the watched field belongs to A. Invoked
+    // methods may touch it without recursively stopping the debugger.
+    assert_eq!(client.evaluate(frame, "other.peek()"), "3");
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[{"dataId":global_id,"accessType":"readWrite"}]}),
+    );
+    let global = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["hitBreakpointIds"], json!([global]));
+    assert_eq!(stop["description"], json!("Field read"));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Main.main");
+    assert_eq!(client.evaluate(frame, "global"), "0");
+    // Previously active A is now removed and its old ID cannot be resurrected.
+    let set=client.request("setDataBreakpoints",json!({"breakpoints":[{"dataId":global_id,"accessType":"readWrite"},{"dataId":a_id,"accessType":"read"}]}));
+    assert_eq!(set["breakpoints"][1]["verified"], json!(false));
+    let global = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([global]));
+    assert_eq!(stop["description"], json!("Field write"));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "global"), "0");
+    client.request("setDataBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("8:8:1"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn data_breakpoint_reference_values_and_overlapping_line_stop() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("data-reference-field");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+public class Main {
+    static Object ref;
+    static Object read() { return ref; }
+    public static void main(String[] args) {
+        int marker=0;
+        ref = new Object();
+        ref = null;
+        System.out.println(read() == null);
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":6}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId":frame}));
+    let statics = scopes["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Static")
+        .unwrap()["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let info = client.request(
+        "dataBreakpointInfo",
+        json!({"variablesReference":statics,"name":"ref"}),
+    );
+    let data_id = info["dataId"].as_str().unwrap().to_owned();
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[{"dataId":data_id},{"dataId":data_id,"accessType":"invalid"}]}),
+    );
+    assert_eq!(set["breakpoints"][0]["verified"], json!(true));
+    assert_eq!(set["breakpoints"][1]["verified"], json!(false));
+    let write_id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    let mut thread = thread;
+    for i in 0..2 {
+        let stop = client.wait_event("stopped");
+        assert_eq!(stop["reason"], json!("data breakpoint"));
+        assert_eq!(stop["description"], json!("Field write"));
+        assert_eq!(stop["hitBreakpointIds"], json!([write_id]));
+        thread = stop["threadId"].as_i64().unwrap();
+        let (frame, _, _, _) = client.top_frame(thread);
+        let old = client.evaluate(frame, "ref");
+        if i == 0 {
+            assert_eq!(old, "null");
+        } else {
+            assert!(old.starts_with("Object@"), "{old}");
+        }
+        if i == 0 {
+            client.request("continue", json!({"threadId":thread}));
+        }
+    }
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[{"dataId":data_id,"accessType":"read"}]}),
+    );
+    let read_id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    let line = client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":4}]}),
+    );
+    let line_id = line["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    // JVMs may deliver the source breakpoint before the field watchpoint as
+    // separate suspensions, or combine them in one event set. Account for both
+    // breakpoint IDs in either case, without swallowing a real data stop.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let stop = client.wait_event("stopped");
+        let ids = stop["hitBreakpointIds"].as_array().unwrap();
+        if ids.contains(&json!(read_id)) {
+            assert_eq!(stop["reason"], json!("data breakpoint"));
+            assert_eq!(stop["description"], json!("Field read"));
+        } else {
+            assert_eq!(stop["reason"], json!("breakpoint"));
+            assert_eq!(ids, &[json!(line_id)]);
+        }
+        for id in ids {
+            assert!(!seen.contains(id), "duplicate stop {stop}");
+            seen.push(id.clone());
+        }
+        thread = stop["threadId"].as_i64().unwrap();
+        assert_eq!(client.top_frame(thread).1, "demo.Main.read");
+        if seen.len() == 2 {
+            break;
+        }
+        client.request("continue", json!({"threadId":thread}));
+    }
+    seen.sort_by_key(|id| id.as_i64().unwrap());
+    assert_eq!(json!(seen), json!([read_id, line_id]));
+    client.request("setDataBreakpoints", json!({"breakpoints":[]}));
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.lines().any(|line| line.trim() == "true"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn data_breakpoint_survives_redefined_field_owner() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("data-breakpoint-hotswap");
+    let source = dir.join("src/demo/Hot.java");
+    let code = |body: &str| {
+        format!(
+            r#"package demo;
+public class Hot {{
+    static int value;
+    static void step(int i) {{ value = {body}; }}
+    public static void main(String[] args) {{
+        for(int i=0;i<3;i++) step(i);
+        System.out.println(value);
+    }}
+}}
+"#
+        )
+    };
+    write(&source, &code("i + 1"));
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Hot","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":6}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId":frame}));
+    let statics = scopes["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Static")
+        .unwrap()["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let info = client.request(
+        "dataBreakpointInfo",
+        json!({"variablesReference":statics,"name":"value"}),
+    );
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[{"dataId":info["dataId"],"accessType":"write"}]}),
+    );
+    let id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    assert_eq!(set["breakpoints"][0]["verified"], json!(true));
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    write(&source, &code("i + 10"));
+    javac(&jdk, &out, &[&source]);
+    let result = client.request("redefineClasses", json!({}));
+    assert_eq!(
+        result["classes"][0]["status"],
+        json!("redefined"),
+        "{result}"
+    );
+    let changed = loop {
+        let event = client.wait_event("breakpoint");
+        if event["breakpoint"]["id"] == json!(id) {
+            break event;
+        }
+    };
+    assert_eq!(changed["breakpoint"]["verified"], json!(true));
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Hot.step");
+    assert_eq!(client.evaluate(frame, "i"), "1");
+    client.request("setDataBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.lines().any(|l| l.trim() == "12"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn launch_breakpoints_stepping_variables_and_exceptions() {
     let jdk = require_jdk!();
@@ -548,6 +1167,206 @@ fn after_id<'a>(value: &'a str, simple: &str) -> &'a str {
     rest[digits..].trim_start()
 }
 
+/// Exact JDK UUIDs and atomic holders expose passive summaries, but retain
+/// identity and raw-field expansion; application subclasses are not trusted.
+#[test]
+fn uuid_and_atomic_holders_have_passive_expandable_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("uuid-atomics");
+    let source = dir.join("src/demo/Values.java");
+    let fixture = r#"package demo;
+import java.util.UUID;
+import java.util.concurrent.atomic.*;
+public class Values {
+    static int calls;
+    static class CustomInteger extends AtomicInteger {
+        CustomInteger() { super(-99); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class CustomLong extends AtomicLong {
+        CustomLong() { super(-99); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class CustomBoolean extends AtomicBoolean {
+        CustomBoolean() { super(true); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class Mimic {
+        long mostSigBits = 0;
+        long leastSigBits = 0;
+        int value = 1;
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    UUID zero = new UUID(0, 0);
+    UUID mixed = new UUID(0x000123456789abcdL, 0x8001020304050607L);
+    UUID ones = new UUID(-1, -1);
+    UUID signed = new UUID(Long.MIN_VALUE, Long.MAX_VALUE);
+    AtomicInteger intValue = new AtomicInteger(Integer.MIN_VALUE);
+    AtomicLong longValue = new AtomicLong(Long.MAX_VALUE);
+    AtomicBoolean boolValue = new AtomicBoolean(false);
+    AtomicInteger customInt = new CustomInteger();
+    AtomicLong customLong = new CustomLong();
+    AtomicBoolean customBool = new CustomBoolean();
+    Mimic mimic = new Mimic();
+    AtomicReference<String> unsupported = new AtomicReference<>("text");
+    UUID absent = null;
+    Integer boxed = 42;
+    String text = "abc";
+    String oracle() {
+        return zero.toString() + "|" + mixed + "|" + ones + "|" + signed + "|"
+            + intValue + "|" + longValue + "|" + boolValue;
+    }
+    public static void main(String[] args) {
+        Values row = new Values();
+        System.out.println(row.oracle()); // BREAK
+        row.intValue.set(2147483647);
+        row.longValue.set(Long.MIN_VALUE);
+        row.boolValue.set(true);
+        System.out.println(row.oracle()); // BREAK
+        System.out.println("calls=" + calls);
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let breakpoints: Vec<_> = fixture
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("// BREAK"))
+        .map(|(i, _)| json!({"line": i + 1}))
+        .collect();
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Values", "projectRoot":dir, "classPaths":[out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":breakpoints}),
+    );
+    client.request("configurationDone", json!({}));
+    for (int_expected, long_expected, bool_expected, bool_raw) in [
+        ("-2147483648", "9223372036854775807", "false", "0"),
+        ("2147483647", "-9223372036854775808", "true", "1"),
+    ] {
+        let thread = client.wait_stopped("breakpoint");
+        let (frame, _, _, _) = client.top_frame(thread);
+        let locals = client.locals(frame);
+        let fields = client.variables(value_of(&locals, "row").2);
+        let supported = [
+            (
+                "zero",
+                "UUID",
+                "00000000-0000-0000-0000-000000000000",
+                "mostSigBits",
+                "0",
+            ),
+            (
+                "mixed",
+                "UUID",
+                "00012345-6789-abcd-8001-020304050607",
+                "mostSigBits",
+                "320255973501901",
+            ),
+            (
+                "ones",
+                "UUID",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                "leastSigBits",
+                "-1",
+            ),
+            (
+                "signed",
+                "UUID",
+                "80000000-0000-0000-7fff-ffffffffffff",
+                "mostSigBits",
+                "-9223372036854775808",
+            ),
+            (
+                "intValue",
+                "AtomicInteger",
+                int_expected,
+                "value",
+                int_expected,
+            ),
+            (
+                "longValue",
+                "AtomicLong",
+                long_expected,
+                "value",
+                long_expected,
+            ),
+            (
+                "boolValue",
+                "AtomicBoolean",
+                bool_expected,
+                "value",
+                bool_raw,
+            ),
+        ];
+        for (field, class, expected, raw_field, raw_value) in supported {
+            let (_, label, reference) = value_of(&fields, field);
+            assert_eq!(after_id(label, class), expected, "{field}");
+            assert!(*reference > 0, "{field}");
+            assert_eq!(
+                value_of(&client.variables(*reference), raw_field).1,
+                raw_value
+            );
+            for context in ["watch", "hover"] {
+                let evaluated = client.request(
+                    "evaluate",
+                    json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+                );
+                assert_eq!(evaluated["result"], *label, "{field} {context}");
+                assert_ne!(evaluated["presentationHint"]["lazy"], true);
+                let reference = evaluated["variablesReference"].as_i64().unwrap();
+                assert!(reference > 0, "{field} {context}");
+                assert_eq!(
+                    value_of(&client.variables(reference), raw_field).1,
+                    raw_value
+                );
+            }
+        }
+        for (field, class, raw_field) in [
+            ("customInt", "Values$CustomInteger", "value"),
+            ("customLong", "Values$CustomLong", "value"),
+            ("customBool", "Values$CustomBoolean", "value"),
+            ("mimic", "Values$Mimic", "value"),
+            ("unsupported", "AtomicReference", "value"),
+        ] {
+            let (_, label, reference) = value_of(&fields, field);
+            assert_eq!(after_id(label, class), "", "{field}");
+            assert!(*reference > 0);
+            value_of(&client.variables(*reference), raw_field);
+            for context in ["watch", "hover"] {
+                let evaluated = client.request(
+                    "evaluate",
+                    json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+                );
+                assert_eq!(evaluated["result"], *label, "{field} {context}");
+                assert!(evaluated["variablesReference"].as_i64().unwrap() > 0);
+            }
+        }
+        assert_eq!(value_of(&fields, "absent").1, "null");
+        assert_eq!(value_of(&fields, "boxed").1, "42");
+        assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+        let oracle = supported
+            .iter()
+            .map(|(_, _, summary, _, _)| *summary)
+            .collect::<Vec<_>>()
+            .join("|");
+        client.request("continue", json!({"threadId":thread}));
+        client.wait_output(&oracle);
+    }
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 集合和 Map 按元素展开（`toArray()`、`entrySet()`），摘要带大小；悬停不调用方法，按字段展开。
 #[test]
 fn collections_expand_to_their_elements() {
@@ -703,6 +1522,132 @@ fn collections_expand_to_their_elements() {
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
     assert!(client.output.contains("stop 12"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Passive numeric summaries must retain object identity, precise decimal formatting
+/// and raw-field expansion in variables, watches and hover without running target code.
+#[test]
+fn big_numbers_have_passive_expandable_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("big-numbers");
+    let source = dir.join("src/demo/Numbers.java");
+    let fixture = r#"package demo;
+import java.math.*;
+public class Numbers {
+    static int calls;
+    static class Custom extends BigDecimal {
+        Custom() { super("123.4500"); }
+        @Override public String toString() { calls++; return "unexpected"; }
+    }
+    BigDecimal compact = new BigDecimal("123.4500");
+    BigDecimal negative = new BigDecimal("-123456789012345678901234567890.01230");
+    BigDecimal sentinel = new BigDecimal("-9223372036854775808");
+    BigDecimal exponent = new BigDecimal("1E+10");
+    BigDecimal tiny = new BigDecimal("0.00000012300");
+    BigDecimal zero = new BigDecimal("0.000000");
+    BigDecimal zeroExp = new BigDecimal("0E-7");
+    BigDecimal scaleMin = new BigDecimal(BigInteger.ONE, Integer.MIN_VALUE);
+    BigDecimal scaleMax = new BigDecimal(BigInteger.ZERO, Integer.MAX_VALUE);
+    BigInteger large = new BigInteger("18446744073709551616123456789");
+    BigInteger minus = large.negate();
+    BigInteger intZero = BigInteger.ZERO;
+    BigInteger huge = BigInteger.ONE.shiftLeft(4096);
+    BigDecimal hugeDecimal = new BigDecimal(huge, 3);
+    BigDecimal custom = new Custom();
+    BigDecimal absent = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        Numbers row = new Numbers();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Numbers", "projectRoot":dir, "classPaths":[out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected, raw_field) in [
+        ("compact", "BigDecimal", "123.4500", "scale"),
+        (
+            "negative",
+            "BigDecimal",
+            "-123456789012345678901234567890.01230",
+            "scale",
+        ),
+        ("sentinel", "BigDecimal", "-9223372036854775808", "scale"),
+        ("exponent", "BigDecimal", "1E+10", "scale"),
+        ("tiny", "BigDecimal", "1.2300E-7", "scale"),
+        ("zero", "BigDecimal", "0.000000", "scale"),
+        ("zeroExp", "BigDecimal", "0E-7", "scale"),
+        ("scaleMin", "BigDecimal", "1E+2147483648", "scale"),
+        ("scaleMax", "BigDecimal", "0E-2147483647", "scale"),
+        (
+            "large",
+            "BigInteger",
+            "18446744073709551616123456789",
+            "mag",
+        ),
+        (
+            "minus",
+            "BigInteger",
+            "-18446744073709551616123456789",
+            "mag",
+        ),
+        ("intZero", "BigInteger", "0", "mag"),
+        ("huge", "BigInteger", "", "mag"),
+        ("hugeDecimal", "BigDecimal", "", "scale"),
+        ("custom", "Numbers$Custom", "", "scale"),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), raw_field);
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({
+                    "expression":format!("row.{field}"), "frameId":frame, "context":context
+                }),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            value_of(&client.variables(reference), raw_field);
+        }
+    }
+    assert_eq!(value_of(&fields, "absent").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1309,6 +2254,7 @@ public class Main {
     let (frame, ..) = client.top_frame(thread);
     for (expr, expected) in [
         ("super.hidden", "21"),
+        ("Child.super.hidden", "21"),
         ("super.inherited", "11"),
         ("super.pkg", "22"),
         ("super.stat", "23"),
@@ -1329,7 +2275,6 @@ public class Main {
         "super.ambiguous",
         "super.secret",
         // Valid Java, but deliberately conservative debugger limitations.
-        "Child.super.hidden",
         "super.interfaceOnly",
         // Direct writes still unsupported in expression/fragment contexts.
         "super.hidden = 99",
@@ -1360,6 +2305,103 @@ public class Main {
         "{}",
         client.output
     );
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Qualified enclosing-super reads use the actual enclosing object and the
+/// lexical superclass, not a hidden field in any runtime subclass.
+#[test]
+fn evaluate_qualified_super_field_reads() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("qualified-super-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+class Base { public int hidden = 11; public static int stat = 12; }
+class Outer extends Base {
+    public int hidden = 21;
+    public static int stat = 22;
+    class Inner extends Base {
+        public int hidden = 31;
+        Inner() { super.hidden = 13; }
+        class Deep {
+            void stop() {
+                System.out.println(Outer.super.hidden + ":" + Inner.super.hidden + ":"
+                    + Outer.super.stat + ":" + Outer.this.hidden); // outer stop
+            }
+        }
+    }
+    static class StaticNested extends Base {
+        void stop() { System.out.println(StaticNested.super.hidden); } // static nested
+    }
+}
+class RuntimeOuter extends Outer { public int hidden = 41; }
+class RuntimeInner extends Outer.Inner {
+    RuntimeInner(Outer outer) { outer.super(); }
+    public int hidden = 51;
+}
+class Foreign extends Base {}
+public class Main {
+    public static void main(String[] args) {
+        Outer outer = new RuntimeOuter();
+        Outer.Inner inner = new RuntimeInner(outer);
+        inner.new Deep().stop();
+        new Outer.StaticNested().stop();
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,
+        "classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[
+            {"line":line_of(text,"System.out.println(Outer.super.hidden")},
+            {"line":line_of(text,"// static nested")}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    for (expr, expected) in [
+        ("Outer.super.hidden", "11"),
+        ("Inner.super.hidden", "13"),
+        ("demo.Outer.super.stat", "12"),
+        ("demo.Outer.Inner.super.hidden", "13"),
+    ] {
+        assert_eq!(client.evaluate(frame, expr), expected, "{expr}");
+    }
+    let hover = client.request(
+        "evaluate",
+        json!({"expression":"Outer.super.hidden","frameId":frame,"context":"hover"}),
+    );
+    assert_eq!(hover["result"], json!("11"));
+    for expr in [
+        "Base.super.hidden",
+        "RuntimeOuter.super.hidden",
+        "Foreign.super.hidden",
+        "Outer.super.hidden = 99",
+    ] {
+        assert!(
+            !evaluate_error(&mut client, frame, expr).is_empty(),
+            "{expr}"
+        );
+    }
+    client.request("continue", json!({"threadId":thread}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "StaticNested.super.hidden"), "11");
+    assert!(!evaluate_error(&mut client, frame, "Outer.super.hidden").is_empty());
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("11:13:12:21"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(dir).ok();
 }
@@ -2177,6 +3219,263 @@ fn evaluate_conditional_uses_known_primitive_types_without_evaluating_other_bran
     }
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn evaluate_narrow_primitive_conditionals_match_javac_without_running_other_branch() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("conditional-narrow-promotion");
+    let source = dir.join("src/demo/NarrowConditional.java");
+    let out = dir.join("out");
+    let expressions = [
+        "pick(yes ? b : s)",
+        "pick(false ? b : s)",
+        "pick(yes ? c : s)",
+        "pick(false ? c : s)",
+        "pick(yes ? b : c)",
+        r#"("x" + (yes ? c : s)).length()"#,
+        "pick(false ? c : 66)",
+        "pick(yes ? c : 70000)",
+        "pick(false ? b : -128)",
+        "pick(yes ? b : 128)",
+        "pick(false ? s : 0x7fff)",
+        "pick(yes ? s : 32768)",
+        "pick(false ? c : 0)",
+        "pick(yes ? c : -1)",
+        "pick(yes ? c : (long)0)",
+        "pick(yes ? 'A' : 2.0)",
+        "pick(yes ? +b : d)",
+        "pick(yes ? c : (short)touch())",
+        "calls",
+        "pick(false ? c : (short)touch())",
+        "calls",
+        "pick(yes ? b : (int)touch())",
+        "calls",
+        "pick(false ? b : (int)touch())",
+        "calls",
+        "pick(false ? c : (int)66L)",
+        "pick(false ? b : (2 + 3))",
+        "pick(yes ? s : (1 << 16))",
+        "pick(false ? (byte)3 : (byte)4)",
+        "pick(yes ? s : c)",
+        "pick(yes ? i : d)",
+        "pick(false ? c : (short)3)",
+    ];
+    let mut program = r#"package demo;
+public class NarrowConditional {
+    static int calls;
+    static int touch() { calls++; return 9; }
+    static int pick(byte x) { return 1000000 + x; }
+    static int pick(short x) { return 2000000 + x; }
+    static int pick(char x) { return 3000000 + (int)x; }
+    static int pick(int x) { return 4000000 + x; }
+    static int pick(long x) { return 5000000 + (int)x; }
+    static int pick(float x) { return 6000000 + (int)(10*x); }
+    static int pick(double x) { return 7000000 + (int)(10*x); }
+    public static void main(String[] args) {
+        byte b = 5; short s = 7; char c = 'A';
+        int i = 3; double d = 2.0; boolean yes = true;
+        System.out.println("stop"); // stop
+"#
+    .to_owned();
+    let line = line_of(&program, "// stop");
+    for expression in expressions {
+        program.push_str(&format!("System.out.println({expression});\n"));
+    }
+    program.push_str("}\n}\n");
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.NarrowConditional"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{:?}", oracle.stderr);
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(expected.len(), expressions.len());
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.NarrowConditional", "projectRoot": dir,
+               "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut failures = Vec::new();
+    for (expression, expected) in expressions.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        if response["success"] != json!(true) || response["body"]["result"] != json!(expected) {
+            failures.push(format!("{expression}: {response}; javac/JVM: {expected}"));
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// UTC instants, durations and periods retain their exact canonical text
+/// and remain expandable without executing any debuggee code.
+#[test]
+fn instant_duration_period_have_passive_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("temporal-values");
+    let source = dir.join("src/demo/TemporalValues.java");
+    let fixture = r#"package demo;
+import java.time.*;
+public class TemporalValues {
+    static int calls;
+    static class Imposter {
+        long seconds = 0;
+        int nanos = 1;
+        @Override public String toString() { calls++; return "fake"; }
+    }
+    Instant epoch = Instant.EPOCH;
+    Instant beforeEpoch = Instant.ofEpochSecond(-1, 1);
+    Instant milli = Instant.ofEpochSecond(0,123000000);
+    Instant micro = Instant.ofEpochSecond(0,123400000);
+    Instant leap = Instant.ofEpochSecond(951782400,123456700);
+    Instant minInstant = Instant.MIN;
+    Instant maxInstant = Instant.MAX;
+    Duration zero = Duration.ZERO;
+    Duration hour = Duration.ofHours(1);
+    Duration positive = Duration.ofSeconds(3661, 100);
+    Duration negative = Duration.ofSeconds(-3601, 500000000);
+    Duration minuteCarry = Duration.ofSeconds(-3600, 500000000);
+    Duration negativeFraction = Duration.ofSeconds(-1, 500000000);
+    Duration minDuration = Duration.ofSeconds(Long.MIN_VALUE, 1);
+    Duration maxDuration = Duration.ofSeconds(Long.MAX_VALUE, 999999999);
+    Period zeroPeriod = Period.ZERO;
+    Period mixed = Period.of(-1, 12, -3);
+    Period extreme = Period.of(Integer.MIN_VALUE, Integer.MAX_VALUE, -1);
+    java.util.Date date = new java.util.Date(1000);
+    Imposter fake = new Imposter();
+    Instant missing = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        TemporalValues row = new TemporalValues();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.TemporalValues", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected, raw_field) in [
+        ("epoch", "Instant", "1970-01-01T00:00:00Z", "seconds"),
+        (
+            "beforeEpoch",
+            "Instant",
+            "1969-12-31T23:59:59.000000001Z",
+            "seconds",
+        ),
+        ("milli", "Instant", "1970-01-01T00:00:00.123Z", "nanos"),
+        ("micro", "Instant", "1970-01-01T00:00:00.123400Z", "nanos"),
+        (
+            "leap",
+            "Instant",
+            "2000-02-29T00:00:00.123456700Z",
+            "seconds",
+        ),
+        (
+            "minInstant",
+            "Instant",
+            "-1000000000-01-01T00:00:00Z",
+            "seconds",
+        ),
+        (
+            "maxInstant",
+            "Instant",
+            "+1000000000-12-31T23:59:59.999999999Z",
+            "seconds",
+        ),
+        ("zero", "Duration", "PT0S", "seconds"),
+        ("hour", "Duration", "PT1H", "seconds"),
+        ("positive", "Duration", "PT1H1M1.0000001S", "nanos"),
+        ("negative", "Duration", "PT-1H-0.5S", "seconds"),
+        ("minuteCarry", "Duration", "PT-59M-59.5S", "seconds"),
+        ("negativeFraction", "Duration", "PT-0.5S", "seconds"),
+        (
+            "minDuration",
+            "Duration",
+            "PT-2562047788015215H-30M-7.999999999S",
+            "seconds",
+        ),
+        (
+            "maxDuration",
+            "Duration",
+            "PT2562047788015215H30M7.999999999S",
+            "seconds",
+        ),
+        ("zeroPeriod", "Period", "P0D", "years"),
+        ("mixed", "Period", "P-1Y12M-3D", "months"),
+        ("extreme", "Period", "P-2147483648Y2147483647M-1D", "days"),
+        ("fake", "TemporalValues$Imposter", "", "seconds"),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), raw_field);
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            value_of(&client.variables(reference), raw_field);
+        }
+    }
+    // java.util.Date is a separate mutable legacy layout; its raw fields
+    // must remain available, independently of any future summary.
+    let date = value_of(&fields, "date");
+    assert!(date.2 > 0);
+    value_of(&client.variables(date.2), "fastTime");
+    assert_eq!(value_of(&fields, "missing").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3327,6 +4626,59 @@ public class Hot {{
 {extra}}}
 "#
     )
+}
+
+#[test]
+fn function_breakpoint_survives_class_redefinition() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("function-hotswap");
+    let source = dir.join("src/demo/Hot.java");
+    write(&source, &hot_source(r#""old " + n"#, ""));
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Hot","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let set = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints":[{"name":"demo.Hot.value(int)"}]}),
+    );
+    let id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("configurationDone", json!({}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    assert_eq!(client.top_frame(thread).1, "demo.Hot.value");
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["verified"], json!(true));
+    std::thread::sleep(Duration::from_millis(50));
+    write(&source, &hot_source(r#""new " + n"#, ""));
+    javac(&jdk, &out, &[&source]);
+    let result = client.request("redefineClasses", json!({}));
+    assert_eq!(
+        result["classes"][0]["status"],
+        json!("redefined"),
+        "{result}"
+    );
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["id"], json!(id));
+    assert_eq!(changed["breakpoint"]["verified"], json!(true));
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Hot.value");
+    let n: i64 = client.evaluate(frame, "n").parse().unwrap();
+    assert!(n >= 1, "{n}");
+    client.request("setFunctionBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_output(&format!("new {n}"));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -6335,6 +7687,483 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A logpoint's simple super-field assignment selects the lexical superclass,
+/// not a field hidden by the current or runtime class.
+#[test]
+fn logpoint_super_field_assignments() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logpoint-super-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+interface Marker { int ambiguous = 90; int interfaceOnly = 91; }
+class Grand extends foreign.Root {
+    public int inherited = 11;
+    public int ambiguous = 12;
+}
+class Base<T> extends Grand implements Marker {
+    public int hidden = 21;
+    public static int stat = 22;
+    int pkg = 23;
+    protected byte small = 24;
+    private int secret = 25;
+    public final int fixed = 26;
+    public String label = "before";
+    public static Object any = "before";
+    public T typed;
+}
+class Child extends Base<String> {
+    public int hidden = 31;
+    public static int stat = 32;
+    public int childOnly = 33;
+    void stop() {
+        System.out.println("fields=" + super.hidden + ":" + super.stat + ":" + super.pkg
+            + ":" + super.small + ":" + super.inherited + ":" + hidden + ":" + stat
+            + ":" + super.fixed + ":" + Main.calls + ":" + super.label
+            + ":" + super.any + ":" + super.typed + ":" + ((Runtime)this).hidden); // instance
+    }
+    static void staticStop() { System.out.println("static=" + Main.calls); } // static
+}
+class Runtime extends Child { public int hidden = 71; }
+public class Main {
+    static int calls;
+    static int touch() { return ++calls + 40; }
+    public static void main(String[] args) { new Runtime().stop(); Child.staticStop(); }
+}
+"#;
+    write(&source, text);
+    let root = dir.join("src/foreign/Root.java");
+    write(
+        &root,
+        "package foreign; public class Root { int foreign = 81; }",
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source, &root]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    // The output statement spans several lines, so use the first executable
+    // line rather than the line with the marker at its end.
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[
+            {"line":line_of(text,"System.out.println(\"fields="), "logMessage":
+             "writes={super.hidden = Main.touch()}:{super.stat = 52}:{super.pkg = 53}:{super.small = 127}:{super.inherited = 55} refs={super.label = \"done\"}:{super.any = null} invalid={super.small = 128}:{super.label = 99}:{super.typed = Main.touch()}:{super.fixed = Main.touch()}:{super.secret = Main.touch()}:{super.foreign = Main.touch()}:{super.childOnly = Main.touch()}:{super.ambiguous = Main.touch()}:{super.interfaceOnly = Main.touch()}:{Child.super.hidden = Main.touch()}"},
+            {"line":line_of(text,"// static"), "logMessage":"static-error={super.stat = Main.touch()}"}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    let output = client.output.replace("\r\n", "\n");
+    for expected in [
+        "writes=41:52:53:127:55",
+        "fields=41:52:53:127:55:31:32:26:1:done:null:null:71",
+        "Incompatible types: int cannot be converted to byte",
+        "Incompatible types: int cannot be converted to java.lang.String",
+        "Generic super field assignment is not supported",
+        "Cannot assign a value to the final field `fixed`",
+        "Private super field access is not supported",
+        "Package-private super field is not accessible",
+        "Superclass has no field `childOnly`",
+        "Super field lookup with an interface candidate is not supported",
+        "Qualified super field assignment is not supported",
+        "There is no super in a static method",
+        "static=1",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+// The explicit debugger console can assign a single value, but watches,
+// hover, and multi-statement fragments retain their previous restrictions.
+#[test]
+fn repl_simple_assignments_follow_jvm_order_and_preserve_readonly_contexts() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("repl-assignment");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static int field;
+    static final int FIXED = 9;
+    static String trace="";
+    static Main self=new Main();
+    int own;
+    final int immutable=9;
+    static Main receiver(){trace+="L";return self;}
+    static int index(){trace+="I";return 0;}
+    static int rhs(){trace+="R";return 7;}
+    static Object obj(){trace+="O";return new Object();}
+    static void touch(){trace+="T";}
+    public static void main(String[] args){
+        int count=3; byte narrow=0; int[] nums={1}; int[] nil=null; Object[] cov=new String[1];
+        System.out.println("stop"); // breakpoint
+        System.out.println(count+":"+field+":"+self.own+":"+nums[0]+":"+narrow+":"+self.immutable+":"+cov[0]);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line_of(text,"// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let repl = |c: &mut Client, expression: &str| {
+        c.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"repl"}),
+        )
+    };
+    let ok = |c: &mut Client, expression: &str, expected: &str| {
+        let response = repl(c, expression);
+        assert_eq!(response["success"], json!(true), "{expression}: {response}");
+        assert_eq!(
+            response["body"]["result"],
+            json!(expected),
+            "{expression}: {response}"
+        );
+    };
+    let err = |c: &mut Client, expression: &str, expected: &str| {
+        let response = repl(c, expression);
+        assert_eq!(
+            response["success"],
+            json!(false),
+            "{expression}: {response}"
+        );
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected),
+            "{expression}: {response}"
+        );
+    };
+    ok(&mut client, "count = 5", "5");
+    ok(&mut client, "((count = 6))", "6");
+    ok(&mut client, "count = 5;", "5");
+    ok(&mut client, "Main.field = 4", "4");
+    ok(&mut client, "receiver().own = rhs()", "7");
+    assert_eq!(client.evaluate(frame, "trace"), "\"LR\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    ok(&mut client, "nums[index()] = rhs()", "7");
+    assert_eq!(client.evaluate(frame, "trace"), "\"IR\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(&mut client, "nil[index()] = rhs()", "NullPointerException");
+    assert_eq!(client.evaluate(frame, "trace"), "\"IR\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(
+        &mut client,
+        "nums[9] = rhs()",
+        "ArrayIndexOutOfBoundsException",
+    );
+    assert_eq!(client.evaluate(frame, "trace"), "\"R\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(&mut client, "cov[index()] = obj()", "ArrayStoreException");
+    assert_eq!(client.evaluate(frame, "trace"), "\"IO\"");
+    assert_eq!(client.evaluate(frame, "cov[0]"), "null");
+    ok(&mut client, "narrow = 1 + 2", "3");
+    for expression in ["narrow = count", "narrow = 128", "field = \"bad\""] {
+        let response = repl(&mut client, expression);
+        assert_eq!(
+            response["success"],
+            json!(false),
+            "{expression}: {response}"
+        );
+    }
+    assert_eq!(client.evaluate(frame, "narrow"), "3");
+    assert_eq!(client.evaluate(frame, "field"), "4");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(&mut client, "self.immutable = rhs()", "final field");
+    err(&mut client, "Main.FIXED = rhs()", "final field");
+    assert_eq!(client.evaluate(frame, "trace"), "\"\"");
+    for expression in [
+        "nums[index()] = (count = 99)",
+        "nums[(count = 99)] = rhs()",
+        "receiver().own += rhs()",
+        "receiver().own++",
+        "receiver().own = (new Object() {}).hashCode()",
+        "touch(); field = 9;",
+        "touch(); count = 9;",
+    ] {
+        let response = repl(&mut client, expression);
+        assert_eq!(
+            response["success"],
+            json!(false),
+            "{expression}: {response}"
+        );
+        assert_eq!(
+            client.evaluate(frame, "trace"),
+            "\"\"",
+            "{expression} ran before rejection"
+        );
+        assert_eq!(client.evaluate(frame, "count"), "5");
+        assert_eq!(client.evaluate(frame, "field"), "4");
+    }
+    for context in ["watch", "hover", "clipboard"] {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":"nums[index()] = rhs()","frameId":frame,"context":context}),
+        );
+        assert_eq!(response["success"], json!(false), "{context}: {response}");
+        assert_eq!(client.evaluate(frame, "trace"), "\"\"");
+    }
+    let response = client.response(
+        "evaluate",
+        json!({"expression":"count = 6","frameId":frame}),
+    );
+    assert_eq!(response["success"], json!(false));
+    assert_eq!(client.evaluate(frame, "count"), "5");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.contains("5:4:7:7:3:9:null"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Compound writes in the explicit REPL are restricted to primitive
+/// frame locals and use Java promotion, narrowing, and evaluation order.
+#[test]
+fn repl_primitive_compound_assignments_follow_jvm_semantics() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("repl-primitive-compound");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace = "";
+    static int field = 3;
+    int own = 9;
+    static Main self = new Main();
+    static Main receiver(){ trace += "L"; return self; }
+    static int index(){ trace += "I"; return 0; }
+    static int rhs(){ trace += "R"; return 7; }
+    static int zero(){ trace += "Z"; return 0; }
+    static Integer absent(){ trace += "N"; return null; }
+    static int boom(){ trace += "B"; throw new IllegalStateException("boom"); }
+    static Boolean yes(){ trace += "Y"; return true; }
+    static void touch(){ trace += "T"; }
+    public static void main(String[] args) {
+        int i = Integer.MAX_VALUE; byte b = 127; short s = 32767; char c = 65535;
+        long l = 1; float f = 1; double d = 5; boolean flag = true; int n = 5;
+        String str = null; Integer boxed = 2, missing = null; Object broad = boxed;
+        int[] nums = {1};
+        System.out.println("stop"); // breakpoint
+        System.out.println(i+":"+b+":"+s+":"+(int)c+":"+l+":"+f+":"+d+":"+flag+":"+n+":"+trace+
+            ":"+str+":"+boxed+":"+field+":"+self.own+":"+nums[0]);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line_of(text,"// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    let repl = |client: &mut Client, expression: &str| {
+        client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"repl"}),
+        )
+    };
+    let ok = |client: &mut Client, expression: &str, expected: &str| {
+        let result = repl(client, expression);
+        assert_eq!(result["success"], json!(true), "{expression}: {result}");
+        assert_eq!(
+            result["body"]["result"],
+            json!(expected),
+            "{expression}: {result}"
+        );
+    };
+    let err = |client: &mut Client, expression: &str, expected: &str| {
+        let result = repl(client, expression);
+        assert_eq!(result["success"], json!(false), "{expression}: {result}");
+        assert!(
+            result["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected),
+            "{expression}: {result}"
+        );
+    };
+    for (expr, expected) in [
+        ("i += 1", "-2147483648"),
+        ("i >>>= 1;", "1073741824"),
+        ("((i ^= 0x40000000))", "0"),
+        ("b += 1", "-128"),
+        ("b *= 2.5", "-64"),
+        ("b += Double.POSITIVE_INFINITY", "-1"),
+        ("s += 1", "-32768"),
+        ("s >>= 1", "-16384"),
+        ("c += 66", "'A'"),
+        ("l <<= 65L", "2"),
+        ("l |= 8", "10"),
+        ("l -= 3", "7"),
+        ("f += 0.5D", "1.5"),
+        ("f *= 2", "3.0"),
+        ("d %= 2", "1.0"),
+        ("d += 1.25", "2.25"),
+        ("flag &= false", "false"),
+        ("flag |= true", "true"),
+        ("flag ^= yes()", "false"),
+    ] {
+        ok(&mut client, expr, expected);
+    }
+    let result = repl(&mut client, "f /= 0.0F");
+    assert_eq!(result["success"], json!(true), "{result}");
+    assert_eq!(client.evaluate(frame, "Float.isInfinite(f)"), "true");
+    assert_eq!(client.evaluate(frame, "trace"), "\"Y\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(&mut client, "n /= zero()", "ArithmeticException");
+    assert_eq!(client.evaluate(frame, "n"), "5");
+    assert_eq!(client.evaluate(frame, "trace"), "\"Z\"");
+    err(&mut client, "n += absent()", "NullPointerException");
+    assert_eq!(client.evaluate(frame, "n"), "5");
+    assert_eq!(client.evaluate(frame, "trace"), "\"ZN\"");
+    err(&mut client, "n += missing", "NullPointerException");
+    err(&mut client, "n += boom()", "IllegalStateException");
+    assert_eq!(client.evaluate(frame, "n"), "5");
+    assert_eq!(client.evaluate(frame, "trace"), "\"ZNB\"");
+    ok(&mut client, "n += rhs()", "12");
+    ok(&mut client, "(n) += boxed", "14");
+    ok(&mut client, "n += (flag ? 1 : 2L)", "16");
+    ok(&mut client, "n = 14", "14");
+    assert_eq!(client.evaluate(frame, "trace"), "\"ZNBR\"");
+
+    for expr in ["n += broad", "n += \"s\"", "flag += 1", "f &= 2"] {
+        let result = repl(&mut client, expr);
+        assert_eq!(result["success"], json!(false), "{expr}: {result}");
+    }
+    // Unsupported locations and nested writes must reject before invoking
+    // either the receiver or RHS. Existing fragment locals remain writable.
+    for expr in [
+        "str += rhs()",
+        "boxed += rhs()",
+        "field += rhs()",
+        "receiver().own += rhs()",
+        "nums[index()] += rhs()",
+        "n += (n = rhs())",
+        "n += ++n",
+        "flag += rhs()",
+        "f &= rhs()",
+        "n += (true ? rhs() : 1)",
+        "touch(); n += rhs();",
+    ] {
+        let result = repl(&mut client, expr);
+        assert_eq!(result["success"], json!(false), "{expr}: {result}");
+        assert_eq!(client.evaluate(frame, "trace"), "\"ZNBR\"", "{expr}");
+        assert_eq!(client.evaluate(frame, "n"), "14");
+    }
+    for context in [Some("watch"), Some("hover"), Some("clipboard"), None] {
+        let mut args = json!({"expression":"n += rhs()", "frameId":frame});
+        if let Some(context) = context {
+            args["context"] = json!(context);
+        }
+        let result = client.response("evaluate", args);
+        assert_eq!(result["success"], json!(false), "{context:?}: {result}");
+        assert_eq!(client.evaluate(frame, "trace"), "\"ZNBR\"");
+    }
+    assert_eq!(client.evaluate(frame, "int a = 1; a += 2; a"), "3");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client
+            .output
+            .contains("0:-1:-16384:65:7:Infinity:2.25:false:14:ZNBR:null:2:3:9:1"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// Stacked validation only: the explicit REPL entry point must use the same
+// corrected passive/static assignment path as the existing logpoint writer.
+#[test]
+fn repl_static_assignment_uses_corrected_initialization_order() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("repl-static-init-order");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace="";
+    static int rhs(){trace+="R";return 7;}
+    static int init(String s){trace+=s;return 1;}
+    static class Late { static int value=init("L"); }
+    static class FinalLate { static final int value=init("F"); }
+    public static void main(String[] args){
+        System.out.println("stop"); // breakpoint
+        System.out.println(Late.value + ":" + trace);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line_of(text,"// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let response = client.response(
+        "evaluate",
+        json!({"expression":"FinalLate.value = rhs()","frameId":frame,"context":"repl"}),
+    );
+    assert_eq!(response["success"], json!(false));
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("final field"),
+        "{response}"
+    );
+    assert_eq!(client.evaluate(frame, "trace"), "\"\"");
+    let response = client.request(
+        "evaluate",
+        json!({"expression":"Late.value = rhs()","frameId":frame,"context":"repl"}),
+    );
+    assert_eq!(response["result"], json!("7"));
+    assert_eq!(client.evaluate(frame, "trace"), "\"RL\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("7:RL"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn logpoint_assignments_follow_java_rules() {
     let jdk = require_jdk!();
@@ -6421,6 +8250,163 @@ public class FloatPromotion {
     }
 }
 "#;
+
+/// Optional summaries must inspect only a proven JDK holder and safe bounded
+/// values, never call toString on its content or recursively summarize objects.
+#[test]
+fn optional_has_passive_expandable_presence_and_value_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("optional-summary");
+    let source = dir.join("src/demo/OptionalValues.java");
+    let fixture = r#"package demo;
+import java.util.Optional;
+public class OptionalValues {
+    static int calls;
+    static class Payload {
+        @Override public String toString() { calls++; return "side effect"; }
+    }
+    static class Mimic {
+        Object value = 42;
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    Optional<?> empty = Optional.empty();
+    Optional<?> emptyString = Optional.of("");
+    Optional<?> limit = Optional.of(new String(new char[256]).replace('\0', 'x'));
+    Optional<?> overLimit = Optional.of(new String(new char[257]).replace('\0', 'x'));
+    Optional<?> ascii = Optional.of("a\"b\\c\n");
+    Optional<?> latin1 = Optional.of("hé");
+    Optional<?> utf16 = Optional.of("A😀中");
+    Optional<?> integer = Optional.of(Integer.MIN_VALUE);
+    Optional<?> longValue = Optional.of(Long.MAX_VALUE);
+    Optional<?> byteValue = Optional.of((byte)-128);
+    Optional<?> shortValue = Optional.of((short)-32768);
+    Optional<?> floatValue = Optional.of(-0.0f);
+    Optional<?> doubleValue = Optional.of(1.25);
+    Optional<?> boolValue = Optional.of(true);
+    Optional<?> charValue = Optional.of('\n');
+    Optional<?> object = Optional.of(new Payload());
+    Optional<?> nested = Optional.of(Optional.of(42));
+    Optional<?> invalidUtf16 = Optional.of(new String(new char[]{'\uD800'}));
+    Optional<?> huge = Optional.of(new String(new char[65536]));
+    boolean malformedBackingCreated;
+    Optional<?> nullBacking = malformed();
+    Optional<?> absent = null;
+    Mimic mimic = new Mimic();
+    Optional<?> malformed() {
+        try {
+            String value = new String(new char[]{'x'});
+            java.lang.reflect.Field field = String.class.getDeclaredField("value");
+            field.setAccessible(true);
+            field.set(value, null);
+            malformedBackingCreated = true;
+            return Optional.of(value);
+        } catch (Exception unavailable) {
+            return Optional.of(new Payload());
+        }
+    }
+    public static void main(String[] args) {
+        OptionalValues row = new OptionalValues();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let version = jdk_version(&jdk);
+    let vm_args = if version >= 9 {
+        "--add-opens=java.base/java.lang=ALL-UNNAMED"
+    } else {
+        ""
+    };
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.OptionalValues", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk), "vmArgs":vm_args}),
+    );
+    client.wait_event("initialized");
+    let line = fixture
+        .lines()
+        .position(|line| line.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    let raw_limit = format!("\"{}\"", "x".repeat(256));
+    let summary_limit = format!("present={raw_limit}");
+    for (field, expected, raw) in [
+        ("empty", "empty", Some("null")),
+        ("emptyString", r#"present="""#, Some(r#""""#)),
+        ("limit", summary_limit.as_str(), Some(raw_limit.as_str())),
+        ("overLimit", "present", None),
+        ("ascii", r#"present="a\"b\\c\n""#, Some(r#""a\"b\\c\n""#)),
+        ("latin1", r#"present="hé""#, Some(r#""hé""#)),
+        ("utf16", r#"present="A😀中""#, Some(r#""A😀中""#)),
+        ("integer", "present=-2147483648", Some("-2147483648")),
+        (
+            "longValue",
+            "present=9223372036854775807",
+            Some("9223372036854775807"),
+        ),
+        ("byteValue", "present=-128", Some("-128")),
+        ("shortValue", "present=-32768", Some("-32768")),
+        ("floatValue", "present=-0.0", Some("-0.0")),
+        ("doubleValue", "present=1.25", Some("1.25")),
+        ("boolValue", "present=true", Some("true")),
+        ("charValue", "present='\\n'", Some("'\\n'")),
+        ("object", "present", None),
+        ("nested", "present", None),
+        ("invalidUtf16", "present", None),
+        ("huge", "present", None),
+        ("nullBacking", "present", None),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, "Optional"), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        if let Some(raw) = raw {
+            assert_eq!(
+                value_of(&client.variables(*reference), "value").1,
+                raw,
+                "{field}"
+            );
+        }
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"),"frameId":frame,"context":context}),
+            );
+            assert_eq!(evaluated["result"], *label, "{field} {context}");
+            assert_ne!(evaluated["presentationHint"]["lazy"], true);
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            if let Some(raw) = raw {
+                assert_eq!(value_of(&client.variables(reference), "value").1, raw);
+            }
+        }
+    }
+    let (_, label, reference) = value_of(&fields, "mimic");
+    assert_eq!(after_id(label, "OptionalValues$Mimic"), "");
+    assert!(*reference > 0);
+    assert_eq!(value_of(&client.variables(*reference), "value").1, "42");
+    assert_eq!(value_of(&fields, "absent").1, "null");
+    // The real JDK 21 oracle can create a malformed String for the negative
+    // layout test. Other VMs may forbid reflective writes to final fields.
+    if version == 21 {
+        assert_eq!(value_of(&fields, "malformedBackingCreated").1, "true");
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
 
 #[test]
 fn evaluate_long_float_promotion_without_double_rounding() {
@@ -7167,4 +9153,133 @@ interface Outside { private int secret() { QualifiedSuper.calls++; return 94; } 
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// ISO date/time values share passive, expandable summaries across all DAP views.
+#[test]
+fn local_date_time_values_have_passive_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("local-date-time");
+    let source = dir.join("src/demo/Times.java");
+    let fixture = r#"package demo;
+import java.time.*;
+public class Times {
+    static int calls;
+    static class Imposter {
+        int year = 2024;
+        short month = 2, day = 29;
+        @Override public String toString() { calls++; return "2024-02-29"; }
+    }
+    LocalDate leap = LocalDate.of(2024, 2, 29);
+    LocalDate ancient = LocalDate.of(-1, 12, 31);
+    LocalDate zero = LocalDate.of(0, 2, 29);
+    LocalDate future = LocalDate.of(10000, 1, 1);
+    LocalDate low = LocalDate.MIN;
+    LocalDate high = LocalDate.MAX;
+    LocalTime midnight = LocalTime.MIDNIGHT;
+    LocalTime minute = LocalTime.of(3, 7);
+    LocalTime second = LocalTime.of(3, 7, 8);
+    LocalTime millis = LocalTime.of(3, 7, 0, 123000000);
+    LocalTime micros = LocalTime.of(3, 7, 8, 123400000);
+    LocalTime nanos = LocalTime.of(3, 7, 8, 123456700);
+    LocalTime latest = LocalTime.MAX;
+    LocalDateTime combined = LocalDateTime.of(ancient, nanos);
+    LocalDateTime boundary = LocalDateTime.MAX;
+    Imposter fake = new Imposter();
+    LocalDate missing = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        Times row = new Times();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Times", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected, raw_field) in [
+        ("leap", "LocalDate", "2024-02-29", "year"),
+        ("ancient", "LocalDate", "-0001-12-31", "year"),
+        ("zero", "LocalDate", "0000-02-29", "year"),
+        ("future", "LocalDate", "+10000-01-01", "year"),
+        ("low", "LocalDate", "-999999999-01-01", "year"),
+        ("high", "LocalDate", "+999999999-12-31", "year"),
+        ("midnight", "LocalTime", "00:00", "hour"),
+        ("minute", "LocalTime", "03:07", "hour"),
+        ("second", "LocalTime", "03:07:08", "hour"),
+        ("millis", "LocalTime", "03:07:00.123", "hour"),
+        ("micros", "LocalTime", "03:07:08.123400", "hour"),
+        ("nanos", "LocalTime", "03:07:08.123456700", "hour"),
+        ("latest", "LocalTime", "23:59:59.999999999", "hour"),
+        (
+            "combined",
+            "LocalDateTime",
+            "-0001-12-31T03:07:08.123456700",
+            "date",
+        ),
+        (
+            "boundary",
+            "LocalDateTime",
+            "+999999999-12-31T23:59:59.999999999",
+            "date",
+        ),
+        ("fake", "Times$Imposter", "", "year"),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), raw_field);
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            value_of(&client.variables(reference), raw_field);
+        }
+    }
+    let combined = client.variables(value_of(&fields, "combined").2);
+    assert_eq!(
+        after_id(&value_of(&combined, "date").1, "LocalDate"),
+        "-0001-12-31"
+    );
+    assert_eq!(
+        after_id(&value_of(&combined, "time").1, "LocalTime"),
+        "03:07:08.123456700"
+    );
+    assert_eq!(value_of(&fields, "missing").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
 }

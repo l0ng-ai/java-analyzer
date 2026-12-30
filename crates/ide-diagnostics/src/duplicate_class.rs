@@ -41,13 +41,40 @@ pub(crate) fn duplicate_class_diagnostics(
     file: SourceFile,
     out: &mut Vec<Diagnostic>,
 ) {
-    let cu = base_db::parse(db, file).tree();
+    let parse = base_db::parse(db, file);
+    let cu = parse.tree();
     // Compact source types are members of the implicit class, checked by
     // the member-type rule, not cross-file top-level duplicate lookup.
     // Their explicit enclosing-type conflicts still use the ordinary rule.
     if hir::is_compact_source(&cu) {
         if crate::language_level::language_level(db, file).is_none_or(|level| level >= 25) {
-            enclosing_type_conflicts(&cu, "", Some(file.name(db).as_str()), out);
+            // JLS 8.1/9.1 apply to the actual implicit host class too.
+            // Its name is host-defined (8.1.8); use our lowered identity,
+            // not a guessed spelling. Avoid an extra diagnostic while
+            // the file is syntactically incomplete or not a compact unit.
+            let implicit_name = if parse.errors().is_empty()
+                && cu.package().is_none()
+                && cu.module().is_none()
+                && cu
+                    .syntax()
+                    .children()
+                    .any(|n| n.kind() == SyntaxKind::METHOD_DECL)
+            {
+                hir::item_tree(db, file)
+                    .classes
+                    .iter()
+                    .find(|class| class.flags.contains(hir::Modifiers::IMPLICIT_CLASS))
+                    .map(|class| class.name.clone())
+            } else {
+                None
+            };
+            enclosing_type_conflicts(
+                &cu,
+                "",
+                Some(file.name(db).as_str()),
+                implicit_name.as_deref(),
+                out,
+            );
         }
         return;
     }
@@ -91,7 +118,7 @@ pub(crate) fn duplicate_class_diagnostics(
         report(range, &binary.replace('/', "."), out);
     }
 
-    enclosing_type_conflicts(&cu, &package, None, out);
+    enclosing_type_conflicts(&cu, &package, None, None, out);
 }
 
 /// 局部类或成员类型和它的词法外层类型同名（javac: `class Use is already defined in package
@@ -101,13 +128,14 @@ fn enclosing_type_conflicts(
     cu: &ast::CompilationUnit,
     package: &str,
     implicit_owner: Option<&str>,
+    implicit_collision_name: Option<&str>,
     out: &mut Vec<Diagnostic>,
 ) {
     for decl in cu.syntax().descendants().filter_map(ast::TypeDecl::cast) {
         let Some(name) = decl.name() else {
             continue;
         };
-        let Some(conflict) = decl
+        let conflict = decl
             .syntax()
             .ancestors()
             .skip(1)
@@ -116,8 +144,29 @@ fn enclosing_type_conflicts(
                 outer
                     .name()
                     .is_some_and(|outer_name| outer_name.text() == name.text())
-            })
-        else {
+            });
+        let Some(conflict) = conflict else {
+            // An explicit enclosing-type match takes precedence. The
+            // implicit class is a further enclosing class, not just an
+            // ordinary sibling/member type that a local can shadow.
+            if implicit_collision_name.is_some_and(|implicit| implicit == name.text().as_str()) {
+                let kind = type_kind(&decl);
+                let name_text = name.text();
+                let package = base_db::trs!("未命名包", "unnamed package");
+                out.push(Diagnostic {
+                    range: name.syntax().text_range(),
+                    message: base_db::tr!(
+                        "{} {} 已在包 {} 中定义",
+                        "{} {} is already defined in package {}",
+                        kind,
+                        name_text,
+                        package
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::DuplicateClass,
+                    unused: false,
+                });
+            }
             continue;
         };
         let kind = type_kind(&decl);

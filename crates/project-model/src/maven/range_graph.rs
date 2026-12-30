@@ -6,7 +6,12 @@
 //! This module deliberately keeps graph selection independent of filesystem
 //! resolution and of the importer's missing-artifact accounting.
 
-use std::{cmp::Ordering, collections::VecDeque, path::PathBuf, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use base_db::Scope;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -15,12 +20,13 @@ use crate::inputs::Probe;
 
 use super::{
     artifact_extension, artifact_suffix, combine_scope, compare_versions, in_range, interpolate,
-    is_excluded, maven_scope_rank, parse_range, parse_scope, Coord, Effective, PomRole, RangeBound,
-    RawDep, ResolvedDep, Resolver,
+    interpolate_dep, is_excluded, maven_scope_rank, parse_range, parse_scope, Coord, Effective,
+    PomRole, RangeBound, RawDep, ResolvedDep, Resolver,
 };
 
 const MAX_OCCURRENCES: usize = 16_384;
 const MAX_DEPTH: usize = 128;
+const MAX_DESCRIPTOR_MODELS: usize = 32_768;
 const MAX_CONSTRAINT_CHECKS: usize = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -344,6 +350,16 @@ enum Origin {
     },
 }
 
+struct Descriptor {
+    effective: Arc<Effective>,
+    repository_modules: FxHashSet<Coord>,
+}
+
+struct Artifact {
+    origin: Origin,
+    descriptor: Arc<Descriptor>,
+}
+
 struct Edge {
     dep: RawDep,
     spec: String,
@@ -365,6 +381,9 @@ pub(super) fn collect_and_select(
 ) -> Result<Resolution, GraphError> {
     let mut collector = Collector {
         resolver: scratch_resolver(resolver),
+        descriptor_resolver: scratch_resolver(resolver),
+        descriptors: FxHashMap::default(),
+        descriptor_models: 0,
         root,
         graph: Graph::new(),
         active: Vec::new(),
@@ -376,18 +395,13 @@ pub(super) fn collect_and_select(
     if !collector.resolver.missing.is_empty() || !collector.resolver.other_parents.is_empty() {
         return Err(GraphError::Incomplete);
     }
-    // Existing parent/BOM discovery records repository facts while reading
-    // descriptors. Until those facts are journaled per selected occurrence,
-    // decline such graphs instead of leaking facts from discarded candidates.
-    if !collector.resolver.repository_modules.is_empty() {
-        return Err(GraphError::Unsupported);
-    }
     let selected = collector.graph.select()?;
     let mut repository_modules = FxHashSet::default();
     let mut dependencies = Vec::with_capacity(selected.len());
     for selected in selected {
         let node = &collector.graph.nodes[selected.node];
-        let dep = match &node.payload {
+        repository_modules.extend(node.payload.descriptor.repository_modules.iter().cloned());
+        let dep = match &node.payload.origin {
             Origin::Repository { jar, sources } => {
                 repository_modules.insert(node.key.coord.clone());
                 ResolvedDep::Library {
@@ -522,8 +536,22 @@ fn child_edge(
 struct Collector<'r, 's> {
     resolver: Resolver<'r>,
     root: &'s Effective,
-    graph: Graph<Origin>,
+    // A complete descriptor's facts are local to that descriptor, including
+    // shared ancestors and imported BOMs. Never infer ownership by subtracting
+    // a global set: cache hits and common BOM coordinates would be lost.
+    descriptor_resolver: Resolver<'r>,
+    descriptors: FxHashMap<(PathBuf, PomRole), Arc<Descriptor>>,
+    descriptor_models: usize,
+    graph: Graph<Artifact>,
     active: Vec<(ConflictKey, String)>,
+}
+
+fn fixed_model_version(version: &str) -> bool {
+    let version = version.trim();
+    !version.is_empty()
+        && !version.contains("${")
+        && !version.starts_with(['[', '('])
+        && !matches!(version, "LATEST" | "RELEASE")
 }
 
 impl Collector<'_, '_> {
@@ -575,12 +603,15 @@ impl Collector<'_, '_> {
                     version: version.clone(),
                     requirement: requirement.clone(),
                     scope: edge.scope,
-                    payload: origin,
+                    payload: Artifact {
+                        origin,
+                        descriptor: descriptor.clone(),
+                    },
                 },
             )?;
             self.active.push((key.clone(), version));
-            for (child_position, child) in descriptor.deps.iter().enumerate() {
-                if let Some(child) = child_edge(self.root, &descriptor, edge, child)? {
+            for (child_position, child) in descriptor.effective.deps.iter().enumerate() {
+                if let Some(child) = child_edge(self.root, &descriptor.effective, edge, child)? {
                     self.collect(Some(id), child_position, &child)?;
                 }
             }
@@ -666,7 +697,7 @@ impl Collector<'_, '_> {
         coord: &Coord,
         version: &str,
         suffix: &str,
-    ) -> Result<(Origin, Arc<Effective>), GraphError> {
+    ) -> Result<(Origin, Arc<Descriptor>), GraphError> {
         let (pom, origin, role) =
             if let Some(pom) = self.resolver.reactor_pom(coord, version).cloned() {
                 let test_jar = dep.kind.as_deref() == Some("test-jar")
@@ -701,14 +732,100 @@ impl Collector<'_, '_> {
                     PomRole::Descriptor,
                 )
             };
-        let descriptor = self
-            .resolver
-            .effective_as(&pom, 0, role, role == PomRole::Module)
+        let descriptor = self.descriptor(&pom, role)?;
+        Ok((origin, descriptor))
+    }
+
+    fn descriptor(&mut self, pom: &Path, role: PomRole) -> Result<Arc<Descriptor>, GraphError> {
+        let key = (pom.to_path_buf(), role);
+        if let Some(descriptor) = self.descriptors.get(&key) {
+            return Ok(descriptor.clone());
+        }
+        let resolver = &mut self.descriptor_resolver;
+        // Isolate every distinct effective descriptor. Clearing the model
+        // caches is necessary: a reused parent or BOM would otherwise return
+        // its effective model without replaying discovery side effects.
+        // Reuse the immutable reactor index rather than cloning it per node.
+        resolver.cache.clear();
+        resolver.variants.clear();
+        resolver.modules.clear();
+        resolver.ancestors.clear();
+        resolver.imported_managed.clear();
+        resolver.relocations.clear();
+        debug_assert!(resolver.repository_modules.is_empty());
+        let effective = resolver
+            .effective_as(pom, 0, role, role == PomRole::Module)
             .ok_or(GraphError::Incomplete)?;
-        if descriptor.incomplete || descriptor.invalid || !self.resolver.missing.is_empty() {
+        if effective.incomplete
+            || effective.invalid
+            || !resolver.missing.is_empty()
+            || !resolver.other_parents.is_empty()
+            || resolver.missing_bom
+            || !resolver.messages.is_empty()
+        {
             return Err(GraphError::Incomplete);
         }
-        Ok((origin, descriptor))
+        self.descriptor_models = self
+            .descriptor_models
+            .saturating_add(resolver.cache.len() + resolver.variants.len());
+        if self.descriptor_models > MAX_DESCRIPTOR_MODELS {
+            return Err(GraphError::Selection(SelectError::Limit));
+        }
+        if !resolver.repository_modules.is_empty() {
+            // Only enable this extension for fully resolved installed
+            // descriptor models. Keep dynamic parent/BOM versions, reactor
+            // model mixing, relocation and all partial models conservative.
+            if role != PomRole::Descriptor {
+                return Err(GraphError::Unsupported);
+            }
+            for ((path, role), model) in &resolver.cache {
+                let model = model.as_ref().ok_or(GraphError::Incomplete)?;
+                if model.incomplete || model.invalid {
+                    return Err(GraphError::Incomplete);
+                }
+                if !path.starts_with(&resolver.repo)
+                    || resolver.repo_pom(&model.group, &model.artifact, &model.version) != *path
+                {
+                    return Err(GraphError::Unsupported);
+                }
+                let raw = resolver
+                    .read_raw_pom_as(path, *role)
+                    .ok_or(GraphError::Incomplete)?;
+                if raw.parent.as_ref().is_some_and(|parent| {
+                    !fixed_model_version(&parent.version)
+                        || parent.group.contains("${")
+                        || parent.artifact.contains("${")
+                }) || model
+                    .raw_managed
+                    .iter()
+                    .map(|dep| interpolate_dep(dep, &model.properties))
+                    .any(|dep| {
+                        dep.kind.as_deref() == Some("pom")
+                            && dep.scope.as_deref() == Some("import")
+                            && (!dep.version.as_deref().is_some_and(fixed_model_version)
+                                || dep.group.contains("${")
+                                || dep.artifact.contains("${"))
+                    })
+                {
+                    return Err(GraphError::Unsupported);
+                }
+            }
+            if resolver
+                .relocations
+                .iter()
+                .any(|((coord, version, _), relocated)| {
+                    &relocated.0 != coord || &relocated.1 != version
+                })
+            {
+                return Err(GraphError::Unsupported);
+            }
+        }
+        let descriptor = Arc::new(Descriptor {
+            effective,
+            repository_modules: std::mem::take(&mut resolver.repository_modules),
+        });
+        self.descriptors.insert(key, descriptor.clone());
+        Ok(descriptor)
     }
 }
 

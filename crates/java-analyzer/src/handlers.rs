@@ -445,9 +445,12 @@ pub fn find_usages(
         lsp_ext::UsagesScope::Sources => ide::UsagesScope::Sources,
         lsp_ext::UsagesScope::All => ide::UsagesScope::All,
     };
-    let Some(result) = snap
-        .analysis
-        .find_usages(position, scope, params.include_declaration)?
+    let Some(result) = snap.analysis.find_usages(
+        position,
+        scope,
+        params.include_declaration,
+        params.skip_unrelated_modules,
+    )?
     else {
         return Ok(None);
     };
@@ -710,17 +713,7 @@ pub fn compute_diagnostics(
         return Ok(None);
     };
     let doc = snap.doc(file_id)?;
-    let mut config = snap.config.diagnostics();
-    if snap.excluded {
-        // 它的工程没有导入，别的类都解析不到：只查语法
-        config = ide::DiagnosticsConfig {
-            semantic: false,
-            unused_imports: false,
-            unused_symbols: false,
-            inspections: false,
-        };
-    }
-    let diagnostics = snap.diagnostics(file_id, &config)?;
+    let diagnostics = snap.diagnostics(file_id, &snap.config.diagnostics())?;
     Ok(Some((
         url,
         diagnostics

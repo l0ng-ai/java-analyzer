@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["disk-cache"]
+disk-cache = ["base-db/disk-cache", "hir-def/disk-cache", "hir-ty/disk-cache"]
+
 [dependencies]
-base-db.workspace = true
+base-db = { path = "../base-db", default-features = false }
 hir-def.workspace = true
 hir-ty.workspace = true
 rustc-hash.workspace = true

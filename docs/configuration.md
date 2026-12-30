@@ -316,15 +316,30 @@ bean diagnostics.
 ## Lombok
 
 `lombok.config` controls `lombok.accessors.chain`, `lombok.accessors.fluent`,
-`lombok.accessors.prefix`, `lombok.getter.noIsPrefix`, `lombok.log.fieldName`,
+`lombok.accessors.prefix`, `lombok.accessors.capitalization`,
+`lombok.getter.noIsPrefix`, `lombok.log.fieldName`,
 `lombok.builder.className`, `lombok.fieldNameConstants.innerTypeName`,
 `lombok.fieldNameConstants.uppercase`, `lombok.fieldDefaults.defaultFinal` and
 `lombok.fieldDefaults.defaultPrivate`. The last two apply only to classes that use
-Lombok annotations themselves.
+Lombok annotations themselves. Setting `lombok.getter.noIsPrefix = true` also keeps
+primitive boolean field names intact in setter and wither names (for example,
+`getIsReady`, `setIsReady`, and `withIsReady` for `boolean isReady`).
+The default capitalization is `basic` (`getUShaped` for `uShaped`);
+`beanspec` preserves the lower-case initial when followed by an upper-case letter
+(`getuShaped`). This also applies to setter/wither names, prefixed builder
+setters, and singular builder clear methods. Field/accessor renames follow
+the configured names when they can be mapped to the field; for `beanspec`,
+a field rename with unrecognized generated accessors is refused instead of
+leaving a partial edit.
 The server reads configuration from the repository and module roots down to the source
 file's directory. Inner files override outer ones. `+=` and `-=` update inherited
 values, `clear` removes one, and `config.stopBubbling = true` stops lookup above
 that directory. Edits affect files in the corresponding subtree.
+`lombok.noArgsConstructor.extraPrivate = true` also adds the private zero-argument
+constructor for `@Data` and `@Value` classes with an omitted superclass or one
+written as `Object` / `java.lang.Object`, unless a zero-argument constructor
+already exists. Explicit constructor annotations can change Lombok handler order,
+so those cases are left conservative.
 
 ## Import layout with `.editorconfig`
 

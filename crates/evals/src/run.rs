@@ -326,6 +326,7 @@ impl Env {
                 replaced_jars: Vec::new(),
                 repackaged_jars: Vec::new(),
                 spring_active_profiles: None,
+                artifact: None,
                 transitive_dependencies: false,
             });
         }
@@ -845,7 +846,7 @@ impl Checker<'_> {
                 };
                 let result = self
                     .analysis
-                    .find_usages(position, scope, *include_declaration)
+                    .find_usages(position, scope, *include_declaration, false)
                     .map_err(|_| CANCELLED)?
                     .ok_or_else(|| format!("光标 `{at}` 处没有可以查用法的符号"))?;
                 if let Some(complete) = complete {

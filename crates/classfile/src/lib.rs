@@ -6,6 +6,7 @@
 //!   首次解析后写入磁盘缓存，之后启动直接读取，不再解压任何 class 文件；
 //!   完整的 [`ClassFile`] 则在真正用到某个类时才按需读取。
 
+mod bundled;
 mod cache;
 pub mod code;
 mod container;
@@ -17,6 +18,7 @@ mod zip_file;
 
 use std::{
     collections::hash_map::Entry,
+    path::PathBuf,
     sync::{Arc, OnceLock},
 };
 
@@ -26,6 +28,7 @@ use smol_str::SmolStr;
 
 pub use crate::sources::read_source;
 pub use crate::{
+    bundled::{bundled, Bundled, PackagedJar},
     cache::{file_key, FileStamp},
     container::{
         manifest_class_path, unlisted_classes, ClassContainer, CtSymContainer, DirContainer,
@@ -167,9 +170,15 @@ impl std::fmt::Debug for ClassPath {
 }
 
 impl ClassPath {
-    /// 并行索引所有容器（命中磁盘缓存的直接读取），然后合并。同名的类 JDK 的那一份生效，
+    /// 并行索引所有容器（启用默认 `disk-cache` feature 时命中磁盘缓存的直接读取），然后合并。同名的类 JDK 的那一份生效，
     /// 不管容器的先后（javac 先查启动类路径）；其余按容器顺序，靠前的生效。放错路径的类编译器读不到，
     /// 别处都没有时才生效。
+    ///
+    /// Disable the default `disk-cache` feature to index without reading or
+    /// writing the on-disk cache. In-memory file stamps still track changes.
+    /// The `base-db` and `hir` libraries forward this feature; consumers using
+    /// them together should disable their default features too, since Cargo
+    /// combines enabled features from every dependency path.
     pub fn build(containers: Vec<Arc<dyn ClassContainer>>) -> ClassPath {
         let (content_keys, indexed): (Vec<_>, Vec<_>) = containers
             .par_iter()
@@ -554,6 +563,12 @@ impl ClassPath {
             .is_some_and(|c| c.is_repackaged())
     }
 
+    /// See [`ClassContainer::bundled_libraries`].
+    pub fn bundled_libraries(&self, idx: u32) -> &[PathBuf] {
+        let container = self.containers.get(idx as usize);
+        container.map_or(&[], |c| c.bundled_libraries())
+    }
+
     /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后，放错路径的在最后。
     pub fn containers_of(&self, binary_name: &str) -> impl Iterator<Item = u32> + '_ {
         self.classes
@@ -836,6 +851,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_cache_feature_controls_filesystem_io() {
+        use std::{io::Write, process::Command};
+        const CHILD: &str = "JA_DISK_CACHE_FEATURE_TEST_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let jar = root.join("classes.jar");
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
+            zip.start_file("p/C.class", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&simple_class_bytes("p/C")).unwrap();
+            zip.finish().unwrap();
+
+            let build = || ClassPath::build(vec![Arc::new(JarContainer::new(jar.clone()))]);
+            let first = build();
+            assert_eq!(first.summaries().len(), 1);
+            assert!(first.load("p/C").is_some());
+            let second = build();
+            assert_eq!(first.summaries(), second.summaries());
+            let index = root.join("cache/java-analyzer/index");
+            if cfg!(feature = "disk-cache") {
+                assert!(!first.same_files(&second));
+                assert!(second.same_files(&build()));
+                assert_eq!(
+                    std::fs::read_dir(index)
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "idx"))
+                        .count(),
+                    1
+                );
+            } else {
+                assert!(first.same_files(&second));
+                assert!(!root.join("cache").exists());
+            }
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("ja-disk-cache-feature-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::disk_cache_feature_controls_filesystem_io",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn same_files_follows_the_disk() {
         let dir = std::env::temp_dir().join(format!("ja-same-files-{}", std::process::id()));
@@ -849,12 +925,25 @@ mod tests {
         std::fs::write(&jar, "one").unwrap();
         // 索引刚建好的那一份下次总是换掉
         let indexed = build_jar();
-        assert!(!indexed.same_files(&build_jar()));
+        assert_eq!(
+            indexed.same_files(&build_jar()),
+            !cfg!(feature = "disk-cache")
+        );
         let first = build_jar();
         assert!(!missing.same_files(&first));
         assert!(first.same_files(&build_jar()));
+        let packaged = |contents| {
+            let container = JarContainer::repackaged(jar.clone(), Default::default());
+            build(Arc::new(container.with_bundled(Vec::new(), contents)))
+        };
+        packaged(1);
+        let bundled = packaged(1);
         std::fs::write(&jar, "other").unwrap();
         assert!(!first.same_files(&build_jar()));
+        // The jar of a module, written again with the same classes
+        assert!(bundled.same_files(&packaged(1)));
+        packaged(2);
+        assert!(!bundled.same_files(&packaged(2)));
         // 大小、修改时间都不变的替换
         #[cfg(unix)]
         {

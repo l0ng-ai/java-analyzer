@@ -20,8 +20,8 @@ classfile = { path = "crates/classfile" }
 dap = { path = "crates/dap" }
 decompiler = { path = "crates/decompiler" }
 project-model = { path = "crates/project-model" }
-hir-def = { path = "crates/hir-def" }
-hir-ty = { path = "crates/hir-ty" }
+hir-def = { path = "crates/hir-def", default-features = false }
+hir-ty = { path = "crates/hir-ty", default-features = false }
 hir = { path = "crates/hir" }
 ide-db = { path = "crates/ide-db" }
 ide-completion = { path = "crates/ide-completion" }

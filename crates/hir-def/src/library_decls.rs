@@ -269,3 +269,119 @@ pub(crate) fn library_only_class(source: &ClassData) -> ClassData {
         ..source.clone()
     }
 }
+
+pub fn library_accessors(
+    db: &dyn Db,
+    class: ClassId,
+) -> Vec<(crate::MethodId, crate::FieldId, crate::AccessorKind)> {
+    let ClassKey::Library(class) = ClassKey::new(db, class) else {
+        return Vec::new();
+    };
+    library_accessors_tracked(db, class)
+}
+
+#[salsa::tracked(returns(clone))]
+fn library_accessors_tracked(
+    db: &dyn Db,
+    class: ClassRef,
+) -> Vec<(crate::MethodId, crate::FieldId, crate::AccessorKind)> {
+    let class = class.id(db);
+    if !matches!(
+        crate::class_origin(db, class),
+        Some(crate::ClassOrigin::Binary { .. })
+    ) {
+        return Vec::new();
+    }
+    let Some(data) = crate::class_data(db, class) else {
+        return Vec::new();
+    };
+    let Some((file, idx)) = open_library_source(db, class) else {
+        return Vec::new();
+    };
+    let tree = item_tree(db, file);
+    let Some(source) = tree.classes.get(idx as usize) else {
+        return Vec::new();
+    };
+    binary_accessor_pairs(&data, source)
+        .into_iter()
+        .map(|(method, field, kind)| {
+            (
+                crate::MethodId { class, idx: method },
+                crate::FieldId { class, idx: field },
+                kind,
+            )
+        })
+        .collect()
+}
+
+fn binary_accessor_pairs(
+    data: &ClassData,
+    source: &ClassData,
+) -> Vec<(u32, u32, crate::AccessorKind)> {
+    use crate::AccessorKind;
+
+    let mut pairs = Vec::new();
+    for (field_idx, field) in data.fields.iter().enumerate() {
+        let Some(source_field) = source.fields.iter().find(|candidate| {
+            candidate.name == field.name
+                && candidate.decl.is_some()
+                && !candidate.flags.contains(Modifiers::SYNTHETIC)
+        }) else {
+            continue;
+        };
+        let Some(source_type) = type_key(&source_field.ty) else {
+            continue;
+        };
+        if type_key(&field.ty).as_ref() != Some(&source_type)
+            || field.flags.is_static() != source_field.flags.is_static()
+        {
+            continue;
+        }
+        for (method_idx, method) in data.methods.iter().enumerate() {
+            let Some(generated) = source.methods.iter().find(|candidate| {
+                !candidate.is_constructor
+                    && candidate.flags.contains(Modifiers::SYNTHETIC)
+                    && candidate.decl == source_field.decl
+                    && candidate.name == method.name
+                    && params_match(&method.params, &candidate.params)
+            }) else {
+                continue;
+            };
+            if method.is_constructor
+                || method.flags.is_static() != field.flags.is_static()
+                || generated.flags.is_static() != source_field.flags.is_static()
+            {
+                continue;
+            }
+            let kind = if method.params.is_empty() && method.ret == field.ty {
+                AccessorKind::Getter
+            } else if method.params.len() == 1
+                && method.params[0].ty == field.ty
+                && !field.flags.is_final()
+                && !source_field.flags.is_final()
+                && (method.ret == TypeRef::Void
+                    || matches!(&method.ret, TypeRef::Class { name, .. } if name == &data.binary_name))
+            {
+                if AccessorKind::of(source_field, generated) == Some(AccessorKind::Wither) {
+                    AccessorKind::Wither
+                } else if method.ret == TypeRef::Void
+                    || generated.name.starts_with("set")
+                    || source.methods.iter().any(|getter| {
+                        getter.flags.contains(Modifiers::SYNTHETIC)
+                            && getter.decl == generated.decl
+                            && getter.name == generated.name
+                            && getter.params.is_empty()
+                    })
+                {
+                    AccessorKind::Setter
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            pairs.push((method_idx as u32, field_idx as u32, kind));
+        }
+    }
+    pairs
+}

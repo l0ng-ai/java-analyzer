@@ -308,6 +308,13 @@ impl ClassPaths {
             .is_some_and(|(platform, local)| self.view(platform).is_jdk_container(local))
     }
 
+    /// See [`ClassContainer::bundled_libraries`].
+    pub fn bundled_libraries(&self, container: u32) -> &[PathBuf] {
+        self.locate(container).map_or(&[], |(platform, local)| {
+            self.view(platform).bundled_libraries(local)
+        })
+    }
+
     pub fn is_repackaged_container(&self, container: u32) -> bool {
         self.locate(container)
             .is_some_and(|(platform, local)| self.view(platform).is_repackaged_container(local))

@@ -1948,6 +1948,299 @@ fn new_class_does_not_reparse_bean_files() {
     assert_eq!(moved.len(), before.len());
 }
 
+/// Spring beans in every shape the summaries read, then `fillers` classes without any.
+fn bean_sources(fillers: usize) -> Vec<(String, String)> {
+    let beans = [
+        ("Repo", "@Service class Repo {}"),
+        ("Clock", "class Clock {}"),
+        ("Domain", "@Service @interface Domain {}"),
+        ("Order", "class Order { @Domain static class Line {} }"),
+        (
+            "Config",
+            "@Configuration class Config { @Bean Clock clock() { class Local { @Bean Repo no() { return null; } } return null; } }",
+        ),
+        (
+            "Use",
+            "@Service class Use { @Autowired Repo repo; @Autowired Clock clock; Use(Order.Line line) {} }",
+        ),
+    ];
+    let mut files: Vec<_> = beans
+        .map(|(name, body)| (format!("/p/{name}.java"), bean_source(body)))
+        .into();
+    files.extend((0..fillers).map(|i| {
+        let body = format!("class Filler{i} {{ int value() {{ return 1; }} }}");
+        (format!("/p/Filler{i}.java"), bean_source(&body))
+    }));
+    files
+}
+
+fn bean_source(body: &str) -> String {
+    format!("package p; import org.springframework.stereotype.*; {body}")
+}
+
+fn bean_files(sources: &[(String, String)]) -> Vec<(FileId, Option<FileChange>)> {
+    let files = sources.iter().enumerate();
+    files
+        .map(|(i, (path, text))| (FileId(i as u32), bean_file(path, text)))
+        .collect()
+}
+
+fn bean_file(path: &str, text: &str) -> Option<FileChange> {
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    Some(FileChange::at_path(path, Arc::from(text), kind))
+}
+
+fn bean_host(files: Vec<(FileId, Option<FileChange>)>) -> AnalysisHost {
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        ..Change::default()
+    });
+    host
+}
+
+/// The bean markers of the files that [`bean_sources`] starts with, and what ran to compute them.
+fn bean_markers(host: &AnalysisHost) -> (Vec<Vec<crate::BeanMarker>>, QueryExecutions) {
+    host.analysis(WindowScope::All).record_executions(|a| {
+        (0..6)
+            .map(|i| a.spring_bean_markers(FileId(i)).unwrap())
+            .collect()
+    })
+}
+
+fn prime(host: &AnalysisHost) -> QueryExecutions {
+    let analysis = host.analysis(WindowScope::All);
+    analysis.record_executions(|a| a.prime_caches().unwrap()).1
+}
+
+/// Warms the first `count` files, as an index does before it is cancelled.
+fn warm_first(host: &AnalysisHost, count: usize, workers: usize) -> QueryExecutions {
+    let analysis = host.analysis(WindowScope::All);
+    let warm = |db: &RootDatabase| {
+        let files = base_db::workspace(db).files(db).workspace_files();
+        record_executions(db, || {
+            super::warm_source_declarations(db, &files[..count], workers)
+        })
+        .1
+    };
+    analysis.with_db(warm).unwrap()
+}
+
+#[test]
+fn index_leaves_no_bean_syntax_to_the_first_request() {
+    let files = || bean_files(&bean_sources(100));
+    let (expected, _) = bean_markers(&bean_host(files()));
+    let counts: Vec<usize> = expected.iter().map(Vec::len).collect();
+    assert_eq!(counts, [1, 0, 0, 1, 1, 3], "{expected:?}");
+
+    for workers in [1, 3] {
+        let host = bean_host(files());
+        let index = warm_first(&host, files().len(), workers);
+        if workers == 1 {
+            // The summaries used the tree of the item tree, and left none behind
+            assert_eq!(index.count("file_bean_syntax"), files().len());
+            assert_eq!(index.count("parse"), 0, "{index:?}");
+        }
+        let (markers, executed) = bean_markers(&host);
+        assert_eq!(markers, expected);
+        for query in ["file_bean_syntax", "file_point_syntax"] {
+            assert_eq!(executed.count(query), 0, "{executed:?}");
+        }
+    }
+}
+
+#[test]
+fn index_does_not_look_for_beans_without_spring() {
+    let mut sources = bean_sources(3);
+    for (_, text) in &mut sources {
+        *text = text.replace("import org.springframework.stereotype.*;", "");
+    }
+    let executed = prime(&bean_host(bean_files(&sources)));
+    assert_eq!(executed.count("item_tree_and_map"), sources.len());
+    assert_eq!(executed.count("file_bean_syntax"), 0, "{executed:?}");
+    assert_eq!(executed.count("file_point_syntax"), 0, "{executed:?}");
+}
+
+/// A large workspace is imported with medium durability; opening a file lowers that of its text.
+#[test]
+fn opening_a_file_keeps_the_bean_syntax_of_the_others() {
+    let mut host = bean_host(bean_files(&bean_sources(crate::MEDIUM_DURABILITY_FILES)));
+    prime(&host);
+    host.apply_change(Change {
+        opened: vec![FileId(1)],
+        ..Change::default()
+    });
+    // Repo.java is not the opened file
+    let analysis = host.analysis(WindowScope::All);
+    let (markers, executed) =
+        analysis.record_executions(|a| a.spring_bean_markers(FileId(0)).unwrap());
+    assert_eq!(markers.len(), 1);
+    assert!(executed.count("file_bean_syntax") <= 1, "{executed:?}");
+    assert!(executed.count("file_point_syntax") <= 1, "{executed:?}");
+}
+
+/// The import runs again when Maven has fetched the libraries: another class path, and the sources
+/// as they are on disk by then.
+#[test]
+fn reimport_updates_the_bean_syntax_of_changed_files_only() {
+    let mut files = bean_files(&bean_sources(3));
+    let mut host = bean_host(files.clone());
+    prime(&host);
+    files[5].1 = bean_file(
+        "/p/Use.java",
+        &bean_source("@Service class Use { @Autowired Repo repo; }"),
+    );
+    let class_paths = base_db::ClassPaths::single(classfile::ClassPath::default());
+    host.apply_change(Change {
+        files: files.clone(),
+        class_paths: Some(Arc::new(class_paths)),
+        ..Change::default()
+    });
+    let executed = prime(&host);
+    assert_eq!(executed.count("file_bean_syntax"), 1, "{executed:?}");
+    assert_eq!(executed.count("file_point_syntax"), 1, "{executed:?}");
+    assert_eq!(bean_markers(&host).0, bean_markers(&bean_host(files)).0);
+}
+
+/// Whatever changes after the index, the markers are those of a fresh import.
+#[test]
+fn bean_markers_after_the_index_follow_changes() {
+    /// The files to replace by a class of that name and source, or to delete
+    type Step = &'static [(u32, Option<(&'static str, &'static str)>)];
+    let steps: [Step; 7] = [
+        // Edits of an injection point and of a bean
+        &[(
+            5,
+            Some((
+                "Use",
+                "@Service class Use { @Autowired Repo repo; Use(Order.Line line) {} }",
+            )),
+        )],
+        &[(3, Some(("Order", "class Order { static class Line {} }")))],
+        // A deleted bean, in use by a file that stays as it is; then it is back under another name
+        &[(0, None)],
+        &[(
+            0,
+            Some((
+                "Store",
+                "@Service class Store extends Repo {} class Repo {}",
+            )),
+        )],
+        // An annotation becomes a stereotype, which changes a file that was not edited
+        &[
+            (1, Some(("Clock", "@Mine class Clock {}"))),
+            (
+                5,
+                Some(("Use", "@Service class Use { @Autowired Clock clock; }")),
+            ),
+            (2, Some(("Mine", "@interface Mine {}"))),
+            (4, None),
+        ],
+        &[(2, Some(("Mine", "@Service @interface Mine {}")))],
+        // Another branch
+        &[
+            (0, Some(("Repo", "@Service class Repo {}"))),
+            (1, Some(("Clock", "class Clock {}"))),
+            (2, Some(("Domain", "@Service @interface Domain {}"))),
+            (
+                3,
+                Some(("Order", "class Order { @Domain static class Line {} }")),
+            ),
+            (
+                5,
+                Some((
+                    "Use",
+                    "@Service class Use { @Autowired Repo repo; Use(Order.Line line) {} }",
+                )),
+            ),
+        ],
+    ];
+    let mut files = bean_files(&bean_sources(3));
+    let mut host = bean_host(files.clone());
+    prime(&host);
+    let mut before = bean_markers(&host).0;
+    for step in steps {
+        let mut changed = Vec::new();
+        for &(id, new) in step {
+            let change = new
+                .and_then(|(name, body)| bean_file(&format!("/p/{name}.java"), &bean_source(body)));
+            changed.push((FileId(id), change.clone()));
+            files[id as usize].1 = change;
+        }
+        host.apply_change(Change {
+            files: changed,
+            ..Change::default()
+        });
+        let fresh = files.iter().filter(|(_, file)| file.is_some());
+        let expected = bean_markers(&bean_host(fresh.cloned().collect())).0;
+        assert_ne!(expected, before, "{step:?} changes nothing");
+        assert_eq!(bean_markers(&host).0, expected, "{step:?}");
+        before = expected;
+    }
+}
+
+/// Opening or editing a file cancels the index, which then starts again.
+#[test]
+fn bean_markers_are_right_after_a_cancelled_index() {
+    let mut files = bean_files(&bean_sources(20));
+    // Stops before Config.java and Use.java, or after them
+    for done in [4, 10] {
+        let mut host = bean_host(files.clone());
+        warm_first(&host, done, 1);
+        files[5].1 = bean_file(
+            "/p/Use.java",
+            &bean_source("@Service class Use { @Autowired Repo repo; }"),
+        );
+        host.apply_change(Change {
+            files: vec![files[5].clone()],
+            opened: vec![FileId(0)],
+            ..Change::default()
+        });
+        let executed = prime(&host);
+        let left = files.len() - done + usize::from(done > 5);
+        assert_eq!(executed.count("file_bean_syntax"), left, "{executed:?}");
+        assert_eq!(
+            bean_markers(&host).0,
+            bean_markers(&bean_host(files.clone())).0
+        );
+        files = bean_files(&bean_sources(20));
+    }
+}
+
+#[test]
+fn shared_parse_is_of_one_text_and_ends_with_the_call() {
+    let mut fx = fixture("\n//- /p/A.java\nclass A {}\n//- /p/B.java\nclass B {}\n");
+    let (a, b) = (source(&fx, "/p/A.java"), source(&fx, "/p/B.java"));
+    let same =
+        |x: &syntax::Parse<_>, y: &syntax::Parse<_>| std::ptr::eq(&**x.green(), &**y.green());
+    base_db::sharing_parse(a, || {
+        let first = base_db::parse_uncached(&fx.db, a);
+        assert!(same(&first, &base_db::parse_shared(&fx.db, a)));
+        base_db::sharing_parse(b, || {
+            let inner = base_db::parse_shared(&fx.db, b);
+            assert!(inner.syntax_node().text().to_string().contains("class B"));
+            assert!(same(&inner, &base_db::parse_uncached(&fx.db, b)));
+        });
+        assert!(same(&first, &base_db::parse_shared(&fx.db, a)));
+
+        replace(&mut fx.db, a, "class A", "class C");
+        let edited = base_db::parse_shared(&fx.db, a);
+        assert!(edited.syntax_node().text().to_string().contains("class C"));
+    });
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        base_db::sharing_parse(a, || {
+            base_db::parse_shared(&fx.db, a);
+            panic!("cancelled")
+        })
+    }));
+    assert!(unwound.is_err());
+    let first = base_db::parse_uncached(&fx.db, a);
+    assert!(!same(&first, &base_db::parse_uncached(&fx.db, a)));
+}
+
 /// 查成员绑定的配置键：结果和键的写法、依赖库里有没有同名配置项无关，也不去读依赖库和元数据文件里的配置项。
 #[test]
 fn config_keys_of_a_member_only_read_source_metadata() {
