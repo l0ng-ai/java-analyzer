@@ -47,7 +47,7 @@ class Annotated {
         unmodelledLombokMember();
         "abc"./*@annotated_string_missing*/noSuchMethod();
         /*@annotated_bad_args*/helper(1, 2);
-        setAge("not an int");
+        /*@setter_bad_args*/setAge("not an int");
         return a + hashCode() + toString().length() + (equals(this) ? 1 : 0);
     }
 }
@@ -65,4 +65,5 @@ class Extended {
 //? diag unresolved-method other_missing
 //? diag unresolved-method annotated_string_missing
 //? diag argument-mismatch annotated_bad_args
+//? diag argument-mismatch setter_bad_args
 //? diag exact

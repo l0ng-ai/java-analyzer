@@ -796,7 +796,7 @@ fn method_flags(cx: &InferCtx<'_>, method: MethodId) -> Modifiers {
     crate::lower::method_flags(cx.db, method).unwrap_or_default()
 }
 
-/// Lombok 按类里声明的字段生成的实例访问器（getter / setter / wither）：形参个数是确定的。
+/// Lombok 按类里声明的字段生成的实例访问器（getter / setter / wither）：形参是确定的。
 /// 它和字段指向同一个声明。构建器的设置方法对应的字段也是合成的，不算；`@Delegate` 转发的
 /// 方法不记可变参数，带这种字段的类里都不算。
 fn is_lombok_field_accessor(db: &dyn base_db::Db, method: MethodId) -> bool {
@@ -815,6 +815,22 @@ fn is_lombok_field_accessor(db: &dyn base_db::Db, method: MethodId) -> bool {
             .fields
             .iter()
             .any(|field| field.decl == data.decl && !field.flags.contains(Modifiers::SYNTHETIC))
+}
+
+/// Lombok 生成的方法，或者合成类里的方法。隐式的无参构造器也是 `SYNTHETIC`，但不算 Lombok 的。
+fn is_lombok_generated(db: &dyn base_db::Db, method: MethodId) -> bool {
+    crate::lower::method_flags(db, method).is_some_and(|flags| flags.contains(Modifiers::SYNTHETIC))
+        && class_may_have_lombok_members(db, method.class)
+}
+
+/// Lombok 没往类和它的祖先里加没合成出来的方法（方法上的 `@Delegate` 等）。
+fn lombok_methods_are_modeled(db: &dyn base_db::Db, class: ClassId) -> bool {
+    std::iter::once(class)
+        .chain(all_supers(db, class).iter().copied())
+        .all(|class| {
+            class_header(db, class)
+                .is_some_and(|data| !data.flags.contains(Modifiers::LOMBOK_UNMODELED_METHODS))
+        })
 }
 
 /// 没有一个候选能接受这么多实参。
@@ -2817,6 +2833,24 @@ impl InferCtx<'_> {
         self.unqualified_sources_are(ok, false)
     }
 
+    /// 同名的重载都在 `candidates` 里，形参类型也都确定：Lombok 生成的只有字段访问器（形参就是字段的
+    /// 类型），调用可能落到的类里也没有没合成出来的方法。接收者的类型不确定时实际的类可能重载更多，不算。
+    fn lombok_overloads_are_known(
+        &self,
+        candidates: &[MethodCandidate],
+        receiver: &super::CallReceiver,
+    ) -> bool {
+        let db = self.db;
+        let modeled = |class| lombok_methods_are_modeled(db, class);
+        candidates.iter().all(|candidate| {
+            !is_lombok_generated(db, candidate.id) || is_lombok_field_accessor(db, candidate.id)
+        }) && match receiver {
+            super::CallReceiver::Certain(Ty::Class(class, _)) => modeled(*class),
+            super::CallReceiver::Implicit => self.unqualified_sources_are(modeled, false),
+            _ => false,
+        }
+    }
+
     /// Missing unqualified methods in logging-only classes, and conventional
     /// accessor names that cannot be generated from any visible field, can be
     /// diagnosed when implicit receivers and static imports are complete.
@@ -3734,15 +3768,16 @@ impl InferCtx<'_> {
         if let Some(name) = report_argument_mismatch {
             if let Some(call) = &resolved {
                 // Lombok 生成的方法（以及合成类里的方法）签名可能不完整：选中的是它们时不报，
-                // 除非是字段访问器或者构造器确定的类的 `new`，并且参数个数怎么都对不上。
-                // 隐式的无参构造器也是 SYNTHETIC，但不算 Lombok 的。
-                let lombok_generated = method_flags(self, call.method)
-                    .contains(Modifiers::SYNTHETIC)
-                    && class_may_have_lombok_members(self.db, call.method.class);
+                // 除非是字段访问器，或者是构造器确定的类的 `new` 并且参数个数怎么都对不上。
+                let lombok_generated = is_lombok_generated(db, call.method);
                 let never_matches = lombok_generated
                     && !call.applicable
                     && arity_never_matches(db, &candidates, args.len());
-                let accessor = never_matches && is_lombok_field_accessor(db, call.method);
+                let accessor = lombok_generated
+                    && !call.applicable
+                    && is_lombok_field_accessor(db, call.method)
+                    && (never_matches
+                        || self.lombok_overloads_are_known(&candidates, &call_receiver));
                 let construction = never_matches
                     && !accessor
                     && self.is_known_lombok_construction(call.method, arg_list);

@@ -2020,7 +2020,10 @@ pub(crate) fn apply(
     let class_setter = annotated_level(&class_ann, "Setter").or(is_data.then_some(Level::Public));
     let class_with = annotated_level(&class_ann, "With");
     let fields: Vec<(usize, FieldData)> = data.fields.iter().cloned().enumerate().collect();
-    for (idx, field) in &fields {
+    // 两个字段的访问器可以同名（`boolean isOn` 和 `String on` 的 `setOn`），先生成的那个算数：
+    // Lombok 先处理类上的注解，再处理字段上的
+    let passes = [false, true].into_iter();
+    for (on_field, (idx, field)) in passes.flat_map(|pass| fields.iter().map(move |f| (pass, f))) {
         if field.is_enum_constant() {
             continue;
         }
@@ -2028,10 +2031,17 @@ pub(crate) fn apply(
         let is_static = field.flags.is_static();
         // 类级注解不作用于静态字段和 `$` 开头的字段；字段级注解可以
         let class_applies = !is_static && !field.name.starts_with('$');
-        let from_class = |level: Option<Level>| level.filter(|_| class_applies);
-        let getter = annotated_level(annotations, "Getter").or(from_class(class_getter));
-        let setter = annotated_level(annotations, "Setter").or(from_class(class_setter));
-        let wither = annotated_level(annotations, "With").or(from_class(class_with));
+        let level_for = |name: &str, class_level: Option<Level>| {
+            let own = annotated_level(annotations, name);
+            if on_field {
+                own
+            } else {
+                class_level.filter(|_| class_applies && own.is_none())
+            }
+        };
+        let getter = level_for("Getter", class_getter);
+        let setter = level_for("Setter", class_setter);
+        let wither = level_for("With", class_with);
         if getter.is_none() && setter.is_none() && wither.is_none() {
             continue;
         }
@@ -2063,6 +2073,26 @@ pub(crate) fn apply(
                 ));
             }
         }
+        // Lombok checks both setReady and setIsReady (withReady and withIsReady) before
+        // generating the default setter (wither) for boolean isReady, but only setIsReady
+        // (withIsReady) when noIsPrefix is set.
+        let is_name_declared = |data: &ClassData, name: fn(&FieldData, AccessorNaming) -> Name| {
+            !config.no_is_prefix
+                && is_boolean(&property.ty)
+                && boolean_property(&property.name).is_some()
+                && declared_accessor(
+                    data,
+                    &name(
+                        &property,
+                        AccessorNaming {
+                            no_is_prefix: true,
+                            capitalization: config.capitalization,
+                        },
+                    ),
+                    1,
+                    config.capitalization,
+                )
+        };
         let settable = !field.flags.is_final();
         if let Some(bits) = setter.and_then(Level::bits).filter(|_| settable) {
             let name = if style.fluent {
@@ -2070,7 +2100,8 @@ pub(crate) fn apply(
             } else {
                 setter_name(&property, config.accessor_naming())
             };
-            if !declared_accessor(data, &name, 1, config.capitalization) {
+            let alternate_exists = !style.fluent && is_name_declared(data, setter_name);
+            if !alternate_exists && !declared_accessor(data, &name, 1, config.capitalization) {
                 // 链式设置方法返回 `this`；静态字段的设置方法没有 `this` 可返回
                 let ret = if style.chain && !is_static {
                     self_ty.clone()
@@ -2090,24 +2121,7 @@ pub(crate) fn apply(
         let withable = !is_static && !(field.flags.is_final() && initialized(*idx));
         if let Some(bits) = wither.and_then(Level::bits).filter(|_| withable) {
             let name = with_name(&property, config.accessor_naming());
-            // Lombok checks both withReady and withIsReady before generating the
-            // default wither for boolean isReady, but only withIsReady when
-            // noIsPrefix is set.
-            let alternate_exists = !config.no_is_prefix
-                && is_boolean(&property.ty)
-                && boolean_property(&property.name).is_some()
-                && declared_accessor(
-                    data,
-                    &with_name(
-                        &property,
-                        AccessorNaming {
-                            no_is_prefix: true,
-                            capitalization: config.capitalization,
-                        },
-                    ),
-                    1,
-                    config.capitalization,
-                );
+            let alternate_exists = is_name_declared(data, with_name);
             if !alternate_exists && !declared_accessor(data, &name, 1, config.capitalization) {
                 data.methods.push(method(
                     name,

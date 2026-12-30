@@ -18346,15 +18346,15 @@ public interface Logger { void info(String message); }
             [
                 (DiagnosticCode::UnresolvedMethod, "noSuchMethod".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "helper".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "setAge".to_owned()),
             ],
             "{diags:?}"
         );
     }
 
-    /// 字段访问器的形参个数是确定的，个数不对要报；实参类型不对、构造器、构建器和带
-    /// `@Delegate` 的类仍然不报。
+    /// 字段访问器的形参是确定的，实参个数或类型不对要报；构建器和带 `@Delegate` 的类仍然不报。
     #[test]
-    fn lombok_accessor_with_wrong_argument_count() {
+    fn lombok_accessor_with_wrong_arguments() {
         let diags = check(
             r#"
 //- /app/Main.java
@@ -18418,7 +18418,7 @@ public @interface Delegate {}
         );
         assert_eq!(
             diags,
-            ["setId", "getId", "withId", "User"]
+            ["setId", "getId", "withId", "setId", "User"]
                 .map(|name| (DiagnosticCode::ArgumentMismatch, name.to_owned())),
             "{diags:?}"
         );
