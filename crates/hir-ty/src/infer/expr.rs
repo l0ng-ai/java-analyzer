@@ -798,7 +798,7 @@ fn method_flags(cx: &InferCtx<'_>, method: MethodId) -> Modifiers {
 
 /// Lombok 按类里声明的字段生成的实例访问器（getter / setter / wither）：形参是确定的。
 /// 它和字段指向同一个声明。构建器的设置方法对应的字段也是合成的，不算；`@Delegate` 转发的
-/// 方法不记可变参数，带这种字段的类里都不算。
+/// 方法不一定全（字段类型可能解析不出来），带这种字段的类里都不算。
 fn is_lombok_field_accessor(db: &dyn base_db::Db, method: MethodId) -> bool {
     let Some((data, class)) =
         crate::lower::method_data(db, method).zip(class_data(db, method.class))
