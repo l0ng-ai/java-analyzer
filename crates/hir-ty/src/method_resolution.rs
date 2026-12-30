@@ -901,13 +901,7 @@ pub fn explicit_type_args_within_bounds(
 
 /// 函数式接口类型的函数类型 `(形参类型, 返回类型)`，通配符取它的界。
 fn functional_sig(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Option<(Vec<Ty>, Ty)> {
-    let method = functional_method(db, platform, ty)?;
-    let subst = method.subst.map_types(|ty| ty.wildcard_bound(db, platform));
-    let sig = method_sig(db, method.id);
-    Some((
-        sig.params.iter().map(|p| p.subst(&subst)).collect(),
-        sig.ret.subst(&subst),
-    ))
+    Some(functional_method(db, platform, ty)?.function_type(db, platform))
 }
 
 /// 未代换的形参类型（考虑可变参数展开）。
@@ -984,7 +978,7 @@ fn args_applicable(
                             *void_compatible
                         } else {
                             *value_compatible
-                                && (lambda_return_fits(db, platform, &method, &sig, ret.as_ref())
+                                && (lambda_return_fits(db, platform, &method, ret.as_ref())
                                     || lower_bounded(idx))
                         }
                 }),
@@ -1031,7 +1025,7 @@ fn functional_args_fit(
             Arg::Lambda { params, .. } => lambda_params_fit(db, platform, params, &method),
             Arg::MethodRef {
                 candidates: Some(candidates),
-            } if sig.n_type_params != 0 => {
+            } if method.has_generic_function_type(db) => {
                 let owner = GenericOwner::Method(method.id);
                 let unclear = |ty: &Ty| ty.contains_unknown() || mentions_type_param(ty);
                 let accepts = |(formal, given): (&Ty, &Ty)| match given {
@@ -1091,16 +1085,12 @@ fn method_ref_applicable(
             n == params_len
         }
     };
-    if func_sig.n_type_params != 0 {
+    if func_method.has_generic_function_type(db) {
         return candidates
             .iter()
             .any(|(params, _, varargs, ..)| arity_fits(params.len(), *varargs));
     }
-    let subst = func_method
-        .subst
-        .map_types(|ty| ty.wildcard_bound(db, platform));
-    let fn_params: Vec<Ty> = func_sig.params.iter().map(|p| p.subst(&subst)).collect();
-    let fn_ret = func_sig.ret.subst(&subst);
+    let (fn_params, fn_ret) = func_method.function_type(db, platform);
     let fits = |actual: &Ty, formal: &Ty, boxing: bool| {
         actual.contains_unknown()
             || mentions_type_param(actual)
@@ -1152,15 +1142,13 @@ fn lambda_return_fits(
     db: &dyn Db,
     platform: hir_def::Platform,
     method: &MethodCandidate,
-    sig: &MethodSig,
     ret: Option<&Ty>,
 ) -> bool {
     let Some(ret) = ret else { return true };
-    if sig.n_type_params != 0 {
+    if method.has_generic_function_type(db) {
         return true;
     }
-    let subst = method.subst.map_types(|ty| ty.wildcard_bound(db, platform));
-    let expected = sig.ret.subst(&subst);
+    let (_, expected) = method.function_type(db, platform);
     if expected == Ty::Void || expected.contains_unknown() || mentions_type_param(&expected) {
         return true;
     }
@@ -1175,7 +1163,7 @@ pub(crate) fn lambda_params_fit(
     method: &MethodCandidate,
 ) -> bool {
     let formals = method.param_tys(db, platform);
-    method_sig(db, method.id).n_type_params == 0
+    !method.has_generic_function_type(db)
         && params.len() == formals.len()
         && (params.iter().zip(&formals)).all(|(declared, formal)| {
             lambda_param_fits(db, platform, declared, formal) != Some(false)
@@ -1407,7 +1395,28 @@ fn functional_more_specific(
     match (a_ret.is_primitive(), b_ret.is_primitive()) {
         (true, false) => result.is_primitive(),
         (false, true) => !result.is_primitive() && !unclear(result),
-        _ => is_subtype(db, platform, &a_ret, &b_ret),
+        _ => {
+            is_subtype(db, platform, &a_ret, &b_ret)
+                && !needs_unchecked_conversion(db, platform, &a_ret, &b_ret)
+        }
+    }
+}
+
+/// `sub` is only a subtype of the parameterized `sup` by unchecked conversion (JLS §5.1.9), as
+/// `List` is of `List<String>`; [`is_subtype`] allows that.
+fn needs_unchecked_conversion(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    sub: &Ty,
+    sup: &Ty,
+) -> bool {
+    match (sub, sup) {
+        (Ty::Array(sub), Ty::Array(sup)) => needs_unchecked_conversion(db, platform, sub, sup),
+        (_, Ty::Class(class, args)) if !args.is_empty() => {
+            crate::subtype::find_super_keeping_raw(db, platform, sub, *class)
+                .is_some_and(|found| found.type_args().is_empty())
+        }
+        _ => false,
     }
 }
 

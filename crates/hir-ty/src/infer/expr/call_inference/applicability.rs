@@ -107,7 +107,7 @@ impl InferCtx<'_> {
             // a lambda with written parameter types cannot implement a generic method (JLS 15.27.3)
             let generic = |idx| {
                 functional_method(self.db, self.platform, &call.param_ty(idx))
-                    .is_some_and(|m| method_sig(self.db, m.id).n_type_params != 0)
+                    .is_some_and(|m| m.has_generic_function_type(self.db))
             };
             if candidates.len() > 1
                 && args.iter().enumerate().any(|(idx, arg)| {

@@ -653,7 +653,7 @@ impl InferCtx<'_> {
         self.unseen_in_function_type(s, &target);
         // nor can a lambda implement a generic method (JLS 15.27.3)
         let generic = functional_method(self.db, self.platform, &target)
-            .is_some_and(|m| method_sig(self.db, m.id).n_type_params != 0);
+            .is_some_and(|m| m.has_generic_function_type(self.db));
         let sig = || self.functional_sig(&target).filter(|_| !generic);
         let Some((params, ret)) = unknown.or_else(sig) else {
             s.misfit

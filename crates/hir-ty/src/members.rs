@@ -60,8 +60,28 @@ impl MethodCandidate {
         }
     }
 
+    /// The function type `(parameter types, return type)` when this is the method of a functional
+    /// interface: wildcards stand for their bounds, and that of a raw type is erased (JLS §9.9).
+    pub(crate) fn function_type(&self, db: &dyn Db, platform: hir_def::Platform) -> (Vec<Ty>, Ty) {
+        if self.raw {
+            return (self.param_tys(db, platform), self.ret_ty(db, platform));
+        }
+        let subst = self.subst.map_types(|ty| ty.wildcard_bound(db, platform));
+        let sig = method_sig(db, self.id);
+        (
+            sig.params.iter().map(|p| p.subst(&subst)).collect(),
+            sig.ret.subst(&subst),
+        )
+    }
+
+    /// The function type is generic, so a lambda cannot implement it (JLS §15.27.3). The erased
+    /// function type of a raw type never is.
+    pub(crate) fn has_generic_function_type(&self, db: &dyn Db) -> bool {
+        !self.raw && method_sig(db, self.id).n_type_params != 0
+    }
+
     /// The exceptions a call can throw, as seen from the receiver.
-    fn throws_tys(&self, db: &dyn Db, platform: hir_def::Platform) -> Vec<Ty> {
+    pub fn throws_tys(&self, db: &dyn Db, platform: hir_def::Platform) -> Vec<Ty> {
         if let Some(throws) = &self.throws {
             return throws.to_vec();
         }

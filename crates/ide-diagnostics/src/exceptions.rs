@@ -594,9 +594,13 @@ impl Checker<'_> {
             return None;
         }
         let method = hir::functional_method(self.db, self.view.platform, target)?;
-        let throws = match &method.throws {
-            Some(throws) => throws.to_vec(),
-            None => method_sig(self.db, method.id).throws.clone(),
+        // the function type of a raw type is erased, and so is its `throws` (JLS 9.9). An
+        // interface that inherits the method may have other declarations that allow less.
+        let erased = method.raw && target.as_class() == Some(method.id.class);
+        let throws = if erased || method.throws.is_some() {
+            method.throws_tys(self.db, self.view.platform)
+        } else {
+            method_sig(self.db, method.id).throws.clone()
         };
         if throws
             .iter()

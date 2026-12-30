@@ -4284,18 +4284,14 @@ impl InferCtx<'_> {
             // 不是函数式接口：lambda 不能转换给它
             return true;
         };
-        let sig = method_sig(db, method.id);
         // 没写形参类型的 lambda 对泛型的函数式方法仍然算适用，选中之后才报错
-        if implicit && sig.n_type_params != 0 {
+        if implicit && method.has_generic_function_type(db) {
             return false;
         }
         if !lambda_params_fit(db, self.platform, params, &method) {
             return true;
         }
-        let subst = method
-            .subst
-            .map_types(|ty| ty.wildcard_bound(db, self.platform));
-        let expected = sig.ret.subst(&subst);
+        let (_, expected) = method.function_type(db, self.platform);
         if expected == Ty::Void {
             return !void_compatible;
         }
@@ -5909,7 +5905,7 @@ impl InferCtx<'_> {
         };
         let sig = method_sig(db, method.id);
         // 抽象方法自己是泛型方法：不是合法的函数式接口描述符（JLS §15.27.3）
-        if sig.n_type_params != 0 {
+        if method.has_generic_function_type(db) {
             let name = crate::lower::method_data(db, method.id)
                 .map(|m| m.name.to_string())
                 .unwrap_or_default();
