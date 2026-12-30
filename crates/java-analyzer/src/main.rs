@@ -122,6 +122,22 @@ fn usage() -> std::borrow::Cow<'static, str> {
     }
 }
 
+/// 总说明里 `command` 这个子命令的一段；没有这个子命令时为 `None`。
+fn usage_of(command: &str) -> Option<String> {
+    let usage = usage();
+    let is_entry = |line: &str| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("java-analyzer")
+            && words.next().map(|name| name.trim_matches(['[', ']'])) == Some(command)
+    };
+    let mut lines = usage.lines().skip_while(|line| !is_entry(line));
+    let entry = lines.next()?;
+    let rest = lines.take_while(|line| line.starts_with("   "));
+    let heading = base_db::trs!("用法:", "Usage:");
+    let lines = [heading, entry].into_iter().chain(rest);
+    Some(lines.map(|line| format!("{line}\n")).collect())
+}
+
 /// 命令行输出的语言，按 POSIX 的优先级取 `LC_ALL`、`LC_MESSAGES`、`LANG` 里第一个非空的；
 /// 都没有设置时用 `fallback`。语言服务器和调试适配器在 `initialize` 时还会按客户端的 `locale`
 /// 再定一次。
@@ -219,6 +235,15 @@ fn main() {
         _ => base_db::Lang::Zh,
     };
     base_db::set_default_lang(lang_from_env(fallback));
+    if let [command, rest @ ..] = &args[..] {
+        let wants_help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
+        if wants_help && !command.starts_with('-') {
+            if let Some(help) = usage_of(command) {
+                print!("{help}");
+                return;
+            }
+        }
+    }
     let result = match args.first().map(String::as_str) {
         None | Some("lsp") => run_server(),
         Some("--shared") => run_shared(),
@@ -267,11 +292,16 @@ fn main() {
                 "decompile needs a jar path argument"
             ))),
         },
-        Some(other) => Err(anyhow::anyhow!(base_db::tr!(
-            "未知的子命令 `{other}`\n\n{}",
-            "Unknown subcommand `{other}`\n\n{}",
-            usage()
-        ))),
+        Some(other) => {
+            let error = base_db::tr!(
+                "错误: 未知的子命令 `{other}`\n\n{}",
+                "error: Unknown subcommand `{other}`\n\n{}",
+                usage()
+            );
+            eprintln!("{error}");
+            // `check` 和 `format --check` 的 1 表示代码有问题
+            std::process::exit(2)
+        }
     };
     if let Err(err) = result {
         eprintln!("{}{err:#}", base_db::trs!("错误: ", "error: "));
