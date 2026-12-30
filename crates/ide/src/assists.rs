@@ -1165,7 +1165,9 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     // 声明里写的类型按简单名写出：需要时补上 import，简单名被占用时不提供
     let (ty_text, imports, filled) = match &ty {
         Some(Ty::Void) => return,
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
+        Some(ty)
+            if !ty.contains_unknown() && !ty.contains_intersection() && !matches!(ty, Ty::Null) =>
+        {
             let scope = enclosing_classes(ctx, expr.syntax());
             let filled = fill_unbound_class_params(ctx.db, ctx.platform(), ty, &scope);
             let Some(imports) = fixes::imports_for_types(ctx, &[&filled], &stmt) else {
@@ -1589,7 +1591,7 @@ fn replace_var_with_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     let ty = hir::infer(ctx.db, local.body).local(local.id).ty.clone();
-    if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Void | Ty::Intersection(_)) {
+    if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Void) || ty.contains_intersection() {
         return;
     }
     let edit = TextEdit::replace(class_ty.syntax().text_range(), ty.display(ctx.db));

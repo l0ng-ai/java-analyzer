@@ -91,6 +91,20 @@ impl Ty {
         }
     }
 
+    /// An intersection can't be written as the type of a declaration, also not as an array element
+    /// or a type argument.
+    pub fn contains_intersection(&self) -> bool {
+        match self {
+            Ty::Intersection(_) => true,
+            Ty::Class(_, args) => args.iter().any(Ty::contains_intersection),
+            Ty::Array(element) => element.contains_intersection(),
+            Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+                bound.contains_intersection()
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_primitive(&self) -> bool {
         matches!(self, Ty::Primitive(_))
     }

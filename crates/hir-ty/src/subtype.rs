@@ -3,11 +3,11 @@
 //! 这里的判断在遇到 `Unknown` 或尚未推断出的类型参数时一律从宽：
 //! 宁可漏报，不可误报。
 
-use std::collections::VecDeque;
+use std::{cmp::Reverse, collections::VecDeque};
 
 use base_db::Db;
 use hir_def::{ClassId, ClassKey, PrimitiveType};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     lower::{class_supertypes, class_supertypes_tracked, type_param_bounds},
@@ -803,7 +803,13 @@ pub fn lub(db: &dyn Db, platform: hir_def::Platform, tys: &[Ty]) -> Ty {
     {
         return top.clone();
     }
-    let Some(minimal) = minimal_common_supertypes(db, tys) else {
+    if let Some(elements) = reference_elements(tys) {
+        return match lub(db, platform, &elements) {
+            Ty::Unknown => Ty::Unknown,
+            element => Ty::array(element),
+        };
+    }
+    let Some(minimal) = minimal_common_supertypes(db, platform, tys) else {
         return Ty::Unknown;
     };
     match minimal.as_slice() {
@@ -818,11 +824,17 @@ pub fn lub(db: &dyn Db, platform: hir_def::Platform, tys: &[Ty]) -> Ty {
 
 /// 最小上界是交集类型（擦除后）时，用它作为近似的推断结果：每个类型实参都是交集里每个
 /// 成员的子类型，适合继续做目标类型检查（`<T> T first(T a, T b)` 收 `String` 和 `Integer`）。
-pub fn lub_intersection(db: &dyn Db, tys: &[Ty]) -> Ty {
+pub fn lub_intersection(db: &dyn Db, platform: hir_def::Platform, tys: &[Ty]) -> Ty {
     if tys.is_empty() || tys.iter().any(Ty::contains_unknown) {
         return Ty::Unknown;
     }
-    match minimal_common_supertypes(db, tys) {
+    if let Some(elements) = reference_elements(tys) {
+        return match lub_intersection(db, platform, &elements) {
+            Ty::Unknown => Ty::Unknown,
+            element => Ty::array(element),
+        };
+    }
+    match minimal_common_supertypes(db, platform, tys) {
         Some(minimal) if !minimal.is_empty() => {
             Ty::Intersection(minimal.into_iter().map(Ty::class).collect())
         }
@@ -830,21 +842,25 @@ pub fn lub_intersection(db: &dyn Db, tys: &[Ty]) -> Ty {
     }
 }
 
+/// The element types when all of `tys` are arrays of references: the upper bound of such arrays is
+/// the array of the upper bound of their elements (JLS 4.10.4).
+pub(crate) fn reference_elements(tys: &[Ty]) -> Option<Vec<Ty>> {
+    tys.iter()
+        .map(|ty| match ty {
+            Ty::Array(element) if !element.is_primitive() => Some((**element).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// 擦除后几个类的公共父类型里最具体的那些（可能不止一个：`String` 和 `Integer` 的
-/// `Serializable`、`Comparable` 等）。继承链解析不全时返回 `None`。
-pub(crate) fn minimal_common_supertypes(db: &dyn Db, tys: &[Ty]) -> Option<Vec<ClassId>> {
-    let mut classes = Vec::with_capacity(tys.len());
-    for ty in tys {
-        let Ty::Class(class, _) = ty else {
-            return None;
-        };
-        classes.push(*class);
-    }
-    let with_supers = |class: ClassId| {
-        let mut res = hir_def::all_supers(db, class).to_vec();
-        res.push(class);
-        res
-    };
+/// `Serializable`、`Comparable` 等）。数组的父类型是 `Object`、`Serializable` 和 `Cloneable`。
+/// 继承链解析不全时返回 `None`。
+pub(crate) fn minimal_common_supertypes(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    tys: &[Ty],
+) -> Option<Vec<ClassId>> {
     // 继承链上有解析不了的父类型时，公共父类型可能少算
     let resolved = |class: ClassId| {
         hir_def::class_header(db, class).is_some_and(|data| {
@@ -852,29 +868,90 @@ pub(crate) fn minimal_common_supertypes(db: &dyn Db, tys: &[Ty]) -> Option<Vec<C
                 == class_supertypes(db, class).len()
         })
     };
-    if !classes
-        .iter()
-        .all(|&class| with_supers(class).into_iter().all(resolved))
-    {
-        return None;
+    let mut supers = Vec::with_capacity(tys.len());
+    for ty in tys {
+        let parts = match ty {
+            Ty::Intersection(parts) => &**parts,
+            ty => std::slice::from_ref(ty),
+        };
+        let mut with_supers: Vec<ClassId> = Vec::new();
+        for part in parts {
+            match part {
+                Ty::Class(class, _) => {
+                    with_supers.extend(hir_def::all_supers(db, *class).iter());
+                    with_supers.push(*class);
+                }
+                Ty::Array(_) => {
+                    for name in [
+                        "java/lang/Object",
+                        "java/io/Serializable",
+                        "java/lang/Cloneable",
+                    ] {
+                        with_supers.push(Ty::well_known(db, platform, name).as_class()?);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if !with_supers.iter().copied().all(resolved) {
+            return None;
+        }
+        let mut seen = FxHashSet::default();
+        with_supers.retain(|&class| seen.insert(class));
+        supers.push(with_supers);
     }
-    let common: Vec<ClassId> = with_supers(classes[0])
-        .into_iter()
+    let (first, rest) = supers.split_first()?;
+    let common: Vec<ClassId> = first
+        .iter()
+        .copied()
+        .filter(|sup| rest.iter().all(|supers| supers.contains(sup)))
+        .collect();
+    let mut minimal: Vec<ClassId> = common
+        .iter()
+        .copied()
         .filter(|&sup| {
-            classes
+            !common
                 .iter()
-                .all(|&class| hir_def::is_subclass_of(db, class, sup))
+                .any(|&other| other != sup && hir_def::is_subclass_of(db, other, sup))
         })
         .collect();
-    Some(
-        common
-            .iter()
-            .copied()
-            .filter(|&sup| {
-                !common
-                    .iter()
-                    .any(|&other| other != sup && hir_def::is_subclass_of(db, other, sup))
-            })
-            .collect(),
-    )
+    // The erasure of an intersection is its first type (`getClass()`), so the order is that of
+    // javac: the class, then the interfaces with the longest chain of supertypes, then by name
+    if minimal.len() > 1 {
+        let mut ranks = FxHashMap::default();
+        minimal.sort_by_cached_key(|&class| {
+            let interface = hir_def::class_header(db, class).is_some_and(|d| d.is_interface());
+            let rank = rank(db, class, &mut ranks);
+            (interface, Reverse(rank), javac_name(db, class))
+        });
+    }
+    Some(minimal)
+}
+
+/// The qualified name that javac orders types by: that of a local class starts with its simple name.
+fn javac_name(db: &dyn Db, class: ClassId) -> String {
+    let binary = class.binary_name(db);
+    let segments: Vec<&str> = binary.split('$').collect();
+    let digit = |c: char| c.is_ascii_digit();
+    match segments.iter().skip(1).rposition(|s| s.starts_with(digit)) {
+        Some(local) => segments[local + 1..]
+            .join(".")
+            .trim_start_matches(digit)
+            .to_owned(),
+        None => class.qualified_name(db),
+    }
+}
+
+/// The length of the longest chain of supertypes.
+fn rank(db: &dyn Db, class: ClassId, ranks: &mut FxHashMap<ClassId, u32>) -> u32 {
+    if let Some(&rank) = ranks.get(&class) {
+        return rank;
+    }
+    // ends a cyclic hierarchy
+    ranks.insert(class, 0);
+    let supers = hir_def::direct_supers(db, class);
+    let longest = supers.iter().map(|&sup| rank(db, sup, ranks)).max();
+    let res = longest.map_or(0, |longest| longest + 1);
+    ranks.insert(class, res);
+    res
 }

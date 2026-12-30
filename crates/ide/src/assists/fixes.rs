@@ -9,10 +9,14 @@ use syntax::{
 
 use super::{Assist, AssistCtx, AssistKind};
 
-/// 类型的源码写法；未知类型和 `null` 写成 `Object`。
+/// 类型的源码写法；未知类型、`null` 和写不出来的交集写成 `Object`。
 pub(super) fn ty_text(ctx: &AssistCtx<'_>, ty: Option<&Ty>) -> String {
     match ty {
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null | Ty::Void) => {
+        Some(ty)
+            if !ty.contains_unknown()
+                && !ty.contains_intersection()
+                && !matches!(ty, Ty::Null | Ty::Void) =>
+        {
             ty.display(ctx.db)
         }
         _ => "Object".to_owned(),
@@ -125,7 +129,8 @@ pub(super) fn expected_type_text(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Opti
                 .flatten()
                 .find(|operand| operand.syntax() != expr)?;
             let ty = ctx.sema.type_of_expr(ctx.file, &other)?;
-            (!ty.contains_unknown() && !matches!(ty, Ty::Null)).then(|| ty.display(ctx.db))
+            (!ty.contains_unknown() && !ty.contains_intersection() && !matches!(ty, Ty::Null))
+                .then(|| ty.display(ctx.db))
         }
         SyntaxKind::ASSIGN_EXPR => {
             let assign = ast::AssignExpr::cast(parent)?;
