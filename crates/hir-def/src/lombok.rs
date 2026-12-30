@@ -887,10 +887,15 @@ impl LombokInput {
     }
 }
 
-fn declared(data: &ClassData, name: &str, arity: usize) -> bool {
+/// 会让 Lombok 不再生成同名方法的方法：带 `@Tolerate` 的不算。
+fn blocking_methods(data: &ClassData) -> impl Iterator<Item = &MethodData> {
     data.methods
         .iter()
-        .any(|m| !m.is_constructor && m.name == name && m.params.len() == arity)
+        .filter(|m| !m.is_constructor && !m.flags.contains(Modifiers::LOMBOK_TOLERATED))
+}
+
+fn declared(data: &ClassData, name: &str, arity: usize) -> bool {
+    blocking_methods(data).any(|m| m.name == name && m.params.len() == arity)
 }
 
 // Lombok checks for existing methods without regard to case for ordinary
@@ -932,9 +937,7 @@ fn declared_accessor(
             }
         }
     };
-    data.methods
-        .iter()
-        .any(|m| !m.is_constructor && m.params.len() == arity && same_name(&m.name))
+    blocking_methods(data).any(|m| m.params.len() == arity && same_name(&m.name))
 }
 
 fn method(
@@ -1029,17 +1032,16 @@ fn add_constructor(
         data.methods.push(ctor);
     }
     if let Some(name) = static_name.filter(|_| data.kind != ClassKind::Enum) {
-        if !declared(data, name, params.len()) {
-            let mut factory = method(
-                Name::new(name),
-                params,
-                generic_self(data),
-                Modifiers(bits | Modifiers::STATIC | Modifiers::SYNTHETIC),
-                data.decl,
-            );
-            factory.type_params = data.type_params.clone();
-            data.methods.push(factory);
-        }
+        // Lombok 不看有没有同名的方法，总是生成
+        let mut factory = method(
+            Name::new(name),
+            params,
+            generic_self(data),
+            Modifiers(bits | Modifiers::STATIC | Modifiers::SYNTHETIC),
+            data.decl,
+        );
+        factory.type_params = data.type_params.clone();
+        data.methods.push(factory);
     }
 }
 
@@ -1663,8 +1665,8 @@ fn add_super_builder(
 }
 
 /// 用户自己写了 `@SuperBuilder` 的 `FooBuilderImpl`：Lombok 总是生成 `self()`，没有叫 `build` 的方法
-/// （不看形参）时生成 `build()`。不是静态的、抽象的 `FooBuilderImpl` Lombok 报错，不补。生成的
-/// 返回类型用外层泛型类的类型参数名，`FooBuilderImpl` 的类型参数不同名时编译不过，也不补。
+/// （不看形参，带 `@Tolerate` 的除外）时生成 `build()`。不是静态的、抽象的 `FooBuilderImpl` Lombok 报错，
+/// 不补。生成的返回类型用外层泛型类的类型参数名，`FooBuilderImpl` 的类型参数不同名时编译不过，也不补。
 fn complete_builder_impl(
     data: &ClassData,
     builder_name: &str,
@@ -1707,7 +1709,7 @@ fn complete_builder_impl(
                             .is_some_and(|(name, args)| name == own.as_str() && args.is_empty())
                     })
             });
-    if returns_own && !builder_impl.methods.iter().any(|m| m.name == build_name) {
+    if returns_own && !blocking_methods(builder_impl).any(|m| m.name == build_name) {
         builder_impl.methods.push(method(
             Name::new(build_name),
             Vec::new(),
@@ -2993,10 +2995,15 @@ mod tests {
             methods("class", "", "public P build() { return null; }"),
             ["<init>/0", "build/0", "self/0"]
         );
-        // 叫 `build` 的方法（`@Tolerate` 的除外，这里不区分）让 Lombok 不再生成 `build()`
+        // 叫 `build` 的方法让 Lombok 不再生成 `build()`，带 `@Tolerate` 的除外
         assert_eq!(
             methods("class", "", "public P build(int x) { return null; }"),
             ["<init>/0", "build/1", "self/0"]
+        );
+        let tolerated = "@lombok.experimental.Tolerate public P build(int x) { return null; }";
+        assert_eq!(
+            methods("class", "", tolerated),
+            ["<init>/0", "build/0", "build/1", "self/0"]
         );
         assert_eq!(
             methods("class", "(buildMethodName = \"make\")", ""),

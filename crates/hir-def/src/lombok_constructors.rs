@@ -836,6 +836,20 @@ pub(crate) fn only_tolerated_constructors(class: &ast::TypeDecl) -> bool {
         && in_plain_file(class, Known::Constructors)
 }
 
+/// `method` 上写成 `annotation` 的注解是不是 Lombok 的 `@Tolerate`。
+pub(crate) fn is_tolerate(
+    annotation: &str,
+    method: &ast::MethodDecl,
+    imports: &Imports<'_>,
+) -> bool {
+    annotation.rsplit('.').next() == Some("Tolerate")
+        && method
+            .syntax()
+            .ancestors()
+            .find_map(ast::TypeDecl::cast)
+            .is_some_and(|class| may_be_lombok(annotation, &class, imports))
+}
+
 /// `class` 所在的文件符合 [`file_is_plain`]。
 fn in_plain_file(class: &ast::TypeDecl, what: Known) -> bool {
     class
