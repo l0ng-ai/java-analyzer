@@ -18180,12 +18180,11 @@ public class SubImportingLombok extends BaseAnnotated {
             ],
             "{errors:?}"
         );
-        assert!(
-            !errors
-                .iter()
-                .any(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod),
-            "unqualified method calls on a Lombok superclass should stay suppressed: {errors:?}"
-        );
+        assert!(errors.contains(&(
+            "/app/SubOfAnnotated.java".to_owned(),
+            DiagnosticCode::UnresolvedMethod,
+            "missingLombokMethod".to_owned()
+        )));
     }
 
     #[test]
@@ -18243,7 +18242,7 @@ public class Custom {
     }
 
     #[test]
-    fn logging_only_lombok_reports_missing_unqualified_methods() {
+    fn lombok_class_reports_missing_unqualified_methods() {
         let errors = errors_in_all_files(
             r#"
 //- /lombok/extern/slf4j/Slf4j.java
@@ -18318,7 +18317,8 @@ class Uncertain {
                 "missingImplicit",
                 "missingExplicit",
                 "missingOuter",
-                "missingInherited"
+                "missingInherited",
+                "unmodelledLombokMember"
             ],
             "{errors:?}"
         );
@@ -18375,7 +18375,14 @@ import static missing.Utilities.*;
         names.sort_unstable();
         assert_eq!(
             names,
-            ["getAbsent", "getGone", "getMissing", "getRemoved"],
+            [
+                "getAbsent",
+                "getGone",
+                "getMissing",
+                "getPresent",
+                "getRemoved",
+                "missingOrdinary"
+            ],
             "{errors:?}"
         );
     }
@@ -18417,10 +18424,9 @@ public @interface Getter {}
         );
     }
 
-    /// Lombok 注解的类（简单名通过 import 解析）里，生成成员的查找仍然保持安静；
-    /// 但成员访问的接收者是别的类时照常检查。
+    /// Lombok 注解的类（简单名通过 import 解析）里，生成的成员不报；Lombok 不会生成的照常检查。
     #[test]
-    fn lombok_annotated_class_keeps_member_suppression() {
+    fn lombok_annotated_class_reports_only_what_lombok_does_not_add() {
         let diags = check(
             r#"
 //- /app/User.java
@@ -18457,6 +18463,10 @@ public interface Logger { void info(String message); }
         assert_eq!(
             diags,
             [
+                (
+                    DiagnosticCode::UnresolvedMethod,
+                    "unmodelledLombokMember".to_owned()
+                ),
                 (DiagnosticCode::UnresolvedMethod, "noSuchMethod".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "helper".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "setAge".to_owned()),
