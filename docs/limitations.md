@@ -73,7 +73,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   complex nested/static class contexts remain unchecked, as do nested-body creations in
   pre-invocation statements.
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
-  fields and `@Nullable` calls use a heuristic. Source non-array reference fields with resolved
+  fields and `@Nullable` calls use a heuristic. A check made by a method with a `@Contract` counts
+  when the contract names that one argument (`null, _ -> fail`, `null -> false`, `false -> fail`);
+  other contracts are ignored. Source non-array reference fields with resolved
   JSpecify `@NonNull` or JetBrains `@NotNull` are checked on initialization and simple assignment
   of definite null values or directly annotated nullable source parameters/method results.
   Binary reference fields with the same exact root/declaration annotation identities are checked

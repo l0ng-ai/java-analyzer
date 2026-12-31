@@ -17,7 +17,10 @@
 //! 循环、`try`、`switch`、带标签的语句在入口处丢掉内部赋值过的变量的信息，
 //! 出口处只保留入口时就成立的事实。
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{OnceCell, RefCell},
+    sync::Arc,
+};
 
 use base_db::{Db, FileId, FileKind, ModuleId, Place, SourceFile, SourceRootKind, WindowGroup};
 use hir::{
@@ -734,6 +737,36 @@ impl<'a> Ctx<'a> {
         Some(res)
     }
 
+    /// 方法声明上的 `@Contract`（JetBrains、Spring 等各家的写法相同，只看简单名）。
+    fn contract(&self, method: MethodId) -> Option<Vec<Option<ContractCheck>>> {
+        let decl = hir::method_data(self.db, method)?;
+        let value = if hir::class_header(self.db, method.class)?.is_source {
+            self.decl_node(method.class, decl.decl)?
+                .children()
+                .find_map(ast::ModifierList::cast)?
+                .annotations()
+                .find(|a| {
+                    a.name()
+                        .and_then(|n| n.name_ref())
+                        .is_some_and(|n| n.text() == "Contract")
+                })
+                .and_then(|a| contract_value(&a))?
+        } else {
+            let info = hir::binary_null_annotations(self.db, method.class)?;
+            let binary = info.methods.get(method.idx as usize)?;
+            if binary.name != decl.name || binary.params.len() != decl.params.len() {
+                return None;
+            }
+            let contract = binary
+                .annotations
+                .iter()
+                .find(|a| simple_annotation_name(&a.name) == "Contract")?;
+            let (_, value) = contract.elements.iter().find(|(name, _)| name == "value")?;
+            value.first()?.to_string()
+        };
+        contract_checks(&value, decl.params.len())
+    }
+
     fn compute_method(&self, method: MethodId) -> Option<MethodNullness> {
         // 只读这个方法自己的签名：类里别的成员变化时，调用它的体不必重新检查
         let decl = hir::method_data(self.db, method)?;
@@ -1302,6 +1335,8 @@ struct Analysis<'a> {
     body: &'a SyntaxNode,
     /// 体里所有对被跟踪变量的赋值（表达式的范围，按起点排序），用到时才收集
     assignments: Option<Vec<(TextRange, Var)>>,
+    /// 体里被 `@Contract` 方法检查过是不是 null 的实参的文本，用到时才收集
+    contract_checked: OnceCell<FxHashSet<&'a str>>,
     /// 所在方法的返回值最终采用的空值注解，用到时才计算
     returns: Option<Effective>,
     /// 当前在几层 lambda 里面（lambda 里的 `return` 不是方法的返回）
@@ -1342,6 +1377,90 @@ fn exprs(node: &SyntaxNode) -> Vec<SyntaxNode> {
         .collect()
 }
 
+/// `@Contract` 说明一次调用检查了某个实参的什么。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ContractCheck {
+    /// 实参是 null 时抛异常
+    NonNull,
+    /// 实参是 null 时返回这个值
+    NullReturns(bool),
+    /// 实参（一个条件）不是这个值时抛异常
+    Requires(bool),
+}
+
+/// `@Contract` 的内容（`"null, _ -> fail"`）说明各实参受到的检查。语法不认识，或者条件个数和
+/// 形参对不上时整个不采用。
+fn contract_checks(contract: &str, params: usize) -> Option<Vec<Option<ContractCheck>>> {
+    let mut clauses = Vec::new();
+    for clause in contract.split(';') {
+        let (conditions, effect) = clause.split_once("->")?;
+        let conditions: Vec<&str> = conditions.split(',').map(str::trim).collect();
+        let effect = effect.trim();
+        let known_effect = matches!(
+            effect,
+            "fail" | "true" | "false" | "null" | "!null" | "this" | "new" | "_"
+        ) || effect
+            .strip_prefix("param")
+            .is_some_and(|n| n.parse::<usize>().is_ok());
+        if conditions.len() != params
+            || !known_effect
+            || !conditions
+                .iter()
+                .all(|c| matches!(*c, "_" | "null" | "!null" | "true" | "false"))
+        {
+            return None;
+        }
+        clauses.push((conditions, effect));
+    }
+    let check = |i: usize| {
+        // 子句按顺序匹配：前面还有结果不同的子句可能适用时，说不准是哪个结果
+        let sole = |value: &str| {
+            let mut result = None;
+            for (conditions, effect) in &clauses {
+                if conditions[i] != value && conditions[i] != "_" {
+                    continue;
+                }
+                if *result.get_or_insert(*effect) != *effect {
+                    return None;
+                }
+                let alone = conditions.iter().filter(|c| **c != "_").count() == 1;
+                if conditions[i] == value && alone {
+                    return result;
+                }
+            }
+            None
+        };
+        match sole("null") {
+            Some("fail") => return Some(ContractCheck::NonNull),
+            Some("true") => return Some(ContractCheck::NullReturns(true)),
+            Some("false") => return Some(ContractCheck::NullReturns(false)),
+            _ => {}
+        }
+        if sole("false") == Some("fail") {
+            Some(ContractCheck::Requires(true))
+        } else if sole("true") == Some("fail") {
+            Some(ContractCheck::Requires(false))
+        } else {
+            None
+        }
+    };
+    Some((0..params).map(check).collect())
+}
+
+/// 源码里 `@Contract("…")` / `@Contract(value = "…", pure = true)` 的内容；不是单个字符串字面量时没有。
+fn contract_value(annotation: &ast::Annotation) -> Option<String> {
+    let args = annotation.arg_list()?.syntax().text().to_string();
+    let args = args.trim().strip_prefix('(')?.trim_start();
+    let value = match args.strip_prefix("value") {
+        Some(rest) => rest.trim_start().strip_prefix('=')?.trim_start(),
+        None => args,
+    };
+    let (value, rest) = value.strip_prefix('"')?.split_once('"')?;
+    rest.trim_start()
+        .starts_with([',', ')'])
+        .then(|| value.to_owned())
+}
+
 /// 名字像断言 / 前置条件 / 初始化的方法：调用之后字段的状态可能已经被检查或设置过。
 fn is_precondition_like(name: &str) -> bool {
     [
@@ -1351,7 +1470,7 @@ fn is_precondition_like(name: &str) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
-impl Analysis<'_> {
+impl<'a> Analysis<'a> {
     /// 表达式是不是对一个被跟踪的变量的引用：局部变量 / 形参，或者被跟踪的字段
     /// （`f`、`this.f`，静态字段还可以是 `C.f`）。
     fn var_of(&self, expr: &SyntaxNode) -> Option<(Var, TextRange)> {
@@ -1788,19 +1907,144 @@ impl Analysis<'_> {
             .map(|_| Nullness::MaybeNull)
     }
 
-    /// 方法体里有没有拿 `expr` 的文本和 null 比较过（`getX() != null`、`x instanceof T` 之类）。
+    /// 方法体里有没有拿 `expr` 的文本和 null 比较过（`getX() != null`、`x instanceof T` 之类），
+    /// 或者交给 `@Contract` 方法检查过。
     fn null_checked_text(&self, expr: &SyntaxNode) -> bool {
         let text = &self.file_text[expr.text_range()];
-        [
+        let compared = [
             format!("{text} != null"),
             format!("{text} == null"),
             format!("null != {text}"),
             format!("null == {text}"),
             format!("requireNonNull({text}"),
+            format!("Objects.nonNull({text})"),
+            format!("Objects.isNull({text})"),
             format!("{text} instanceof"),
         ]
         .iter()
-        .any(|p| self.text.contains(p.as_str()))
+        .any(|p| self.text.contains(p.as_str()));
+        compared
+            || self
+                .contract_checked
+                .get_or_init(|| self.collect_contract_checked())
+                .contains(text)
+    }
+
+    fn collect_contract_checked(&self) -> FxHashSet<&'a str> {
+        let mut checked = FxHashSet::default();
+        for call in self.body.descendants().filter_map(ast::MethodCall::cast) {
+            let args = call.arg_list().map(|l| exprs(l.syntax()));
+            let args: Vec<_> = args.into_iter().flatten().map(strip_parens).collect();
+            // 变量由状态跟踪，这里只要取值方法
+            let getter = |arg: &SyntaxNode| arg.kind() == SyntaxKind::METHOD_CALL;
+            if !args.iter().any(getter) {
+                continue;
+            }
+            for (arg, check) in args.iter().zip(self.contract(&call)) {
+                if getter(arg)
+                    && matches!(
+                        check,
+                        Some(ContractCheck::NonNull | ContractCheck::NullReturns(_))
+                    )
+                {
+                    checked.insert(&self.file_text[arg.text_range()]);
+                }
+            }
+        }
+        checked
+    }
+
+    /// 被调方法的 `@Contract` 对各实参的检查；没有或者看不懂时为空。
+    fn contract(&self, call: &ast::MethodCall) -> Vec<Option<ContractCheck>> {
+        let info = call
+            .arg_list()
+            .and_then(|list| self.result.call_info(list.syntax().text_range()));
+        let Some(info) = info else {
+            return Vec::new();
+        };
+        let mut checks = info
+            .chosen
+            .and_then(|method| self.ctx.contract(method))
+            .unwrap_or_default();
+        if info.varargs_expanded {
+            // 最后一条说的是整个数组
+            checks.pop();
+        }
+        checks
+    }
+
+    /// `Assert.hasText(s)`、`Assert.state(s != null, …)` 一类带 `@Contract` 的调用正常返回之后，
+    /// 可能为 null 的变量一定不是 null。
+    fn apply_contract(&mut self, call: &ast::MethodCall, args: &[ast::Expr]) {
+        let maybe_null = self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.values().any(|n| *n == Nullness::MaybeNull));
+        if !maybe_null || args.is_empty() {
+            return;
+        }
+        let mut checked = Vec::new();
+        for (arg, check) in args.iter().zip(self.contract(call)) {
+            match check {
+                Some(ContractCheck::NonNull) => {
+                    checked.extend(self.var_of(arg.syntax()).map(|(var, _)| var));
+                }
+                Some(ContractCheck::Requires(value)) => {
+                    self.non_null_when(arg.syntax(), value, &mut checked);
+                }
+                _ => {}
+            }
+        }
+        for var in checked {
+            if self.get(var) == Some(Nullness::MaybeNull) {
+                self.set(var, Some(Nullness::NotNull));
+            }
+        }
+    }
+
+    /// 条件 `node` 的结果是 `value` 时一定不是 null 的变量。
+    fn non_null_when(&self, node: &SyntaxNode, value: bool, out: &mut Vec<Var>) {
+        let node = strip_parens(node.clone());
+        let parts = exprs(&node);
+        let tested = match (node.kind(), operator(&node), parts.as_slice()) {
+            (SyntaxKind::UNARY_EXPR, Some(SyntaxKind::BANG), [operand]) => {
+                return self.non_null_when(operand, !value, out);
+            }
+            (SyntaxKind::BINARY_EXPR, Some(op), [lhs, rhs]) => match op {
+                SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE => {
+                    if (op == SyntaxKind::AMP_AMP) == value {
+                        self.non_null_when(lhs, value, out);
+                        self.non_null_when(rhs, value, out);
+                    }
+                    return;
+                }
+                SyntaxKind::EQ_EQ | SyntaxKind::NEQ if (op == SyntaxKind::NEQ) == value => {
+                    if is_null_literal(rhs) {
+                        lhs
+                    } else if is_null_literal(lhs) {
+                        rhs
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
+            },
+            (SyntaxKind::INSTANCEOF_EXPR, _, [tested, ..]) if value => tested,
+            (SyntaxKind::METHOD_CALL, ..) => {
+                let Some(call) = ast::MethodCall::cast(node.clone()) else {
+                    return;
+                };
+                let args = call.arg_list().map(|l| exprs(l.syntax()));
+                for (arg, check) in args.into_iter().flatten().zip(self.contract(&call)) {
+                    if check == Some(ContractCheck::NullReturns(!value)) {
+                        out.extend(self.var_of(&arg).map(|(var, _)| var));
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        out.extend(self.var_of(tested).map(|(var, _)| var));
     }
 
     /// 这些实参里可能为 null 的变量改为未知。
@@ -2356,6 +2600,7 @@ impl Analysis<'_> {
                         self.set(var, Some(Nullness::NotNull));
                     }
                 }
+                self.apply_contract(&call, &args);
             }
             SyntaxKind::NEW_EXPR => {
                 self.children(node);
@@ -2551,6 +2796,7 @@ fn analyze(
         text: &file_text[node.text_range()],
         body: node,
         assignments: None,
+        contract_checked: OnceCell::new(),
         returns: None,
         lambda_depth: 0,
         state: Some(State::default()),
@@ -3429,6 +3675,160 @@ class A {{
             "@Nullable String s; if (plain() == null) return; s = plain(); s.trim();",
         ] {
             assert_eq!(nullness_in_body(body), [], "{body}");
+        }
+    }
+
+    /// 工具类 `Check` 的方法带 `@Contract`，`body` 是使用它的方法体。
+    fn nullness_with_contracts(body: &str) -> Vec<(DiagnosticCode, String)> {
+        nullness(&format!(
+            r#"
+//- /A.java
+import java.util.Objects;
+import org.jetbrains.annotations.Nullable;
+class A {{
+    A next;
+    @Nullable String text;
+    @Nullable String name() {{ return null; }}
+    boolean flag() {{ return true; }}
+    void use(@Nullable String s, @Nullable String t, A a) {{ {body} }}
+}}
+//- /Check.java
+import org.jetbrains.annotations.Contract;
+class Check {{
+    @Contract("null, _ -> fail") static void hasText(String s, String message) {{}}
+    @Contract("null -> false") static boolean filled(String s) {{ return s != null; }}
+    @Contract(value = "null -> true", pure = true) static boolean empty(String s) {{ return s == null; }}
+    @Contract("false, _ -> fail") static void state(boolean b, String message) {{}}
+    @Contract("true -> fail") static void not(boolean b) {{}}
+    @Contract("null, null -> true; null, _ -> false; _, null -> false")
+    static boolean same(String a, String b) {{ return a == b; }}
+    @Contract("_, null -> true; null, _ -> false")
+    static boolean later(String a, String b) {{ return b == null; }}
+    @Contract("null -> fail") static void all(String... values) {{}}
+    @Contract("null -> null") static String trim(String s) {{ return s; }}
+    @Contract("null -> fail") static void wrongCount(String s, String message) {{}}
+    @Contract("nil, _ -> fail") static void unknown(String s, String message) {{}}
+    @Contract("null, _ -> " + "fail") static void joined(String s, String message) {{}}
+    static void plain(String s, String message) {{}}
+}}
+"#
+        ))
+    }
+
+    #[test]
+    fn contract_methods_check_their_arguments() {
+        for body in [
+            "Check.hasText(s, \"\"); s.trim();",
+            "if (Check.filled(s)) s.trim();",
+            "Check.state(Check.filled(s), \"\"); s.trim();",
+            "Check.state(!Check.empty(s) && a != null, \"\"); s.trim();",
+            "Check.not(a == null || (s == null)); s.trim();",
+            "Check.state(s instanceof String, \"\"); s.trim();",
+            "if (flag()) Check.hasText(s, \"\"); else return; s.trim();",
+            "@Nullable String u = name(); Check.state(u != null, \"\"); u.trim();",
+            "@Nullable String u = name(); Check.not(u == null); u.trim();",
+            // 同一个取值方法，和 `a.name() != null` 一样按文本认
+            "Check.hasText(a.name(), \"\"); a.name().trim();",
+            "if (Check.filled(a.name())) a.name().trim();",
+            "if (Check.empty((a.name()))) return; a.name().trim();",
+            "if (Objects.nonNull(a.name())) a.name().trim();",
+            "if (Objects.isNull(a.name())) return; a.name().trim();",
+        ] {
+            assert_eq!(nullness_with_contracts(body), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn contracts_that_prove_nothing_keep_the_warning() {
+        let of = |text: &str| [(DiagnosticCode::NullableDereference, text.to_owned())];
+        for (body, text) in [
+            ("Check.hasText(t, \"\"); s.trim();", "s"),
+            ("Check.hasText(s, \"\"); s = name(); s.trim();", "s"),
+            // 只有一条路径检查过
+            ("if (flag()) Check.hasText(s, \"\"); s.trim();", "s"),
+            ("while (flag()) { Check.hasText(s, \"\"); } s.trim();", "s"),
+            // 结果没有用来判断
+            ("boolean ok = Check.filled(s); if (!ok) s.trim();", "s"),
+            ("Check.filled(s); s.trim();", "s"),
+            // 条件没有说明 s
+            (
+                "@Nullable String u = name(); Check.state(u == null, \"\"); u.trim();",
+                "u",
+            ),
+            (
+                "@Nullable String u = name(); Check.state(flag() || u != null, \"\"); u.trim();",
+                "u",
+            ),
+            ("Check.state(Check.empty(s), \"\"); s.trim();", "s"),
+            // 约定说的是数组
+            ("Check.all(s); s.trim();", "s"),
+            // 变量不按文本认
+            (
+                "String v = a.text; Runnable r = () -> Check.hasText(a.text, name()); v.trim();",
+                "v",
+            ),
+            ("Check.trim(s); s.trim();", "s"),
+            ("Check.wrongCount(s, \"\"); s.trim();", "s"),
+            ("Check.unknown(s, \"\"); s.trim();", "s"),
+            ("Check.joined(s, \"\"); s.trim();", "s"),
+            ("Check.plain(s, \"\"); s.trim();", "s"),
+            ("Check.state(flag(), \"\"); s.trim();", "s"),
+            (
+                "Check.hasText(a.next.name(), \"\"); a.name().trim();",
+                "name",
+            ),
+            ("Check.trim(a.name()); a.name().trim();", "name"),
+            ("Check.same(a.name(), t); a.name().trim();", "name"),
+            ("Check.later(a.name(), t); a.name().trim();", "name"),
+        ] {
+            assert_eq!(nullness_with_contracts(body), of(text), "{body}");
+        }
+    }
+
+    #[test]
+    fn contract_syntax() {
+        use super::{contract_checks, ContractCheck::*};
+
+        let checks = |contract, params| contract_checks(contract, params);
+        assert_eq!(
+            checks("null, _ -> fail", 2),
+            Some(vec![Some(NonNull), None])
+        );
+        assert_eq!(
+            checks(" null->true ;!null->false", 1),
+            Some(vec![Some(NullReturns(true))])
+        );
+        assert_eq!(
+            checks("false,_->fail", 2),
+            Some(vec![Some(Requires(true)), None])
+        );
+        assert_eq!(checks("true -> fail", 1), Some(vec![Some(Requires(false))]));
+        assert_eq!(
+            checks("null, _ -> false; _, null -> false", 2),
+            Some(vec![Some(NullReturns(false)), Some(NullReturns(false))])
+        );
+        // 第二个实参也是 null 时先返回 true
+        assert_eq!(
+            checks("_, null -> true; null, _ -> false", 2),
+            Some(vec![None, Some(NullReturns(true))])
+        );
+        // 第一个实参是 null 时，结果还要看第二个
+        assert_eq!(
+            checks("null, null -> true; null, _ -> false; _, null -> false", 2),
+            Some(vec![None, None])
+        );
+        assert_eq!(checks("null, null -> fail", 2), Some(vec![None, None]));
+        assert_eq!(checks("null -> null", 1), Some(vec![None]));
+        assert_eq!(checks("_ -> param1", 1), Some(vec![None]));
+        for unknown in [
+            "",
+            "null",
+            "null -> fail",
+            "null, _ -> boom",
+            "null, 1 -> fail",
+            "null, _ -> fail;",
+        ] {
+            assert_eq!(checks(unknown, 2), None, "{unknown}");
         }
     }
 

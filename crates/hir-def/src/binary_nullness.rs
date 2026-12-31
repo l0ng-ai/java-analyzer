@@ -17,11 +17,11 @@ use crate::{
 };
 
 /// 一个注解：二进制名（`org/jspecify/annotations/NullMarked`）和读出来的元素值
-/// （只有 `@DefaultQualifier`、`@NonNullByDefault` 这类带参数的作用域注解才有）。
+/// （只有 `@DefaultQualifier`、`@NonNullByDefault` 这类带参数的作用域注解和 `@Contract` 才有）。
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct BinaryAnnotation {
     pub name: SmolStr,
-    /// `(元素名, 取值)`：枚举常量名、类字面量的描述符、`true` / `false`，数组按元素展开
+    /// `(元素名, 取值)`：枚举常量名、类字面量的描述符、字符串、`true` / `false`，数组按元素展开
     pub elements: Vec<(SmolStr, Vec<SmolStr>)>,
 }
 
