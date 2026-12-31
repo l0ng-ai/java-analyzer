@@ -17,7 +17,7 @@ class Main {
                 /*@countUse*/count++;
                 return names.size() + /*@helperCall*/helper();
             }
-            int /*@helperDecl*/helper() { return /*@countRead*/count; }
+            private int /*@helperDecl*/helper() { return /*@countRead*/count; }
         });
         return result;
     }

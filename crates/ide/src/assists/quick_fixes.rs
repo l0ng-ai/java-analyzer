@@ -360,7 +360,10 @@ pub(super) fn create_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if let Some(args) = new.arg_list() {
             let mut params: Vec<String> = Vec::new();
             for arg in args.args() {
-                let ty = ctx.sema.type_of_expr(ctx.file, &arg);
+                let ty = ctx
+                    .sema
+                    .type_of_expr(ctx.file, &arg)
+                    .map(|ty| hir::denotable(ctx.db, &ty));
                 let text = match &ty {
                     Some(ty)
                         if !ty.contains_unknown()
@@ -833,6 +836,7 @@ pub(super) fn change_type_to_match(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(value_ty) = ctx.sema.type_of_expr(ctx.file, &value) else {
         return;
     };
+    let value_ty = hir::denotable(ctx.db, &value_ty);
     if !writable(&value_ty) {
         return;
     }

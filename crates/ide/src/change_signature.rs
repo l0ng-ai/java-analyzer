@@ -3027,7 +3027,13 @@ fn old_family(
             };
             for (idx, _) in data.methods_named(name) {
                 let candidate = MethodId { class: sub, idx };
-                if matches(candidate) && seen.insert(candidate) {
+                // another implementation sees other type arguments than `method`
+                let same = matches(candidate)
+                    || ide_db::overrides::overridden_methods(db, candidate)
+                        .methods
+                        .iter()
+                        .any(|o| res.contains(&o.method));
+                if same && seen.insert(candidate) {
                     res.push(candidate);
                 }
             }

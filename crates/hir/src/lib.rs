@@ -39,15 +39,16 @@ pub use hir_def::{
 pub use hir_ty::{
     all_fields, all_fields_matching, all_methods, all_methods_matching, all_super_tys, body_key,
     body_member, body_syntax, body_tree, can_complete_normally, class_supertypes, constructors,
-    field_data, field_flags, field_ty, find_super, find_super_keeping_raw, functional_method,
-    infer, infer_annotation_value, infer_record_type_args, inherited_field, is_accessible,
-    is_accessible_via, is_assignable, is_constructor_accessible, is_object_method, is_subtype,
-    lombok_adds_constructors, lombok_may_add_method, lombok_may_add_static, lookup_field,
-    lookup_methods, lower_type_ref, lub, member_super_tys, method_data, method_flags, method_sig,
-    non_interface_components, record_component_types, resolve_call, same_args, suspend_lru,
-    this_ty, type_param_bounds, type_param_name, Arg, BodyId, BodyKey, BodyTree, CallInfo,
-    FieldCandidate, InferDiagnostic, InferDiagnosticKind, InferenceResult, InheritedField,
-    LocalData, LocalId, LocalKind, MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,
+    denotable, field_data, field_flags, field_ty, find_super, find_super_keeping_raw,
+    functional_method, infer, infer_annotation_value, infer_record_type_args, inherited_field,
+    is_accessible, is_accessible_via, is_assignable, is_constructor_accessible,
+    is_diamond_anonymous, is_object_method, is_subtype, lombok_adds_constructors,
+    lombok_may_add_method, lombok_may_add_static, lookup_field, lookup_methods, lower_type_ref,
+    lub, member_super_tys, method_data, method_flags, method_sig, non_interface_components,
+    record_component_types, resolve_call, same_args, suspend_lru, type_param_bounds,
+    type_param_name, Arg, BodyId, BodyKey, BodyTree, CallInfo, FieldCandidate, InferDiagnostic,
+    InferDiagnosticKind, InferenceResult, InheritedField, LocalData, LocalId, LocalKind,
+    MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,
 };
 
 pub use crate::{
@@ -56,5 +57,5 @@ pub use crate::{
         local_constant, strict_expr_constant, Constant, NoConstant,
     },
     definition::{DeclSource, Definition, LocalDef},
-    semantics::Semantics,
+    semantics::{this_ty, Semantics},
 };

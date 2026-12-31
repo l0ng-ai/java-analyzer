@@ -28,7 +28,7 @@ class Main {
     Listener<?> argument = new Listener<>(new Text()) { void on(Text m) {} };
     Named<?> named = /*@named*/new Named<>("a", List.of()) { void on(Message m) {} };
 
-    Listener<?> wrong = new /*@wrong*/Listener<>() { void on(Text m) {} };
+    Listener<?> wrong = new /*@wrong*/Listener<>() { void /*@wrongMethod*/on(Text m) {} };
     Listener<?> missing = new /*@missing*/Listener<>() {};
 }
 //? hover unbounded ~ "Listener<Main.Message>"
@@ -36,5 +36,6 @@ class Main {
 //? hover narrower ~ "Listener<Main.Text>"
 //? hover named ~ "Named<Main.Message>"
 //? diag missing-implementation wrong
+//? diag invalid-override wrongMethod
 //? diag missing-implementation missing
 //? diag exact

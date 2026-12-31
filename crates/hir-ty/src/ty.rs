@@ -337,10 +337,14 @@ impl Ty {
             Ty::Void => out.push_str("void"),
             Ty::Null => out.push_str("null"),
             Ty::Unknown => out.push('?'),
-            Ty::Class(id, _) if is_anonymous(db, *id) => {
+            Ty::Class(id, args) if is_anonymous(db, *id) => {
                 // 匿名类按 javac 的写法显示成 `<anonymous Runnable>`
                 out.push_str("<anonymous ");
-                match crate::lower::class_supertypes(db, *id).first() {
+                let inferred = crate::lower::diamond_super(db, *id, args);
+                match inferred
+                    .as_ref()
+                    .or(crate::lower::class_supertypes(db, *id).first())
+                {
                     Some(sup) => sup.render_with(db, qualify, out),
                     None => out.push('?'),
                 }
@@ -571,6 +575,10 @@ impl Subst {
         n: usize,
         args: &[Ty],
     ) -> Subst {
+        // 菱形匿名类的实参是父类型的，不是外层类的
+        if n == 0 && crate::lower::diamond_super(db, class, args).is_some() {
+            return Subst::empty();
+        }
         // 原始类型：类型参数换成它的擦除（第一个上界的擦除，没有上界时是 `Object`）
         let raw = args.len() < n;
         let mut entries: Vec<(TypeParamId, Ty)> = (0..n)

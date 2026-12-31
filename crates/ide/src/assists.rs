@@ -1180,7 +1180,10 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
 
-    let ty = ctx.sema.type_of_expr(ctx.file, &expr);
+    let ty = ctx
+        .sema
+        .type_of_expr(ctx.file, &expr)
+        .map(|ty| hir::denotable(ctx.db, &ty));
     // 声明里写的类型按简单名写出：需要时补上 import，简单名被占用时不提供
     let (ty_text, imports, filled) = match &ty {
         Some(Ty::Void) => return,
@@ -1585,6 +1588,25 @@ fn fresh_local_name(expr: &ast::Expr, stmt: &SyntaxNode) -> String {
         .expect("总能找到没用过的名字")
 }
 
+/// `class` is anonymous and declares members its superclass does not have: only `var` keeps them reachable.
+fn adds_members(db: &dyn Db, class: hir::ClassId) -> bool {
+    let Some(data) = hir::class_data(db, class) else {
+        return false;
+    };
+    data.flags.contains(hir::Modifiers::ANONYMOUS)
+        && (!data.fields.is_empty()
+            || (0..data.methods.len()).any(|idx| {
+                let method = hir::MethodId {
+                    class,
+                    idx: idx as u32,
+                };
+                !data.methods[idx].is_constructor
+                    && ide_db::overrides::overridden_methods(db, method)
+                        .methods
+                        .is_empty()
+            }))
+}
+
 /// `var x = ...` → 写出显式类型。
 fn replace_var_with_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
@@ -1613,6 +1635,12 @@ fn replace_var_with_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Void) || ty.contains_intersection() {
         return;
     }
+    if let Some(class) = ty.as_class() {
+        if adds_members(ctx.db, class) {
+            return;
+        }
+    }
+    let ty = hir::denotable(ctx.db, &ty);
     let edit = TextEdit::replace(class_ty.syntax().text_range(), ty.display(ctx.db));
     out.push(ctx.assist(
         "replace_var_with_type",

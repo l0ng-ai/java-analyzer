@@ -1178,7 +1178,7 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if name == "var" {
             continue;
         }
-        if may_inherit_from_anonymous_class(db, sema, file, &node, &name) {
+        if may_inherit_from_anonymous_class(sema, file, &node) {
             continue;
         }
         // `outer.new Inner()`：`Inner` 是 `outer` 的类型的成员，不按简单名解析
@@ -1294,49 +1294,22 @@ fn is_lombok_onx_placeholder(db: &dyn Db, scope: &hir::TypeScope, node: &SyntaxN
     hir::lombok_onx_element(&class.binary_name(db), key.text().as_str()).is_some()
 }
 
-/// 节点在没有登记成类的匿名类（菱形 `new T<>() { ... }`、`outer.new Inner() { ... }`）
-/// 里面，简单名 `name` 可能是它的父类型继承来的成员类型。
-///
-/// 菱形匿名类的父类型就是写出来的那个类（只有类型实参要推断）：它解析得出来、继承链完整、
-/// 也没有叫 `name` 的成员类型时，名字就不是继承来的。其余的匿名类拿不准。
+/// 节点在没有登记成类的匿名类（`outer.new Inner() { ... }`）里面：简单名可能是它的父类型继承来的
+/// 成员类型。
 fn may_inherit_from_anonymous_class(
-    db: &dyn Db,
     sema: &Semantics<'_>,
     file: SourceFile,
     node: &syntax::SyntaxNode,
-    name: &str,
 ) -> bool {
     node.ancestors().any(|ancestor| {
-        if ancestor.kind() != SyntaxKind::CLASS_BODY {
-            return false;
-        }
-        let Some(owner) = ancestor.parent() else {
-            return false;
-        };
-        if !matches!(
-            owner.kind(),
-            SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT
-        ) || sema.anonymous_class_of_body(file, &ancestor).is_some()
-        {
-            return false;
-        }
-        let Some(new_expr) = ast::NewExpr::cast(owner).filter(|n| n.qualifier().is_none()) else {
-            return true;
-        };
-        let Some(ty) = new_expr.ty() else {
-            return true;
-        };
-        let diamond = matches!(&ty, ast::Type::ClassType(class_ty)
-            if class_ty.type_arg_list().is_some_and(|args| args.args().next().is_none()));
-        if !diamond {
-            return true;
-        }
-        match sema.resolve_type(file, &ty) {
-            hir::Ty::Class(class, _) => {
-                !hierarchy_is_resolved(db, class) || hir::member_type(db, class, name).is_some()
-            }
-            _ => true,
-        }
+        ancestor.kind() == SyntaxKind::CLASS_BODY
+            && ancestor.parent().is_some_and(|owner| {
+                matches!(
+                    owner.kind(),
+                    SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT
+                )
+            })
+            && sema.anonymous_class_of_body(file, &ancestor).is_none()
     })
 }
 
@@ -1357,8 +1330,7 @@ fn unresolved_qualified_type(
         cur = ty.qualifier();
     }
     names.reverse();
-    let first_text = names.first()?.text();
-    if may_inherit_from_anonymous_class(db, sema, file, class_ty.syntax(), &first_text) {
+    if may_inherit_from_anonymous_class(sema, file, class_ty.syntax()) {
         return None;
     }
     unresolved_qualified_names(db, sema, file, &names, known, class_ty.syntax())
@@ -15314,8 +15286,7 @@ class CAbstractViaSuper extends AbstractIface implements D2 { }
         assert_eq!(found, expected, "{found:#?}");
     }
 
-    /// 菱形匿名类没有登记成类，但它的方法仍要按推断出的父类型检查覆写，类仍要检查抽象方法
-    /// 是否实现（#187）。
+    /// 菱形匿名类的方法按推断出的父类型检查覆写，类也要检查抽象方法是否实现（#187）。
     #[test]
     fn raw_target_diamond_anonymous_classes_use_known_default_bounds() {
         let diags = check(
@@ -26455,9 +26426,8 @@ class Main {
     }
     /// A protected member accessed from inside an anonymous class body written with a
     /// diamond is accepted by javac exactly when the anonymous class subclasses the
-    /// member's declaring class (JLS 6.6.2, the implicit-this and super forms): the
-    /// diamond's type arguments need inference, so the lowering does not register such a
-    /// class and its superclass is unknown — the report cannot be concluded. Real shapes
+    /// member's declaring class (JLS 6.6.2, the implicit-this and super forms). The superclass
+    /// of a qualified creation is unknown — the report cannot be concluded. Real shapes
     /// from kafka-clients: `ConsumerRecords` and `AbstractRecords` return `new
     /// AbstractIterator<>() { ... return allDone(); }` across packages. A written-out
     /// receiver (`other.allDone()`) pins the receiver rule and keeps its report, as does a
@@ -26552,7 +26522,7 @@ public abstract class Base<T> implements Iterator<T> {
     /// receiver rule covers instance fields and methods only, so from a subclass body any
     /// qualifier works (`Base.CONST`, a subclass's name, a plain simple name). An anonymous
     /// class body is such a subclass body, including through a local class declared inside
-    /// it. A diamond (or qualified) anonymous class is not registered by the lowering, so
+    /// it. A qualified anonymous class is not registered by the lowering, so
     /// its superclass is unknown to `enclosing_classes`; the superclass is the written
     /// creation type, and the anonymous is a subclass of it — the subclass clause of the
     /// protected check uses it. The anonymous's own package is the enclosing class's

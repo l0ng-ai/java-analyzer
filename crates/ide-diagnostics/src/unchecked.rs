@@ -1349,7 +1349,7 @@ pub(crate) fn unchecked_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
             let syntax::WalkEvent::Enter(node) = event else {
                 continue;
             };
-            // 没有登记成类的匿名类（菱形、`outer.new Inner() {}`）：里面的类型参数作用域拿不准
+            // 没有登记成类的匿名类（`outer.new Inner() {}`）：里面的类型参数作用域拿不准
             if node.kind() == SyntaxKind::CLASS_BODY
                 && node.parent().is_some_and(|p| {
                     matches!(p.kind(), SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT)

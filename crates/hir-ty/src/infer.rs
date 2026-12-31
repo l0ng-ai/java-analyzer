@@ -917,7 +917,7 @@ pub fn infer_annotation_value(
 /// 一层"当前类"。最外层是体所属的具名类，匿名类 / 局部类的类体各压一层。
 struct Frame {
     /// 有 `ClassId` 的类（具名类、局部类、登记过的匿名类）是它自己的类型；
-    /// 没有登记成类的匿名类（菱形、`outer.new Inner() { ... }`）是它的父类型
+    /// 没有登记成类的匿名类（`outer.new Inner() { ... }`）是它的父类型
     this_ty: Ty,
     /// 没有登记成类的匿名类：它自己声明的成员登记为局部符号
     anonymous: bool,
@@ -1485,7 +1485,8 @@ impl<'a> InferCtx<'a> {
         match self.this_ty() {
             Ty::Class(class, args) => {
                 let subst = crate::ty::Subst::for_class(self.db, self.platform, class, &args);
-                let first = class_supertypes(self.db, class).first().cloned();
+                let first = crate::lower::diamond_super(self.db, class, &args)
+                    .or_else(|| class_supertypes(self.db, class).first().cloned());
                 let is_superclass = |ty: &Ty| {
                     ty.as_class()
                         .and_then(|c| hir_def::class_header(self.db, c))
@@ -2532,7 +2533,7 @@ impl<'a> InferCtx<'a> {
                             && expr::is_anonymous_new(&init));
                     // `var x = new T() { ... }`：变量的类型是匿名类本身；没有登记成类的匿名类
                     // 表示不出来，按未知处理，避免把 `x.ownMember` 报成找不到。类体为空时不会有
-                    // 自己的成员，用推断出的父类型（菱形匿名类也能查到父类型的成员）。
+                    // 自己的成员，用推断出的父类型。
                     let anonymous = match &init {
                         ast::Expr::NewExpr(new) => new.body().map(|body| {
                             (self.class_of_body(&body), body.members().next().is_none())
@@ -2559,7 +2560,9 @@ impl<'a> InferCtx<'a> {
                     }
                     ty = match (actual, anonymous) {
                         (Ty::Null | Ty::Void, _) => Ty::Unknown,
-                        (_, Some((Some(class), _))) => this_ty(self.db, class),
+                        (actual, Some((Some(class), _))) => {
+                            crate::lower::anonymous_ty(self.db, class, &actual)
+                        }
                         (actual, Some((None, true))) => actual,
                         (_, Some((None, false))) => Ty::Unknown,
                         (other, None) => other,
@@ -3266,13 +3269,13 @@ impl<'a> InferCtx<'a> {
     /// 匿名类 / 局部类的类体，成员在这里就地推断（能看到外层的局部变量）。
     ///
     /// 有 `ClassId` 的类：`this` 是它自己，成员按类查找，类型名按它的作用域解析。
-    /// 没有登记成类的匿名类：`this` 记成父类型 `fallback_ty`，它自己声明的字段和方法登记为
+    /// 没有登记成类的匿名类：`this` 记成父类型 `super_ty`，它自己声明的字段和方法登记为
     /// 局部符号，这样类体内部对它们的引用可以解析和跳转。
-    fn infer_class_body(&mut self, body: &ast::ClassBody, fallback_ty: Ty) {
+    fn infer_class_body(&mut self, body: &ast::ClassBody, super_ty: Ty) {
         let class = self.class_of_body(body);
         let (this, anonymous) = match class {
-            Some(class) => (this_ty(self.db, class), false),
-            None => (fallback_ty, true),
+            Some(class) => (crate::lower::anonymous_ty(self.db, class, &super_ty), false),
+            None => (super_ty, true),
         };
         let saved_scope = self.scope;
         if let Some(class) = class {

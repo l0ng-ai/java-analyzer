@@ -589,7 +589,7 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 && !ty.contains_intersection()
                 && !matches!(ty, Ty::Null | Ty::Void) =>
         {
-            ty
+            hir::denotable(db, &ty)
         }
         _ => return,
     };

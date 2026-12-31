@@ -30,7 +30,7 @@ fn params_for(ctx: &AssistCtx<'_>, args: &[ast::Expr]) -> (Vec<String>, Vec<Clas
         .map(|arg| {
             let arg_ty = ctx.sema.type_of_expr(ctx.file, arg);
             if let Some(ty) = &arg_ty {
-                collect_classes(ty, &mut classes);
+                collect_classes(&hir::denotable(ctx.db, ty), &mut classes);
             }
             let ty = ty_text(ctx, arg_ty.as_ref());
             let base = match arg {
@@ -186,7 +186,7 @@ pub(super) fn create_field_in_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         _ => None,
     };
     if let Some(ty) = &target_ty {
-        collect_classes(ty, &mut classes);
+        collect_classes(&hir::denotable(ctx.db, ty), &mut classes);
     }
     let ty = expected_type_text(ctx, access.syntax())
         .filter(|t| t != "void")
@@ -623,7 +623,7 @@ pub(super) fn change_parameter_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         ty.clone(),
     )];
     let mut classes = Vec::new();
-    collect_classes(&new_ty, &mut classes);
+    collect_classes(&hir::denotable(ctx.db, &new_ty), &mut classes);
     let scope = ctx.sema.type_scope(file, decl.syntax());
     for class in classes {
         if let ImportAction::Add(edit) = ide_db::imports::import_action(db, file, &scope, class) {

@@ -34,7 +34,7 @@ type Qualified = Vec<(FileId, TextRange, String)>;
 /// 一个类体。
 struct Body {
     node: SyntaxNode,
-    /// 菱形匿名类没有登记成类，这里是它的父类型
+    /// `outer.new Inner<>() {}` 没有登记成类，这里是它的父类型
     class: Option<ClassId>,
     diamond: bool,
 }

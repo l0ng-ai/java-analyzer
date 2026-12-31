@@ -78,6 +78,32 @@ fn file_text<'a>(files: &'a [(String, String)], path: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{path} 没有被修改: {files:?}"))
 }
 
+/// The other implementations see other type arguments than the one that is edited.
+#[test]
+fn implementations_with_other_type_arguments_follow() {
+    let files = change_signature(
+        r#"
+//- /Main.java
+abstract class Task<T> { abstract void consume(T arg); }
+class Main {
+    Task<String> a = new Task<>() { void con$0sume(String arg, boolean now) {} };
+    Task<Number> b = new Task<>() { void consume(Number arg) {} };
+    Task<Integer> c = new Task<Integer>() { void consume(Integer arg) {} };
+}
+"#,
+        &[("String arg, boolean now", "String arg")],
+    )
+    .unwrap()
+    .unwrap();
+    let main = &files[0].1;
+    for header in ["T arg", "Number arg", "Integer arg"] {
+        assert!(
+            main.contains(&format!("consume({header}, boolean now)")),
+            "{main}"
+        );
+    }
+}
+
 #[test]
 fn updates_calls_overrides_and_docs() {
     let files = change_signature(
