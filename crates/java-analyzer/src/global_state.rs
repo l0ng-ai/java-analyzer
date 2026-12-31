@@ -1164,7 +1164,7 @@ impl GlobalState {
             .collect()
     }
 
-    /// `path` 是不在 `own` 的模块里的 Java 文件。
+    /// `path` 是不在 `own` 的模块里的 Java 文件。和别的窗口共用的源码目录里的不算：不开着也看得到。
     fn is_outside(&self, path: &Path, own: &WindowProject) -> bool {
         path.extension().is_some_and(|ext| ext == "java")
             && !self.libraries.is_library_path(path)
@@ -1172,6 +1172,11 @@ impl GlobalState {
                 .project
                 .source_root_of(path)
                 .is_none_or(|(module, _)| !own.modules.contains(&module))
+            && {
+                let dir = base_db::file_dir(&path.to_string_lossy());
+                let mut shared = own.shared_roots.iter();
+                !shared.any(|root| base_db::dir_is_within(&dir, root))
+            }
     }
 
     pub fn run(
@@ -5021,6 +5026,46 @@ mod tests {
             let symbols = analysis.workspace_symbols("OnlyRepackaged", 10).unwrap();
             assert_eq!(symbols.len(), expected, "{client}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The folder of another window lies in the sources of this one: opening a file there does not
+    /// show this window anything new.
+    #[test]
+    fn files_of_shared_source_roots_are_not_outside() {
+        let dir = std::env::temp_dir().join(format!("ja-shared-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let outer = dir.join("outer");
+        let inner = outer.join("src/p");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(
+            outer.join("java-analyzer.toml"),
+            "[[module]]\nname = \"app\"\nsources = [\"src\"]\n",
+        )
+        .unwrap();
+        std::fs::write(inner.join("A.java"), "package p;\nclass A {}\n").unwrap();
+        let windows = [vec![outer.clone()], vec![inner.clone()]];
+        let options = project_model::LoadOptions {
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..Default::default()
+        };
+        let loaded = project_model::load_window_projects(&windows, &options);
+        let config = Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        );
+        let mut state = GlobalState::new_daemon(config, Default::default(), Duration::ZERO);
+        state.project = Arc::new(loaded.graph);
+        state.base_project = state.project.clone();
+        state.root_modules = loaded.root_modules;
+        let own = state.window_project(&windows[0]);
+        let file = inner.join("A.java");
+        let owner = state.project.source_root_of(&file).unwrap().0;
+        assert!(!own.modules.contains(&owner), "the other window owns it");
+        assert!(!state.is_outside(&file, &own));
+        assert!(state.is_outside(&outer.join("examples/B.java"), &own));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

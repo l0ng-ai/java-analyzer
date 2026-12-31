@@ -64,9 +64,9 @@ class DelegateControl {
     @lombok.experimental.Delegate Methods value;
     void f() { getDelegated(); }
 }
-@lombok.Getter class ConservativeControl {
+@lombok.Getter class NoPrefixCall {
     private int possiblePrefixRemoved;
-    void f() { getRemoved(); missingOrdinary(); }
+    void f() { /*@no_prefix*/getRemoved(); /*@ordinary*/missingOrdinary(); }
 }
 //? diag unresolved-method data
 //? diag unresolved-method qualified
@@ -77,4 +77,6 @@ class DelegateControl {
 //? diag unresolved-method boolean
 //? diag unresolved-method with
 //? diag unresolved-method prefix
+//? diag unresolved-method no_prefix
+//? diag unresolved-method ordinary
 //? diag exact

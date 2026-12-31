@@ -34,7 +34,7 @@ use syntax::{
 use crate::{
     lower::{class_supertypes, field_ty, lower_type_ref, method_sig, this_ty},
     members::MethodCandidate,
-    record_pattern::infer_type_args,
+    record_pattern::record_component_types,
     subtype::{find_super, is_assignable, lub},
     ty::Ty,
 };
@@ -3039,8 +3039,6 @@ impl<'a> InferCtx<'a> {
             }
             ast::Pattern::RecordPattern(it) => {
                 let record_ty = it.ty().map_or(Ty::Unknown, |t| self.lower_ty(&t));
-                // 记录组件 = 该类按声明顺序的实例字段。模式没写类型实参时从选择器的类型推断：
-                // `Box<String> b instanceof Box(var v)` 里的 `v` 是 String。
                 let mut components: Vec<Ty> = Vec::new();
                 let mut is_record = false;
                 let mut not_record = false;
@@ -3048,47 +3046,13 @@ impl<'a> InferCtx<'a> {
                     if let Some(data) = class_data(self.db, *class) {
                         if data.kind == ClassKind::Record {
                             is_record = true;
-                            let inferred;
-                            let effective: &[Ty] = if args.is_empty() {
-                                inferred = infer_type_args(self.db, self.platform, matched, *class);
-                                &inferred
-                            } else {
-                                args
-                            };
-                            let subst = crate::ty::Subst::for_member_access(
+                            components = record_component_types(
                                 self.db,
                                 self.platform,
+                                matched,
                                 *class,
-                                effective,
+                                args,
                             );
-                            let raw = effective.is_empty() && !data.type_params.is_empty();
-                            components = data
-                                .fields
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, f)| !f.flags.is_static())
-                                .map(|(idx, _)| {
-                                    field_ty(
-                                        self.db,
-                                        FieldId {
-                                            class: *class,
-                                            idx: idx as u32,
-                                        },
-                                    )
-                                })
-                                .map(|component| {
-                                    if raw {
-                                        component.erasure(self.db, self.platform)
-                                    } else {
-                                        let component = component.subst(&subst);
-                                        expr::call_inference::projected(
-                                            self.db,
-                                            self.platform,
-                                            &component,
-                                        )
-                                    }
-                                })
-                                .collect();
                         } else {
                             not_record = true;
                         }

@@ -533,7 +533,7 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(ty) = ctx.sema.type_of_expr(ctx.file, &expr) else {
         return;
     };
-    if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Void | Ty::Intersection(_)) {
+    if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Void) || ty.contains_intersection() {
         return;
     }
     // 所在的成员和语句

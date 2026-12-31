@@ -58,6 +58,7 @@ mod optionals;
 mod package_mismatch;
 mod pattern_rules;
 mod pattern_vars;
+mod permitted_args;
 mod placement;
 mod probable_bugs;
 mod raw_types;
@@ -1474,32 +1475,41 @@ fn unresolved_segment(path: &[ast::NameRef], name: &ast::NameRef) -> Diagnostic 
 /// `@see Foo`、`@throws Foo` 的第一段）。普通注释里的词不算：注释掉的代码不再用到它导入的类。
 pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     let mut used = FxHashSet::default();
-    let tokens = cu
-        .syntax()
-        .descendants_with_tokens()
-        .filter_map(|element| element.into_token());
-    for token in tokens {
-        match token.kind() {
-            SyntaxKind::IDENT => {
-                let in_import = token
-                    .parent_ancestors()
-                    .any(|n| n.kind() == SyntaxKind::IMPORT_DECL);
-                if !in_import {
+    // 只需要名字和是否位于 import 内，直接遍历绿树，不为每个 token 创建游标。
+    let green = cu.syntax().green();
+    let mut stack = vec![(green.children(), false)];
+    while let Some((children, in_import)) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        let in_import = *in_import;
+        let kind = SyntaxKind::from_u16(child.kind().0);
+        match child {
+            syntax::NodeOrToken::Node(node) => {
+                stack.push((
+                    node.children(),
+                    in_import || kind == SyntaxKind::IMPORT_DECL,
+                ));
+            }
+            syntax::NodeOrToken::Token(token) if kind == SyntaxKind::IDENT && !in_import => {
+                if !used.contains(token.text()) {
                     used.insert(token.text().to_owned());
                 }
             }
-            kind if kind.is_trivia()
-                && token.text().starts_with("/**")
-                && token.text() != "/**/" =>
+            syntax::NodeOrToken::Token(token)
+                if kind.is_trivia()
+                    && token.text().starts_with("/**")
+                    && token.text() != "/**/" =>
             {
-                for segment in ide_db::doc_links::doc_segments(&token) {
-                    let ty = match &segment.target {
+                for target in ide_db::doc_links::doc_targets(token.text()) {
+                    let ty = match target {
                         ide_db::doc_links::DocTarget::Type(path) => path,
                         ide_db::doc_links::DocTarget::Member { ty, .. } => ty,
                         _ => continue,
                     };
-                    if let Some(first) = ty.first() {
-                        used.insert(first.clone());
+                    if let Some(first) = ty.into_iter().next() {
+                        used.insert(first);
                     }
                 }
             }
@@ -8707,6 +8717,27 @@ class Main { Map<String, String> m; }
         assert!(
             !diags.iter().any(|(_, text)| text.contains("Map")),
             "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn import_usage_keeps_only_distinct_code_and_doc_names() {
+        let cu = ast::CompilationUnit::parse(
+            r#"
+import a.Unused;
+import static b.C.helper;
+/** {@link Link#run()} and {@link Link} */
+class Main {
+    // NotUsed
+    void run(Thing item) { item.run(); item.run(); }
+}
+"#,
+        )
+        .tree();
+        let expected = ["Link", "Main", "Thing", "item", "run"].map(str::to_owned);
+        assert_eq!(
+            used_identifiers(&cu),
+            expected.into_iter().collect::<FxHashSet<_>>()
         );
     }
 
@@ -18180,12 +18211,11 @@ public class SubImportingLombok extends BaseAnnotated {
             ],
             "{errors:?}"
         );
-        assert!(
-            !errors
-                .iter()
-                .any(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod),
-            "unqualified method calls on a Lombok superclass should stay suppressed: {errors:?}"
-        );
+        assert!(errors.contains(&(
+            "/app/SubOfAnnotated.java".to_owned(),
+            DiagnosticCode::UnresolvedMethod,
+            "missingLombokMethod".to_owned()
+        )));
     }
 
     #[test]
@@ -18243,7 +18273,7 @@ public class Custom {
     }
 
     #[test]
-    fn logging_only_lombok_reports_missing_unqualified_methods() {
+    fn lombok_class_reports_missing_unqualified_methods() {
         let errors = errors_in_all_files(
             r#"
 //- /lombok/extern/slf4j/Slf4j.java
@@ -18318,7 +18348,8 @@ class Uncertain {
                 "missingImplicit",
                 "missingExplicit",
                 "missingOuter",
-                "missingInherited"
+                "missingInherited",
+                "unmodelledLombokMember"
             ],
             "{errors:?}"
         );
@@ -18375,7 +18406,14 @@ import static missing.Utilities.*;
         names.sort_unstable();
         assert_eq!(
             names,
-            ["getAbsent", "getGone", "getMissing", "getRemoved"],
+            [
+                "getAbsent",
+                "getGone",
+                "getMissing",
+                "getPresent",
+                "getRemoved",
+                "missingOrdinary"
+            ],
             "{errors:?}"
         );
     }
@@ -18417,10 +18455,9 @@ public @interface Getter {}
         );
     }
 
-    /// Lombok 注解的类（简单名通过 import 解析）里，生成成员的查找仍然保持安静；
-    /// 但成员访问的接收者是别的类时照常检查。
+    /// Lombok 注解的类（简单名通过 import 解析）里，生成的成员不报；Lombok 不会生成的照常检查。
     #[test]
-    fn lombok_annotated_class_keeps_member_suppression() {
+    fn lombok_annotated_class_reports_only_what_lombok_does_not_add() {
         let diags = check(
             r#"
 //- /app/User.java
@@ -18457,6 +18494,10 @@ public interface Logger { void info(String message); }
         assert_eq!(
             diags,
             [
+                (
+                    DiagnosticCode::UnresolvedMethod,
+                    "unmodelledLombokMember".to_owned()
+                ),
                 (DiagnosticCode::UnresolvedMethod, "noSuchMethod".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "helper".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "setAge".to_owned()),
@@ -20421,11 +20462,10 @@ class C {
         assert_eq!(found, 1, "{missing:?}");
     }
 
-    /// 泛型 sealed 层次（GADT 写法）：选择器是写明类型的形参或局部变量，它的类型实参和子类型对
-    /// 父类型的参数化都是具体类型而且不同时，那个子类型不用写（javac 接受）。下面这些照旧报：
-    /// 子类型的参数化里有类型变量、原始类型或外层类实参，选择器的实参有类型变量、通配符，
-    /// 选择器的类型是推断出来的，去掉子类型之后仍然证明不了穷尽，或者 sealed 中间类型的子类型
-    /// 全都对不上（javac 仍要求覆盖它）。
+    /// 泛型 sealed 层次（GADT 写法）：子类型对父类型的参数化和选择器的类型实参对不上时，那个
+    /// 子类型不用写（javac 接受）。下面这些照旧报：继承链上有原始类型或外层类实参，选择器的类型是
+    /// 推断出来的，选择器是没有上界的类型变量或 `?`，去掉子类型之后仍然证明不了穷尽，或者 sealed
+    /// 中间类型的子类型全都对不上（javac 仍要求覆盖它）。
     #[test]
     fn exhaustive_switch_over_generic_sealed_hierarchy() {
         let count = |text: &str| {
@@ -20506,6 +20546,52 @@ class C {
         return switch (p) {
             case Q.U -> 1;
             case Q.V -> 2;
+        };
+    }
+}
+"#,
+            // recordComponent
+            r#"
+sealed interface Expr<T> permits Lit, Eq {}
+record Lit(int v) implements Expr<Integer> {}
+record Eq(int a) implements Expr<Boolean> {}
+record Box(Expr<Boolean> e) {}
+class C {
+    int f(Box b) {
+        return switch (b) {
+            case Box(Eq q) -> q.a();
+        };
+    }
+}
+"#,
+            // allImpossible: javac asks for one of the subtypes
+            r#"
+import java.util.List;
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B<X extends Number>(X x) implements F<X> {}
+class C {
+    int f(F<List<String>> s) {
+        return switch (s) {
+            case B<?> b -> 1;
+        };
+    }
+}
+"#,
+            // componentPatternOutsideHierarchy
+            r#"
+sealed interface F<T> permits A, B {}
+record A(E e) implements F<Integer> {}
+record B() implements F<String> {}
+interface Named {}
+sealed interface E permits E1, E2 {}
+record E1() implements E, Named {}
+record E2() implements E {}
+class C {
+    int f(F<Integer> s) {
+        return switch (s) {
+            case A(Named n) -> 1;
+            case A(E2 e) -> 2;
         };
     }
 }
@@ -20713,13 +20799,107 @@ class C {
     }
 }
 "#,
+            // rawBoundedRecord
+            r#"
+sealed interface F<T> permits A, B {}
+record A(int v) implements F<String> {}
+record B(int v) implements F<Integer> {}
+record Bounded<T extends Number>(F<T> f) {}
+class C {
+    int f(Bounded s) {
+        return switch (s) {
+            case Bounded(B b) -> 1;
+        };
+    }
+}
+"#,
+            // wildcardBoundedRecord
+            r#"
+sealed interface F<T> permits A, B {}
+record A(int v) implements F<String> {}
+record B(int v) implements F<Integer> {}
+record Bounded<T extends Number>(F<T> f) {}
+class C {
+    int f(Bounded<?> s) {
+        return switch (s) {
+            case Bounded<?>(B b) -> 1;
+        };
+    }
+}
+"#,
+            // inferredBoundedRecord
+            r#"
+sealed interface F<T> permits A, B {}
+record A(int v) implements F<String> {}
+record B(int v) implements F<Integer> {}
+record Bounded<T extends Number>(F<T> f) {}
+class C {
+    int f(Bounded<?> s) {
+        return switch (s) {
+            case Bounded(B b) -> 1;
+        };
+    }
+}
+"#,
+            // writtenWildcard
+            r#"
+sealed interface F<T> permits A, B, P {}
+record A(int v) implements F<String> {}
+record B(int v) implements F<Integer> {}
+record P<T>(T first, F<T> second) implements F<T> {}
+class C {
+    int f(F<Integer> s) {
+        return switch (s) {
+            case B b -> 1;
+            case P<?>(var a, B b) -> 2;
+            case P<?>(var a, P<?> b) -> 3;
+        };
+    }
+}
+"#,
+            // wildcardAndParameterBounds
+            r#"
+sealed interface F<T> permits A, B {}
+record A() implements F<String> {}
+record B<X extends Number>(X x) implements F<X> {}
+class C {
+    int f(F<? extends String> s) {
+        return switch (s) {
+            case A a -> 1;
+        };
+    }
+}
+"#,
         ] {
             assert_eq!(count(text), 1, "{text}");
         }
-        // javac 接受，这里保守地照旧报：实参里嵌着通配符，记录组件的类型
-        for text in [
-            // nestedWildcard
-            r#"
+        // 组件的 sealed 类型有很多子类型
+        let names: Vec<String> = (0..300).map(|i| format!("E{i}")).collect();
+        let records: String = names
+            .iter()
+            .map(|n| format!("record {n}() implements E {{}}\n"))
+            .collect();
+        let cases: String = names
+            .iter()
+            .map(|n| format!("            case A({n} e) -> 1;\n"))
+            .collect();
+        let many = format!(
+            "sealed interface F<T> permits A, B {{}}
+record A(E e) implements F<Integer> {{}}
+record B() implements F<String> {{}}
+sealed interface E permits {} {{}}
+{records}class C {{
+    int f(F<Integer> s) {{
+        return switch (s) {{
+{cases}        }};
+    }}
+}}
+",
+            names.join(", ")
+        );
+        assert_eq!(count(&many), 0);
+        // javac 接受，这里保守地照旧报：实参里嵌着通配符
+        let nested_wildcard = r#"
 import java.util.List;
 sealed interface W<T> permits WC, WD {}
 final class WC implements W<List<String>> {}
@@ -20731,24 +20911,8 @@ class C {
         };
     }
 }
-"#,
-            // recordComponent
-            r#"
-sealed interface Expr<T> permits Lit, Eq {}
-record Lit(int v) implements Expr<Integer> {}
-record Eq(int a) implements Expr<Boolean> {}
-record Box(Expr<Boolean> e) {}
-class C {
-    int f(Box b) {
-        return switch (b) {
-            case Box(Eq q) -> q.a();
-        };
-    }
-}
-"#,
-        ] {
-            assert_eq!(count(text), 1, "{text}");
-        }
+"#;
+        assert_eq!(count(nested_wildcard), 1);
     }
 
     /// 选择器是 sealed 类型、子类型里有枚举时，限定名写出的枚举常量全列出也算覆盖了那个枚举
@@ -24839,6 +25003,34 @@ class UU7 { void m() { for (final int _; ; ) { break; } } }
             DiagnosticCode::SyntaxError,
         );
         assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    /// 资源变量没有初值时报一条；括号还没写完时只有语法错误。
+    #[test]
+    fn unfinished_resources_report_once() {
+        let codes = |resource: &str| -> Vec<DiagnosticCode> {
+            let text = format!(
+                "class X implements AutoCloseable {{ public void close() {{}} void m() {{ try {resource} }} }}"
+            );
+            check(&text)
+                .into_iter()
+                .map(|(code, _)| code)
+                .filter(|code| {
+                    matches!(
+                        code,
+                        DiagnosticCode::InvalidDeclaration | DiagnosticCode::SyntaxError
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(codes("(X x) {}"), [DiagnosticCode::InvalidDeclaration]);
+        assert_eq!(
+            codes("(X x /* = */ ; X y = x) {}"),
+            [DiagnosticCode::InvalidDeclaration]
+        );
+        assert_eq!(codes("(X x = ) {}"), [DiagnosticCode::SyntaxError]);
+        assert_eq!(codes("(X _) {}"), [DiagnosticCode::SyntaxError]);
+        assert_eq!(codes("(X x {}"), [DiagnosticCode::SyntaxError]);
     }
 
     /// 局部 enum / interface 从 Java 16 开始才有；局部记录已经按 16 门控。

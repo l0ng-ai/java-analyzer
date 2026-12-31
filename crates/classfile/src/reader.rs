@@ -75,7 +75,7 @@ pub struct ClassFile {
     pub annotations: Vec<String>,
     /// 注解类型上 `@Target` 的取值（`ElementType` 的常量名）；没有 `@Target` 时为 `None`
     pub annotation_targets: Option<Vec<String>>,
-    /// 类上空值默认值注解的元素值（见 [`AnnotationArgs`]）
+    /// 类上空值默认值注解和 `@Repeatable` 的元素值（见 [`AnnotationArgs`]）
     pub annotation_args: Vec<AnnotationArgs>,
     pub deprecated: bool,
     pub source_file: Option<String>,
@@ -119,7 +119,7 @@ pub struct MethodInfo {
     pub has_annotation_default: bool,
 }
 
-/// 带参数的空值默认值注解（`@DefaultQualifier`、Eclipse 的 `@NonNullByDefault`）和 `@Contract` 的元素值。
+/// 带参数的空值默认值注解（`@DefaultQualifier`、Eclipse 的 `@NonNullByDefault`）、`@Repeatable` 和 `@Contract` 的元素值。
 /// 别的注解只记类型描述符，不读元素值。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AnnotationArgs {
@@ -130,8 +130,11 @@ pub struct AnnotationArgs {
     pub elements: Vec<(String, Vec<String>)>,
 }
 
-/// 元素值要读出来的注解：空值默认值的作用位置、方法对实参的约定写在元素值里。
+/// 元素值要读出来的注解：空值默认值的作用位置、可重复注解的容器、方法对实参的约定写在元素值里。
 fn wants_args(desc: &str) -> bool {
+    if desc == "Ljava/lang/annotation/Repeatable;" {
+        return true;
+    }
     let name = desc.strip_suffix(';').unwrap_or(desc);
     let simple = name.rsplit(['/', '$']).next().unwrap_or(name);
     matches!(simple, "DefaultQualifier" | "NonNullByDefault" | "Contract")

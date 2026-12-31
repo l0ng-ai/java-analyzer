@@ -16,9 +16,9 @@
 //! 类体的初值在静态初始化里执行。静态字段初值和静态初始化块不能声明 `throws`。
 //!
 //! 只报能确定的情形，下面这些一律跳过：
-//! - 目标函数式接口确定不了的 lambda（类型未知、重载里有多个个数相同的候选、
+//! - 目标函数式接口确定不了的 lambda（类型未知、形状合得上的重载里有一个允许这个异常、
 //!   接口方法的 `throws` 是类型变量）；
-//! - 抛出的类型是类型变量，或者任何一步解析不出来；
+//! - 调用抛出的类型是没推断出来的类型变量，或者任何一步解析不出来；
 //! - 标了 Lombok `@SneakyThrows` 的方法，以及可能有 Lombok 生成构造器的类。
 
 use std::{cell::RefCell, sync::Arc};
@@ -368,10 +368,7 @@ impl<'a> Checker<'a> {
                 }
                 // lambda 体里的异常由函数式接口方法的 `throws` 决定
                 SyntaxKind::LAMBDA_EXPR => {
-                    let declared = self.lambda_throws(&ancestor, result)?;
-                    return Some(declared.iter().any(|declared| {
-                        is_subtype(self.db, self.view.platform, thrown, declared)
-                    }));
+                    return self.target_covers(&ancestor, result, thrown);
                 }
                 SyntaxKind::TRY_STMT => {
                     let try_stmt = ast::TryStmt::cast(ancestor.clone())?;
@@ -555,6 +552,21 @@ fn union_alternatives(ty: &ast::Type) -> Vec<ast::Type> {
     }
 }
 
+/// The `return` statements of the lambda whose body is `block`, without those of nested ones.
+fn own_returns(block: &ast::Block) -> impl Iterator<Item = ast::ReturnStmt> + '_ {
+    block
+        .syntax()
+        .descendants()
+        .filter_map(ast::ReturnStmt::cast)
+        .filter(move |it| {
+            let nested = it.syntax().ancestors().skip(1).find(|n| {
+                n == block.syntax()
+                    || matches!(n.kind(), SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY)
+            });
+            nested.as_ref() == Some(block.syntax())
+        })
+}
+
 fn strip_parens(expr: ast::Expr) -> Option<ast::Expr> {
     match expr {
         ast::Expr::ParenExpr(paren) => strip_parens(paren.expr()?),
@@ -563,33 +575,107 @@ fn strip_parens(expr: ast::Expr) -> Option<ast::Expr> {
 }
 
 impl Checker<'_> {
-    /// lambda 的目标函数式接口方法声明的 `throws`。确定不了目标时返回 `None`。
-    fn lambda_throws(&self, lambda: &SyntaxNode, result: &InferenceResult) -> Option<Vec<Ty>> {
-        // 作为实参的 lambda（可以带括号）：同名、实参个数相同的候选只有一个时，目标类型才是确定的
-        let arg_list = lambda
+    /// Whether the function type that a lambda or method reference implements allows `thrown`.
+    /// `None` when it is not known, or when the overloads that the lambda fits do not agree.
+    fn target_covers(
+        &self,
+        lambda: &SyntaxNode,
+        result: &InferenceResult,
+        thrown: &Ty,
+    ) -> Option<bool> {
+        let targets = self.lambda_throws(lambda, result)?;
+        let mut covers = targets
+            .iter()
+            .map(|declared| self.any_covers(declared, thrown));
+        let first = covers.next()?;
+        covers.all(|other| other == first).then_some(first)
+    }
+
+    fn any_covers(&self, declared: &[Ty], thrown: &Ty) -> bool {
+        declared
+            .iter()
+            .any(|declared| is_subtype(self.db, self.view.platform, thrown, declared))
+    }
+
+    /// lambda 的目标函数式接口方法声明的 `throws`，形状合得上的其他重载的也各算一份。确定不了时返回 `None`。
+    fn lambda_throws(&self, lambda: &SyntaxNode, result: &InferenceResult) -> Option<Vec<Vec<Ty>>> {
+        let mut targets = vec![self.function_throws(result.type_of(lambda.text_range())?)?];
+        // 作为实参的 lambda（可以带括号）
+        let arg = lambda
             .ancestors()
-            .skip(1)
-            .find(|n| n.kind() != SyntaxKind::PAREN_EXPR)
-            .filter(|p| p.kind() == SyntaxKind::ARG_LIST);
-        if let Some(arg_list) = arg_list {
-            let n_args = arg_list
-                .children()
-                .filter(|c| ast::Expr::can_cast(c.kind()))
-                .count();
-            let info = result.call_info(arg_list.text_range())?;
-            let same_arity = info
+            .take_while(|n| n == lambda || n.kind() == SyntaxKind::PAREN_EXPR)
+            .last()?;
+        if let Some(list) = arg.parent().and_then(ast::ArgList::cast) {
+            let n_args = list.args().count();
+            let idx = list.args().position(|a| *a.syntax() == arg)?;
+            let info = result.call_info(list.syntax().text_range())?;
+            let same_arity: Vec<_> = info
                 .candidates
                 .iter()
                 .filter(|candidate| {
                     let sig = method_sig(self.db, candidate.id);
                     sig.params.len() == n_args || sig.varargs
                 })
-                .count();
-            if same_arity != 1 {
-                return None;
+                .collect();
+            if same_arity.len() != 1 {
+                let chosen = info.chosen.filter(|_| info.choice_certain)?;
+                if !hierarchy_is_resolved(self.db, chosen.class) {
+                    return None;
+                }
+                for candidate in same_arity.iter().filter(|c| c.id != chosen) {
+                    let sig = method_sig(self.db, candidate.id);
+                    let formal = match sig.params.get(idx).or(sig.params.last())? {
+                        Ty::Array(element) if sig.varargs => element,
+                        formal => formal,
+                    };
+                    if self.may_accept(formal, lambda, result)? {
+                        targets.push(self.function_throws(&formal.subst(&candidate.subst))?);
+                    }
+                }
             }
         }
-        let target = result.type_of(lambda.text_range())?;
+        Some(targets)
+    }
+
+    /// Whether a parameter of type `formal` may take the lambda or method reference `arg`: it is a
+    /// functional interface, and the shape of the lambda does not rule it out (JLS 15.12.2.1).
+    fn may_accept(&self, formal: &Ty, arg: &SyntaxNode, result: &InferenceResult) -> Option<bool> {
+        let class = match formal {
+            Ty::Class(class, _) => *class,
+            Ty::Primitive(_) | Ty::Array(_) => return Some(false),
+            _ => return None,
+        };
+        if !hierarchy_is_resolved(self.db, class) {
+            return None;
+        }
+        let Some(method) = hir::functional_method(self.db, self.view.platform, formal) else {
+            return Some(false);
+        };
+        let Some(lambda) = ast::LambdaExpr::cast(arg.clone()) else {
+            return Some(true);
+        };
+        let sig = method_sig(self.db, method.id);
+        let mut params = lambda.param_list().into_iter().flat_map(|p| p.params());
+        if params.clone().count() != sig.params.len() {
+            return Some(false);
+        }
+        if let Some(body) = lambda.body_expr() {
+            // the type of the body counts only when all parameters have written types
+            let is_void = params.all(|p| p.ty().is_some())
+                && result.type_of(body.syntax().text_range()) == Some(&Ty::Void);
+            return Some(sig.ret == Ty::Void || !is_void);
+        }
+        let block = lambda.body_block()?;
+        let mut returns = own_returns(&block).peekable();
+        Some(if returns.peek().is_some() {
+            returns.any(|it| it.expr().is_some()) == (sig.ret != Ty::Void)
+        } else {
+            sig.ret == Ty::Void || block_completes(Some(self.view), &block) != Some(true)
+        })
+    }
+
+    /// The `throws` of the function type of `target`, when all of them are classes.
+    fn function_throws(&self, target: &Ty) -> Option<Vec<Ty>> {
         if target.contains_unknown() {
             return None;
         }
@@ -609,6 +695,78 @@ impl Checker<'_> {
             return None;
         }
         Some(throws)
+    }
+
+    /// `<E extends Throwable> void run(Task<E> task) throws E`: what the body of the lambda throws
+    /// are lower bounds of `E` (JLS 18.2.5), so the call throws at least that, provided that all
+    /// overloads with this number of parameters have it so.
+    fn thrown_by_lambdas(
+        &self,
+        list: &ast::ArgList,
+        info: &hir::CallInfo,
+        result: &InferenceResult,
+        depth: u32,
+    ) -> Vec<Ty> {
+        let mut out = Vec::new();
+        if depth >= MAX_DEPTH || !info.choice_certain {
+            return out;
+        }
+        let n_args = list.args().count();
+        // what the interface method throws besides `E`, when it passes `E` on to the call
+        let besides = |method: MethodId, idx: usize| {
+            let sig = method_sig(self.db, method);
+            let formal = sig.params.get(idx).filter(|_| !sig.varargs)?;
+            let function = hir::functional_method(self.db, self.view.platform, formal)?;
+            let (passed, others): (Vec<Ty>, Vec<Ty>) = function
+                .throws_tys(self.db, self.view.platform)
+                .into_iter()
+                .partition(|ty| {
+                    matches!(ty, Ty::TypeParam(p) if p.owner == hir::GenericOwner::Method(method))
+                });
+            let certain = passed.len() == 1
+                && sig.throws.contains(&passed[0])
+                && others.iter().all(|ty| matches!(ty, Ty::Class(..)));
+            certain.then_some(others)
+        };
+        for (idx, arg) in list.args().enumerate() {
+            let Some(ast::Expr::LambdaExpr(lambda)) = strip_parens(arg) else {
+                continue;
+            };
+            let besides: Option<Vec<Vec<Ty>>> = info
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    let sig = method_sig(self.db, candidate.id);
+                    sig.params.len() == n_args || sig.varargs
+                })
+                .map(|candidate| besides(candidate.id, idx))
+                .collect();
+            let Some(besides) = besides else {
+                continue;
+            };
+            let body = lambda
+                .body_expr()
+                .map(|e| e.syntax().clone())
+                .or_else(|| lambda.body_block().map(|b| b.syntax().clone()));
+            if let Some(body) = body {
+                let mut thrown = self.thrown_in(&[body], result, depth + 1).types;
+                thrown.retain(|ty| !besides.iter().any(|declared| self.any_covers(declared, ty)));
+                out.extend(thrown);
+            }
+        }
+        out
+    }
+
+    /// Whether the exception in a `throw` is checked. A type variable is what its first bound is.
+    fn thrown_checkedness(&self, ty: &Ty) -> Option<bool> {
+        let mut ty = ty.clone();
+        for _ in 0..MAX_DEPTH {
+            let Ty::TypeParam(param) = ty else {
+                return self.checkedness(&ty);
+            };
+            ty = hir::type_param_bounds(self.db, param).first()?.clone();
+        }
+        None
     }
 
     /// 构造器没有显式 `this(...)` / `super(...)` 时，隐式 `super()` 调用的那个父类无参
@@ -893,11 +1051,16 @@ impl Checker<'_> {
                     }
                 }
                 // 选中的方法在这次调用里抛出的异常（类型实参已经代换进去）。代换之后
-                // 还是类型变量、或者调用本身不确定时保守地不报
+                // 还是类型变量、或者调用本身不确定时保守地不报，只报 lambda 体确定会让它抛出的
                 match &info.throws {
                     Some(throws) => {
                         for ty in throws {
                             add(&mut out, &mut complete, range, ty.clone());
+                        }
+                        if throws.iter().any(|ty| !matches!(ty, Ty::Class(..))) {
+                            for ty in self.thrown_by_lambdas(&arg_list, info, result, depth) {
+                                out.push((range, ty));
+                            }
                         }
                     }
                     None => complete = false,
@@ -927,6 +1090,14 @@ impl Checker<'_> {
                 else {
                     return (out, false);
                 };
+                let add = |out: &mut Vec<(TextRange, Ty)>, complete: &mut bool, range, ty: Ty| {
+                    let checked = self.thrown_checkedness(&ty);
+                    // what else a type variable stands for is not known
+                    *complete &= checked.is_some() && matches!(ty, Ty::Class(..));
+                    if checked == Some(true) {
+                        out.push((range, ty));
+                    }
+                };
                 match &expr {
                     ast::Expr::NewExpr(new_expr) => {
                         // 匿名子类的类型不是写出来的那个类
@@ -955,7 +1126,7 @@ impl Checker<'_> {
                         None => complete = false,
                     },
                     ast::Expr::CastExpr(cast) => match cast.ty().map(|ty| self.resolve_type(&ty)) {
-                        Some(ty @ Ty::Class(..)) if !ty.contains_unknown() => {
+                        Some(ty @ (Ty::Class(..) | Ty::TypeParam(_))) if !ty.contains_unknown() => {
                             add(&mut out, &mut complete, expr.syntax().text_range(), ty)
                         }
                         _ => complete = false,
@@ -1042,6 +1213,17 @@ impl Checker<'_> {
                         let explicit = decl
                             .and_then(|d| d.ancestors().find_map(ast::LocalVarDecl::cast))
                             .and_then(|d| d.ty())
+                            .is_some_and(|ty| ty.syntax().text() != "var");
+                        if explicit {
+                            declared(&local.ty)
+                        } else {
+                            unknown
+                        }
+                    }
+                    LocalKind::Pattern => {
+                        let explicit = decl
+                            .and_then(|d| d.ancestors().find_map(ast::TypePattern::cast))
+                            .and_then(|p| p.ty())
                             .is_some_and(|ty| ty.syntax().text() != "var");
                         if explicit {
                             declared(&local.ty)
@@ -1494,11 +1676,7 @@ pub fn hypothetical_exception_is_handled(
         .find(|node| node.kind() == site.kind() && node.text_range() == site.text_range())?;
     let result = body.result(&view);
     if site.kind() == SyntaxKind::METHOD_REF {
-        return checker.lambda_throws(site, &result).map(|throws| {
-            throws
-                .iter()
-                .any(|declared| is_subtype(db, view.platform, thrown, declared))
-        });
+        return checker.target_covers(site, &result, thrown);
     }
     checker.is_handled(site, &body.node, &result, thrown)
 }
@@ -1600,14 +1778,9 @@ impl Checker<'_> {
             {
                 continue;
             }
-            let Some(declared) = self.lambda_throws(&node, result) else {
-                continue;
-            };
             for thrown in self.method_throws(method) {
                 if self.checkedness(&thrown) == Some(true)
-                    && !declared
-                        .iter()
-                        .any(|declared| is_subtype(self.db, self.view.platform, &thrown, declared))
+                    && self.target_covers(&node, result, &thrown) == Some(false)
                 {
                     out.push((node.text_range(), name.to_string(), thrown));
                 }

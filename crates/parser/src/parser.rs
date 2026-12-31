@@ -28,7 +28,9 @@ impl<'t> Parser<'t> {
         Parser {
             inp,
             pos: 0,
-            events: Vec::new(),
+            // 按每个输入 token 一个消费事件、一对节点边界估算。
+            // 超大文件和未消费完的片段只预留前一部分，按需扩容。
+            events: Vec::with_capacity(inp.len().min(16 * 1024) * 3),
             steps: Cell::new(0),
             no_lambda: false,
             unclosed_at: [None; 2],

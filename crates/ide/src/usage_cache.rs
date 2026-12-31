@@ -133,6 +133,19 @@ struct Entry {
 }
 
 impl UsageCache {
+    /// Drops what was found in `window`, after its content was replaced (no query still uses the old one).
+    pub(crate) fn forget(&self, window: WindowScope) {
+        let mut state = self.0.lock().unwrap();
+        let State { entries, cost, .. } = &mut *state;
+        entries.retain(|(_, _, scope), entry| {
+            let keep = *scope != window;
+            if !keep {
+                *cost -= entry.references.len() + ENTRY_COST;
+            }
+            keep
+        });
+    }
+
     /// 文件的文本换掉之后调用（这时已经没有查询还在用旧的文本）。
     pub(crate) fn edited(&self, file: SourceFile, before: Arc<str>) {
         let mut state = self.0.lock().unwrap();
@@ -1786,6 +1799,117 @@ public class Q { public void hit() {} }
         // A class of the JDK is for everyone
         let object = hir::lookup_class(db, hir::Platform::of_workspace(db), "java/lang/Object");
         assert_eq!(hir::modules_using(db, object.unwrap()), None);
+    }
+
+    /// A window sees another file while it has it open, and `Mid` is a `Base` for `Kid` only while
+    /// some window has both folders open.
+    #[test]
+    fn usages_follow_what_the_window_sees() {
+        let mut project = Project::of(
+            r#"
+//- /x/p/Base.java
+package p;
+public class Base { public int run() { return 1; } }
+//- /x/p/Kid.java
+package p;
+class Kid { int use(Mid m, Base b) { return m.run() + b.run(); } }
+//- /y/p/Mid.java
+package p;
+public class Mid extends Base {}
+//- /y/q/Other.java
+package q;
+class Other { int use() { return new p.Base().run(); } }
+"#,
+        );
+        let id = |path| FileId(project.id(path) as u32);
+        let (base, other) = (id("/x/p/Base.java"), id("/y/q/Other.java"));
+        let offset = project.files[base.0 as usize].1.find("run").unwrap() as u32;
+        let position = FilePosition {
+            file_id: base,
+            offset: offset.into(),
+        };
+        let mut count = |windows: &[(u64, &[&str], &[FileId])]| {
+            let windows = windows.iter().map(|(window, roots, open)| {
+                let files = base_db::WindowFiles {
+                    roots: roots.iter().map(|root| (*root).into()).collect(),
+                    open: open.iter().copied().collect(),
+                };
+                (*window, Arc::default(), files)
+            });
+            project.host.set_windows(windows.collect());
+            let scope = project.host.window_scope(1);
+            let analysis = project.host.analysis(scope);
+            let found = analysis.find_all_refs(position, false).unwrap().unwrap();
+            let fresh = analysis
+                .with_db(|db| references::find_all_refs(db, scope, position, false))
+                .unwrap();
+            assert_eq!(found, fresh.unwrap());
+            (found.len(), project.host.usages.clone())
+        };
+        let both = (2, &["/x", "/y"][..], &[][..]);
+        for _ in 0..2 {
+            assert_eq!(count(&[(1, &["/x"], &[]), both]).0, 2);
+            assert_eq!(count(&[(1, &["/x"], &[other]), both]).0, 3);
+            assert_eq!(count(&[(1, &["/x"], &[]), both, (3, &["/y"], &[])]).0, 2);
+            assert_eq!(count(&[(1, &["/x"], &[]), (3, &["/y"], &[])]).0, 1);
+            assert_eq!(count(&[(1, &["/x", "/y"], &[]), (3, &["/y"], &[])]).0, 3);
+        }
+        let (_, before) = count(&[(1, &["/x"], &[]), both]);
+        let (_, after) = count(&[(1, &["/x"], &[]), both]);
+        assert!(Arc::ptr_eq(&before, &after));
+    }
+
+    /// Opening a file of another project only makes the window that opens it search again.
+    #[test]
+    fn an_open_file_leaves_the_usages_of_other_windows() {
+        let mut files = String::from("//- /y/q/Other.java\npackage q;\nclass Other {}\n");
+        for root in ["x", "z"] {
+            files += &format!("//- /{root}/p/Base.java\npackage p;\npublic class Base {{ public int run() {{ return 1; }} }}\n");
+            for i in 0..5 {
+                files += &format!("//- /{root}/p/U{i}.java\npackage p;\nclass U{i} {{ int use(Base b) {{ return b.run(); }} }}\n");
+            }
+        }
+        let mut project = Project::of(&files);
+        let id = |path| FileId(project.id(path) as u32);
+        let bases = [id("/x/p/Base.java"), id("/z/p/Base.java")];
+        let other = id("/y/q/Other.java");
+        let offset = project.files[bases[0].0 as usize].1.find("run").unwrap() as u32;
+        let open = |host: &mut AnalysisHost, tabs: &[FileId]| {
+            let window = |number, root: &str, tabs: &[FileId]| {
+                let files = base_db::WindowFiles {
+                    roots: vec![root.into()],
+                    open: tabs.iter().copied().collect(),
+                };
+                (number, Arc::default(), files)
+            };
+            let own = window(1, "/x", tabs);
+            host.set_windows(vec![own, window(2, "/y", &[]), window(3, "/z", &[])]);
+        };
+        // How many files are parsed or checked for it
+        let count = |host: &AnalysisHost, window, file_id| {
+            let analysis = host.analysis(host.window_scope(window));
+            let position = FilePosition {
+                file_id,
+                offset: offset.into(),
+            };
+            let (found, executed, validated) =
+                analysis.record_query_events(|a| a.find_all_refs(position, false).unwrap());
+            assert_eq!(found.unwrap().len(), 5);
+            executed.count("parse") + validated.count("parse")
+        };
+        open(&mut project.host, &[]);
+        assert_eq!(count(&project.host, 3, bases[1]), 6);
+        assert_eq!(count(&project.host, 1, bases[0]), 6);
+        for tabs in [&[other][..], &[], &[other]] {
+            open(&mut project.host, tabs);
+            // Only the file it is asked in
+            assert!(count(&project.host, 3, bases[1]) <= 1, "{tabs:?}");
+            assert_eq!(count(&project.host, 1, bases[0]), 6, "{tabs:?}");
+            let state = project.host.usages.0.lock().unwrap();
+            let entries = state.entries.values();
+            let cost = entries.map(|entry| entry.references.len() + super::ENTRY_COST);
+            assert_eq!(state.cost, cost.sum::<usize>());
+        }
     }
 
     #[test]

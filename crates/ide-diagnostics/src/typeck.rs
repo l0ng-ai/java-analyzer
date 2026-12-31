@@ -30,12 +30,15 @@ use hir::{
     Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use crate::{hierarchy_is_resolved, view::View, Diagnostic, DiagnosticCode, Severity};
+use crate::{
+    hierarchy_is_resolved, permitted_args, view::View, Diagnostic, DiagnosticCode, Severity,
+};
 use ide_db::overrides::{
     erase_if, is_raw, overridden_methods, overridden_methods_of, raw_inherited_from_ty, same_ty,
     visibility_rank, OverrideSource,
@@ -3195,7 +3198,7 @@ fn inherited_methods_from_ty(
 ) -> Option<Vec<InheritedMethod>> {
     let mut res = Vec::new();
     let raw = raw_inherited_from_ty(db, root);
-    for ty in all_super_tys(db, platform, root) {
+    for ty in hir::member_super_tys(db, platform, root) {
         let Ty::Class(owner, args) = &ty else {
             continue;
         };
@@ -3898,10 +3901,11 @@ fn is_unrelated_overload(
         && certainly_not_overriding(db, concrete.id, abstract_method.id)
 }
 
-/// 父类里的具体方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
+/// 父类里的方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
 /// direct implementation，按方法所在类看到的签名判断）。`B<E extends Number>` 的
 /// `on(Number)` 靠擦除覆写 `A<E>.on(E)`，到 `C extends B<Integer>` 里代换成 `on(Integer)` 后
-/// 形参就对不上了，仍然算实现。
+/// 形参就对不上了，仍然算实现。覆写它的方法自己也是抽象的（`abstract class B<T> implements A<String>`
+/// 重新声明 `put(String)`）时，只要求实现那一个。
 ///
 /// 和 javac 一样只看沿父类链最近的那个覆写方法，在它自己的类里连返回类型一起检查，到子类里
 /// 再查一遍（`Check.checkOverride`）：静态、访问级别更窄、返回类型不兼容的都不算。在子类里
@@ -3932,7 +3936,6 @@ fn implemented_in_superclass(
         return false;
     };
     if concrete.owner == class
-        || concrete.is_abstract()
         || concrete.flags.is_static()
         || param_keys_match(&concrete.keys, &abstract_method.keys)
         || concrete.rank() < abstract_method.rank()
@@ -4919,8 +4922,8 @@ enum CoveragePattern {
     Unconditional,
     /// 类型模式
     Type(Ty),
-    /// 记录模式：记录类型和每个组件的子模式
-    Record(ClassId, Vec<CoveragePattern>),
+    /// 记录模式：记录类型、写出的类型实参和每个组件的子模式
+    Record(ClassId, Arc<[Ty]>, Vec<CoveragePattern>),
 }
 
 /// 把语法里的模式解析成 [`CoveragePattern`]。类型说不准（未知类型、类型变量等）时返回
@@ -4942,14 +4945,14 @@ fn coverage_pattern(
         }
         ast::Pattern::RecordPattern(record) => {
             let ty = sema.resolve_type(file, &record.ty()?);
-            let Ty::Class(class, _) = ty else {
+            let Ty::Class(class, args) = ty else {
                 return None;
             };
             let subs = record
                 .patterns()
                 .map(|sub| coverage_pattern(sema, file, &sub))
                 .collect::<Option<Vec<_>>>()?;
-            Some(CoveragePattern::Record(class, subs))
+            Some(CoveragePattern::Record(class, args, subs))
         }
     }
 }
@@ -5033,9 +5036,8 @@ fn runtime_leaves_until(
     Some(leaves)
 }
 
-/// `sub` 对 `sealed` 的参数化和选择器的实参 `args` 在某个位置上都是具体的类类型（不含
-/// 类型变量、通配符、原始类型）而且不同：`sub` 的值不可能是 `sealed<args>`。说不准时返回
-/// `false`。
+/// 不管 `sub` 自己的类型参数取什么，它对 `sealed` 的参数化都和选择器的实参 `args` 对不上：
+/// `sub` 的值不可能是 `sealed<args>`。说不准时返回 `false`。
 fn type_args_conflict(
     db: &dyn Db,
     platform: hir::Platform,
@@ -5079,39 +5081,22 @@ fn type_args_conflict(
     else {
         return false;
     };
-    // 同一个类型变量层层填进多个位置时，代换出来的类型会指数增长：太大的不比
-    let mut budget = 64;
-    found.len() == args.len()
-        && found.iter().zip(args).any(|(a, b)| {
-            fully_concrete(db, a, &mut budget)
-                && fully_concrete(db, b, &mut budget)
-                && !(is_subtype(db, platform, a, b) && is_subtype(db, platform, b, a))
-        })
+    permitted_args::exclude(db, platform, sub, &found, args)
 }
 
-/// 类类型，自己和嵌套的实参都没有类型变量、通配符、数组，也不是原始类型。走过的节点数
-/// 超过 `budget` 时返回 `false`
-fn fully_concrete(db: &dyn Db, ty: &Ty, budget: &mut u32) -> bool {
-    let Ty::Class(class, args) = ty else {
-        return false;
-    };
-    if *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-    // 实参个数和类型参数个数要一致：多出来的是外层类的实参，可能按名字对错了外层类
-    class_header(db, *class).is_some_and(|d| args.len() == d.type_params.len())
-        && args.iter().all(|arg| fully_concrete(db, arg, budget))
-}
-
-/// 选择器是写明了类型的形参或局部变量（不是 `var`）：类型实参就是声明写的。推断出来的类型
+/// 选择器是写明了类型的形参或局部变量（不是 `var`），或者非泛型类的字段、无参方法（记录的
+/// 访问器），类型里没有类型变量：类型实参就是声明写的。推断出来的类型
 /// （条件表达式、switch 结果、原始类型的成员、未经检查的调用）实参可能过窄，不用来去掉子类型
 fn selector_type_declared(
+    db: &dyn Db,
     body: &SyntaxNode,
     result: &InferenceResult,
     scrutinee: &ast::Expr,
 ) -> bool {
     let expr = strip_parens(scrutinee.syntax().clone());
+    if let Some(declared) = declared_member_type(db, result, &expr) {
+        return !declared.mentions_params_where(&|_| true);
+    }
     let Some((name, false)) = referenced_name(&expr) else {
         return false;
     };
@@ -5142,6 +5127,30 @@ fn selector_type_declared(
     }
 }
 
+/// 字段访问或无参方法调用声明的类型。只看非泛型类的成员：泛型类的成员经过原始类型访问时类型会
+/// 被擦除，有实参的调用可能经过未经检查的转换，返回类型也会被擦除
+fn declared_member_type(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode) -> Option<Ty> {
+    let plain = |class: ClassId| {
+        std::iter::successors(Some(class), |class| hir::outer_class(db, *class))
+            .all(|class| class_header(db, class).is_some_and(|data| data.type_params.is_empty()))
+    };
+    if let Some(call) = ast::MethodCall::cast(expr.clone()) {
+        let Some(Resolution::Method(method)) =
+            result.resolution(call.name_ref()?.syntax().text_range())
+        else {
+            return None;
+        };
+        let sig = method_sig(db, *method);
+        return (plain(method.class) && sig.params.is_empty() && sig.n_type_params == 0)
+            .then(|| sig.ret.clone());
+    }
+    let (name, _) = referenced_name(expr)?;
+    match result.resolution(name.text_range()) {
+        Some(Resolution::Field(field)) if plain(field.class) => Some(hir::field_ty(db, *field)),
+        _ => None,
+    }
+}
+
 /// `root` 的 permits 树上的类（含它自己），包括 sealed 的中间类型。
 /// 和 `runtime_leaves_until` 一样只往 sealed 的抽象类 / 接口下走；类太多时返回 `None`。
 fn permits_tree(db: &dyn Db, root: ClassId) -> Option<FxHashSet<ClassId>> {
@@ -5167,6 +5176,69 @@ fn permits_tree(db: &dyn Db, root: ClassId) -> Option<FxHashSet<ClassId>> {
     Some(nodes)
 }
 
+/// `narrow` 时记录 `class` 的组件类型：类型参数按 `rows` 里的记录模式写出的实参代换，没写的从
+/// 这一列的类型 `matched` 推断，`Pair<A>(A a, Expr<A> e)` 当 `Expr<String>` 时 `e` 是
+/// `Expr<String>`。组件类型的实参和 javac 一样不做捕获转换（不带上声明的上界）。原始类型、推不
+/// 出来的实参、各行的实参不一样时用擦除后的类型，不去掉子类型。
+fn narrowed_component_tys(
+    db: &dyn Db,
+    platform: hir::Platform,
+    matched: &Ty,
+    class: ClassId,
+    declared: &[Ty],
+    rows: &[Vec<CoveragePattern>],
+) -> Vec<Ty> {
+    let mut written: Vec<&[Ty]> = Vec::new();
+    for row in rows {
+        if let Some(CoveragePattern::Record(record, args, _)) = row.first() {
+            if *record == class && !written.contains(&&args[..]) {
+                written.push(args);
+            }
+        }
+    }
+    if written.is_empty() {
+        written.push(&[]);
+    }
+    let raw = |ty: &Ty| match ty {
+        Ty::Class(class, args) => {
+            args.is_empty()
+                && class_header(db, *class).is_none_or(|data| !data.type_params.is_empty())
+        }
+        _ => true,
+    };
+    let generic = class_header(db, class).is_none_or(|data| !data.type_params.is_empty());
+    let erased = || declared.iter().map(|ty| ty.erasure(db, platform));
+    let mut result: Option<Vec<Ty>> = None;
+    for args in written {
+        let args = match args {
+            [] if generic && raw(matched) => return erased().collect(),
+            [] => hir::infer_record_type_args(db, platform, matched, class),
+            args => args.to_vec(),
+        };
+        let captured = hir::record_component_types(db, platform, matched, class, &args);
+        let subst = Subst::for_class(db, platform, class, &args);
+        let tys = declared
+            .iter()
+            .zip(captured)
+            .map(|(ty, captured)| match ty {
+                Ty::Class(..) => ty.subst(&subst),
+                _ => captured,
+            })
+            .zip(erased())
+            .map(|(ty, erased)| if ty.contains_unknown() { erased } else { ty });
+        result = Some(match result {
+            None => tys.collect(),
+            Some(known) => known
+                .into_iter()
+                .zip(tys)
+                .zip(erased())
+                .map(|((a, b), erased)| if a == b { a } else { erased })
+                .collect(),
+        });
+    }
+    result.unwrap_or_default()
+}
+
 /// 记录组件的类型（按声明顺序）。
 fn record_component_tys(db: &dyn Db, class: ClassId, data: &hir::ClassData) -> Option<Vec<Ty>> {
     let mut tys = Vec::new();
@@ -5189,25 +5261,113 @@ fn record_component_tys(db: &dyn Db, class: ClassId, data: &hir::ClassData) -> O
     Some(tys)
 }
 
-/// `types` 每一列的所有值是否都被 `rows` 覆盖：每个运行时类型都至少有一行的模式全匹配。
-/// `None` 表示说不准（涉及类型变量、无法枚举的层次、模式个数不对等）。
 /// 去掉不可能出现的子类型后，记录模式的分量组合可能比原来多很多；第二遍最多走这么多步，
 /// 走不完就保留第一遍的结论
 const SECOND_PASS_STEPS: u32 = 2048;
 
+/// [`switch_patterns_cover`] 的一遍
+struct CoveragePass {
+    /// 用每一列的类型实参去掉不可能出现的子类型，记录组件的类型按这一列的类型代换
+    narrow: bool,
+    /// 还能走的步数
+    budget: u32,
+    /// 去掉不可能出现的子类型之后的运行时类型：同一个类型会在很多行组合里反复出现
+    leaves: FxHashMap<Ty, Option<Vec<Ty>>>,
+}
+
+impl CoveragePass {
+    fn first() -> CoveragePass {
+        CoveragePass {
+            narrow: false,
+            budget: u32::MAX,
+            leaves: FxHashMap::default(),
+        }
+    }
+
+    fn narrowing() -> CoveragePass {
+        CoveragePass {
+            narrow: true,
+            budget: SECOND_PASS_STEPS,
+            leaves: FxHashMap::default(),
+        }
+    }
+
+    fn runtime_leaves(
+        &mut self,
+        db: &dyn Db,
+        platform: hir::Platform,
+        ty: &Ty,
+        rows: &[Vec<CoveragePattern>],
+    ) -> Option<Vec<Ty>> {
+        let selector = match ty {
+            Ty::Class(sealed, args) if self.narrow && can_drop_subtypes(db, ty, rows) => {
+                Some((*sealed, &args[..]))
+            }
+            _ => return runtime_leaves_until(db, platform, ty, |_| false, None),
+        };
+        if let Some(known) = self.leaves.get(ty) {
+            return known.clone();
+        }
+        let leaves = runtime_leaves_until(db, platform, ty, |_| false, selector);
+        self.leaves.insert(ty.clone(), leaves.clone());
+        leaves
+    }
+}
+
+/// 覆盖整列的类型模式换成无条件模式
+fn narrowed_rows(
+    db: &dyn Db,
+    platform: hir::Platform,
+    ty: &Ty,
+    rows: &[Vec<CoveragePattern>],
+) -> Vec<Vec<CoveragePattern>> {
+    let mut rows = rows.to_vec();
+    for first in rows.iter_mut().filter_map(|row| row.first_mut()) {
+        if matches!(first, CoveragePattern::Type(pattern) if covers_type(db, platform, ty, pattern))
+        {
+            *first = CoveragePattern::Unconditional;
+        }
+    }
+    rows
+}
+
+/// 能不能去掉第一列（类型是 `ty`）里不可能出现的子类型。按子类型关系比叶子比 javac 宽：有模式的
+/// 类型不在 permits 树上（树外的接口、父类）时，javac 不从它归约，去掉子类型后可能误判成穷尽。
+fn can_drop_subtypes(db: &dyn Db, ty: &Ty, rows: &[Vec<CoveragePattern>]) -> bool {
+    let Ty::Class(sealed, args) = ty else {
+        return false;
+    };
+    !args.is_empty()
+        && permits_tree(db, *sealed).is_some_and(|tree| {
+            rows.iter().all(|row| match row.first() {
+                Some(CoveragePattern::Unconditional) => true,
+                Some(CoveragePattern::Type(Ty::Class(class, _)))
+                | Some(CoveragePattern::Record(class, ..)) => tree.contains(class),
+                _ => false,
+            })
+        })
+}
+
+/// 类型模式 `pattern` 无条件匹配 `ty` 的值。类型变量看上界，两边是同一个类型变量时也算
+fn covers_type(db: &dyn Db, platform: hir::Platform, ty: &Ty, pattern: &Ty) -> bool {
+    ty == pattern
+        || is_unconditional(db, platform, &ty.upper_bound(db, platform), pattern) == Some(true)
+}
+
+/// `types` 每一列的所有值是否都被 `rows` 覆盖：每个运行时类型都至少有一行的模式全匹配。
+/// `None` 表示说不准（涉及类型变量、无法枚举的层次、模式个数不对等）。
 fn switch_patterns_cover(
     db: &dyn Db,
     platform: hir::Platform,
     types: &[Ty],
     rows: &[Vec<CoveragePattern>],
     depth: u32,
-    selector: Option<(ClassId, &[Ty])>,
-    budget: &mut u32,
+    pass: &mut CoveragePass,
 ) -> Option<bool> {
-    if depth > 8 || *budget == 0 {
+    if depth > 8 || pass.budget == 0 {
         return None;
     }
-    *budget -= 1;
+    pass.budget -= 1;
     if types.is_empty() {
         return Some(!rows.is_empty());
     }
@@ -5216,16 +5376,33 @@ fn switch_patterns_cover(
         row.len() == types.len()
             && row.iter().zip(types).all(|(pattern, ty)| match pattern {
                 CoveragePattern::Unconditional => true,
-                CoveragePattern::Type(pattern) => {
-                    is_unconditional(db, platform, ty, pattern) == Some(true)
-                }
+                CoveragePattern::Type(pattern) => covers_type(db, platform, ty, pattern),
                 CoveragePattern::Record(..) => false,
             })
     }) {
         return Some(true);
     }
     let (ty, rest) = types.split_first()?;
-    let Some(leaves) = runtime_leaves_until(db, platform, ty, |_| false, selector) else {
+    let narrowed;
+    let (ty, rows) = if pass.narrow {
+        narrowed = (
+            ty.upper_bound(db, platform),
+            narrowed_rows(db, platform, ty, rows),
+        );
+        (&narrowed.0, &narrowed.1[..])
+    } else {
+        (ty, rows)
+    };
+    // 每一行都不看这一列：不用展开，否则 `Pair<A>(A a, Expr<A> e)` 这样递归的记录会一直展开下去
+    if pass.narrow
+        && rows
+            .iter()
+            .all(|row| matches!(row.first(), Some(CoveragePattern::Unconditional)))
+    {
+        let sub_rows: Vec<_> = rows.iter().map(|row| row[1..].to_vec()).collect();
+        return switch_patterns_cover(db, platform, rest, &sub_rows, depth + 1, pass);
+    }
+    let Some(leaves) = pass.runtime_leaves(db, platform, ty, rows) else {
         // 枚举不出运行时类型时，只有这一列都能无条件匹配的行才能证明其余分量被覆盖
         let mut sub_rows = Vec::new();
         for row in rows {
@@ -5246,95 +5423,135 @@ fn switch_patterns_cover(
             return Some(false);
         }
         // 部分匹配的行可能补上，没证明覆盖时不下结论
-        return switch_patterns_cover(db, platform, rest, &sub_rows, depth + 1, None, budget)
+        return switch_patterns_cover(db, platform, rest, &sub_rows, depth + 1, pass)
             .and_then(|covered| covered.then_some(true));
     };
     for leaf in leaves {
-        // 叶子是记录时，记录模式的子模式展开成新的列；匹配整个叶子的其它模式按 `var` 处理
-        let components = match &leaf {
-            Ty::Class(class, _) => class_data(db, *class)
-                .filter(|data| data.kind == ClassKind::Record)
-                .map(|data| record_component_tys(db, *class, &data)),
-            _ => None,
+        if leaf_covered(db, platform, (ty, &leaf), rest, rows, depth, pass)? {
+            continue;
+        }
+        // 子类型全都对不上的 sealed 类型：javac 只要求写出其中一个
+        let one_covered = pass.narrow
+            && impossible_subtypes(db, &leaf).is_some_and(|subs| {
+                subs.iter().any(|sub| {
+                    leaf_covered(db, platform, (ty, sub), rest, rows, depth, pass) == Some(true)
+                })
+            });
+        if !one_covered {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// `runtime_leaves_until` 把子类型全都对不上的 sealed 抽象类型自己当成叶子：它的 permits 树上
+/// 其它的类。别的叶子返回 `None`。
+fn impossible_subtypes(db: &dyn Db, leaf: &Ty) -> Option<Vec<Ty>> {
+    let class = leaf.as_class()?;
+    let data = class_header(db, class)?;
+    if !data.is_interface() && !data.flags.is_abstract() {
+        return None;
+    }
+    let tree = permits_tree(db, class)?;
+    (tree.len() > 1).then(|| {
+        tree.into_iter()
+            .filter(|sub| *sub != class)
+            .map(Ty::class)
+            .collect()
+    })
+}
+
+/// [`switch_patterns_cover`] 的第一列（类型是 `ty`）是运行时类型 `leaf` 时，`rows` 是否覆盖
+/// 这一列和其余的列 `rest`。
+fn leaf_covered(
+    db: &dyn Db,
+    platform: hir::Platform,
+    (ty, leaf): (&Ty, &Ty),
+    rest: &[Ty],
+    rows: &[Vec<CoveragePattern>],
+    depth: u32,
+    pass: &mut CoveragePass,
+) -> Option<bool> {
+    // 叶子是记录时，记录模式的子模式展开成新的列；匹配整个叶子的其它模式按 `var` 处理
+    let components = match leaf {
+        Ty::Class(class, _) => class_data(db, *class)
+            .filter(|data| data.kind == ClassKind::Record)
+            .map(|data| {
+                let declared = record_component_tys(db, *class, &data)?;
+                Some(if pass.narrow {
+                    narrowed_component_tys(db, platform, ty, *class, &declared, rows)
+                } else {
+                    declared
+                })
+            }),
+        _ => None,
+    };
+    let next_types = match components {
+        Some(Some(components)) => {
+            let mut types = components;
+            types.extend_from_slice(rest);
+            Some(types)
+        }
+        Some(None) => return None,
+        None => None,
+    };
+    let component_count = next_types
+        .as_ref()
+        .map(|types| types.len() - rest.len())
+        .unwrap_or(0);
+    let wildcard_row = |tail: &[CoveragePattern]| {
+        let mut row = vec![CoveragePattern::Unconditional; component_count];
+        row.extend_from_slice(tail);
+        row
+    };
+    let mut sub_rows = Vec::new();
+    for row in rows {
+        let Some(first) = row.first() else {
+            continue;
         };
-        let next_types = match components {
-            Some(Some(components)) => {
-                let mut types = components;
-                types.extend_from_slice(rest);
-                Some(types)
+        match first {
+            CoveragePattern::Unconditional => {
+                sub_rows.push(if next_types.is_some() {
+                    wildcard_row(&row[1..])
+                } else {
+                    row[1..].to_vec()
+                });
             }
-            Some(None) => return None,
-            None => None,
-        };
-        let component_count = next_types
-            .as_ref()
-            .map(|types| types.len() - rest.len())
-            .unwrap_or(0);
-        let wildcard_row = |tail: &[CoveragePattern]| {
-            let mut row = vec![CoveragePattern::Unconditional; component_count];
-            row.extend_from_slice(tail);
-            row
-        };
-        let mut sub_rows = Vec::new();
-        for row in rows {
-            let Some(first) = row.first() else {
-                continue;
-            };
-            match first {
-                CoveragePattern::Unconditional => {
+            CoveragePattern::Type(pattern) => {
+                if is_unconditional(db, platform, leaf, pattern)? {
                     sub_rows.push(if next_types.is_some() {
                         wildcard_row(&row[1..])
                     } else {
                         row[1..].to_vec()
                     });
                 }
-                CoveragePattern::Type(pattern) => {
-                    if is_unconditional(db, platform, &leaf, pattern)? {
-                        sub_rows.push(if next_types.is_some() {
-                            wildcard_row(&row[1..])
-                        } else {
-                            row[1..].to_vec()
-                        });
-                    }
+            }
+            CoveragePattern::Record(class, _, subs) => {
+                let Ty::Class(leaf_class, _) = leaf else {
+                    continue;
+                };
+                let Some(next_types) = &next_types else {
+                    continue;
+                };
+                if class != leaf_class {
+                    continue;
                 }
-                CoveragePattern::Record(class, subs) => {
-                    let Ty::Class(leaf_class, _) = &leaf else {
-                        continue;
-                    };
-                    let Some(next_types) = &next_types else {
-                        continue;
-                    };
-                    if class != leaf_class {
-                        continue;
-                    }
-                    if subs.len() != component_count {
-                        return None;
-                    }
-                    let mut expanded = subs.clone();
-                    expanded.extend_from_slice(&row[1..]);
-                    debug_assert_eq!(expanded.len(), next_types.len());
-                    sub_rows.push(expanded);
+                if subs.len() != component_count {
+                    return None;
                 }
+                let mut expanded = subs.clone();
+                expanded.extend_from_slice(&row[1..]);
+                debug_assert_eq!(expanded.len(), next_types.len());
+                sub_rows.push(expanded);
             }
         }
-        // 这个运行时类型没有任何行匹配
-        if sub_rows.is_empty() {
-            return Some(false);
-        }
-        let next_types = next_types.unwrap_or_else(|| rest.to_vec());
-        if !switch_patterns_cover(
-            db,
-            platform,
-            &next_types,
-            &sub_rows,
-            depth + 1,
-            None,
-            budget,
-        )? {
-            return Some(false);
-        }
     }
-    Some(true)
+    // 这个运行时类型没有任何行匹配
+    if sub_rows.is_empty() {
+        return Some(false);
+    }
+    let next_types = next_types.unwrap_or_else(|| rest.to_vec());
+    switch_patterns_cover(db, platform, &next_types, &sub_rows, depth + 1, pass)
 }
 
 /// 一个枚举的常量全都写出来时，等于写了这个枚举的类型模式，和 javac 一样。这里只沿
@@ -5387,10 +5604,39 @@ fn enum_constants_cover(
         selector,
     )
     .is_some_and(|leaves| {
-        leaves
-            .iter()
-            .all(|leaf| matches!(leaf, Ty::Class(class, _) if named.contains(class)))
+        leaves.iter().all(|leaf| {
+            matches!(leaf, Ty::Class(class, _) if named.contains(class))
+                || selector.is_some()
+                    && impossible_subtypes(db, leaf).is_some_and(|subs| {
+                        subs.iter()
+                            .filter_map(Ty::as_class)
+                            .any(|sub| named.contains(&sub))
+                    })
+        })
     })
+}
+
+/// [`enum_constants_cover`]，去掉选择器的类型实参排除的子类型。模式的类型都要在 permits 树上，
+/// 理由见 [`can_drop_subtypes`]
+fn narrowed_enum_constants_cover(
+    db: &dyn Db,
+    platform: hir::Platform,
+    scrutinee_ty: &Ty,
+    patterns: &[Vec<CoveragePattern>],
+    enum_constants: &[(ClassId, Vec<String>)],
+) -> bool {
+    let Ty::Class(sealed, args) = scrutinee_ty else {
+        return false;
+    };
+    can_drop_subtypes(db, scrutinee_ty, patterns)
+        && enum_constants_cover(
+            db,
+            platform,
+            scrutinee_ty,
+            patterns,
+            enum_constants,
+            Some((*sealed, args)),
+        )
 }
 
 /// 没有通配符和类型变量；原始类型没有实参，也算
@@ -5693,8 +5939,7 @@ fn switch_exhaustiveness(
                         std::slice::from_ref(scrutinee_ty),
                         &patterns,
                         0,
-                        None,
-                        &mut { u32::MAX },
+                        &mut CoveragePass::first(),
                     );
                     if covered != Some(true)
                         && !any_guard
@@ -5711,43 +5956,29 @@ fn switch_exhaustiveness(
                     }
                     // 选择器的类型实参是声明写的时候，去掉不可能出现的子类型再证明一次。只用来
                     // 证明穷尽：证明不了时保留上面的结论
-                    if let (Some(false), Ty::Class(sealed, args)) = (covered, scrutinee_ty) {
-                        if !args.is_empty() && selector_type_declared(node, result, &scrutinee) {
-                            let selector = Some((*sealed, &args[..]));
-                            let slice = std::slice::from_ref(scrutinee_ty);
-                            // 按子类型关系比叶子比 javac 宽：模式的类型不在 permits 树上（树外的接口、
-                            // 父类）时，javac 不从它归约，去掉子类型后可能误判成穷尽
-                            let in_tree = permits_tree(db, *sealed).is_some_and(|tree| {
-                                patterns.iter().all(|row| match row.first() {
-                                    Some(CoveragePattern::Type(Ty::Class(class, _)))
-                                    | Some(CoveragePattern::Record(class, _)) => {
-                                        tree.contains(class)
-                                    }
-                                    _ => false,
-                                })
-                            });
-                            if in_tree
-                                && (switch_patterns_cover(
+                    if covered == Some(false)
+                        && (scrutinee_ty.type_args().is_empty()
+                            || selector_type_declared(db, node, result, &scrutinee))
+                    {
+                        let narrowed = switch_patterns_cover(
+                            db,
+                            platform,
+                            std::slice::from_ref(scrutinee_ty),
+                            &patterns,
+                            0,
+                            &mut CoveragePass::narrowing(),
+                        );
+                        if narrowed == Some(true)
+                            || (!any_guard
+                                && narrowed_enum_constants_cover(
                                     db,
                                     platform,
-                                    slice,
+                                    scrutinee_ty,
                                     &patterns,
-                                    0,
-                                    selector,
-                                    &mut { SECOND_PASS_STEPS },
-                                ) == Some(true)
-                                    || (!any_guard
-                                        && enum_constants_cover(
-                                            db,
-                                            platform,
-                                            scrutinee_ty,
-                                            &patterns,
-                                            &enum_constants,
-                                            selector,
-                                        )))
-                            {
-                                covered = Some(true);
-                            }
+                                    &enum_constants,
+                                ))
+                        {
+                            covered = Some(true);
                         }
                     }
                     match covered {
@@ -5770,8 +6001,7 @@ fn switch_exhaustiveness(
                     std::slice::from_ref(scrutinee_ty),
                     &patterns,
                     0,
-                    None,
-                    &mut { u32::MAX },
+                    &mut CoveragePass::first(),
                 ) {
                     Some(covered) => covered || bool_covered,
                     None if bool_covered => true,
@@ -6988,7 +7218,7 @@ fn primitive_constructor_ref(method_ref: &ast::MethodRef, out: &mut Vec<Diagnost
 
 // Wildcard bounds need a proof based on fully resolved types, not the
 // permissive subtype checks used while inference is incomplete.
-fn wildcard_bound_certain(db: &dyn Db, ty: &Ty) -> bool {
+pub(crate) fn wildcard_bound_certain(db: &dyn Db, ty: &Ty) -> bool {
     match ty {
         Ty::Class(class, args) => {
             hierarchy_is_resolved(db, *class)
@@ -7048,7 +7278,12 @@ fn invalid_wildcard_lower(db: &dyn Db, platform: hir::Platform, lower: &Ty, boun
 // capture forms the intersection of both upper bounds (JLS 5.1.10). Only
 // reject provably incompatible intersections. Unrelated interfaces and a
 // non-final class plus an interface can have a common subtype.
-fn invalid_wildcard_upper(db: &dyn Db, platform: hir::Platform, upper: &Ty, bound: &Ty) -> bool {
+pub(crate) fn invalid_wildcard_upper(
+    db: &dyn Db,
+    platform: hir::Platform,
+    upper: &Ty,
+    bound: &Ty,
+) -> bool {
     invalid_wildcard_upper_at(db, platform, upper, bound, 0)
 }
 
@@ -10971,7 +11206,7 @@ fn repeated_annotation_group(
         let Some(name) = class_header(db, class).map(|data| data.name.to_string()) else {
             continue;
         };
-        match repeatability(db, sema, class) {
+        match repeatability(db, sema, file, class) {
             Repeatability::NotRepeatable => {
                 for extra in &uses[1..] {
                     out.push(error(
@@ -11041,11 +11276,17 @@ enum Repeatability {
     Repeatable(ClassId),
     /// 写了 `@Repeatable`，但容器注解不合法
     Invalid,
-    /// 容器信息看不出来（例如来自 class 文件），保守当作可重复
+    /// 容器信息看不出来，保守当作可重复
     Unknown,
 }
 
-fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatability {
+/// `use_file`：注解用在哪个文件。
+fn repeatability(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    use_file: SourceFile,
+    class: ClassId,
+) -> Repeatability {
     let Some(data) = class_header(db, class) else {
         return Repeatability::Unknown;
     };
@@ -11073,9 +11314,11 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
     {
         return Repeatability::NotRepeatable;
     }
-    // class 文件里只有注解名，拿不到 @Repeatable 的实参
     if !data.is_source {
-        return Repeatability::Unknown;
+        // 编译过的声明不再报它的问题：容器读不出来或者对不上时不下结论
+        return binary_repeatable_container(db, use_file, class)
+            .filter(|&container| repeatable_container_problems(db, class, container).is_empty())
+            .map_or(Repeatability::Unknown, Repeatability::Repeatable);
     }
     let Some((file, annotation)) = repeatable_annotation_of(db, sema, class) else {
         return if has_marker
@@ -11100,6 +11343,22 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
     } else {
         Repeatability::Invalid
     }
+}
+
+/// class 文件里 `@Repeatable` 写的容器。和 javac 一样取使用处看到的那一份，不一定和注解在同一个 jar 里。
+fn binary_repeatable_container(
+    db: &dyn Db,
+    use_file: SourceFile,
+    class: ClassId,
+) -> Option<ClassId> {
+    let annotations = hir::binary_null_annotations(db, class)?;
+    let repeatable = annotations
+        .class
+        .iter()
+        .find(|annotation| annotation.name == "java/lang/annotation/Repeatable")?;
+    let (_, values) = repeatable.elements.first()?;
+    let container = values.first()?.strip_prefix('L')?.strip_suffix(';')?;
+    hir::lookup_class_from(db, Some(use_file), container)
 }
 
 /// 注解类型声明上的 `@Repeatable` 注解。

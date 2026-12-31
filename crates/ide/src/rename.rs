@@ -22,9 +22,7 @@ use hir::{
     FieldId, LocalDef, MethodId, Modifiers, Name, Semantics, Ty,
 };
 use ide_db::{
-    overrides::{
-        overridden_methods, overridden_methods_of, same_ty, OverriddenMethod, OverrideSource,
-    },
+    overrides::{overridden_methods, overridden_methods_of, OverriddenMethod, OverrideSource},
     search::{find_references_with_docs, refers_to},
     TextEdit,
 };
@@ -532,26 +530,11 @@ fn loose_method_family(db: &dyn Db, window: WindowScope, method: MethodId) -> Ve
     family
 }
 
-/// 覆写关系只按位置对应方法的类型参数，不比较它们的上界（JLS §8.4.4 要求相同）；改名时再
-/// 比较一次。`sub` 不是泛型方法时（靠擦除覆写）没有可比的。
+/// 泛型方法的类型参数上界和被覆写的方法确定相同（JLS 8.4.4）。
 fn same_type_param_bounds(db: &dyn Db, sub: MethodId, overridden: &OverriddenMethod) -> bool {
     let platform = hir::Platform::of_class(db, sub.class);
-    let n = method_sig(db, sub).n_type_params;
-    (0..n).all(|idx| {
-        let bounds = |owner| {
-            hir::type_param_bounds(db, hir::TypeParamId { owner, idx })
-                .iter()
-                .map(|b| b.subst(&overridden.subst))
-                .collect::<Vec<Ty>>()
-        };
-        let own = bounds(hir::GenericOwner::Method(sub));
-        let sup = bounds(hir::GenericOwner::Method(overridden.method));
-        own.len() == sup.len()
-            && own
-                .iter()
-                .zip(&sup)
-                .all(|(a, b)| !a.contains_unknown() && same_ty(db, platform, a, b))
-    })
+    let (sup, subst) = (overridden.method, &overridden.subst);
+    ide_db::overrides::same_type_param_bounds(db, platform, sub, sup, subst) == Some(true)
 }
 
 /// Compare a declaration with its ancestors under a hypothetical new name,
@@ -991,6 +974,7 @@ pub(crate) fn rename(
                     }
                 }
             }
+            qualified = capture::method_rename(db, window, &family, &items, &old_name, new_name)?;
         }
         Definition::Class(class) => {
             add_declaration(&def, &mut items);
@@ -1094,6 +1078,14 @@ pub(crate) fn rename(
                             add_declaration(&method, &mut items);
                         }
                         add_references(&method, &mut items);
+                        qualified.extend(capture::method_rename(
+                            db,
+                            window,
+                            &[accessor],
+                            &items,
+                            &old_name,
+                            new_name,
+                        )?);
                     }
                 }
             }

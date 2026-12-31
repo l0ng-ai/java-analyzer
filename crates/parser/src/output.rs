@@ -24,6 +24,12 @@ pub struct Output {
 }
 
 impl Output {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            steps: Vec::with_capacity(capacity),
+        }
+    }
+
     pub fn steps(&self) -> &[Step] {
         &self.steps
     }

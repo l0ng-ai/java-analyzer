@@ -1,7 +1,8 @@
 //! import 语句的编辑：让某个类在文件里能用简单名引用。
 
 use base_db::{Db, SourceFile};
-use hir::{class_data, resolve_simple_type, ClassId, TypeNs, TypeScope};
+use hir::{class_data, outer_class, resolve_simple_type, ClassId, Ty, TypeNs, TypeScope};
+use rustc_hash::FxHashMap;
 use syntax::{ast::AstNode, TextRange, TextSize};
 
 use crate::TextEdit;
@@ -43,6 +44,82 @@ pub fn import_action(
             Some(name) => ImportAction::Add(insert_import(db, file, &name)),
             None => ImportAction::Qualify,
         },
+    }
+}
+
+/// 按目标文件的作用域把 [`Ty`] 渲染成可编译的源码写法，并收集需要新增的 import。
+///
+/// 某个类的最外层简单名在作用域里已被别的类型（或本次已规划的另一条 import、方法自身的
+/// 类型参数）占用时，该类写成全限定名；同一签名里其余无冲突的类型照常写简单名并加 import。
+pub struct TypeRenderer<'db> {
+    db: &'db dyn Db,
+    file: SourceFile,
+    scope: TypeScope,
+    shadowed: Vec<String>,
+    planned: FxHashMap<String, ClassId>,
+    imports: Vec<String>,
+}
+
+impl<'db> TypeRenderer<'db> {
+    pub fn new(db: &'db dyn Db, file: SourceFile, scope: TypeScope) -> Self {
+        Self {
+            db,
+            file,
+            scope,
+            shadowed: Vec::new(),
+            planned: FxHashMap::default(),
+            imports: Vec::new(),
+        }
+    }
+
+    /// 在额外遮蔽的简单名（例如即将生成的方法自己的类型参数）下渲染。
+    pub fn with_shadowed<R>(&mut self, names: Vec<String>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.shadowed, names);
+        let res = f(self);
+        self.shadowed = prev;
+        res
+    }
+
+    pub fn render_ty(&mut self, ty: &Ty) -> String {
+        let db = self.db;
+        ty.display_with(db, &mut |class| self.needs_qualify(class))
+    }
+
+    /// 生成需要新增的 import 编辑（按 import 布局分组排序）。
+    pub fn import_edits(&self) -> Vec<TextEdit> {
+        insert_imports(self.db, self.file, &self.imports)
+    }
+
+    fn needs_qualify(&mut self, class: ClassId) -> bool {
+        // 成员类写成 `Outer.Inner`：Java 在作用域里解析的是最外层类的名字
+        let mut outer = class;
+        while let Some(next) = outer_class(self.db, outer) {
+            outer = next;
+        }
+        let Some(data) = class_data(self.db, outer) else {
+            return true;
+        };
+        let simple = data.name.as_str();
+        if self.shadowed.iter().any(|name| name == simple) {
+            return true;
+        }
+        match resolve_simple_type(self.db, &self.scope, simple) {
+            Some(TypeNs::Class(found)) if found == outer => false,
+            Some(_) => true,
+            None => {
+                if let Some(&chosen) = self.planned.get(simple) {
+                    return chosen != outer;
+                }
+                match importable_name(self.db, outer) {
+                    Some(qualified) => {
+                        self.planned.insert(simple.to_owned(), outer);
+                        self.imports.push(qualified);
+                        false
+                    }
+                    None => true,
+                }
+            }
+        }
     }
 }
 
@@ -97,27 +174,36 @@ pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> Tex
     insert_import_line(db, file, qualified_name, false)
 }
 
-/// 一次插入几条 import：同一组里的合并成一个编辑（按字母序连在一起，位置由组里第一条决定），
-/// 不会在每条之间多出空行。
+/// 一次插入几条 import：同一组且插在同一处的合并成一个编辑（按字母序连在一起），
+/// 不会在每条之间多出空行，也保持与已有 import 的字母序。
 pub fn insert_imports(db: &dyn Db, file: SourceFile, qualified_names: &[String]) -> Vec<TextEdit> {
     let layout = import_layout(db, file);
     let mut names: Vec<&String> = qualified_names.iter().collect();
     names.sort_by_key(|name| (layout.group_of(name, false), name.as_str()));
     names.dedup();
+    let planned: Vec<(usize, &str, TextEdit)> = names
+        .into_iter()
+        .map(|name| {
+            let group = layout.group_of(name, false);
+            let edit = insert_import(db, file, name);
+            (group, name.as_str(), edit)
+        })
+        .collect();
     let mut edits: Vec<TextEdit> = Vec::new();
     let mut start = 0;
-    while start < names.len() {
-        let group = layout.group_of(names[start], false);
-        let end = names[start..]
+    while start < planned.len() {
+        let (group, first_name, _) = &planned[start];
+        let offset = planned[start].2.range.start();
+        let end = planned[start..]
             .iter()
-            .position(|name| layout.group_of(name, false) != group)
-            .map_or(names.len(), |len| start + len);
-        let mut edit = insert_import(db, file, names[start]);
+            .position(|(g, _, edit)| *g != *group || edit.range.start() != offset)
+            .map_or(planned.len(), |len| start + len);
+        let mut edit = planned[start].2.clone();
         if end - start > 1 {
-            let first = format!("import {};", names[start]);
-            let lines: Vec<String> = names[start..end]
+            let first = format!("import {first_name};");
+            let lines: Vec<String> = planned[start..end]
                 .iter()
-                .map(|name| format!("import {name};"))
+                .map(|(_, name, _)| format!("import {name};"))
                 .collect();
             edit.new_text = edit.new_text.replacen(&first, &lines.join("\n"), 1);
         }

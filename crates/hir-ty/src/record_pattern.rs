@@ -2,18 +2,62 @@
 //! `case Ok(var value)` on a `Result<String>` is `Ok<String>`.
 
 use base_db::Db;
-use hir_def::{class_header, ClassId, GenericOwner, Platform, TypeParamId};
+use hir_def::{class_data, class_header, ClassId, FieldId, GenericOwner, Platform, TypeParamId};
 
 use crate::{
-    lower::{this_ty, type_param_bounds},
+    infer::expr::call_inference::projected,
+    lower::{field_ty, this_ty, type_param_bounds},
     subtype::{find_super_keeping_raw, same_class},
-    ty::{Ty, Wildcard},
+    ty::{Subst, Ty, Wildcard},
 };
+
+/// The types of the components of `record`, in declaration order, in a pattern with the type
+/// arguments `args` that is matched against a value of type `matched`. Without `args` they are
+/// inferred: `v` in `Box<String> b instanceof Box(var v)` is a `String`.
+pub fn record_component_types(
+    db: &dyn Db,
+    platform: Platform,
+    matched: &Ty,
+    record: ClassId,
+    args: &[Ty],
+) -> Vec<Ty> {
+    let Some(data) = class_data(db, record) else {
+        return Vec::new();
+    };
+    let inferred;
+    let args = if args.is_empty() {
+        inferred = infer_record_type_args(db, platform, matched, record);
+        &inferred
+    } else {
+        args
+    };
+    let raw = args.is_empty() && !data.type_params.is_empty();
+    let subst = Subst::for_member_access(db, platform, record, args);
+    data.fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !field.flags.is_static())
+        .map(|(idx, _)| {
+            let ty = field_ty(
+                db,
+                FieldId {
+                    class: record,
+                    idx: idx as u32,
+                },
+            );
+            if raw {
+                ty.erasure(db, platform)
+            } else {
+                projected(db, platform, &ty.subst(&subst))
+            }
+        })
+        .collect()
+}
 
 /// The type arguments of the generic `record` in a pattern matched against a value of type
 /// `matched`. An argument that the type of the value doesn't determine is `?`, and one that can't
 /// be inferred here is unknown. Empty when the value has the raw type of the record.
-pub(crate) fn infer_type_args(
+pub fn infer_record_type_args(
     db: &dyn Db,
     platform: Platform,
     matched: &Ty,

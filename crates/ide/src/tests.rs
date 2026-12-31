@@ -3003,6 +3003,124 @@ fn rename_override_does_not_refuse_undecidable_matches() {
     }
 }
 
+/// 实现和接口的方法写法不同、签名却相同的三种情况：跳转到实现、找引用和重命名都要认出来。
+#[test]
+fn override_family_follows_declared_bounds_and_raw_supertypes() {
+    let cases = [
+        (
+            "`C<?>` is `C<? extends the declared bound>`",
+            r#"
+//- /I.java
+class C<T extends Number> {}
+interface I { void run$0(C<? extends Number> c); }
+//- /X.java
+class X implements I { public void run(C<?> c) {} }
+//- /Main.java
+class Main { void f(X x, C<?> c) { x.run(c); } }
+"#,
+        ),
+        (
+            "raw subinterface with a narrower bound",
+            r#"
+//- /I.java
+interface F<V> {}
+interface P<V> extends F<V> {}
+interface I<T extends F<?>> { void run$0(T t); }
+interface J<T extends P<?>> extends I<T> {}
+//- /X.java
+class X implements J { public void run(F f) {} }
+//- /Main.java
+class Main { void f(X x, F c) { x.run(c); } }
+"#,
+        ),
+        (
+            "bounds of a generic method in another order",
+            r#"
+//- /I.java
+interface A {}
+interface B<T> {}
+interface I { <T extends A & B<T>> void run$0(T t); }
+//- /X.java
+class X implements I { public <U extends B<U> & A> void run(U u) {} }
+//- /Main.java
+class Main { <Q extends A & B<Q>> void f(X x, Q c) { x.run(c); } }
+"#,
+        ),
+    ];
+    for (name, src) in cases {
+        let fx = fixture(src);
+        let implementations =
+            navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx))
+                .map_or(0, |result| result.info.len());
+        assert_eq!(implementations, 1, "{name}");
+        let refs = references::find_all_refs(&fx.db, crate::WindowScope::All, position(&fx), false)
+            .unwrap_or_default();
+        assert_eq!(refs.len(), 1, "{name}: {refs:?}");
+        let change =
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "go").unwrap();
+        let changed = apply_change(&fx, &change);
+        assert_eq!(changed.len(), 3, "{name}: {changed:?}");
+        assert!(
+            changed.iter().all(|(_, text)| !text.contains("run(")),
+            "{name}: {changed:?}"
+        );
+    }
+}
+
+/// 内部类继承外层类、类型实参里又提到外层类的类型参数：上界仍然相同，改名要一起改。
+#[test]
+fn rename_follows_bounds_that_mention_the_enclosing_type_parameter() {
+    let fx = fixture(
+        r#"
+//- /Node.java
+import java.util.List;
+class Node<T> {
+    <U extends T> U pick$0(U u) { return u; }
+    class Same extends Node<T> { @Override <U extends T> U pick(U u) { return u; } }
+    class Wrapped extends Node<List<T>> { @Override <U extends List<T>> U pick(U u) { return u; } }
+}
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "go").unwrap();
+    let changed = apply_change(&fx, &change);
+    assert_eq!(changed[0].1.matches("go(").count(), 3, "{changed:?}");
+}
+
+/// 经由原始类型继承时逐级覆写：实现列表要沿着覆写链追到最下面。
+#[test]
+fn goto_implementation_through_a_raw_superclass() {
+    let fx = fixture(
+        r#"
+//- /Handler.java
+abstract class Handler<T> { abstract void handle$0(T t); }
+abstract class StringHandler extends Handler<String> {}
+class Named<N> extends StringHandler { void handle(String s) {} }
+class Leaf extends Named { @Override void handle(String s) {} }
+"#,
+    );
+    let found =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
+    assert_eq!(found.info.len(), 2, "{:?}", found.info);
+}
+
+/// 类型参数的上界不同就不是覆写：改名只动自己。
+#[test]
+fn rename_keeps_a_method_with_other_type_parameter_bounds() {
+    let fx = fixture(
+        r#"
+//- /P.java
+class P { public <T extends Number> void run$0(T t) {} }
+//- /X.java
+class X extends P { private <T extends Integer> void run(T t) {} void f() { run(1); } }
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "go").unwrap();
+    let changed = apply_change(&fx, &change);
+    assert_eq!(changed.len(), 1, "{changed:?}");
+}
+
 /// 覆写关系按父类型的类型实参、方法的类型参数、擦除、数组元素类型和包访问权限判断：只是同名的
 /// 重载（以及对它们的调用）不跟着改名，静态方法的隐藏不算覆写。每一例改名之后 javac 都能编译。
 #[test]
@@ -4098,6 +4216,208 @@ class Circle imp$0lements Shape {
     let text = assist(&fx, "implement_methods").unwrap();
     assert_eq!(text.matches("import ").count(), 1, "{text}");
     assert!(text.contains("public List<Point> points()"), "{text}");
+}
+
+/// 抽象方法签名里的类型和实现类已导入的同名不同包类型冲突时，冲突类型用全限定名，
+/// 其余无冲突类型照常加 import；生成后不再提示未实现抽象方法（openidea#15762）。
+#[test]
+fn assist_implement_methods_qualifies_conflicting_types_and_keeps_other_imports() {
+    let base = r#"
+//- /com/alibaba/fastjson/JSONObject.java
+package com.alibaba.fastjson;
+public class JSONObject {}
+//- /com/alibaba/fastjson2/JSONObject.java
+package com.alibaba.fastjson2;
+public class JSONObject {}
+//- /a/model/Extra.java
+package a.model;
+public class Extra {}
+//- /a/Handler.java
+package a;
+import a.model.Extra;
+import com.alibaba.fastjson2.JSONObject;
+import java.util.List;
+public interface Handler {
+    JSONObject handle(JSONObject input, List<JSONObject> batch, Extra extra);
+}
+"#;
+    let fx = fixture(&format!(
+        r#"{base}//- /b/MyHandler.java
+package b;
+import a.Handler;
+import com.alibaba.fastjson.JSONObject;
+public class MyHandler imp$0lements Handler {{
+    JSONObject existing;
+}}
+"#
+    ));
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert!(
+        !text.contains("import com.alibaba.fastjson2.JSONObject;"),
+        "冲突类型不能加 import: {text}"
+    );
+    assert_eq!(text.matches("import a.model.Extra;").count(), 1, "{text}");
+    assert_eq!(text.matches("import java.util.List;").count(), 1, "{text}");
+    assert!(
+        text.contains(
+            "    public com.alibaba.fastjson2.JSONObject handle(com.alibaba.fastjson2.JSONObject input, List<com.alibaba.fastjson2.JSONObject> batch, Extra extra) {\n        return null;\n    }\n"
+        ),
+        "{text}"
+    );
+
+    // 套用生成结果后，抽象方法应已实现且不再报错
+    let after_source = text.replacen("implements", "imp$0lements", 1);
+    let after = fixture(&format!("{base}//- /b/MyHandler.java\n{after_source}"));
+    assert_eq!(assist(&after, "implement_methods"), None, "{text}");
+    let (file, _, _) = after.position();
+    let errors: Vec<_> = ide_diagnostics::diagnostics(
+        &after.db,
+        file,
+        &ide_diagnostics::DiagnosticsConfig::default(),
+    )
+    .into_iter()
+    .filter(|d| d.severity == ide_diagnostics::Severity::Error)
+    .collect();
+    assert!(
+        errors.is_empty(),
+        "生成后不应再有编译错误: {errors:?}\n{text}"
+    );
+}
+
+/// 签名里同时出现两个都尚未导入的同名不同包类：第一个导入后用简单名，第二个用全限定名。
+#[test]
+fn assist_implement_methods_qualifies_second_unimported_same_simple_name() {
+    let fx = fixture(
+        r#"
+//- /com/alibaba/fastjson/JSONObject.java
+package com.alibaba.fastjson;
+public class JSONObject {}
+//- /com/alibaba/fastjson2/JSONObject.java
+package com.alibaba.fastjson2;
+public class JSONObject {}
+//- /a/Converter.java
+package a;
+public interface Converter {
+    com.alibaba.fastjson.JSONObject convert(com.alibaba.fastjson2.JSONObject input);
+}
+//- /b/MyConverter.java
+package b;
+import a.Converter;
+public class MyConverter imp$0lements Converter {
+}
+"#,
+    );
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert_eq!(
+        text.matches("import com.alibaba.fastjson.JSONObject;")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text.contains("import com.alibaba.fastjson2.JSONObject;"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "    public JSONObject convert(com.alibaba.fastjson2.JSONObject input) {\n        return null;\n    }\n"
+        ),
+        "{text}"
+    );
+}
+
+/// 成员类外层名冲突、类体自身内部类同名、以及方法类型参数界和遮蔽冲突都应写成全限定名。
+#[test]
+fn assist_implement_methods_qualifies_member_class_inner_class_and_type_param_conflicts() {
+    let fx = fixture(
+        r#"
+//- /com/a/Box.java
+package com.a;
+public class Box {}
+//- /com/b/Box.java
+package com.b;
+public class Box {
+    public static class Item {}
+}
+//- /com/b/Payload.java
+package com.b;
+public class Payload {}
+//- /com/b/Tag.java
+package com.b;
+public class Tag {}
+//- /a/Service.java
+package a;
+import com.b.Box;
+import com.b.Payload;
+import com.b.Tag;
+public interface Service {
+    Box.Item item();
+    <T extends Payload> void accept(T value);
+    <Tag> Tag tag(com.b.Tag raw);
+}
+//- /b/ServiceImpl.java
+package b;
+import a.Service;
+import com.a.Box;
+public class ServiceImpl imp$0lements Service {
+    static class Payload {}
+    Box existing;
+}
+"#,
+    );
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert!(
+        text.contains("    public com.b.Box.Item item() {\n        return null;\n    }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    public <T extends com.b.Payload> void accept(T value) {\n    }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    public <Tag> Tag tag(com.b.Tag raw) {\n        return null;\n    }\n"),
+        "{text}"
+    );
+    assert!(!text.contains("import com.b.Box;"), "{text}");
+    assert!(!text.contains("import com.b.Payload;"), "{text}");
+    assert!(!text.contains("import com.b.Tag;"), "{text}");
+}
+
+/// 父类构造器的形参类型与子类已有 import 同名冲突时，生成构造器用全限定名。
+#[test]
+fn assist_generate_constructor_qualifies_conflicting_super_param_type() {
+    let fx = fixture(
+        r#"
+//- /com/alibaba/fastjson/JSONObject.java
+package com.alibaba.fastjson;
+public class JSONObject {}
+//- /com/alibaba/fastjson2/JSONObject.java
+package com.alibaba.fastjson2;
+public class JSONObject {}
+//- /a/Base.java
+package a;
+import com.alibaba.fastjson2.JSONObject;
+public class Base {
+    public Base(JSONObject data) {}
+}
+//- /b/Sub.java
+package b;
+import a.Base;
+import com.alibaba.fastjson.JSONObject;
+public class Sub$0 extends Base {
+    JSONObject local;
+}
+"#,
+    );
+    let text = assist(&fx, "generate_constructor").unwrap();
+    assert!(
+        text.contains("public Sub(com.alibaba.fastjson2.JSONObject data, JSONObject local)"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("import com.alibaba.fastjson2.JSONObject;"),
+        "{text}"
+    );
 }
 
 /// 泛型方法在父类里已经实现：两边的类型参数不是同一个，签名仍然相同；上界不同的才是另一个方法。
@@ -7749,6 +8069,28 @@ fn constructor_target(text: &str) -> String {
     full.split(')').next().unwrap().to_owned() + ")"
 }
 
+#[test]
+fn scoring_single_and_multiple_applicable_candidates() {
+    for (args, expected) in [
+        ("1", "static void choose(int n)"),
+        ("", "static void choose(String... words)"),
+        ("\"a\", \"b\"", "static void choose(String... words)"),
+        ("\"a\"", "static void choose(Object x)"),
+    ] {
+        let text = format!(
+            r#"
+class Main {{
+    static void choose(String... words) {{}}
+    static void choose(Object x) {{}}
+    static void choose(int n) {{}}
+    void use() {{ cho$0ose({args}); }}
+}}
+"#
+        );
+        assert_eq!(constructor_target(&text), expected);
+    }
+}
+
 /// lambda 体的形状、方法引用的形参个数排除不潜在适用的重载（JLS 15.12.2.1），和声明顺序无关。
 #[test]
 fn functional_arg_shape_picks_the_overload() {
@@ -8540,6 +8882,142 @@ mod class_path_reads_in_queries {
     fn resources() {
         check(true, "package p; class A {}", true);
     }
+}
+
+/// A window with a `module-info.java` reads the module declarations of its own jars and of the JDK,
+/// not those of the jars of other windows.
+#[test]
+fn module_declarations_are_read_from_the_jars_of_the_window() {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use base_db::{SourceRootKind, WindowFiles, WindowProject};
+    use classfile::{ClassContainer, ClassPath, ModuleDescriptor};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    struct Jar {
+        path: PathBuf,
+        jdk: bool,
+        modules: &'static [&'static str],
+        reads: AtomicUsize,
+    }
+
+    impl ClassContainer for Jar {
+        fn display_name(&self) -> String {
+            self.path.display().to_string()
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn is_jdk(&self) -> bool {
+            self.jdk
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn modules(&self) -> Vec<ModuleDescriptor> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let module = |name: &&str| ModuleDescriptor {
+                name: (*name).to_owned(),
+                ..Default::default()
+            };
+            self.modules.iter().map(module).collect()
+        }
+    }
+
+    let jar = |name: &str, jdk, modules| {
+        Arc::new(Jar {
+            path: Path::new("/nonexistent").join(name),
+            jdk,
+            modules,
+            reads: AtomicUsize::new(0),
+        })
+    };
+    let jars = [
+        jar("first.jar", false, &["shared"]),
+        jar("second.jar", false, &["shared", "second"]),
+        jar("far.jar", false, &["far"]),
+        jar("jdk", true, &["java.base", "java.sql"]),
+    ];
+    let reads = || {
+        let reads = jars.iter();
+        reads
+            .map(|jar| jar.reads.load(Ordering::Relaxed))
+            .collect::<Vec<_>>()
+    };
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    let mut files = vec![
+        ("/one/module-info.java", "module one { requires shared; }"),
+        ("/one/p/A.java", "package p; class A {}"),
+        ("/two/module-info.java", "module two { requires far; }"),
+        ("/two/q/B.java", "package q; class B {}"),
+    ];
+    let minicore = test_fixture::split_fixture(test_fixture::MINICORE);
+    files.extend(minicore.iter().map(|(path, text)| (&path[..], &text[..])));
+    let files = files.into_iter().enumerate().map(|(i, (path, text))| {
+        let change = FileChange::at_path(path, Arc::from(text), kind);
+        (FileId(i as u32), Some(change))
+    });
+    let containers = jars.iter().cloned().map(|jar| jar as _).collect();
+    let class_path = ClassPath::build(containers);
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files: files.collect(),
+        class_paths: Some(Arc::new(base_db::ClassPaths::single(class_path))),
+        ..Change::default()
+    });
+    let window = |number, root: &str, libraries: &[u32]| {
+        let project = WindowProject {
+            libraries: libraries.iter().copied().collect(),
+            ..Default::default()
+        };
+        let files = WindowFiles {
+            roots: vec![root.into()],
+            ..Default::default()
+        };
+        (number, Arc::new(project), files)
+    };
+    host.set_windows(vec![window(1, "/one", &[0, 1]), window(2, "/two", &[1, 2])]);
+
+    let names = |window: u64, file: u32| {
+        let analysis = host.analysis(host.window_scope(window));
+        let config = DiagnosticsConfig::default();
+        analysis.diagnostics(FileId(file), &config).unwrap();
+        let graph = |db: &ide_db::RootDatabase| {
+            let source = base_db::source_file(db, FileId(file)).unwrap();
+            let graph = hir::module_graph(db, source);
+            let shared = graph.get("shared").unwrap().container.clone();
+            (graph.names(), shared.unwrap())
+        };
+        analysis.with_db(graph).unwrap()
+    };
+    let (modules, shared) = names(1, 1);
+    assert_eq!(
+        modules,
+        ["java.base", "java.sql", "one", "second", "shared"]
+    );
+    assert!(shared.ends_with("first.jar"), "{shared:?}");
+    assert_eq!(reads(), [1, 1, 0, 1]);
+    let (modules, shared) = names(2, 3);
+    assert_eq!(
+        modules,
+        ["far", "java.base", "java.sql", "second", "shared", "two"]
+    );
+    assert!(shared.ends_with("second.jar"), "{shared:?}");
+    assert_eq!(reads(), [1, 1, 1, 1]);
 }
 
 /// 方法引用按固定个数找不到适用的重载时，按可变参数展开再找（JLS 15.13.1、15.12.2.4），
