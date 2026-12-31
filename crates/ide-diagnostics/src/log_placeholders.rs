@@ -57,6 +57,20 @@ fn log_call(db: &dyn Db, result: &InferenceResult, name: &ast::NameRef) -> Optio
     known.then_some((index, sig.varargs))
 }
 
+/// `verify(logger).info("saved", id)`：Mockito 在核对或设定调用，不写日志。
+fn on_mockito(db: &dyn Db, result: &InferenceResult, call: &ast::MethodCall) -> bool {
+    let Some(ast::Expr::MethodCall(receiver)) = call.receiver() else {
+        return false;
+    };
+    receiver
+        .name_ref()
+        .and_then(|name| result.resolution(name.syntax().text_range()))
+        .is_some_and(|r| match r {
+            Resolution::Method(m) => m.class.binary_name(db).starts_with("org/mockito/"),
+            _ => false,
+        })
+}
+
 /// 实参的类型。条件表达式有一个分支的类型不明时，推断只用另一个分支的类型，这里算不明。
 fn arg_type(db: &dyn Db, platform: Platform, result: &InferenceResult, arg: &ast::Expr) -> Ty {
     let known = match arg {
@@ -148,7 +162,7 @@ pub(crate) fn log_placeholder_diagnostics(view: &View<'_>, out: &mut Vec<Diagnos
             };
             let found = placeholders(&text);
             let given = rest.len();
-            if found == given {
+            if found == given || on_mockito(db, &result, &call) {
                 continue;
             }
             let types: Vec<Ty> = rest
@@ -412,6 +426,36 @@ class Broken extends Missing {{}}
                 "\"lost either way\"",
                 "\"too many {} {} {}\"",
             ]
+        );
+    }
+
+    #[test]
+    fn mockito_verifications_are_not_log_calls() {
+        assert_eq!(
+            reported_in(
+                r#"
+//- /Main.java
+class Main {
+    void run(org.slf4j.Logger log, org.mockito.InOrder inOrder) {
+        org.mockito.Mockito.verify(log).info("verified", "a");
+        inOrder.verify(log).info("verified in order", "a");
+        same(log).info("logged", "a");
+    }
+    static <T> T same(T value) { return value; }
+}
+//- /org/mockito/Mockito.java
+package org.mockito;
+public class Mockito {
+    public static <T> T verify(T mock) { return mock; }
+}
+//- /org/mockito/InOrder.java
+package org.mockito;
+public interface InOrder {
+    <T> T verify(T mock);
+}
+"#
+            ),
+            ["\"logged\""]
         );
     }
 
