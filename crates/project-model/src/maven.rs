@@ -3823,9 +3823,15 @@ impl Resolver<'_> {
                 let stem = format!("{}-{}", coord.artifact, version);
                 let suffix = artifact_suffix(&pending.dep);
                 let file = dir.join(format!("{stem}{suffix}"));
-                if file.probe_file() {
+                let found = file.probe_file();
+                // Maven uses a type it does not know as the extension: `protoc` is an `exe`
+                let own_extension = || {
+                    let classifier = suffix.strip_suffix(".jar").filter(|_| kind != "jar");
+                    classifier.is_some_and(|c| dir.join(format!("{stem}{c}.{kind}")).probe_file())
+                };
+                if found || own_extension() {
                     repository_modules.extend([pending.dep.coord(), coord.clone()]);
-                    if suffix.ends_with(".jar") {
+                    if found && suffix.ends_with(".jar") {
                         let sources = dir.join(format!("{stem}-sources.jar"));
                         result.push(ResolvedDep::Library {
                             name: format!("{}:{}:{}", coord.group, coord.artifact, version),
@@ -9542,6 +9548,45 @@ mod tests {
             .map(|g| g.iter().map(|a| a.version.as_str()).collect())
             .collect();
         assert_eq!(versions, vec![vec!["1", "1", "2", "3"], vec!["2"]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A type without a handler in Maven, such as the `exe` of `protoc`, is also the extension.
+    #[test]
+    fn unknown_types_are_their_own_extension() {
+        let dir = temp_dir("own-extension");
+        let app_pom = dir.join("app/pom.xml");
+        let found = |kind: &str, classifier: &str, file: Option<&str>| {
+            let version = dir.join("repo/g/tool/1");
+            let _ = std::fs::remove_dir_all(&version);
+            write(&version.join("tool-1.pom"), &pom("g", "tool", ""));
+            if let Some(file) = file {
+                write(&version.join(file), "");
+            }
+            let extra = format!("<type>{kind}</type>{classifier}");
+            write(&app_pom, &pom("g", "app", &dep("tool", &extra)));
+            let mut resolver = resolver(dir.join("repo"));
+            let eff = resolver.effective(&app_pom, 0).unwrap();
+            let deps = resolver.resolve_dependencies(&eff);
+            let is_library = |dep: &ResolvedDep| matches!(dep, ResolvedDep::Library { .. });
+            (
+                resolver.missing.is_empty(),
+                deps.iter().filter(|dep| is_library(dep)).count(),
+            )
+        };
+        let linux = "<classifier>linux</classifier>";
+        assert_eq!(found("exe", linux, Some("tool-1-linux.exe")), (true, 0));
+        assert_eq!(found("exe", "", Some("tool-1.exe")), (true, 0));
+        // Not of another platform
+        assert_eq!(found("exe", linux, Some("tool-1-osx.exe")), (false, 0));
+        assert_eq!(found("jar", "", Some("tool-1.exe")), (false, 0));
+        for kind in ["exe", "bundle", "ejb", "maven-plugin", "jar"] {
+            assert_eq!(found(kind, "", Some("tool-1.jar")), (true, 1), "{kind}");
+            assert_eq!(found(kind, "", None), (false, 0), "{kind}");
+        }
+        let tests = Some("tool-1-tests.jar");
+        assert_eq!(found("test-jar", "", tests), (true, 1));
+        assert_eq!(found("test-jar", "", Some("tool-1.jar")), (false, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
