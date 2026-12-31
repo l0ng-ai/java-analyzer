@@ -34,7 +34,7 @@ class ImportOnly {
 
 class Other {}
 
-/** 带 Lombok 注解的类：生成成员的查找保持安静，但别的接收者照常检查，实参检查也不受影响。 */
+/** 带 Lombok 注解的类：Lombok 不会生成的成员和别的接收者照常检查，实参检查也不受影响。 */
 @Data
 class Annotated {
     private int age;
@@ -44,7 +44,7 @@ class Annotated {
     int run() {
         setAge(1);
         int a = getAge();
-        unmodelledLombokMember();
+        /*@annotated_missing*/unmodelledLombokMember();
         "abc"./*@annotated_string_missing*/noSuchMethod();
         /*@annotated_bad_args*/helper(1, 2);
         /*@setter_bad_args*/setAge("not an int");
@@ -64,6 +64,7 @@ class Extended {
 //? diag argument-mismatch bad_args
 //? diag unresolved-method other_missing
 //? diag unresolved-method annotated_string_missing
+//? diag unresolved-method annotated_missing
 //? diag argument-mismatch annotated_bad_args
 //? diag argument-mismatch setter_bad_args
 //? diag exact

@@ -133,6 +133,7 @@ regardless of its version.
 | Windows | Java, Eclipse Adoptium, Eclipse Foundation, AdoptOpenJDK, Microsoft, Zulu, Amazon Corretto, BellSoft and Semeru under Program Files |
 | Linux | `/usr/lib/jvm` |
 | User directories | SDKMAN (`~/.sdkman/candidates/java`), `~/.jdks`, Gradle toolchains (`~/.gradle/jdks`), mise and asdf |
+| Same installation directory | the sibling directories of a valid `JAVA_HOME` and of the JDK that provides the first `java` on `PATH` (on macOS expanded through `Contents/Home`) |
 
 The version comes from the JDK's `release` file or, for JDK 6 and the `jre` directory of JDK 8, the
 `rt.jar` manifest. A JDK
@@ -505,6 +506,42 @@ cd "$dir" && xargs -0 -r java-analyzer format --check <.git/files
 
 Rewriting the files from the hook and staging the result would also commit changes left
 unstaged on purpose.
+
+## Check from the command line
+
+`java-analyzer check` imports the projects it is given, like opening them in an editor, and prints
+their errors and warnings, for CI:
+
+```sh
+java-analyzer check .
+```
+
+```text
+src/main/java/com/example/Main.java:12:9: error[unresolved-type] Cannot resolve type `Missing`
+```
+
+Each line is `path:line:column: severity[code] message`, sorted by path and position. Paths below the
+current directory are relative to it, columns count UTF-8 bytes from 1. Hints, such as unused imports,
+are not printed. The diagnostics are those of the language server with its default settings:
+`@SuppressWarnings` and `//noinspection` apply, the editor's `diagnostics` object does not.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No errors; there may be warnings |
+| 1 | At least one error |
+| 2 | Something could not be checked. The reason goes to standard error: bad arguments, no usable JDK, no Java files, a project that could not be imported, or a module with dependencies that could not be resolved. The diagnostics of such modules are not printed, those of the others are |
+
+- Give it the root directory of each project, the one with `pom.xml`, `settings.gradle` or
+  `java-analyzer.toml`. If neither the directory nor one below it has a build file, as in `src`,
+  it is checked as plain sources without dependencies, and the names from libraries are reported as
+  unresolved.
+- Generate sources first, for example with `mvn generate-sources generate-test-sources`. `check` does not
+  know that they are missing and reports the names in them as unresolved.
+- Exit code 2 covers what the import notices. A few incomplete class paths go unnoticed, such as a missing
+  jar in the build directory of a Gradle project; the names from it are then reported as unresolved.
+- The import can run Maven or Gradle and download dependencies, so only check projects you trust.
+- It does not replace the compiler: code without errors here can still fail to compile, see
+  [limitations](limitations.md).
 
 ## Caches
 

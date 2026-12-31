@@ -274,6 +274,8 @@ fn watch_archives(mut stamps: ArchiveStamps, tx: Sender<Task>) -> Option<Sender<
 
 pub struct ProjectLoad {
     pub project: LoadedProject,
+    /// 开始导入时各个窗口的根
+    windows: Vec<(ClientId, Vec<PathBuf>)>,
     pub class_path: base_db::ClassPaths,
     archive_stamps: ArchiveStamps,
     pub files: Vec<LoadedFile>,
@@ -783,8 +785,8 @@ pub struct GlobalState {
     maven_run: Option<MavenRun>,
     maven_generation: u64,
     awaiting_maven: Arc<AwaitingMaven>,
-    /// 这次重新导入是为了用上 Maven 的结果：这些提示已经显示过
-    shown_messages: Option<Vec<String>>,
+    /// 每个窗口已经看过的提示说的问题（[`project_model::Warning::about`]）
+    told: FxHashMap<ClientId, FxHashSet<(PathBuf, String)>>,
     priming: bool,
     /// 已经发过 `shutdown` 的客户端：只拒绝它自己的后续请求，不影响其他窗口
     shutting_down: FxHashSet<ClientId>,
@@ -887,7 +889,7 @@ impl GlobalState {
             maven_run: None,
             maven_generation: 0,
             awaiting_maven: Arc::default(),
-            shown_messages: None,
+            told: FxHashMap::default(),
             priming: false,
             shutting_down: FxHashSet::default(),
             bean_markers_changed_at: None,
@@ -1162,7 +1164,7 @@ impl GlobalState {
             .collect()
     }
 
-    /// `path` 是不在 `own` 的模块里的 Java 文件。
+    /// `path` 是不在 `own` 的模块里的 Java 文件。和别的窗口共用的源码目录里的不算：不开着也看得到。
     fn is_outside(&self, path: &Path, own: &WindowProject) -> bool {
         path.extension().is_some_and(|ext| ext == "java")
             && !self.libraries.is_library_path(path)
@@ -1170,6 +1172,11 @@ impl GlobalState {
                 .project
                 .source_root_of(path)
                 .is_none_or(|(module, _)| !own.modules.contains(&module))
+            && {
+                let dir = base_db::file_dir(&path.to_string_lossy());
+                let mut shared = own.shared_roots.iter();
+                !shared.any(|root| base_db::dir_is_within(&dir, root))
+            }
     }
 
     pub fn run(
@@ -1178,7 +1185,7 @@ impl GlobalState {
         inbound_rx: Option<Receiver<Inbound>>,
     ) -> anyhow::Result<()> {
         self.register_watchers();
-        self.start_project_load();
+        self.start_project_load(None);
         // 共享模式下才有第 1 个及以后的连接；原模式用一个永不触发的通道占位。
         let never_rx = crossbeam_channel::never::<Inbound>();
         let inbound = inbound_rx.as_ref().unwrap_or(&never_rx);
@@ -1420,6 +1427,7 @@ impl GlobalState {
         self.shutting_down.remove(&client);
         self.client_configs.remove(&client);
         self.client_langs.remove(&client);
+        self.told.remove(&client);
         let mut engine_reload = false;
         if self.engine_client == Some(client) {
             // 提供引擎配置的窗口断开了：改由仍在线的一个窗口提供，全部断开时等新窗口
@@ -1472,7 +1480,7 @@ impl GlobalState {
             if engine_reload {
                 self.reload_config = Some(self.engine_config.clone());
             }
-            self.start_project_load();
+            self.start_project_load(None);
         }
     }
 
@@ -1635,7 +1643,7 @@ impl GlobalState {
             }
             // 首次导入会把 begin 广播给所有窗口，导入完成时 end 也广播。
             let was_loading = self.loading;
-            self.start_project_load();
+            self.start_project_load(None);
             if was_loading {
                 // 这次根只是并进了正在进行的导入：新窗口错过了 begin，补一条给它。
                 self.start_progress_for(
@@ -2644,7 +2652,7 @@ impl GlobalState {
                     }
                 }
                 if is_build_file(&path) || self.linked_dirs.is_stale() {
-                    self.start_project_load();
+                    self.start_project_load(self.windows_of(&[path]));
                 }
             }
             notif::DidChangeWatchedFiles::METHOD => {
@@ -2685,7 +2693,7 @@ impl GlobalState {
                     self.queue_unload(removed_roots.clone());
                 }
                 if added || !removed_roots.is_empty() || lacks_siblings {
-                    self.start_project_load();
+                    self.start_project_load(self.current_client);
                 }
             }
             notif::DidChangeConfiguration::METHOD => {
@@ -2706,7 +2714,7 @@ impl GlobalState {
                 }
                 if reload && self.engine_client == Some(client) {
                     self.reload_config = Some(config);
-                    self.start_project_load();
+                    self.start_project_load(self.current_client);
                 }
             }
             _ => {}
@@ -2718,10 +2726,12 @@ impl GlobalState {
     fn on_paths_changed(&mut self, paths: Vec<PathBuf>) {
         // 文件是经链接加载的，链接变了就要重新加载。变更不一定按链接的路径报告
         let mut reload = self.linked_dirs.is_stale();
+        let mut changed = if reload { paths.clone() } else { Vec::new() };
         let mut class_path_changed = false;
         for path in paths {
             if is_build_file(&path) || self.build_files.contains(&path) {
                 reload = true;
+                changed.push(path);
             } else if self.is_class_path_entry(&path) {
                 class_path_changed = true;
             } else if path.extension().is_some_and(|ext| ext == "java")
@@ -2757,7 +2767,7 @@ impl GlobalState {
             self.class_path_refresh_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
         if reload {
-            self.start_project_load();
+            self.start_project_load(self.windows_of(&changed));
         }
     }
 
@@ -2769,6 +2779,16 @@ impl GlobalState {
                 .spellings(path)
                 .iter()
                 .any(|(copy, _)| self.lombok_imports.contains(copy))
+    }
+
+    /// `paths` 是哪些窗口的：打开的目录里有它的，和报告它的。自带的监听器看到的没有窗口报告。
+    fn windows_of(&self, paths: &[PathBuf]) -> Vec<ClientId> {
+        let dirs: FxHashSet<&Path> = paths.iter().flat_map(|path| path.ancestors()).collect();
+        let windows = self.client_roots.iter().filter(|(client, roots)| {
+            let has = roots.iter().any(|root| dirs.contains(root.as_path()));
+            has || Some(**client) == self.current_client
+        });
+        windows.map(|(client, _)| *client).collect()
     }
 
     /// `path` 变了以后要更新的文件：`path` 自己，以及同一个文件经链接从别的路径已经加载的每一份。
@@ -3317,11 +3337,15 @@ impl GlobalState {
     // ------------------------------------------------------------------
 
     /// 在独立线程上导入工程（可能要跑 mvn / gradle，耗时不可控）。
-    fn start_project_load(&mut self) {
+    ///
+    /// `changed`：引起导入的是哪些窗口自己的改动。还有的问题再提示一遍，不管正在做什么。
+    fn start_project_load(&mut self, changed: impl IntoIterator<Item = ClientId>) {
+        for client in changed {
+            self.told.remove(&client);
+        }
         // 工程可能变了，还在运行的 Maven 的结果不能再用
         if let Some(run) = self.maven_run.take() {
             run.abandon();
-            self.shown_messages = None;
             self.end_progress(MAVEN_TOKEN, None);
         }
         if self.loading {
@@ -3345,6 +3369,7 @@ impl GlobalState {
             .map(|(client, roots)| (*client, roots.clone()))
             .collect();
         windows.sort_by_key(|(client, _)| *client);
+        let opened = windows.clone();
         let mut windows: Vec<Vec<PathBuf>> = windows.into_iter().map(|(_, roots)| roots).collect();
         if windows.iter().all(|roots| roots.is_empty()) {
             windows = vec![self.roots.clone()];
@@ -3409,6 +3434,7 @@ impl GlobalState {
                     vfs::load_lombok_configs(&project.graph.all_source_roots(), &loaded);
                 let _ = tx.send(Task::ProjectLoaded(Box::new(ProjectLoad {
                     project,
+                    windows: opened,
                     class_path,
                     archive_stamps,
                     files,
@@ -3483,19 +3509,49 @@ impl GlobalState {
         }
         self.maven_run = None;
         self.end_progress(MAVEN_TOKEN, None);
-        let (changed, messages) = outcome.map_or((false, Vec::new()), |o| (o.changed, o.messages));
-        for message in &messages {
-            self.show_message(lsp_types::MessageType::WARNING, message.clone());
+        let changed = outcome.as_ref().is_some_and(|outcome| outcome.changed);
+        if let Some(outcome) = outcome {
+            self.root_modules.add_maven(outcome);
         }
+        self.show_warnings(&[]);
         if changed {
             // 结果已经在缓存里，重新导入一次用上它
-            self.shown_messages.get_or_insert_default().extend(messages);
-            self.start_project_load();
+            self.start_project_load(None);
         } else {
-            self.shown_messages = None;
             self.awaiting_maven = Arc::default();
             self.dispatch_deferred_now();
             self.refresh_client();
+        }
+    }
+
+    /// 告诉每个窗口它自己的工程现在有、它还没有看过的问题。`opened` 是开始导入时各个窗口的根：
+    /// 之后移除了的也算。
+    fn show_warnings(&mut self, opened: &[(ClientId, Vec<PathBuf>)]) {
+        let mut messages = Vec::new();
+        for (&client, roots) in &self.client_roots {
+            let opened = opened.iter().filter(|(window, _)| *window == client);
+            let opened = opened.flat_map(|(_, roots)| roots);
+            let roots: Vec<PathBuf> = roots.iter().chain(opened).cloned().collect();
+            let told = self.told.entry(client).or_default();
+            let seen = std::mem::take(told);
+            // Maven 运行完才知道解决了没有
+            let unknown = seen
+                .iter()
+                .filter(|(dir, _)| self.root_modules.awaits_maven(dir));
+            told.extend(unknown.cloned());
+            for warning in self.root_modules.warnings(&roots) {
+                if warning.about.iter().any(|about| !seen.contains(about)) {
+                    messages.push((client, warning.text));
+                }
+                told.extend(warning.about);
+            }
+        }
+        for (client, message) in messages {
+            let typ = lsp_types::MessageType::WARNING;
+            self.notify_to::<lsp_types::notification::ShowMessage>(
+                client,
+                lsp_types::ShowMessageParams { typ, message },
+            );
         }
     }
 
@@ -3724,6 +3780,7 @@ impl GlobalState {
         self.library_build_generation += 1;
         let ProjectLoad {
             mut project,
+            windows,
             class_path,
             mut archive_stamps,
             files,
@@ -3735,18 +3792,6 @@ impl GlobalState {
         } = load;
         self.linked_dirs = linked_dirs;
         let deferred_maven = project.deferred_maven.take();
-        if self.shown_messages.is_none() {
-            project.messages.append(&mut project.maven_messages);
-        }
-        let shown = self.shown_messages.take().unwrap_or_default();
-        for message in &project.messages {
-            if !shown.contains(message) {
-                self.show_message(lsp_types::MessageType::WARNING, message.clone());
-            }
-        }
-        if deferred_maven.is_some() {
-            self.shown_messages = Some(std::mem::take(&mut project.messages));
-        }
         tracing::info!(
             "工程导入完成: {:?}, {} 个模块, {} 个依赖, {} 个源文件, {} 个二进制类",
             project.kind,
@@ -3774,6 +3819,10 @@ impl GlobalState {
         self.root_modules = project.root_modules;
         // 导入期间窗口的根变了、并集没变：这次导入没有替它找兄弟模块
         self.reload_requested |= self.lacks_siblings();
+        // 马上还要再导入一次时留到那次之后：读到的可能是改动之前的
+        if !self.reload_requested || self.roots.is_empty() {
+            self.show_warnings(&windows);
+        }
         // 没有外部库时沿用导入线程已经建好的类路径，避免重新索引一遍依赖
         if self.library_snapshot.is_empty() {
             self.replace_class_path(class_path);
@@ -3954,7 +4003,7 @@ impl GlobalState {
 
         if self.reload_requested {
             self.reload_requested = false;
-            self.start_project_load();
+            self.start_project_load(None);
         } else if let Some(deferred) = deferred_maven {
             self.start_maven(deferred);
         }
@@ -4092,7 +4141,7 @@ impl GlobalState {
                 let refreshed = outcomes.iter().any(|o| o.message.is_none());
                 self.respond_to(client, Response::new_ok(id, outcomes));
                 if refreshed {
-                    self.start_project_load();
+                    self.start_project_load(Some(client));
                 }
             }
             Task::SourcesDownloaded { jar, sources } => {
@@ -4977,6 +5026,46 @@ mod tests {
             let symbols = analysis.workspace_symbols("OnlyRepackaged", 10).unwrap();
             assert_eq!(symbols.len(), expected, "{client}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The folder of another window lies in the sources of this one: opening a file there does not
+    /// show this window anything new.
+    #[test]
+    fn files_of_shared_source_roots_are_not_outside() {
+        let dir = std::env::temp_dir().join(format!("ja-shared-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let outer = dir.join("outer");
+        let inner = outer.join("src/p");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(
+            outer.join("java-analyzer.toml"),
+            "[[module]]\nname = \"app\"\nsources = [\"src\"]\n",
+        )
+        .unwrap();
+        std::fs::write(inner.join("A.java"), "package p;\nclass A {}\n").unwrap();
+        let windows = [vec![outer.clone()], vec![inner.clone()]];
+        let options = project_model::LoadOptions {
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..Default::default()
+        };
+        let loaded = project_model::load_window_projects(&windows, &options);
+        let config = Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        );
+        let mut state = GlobalState::new_daemon(config, Default::default(), Duration::ZERO);
+        state.project = Arc::new(loaded.graph);
+        state.base_project = state.project.clone();
+        state.root_modules = loaded.root_modules;
+        let own = state.window_project(&windows[0]);
+        let file = inner.join("A.java");
+        let owner = state.project.source_root_of(&file).unwrap().0;
+        assert!(!own.modules.contains(&owner), "the other window owns it");
+        assert!(!state.is_outside(&file, &own));
+        assert!(state.is_outside(&outer.join("examples/B.java"), &own));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

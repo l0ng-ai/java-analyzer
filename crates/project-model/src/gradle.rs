@@ -6,6 +6,7 @@
 
 use std::{
     collections::hash_map::DefaultHasher,
+    ffi::OsStr,
     ffi::OsString,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
@@ -19,6 +20,8 @@ use base_db::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+
+use crate::Missing;
 
 const INIT_SCRIPT: &str = r#"
 // 由 java-analyzer 注入：导出工程模型，不执行任何构建任务。
@@ -346,6 +349,7 @@ allprojects { p ->
                     // BuildConfig). Take the first variant that yields any, so the same class
                     // is not declared in two different directories.
                     def generatedTaken = false
+                    def classpathFailed = boot.isEmpty() || variants.isEmpty()
                     variants.each { v ->
                         try {
                             def jc = v.javaCompileProvider.get()
@@ -369,6 +373,7 @@ allprojects { p ->
                                 generatedTaken = srcDirsAll.size() > before
                             }
                         } catch (Throwable ignored) {
+                            classpathFailed = true
                         }
                     }
                     // Fallback source dirs from the well-known AGP layout when variant sourceSets
@@ -389,6 +394,7 @@ allprojects { p ->
                         outputDirs : [],
                         coordinates: [:],
                         unresolved : [],
+                        classpathFailed: classpathFailed,
                     ]
                 }
 
@@ -459,6 +465,9 @@ allprojects { p ->
                         outputDirs : ss.output.classesDirs.files.collect { it.absolutePath },
                         coordinates: coordinates,
                         unresolved : unresolved,
+                        // An artifact that cannot be downloaded, or a project without a matching variant:
+                        // the lenient result above lacks it, and it is not in the list of unresolved modules
+                        classpathFailed: strictFiles == null && unresolved.isEmpty(),
                     ]
                     JavaAnalyzerDirs.keep(javaSets, sets, javaSet)
                 }
@@ -582,6 +591,9 @@ struct GradleSourceSet {
     /// 解析不到的依赖（`group:name`）：可能是另一个工作区根里的模块
     #[serde(default)]
     unresolved: Vec<String>,
+    /// classpath 不完整，而且不是因为 `unresolved`
+    #[serde(default)]
+    classpath_failed: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -635,6 +647,8 @@ pub struct GradleImport {
     pub coordinates: Vec<(ModuleId, String, String)>,
     /// 解析不到的依赖
     pub unresolved: Vec<crate::UnresolvedDep>,
+    /// 各模块在 `unresolved` 之外缺的东西，写成给用户看的样子
+    pub(crate) incomplete: Vec<Missing>,
     /// 只有编译任务知道的目录。所有工程合并之后才知道它们有没有主，见 `load_and_merge`
     pub task_roots: Vec<(ModuleId, SourceRoot)>,
 }
@@ -949,6 +963,7 @@ fn merge_models(online: &str, offline: &str) -> String {
                         .or_insert_with(|| coordinate.clone());
                 }
             }
+            set.classpath_failed &= cached_set.classpath_failed;
             set.unresolved.retain(|unresolved| {
                 !cached_set
                     .coordinates
@@ -1677,6 +1692,14 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                     },
                     None => {
                         if !library_ids.contains_key(entry) && !entry.is_file() {
+                            let is_jar = |ext: &OsStr| ext.eq_ignore_ascii_case("jar");
+                            if entry.extension().is_some_and(is_jar) && !entry.is_dir() {
+                                import.incomplete.push(Missing {
+                                    module: project_ids[idx],
+                                    scope,
+                                    ..Missing::new(entry.display().to_string())
+                                });
+                            }
                             continue;
                         }
                         let id = *library_ids.entry(entry.clone()).or_insert_with(|| {
@@ -1714,6 +1737,17 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                     }
                 }
             }
+            if set.classpath_failed {
+                import.incomplete.push(Missing {
+                    module: project_ids[idx],
+                    scope,
+                    ..Missing::new(base_db::tr!(
+                        "源码集 {} 的 classpath",
+                        "the class path of source set {}",
+                        set.name
+                    ))
+                });
+            }
             for coordinate in &set.unresolved {
                 let Some((group, artifact)) = coordinate.split_once(':') else {
                     continue;
@@ -1733,7 +1767,10 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                         module,
                         group: group.to_owned(),
                         artifact: artifact.to_owned(),
+                        on_class_path: true,
                         scope,
+                        exclusions: Arc::default(),
+                        transitive: true,
                     }),
                 }
             }
@@ -3468,6 +3505,35 @@ fi
             message.contains("无法解析") || message.contains("unresolved"),
             "{message}"
         );
+    }
+
+    /// 没有列在 `unresolved` 里的缺件也要记下来：下载不到的 jar、不属于任何工程的不存在的 jar。
+    #[test]
+    fn an_incomplete_classpath_is_recorded() {
+        let model = |failed: &str| {
+            format!(
+                r#"[{{"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+                {{"name":"main","classpath":["/w/none/gone.jar","/w/none/classes"]{failed}}},
+                {{"name":"test","classpath":[]}}]}}]"#
+            )
+        };
+        let incomplete = |json: &str| -> Vec<String> {
+            let import = convert(serde_json::from_str(json).unwrap());
+            let missing = import.incomplete.into_iter();
+            missing
+                .map(|missing| format!("{} {}", missing.module.0, missing.name))
+                .collect()
+        };
+        let gone = format!("0 {}", Path::new("/w/none/gone.jar").display());
+        let failed = model(r#","classpathFailed":true"#);
+        let [jar, set] = &incomplete(&failed)[..] else {
+            panic!();
+        };
+        assert_eq!(*jar, gone);
+        assert!(set.starts_with("0 ") && set.contains("main"), "{set}");
+        // 离线结果是完整的
+        let merged = merge_models(&failed, &model(""));
+        assert_eq!(incomplete(&merged), [gone]);
     }
 
     /// 在线解析失败（仓库连不上）的 changing SNAPSHOT 在离线结果里有缓存里的 jar：

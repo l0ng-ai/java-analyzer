@@ -13,6 +13,7 @@ mod beans;
 mod change_signature;
 #[cfg(test)]
 mod change_signature_tests;
+mod chunks;
 mod code_lens;
 mod config_file;
 mod doc_comment;
@@ -219,7 +220,7 @@ pub struct Change {
     /// 见 [`base_db::Workspace`] 的同名输入（`None` 表示不变）
     pub lombok_configs: Option<Arc<Vec<Arc<str>>>>,
     /// 刚在编辑器里打开的文件。文本没有变也按"接下来要在这里编辑"处理：大工程里导入时用的
-    /// 中等耐久度现在就降为低（见 [`AnalysisHost::apply_change`]），降耐久度引起的那次重算
+    /// 高耐久度现在就降低（见 [`AnalysisHost::apply_change`]），降耐久度引起的那次重算
     /// 由打开之后的第一批请求承担，而不是用户的第一次按键。已经是低耐久度的文件不受影响。
     pub opened: Vec<FileId>,
 }
@@ -241,6 +242,8 @@ pub struct AnalysisHost {
     db: RootDatabase,
     /// 文本已经是低耐久度的文件（见 [`AnalysisHost::apply_change`]）。
     low_durability_files: rustc_hash::FxHashSet<FileId>,
+    /// Whether imported sources had high durability, see `LARGE_WORKSPACE_FILES`.
+    large: bool,
     usages: Arc<usage_cache::UsageCache>,
     /// 各个窗口的范围，见 [`AnalysisHost::set_windows`]
     windows: rustc_hash::FxHashMap<u64, ScopeContents>,
@@ -259,6 +262,7 @@ impl AnalysisHost {
         AnalysisHost {
             db: RootDatabase::new(),
             low_durability_files: Default::default(),
+            large: false,
             usages: Default::default(),
             windows: Default::default(),
             scopes: Vec::new(),
@@ -283,8 +287,10 @@ impl AnalysisHost {
         let ws = workspace(&self.db);
         if *ws.window_groups(&self.db) != groups {
             ws.set_window_groups(&mut self.db)
-                .with_durability(salsa::Durability::MEDIUM)
+                .with_durability(salsa::Durability::HIGH)
                 .to(groups);
+            // A file outside every module resolves names in what its group has open
+            self.usages = Arc::default();
         }
         let previous = std::mem::take(&mut self.windows);
         // 先定下内容没变的，免得它们的范围被别的窗口改写
@@ -322,6 +328,7 @@ impl AnalysisHost {
                             .with_durability(salsa::Durability::LOW)
                             .to(Arc::new(files));
                     }
+                    self.usages.forget(WindowScope::Window(scope));
                     scope
                 }
                 None => {
@@ -381,13 +388,13 @@ impl AnalysisHost {
     /// 应用变更。会先取消所有快照上正在进行的查询，并等它们退出。
     ///
     /// 输入的耐久度（durability）：依赖库和工程结构几乎不变（高）；大工程里导入时读进来的
-    /// 源码是中等，之后被编辑过的文件降为低。编辑一个文件只改动低耐久度的输入，只依赖中高
-    /// 耐久度输入的缓存（其它文件的签名、类路径上的类）不必逐个往下核对就能复用：每次按键后
-    /// 第一次查询不再要遍历全部文件的依赖。
+    /// 源码也是高，之后被编辑过的文件，文本降为低、声明降为中等。只改方法体时声明不变
+    /// （见 [`hir::edit_text`]），只改动低耐久度的输入，只依赖中高耐久度输入的缓存（全部文件的
+    /// 签名、类路径上的类）不必逐个往下核对就能复用：每次按键后第一次查询不再要遍历全部文件的依赖。
     ///
     /// 代价是文件的耐久度下降时（第一次被编辑，或者被打开，见 [`Change::opened`]），由它派生的
     /// 缓存即使结果没变也不能沿用（salsa 只在新结果的耐久度不低于旧结果时才判定"没变"）：
-    /// 要在那时重算。别的文件的方法体用到的汇总（类索引等）从一开始就是低耐久度
+    /// 要在那时重算。别的文件的方法体用到的汇总（类索引等）从一开始就是中等耐久度
     /// （见 [`base_db::rely_on_edited_sources`]），不跟着重算。
     /// 工作区不大时逐个核对很便宜（每个文件约三个缓存），源码一开始就用低耐久度，第一次按键
     /// 也不会卡。
@@ -429,8 +436,15 @@ impl AnalysisHost {
                     .iter()
                     .filter(|(_, entry)| matches!(entry.kind, FileKind::Workspace { .. }))
                     .count()
-                > MEDIUM_DURABILITY_FILES
+                > LARGE_WORKSPACE_FILES
         {
+            self.large = true;
+            salsa::Durability::HIGH
+        } else {
+            salsa::Durability::LOW
+        };
+
+        let declared = if self.large {
             salsa::Durability::MEDIUM
         } else {
             salsa::Durability::LOW
@@ -459,11 +473,7 @@ impl AnalysisHost {
                             edited.push((entry.source, entry.source.text(&self.db).clone()));
                             // 库源码有几份副本时，引用在它们之间去重，不能只重查一份
                             others |= matches!(entry.kind, FileKind::Library { .. });
-                            entry
-                                .source
-                                .set_text(&mut self.db)
-                                .with_durability(salsa::Durability::LOW)
-                                .to(text);
+                            hir::edit_text(&mut self.db, entry.source, text, declared);
                             self.low_durability_files.insert(file_id);
                         }
                         if *entry.source.name(&self.db) != name {
@@ -471,7 +481,7 @@ impl AnalysisHost {
                             entry
                                 .source
                                 .set_name(&mut self.db)
-                                .with_durability(salsa::Durability::LOW)
+                                .with_durability(declared)
                                 .to(name);
                         }
                         if *entry.source.dir(&self.db) != dir {
@@ -479,8 +489,9 @@ impl AnalysisHost {
                             entry
                                 .source
                                 .set_dir(&mut self.db)
-                                .with_durability(salsa::Durability::LOW)
+                                .with_durability(declared)
                                 .to(dir);
+                            hir::declare_text(&mut self.db, entry.source, declared);
                         }
                         if entry.kind != kind {
                             if !matches!(kind, FileKind::Workspace { .. }) {
@@ -500,7 +511,7 @@ impl AnalysisHost {
                             FileKind::Library { .. } => salsa::Durability::HIGH,
                             FileKind::Workspace { .. } => source_durability,
                         };
-                        let source = SourceFile::builder(file_id, text, name, dir)
+                        let source = SourceFile::builder(file_id, text.clone(), name, dir, text)
                             .durability(durability)
                             .new(&self.db);
                         Arc::make_mut(&mut files).insert(file_id, FileEntry { source, kind });
@@ -525,6 +536,12 @@ impl AnalysisHost {
                 continue;
             }
             let text = entry.source.text(&self.db).clone();
+            let now = entry.source.declared(&self.db).clone();
+            entry
+                .source
+                .set_declared(&mut self.db)
+                .with_durability(declared)
+                .to(now);
             entry
                 .source
                 .set_text(&mut self.db)
@@ -552,7 +569,7 @@ impl AnalysisHost {
         if !Arc::ptr_eq(&files, ws.files(&self.db)) {
             others = true;
             ws.set_files(&mut self.db)
-                .with_durability(salsa::Durability::MEDIUM)
+                .with_durability(salsa::Durability::HIGH)
                 .to(files);
         }
         for file in left {
@@ -592,20 +609,25 @@ impl AnalysisHost {
                     .to(class_paths);
             }
         }
+        if resources.is_some() || lombok_configs.is_some() {
+            for (_, entry) in ws.files(&self.db).clone().iter() {
+                hir::declare_text(&mut self.db, entry.source, declared);
+            }
+        }
         if unchanged {
             salsa::Database::synthetic_write(&mut self.db, salsa::Durability::LOW);
         }
         if let Some(resources) = resources {
             if **ws.resources(&self.db) != *resources {
                 ws.set_resources(&mut self.db)
-                    .with_durability(salsa::Durability::MEDIUM)
+                    .with_durability(salsa::Durability::HIGH)
                     .to(resources);
             }
         }
         if let Some(configs) = lombok_configs {
             if *ws.lombok_configs(&self.db) != configs {
                 ws.set_lombok_configs(&mut self.db)
-                    .with_durability(salsa::Durability::MEDIUM)
+                    .with_durability(salsa::Durability::HIGH)
                     .to(configs);
             }
         }
@@ -619,10 +641,10 @@ impl AnalysisHost {
     }
 }
 
-/// 工作区源文件超过这么多时，导入的源码用中等耐久度（见 [`AnalysisHost::apply_change`]）。
+/// 工作区源文件超过这么多时，导入的源码用高耐久度（见 [`AnalysisHost::apply_change`]）。
 /// 低耐久度下每次编辑后的第一次查询要逐个核对每个文件的几个缓存：一万五千个文件时每次按键
 /// 多出约 10 ms，五千个文件时约 3 ms。
-const MEDIUM_DURABILITY_FILES: usize = 5000;
+const LARGE_WORKSPACE_FILES: usize = 5000;
 
 fn refactor_error(message: String) -> Vec<RefactorProblem> {
     vec![RefactorProblem {
@@ -664,8 +686,7 @@ const MAX_WARMUP_WORKERS: usize = 4;
 const WARMUP_BATCH_FILES: usize = 32;
 
 fn source_warmup_workers(file_count: usize) -> usize {
-    // 从 Rayon 任务中调用时不嵌套并行，避免占满共享线程池。
-    if file_count < MIN_PARALLEL_WARMUP_FILES || rayon::current_thread_index().is_some() {
+    if file_count < MIN_PARALLEL_WARMUP_FILES {
         return 1;
     }
     // 给共享线程池的其他工作留一个空位。

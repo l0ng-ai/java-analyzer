@@ -353,10 +353,21 @@ fn same_method_family(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
     // 签名要按父类型实参代换之后相同（泛型方法自己的类型参数按位置对应），
     // 数组元素类型也就递归比较了
     let overrides = |sub: MethodId, sup: MethodId| {
-        overridden_methods(db, sub)
-            .methods
-            .iter()
-            .any(|m| m.method == sup)
+        let mut chain = vec![sub];
+        let mut next = 0;
+        while let Some(&method) = chain.get(next) {
+            next += 1;
+            for overridden in overridden_methods(db, method).methods {
+                if overridden.method == sup {
+                    return true;
+                }
+                // 经由原始类型继承时只直接覆写到中间的类，再往上要接着追
+                if overridden.erase && !chain.contains(&overridden.method) {
+                    chain.push(overridden.method);
+                }
+            }
+        }
+        false
     };
     overrides(a, b) || overrides(b, a)
 }
@@ -702,6 +713,19 @@ enum SearchMode {
 /// eligibility and whether it is a real identifier are determined later by the
 /// existing parser; admitting extra candidates here is harmless.
 fn potential_escape(text: &[u8], offset: usize) -> Option<(char, usize)> {
+    let (first, end) = potential_unit(text, offset)?;
+    if let Some(ch) = char::from_u32(u32::from(first)) {
+        return Some((ch, end));
+    }
+    // 翻译视图中一对代理项是一个字符；候选位置必须跨过两段原文。
+    if !(0xd800..=0xdbff).contains(&first) {
+        return None;
+    }
+    let (second, end) = potential_unit(text, end)?;
+    Some((char::decode_utf16([first, second]).next()?.ok()?, end))
+}
+
+fn potential_unit(text: &[u8], offset: usize) -> Option<(u16, usize)> {
     if text.get(offset..offset + 2)? != b"\\u" {
         return None;
     }
@@ -719,19 +743,21 @@ fn potential_escape(text: &[u8], offset: usize) -> Option<(char, usize)> {
                 _ => return None,
             };
     }
-    Some((char::from_u32(code)?, hex + 4))
+    Some((code as u16, hex + 4))
 }
 
-/// Store only raw escape locations, ordered by decoded character. Unlike
-/// parsing or lexing every file containing an escape, this cheap index does not
-/// construct syntax trees for large escaped string tables (e.g. the JDK's
-/// GB18030 charset tables). Files with no escapes allocate nothing.
+/// 普通转义只记录原文位置。若标识符还包含可忽略字符，原文不一定
+/// 连续包含目标名字，另存其完整范围，避免只改写名字的一部分。
+#[derive(Debug, PartialEq, Eq)]
+struct SpecialNames {
+    escapes: Vec<(char, u32, u32)>,
+    ignored: Vec<(syntax::SmolStr, TextRange)>,
+}
+
 #[salsa::tracked(returns(clone))]
-fn potential_escapes(
-    db: &dyn Db,
-    file: SourceFile,
-) -> Option<std::sync::Arc<Vec<(char, u32, u32)>>> {
-    let text = file.text(db).as_bytes();
+fn special_names(db: &dyn Db, file: SourceFile) -> Option<std::sync::Arc<SpecialNames>> {
+    let source = file.text(db);
+    let text = source.as_bytes();
     let finder = Finder::new("\\u");
     let mut escapes = Vec::new();
     for start in finder.find_iter(text) {
@@ -739,11 +765,20 @@ fn potential_escapes(
             escapes.push((decoded, start as u32, end as u32));
         }
     }
-    if escapes.is_empty() {
+    let ignored = if escapes
+        .iter()
+        .any(|&(c, _, _)| syntax::is_identifier_ignorable(c))
+        || source.chars().any(syntax::is_identifier_ignorable)
+    {
+        syntax::identifiers_with_ignorable(source)
+    } else {
+        Vec::new()
+    };
+    if escapes.is_empty() && ignored.is_empty() {
         return None;
     }
     escapes.sort_unstable_by_key(|&(decoded, _, _)| decoded);
-    Some(std::sync::Arc::new(escapes))
+    Some(std::sync::Arc::new(SpecialNames { escapes, ignored }))
 }
 
 /// Match the spelling of `name` around its first escaped character. All characters
@@ -818,18 +853,19 @@ pub fn files_naming(db: &dyn Db, names: &[hir::Name]) -> Vec<SourceFile> {
         .filter(|file| {
             db.unwind_if_revision_cancelled();
             let text = file.text(db).as_bytes();
-            let escapes = potential_escapes(db, *file);
+            let special = special_names(db, *file);
             finders.iter().any(|finder| {
                 finder.find_iter(text).any(|start| {
                     let before = start.checked_sub(1).and_then(|at| text.get(at));
                     let after = text.get(start + finder.needle().len());
                     // The last digit of an escape is not part of the name
-                    escapes.is_some() || !part_of_name(before) && !part_of_name(after)
+                    special.is_some() || !part_of_name(before) && !part_of_name(after)
                 })
-            }) || escapes.is_some_and(|escapes| {
-                names
-                    .iter()
-                    .any(|name| !potential_escaped_names(text, name, &escapes).is_empty())
+            }) || special.is_some_and(|index| {
+                names.iter().any(|name| {
+                    index.ignored.iter().any(|(key, _)| key == name)
+                        || !potential_escaped_names(text, name, &index.escapes).is_empty()
+                })
             })
         })
         .collect()
@@ -856,13 +892,16 @@ fn search_file(
         return Vec::new();
     }
     let mut offsets = finder.find_iter(text.as_bytes()).peekable();
-    let escaped = potential_escapes(db, file);
-    let escaped_matches = escaped.as_ref().map_or_else(Vec::new, |escapes| {
-        potential_escaped_names(
-            text.as_bytes(),
-            std::str::from_utf8(name).expect("Java identifier is UTF-8"),
-            escapes,
-        )
+    let escaped_matches = special_names(db, file).map_or_else(Vec::new, |index| {
+        let spelling = std::str::from_utf8(name).expect("Java identifier is UTF-8");
+        let mut matches = potential_escaped_names(text.as_bytes(), spelling, &index.escapes);
+        matches.extend(
+            index
+                .ignored
+                .iter()
+                .filter_map(|(key, range)| (key == spelling).then_some(*range)),
+        );
+        matches
     });
     if offsets.peek().is_none() && escaped_matches.is_empty() {
         return Vec::new();
@@ -1013,17 +1052,18 @@ pub fn find_references_with_docs(
     search(db, scope, def, true, None, false)
 }
 
-/// The usages of `def` in every window, as [`find_references_with_docs`]. With `by_module` without
+/// The usages of `def` in `window`, as [`find_references_with_docs`]. With `by_module` without
 /// parsing the files of modules that cannot use it, for a number that is shown: a call on a class that the module of the file
 /// does not depend on, reached through the signature of a jar, is missing, so anything that lists
 /// usages, or changes or removes code, has to pass `false`. `only` limits the search to these files.
 pub fn find_usages(
     db: &dyn Db,
+    window: WindowScope,
     def: &Definition,
     only: Option<&[SourceFile]>,
     by_module: bool,
 ) -> Vec<Reference> {
-    search(db, WindowScope::All, def, true, only, by_module)
+    search(db, window, def, true, only, by_module)
 }
 
 fn search(
@@ -1118,7 +1158,16 @@ mod tests {
         use std::sync::Arc;
 
         let db = RootDatabase::new();
-        let source = |id| SourceFile::new(&db, FileId(id), Arc::from(""), "C".into(), "/".into());
+        let source = |id| {
+            SourceFile::new(
+                &db,
+                FileId(id),
+                Arc::from(""),
+                "C".into(),
+                "/".into(),
+                Arc::from(""),
+            )
+        };
         let mut files = FileSet::default();
         let values: Vec<_> = (0..16)
             .map(|id| {
@@ -1163,6 +1212,24 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn escaped_pairs_in_search_candidates() {
+        let raw = br"a\uuD801\uDC00b";
+        assert_eq!(potential_escape(raw, 1), Some(('𐐀', 14)));
+        assert_eq!(
+            potential_escaped_names(raw, "a𐐀b", &[('𐐀', 1, 14)]),
+            [TextRange::new(0.into(), 15.into())]
+        );
+        for raw in [
+            r"\uD801",
+            r"\uDC00\uD801",
+            r"\uD801\u0041",
+            r"\uD801\\uDC00",
+        ] {
+            assert_eq!(potential_escape(raw.as_bytes(), 0), None);
         }
     }
 

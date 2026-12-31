@@ -22,9 +22,7 @@ use hir::{
     FieldId, LocalDef, MethodId, Modifiers, Name, Semantics, Ty,
 };
 use ide_db::{
-    overrides::{
-        overridden_methods, overridden_methods_of, same_ty, OverriddenMethod, OverrideSource,
-    },
+    overrides::{overridden_methods, overridden_methods_of, OverriddenMethod, OverrideSource},
     search::{find_references_with_docs, refers_to},
     TextEdit,
 };
@@ -93,10 +91,11 @@ pub(crate) fn is_valid_identifier(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_alphabetic() || first == '_' || first == '$') {
+    if !syntax::is_ident_start(first) {
         return false;
     }
-    if !chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+    // 冲突检查按语义名字比较，不能把可忽略字符当作区分两个新名字的依据。
+    if !chars.all(|c| syntax::is_ident_continue(c) && !syntax::is_identifier_ignorable(c)) {
         return false;
     }
     // 借解析器排除关键字：`class <name> {}` 必须能无错误地解析
@@ -531,26 +530,11 @@ fn loose_method_family(db: &dyn Db, window: WindowScope, method: MethodId) -> Ve
     family
 }
 
-/// 覆写关系只按位置对应方法的类型参数，不比较它们的上界（JLS §8.4.4 要求相同）；改名时再
-/// 比较一次。`sub` 不是泛型方法时（靠擦除覆写）没有可比的。
+/// 泛型方法的类型参数上界和被覆写的方法确定相同（JLS 8.4.4）。
 fn same_type_param_bounds(db: &dyn Db, sub: MethodId, overridden: &OverriddenMethod) -> bool {
     let platform = hir::Platform::of_class(db, sub.class);
-    let n = method_sig(db, sub).n_type_params;
-    (0..n).all(|idx| {
-        let bounds = |owner| {
-            hir::type_param_bounds(db, hir::TypeParamId { owner, idx })
-                .iter()
-                .map(|b| b.subst(&overridden.subst))
-                .collect::<Vec<Ty>>()
-        };
-        let own = bounds(hir::GenericOwner::Method(sub));
-        let sup = bounds(hir::GenericOwner::Method(overridden.method));
-        own.len() == sup.len()
-            && own
-                .iter()
-                .zip(&sup)
-                .all(|(a, b)| !a.contains_unknown() && same_ty(db, platform, a, b))
-    })
+    let (sup, subst) = (overridden.method, &overridden.subst);
+    ide_db::overrides::same_type_param_bounds(db, platform, sub, sup, subst) == Some(true)
 }
 
 /// Compare a declaration with its ancestors under a hypothetical new name,
@@ -714,10 +698,7 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                     "The class already has a field named `{new_name}`"
                 ));
             }
-            // Renaming a record component introduces an implicit accessor `new_name()`:
-            // an existing zero-parameter method with the same name and a different return
-            // type makes that accessor invalid. An explicit accessor with the component's
-            // exact type matches the implicit declaration and stays legal.
+            // 同返回类型的实例方法也会接管改名后的访问器调用，可能改变返回值。
             if let Some(data) = class_data(db, field.class) {
                 let is_component = data.kind == ClassKind::Record
                     && data
@@ -725,11 +706,35 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                         .get(field.idx as usize)
                         .is_some_and(|f| !f.flags.is_static());
                 if is_component {
+                    // JLS 8.10.1：这些 Object 方法名不能用作记录组件名。
+                    if matches!(
+                        new_name,
+                        "clone"
+                            | "finalize"
+                            | "getClass"
+                            | "hashCode"
+                            | "notify"
+                            | "notifyAll"
+                            | "toString"
+                            | "wait"
+                    ) {
+                        return Err(base_db::tr!(
+                            "记录组件不能命名为 {new_name}",
+                            "{new_name} is not a legal record component name"
+                        ));
+                    }
                     let component_ty = hir::field_ty(db, *field);
                     let mut clash = false;
                     for (idx, m) in data.methods_named(new_name) {
                         if m.is_constructor || !m.params.is_empty() {
                             continue;
+                        }
+                        // 静态方法不能充当记录组件的实例访问器，返回类型相同也不行。
+                        if m.flags.is_static() {
+                            return Err(base_db::tr!(
+                                "记录的静态方法 {new_name}() 与组件访问器冲突",
+                                "The static method {new_name}() conflicts with the record accessor"
+                            ));
                         }
                         let sig = method_sig(
                             db,
@@ -738,6 +743,12 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                                 idx,
                             },
                         );
+                        if !m.flags.is_static() && sig.ret == component_ty {
+                            return Err(base_db::tr!(
+                                "记录中已有实例方法 {new_name}()，改名会改变访问器调用的目标",
+                                "The existing instance method {new_name}() would capture calls to the record accessor"
+                            ));
+                        }
                         if sig.ret != component_ty {
                             clash = true;
                             break;
@@ -963,6 +974,7 @@ pub(crate) fn rename(
                     }
                 }
             }
+            qualified = capture::method_rename(db, window, &family, &items, &old_name, new_name)?;
         }
         Definition::Class(class) => {
             add_declaration(&def, &mut items);
@@ -1030,16 +1042,50 @@ pub(crate) fn rename(
             }
             // 记录组件的访问器与组件同名
             if let Some(data) = class_data(db, field.class) {
-                if data.kind == ClassKind::Record {
+                if data.kind == ClassKind::Record
+                    && data
+                        .fields
+                        .get(field.idx as usize)
+                        .is_some_and(|f| !f.flags.is_static())
+                {
                     let accessor = data.methods.iter().position(|m| {
                         !m.is_constructor && m.name == old_name && m.params.is_empty()
                     });
                     if let Some(idx) = accessor {
-                        let method = Definition::Method(MethodId {
+                        let accessor = MethodId {
                             class: field.class,
                             idx: idx as u32,
-                        });
+                        };
+                        let method = Definition::Method(accessor);
+                        // 显式访问器必须连同声明一起改名，否则调用会绕过原来的方法体。
+                        if !is_synthetic_method(db, accessor) {
+                            check_renameable(db, &method)?;
+                            check_conflicts(db, &method, new_name)?;
+                            if !overridden_methods(db, accessor).methods.is_empty() {
+                                return Err(base_db::tr!(
+                                    "记录访问器 {old_name}() 覆写了父类型的方法，不能单独重命名组件",
+                                    "Record accessor {old_name}() overrides a supertype method and cannot be renamed with the component alone"
+                                ));
+                            }
+                            check_new_override_relationships(
+                                db,
+                                window,
+                                &[accessor],
+                                &old_name,
+                                new_name,
+                            )?;
+                            overload::check(db, window, &[accessor], new_name)?;
+                            add_declaration(&method, &mut items);
+                        }
                         add_references(&method, &mut items);
+                        qualified.extend(capture::method_rename(
+                            db,
+                            window,
+                            &[accessor],
+                            &items,
+                            &old_name,
+                            new_name,
+                        )?);
                     }
                 }
             }

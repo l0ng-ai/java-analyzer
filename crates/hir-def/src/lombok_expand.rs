@@ -1,6 +1,7 @@
 //! 需要别的类的签名才能合成的 Lombok 成员。
 //!
-//! - `@Delegate` 字段：把字段类型（连同它的父类型，`Object` 除外）的公开实例方法转发到本类。
+//! - `@Delegate` 字段：把字段类型（连同它的父类型，`Object` 除外）的公开实例方法转发到本类；
+//!   覆盖 `Object` 的方法不转发。
 //!
 //! （`@SuperBuilder` 的子类构建器直接继承父类的构建器，不需要在这里补成员。）
 //!
@@ -77,6 +78,23 @@ fn has_method(
             )
         })
     })
+}
+
+/// Lombok 从不转发的方法：`Object` 自己的（字段类型覆盖了也不转发）和 `canEqual(Object)`。
+/// `Object` 里 `final` 的那些没法覆盖，不用列。
+fn is_object_method(method: &MethodData, class_params: &[TypeParamData]) -> bool {
+    match method.params.as_slice() {
+        [] => matches!(
+            method.name.as_str(),
+            "hashCode" | "toString" | "clone" | "finalize"
+        ),
+        [param] => {
+            matches!(method.name.as_str(), "equals" | "canEqual")
+                && erasure(&param.ty, &[&method.type_params, class_params])
+                    == TypeRef::class("java/lang/Object")
+        }
+        _ => false,
+    }
 }
 
 fn erasure(ty: &TypeRef, type_params: &[&[TypeParamData]]) -> TypeRef {
@@ -173,7 +191,9 @@ impl Absolutizer<'_> {
     }
 
     /// 把别的类里的方法搬过来：签名里的类型全部解析好。
+    /// 和 Lombok 一样，可变参数和弃用标记也带过来。
     fn method(&mut self, method: &MethodData) -> MethodData {
+        let kept = method.flags.0 & (Modifiers::VARARGS | Modifiers::DEPRECATED);
         self.method_params = method.type_params.iter().map(|p| p.name.clone()).collect();
         MethodData {
             name: method.name.clone(),
@@ -197,7 +217,7 @@ impl Absolutizer<'_> {
                 .collect(),
             ret: self.apply(&method.ret),
             throws: method.throws.iter().map(|t| self.apply(t)).collect(),
-            flags: Modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC),
+            flags: Modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC | kept),
             has_body: true,
             has_default: false,
             decl: None,
@@ -268,7 +288,8 @@ fn add_delegates(db: &dyn Db, id: ClassId, data: &mut ClassData) {
         }
         for ty in &types {
             for mut method in public_methods(id, &own_scope, &class_params, ty) {
-                if has_method(&excluded, &mut own_scope, &class_params, &method)
+                if is_object_method(&method, &class_params)
+                    || has_method(&excluded, &mut own_scope, &class_params, &method)
                     || has_method(&data.methods, &mut own_scope, &class_params, &method)
                 {
                     continue;
@@ -297,11 +318,15 @@ fn public_methods(
         TypeRef::Class { args, .. } => args,
         _ => Vec::new(),
     };
-    // 广度优先，每个类带着子类型给出的类型实参
-    let mut classes = vec![(target, args)];
-    let mut next = 0;
-    while let Some((class, args)) = classes.get(next).cloned() {
-        next += 1;
+    // 签名相同的方法取先遇到的，顺序和 Lombok 一样：深度优先，父类在接口前面。
+    // 每个类带着子类型给出的类型实参
+    let mut pending = vec![(target, args)];
+    let mut visited = Vec::new();
+    while let Some((class, args)) = pending.pop() {
+        if visited.contains(&class) {
+            continue;
+        }
+        visited.push(class);
         let binary = class.binary_name(db);
         if binary == "java/lang/Object" || class == id || is_expanding(class) {
             continue;
@@ -339,6 +364,7 @@ fn public_methods(
                 })
                 .collect()
         });
+        let first_super = pending.len();
         for sup in source.superclass.iter().chain(&source.interfaces) {
             let (Some(class), TypeRef::Class { mut args, .. }) = (
                 resolve_type_ref_to_class(db, &absolutizer.scope, sup),
@@ -354,10 +380,9 @@ fn public_methods(
                     *arg = TypeRef::Error;
                 }
             }
-            if classes.iter().all(|(c, _)| *c != class) {
-                classes.push((class, args));
-            }
+            pending.push((class, args));
         }
+        pending[first_super..].reverse();
         absolutizer.scope = TypeScope::class(db, class);
         for method in source.methods.iter() {
             let skip = method.is_constructor

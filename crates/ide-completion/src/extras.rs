@@ -664,7 +664,7 @@ pub(crate) fn override_methods(
             continue;
         }
 
-        let params = render::method_params(db, candidate.id, &candidate.subst);
+        let label_params = render::method_params(db, candidate.id, &candidate.subst);
         let ret = candidate.ret_ty(db, ctx.platform);
         let visibility = if flags.visibility() == Visibility::Public || owner.is_interface() {
             "public "
@@ -673,7 +673,7 @@ pub(crate) fn override_methods(
         } else {
             ""
         };
-        let type_params = if method.type_params.is_empty() {
+        let label_type_params = if method.type_params.is_empty() {
             String::new()
         } else {
             let decls: Vec<String> = (0..method.type_params.len())
@@ -689,17 +689,67 @@ pub(crate) fn override_methods(
                 .collect();
             format!("<{}> ", decls.join(", "))
         };
+        let label_signature = format!(
+            "{visibility}{label_type_params}{} {}({})",
+            ret.display(db),
+            method.name,
+            label_params.join(", "),
+        );
+        let label = format!("{label_signature} {{...}}");
+        if !generated.matches(ctx, &method.name, &label) {
+            continue;
+        }
+
+        let mut renderer = ide_db::imports::TypeRenderer::new(db, ctx.file, ctx.scope);
+        let method_tp_names: Vec<String> = (0..method.type_params.len())
+            .map(|idx| {
+                hir::type_param_name(
+                    db,
+                    TypeParamId {
+                        owner: GenericOwner::Method(candidate.id),
+                        idx: idx as u32,
+                    },
+                )
+            })
+            .collect();
         let sig = hir::method_sig(db, candidate.id);
-        let throws = if sig.throws.is_empty() {
-            String::new()
-        } else {
-            let names: Vec<String> = sig
-                .throws
-                .iter()
-                .map(|t| t.subst(&candidate.subst).display(db))
-                .collect();
-            format!(" throws {}", names.join(", "))
-        };
+        let (type_params, ret_text, params, throws) =
+            renderer.with_shadowed(method_tp_names, |renderer| {
+                let type_params = if method.type_params.is_empty() {
+                    String::new()
+                } else {
+                    let decls: Vec<String> = (0..method.type_params.len())
+                        .map(|idx| {
+                            render::type_param_decl_with(
+                                db,
+                                TypeParamId {
+                                    owner: GenericOwner::Method(candidate.id),
+                                    idx: idx as u32,
+                                },
+                                &candidate.subst,
+                                &mut |ty| renderer.render_ty(ty),
+                            )
+                        })
+                        .collect();
+                    format!("<{}> ", decls.join(", "))
+                };
+                let ret_text = renderer.render_ty(&ret);
+                let params =
+                    render::method_params_with(db, candidate.id, &candidate.subst, &mut |ty| {
+                        renderer.render_ty(ty)
+                    });
+                let throws = if sig.throws.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<String> = sig
+                        .throws
+                        .iter()
+                        .map(|t| renderer.render_ty(&t.subst(&candidate.subst)))
+                        .collect();
+                    format!(" throws {}", names.join(", "))
+                };
+                (type_params, ret_text, params, throws)
+            });
 
         let args: Vec<String> = hir::method_param_names(db, candidate.id)
             .iter()
@@ -728,15 +778,10 @@ pub(crate) fn override_methods(
         };
 
         let signature = format!(
-            "{visibility}{type_params}{} {}({})",
-            ret.display(db),
+            "{visibility}{type_params}{ret_text} {}({})",
             method.name,
             params.join(", "),
         );
-        let label = format!("{signature} {{...}}");
-        if !generated.matches(ctx, &method.name, &label) {
-            continue;
-        }
         let indent = &ctx.indent;
         let text =
             format!("@Override\n{indent}{signature}{throws} {{\n{indent}    {body}\n{indent}}}");
@@ -767,7 +812,7 @@ pub(crate) fn override_methods(
             insert_text,
             is_snippet,
             source_range: generated.range,
-            additional_edits: Vec::new(),
+            additional_edits: renderer.import_edits(),
             deprecated: flags.is_deprecated(),
             score: score::OVERRIDE + rank,
             resolve: None,

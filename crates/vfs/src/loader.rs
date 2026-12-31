@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use encoding_rs::Encoding;
@@ -593,13 +593,20 @@ pub fn lombok_import_paths(path: &Path, text: &str) -> Vec<PathBuf> {
 
 /// 按目录生效的配置文件：`lombok.config`（Lombok 从源文件所在目录逐级往上找）和
 /// `.editorconfig`（代码风格）。读入各模块根以及它们往上的目录里的（遇到 `.git` 所在的目录
-/// 为止），以及源码根下各级目录里的。按路径排序，外层目录的在前。最后是 `lombok.config` 直接或
-/// 间接导入的其他文件，名字不限。
+/// 为止），以及源码根下各级目录里的。不在任何模块根下的源码根（`../shared/src`）从它自己往上找。
+/// 按路径排序，外层目录的在前。最后是 `lombok.config` 直接或间接导入的其他文件，名字不限。
 pub fn load_dir_configs(module_roots: &[PathBuf], source_roots: &[PathBuf]) -> Vec<LoadedFile> {
     const NAMES: [&str; 2] = ["lombok.config", ".editorconfig"];
+    // 写了 `..` 的模块根不用：配置按目录的文本对上源文件，源码根的路径里没有 `..`
+    let is_plain = |dir: &&PathBuf| !dir.components().any(|part| part == Component::ParentDir);
+    let modules = || module_roots.iter().filter(is_plain).map(PathBuf::as_path);
+    let known: HashSet<&Path> = modules().collect();
+    let sources = source_roots.iter().map(PathBuf::as_path);
+    let outside = sources.filter(|dir| !dir.ancestors().any(|dir| known.contains(dir)));
+    let starts: Vec<&Path> = modules().chain(outside).collect();
     let mut paths: Vec<PathBuf> = NAMES
         .iter()
-        .flat_map(|name| upward_paths(module_roots, name))
+        .flat_map(|name| upward_paths(&starts, name))
         .collect();
     let mut seen = HashSet::new();
     let owned = canonical_roots(source_roots);
@@ -722,9 +729,9 @@ fn collect_named(
     }
 }
 
-fn upward_paths(module_roots: &[PathBuf], name: &str) -> Vec<PathBuf> {
+fn upward_paths(starts: &[&Path], name: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for root in module_roots {
+    for root in starts {
         for dir in root.ancestors().take(8) {
             let candidate = dir.join(name);
             if candidate.is_file() {

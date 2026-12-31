@@ -214,12 +214,7 @@ fn identifier_text(token: Option<SyntaxToken>) -> SmolStr {
     let Some(token) = token else {
         return SmolStr::default();
     };
-    let text = token.text();
-    if text.contains('\\') {
-        SmolStr::new(parser::translate_span(text))
-    } else {
-        SmolStr::new(text)
-    }
+    SmolStr::new(parser::identifier_spelling(token.text()))
 }
 
 impl Name {

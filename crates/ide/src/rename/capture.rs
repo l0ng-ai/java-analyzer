@@ -25,6 +25,9 @@ use syntax::{
 
 use crate::{navigation::all_subclasses, FileId};
 
+mod methods;
+pub(super) use methods::method_rename;
+
 /// 需要加限定的引用：`(文件, 名字的范围, 带限定的新文本)`。
 type Qualified = Vec<(FileId, TextRange, String)>;
 
@@ -296,19 +299,6 @@ impl<'a, 'db> FieldUse<'a, 'db> {
             .any(|body| !matches!(body.field(db, name), InheritedField::None))
     }
 
-    /// 引用处能用简单名指到 `class` 时，它的简单名。
-    fn simple_type_name(&self, class: ClassId) -> Option<String> {
-        let db = self.sema.db;
-        let name = &class_data(db, class)
-            .filter(|data| !data.flags.contains(Modifiers::ANONYMOUS))?
-            .name;
-        matches!(
-            resolve_simple_type(db, &self.sema.type_scope(self.file, self.node), name),
-            Some(TypeNs::Class(found)) if found == class
-        )
-        .then(|| name.to_string())
-    }
-
     /// 引用是不是在给 `final` 字段赋值。
     fn is_assigned_final(&self) -> bool {
         let expr = self.node.parent();
@@ -326,28 +316,23 @@ impl<'a, 'db> FieldUse<'a, 'db> {
         let db = self.sema.db;
         let owner_name = || {
             let body = &self.owner.as_ref()?.body;
-            self.simple_type_name(body.class.filter(|_| !body.diamond)?)
+            simple_type_name(
+                self.sema,
+                self.file,
+                self.node,
+                body.class.filter(|_| !body.diamond)?,
+            )
         };
         if is_static(db, self.field) {
             // 空白的 `static final` 字段只能用简单名赋值
             if self.is_assigned_final() {
                 return Err(captured_error(new_name));
             }
-            let declaring = self.field.class;
             let name = (!hidden)
                 .then(owner_name)
                 .flatten()
-                .or_else(|| self.simple_type_name(declaring))
-                .or_else(|| {
-                    let flags = class_data(db, declaring)?.flags;
-                    let unnamed = [
-                        Modifiers::LOCAL_CLASS,
-                        Modifiers::ANONYMOUS,
-                        Modifiers::IMPLICIT_CLASS,
-                    ];
-                    (!unnamed.iter().any(|flag| flags.contains(*flag)))
-                        .then(|| declaring.qualified_name(db))
-                });
+                .or_else(|| simple_type_name(self.sema, self.file, self.node, self.field.class))
+                .or_else(|| full_type_name(db, self.field.class));
             return name
                 .map(|name| format!("{name}.{new_name}"))
                 .ok_or_else(|| captured_error(new_name));
@@ -368,6 +353,35 @@ impl<'a, 'db> FieldUse<'a, 'db> {
         }
         .ok_or_else(|| captured_error(new_name))
     }
+}
+
+/// `node` 处能用简单名指到 `class` 时，它的简单名。
+fn simple_type_name(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    class: ClassId,
+) -> Option<String> {
+    let db = sema.db;
+    let name = &class_data(db, class)
+        .filter(|data| !data.flags.contains(Modifiers::ANONYMOUS))?
+        .name;
+    matches!(
+        resolve_simple_type(db, &sema.type_scope(file, node), name),
+        Some(TypeNs::Class(found)) if found == class
+    )
+    .then(|| name.to_string())
+}
+
+/// `class` 的全限定名。局部类、匿名类和隐式类没有。
+fn full_type_name(db: &dyn Db, class: ClassId) -> Option<String> {
+    let flags = class_data(db, class)?.flags;
+    let unnamed = [
+        Modifiers::LOCAL_CLASS,
+        Modifiers::ANONYMOUS,
+        Modifiers::IMPLICIT_CLASS,
+    ];
+    (!unnamed.iter().any(|flag| flags.contains(*flag))).then(|| class.qualified_name(db))
 }
 
 /// 文件里叫 `name` 的局部变量和形参：`(声明的范围, 作用域)`。

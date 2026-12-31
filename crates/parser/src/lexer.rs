@@ -9,6 +9,7 @@
 
 use crate::SyntaxKind::{self, *};
 use std::borrow::Cow;
+use unicode_general_category::{get_general_category, GeneralCategory as G};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
@@ -84,6 +85,31 @@ pub fn translate_span(text: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// 从反斜杠后读取一个 UTF-16 码元，返回码元和原文结束位置。
+fn escape_unit(text: &str, start: usize) -> Option<(u16, usize)> {
+    let bytes = text.as_bytes();
+    let hex = start + bytes[start..].iter().take_while(|&&b| b == b'u').count();
+    if hex == start || !bytes.get(hex..hex + 4)?.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    Some((u16::from_str_radix(&text[hex..hex + 4], 16).ok()?, hex + 4))
+}
+
+/// 相邻的高、低代理项合成一个逻辑字符，保留两段转义的总长度。
+/// 孤立代理项仍保留原文，供字面量处理。
+fn escape_char(text: &str, start: usize) -> Option<(char, usize)> {
+    let (first, end) = escape_unit(text, start)?;
+    if let Some(ch) = char::from_u32(u32::from(first)) {
+        return Some((ch, end));
+    }
+    if !(0xd800..=0xdbff).contains(&first) || text.as_bytes().get(end) != Some(&b'\\') {
+        return None;
+    }
+    let (second, end) = escape_unit(text, end + 1)?;
+    let ch = char::decode_utf16([first, second]).next()?.ok()?;
+    Some((ch, end))
+}
+
 fn translate_into(text: &str, chars: &mut Vec<char>, raw: &mut Vec<u32>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -96,28 +122,17 @@ fn translate_into(text: &str, chars: &mut Vec<char>, raw: &mut Vec<u32>) {
             let n = i - run;
             // 只有串长为奇数（最后一个 `\` 前面有偶数个 `\`）且后面紧跟
             // 一个或多个 `u`（`\uu0041` 也合法）+ 4 个十六进制位时，最后一个 `\` 才开启一个合格的转义
-            let hex_start = i + bytes[i..].iter().take_while(|&&b| b == b'u').count();
-            let eligible = n % 2 == 1
-                && hex_start > i
-                && bytes
-                    .get(hex_start..hex_start + 4)
-                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
-            if eligible {
-                let hex = std::str::from_utf8(&bytes[hex_start..hex_start + 4]).unwrap();
-                let code = u32::from_str_radix(hex, 16).unwrap();
-                if let Some(ch) = char::from_u32(code) {
+            if n % 2 == 1 {
+                if let Some((ch, end)) = escape_char(text, i) {
                     for _ in 0..n - 1 {
                         chars.push('\\');
                         raw.push(1);
                     }
                     chars.push(ch);
-                    // 转义占的原始字节：`\`、所有的 `u` 和 4 个十六进制位
-                    raw.push((hex_start + 4 - i + 1) as u32);
-                    i = hex_start + 4;
+                    raw.push((end - i + 1) as u32);
+                    i = end;
                     continue;
                 }
-                // 代理区的码点单独成不了 `char`：保留原文。字符和字符串字面量里
-                // （`'\uD800'`、`"\uD83D\uDE00"`）照旧按转义序列跳过，在代码位置则报错误字符。
             }
             for _ in 0..n {
                 chars.push('\\');
@@ -197,28 +212,68 @@ fn is_java_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C')
 }
 
-fn is_ident_start(c: char) -> bool {
-    c == '$' || is_connector_punctuation(c) || c.is_alphabetic()
-}
-
-fn is_ident_continue(c: char) -> bool {
-    c == '$' || is_connector_punctuation(c) || c.is_alphanumeric()
-}
-
-/// JLS 3.8 按 `Character.isJavaIdentifierStart`，除字母外也接受 Unicode 连接标点（Pc，`_` 是其中之一）。
-pub fn is_connector_punctuation(c: char) -> bool {
+/// JLS 3.8：与 JDK 25 的 Character.isJavaIdentifierStart/Part 一致。
+fn is_start_category(category: G) -> bool {
     matches!(
-        c,
-        '_' | '\u{203F}'
-            | '\u{2040}'
-            | '\u{2054}'
-            | '\u{FE33}'
-            | '\u{FE34}'
-            | '\u{FE4D}'
-            | '\u{FE4E}'
-            | '\u{FE4F}'
-            | '\u{FF3F}'
+        category,
+        G::UppercaseLetter
+            | G::LowercaseLetter
+            | G::TitlecaseLetter
+            | G::ModifierLetter
+            | G::OtherLetter
+            | G::LetterNumber
+            | G::CurrencySymbol
+            | G::ConnectorPunctuation
     )
+}
+
+pub fn is_ident_start(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphabetic() || matches!(c, '_' | '$')
+    } else {
+        is_start_category(get_general_category(c))
+    }
+}
+
+fn ignorable_control(c: char) -> bool {
+    matches!(c, '\0'..='\x08' | '\x0e'..='\x1b' | '\x7f'..='\u{9f}')
+}
+
+pub fn is_ident_continue(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || ignorable_control(c);
+    }
+    let category = get_general_category(c);
+    is_start_category(category)
+        || matches!(
+            category,
+            G::DecimalNumber | G::SpacingMark | G::NonspacingMark | G::Format
+        )
+        || ignorable_control(c)
+}
+
+pub fn is_connector_punctuation(c: char) -> bool {
+    get_general_category(c) == G::ConnectorPunctuation
+}
+
+pub fn is_identifier_ignorable(c: char) -> bool {
+    ignorable_control(c) || (!c.is_ascii() && get_general_category(c) == G::Format)
+}
+
+/// 保留语法树的原始长度；比较名字、识别关键字时才去掉可忽略字符。
+fn strip_ignorable(mut text: Cow<'_, str>) -> Cow<'_, str> {
+    if text.chars().any(is_identifier_ignorable) {
+        text.to_mut().retain(|c| !is_identifier_ignorable(c));
+    }
+    text
+}
+
+pub fn identifier_spelling(raw: &str) -> Cow<'_, str> {
+    strip_ignorable(if raw.contains('\\') {
+        Cow::Owned(translate_span(raw))
+    } else {
+        Cow::Borrowed(raw)
+    })
 }
 
 impl Lexer<'_> {
@@ -357,7 +412,7 @@ impl Lexer<'_> {
             c if is_ident_start(c) => {
                 self.eat_while(is_ident_continue);
                 let spelling = self.src.token_text(start, self.pos);
-                SyntaxKind::from_keyword(&spelling).unwrap_or(IDENT)
+                SyntaxKind::from_keyword(&strip_ignorable(spelling)).unwrap_or(IDENT)
             }
             '(' => L_PAREN,
             ')' => R_PAREN,
@@ -765,6 +820,25 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
+    #[test]
+    fn java_identifier_categories_and_ignored_characters() {
+        for text in [
+            "€price",
+            "cafe\u{301}",
+            "a\u{903}",
+            "Ⅳ",
+            "a١",
+            "x\u{200c}y",
+            "a\x01b",
+        ] {
+            assert_eq!(kinds(text), [IDENT], "{text:?}");
+        }
+        assert_eq!(kinds("x²"), [IDENT, ERROR_TOKEN]);
+        assert_eq!(kinds("\u{301}x"), [ERROR_TOKEN, IDENT]);
+        assert_eq!(kinds(r"cl\u200cass"), [CLASS_KW]);
+        assert_eq!(identifier_spelling(r"x\u200cy"), "xy");
+    }
+
     /// JLS 3.3：`\u0020` 是空格，在分词之前就应该翻译掉。
     #[test]
     fn unicode_escape_between_tokens_is_translated() {
@@ -827,6 +901,38 @@ mod tests {
         let (_, errors) = tokenize("// \\u000A int x;");
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(kinds("// \\u000A int x;"), vec![INT_KW, IDENT, SEMICOLON]);
+    }
+
+    #[test]
+    fn escaped_surrogate_pairs_preserve_source_offsets() {
+        let text = r"\uuD801\uuDC00x;";
+        let (tokens, errors) = tokenize(text);
+        assert!(errors.is_empty());
+        assert_eq!(
+            tokens,
+            [
+                Token {
+                    kind: IDENT,
+                    len: 15
+                },
+                Token {
+                    kind: SEMICOLON,
+                    len: 1
+                }
+            ]
+        );
+        assert_eq!(translate_span(text), "\u{10400}x;");
+        assert_eq!(translate_span(r"\uD83D\uDE00"), "\u{1F600}");
+        for raw in [
+            r"\uD801",
+            r"\uDC00",
+            r"\uDC00\uD801",
+            r"\uD801\\uDC00",
+            r"\\uD801\uDC00",
+        ] {
+            assert_eq!(translate_span(raw), raw);
+        }
+        assert_eq!(translate_span(r"\uD801\u0041"), r"\uD801A");
     }
 
     /// 资格规则：`\u` 前面紧挨着偶数个 `\` 时才翻译。

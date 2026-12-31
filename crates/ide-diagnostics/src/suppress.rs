@@ -16,6 +16,7 @@ fn keys(code: DiagnosticCode) -> &'static [&'static str] {
         UnusedLocal | UnusedPrivateMember | UnusedParameter => {
             &["unused", "UnusedDeclaration", "UNUSED_SYMBOL"]
         }
+        UnreachableCode => &["UnreachableStatement"],
         UnusedImport => &["UnusedImport", "unused"],
         UnusedAssignment => &["UnusedAssignment", "unused", "UNUSED_VALUE"],
         DeprecatedUsage => &["deprecation", "removal"],
@@ -289,5 +290,76 @@ mod tests {
             .find(|n| n.kind() == SyntaxKind::LOCAL_VAR_DECL)
             .unwrap();
         assert_eq!(noinspection_keys(&stmt), vec!["unused", "DataFlowIssue"]);
+    }
+
+    fn unreachable_warning(range: TextRange) -> Diagnostic {
+        Diagnostic {
+            range,
+            message: String::new(),
+            severity: Severity::Warning,
+            code: DiagnosticCode::UnreachableCode,
+            unused: true,
+        }
+    }
+
+    fn local_var_range(root: &SyntaxNode) -> TextRange {
+        root.descendants()
+            .find(|n| n.kind() == SyntaxKind::LOCAL_VAR_DECL)
+            .unwrap()
+            .text_range()
+    }
+
+    #[test]
+    fn unreachable_code_accepts_its_idea_key() {
+        assert_eq!(
+            keys(DiagnosticCode::UnreachableCode),
+            &["UnreachableStatement"]
+        );
+        assert!(accepts(
+            DiagnosticCode::UnreachableCode,
+            "UnreachableStatement"
+        ));
+        assert!(accepts(
+            DiagnosticCode::UnreachableCode,
+            "unreachablestatement"
+        ));
+        assert!(accepts(DiagnosticCode::UnreachableCode, "unreachable-code"));
+        assert!(!accepts(
+            DiagnosticCode::UnreachableCode,
+            "OverlyStrongTypeCast"
+        ));
+    }
+
+    #[test]
+    fn unreachable_statement_annotation_removes_a_warning() {
+        let parse = ast::CompilationUnit::parse(
+            "class A {\n    @SuppressWarnings(\"UnreachableStatement\") void f() {\n        int x = 1;\n    }\n}\n",
+        );
+        let root = parse.syntax_node();
+        let mut diags = vec![unreachable_warning(local_var_range(&root))];
+        remove_suppressed(&root, &mut diags);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn unreachable_statement_noinspection_removes_a_warning() {
+        let parse = ast::CompilationUnit::parse(
+            "class A {\n    void f() {\n        //noinspection UnreachableStatement\n        int x = 1;\n    }\n}\n",
+        );
+        let root = parse.syntax_node();
+        let mut diags = vec![unreachable_warning(local_var_range(&root))];
+        remove_suppressed(&root, &mut diags);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn unrelated_keys_do_not_remove_an_unreachable_warning() {
+        let parse = ast::CompilationUnit::parse(
+            "class A {\n    @SuppressWarnings(\"unused\") void f() {\n        int x = 1;\n    }\n}\n",
+        );
+        let root = parse.syntax_node();
+        let mut diags = vec![unreachable_warning(local_var_range(&root))];
+        remove_suppressed(&root, &mut diags);
+        assert_eq!(diags.len(), 1);
     }
 }

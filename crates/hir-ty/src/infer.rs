@@ -34,6 +34,7 @@ use syntax::{
 use crate::{
     lower::{class_supertypes, field_ty, lower_type_ref, method_sig, this_ty},
     members::MethodCandidate,
+    record_pattern::record_component_types,
     subtype::{find_super, is_assignable, lub},
     ty::Ty,
 };
@@ -856,6 +857,25 @@ struct Frame {
     saved_scope: TypeScope,
 }
 
+/// The local names declared directly in one block, `for` statement, lambda or class body.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Scope {
+    names: FxHashMap<Name, LocalId>,
+    /// Pattern variables. Several can share a name: which of them is visible depends on the position
+    /// (see [`pattern_scope`]).
+    patterns: Vec<LocalId>,
+}
+
+impl Scope {
+    fn insert(&mut self, name: Name, local: LocalId, kind: LocalKind) {
+        if kind != LocalKind::Pattern {
+            self.names.insert(name, local);
+        } else if !self.patterns.contains(&local) {
+            self.patterns.push(local);
+        }
+    }
+}
+
 pub(crate) struct InferCtx<'a> {
     db: &'a dyn Db,
     /// 体的语法（相对位置）和其中的声明
@@ -867,7 +887,7 @@ pub(crate) struct InferCtx<'a> {
     /// The body is the initializer of a static field: its syntax starts below the modifiers.
     static_field: bool,
     frames: Vec<Frame>,
-    scopes: Vec<FxHashMap<Name, LocalId>>,
+    scopes: Vec<Scope>,
     /// 每一层帧开始时 `scopes` 的深度：匿名类 / 局部类的类体可以重新声明外层的局部变量
     frame_scope_base: Vec<usize>,
     /// 下一次重载决议失败时可以报"实参不匹配"的方法名（由调用方在确认候选完整之后设置）
@@ -987,7 +1007,7 @@ impl<'a> InferCtx<'a> {
                 anonymous: false,
                 saved_scope: scope,
             }],
-            scopes: vec![FxHashMap::default()],
+            scopes: vec![Scope::default()],
             frame_scope_base: vec![0],
             report_inapplicable: None,
             report_argument_mismatch: None,
@@ -1114,7 +1134,7 @@ impl<'a> InferCtx<'a> {
     // ---- 作用域与局部变量 ----
 
     fn push_scope(&mut self) {
-        self.scopes.push(FxHashMap::default());
+        self.scopes.push(Scope::default());
     }
 
     fn pop_scope(&mut self) {
@@ -1158,17 +1178,14 @@ impl<'a> InferCtx<'a> {
             let clash = self.scopes[base.min(self.scopes.len())..]
                 .iter()
                 .rev()
-                .filter_map(|scope| scope.get(text.as_str()).copied())
+                .flat_map(|scope| {
+                    let named = scope.names.get(text.as_str()).copied();
+                    let pattern = self.visible_pattern(scope, &text, offset);
+                    named.into_iter().chain(pattern)
+                })
                 .filter(|&other| self.result.locals[other as usize].decl_range != decl_range)
                 .find(|&existing| {
                     let data = &self.result.locals[existing as usize];
-                    // 模式变量只在它的流作用域里可见：`if (o instanceof String s) { }`
-                    // 之后的 else 分支里可以再声明 `s`。
-                    if data.kind == LocalKind::Pattern
-                        && !pattern_scope::in_scope(&self.pattern_scopes, data.decl_range, offset)
-                    {
-                        return false;
-                    }
                     match data.kind {
                         LocalKind::Param
                         | LocalKind::Local
@@ -1204,7 +1221,7 @@ impl<'a> InferCtx<'a> {
             };
             self.uncertain_locals.remove(&existing);
             if let Some(scope) = self.scopes.last_mut() {
-                scope.insert(scope_key(text), existing);
+                scope.insert(scope_key(text), existing, kind);
             }
             return existing;
         }
@@ -1217,7 +1234,7 @@ impl<'a> InferCtx<'a> {
         });
         self.result.local_decls.insert(decl_range, id);
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(scope_key(text), id);
+            scope.insert(scope_key(text), id, kind);
         }
         id
     }
@@ -1237,22 +1254,42 @@ impl<'a> InferCtx<'a> {
         offset: TextSize,
     ) -> Option<LocalId> {
         let hi = hi.min(self.scopes.len());
-        self.scopes[lo.min(hi)..hi]
-            .iter()
-            .rev()
-            .filter_map(|scope| scope.get(name).copied())
-            .find(|&local| {
-                let data = &self.result.locals[local as usize];
-                data.kind != LocalKind::Pattern
-                    || pattern_scope::in_scope(&self.pattern_scopes, data.decl_range, offset)
+        let data = |local: LocalId| &self.result.locals[local as usize];
+        self.scopes[lo.min(hi)..hi].iter().rev().find_map(|scope| {
+            let pattern = self.visible_pattern(scope, name, offset);
+            // of two that are both visible the later one counts; the fields of an anonymous class are
+            // declared before the bodies of its members
+            let named = scope.names.get(name).copied();
+            named.into_iter().chain(pattern).max_by_key(|&local| {
+                let data = data(local);
+                (
+                    data.kind != LocalKind::LocalClassField,
+                    data.decl_range.start(),
+                )
             })
+        })
+    }
+
+    /// The pattern variable `name` of `scope` that is visible at `offset`: `if (o instanceof String s) { }`
+    /// doesn't make `s` visible in its `else` branch or after it. Where that can't be decided, only the last
+    /// one declared counts.
+    fn visible_pattern(&self, scope: &Scope, name: &str, offset: TextSize) -> Option<LocalId> {
+        let mut last = true;
+        scope.patterns.iter().rev().copied().find(|&local| {
+            let data = &self.result.locals[local as usize];
+            data.name == name && {
+                let guess = std::mem::replace(&mut last, false);
+                let visible = self.pattern_scopes.contains(data.decl_range, offset);
+                visible.unwrap_or(guess)
+            }
+        })
     }
 
     fn lookup_local(&self, name: &str) -> Option<LocalId> {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.get(name).copied())
+            .find_map(|scope| scope.names.get(name).copied())
     }
 
     fn declare_params(&mut self, list: Option<ast::ParamList>, tys: &[Ty]) {
@@ -2046,6 +2083,7 @@ impl<'a> InferCtx<'a> {
             return Some(i64::from(value));
         }
         let file = class_decl_file(self.db, field.class)?;
+        base_db::rely_on_edited_text(self.db);
         let root = base_db::parse(self.db, file).syntax_node();
         let node = source_map(self.db, file).to_node(data.decl?, &root)?;
         let declarator = ast::VariableDeclarator::cast(node)?;
@@ -2577,7 +2615,16 @@ impl<'a> InferCtx<'a> {
                 if let Some(body) = it.body() {
                     self.infer_stmt(&body);
                 }
-                self.pop_scope();
+                // `for (; !(o instanceof String s); ) { .. }`: `s` can be in scope after the loop (JLS 6.3.2.5)
+                let end = it.syntax().text_range().end();
+                let mut patterns = self.scopes.pop().unwrap_or_default().patterns;
+                patterns.retain(|&local| {
+                    let decl = self.result.locals[local as usize].decl_range;
+                    self.pattern_scopes.contains(decl, end) != Some(false)
+                });
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.patterns.extend(patterns);
+                }
             }
             ast::Stmt::ForeachStmt(it) => {
                 self.push_scope();
@@ -3005,9 +3052,6 @@ impl<'a> InferCtx<'a> {
             }
             ast::Pattern::RecordPattern(it) => {
                 let record_ty = it.ty().map_or(Ty::Unknown, |t| self.lower_ty(&t));
-                // 记录组件 = 该类按声明顺序的实例字段。模式写成原始类型（没写类型实参）时，
-                // 组件类型按选择器到该记录类的父类型的类型实参算：
-                // `Box<String> b instanceof Box(var v)` 里的 `v` 是 String。
                 let mut components: Vec<Ty> = Vec::new();
                 let mut is_record = false;
                 let mut not_record = false;
@@ -3015,38 +3059,13 @@ impl<'a> InferCtx<'a> {
                     if let Some(data) = class_data(self.db, *class) {
                         if data.kind == ClassKind::Record {
                             is_record = true;
-                            let selector_super = if args.is_empty() {
-                                find_super(self.db, self.platform, matched, *class)
-                            } else {
-                                None
-                            };
-                            let effective: &[Ty] = if args.is_empty() {
-                                selector_super.as_ref().map_or(&[], |ty| ty.type_args())
-                            } else {
-                                args
-                            };
-                            let subst = crate::ty::Subst::for_class(
+                            components = record_component_types(
                                 self.db,
                                 self.platform,
+                                matched,
                                 *class,
-                                effective,
+                                args,
                             );
-                            components = data
-                                .fields
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, f)| !f.flags.is_static())
-                                .map(|(idx, _)| {
-                                    field_ty(
-                                        self.db,
-                                        FieldId {
-                                            class: *class,
-                                            idx: idx as u32,
-                                        },
-                                    )
-                                    .subst(&subst)
-                                })
-                                .collect();
                         } else {
                             not_record = true;
                         }

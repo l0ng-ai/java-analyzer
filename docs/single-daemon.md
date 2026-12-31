@@ -72,6 +72,12 @@ Environment variables:
   - language is stored per client in thread-local storage (`base_db::LANG` is
     thread-local); diagnostic cache keys include the language so windows with different
     locales do not contaminate each other.
+- Every import covers the roots of all windows, and all of them show its progress. Its warnings go
+  to the window with the project: after an import or a background Maven run each window gets those
+  of its own projects that it has not been shown yet, unless another import follows at once. When
+  its own change starts an import (a build file in one of its folders, its folders, the settings in
+  use or a Gradle refresh), it gets all of them again. Projects of several windows can share a Maven
+  run, and the first error of that run is shown with each of them.
 - Shared project import uses one "engine configuration": the first client to complete
   `initialize`. Configuration changes from the current engine client update the engine
   configuration and reload projects when needed; `didChangeConfiguration` from other

@@ -75,7 +75,7 @@ pub struct ClassFile {
     pub annotations: Vec<String>,
     /// 注解类型上 `@Target` 的取值（`ElementType` 的常量名）；没有 `@Target` 时为 `None`
     pub annotation_targets: Option<Vec<String>>,
-    /// 类上空值默认值注解的元素值（见 [`AnnotationArgs`]）
+    /// 类上空值默认值注解和 `@Repeatable` 的元素值（见 [`AnnotationArgs`]）
     pub annotation_args: Vec<AnnotationArgs>,
     pub deprecated: bool,
     pub source_file: Option<String>,
@@ -119,22 +119,25 @@ pub struct MethodInfo {
     pub has_annotation_default: bool,
 }
 
-/// 带参数的空值默认值注解（`@DefaultQualifier`、Eclipse 的 `@NonNullByDefault`）的元素值。
+/// 带参数的空值默认值注解（`@DefaultQualifier`、Eclipse 的 `@NonNullByDefault`）、`@Repeatable` 和 `@Contract` 的元素值。
 /// 别的注解只记类型描述符，不读元素值。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AnnotationArgs {
     /// 类型描述符，例如 `Lorg/eclipse/jdt/annotation/NonNullByDefault;`
     pub desc: String,
-    /// `(元素名, 取值)`：枚举常量名、类字面量的描述符、布尔值（`true` / `false`），
-    /// 数组按元素展开；别的取值不记。
+    /// `(元素名, 取值)`：枚举常量名、类字面量的描述符、布尔值（`true` / `false`）、单个字符串，
+    /// 数组按元素展开；别的取值（包括数组里的字符串）不记。
     pub elements: Vec<(String, Vec<String>)>,
 }
 
-/// 元素值要读出来的注解：空值默认值的作用位置写在元素值里。
+/// 元素值要读出来的注解：空值默认值的作用位置、可重复注解的容器、方法对实参的约定写在元素值里。
 fn wants_args(desc: &str) -> bool {
+    if desc == "Ljava/lang/annotation/Repeatable;" {
+        return true;
+    }
     let name = desc.strip_suffix(';').unwrap_or(desc);
     let simple = name.rsplit(['/', '$']).next().unwrap_or(name);
-    matches!(simple, "DefaultQualifier" | "NonNullByDefault")
+    matches!(simple, "DefaultQualifier" | "NonNullByDefault" | "Contract")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -811,15 +814,23 @@ fn read_annotation_args(
     for _ in 0..n_pairs {
         let name = cp.utf8(r.u16()?)?;
         let mut values = Vec::new();
-        read_simple_values(cp, r, &mut values)?;
+        match r.u8()? {
+            b's' => values.push(cp.utf8(r.u16()?)?),
+            tag => read_simple_values(cp, r, tag, &mut values)?,
+        }
         res.elements.push((name, values));
     }
     Ok(res)
 }
 
 /// 枚举常量名、类字面量的描述符、布尔值；数组按元素展开，别的取值跳过。
-fn read_simple_values(cp: &ConstPool<'_>, r: &mut Reader<'_>, out: &mut Vec<String>) -> Result<()> {
-    match r.u8()? {
+fn read_simple_values(
+    cp: &ConstPool<'_>,
+    r: &mut Reader<'_>,
+    tag: u8,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    match tag {
         b'e' => {
             r.skip(2)?;
             out.push(cp.utf8(r.u16()?)?);
@@ -832,7 +843,8 @@ fn read_simple_values(cp: &ConstPool<'_>, r: &mut Reader<'_>, out: &mut Vec<Stri
         b'[' => {
             let n = r.u16()?;
             for _ in 0..n {
-                read_simple_values(cp, r, out)?;
+                let tag = r.u8()?;
+                read_simple_values(cp, r, tag, out)?;
             }
         }
         tag => skip_element_value_after_tag(r, tag)?,
@@ -1198,6 +1210,34 @@ mod tests {
         assert_ne!(high, pool.const_value(4).unwrap());
         assert_ne!(high, pool.const_value(6).unwrap());
         assert_eq!(pool.const_value(8).unwrap(), ConstValue::Str("😀".into()));
+    }
+
+    #[test]
+    fn reads_the_string_value_of_a_contract() {
+        let cp = ConstPool {
+            entries: vec![
+                Const::Unused,
+                Const::Utf8(b"Lorg/springframework/lang/Contract;"),
+                Const::Utf8(b"value"),
+                Const::Utf8(b"null, _ -> fail"),
+                Const::Utf8(b"Lp/Other;"),
+            ],
+        };
+        // @Contract("null, _ -> fail") @Other("null, _ -> fail") @Contract({"null, _ -> fail"})
+        let bytes = [
+            0, 3, 0, 1, 0, 1, 0, 2, b's', 0, 3, 0, 4, 0, 1, 0, 2, b's', 0, 3, //
+            0, 1, 0, 1, 0, 2, b'[', 0, 1, b's', 0, 3,
+        ];
+        let (mut names, mut args) = (Vec::new(), Vec::new());
+        read_annotations_with_args(&cp, &mut Reader::new(&bytes), &mut names, &mut args).unwrap();
+        let contract = "Lorg/springframework/lang/Contract;";
+        assert_eq!(names, [contract, "Lp/Other;", contract]);
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1].elements, [("value".to_owned(), Vec::new())]);
+        assert_eq!(
+            args[0].elements,
+            [("value".to_owned(), vec!["null, _ -> fail".to_owned()])]
+        );
     }
 
     #[test]

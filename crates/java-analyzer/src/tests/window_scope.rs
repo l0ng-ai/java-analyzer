@@ -101,6 +101,387 @@ fn close(client: &Client, url: &Url) {
     );
 }
 
+fn window(daemon: &SharedDaemon, root: &Path) -> Client {
+    let capabilities = json!({
+        "window": { "workDoneProgress": true },
+        "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } },
+    });
+    daemon.connect_with(root, capabilities, Value::Null, Some("en"))
+}
+
+/// 窗口目前为止收到的导入和 Maven 的进度、提示，按先后。
+fn heard(client: &mut Client, root: &Path) -> Vec<String> {
+    // 问两遍：第一遍之后，别的窗口之前发的也处理到了
+    for _ in 0..2 {
+        wait_imported(client, root);
+    }
+    let heard = std::mem::take(&mut client.notifications).into_iter();
+    let heard = heard.filter_map(|n| match n.params["token"].as_str() {
+        Some("java-analyzer/index") => None,
+        Some(token) => Some(format!("{token} {}", n.params["value"]["kind"])),
+        None => Some(n.params["message"].as_str()?.to_owned()),
+    });
+    heard.collect()
+}
+
+/// 窗口收到的提示正好是这些，按先后。
+#[track_caller]
+fn assert_warned(client: &mut Client, root: &Path, expected: &[&str]) {
+    let mut warnings = heard(client, root);
+    warnings.retain(|text| !text.starts_with("java-analyzer/"));
+    let same = warnings.len() == expected.len();
+    let same = same && warnings.iter().zip(expected).all(|(w, e)| w.contains(e));
+    assert!(same, "{warnings:#?}\n{expected:?}");
+}
+
+fn missing(jar: &str) -> String {
+    format!("{CONFIG}classpath = [\"{jar}\"]\n")
+}
+
+/// `path` 的内容换成 `text`，由 `client` 报告。
+fn change(client: &Client, project: &TempProject, path: &str, text: &str) {
+    // 正在导入时不碰没有变的文件：可能读到一半
+    if std::fs::read_to_string(project.path(path)).unwrap() != text {
+        std::fs::write(project.path(path), text).unwrap();
+    }
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url(path), "type": 2 }] }),
+    );
+}
+
+/// 每次都导入所有窗口的工程，每个窗口只收到自己的工程的提示，别的窗口引起的导入不重复。
+#[test]
+fn import_warnings_stay_in_the_window_of_their_project() {
+    let project = project(&[
+        file("one/java-analyzer.toml", missing("first.jar")),
+        file("one/src/A.java", "class A {}"),
+        file("two/java-analyzer.toml", missing("second.jar")),
+        file("two/src/B.java", "class B {}"),
+        file("three/java-analyzer.toml", CONFIG),
+        file("three/src/C.java", "class C {}"),
+    ]);
+    let (one, two) = (project.path("one"), project.path("two"));
+    // 一个接一个打开
+    let daemon = daemon();
+    let mut a = window(&daemon, &one);
+    assert_warned(&mut a, &one, &["first.jar"]);
+    let mut b = window(&daemon, &two);
+    assert_warned(&mut b, &two, &["second.jar"]);
+    // 自己的构建文件变了才再提示一遍
+    change(
+        &b,
+        &project,
+        "two/java-analyzer.toml",
+        &missing("second.jar"),
+    );
+    assert_warned(&mut b, &two, &["second.jar"]);
+    assert_warned(&mut a, &one, &[]);
+    // 关掉一个，另一个没有新的
+    b.shutdown();
+    wait_for_client_count(&daemon, 1);
+    assert_warned(&mut a, &one, &[]);
+    // 别的窗口引起的导入才发现的。提示的文字和另一个工程的一样，也是新的
+    change_folders(&a, &[&project.path("three")], &[]);
+    assert_warned(&mut a, &one, &["first.jar"]);
+    let text = missing("first.jar");
+    std::fs::write(project.path("three/java-analyzer.toml"), text).unwrap();
+    let mut b = window(&daemon, &two);
+    assert_warned(&mut b, &two, &["second.jar"]);
+    assert_warned(&mut a, &one, &["first.jar"]);
+
+    // 同时打开
+    let daemon = self::daemon();
+    let (mut a, mut b) = (window(&daemon, &one), window(&daemon, &two));
+    assert_warned(&mut b, &two, &["second.jar"]);
+    assert_warned(&mut a, &one, &["first.jar"]);
+}
+
+/// 导入期间关掉的窗口的提示不给下一个打开的窗口。
+#[test]
+fn warnings_of_a_closed_window_are_dropped() {
+    let mut files = crowd("one", 350, "Java{n}");
+    files.extend([
+        file("one/java-analyzer.toml", missing("first.jar")),
+        file("two/java-analyzer.toml", missing("second.jar")),
+        file("two/src/B.java", "class B {}"),
+    ]);
+    let project = project(&files);
+    let two = project.path("two");
+    let daemon = daemon();
+    window(&daemon, &project.path("one")).shutdown();
+    let mut b = window(&daemon, &two);
+    assert_warned(&mut b, &two, &["second.jar"]);
+}
+
+/// 代替 Maven 的 `mvnw`：执行 `run` 之后失败。`-v` 要成功，不然它算是坏了的，`PATH` 上有能用的 `mvn`
+/// 时会改用那个。
+#[cfg(unix)]
+fn failing_mvnw(run: &str) -> String {
+    format!("#!/bin/sh\n[ \"$1\" = -v ] && exit 0\n{run}\nexit 1\n")
+}
+
+/// 几个窗口等同一次 Maven 时，其中一个关掉了，或者改好了自己的 POM：别的窗口照样看到自己的结果。
+#[cfg(unix)]
+#[test]
+fn maven_warnings_survive_changes_in_other_windows() {
+    let modules = "<packaging>pom</packaging><modules><module>app</module></modules><dependencies>";
+    let slow = "case \"$*\" in *dependency:list*) ;; *) exit 1;; esac\n\
+                cd \"$(dirname \"$0\")\"; touch started\n\
+                for i in 1 2 3 4 5 6 7 8 9; do sleep 1; done";
+    for closes in [true, false] {
+        let project = project(&[
+            file(
+                "all/pom.xml",
+                pom("ja.one", "", "all", &[]).replace("<dependencies>", modules),
+            ),
+            file("all/app/pom.xml", pom("ja.one", "", "app", &["lost"])),
+            file("all/mvnw", failing_mvnw("")),
+            file("two/pom.xml", pom("ja.two", "", "two", &["gone"])),
+            file("two/mvnw", failing_mvnw(slow)),
+        ]);
+        let (all, app, two) = (
+            project.path("all"),
+            project.path("all/app"),
+            project.path("two"),
+        );
+        let daemon = daemon();
+        let mut a = window(&daemon, &all);
+        // 它的模块先在另一个窗口的工程里导入了
+        let mut nested = window(&daemon, &app);
+        let mut b = window(&daemon, &two);
+        wait_for_file(&two.join("started"));
+        if closes {
+            b.shutdown();
+        } else {
+            change(&b, &project, "two/pom.xml", &pom("ja.two", "", "two", &[]));
+            assert_warned(&mut b, &two, &[]);
+        }
+        let expected = ["ja.one:lost:1", "dependencies of app failed"];
+        assert_warned(&mut a, &all, &expected);
+        assert_warned(&mut nested, &app, &expected);
+    }
+}
+
+/// 等到脚本写出了 `file`。
+#[cfg(unix)]
+fn wait_for_file(file: &Path) {
+    let started = Instant::now();
+    while !file.exists() {
+        assert!(started.elapsed() < TIMEOUT, "{file:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 别的窗口的工程要运行 Maven 时，早就提示过的 Maven 的问题不是解决了，不再提示。
+#[cfg(unix)]
+#[test]
+fn maven_of_another_window_repeats_nothing() {
+    let project = project(&[
+        file("mvnw", failing_mvnw("")),
+        file("one/pom.xml", pom("ja.known", "", "one", &["lost"])),
+        file("two/pom.xml", pom("ja.known", "", "two", &["gone"])),
+        file("three/java-analyzer.toml", CONFIG),
+        file("three/src/C.java", "class C {}"),
+    ]);
+    let one = project.path("one");
+    let daemon = daemon();
+    let mut a = window(&daemon, &one);
+    assert_warned(&mut a, &one, &["ja.known:lost:1", "of one failed"]);
+    // 第一个要运行 Maven，第二个不用
+    for other in ["two", "three"] {
+        let root = project.path(other);
+        wait_imported(&mut window(&daemon, &root), &root);
+        assert_warned(&mut a, &one, &[]);
+    }
+}
+
+/// 导入到一半等着的 `gradlew`，最多 20 秒。
+#[cfg(unix)]
+const WAITING: &str = "#!/bin/sh\ncd \"$(dirname \"$0\")\"; touch started\n\
+    i=0; while [ ! -e go ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done\nexit 1\n";
+
+/// 窗口自己的改动之后，它还有的问题再提示一遍，不管这时在做什么；别的窗口不受影响。
+#[cfg(unix)]
+#[test]
+fn own_changes_repeat_the_warnings() {
+    let gradlew = r#"#!/bin/sh
+for a in "$@"; do case "$a" in -DjavaAnalyzer.output=*) out="${a#*=}";; esac; done
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$out"
+echo "{\"name\":\"g\",\"dir\":\"$here\",\"buildDir\":\"$here/build\",\"sourceSets\":[]}" > "$out/root.json"
+"#;
+    let project = project(&[
+        file("one/java-analyzer.toml", missing("first.jar")),
+        file("one/src/A.java", "class A {}"),
+        file("one/g/build.gradle", ""),
+        file("one/g/settings.gradle", ""),
+        file("one/g/gradlew", gradlew),
+        file("two/java-analyzer.toml", missing("second.jar")),
+        file("two/src/B.java", "class B {}"),
+        file("slow/m/pom.xml", pom("ja.slow", "", "m", &["gone"])),
+        file("slow/m/mvnw", failing_mvnw("")),
+        file("slow/g/build.gradle", ""),
+        file("slow/g/settings.gradle", ""),
+        file("slow/g/gradlew", WAITING),
+    ]);
+    for gradlew in ["one/g/gradlew", "slow/g/gradlew"] {
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(project.path(gradlew), executable).unwrap();
+    }
+    let (one, two, slow) = (
+        project.path("one"),
+        project.path("two"),
+        project.path("slow"),
+    );
+    let (toml, gradle) = (project.url("one/java-analyzer.toml"), project.path("one/g"));
+    let daemon = daemon();
+    let mut a = window(&daemon, &one);
+    change_folders(&a, &[&gradle], &[]);
+    let mut b = window(&daemon, &two);
+    heard(&mut a, &one);
+    heard(&mut b, &two);
+
+    let saved = json!({ "textDocument": { "uri": toml } });
+    let settings = json!({ "settings": { "maven": { "useCli": false } } });
+    for (method, params) in [
+        ("textDocument/didSave", saved),
+        ("workspace/didChangeConfiguration", settings),
+    ] {
+        a.notify_raw(method, params);
+        assert_warned(&mut a, &one, &["first.jar"]);
+    }
+    a.request_raw("java-analyzer/gradleReload", json!({ "roots": [gradle] }));
+    assert_warned(&mut a, &one, &["first.jar"]);
+    a.notify_raw(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "maven": { "useCli": true } } }),
+    );
+    assert_warned(&mut a, &one, &["first.jar"]);
+
+    // 正在为别的窗口导入，之后还要运行 Maven
+    let c = window(&daemon, &slow);
+    wait_for_file(&slow.join("g/started"));
+    change(
+        &a,
+        &project,
+        "one/java-analyzer.toml",
+        &missing("first.jar"),
+    );
+    // 改动处理到了，再接着导入
+    a.request_raw("workspace/symbol", json!({ "query": "Nothing" }));
+    std::fs::write(slow.join("g/go"), "").unwrap();
+    assert_warned(&mut a, &one, &["first.jar"]);
+    assert_warned(&mut b, &two, &[]);
+    c.shutdown();
+
+    // 客户端不监听文件，由自带的监听器看到
+    let daemon = self::daemon();
+    let plain = json!({ "window": { "workDoneProgress": true } });
+    let mut a = daemon.connect_with(&one, plain.clone(), Value::Null, Some("en"));
+    let mut b = daemon.connect_with(&two, plain, Value::Null, Some("en"));
+    heard(&mut a, &one);
+    heard(&mut b, &two);
+    std::fs::write(one.join("java-analyzer.toml"), missing("first.jar")).unwrap();
+    a.wait_notification("window/showMessage", |p| {
+        p["message"].as_str().unwrap().contains("first.jar")
+    });
+    assert_warned(&mut b, &two, &[]);
+}
+
+/// 导入期间改好了一个问题：只说看到这个改动的那次导入的提示，不再说改好的。
+#[cfg(unix)]
+#[test]
+fn a_repair_during_an_import_is_told_by_the_next_one() {
+    let two = format!("{CONFIG}classpath = [\"first.jar\", \"second.jar\"]\n");
+    let project = project(&[
+        file("one/java-analyzer.toml", two),
+        file("one/src/A.java", "class A {}"),
+        file("slow/g/build.gradle", ""),
+        file("slow/g/settings.gradle", ""),
+        file("slow/g/gradlew", WAITING),
+    ]);
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(project.path("slow/g/gradlew"), executable).unwrap();
+    let (one, slow) = (project.path("one"), project.path("slow"));
+    let daemon = daemon();
+    let mut client = window(&daemon, &one);
+    assert_warned(&mut client, &one, &["first.jar", "second.jar"]);
+
+    let _other = window(&daemon, &slow);
+    wait_for_file(&slow.join("g/started"));
+    change(
+        &client,
+        &project,
+        "one/java-analyzer.toml",
+        &missing("first.jar"),
+    );
+    // 改动处理到了，再接着导入
+    client.request_raw("workspace/symbol", json!({ "query": "Nothing" }));
+    std::fs::write(slow.join("g/go"), "").unwrap();
+    assert_warned(&mut client, &one, &["first.jar"]);
+}
+
+/// 只有一个窗口时，重新导入后还有的问题每次都再提示一遍，进度和提示的先后也不变。
+#[cfg(unix)]
+#[test]
+fn a_single_window_is_warned_after_every_import() {
+    let maven = pom("ja.single", "", "app", &["a", "b"]);
+    let project = project(&[
+        file("one/java-analyzer.toml", missing("lib.jar")),
+        file("one/src/A.java", "class A {}"),
+        file("two/java-analyzer.toml", missing("lib.jar")),
+        file("two/src/B.java", "class B {}"),
+        file("mvn/pom.xml", maven.clone()),
+        file("mvn/java-analyzer.toml", "bad\n"),
+        file("mvn/mvnw", failing_mvnw("")),
+    ]);
+    let check = |client: &mut Client, root: &Path, expected: &[&str]| {
+        let heard = heard(client, root);
+        let same = heard.len() == expected.len();
+        let same = same && heard.iter().zip(expected).all(|(h, e)| h.contains(e));
+        assert!(same, "{heard:#?}\n{expected:?}");
+    };
+    let [begin, end] = ["load \"begin\"", "load \"end\""];
+    let (one, two, mvn) = (
+        project.path("one"),
+        project.path("two"),
+        project.path("mvn"),
+    );
+
+    let daemon = daemon();
+    let mut client = window(&daemon, &one);
+    check(&mut client, &one, &[begin, "lib.jar", end]);
+    change(
+        &client,
+        &project,
+        "one/java-analyzer.toml",
+        &missing("lib.jar"),
+    );
+    check(&mut client, &one, &[begin, "lib.jar", end]);
+    for (added, removed) in [(&[&*two][..], &[][..]), (&[], &[&*two])] {
+        change_folders(&client, added, removed);
+        check(&mut client, &one, &[begin, "lib.jar", end]);
+    }
+    // 导入期间移除了唯一的目录
+    change(
+        &client,
+        &project,
+        "one/java-analyzer.toml",
+        &missing("lib.jar"),
+    );
+    change_folders(&client, &[], &[&one]);
+    check(&mut client, &one, &[begin, "lib.jar", end]);
+
+    let daemon = self::daemon();
+    let mut client = window(&daemon, &mvn);
+    let (toml, lost, failed) = ("TOML parse error", "2 dependencies", "of app failed");
+    let run = ["maven \"begin\"", "maven \"end\"", lost, failed];
+    check(&mut client, &mvn, &[&[begin, toml, end], &run[..]].concat());
+    change(&client, &project, "mvn/pom.xml", &maven);
+    check(&mut client, &mvn, &[begin, toml, lost, failed, end]);
+}
+
 /// 两个窗口各自收到自己打开的文件的诊断。同一个文件可以同时在两个窗口打开。
 #[test]
 fn pushed_diagnostics_follow_open_documents() {
@@ -1082,8 +1463,45 @@ fn overlapping_source_directories_belong_to_every_window() {
     for (window, root) in &mut windows {
         assert_eq!(probe(window), alone(&[root], probe), "{}", root.display());
     }
+    // 一个窗口里还没保存的修改，另一个窗口也看得到
+    let rest = project.url("shared/src/rest/InSharedRest.java");
+    let edited = "package rest;\n\npublic class InSharedEdited {}\n";
+    windows[0].0.open(&rest, edited);
+    names(&mut windows[0].0, "InShared");
+    for (window, _) in &mut windows[..2] {
+        assert_eq!(names(window, "InShared"), ["InShared", "InSharedEdited"]);
+    }
     drop(windows);
     daemon.join();
+}
+
+/// 两个工程各取同一个目录的一部分：每个窗口看到的和单独打开时一样，不管先开哪个。
+#[test]
+fn projects_that_share_a_module_directory_keep_their_own_sources() {
+    let config = |sources| format!("[[module]]\nroot = \"../shared\"\nsources = [{sources}]\n");
+    let project = project(&[
+        file("one/java-analyzer.toml", config("\"first\"")),
+        file("two/java-analyzer.toml", config("\"first\", \"second\"")),
+        file(
+            "shared/first/a/InFirst.java",
+            "package a;\n\npublic class InFirst {}\n",
+        ),
+        file(
+            "shared/second/b/InSecond.java",
+            "package b;\n\npublic class InSecond {}\n",
+        ),
+    ]);
+    let probe = |client: &mut Client| [names(client, "InFirst"), names(client, "InSecond")];
+    for order in [["one", "two"], ["two", "one"]] {
+        let daemon = daemon();
+        let mut windows = order.map(|root| (connect(&daemon, &project.path(root)), root));
+        for (window, root) in &mut windows {
+            let expected = alone(&[&project.path(root)], probe);
+            assert_eq!(probe(window), expected, "{root} of {order:?}");
+        }
+        drop(windows);
+        daemon.join();
+    }
 }
 
 /// 结果里每一处的位置，`project` 里的写成相对路径和行号，库里的只留文件名。

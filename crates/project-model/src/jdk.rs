@@ -251,6 +251,31 @@ fn has_javac(home: &Path) -> bool {
     home.join("bin/javac").is_file() || home.join("bin/javac.exe").is_file()
 }
 
+/// JDK home 所在安装目录下的其它子目录：装在同一个目录里的 JDK。macOS 的 `Contents/Home`
+/// 布局回到上一层安装目录，按 `Contents/Home` 展开。
+fn sibling_homes(home: &Path) -> Vec<PathBuf> {
+    let bundled = home.file_name() == Some(std::ffi::OsStr::new("Home"))
+        && home
+            .parent()
+            .is_some_and(|contents| contents.file_name() == Some(std::ffi::OsStr::new("Contents")));
+    let scan_dir = if bundled {
+        home.parent().and_then(Path::parent).and_then(Path::parent)
+    } else {
+        home.parent()
+    };
+    let Some(scan_dir) = scan_dir else {
+        return Vec::new();
+    };
+    let mut siblings = subdirs(scan_dir);
+    if bundled {
+        siblings = siblings
+            .into_iter()
+            .map(|dir| dir.join("Contents/Home"))
+            .collect();
+    }
+    siblings
+}
+
 /// 常见的 JDK 安装位置（不含 `JAVA_HOME`）。
 fn candidate_homes() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -285,6 +310,16 @@ fn candidate_homes() -> Vec<PathBuf> {
             ] {
                 candidates.extend(subdirs(&Path::new(&program_files).join(vendor)));
             }
+        }
+    }
+    if let Some(home) = std::env::var_os("JAVA_HOME") {
+        if inspect(Path::new(&home)).is_some() {
+            candidates.extend(sibling_homes(Path::new(&home)));
+        }
+    }
+    if let Some(home) = path_java_home() {
+        if inspect(&home).is_some() {
+            candidates.extend(sibling_homes(&home));
         }
     }
     candidates.extend(subdirs(Path::new("/usr/lib/jvm")));
@@ -527,6 +562,90 @@ mod tests {
         assert_eq!(at_most(None, 17), Some(jdk11.home.clone()));
         assert_eq!(at_most(None, 25), Some(jdk21.home.clone()));
         assert_eq!(pick_at_most(None, 17, Vec::new), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Run in a child process: setting PATH/JAVA_HOME in the test process would race
+    // other tests that discover a JDK in parallel.
+    #[test]
+    fn discovers_sibling_of_java_home() {
+        const CHILD_HOME: &str = "JAVA_ANALYZER_TEST_SIBLING_JDK_HOME";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            let home = PathBuf::from(home).canonicalize().unwrap();
+            let chosen = select_jdk(None, Some(8)).unwrap();
+            assert_eq!(chosen.version, 8);
+            assert_eq!(chosen.home, home);
+            return;
+        }
+
+        let root = temp_root("sibling");
+        let jdk8 = fake_jdk(&root, "jdk1.8.0_321", "1.8.0_321", true);
+        let jdk17 = fake_jdk(&root, "jdk-17.0.12", "17.0.12", true);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "jdk::tests::discovers_sibling_of_java_home",
+                "--nocapture",
+            ])
+            .env("JAVA_HOME", jdk17.home.canonicalize().unwrap())
+            .env_remove("PATH")
+            .env(CHILD_HOME, &jdk8.home);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sibling_directories_of_a_jdk_home() {
+        let root = temp_root("siblings");
+        fake_jdk(&root, "jdk1.8.0_321", "1.8.0_321", true);
+        let jdk17 = fake_jdk(&root, "jdk-17.0.12", "17.0.12", true);
+        std::fs::create_dir_all(root.join("not-a-jdk")).unwrap();
+        let mut siblings = sibling_homes(&jdk17.home);
+        siblings.sort();
+        assert_eq!(
+            siblings,
+            vec![
+                root.join("jdk-17.0.12"),
+                root.join("jdk1.8.0_321"),
+                root.join("not-a-jdk"),
+            ]
+        );
+        assert_eq!(siblings.iter().filter_map(|h| inspect(h)).count(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sibling_bundled_jdks_expand_contents_home() {
+        let root = temp_root("siblings-bundled");
+        for (name, version) in [("jdk-17.jdk", "17.0.12"), ("jdk1.8.0_321.jdk", "1.8.0_321")] {
+            let home = root.join(name).join("Contents/Home");
+            std::fs::create_dir_all(home.join("lib")).unwrap();
+            std::fs::write(
+                home.join("release"),
+                format!("IMPLEMENTOR=\"Test\"\nJAVA_VERSION=\"{version}\"\n"),
+            )
+            .unwrap();
+            std::fs::write(home.join("lib/modules"), b"").unwrap();
+        }
+        let home17 = root.join("jdk-17.jdk").join("Contents/Home");
+        let mut siblings = sibling_homes(&home17);
+        siblings.sort();
+        assert_eq!(
+            siblings,
+            vec![
+                root.join("jdk-17.jdk").join("Contents/Home"),
+                root.join("jdk1.8.0_321.jdk").join("Contents/Home"),
+            ]
+        );
+        assert_eq!(siblings.iter().filter_map(|h| inspect(h)).count(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

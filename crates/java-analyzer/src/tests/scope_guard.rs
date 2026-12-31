@@ -28,6 +28,7 @@ const ENUMERATIONS: &[&str] = &[
     ".resources(db)",
     ".resources(ctx.db)",
     "workspace_item_trees(",
+    "by_chunk(",
     "workspace_class_names(",
     "source_direct_subtypes(",
     "source_symbol_index(",

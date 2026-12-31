@@ -503,9 +503,11 @@ impl Ctx<'_> {
         let known = |what| {
             let unknown_config = match what {
                 Known::Constructors => self.lombok_config.unknown_constructors,
-                Known::Members | Known::Statics => self.lombok_config.unknown_members,
+                Known::Members | Known::Statics | Known::Names => {
+                    self.lombok_config.unknown_members
+                }
             };
-            kind == ClassKind::Class
+            (kind == ClassKind::Class || kind == ClassKind::Enum && what == Known::Constructors)
                 && !unknown_config
                 && crate::lombok_constructors::is_known(decl, &self.imports, what)
         };
@@ -529,6 +531,20 @@ impl Ctx<'_> {
                 && crate::lombok_constructors::adds_configured_statics(decl, &self.imports))
         {
             data.flags.insert(Modifiers::LOMBOK_KNOWN_STATICS);
+        }
+        let names_are_known = plain_names
+            && !self.lombok_config.unknown_names
+            && data.flags.contains(Modifiers::LOMBOK_KNOWN_STATICS);
+        if decl.body().is_none_or(|body| {
+            crate::lombok_constructors::may_add_unknown_members(
+                Some(decl),
+                body.syntax(),
+                matches!(kind, ClassKind::Class | ClassKind::Enum),
+                names_are_known,
+                &self.imports,
+            )
+        }) {
+            data.flags.insert(Modifiers::LOMBOK_UNKNOWN_MEMBERS);
         }
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         let members = &mut self.classes[slot + 1..];
@@ -590,7 +606,21 @@ impl Ctx<'_> {
                 }
                 ast::Member::MethodDecl(method) => {
                     let idx = self.alloc_decl(method.syntax());
-                    data.methods.push(lower_method(&method, kind, idx));
+                    let mut lowered = lower_method(&method, kind, idx);
+                    let is_tolerate = |name: &str| {
+                        crate::lombok_constructors::is_tolerate(name, &method, &self.imports)
+                    };
+                    if method
+                        .modifier_list()
+                        .iter()
+                        .flat_map(|list| list.annotations())
+                        .filter_map(|annotation| annotation.name())
+                        .any(|name| is_tolerate(&name.text()))
+                        || annotated_after_type_params(&method, is_tolerate)
+                    {
+                        lowered.flags.insert(Modifiers::LOMBOK_TOLERATED);
+                    }
+                    data.methods.push(lowered);
                     lombok.builder_methods.extend(builder_method(
                         data.methods.len() - 1,
                         method.modifier_list(),
@@ -678,6 +708,7 @@ impl Ctx<'_> {
             &mut data,
             &mut lombok,
         );
+        self.mark_unknown_members(cu.syntax(), &mut data);
         add_synthetic_members(&mut data, &[], &self_ty);
         self.classes[slot] = Some(data);
     }
@@ -812,7 +843,21 @@ impl Ctx<'_> {
             &mut data,
             &mut lombok,
         );
+        self.mark_unknown_members(body, &mut data);
         self.classes[slot] = Some(data);
+    }
+
+    /// 匿名类和隐式类里没有合成 Lombok 加的成员。
+    fn mark_unknown_members(&self, body: &SyntaxNode, data: &mut ClassData) {
+        if crate::lombok_constructors::may_add_unknown_members(
+            None,
+            body,
+            false,
+            false,
+            &self.imports,
+        ) {
+            data.flags.insert(Modifiers::LOMBOK_UNKNOWN_MEMBERS);
+        }
     }
 
     fn lower_nested(&mut self, decl: ast::TypeDecl, outer: &Outer<'_>, data: &mut ClassData) {

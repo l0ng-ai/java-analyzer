@@ -49,6 +49,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   At supported language levels, for a syntactically complete compact source file without a
   package or module declaration, conflicts with the analyzer's actual implicit class name
   (the filename-derived name) are checked too. Incomplete compact source syntax retains conservative recovery.
+- **Record component names** cannot be changed to `clone`, `finalize`, `getClass`, `hashCode`,
+  `notify`, `notifyAll`, `toString` or `wait` (JLS 8.10.1).
 - **Explicit constructor invocations** must be direct statements of their own constructor body.
   Misplaced ordinary calls are diagnosed, including calls nested in other statements, initializers,
   and lambdas. Unqualified invocations with explicit type arguments (`<T>this(...)` and
@@ -71,7 +73,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   complex nested/static class contexts remain unchecked, as do nested-body creations in
   pre-invocation statements.
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
-  fields and `@Nullable` calls use a heuristic. Source non-array reference fields with resolved
+  fields and `@Nullable` calls use a heuristic. A check made by a method with a `@Contract` counts
+  when the contract names that one argument (`null, _ -> fail`, `null -> false`, `false -> fail`);
+  other contracts are ignored. Source non-array reference fields with resolved
   JSpecify `@NonNull` or JetBrains `@NotNull` are checked on initialization and simple assignment
   of definite null values or directly annotated nullable source parameters/method results.
   Binary reference fields with the same exact root/declaration annotation identities are checked
@@ -107,12 +111,16 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `lombok.noArgsConstructor.extraPrivate` is modeled for `@Data` and `@Value`
   with a plain or omitted Object superclass, when no explicit constructor
   annotations are present; order-dependent annotation combinations are not guessed.
+- **Explicit record accessors** follow component renames. A component rename is refused if
+  it would detach the accessor from a supertype method or introduce a new override.
 - **Formatting** preserves existing line breaks by default. With `ij_java_keep_line_breaks=false` and
   a positive `max_line_length`, whole-file formatting joins only complete fitting argument/parameter
   lists at safe delimiter gaps (no comments, text blocks, blank lines or internal expression breaks;
   explicit forced list wrapping/newline preferences take precedence). Range and on-type formatting
   retain line breaks. It wraps only at list, chain, operator and `=` boundaries (filling
   lines, not one element per line) and never splits string literals.
+- **Record accessor collisions** prevent renaming a component to an existing zero-argument
+  instance method, even when the return types match. Otherwise calls can silently change targets.
 - **Refactorings** have dialog requests for extract interface, change signature, invert boolean,
   introduce parameter object, pull up, push down and move. Pull up moves the members a method uses up with it; push down only targets direct
   source subclasses and refuses abstract methods. Move covers files to a package, types into a
@@ -171,6 +179,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   constructors, method references to the method, and a parameter name that hides or is hidden by
   a symbol of the body. The class has no `equals`, `hashCode` or `toString`; the record has the
   generated ones.
+- **Static methods in records** block a component rename when a zero-argument static method
+  already has the requested name. Such a method cannot serve as an instance accessor.
 - **Package-mismatch quick fixes** for an existing package declaration, and the add-package assist
   for a file without one, use the checked Move refactoring's import and reference rewrites, with the
   same restrictions. Changing the declaration is not offered when the destination type name

@@ -461,6 +461,10 @@ fn surely_importable(ctx: &AssistCtx<'_>, class: ClassId) -> bool {
             in_source_root(db, file)
                 && file.name(db) == name
                 && class_data(db, class).is_some_and(|data| data.flags.contains(Modifiers::PUBLIC))
+                // 非法字符截断的包名（如 package a²;）不能拿来拼出 a.Message。
+                && base_db::parse(db, file).tree().package().is_some_and(|package| {
+                    package.syntax().last_token().is_some_and(|t| t.kind() == SyntaxKind::SEMICOLON)
+                })
         }
         None => false,
     };
@@ -693,9 +697,13 @@ fn super_constructor_params(
     if tys.iter().any(|ty| ty.contains_unknown()) {
         return None;
     }
-    let ty_refs: Vec<&Ty> = tys.iter().collect();
-    let imports = fixes::imports_for_types(ctx, &ty_refs, decl.syntax())?;
-    Some((render::method_params(db, method, &subst), imports))
+    let scope = decl
+        .body()
+        .map(|body| ctx.sema.type_scope(ctx.file, body.syntax()))
+        .unwrap_or_else(|| hir::TypeScope::class(db, class));
+    let mut renderer = ide_db::imports::TypeRenderer::new(db, ctx.file, scope);
+    let params = render::method_params_with(db, method, &subst, &mut |ty| renderer.render_ty(ty));
+    Some((params, renderer.import_edits()))
 }
 
 fn generate_accessors(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -935,9 +943,12 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if data.is_interface() {
         return;
     }
+    let scope = decl
+        .body()
+        .map(|body| ctx.sema.type_scope(ctx.file, body.syntax()))
+        .unwrap_or_else(|| hir::TypeScope::class(db, class));
+    let mut renderer = ide_db::imports::TypeRenderer::new(db, ctx.file, scope);
     let mut members: Vec<Vec<String>> = Vec::new();
-    // 生成的签名里写出来的类型：在这个文件里看不见的要加 import
-    let mut used_tys: Vec<Ty> = Vec::new();
     for candidate in all_methods(db, ctx.platform(), &this_ty(db, class)) {
         if candidate.id.class == class {
             continue;
@@ -955,32 +966,50 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         {
             continue;
         }
-        let params = render::method_params(db, candidate.id, &candidate.subst);
         let ret = candidate.ret_ty(db, ctx.platform());
-        used_tys.push(ret.clone());
-        used_tys.extend(candidate.param_tys(db, ctx.platform()));
         let visibility =
             if method.flags.visibility() == Visibility::Protected && !owner.is_interface() {
                 "protected"
             } else {
                 "public"
             };
-        let type_params = if method.type_params.is_empty() {
-            String::new()
-        } else {
-            let decls: Vec<String> = (0..method.type_params.len())
-                .map(|idx| {
-                    render::type_param_decl(
-                        db,
-                        TypeParamId {
-                            owner: GenericOwner::Method(candidate.id),
-                            idx: idx as u32,
-                        },
-                    )
-                })
-                .collect();
-            format!("<{}> ", decls.join(", "))
-        };
+        let method_tp_names: Vec<String> = (0..method.type_params.len())
+            .map(|idx| {
+                hir::type_param_name(
+                    db,
+                    TypeParamId {
+                        owner: GenericOwner::Method(candidate.id),
+                        idx: idx as u32,
+                    },
+                )
+            })
+            .collect();
+        let (type_params, ret_text, params) = renderer.with_shadowed(method_tp_names, |renderer| {
+            let type_params = if method.type_params.is_empty() {
+                String::new()
+            } else {
+                let decls: Vec<String> = (0..method.type_params.len())
+                    .map(|idx| {
+                        render::type_param_decl_with(
+                            db,
+                            TypeParamId {
+                                owner: GenericOwner::Method(candidate.id),
+                                idx: idx as u32,
+                            },
+                            &candidate.subst,
+                            &mut |ty| renderer.render_ty(ty),
+                        )
+                    })
+                    .collect();
+                format!("<{}> ", decls.join(", "))
+            };
+            let ret_text = renderer.render_ty(&ret);
+            let params =
+                render::method_params_with(db, candidate.id, &candidate.subst, &mut |ty| {
+                    renderer.render_ty(ty)
+                });
+            (type_params, ret_text, params)
+        });
         let body = match &ret {
             Ty::Void => None,
             Ty::Primitive(hir::PrimitiveType::Boolean) => Some("return false;"),
@@ -990,8 +1019,7 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let mut lines = vec![
             "@Override".to_owned(),
             format!(
-                "{visibility} {type_params}{} {}({}) {{",
-                ret.display(db),
+                "{visibility} {type_params}{ret_text} {}({}) {{",
                 method.name,
                 params.join(", ")
             ),
@@ -1009,14 +1037,9 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(edit) = ctx.insert_members(&decl, &members) else {
         return;
     };
-    let mut edits = vec![edit];
-    // 有类型的简单名被别的类型占用时没法靠 import 解决：照旧只插入方法
-    let ty_refs: Vec<&Ty> = used_tys.iter().collect();
-    if let Some(imports) = fixes::imports_for_types(ctx, &ty_refs, decl.syntax()) {
-        edits.extend(imports);
-        // 插在同一处的几条 import 按名字排好
-        edits.sort_by(|a, b| (a.range.start(), &a.new_text).cmp(&(b.range.start(), &b.new_text)));
-    }
+    let mut edits = renderer.import_edits();
+    edits.push(edit);
+    edits.sort_by_key(|e| e.range.start());
     // 抽象类不必实现它们：不作为修复（灯泡）提供，只在 Generate / Implement Methods 里出现，
     // 和 IDEA 一样
     let kind = if data.flags.is_abstract() {
@@ -1161,7 +1184,9 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     // 声明里写的类型按简单名写出：需要时补上 import，简单名被占用时不提供
     let (ty_text, imports, filled) = match &ty {
         Some(Ty::Void) => return,
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
+        Some(ty)
+            if !ty.contains_unknown() && !ty.contains_intersection() && !matches!(ty, Ty::Null) =>
+        {
             let scope = enclosing_classes(ctx, expr.syntax());
             let filled = fill_unbound_class_params(ctx.db, ctx.platform(), ty, &scope);
             let Some(imports) = fixes::imports_for_types(ctx, &[&filled], &stmt) else {
@@ -1585,7 +1610,7 @@ fn replace_var_with_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     let ty = hir::infer(ctx.db, local.body).local(local.id).ty.clone();
-    if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Void | Ty::Intersection(_)) {
+    if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Void) || ty.contains_intersection() {
         return;
     }
     let edit = TextEdit::replace(class_ty.syntax().text_range(), ty.display(ctx.db));

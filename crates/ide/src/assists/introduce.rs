@@ -582,7 +582,13 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let file_local = uses.iter().any(|u| matches!(u, Use::FileLocal));
 
     let ty = match ctx.sema.type_of_expr(ctx.file, &expr) {
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null | Ty::Void) => ty,
+        Some(ty)
+            if !ty.contains_unknown()
+                && !ty.contains_intersection()
+                && !matches!(ty, Ty::Null | Ty::Void) =>
+        {
+            ty
+        }
         _ => return,
     };
     let ty_text = if writable(ctx, &ty, method_decl.syntax()) {

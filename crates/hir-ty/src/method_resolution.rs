@@ -196,7 +196,7 @@ impl Inference {
                     // 最小上界是交集：用擦除后的交集近似，实参仍然都能传进去，目标类型检查
                     // 也能看出 `String` 和 `Integer` 不满足 `String` 上界
                     if combined.is_unknown() {
-                        combined = lub_intersection(db, &inputs);
+                        combined = lub_intersection(db, platform, &inputs);
                     }
                     if !combined.contains_unknown() {
                         self.bindings.set(*param, combined);

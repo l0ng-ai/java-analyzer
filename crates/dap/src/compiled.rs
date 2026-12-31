@@ -6,6 +6,8 @@
 //! - 类型来自调试信息里的泛型签名；编译用目标 JVM 自己的 JDK 和类路径。
 //! - JDK 15 起定义成当前类的隐藏嵌套成员，可以访问私有成员。javac 不知道这层关系，
 //!   给它的是去掉了 `private` 的副本。更早的 JDK 用类加载器定义，和同一个包里的普通类权限一样。
+//! - 隐藏类不能按名字找到，而 JDK 23 之前 lambda 的函数对象正是按名字调用函数体。所以函数对象由
+//!   这个类自己的 [`FUNCTIONS`] 生成，只经方法句柄到达函数体。
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -934,7 +936,7 @@ fn class_source(
         .collect();
     // `if (true)`：片段以 return 结束时，后面的语句也不算不可达（JLS 14.22）
     text.push_str(&format!(
-        "final class {CLASS_MARK} {{\nstatic java.lang.Object {METHOD}({}) throws java.lang.Throwable {{ if (true) {{{body}\n}} return null; }}\n}}\n",
+        "final class {CLASS_MARK} {{\nstatic java.lang.Object {METHOD}({}) throws java.lang.Throwable {{ if (true) {{{body}\n}} return null; }}\n{FUNCTIONS}}}\n",
         params.join(", ")
     ));
     // 普通加载的类不能重名：名字由内容决定
@@ -945,6 +947,23 @@ fn class_source(
 }
 
 const CLASS_MARK: &str = "Eval__CLASS";
+
+/// 代替 `LambdaMetafactory` 的两个引导方法（见 [`own_metafactory`]），参数和结果都一样。真正交给
+/// `LambdaMetafactory` 的函数体是 `MethodHandle.invokeExact`，原来的函数体的句柄是函数对象捕获的第一个
+/// 值，后面是原来捕获的变量。句柄每处代码只准备一次，不是每个函数对象一次。这里不能用 lambda 和字符串拼接。
+const FUNCTIONS: &str = r#"
+static java.lang.invoke.CallSite metafactory(java.lang.invoke.MethodHandles.Lookup caller, java.lang.String name, java.lang.invoke.MethodType factory, java.lang.invoke.MethodType erased, java.lang.invoke.MethodHandle body, java.lang.invoke.MethodType type) throws java.lang.Throwable {
+    return altMetafactory(caller, name, factory, erased, body, type, 0);
+}
+static java.lang.invoke.CallSite altMetafactory(java.lang.invoke.MethodHandles.Lookup caller, java.lang.String name, java.lang.invoke.MethodType factory, java.lang.Object... args) throws java.lang.Throwable {
+    java.lang.invoke.MethodHandle body = (java.lang.invoke.MethodHandle) args[1];
+    body = body.asType(body.type().dropParameterTypes(0, factory.parameterCount()).insertParameterTypes(0, factory.parameterList()));
+    args[1] = java.lang.invoke.MethodHandles.exactInvoker(body.type());
+    java.lang.invoke.MethodHandle create = ((java.lang.invoke.CallSite) caller.findStatic(java.lang.invoke.LambdaMetafactory.class, "altMetafactory", java.lang.invoke.MethodType.methodType(java.lang.invoke.CallSite.class, java.lang.invoke.MethodHandles.Lookup.class, java.lang.String.class, java.lang.invoke.MethodType.class, java.lang.Object[].class))
+        .invoke(caller, name, factory.insertParameterTypes(0, java.lang.invoke.MethodHandle.class), args)).getTarget();
+    return new java.lang.invoke.ConstantCallSite(create.bindTo(body));
+}
+"#;
 
 // ---------------------------------------------------------------
 // 运行 javac
@@ -966,16 +985,26 @@ impl TempDir {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         // 上一个同进程号的会话异常退出时可能留下目录
         if path.exists() {
             std::fs::remove_dir_all(&path)?;
         }
-        builder.create(&path)?;
+        create_private_dir(&path)?;
         Ok(TempDir(path))
     }
+}
+
+/// 建一个别的用户进不去的目录。
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+/// Windows 上临时目录本来就在用户自己的目录里。
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
 }
 
 impl Drop for TempDir {
@@ -1072,7 +1101,11 @@ fn run_javac(
             "Code that compiles to several classes, such as a `switch` on an enum, is not supported"
         ));
     };
-    Ok(Ok(std::fs::read(class)?))
+    let mut bytes = std::fs::read(class)?;
+    if toolchain.version >= HIDDEN_CLASSES {
+        own_metafactory(&mut bytes).context(incomplete())?;
+    }
+    Ok(Ok(bytes))
 }
 
 /// javac 输出里的第一个错误，连同 `symbol:` 那一行。
@@ -1159,35 +1192,25 @@ fn copy_nest(toolchain: &Toolchain, host: &str, to: &Path) -> anyhow::Result<boo
     Ok(false)
 }
 
-/// 把 class 文件里的类、字段、方法和成员类都改成 public。格式不对时返回 `None`。
-fn open_members(bytes: &mut [u8]) -> Option<()> {
-    fn u2(bytes: &[u8], at: usize) -> Option<usize> {
-        Some(usize::from(u16::from_be_bytes(
-            bytes.get(at..at + 2)?.try_into().ok()?,
-        )))
-    }
-    fn u4(bytes: &[u8], at: usize) -> Option<usize> {
-        usize::try_from(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok()
-    }
-    fn open(bytes: &mut [u8], at: usize) -> Option<()> {
-        // 去掉 private、protected，加上 public
-        let low = bytes.get_mut(at + 1)?;
-        *low = (*low & !0x06) | 0x01;
-        Some(())
-    }
-    let count = u2(bytes, 8)?;
+fn u2(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(usize::from(u16::from_be_bytes(
+        bytes.get(at..at + 2)?.try_into().ok()?,
+    )))
+}
+
+fn u4(bytes: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok()
+}
+
+/// class 文件的常量池：每一项的位置（没有用到的下标是 0），和常量池后面第一个字节的位置。
+fn constants(bytes: &[u8]) -> Option<(Vec<usize>, usize)> {
+    let mut entries = vec![0; u2(bytes, 8)?];
     let mut at = 10;
-    let mut inner_classes = None;
     let mut index = 1;
-    while index < count {
+    while index < entries.len() {
+        entries[index] = at;
         at += match *bytes.get(at)? {
-            1 => {
-                let length = u2(bytes, at + 1)?;
-                if bytes.get(at + 3..at + 3 + length)? == b"InnerClasses" {
-                    inner_classes = Some(index);
-                }
-                3 + length
-            }
+            1 => 3 + u2(bytes, at + 1)?,
             3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 5,
             5 | 6 => {
                 index += 1;
@@ -1199,6 +1222,44 @@ fn open_members(bytes: &mut [u8]) -> Option<()> {
         };
         index += 1;
     }
+    Some((entries, at))
+}
+
+/// 常量池里位于 `at` 的一项是不是文本 `text`。
+fn is_text(bytes: &[u8], at: usize, text: &str) -> bool {
+    bytes.get(at) == Some(&1)
+        && u2(bytes, at + 1) == Some(text.len())
+        && bytes.get(at + 3..at + 3 + text.len()) == Some(text.as_bytes())
+}
+
+/// 把对 `LambdaMetafactory` 的方法的引用改成对这个类自己的同名方法（[`FUNCTIONS`]）的引用。
+/// 格式不对时返回 `None`。
+fn own_metafactory(bytes: &mut [u8]) -> Option<()> {
+    const METHOD_REF: u8 = 10;
+    let (entries, end) = constants(bytes)?;
+    let this_class = [*bytes.get(end + 2)?, *bytes.get(end + 3)?];
+    for &method in entries.iter().filter(|&&at| at != 0) {
+        if bytes[method] != METHOD_REF {
+            continue;
+        }
+        let class = *entries.get(u2(bytes, method + 1)?)?;
+        let name = *entries.get(u2(bytes, class + 1)?)?;
+        if is_text(bytes, name, "java/lang/invoke/LambdaMetafactory") {
+            bytes[method + 1..method + 3].copy_from_slice(&this_class);
+        }
+    }
+    Some(())
+}
+
+/// 把 class 文件里的类、字段、方法和成员类都改成 public。格式不对时返回 `None`。
+fn open_members(bytes: &mut [u8]) -> Option<()> {
+    fn open(bytes: &mut [u8], at: usize) -> Option<()> {
+        // 去掉 private、protected，加上 public
+        let low = bytes.get_mut(at + 1)?;
+        *low = (*low & !0x06) | 0x01;
+        Some(())
+    }
+    let (entries, mut at) = constants(bytes)?;
     open(bytes, at)?;
     at += 6;
     at += 2 + 2 * u2(bytes, at)?;
@@ -1217,7 +1278,7 @@ fn open_members(bytes: &mut [u8]) -> Option<()> {
     let attributes = u2(bytes, at)?;
     at += 2;
     for _ in 0..attributes {
-        if Some(u2(bytes, at)?) == inner_classes {
+        if is_text(bytes, *entries.get(u2(bytes, at)?)?, "InnerClasses") {
             for i in 0..u2(bytes, at + 6)? {
                 open(bytes, at + 8 + 8 * i + 6)?;
             }

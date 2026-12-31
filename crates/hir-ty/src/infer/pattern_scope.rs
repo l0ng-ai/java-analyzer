@@ -20,11 +20,18 @@ use syntax::{
     SmolStr, SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
-/// 模式变量（以声明处名字的范围为键）→ 它有效的文本范围。不在表里的模式变量不受限制。
-pub(super) type PatternScopes = FxHashMap<TextRange, Vec<TextRange>>;
+#[derive(Default)]
+pub(super) struct PatternScopes {
+    /// 模式变量（以声明处名字的范围为键）→ 它有效的文本范围。不在表里的模式变量不受限制。
+    regions: FxHashMap<TextRange, Vec<TextRange>>,
+    /// The same for the statements after an `if` when it can't be told whether its branches complete
+    /// normally.
+    guesses: FxHashMap<TextRange, TextRange>,
+}
 
 pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
-    let mut scopes = PatternScopes::default();
+    let mut scopes: FxHashMap<TextRange, Vec<TextRange>> = FxHashMap::default();
+    let mut guesses = FxHashMap::default();
     for instanceof in body.descendants().filter_map(ast::InstanceofExpr::cast) {
         if let Some(pattern) = instanceof.pattern() {
             for name in pattern_names(&pattern) {
@@ -46,7 +53,7 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
         }
     }
     if scopes.is_empty() {
-        return scopes;
+        return PatternScopes::default();
     }
     let completion = Completion::default();
     let mut add = |names: Vec<TextRange>, region: TextRange| {
@@ -55,6 +62,9 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
                 regions.push(region);
             }
         }
+    };
+    let mut guess = |names: Vec<TextRange>, region: TextRange| {
+        guesses.extend(names.into_iter().map(|name| (name, region)));
     };
     for node in body.descendants() {
         match node.kind() {
@@ -112,18 +122,25 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
                 let then_completes = then.as_ref().map_or(Some(true), |t| completion.of(t));
                 let after = rest_after(&node);
                 match &otherwise {
-                    None => {
-                        if then_completes != Some(true) {
-                            add(introduced(&cond, false), after);
-                        }
-                    }
+                    None => match then_completes {
+                        Some(false) => add(introduced(&cond, false), after),
+                        None => guess(introduced(&cond, false), after),
+                        Some(true) => {}
+                    },
                     Some(otherwise) => {
                         let else_completes = completion.of(otherwise);
-                        if then_completes != Some(false) && else_completes != Some(true) {
-                            add(introduced(&cond, true), after);
-                        }
-                        if else_completes != Some(false) && then_completes != Some(true) {
-                            add(introduced(&cond, false), after);
+                        match (then_completes, else_completes) {
+                            (Some(true), Some(false)) => add(introduced(&cond, true), after),
+                            (Some(false), Some(true)) => add(introduced(&cond, false), after),
+                            (Some(_), Some(_)) => {}
+                            _ => {
+                                if then_completes != Some(false) && else_completes != Some(true) {
+                                    guess(introduced(&cond, true), after);
+                                }
+                                if else_completes != Some(false) && then_completes != Some(true) {
+                                    guess(introduced(&cond, false), after);
+                                }
+                            }
                         }
                     }
                 }
@@ -173,7 +190,10 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
             _ => {}
         }
     }
-    scopes
+    PatternScopes {
+        regions: scopes,
+        guesses,
+    }
 }
 
 fn range_of(node: &impl AstNode) -> TextRange {
@@ -584,10 +604,16 @@ fn constant_bool(expr: &ast::Expr) -> Option<bool> {
     }
 }
 
-/// 偏移 `offset` 处的引用能否看到模式变量 `decl`。
-pub(super) fn in_scope(scopes: &PatternScopes, decl: TextRange, offset: TextSize) -> bool {
-    match scopes.get(&decl) {
-        Some(regions) => regions.iter().any(|r| r.contains(offset)),
-        None => true,
+impl PatternScopes {
+    /// 偏移 `offset` 处的引用能否看到模式变量 `decl`；`None` 表示判断不了。
+    pub(super) fn contains(&self, decl: TextRange, offset: TextSize) -> Option<bool> {
+        let Some(regions) = self.regions.get(&decl) else {
+            return Some(true);
+        };
+        if regions.iter().any(|r| r.contains(offset)) {
+            return Some(true);
+        }
+        let guessed = self.guesses.get(&decl).is_some_and(|r| r.contains(offset));
+        (!guessed).then_some(false)
     }
 }

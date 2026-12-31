@@ -686,6 +686,56 @@ class Main {
     );
 }
 
+/// 补全覆写/实现方法时，与当前文件已有 import 冲突的类型写成全限定名，无冲突的类型加入 additional_edits。
+#[test]
+fn override_method_qualifies_conflicting_type_and_imports_non_conflicting() {
+    let items = complete(
+        r#"
+//- /com/alibaba/fastjson/JSONObject.java
+package com.alibaba.fastjson;
+public class JSONObject {}
+//- /com/alibaba/fastjson2/JSONObject.java
+package com.alibaba.fastjson2;
+public class JSONObject {}
+//- /a/Handler.java
+package a;
+import com.alibaba.fastjson2.JSONObject;
+import java.util.List;
+public interface Handler {
+    List<JSONObject> handle(JSONObject input);
+}
+//- /b/MyHandler.java
+package b;
+import a.Handler;
+import com.alibaba.fastjson.JSONObject;
+public class MyHandler implements Handler {
+    han$0
+}
+"#,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label.contains("handle("))
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(
+        item.insert_text.contains(
+            "public List<com.alibaba.fastjson2.JSONObject> handle(com.alibaba.fastjson2.JSONObject input)"
+        ),
+        "{}",
+        item.insert_text
+    );
+    let added: String = item
+        .additional_edits
+        .iter()
+        .map(|e| e.new_text.as_str())
+        .collect();
+    assert!(added.contains("import java.util.List;"), "{added}");
+    assert!(
+        !added.contains("import com.alibaba.fastjson2.JSONObject;"),
+        "{added}"
+    );
+}
+
 /// 匿名类体里的候选来自 `new` 的类型，不是外层的具名类。
 #[test]
 fn override_method_in_anonymous_class_body() {

@@ -282,3 +282,40 @@ fn help_names_the_style() {
         assert!(help.contains(text), "{text}");
     }
 }
+
+#[test]
+fn subcommands_print_their_own_help() {
+    let dir = Dir::new(&[]);
+    let (_, all, _) = dir.run(&["--help"]);
+    let commands = [
+        "lsp",
+        "dap",
+        "format",
+        "check",
+        "parse",
+        "analysis-stats",
+        "classpath",
+        "decompile",
+    ];
+    for command in commands {
+        for args in [&[command, "--help"][..], &[command, "x", "-h"]] {
+            let (code, help, errors) = dir.run(args);
+            assert_eq!((code, errors.as_str()), (0, ""), "{args:?}");
+            let help = help.strip_prefix("Usage:\n").expect("no heading");
+            assert!(all.contains(help), "{help}");
+            assert_eq!(help.matches("  java-analyzer ").count(), 1, "{help}");
+            assert!(help.contains(command), "{help}");
+        }
+    }
+}
+
+// 1 表示代码有问题：CI 里写错子命令不能看起来像检查出了错误
+#[test]
+fn unknown_subcommand_exits_with_2() {
+    let dir = Dir::new(&[]);
+    for args in [&["chekc", "."][..], &["chekc", "--help"]] {
+        let (code, out, errors) = dir.run(args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+        assert!(errors.contains("Unknown subcommand `chekc`"), "{errors}");
+    }
+}
