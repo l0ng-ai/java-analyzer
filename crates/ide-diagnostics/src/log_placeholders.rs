@@ -171,13 +171,13 @@ pub(crate) fn log_placeholder_diagnostics(view: &View<'_>, out: &mut Vec<Diagnos
             let required = given - optional;
             let text = if found > given {
                 base_db::tr!(
-                    "日志消息有 {found} 个占位符 `{{}}`，只给了 {given} 个实参",
+                    "消息有 {found} 个占位符 `{{}}`，只给了 {given} 个实参",
                     "Log message has {found} `{{}}` placeholder(s) but {given} argument(s) given"
                 )
             } else if found < required {
                 base_db::tr!(
-                    "日志消息有 {found} 个占位符 `{{}}`，实参至少需要 {required} 个，多出来的值不会输出",
-                    "Log message has {found} `{{}}` placeholder(s) but its arguments need at least {required}; the rest are not logged"
+                    "消息有 {found} 个占位符 `{{}}`，实参至少需要 {required} 个，多出来的值不会输出",
+                    "Log message has {found} `{{}}` placeholder(s) but its arguments need at least {required}, so a value is not logged"
                 )
             } else {
                 continue;
