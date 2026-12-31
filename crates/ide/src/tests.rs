@@ -1022,6 +1022,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![
@@ -1733,6 +1734,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         }],
         ..ProjectGraph::default()
     };
@@ -6935,6 +6937,7 @@ class Main {}
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let project = ProjectGraph {
             modules: vec![
@@ -7021,6 +7024,7 @@ record Pair(int a, int b) {}
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         }],
         ..ProjectGraph::default()
     };
@@ -7415,6 +7419,7 @@ class App {}
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![module("alpha"), module("beta")],
@@ -7578,6 +7583,7 @@ class Main extends spring.Holder {
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![
@@ -7832,6 +7838,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![
@@ -9629,6 +9636,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![module("other", &[0, 2]), module("app", &[1])],
@@ -9851,6 +9859,7 @@ fn nested_types_of_another_library_version_come_last() {
         replaced_jars: Vec::new(),
         spring_active_profiles: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![module("old", &[0]), module("new", &[1, 2, 3])],
@@ -10747,6 +10756,7 @@ public class Same { public static int id() { return 1; } }
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         ws.set_project(&mut fx.db).to(Arc::new(ProjectGraph {
             modules: vec![module],

@@ -1745,6 +1745,7 @@ public class Q { public void hit() {} }
             artifact: None,
             spring_active_profiles: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let on = |id| Some(DependencyTarget::Module(ModuleId(id)));
         let tests_of = |id| Some(DependencyTarget::ModuleTests(ModuleId(id)));

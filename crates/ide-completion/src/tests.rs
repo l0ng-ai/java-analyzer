@@ -1770,6 +1770,7 @@ class Main {}
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         }],
         ..ProjectGraph::default()
     };

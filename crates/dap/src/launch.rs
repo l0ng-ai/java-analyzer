@@ -1074,6 +1074,7 @@ mod tests {
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let graph = |a: Option<&str>, b: Option<&str>| ProjectGraph {
             modules: vec![module("a", a), module("b", b)],
@@ -1156,6 +1157,7 @@ mod tests {
                     spring_active_profiles: None,
                     artifact: None,
                     transitive_dependencies: false,
+                    source_sets: Vec::new(),
                 },
                 ModuleData {
                     name: "core".into(),
@@ -1180,6 +1182,7 @@ mod tests {
                     spring_active_profiles: None,
                     artifact: None,
                     transitive_dependencies: false,
+                    source_sets: Vec::new(),
                 },
             ],
             libraries: vec![

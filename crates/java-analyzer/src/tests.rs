@@ -15,6 +15,7 @@ use lsp_types::{notification::Notification as _, request::Request as _, Url};
 use serde_json::{json, Value};
 
 mod scope_guard;
+mod source_sets;
 mod usages_by_module;
 mod window_scope;
 

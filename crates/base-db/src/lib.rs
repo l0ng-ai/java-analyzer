@@ -33,7 +33,7 @@ pub use crate::{
     project::{
         Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
         ModuleData, ModuleId, PathFilter, ProjectGraph, ReplacedJar, Scope, SourceRoot,
-        SourceRootKind,
+        SourceRootKind, SourceSet,
     },
     window_scope::{
         Place, ScopeContents, WindowFiles, WindowGroup, WindowGroups, WindowProject, WindowScope,

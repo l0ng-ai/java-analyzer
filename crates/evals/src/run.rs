@@ -328,6 +328,7 @@ impl Env {
                 spring_active_profiles: None,
                 artifact: None,
                 transitive_dependencies: false,
+                source_sets: Vec::new(),
             });
         }
         let class_path = if graph.libraries.is_empty() {

@@ -76,8 +76,8 @@ pub use crate::{
     },
     visibility::{
         borrows_sources, class_in_replaced_jar, explicit_import_in_replaced_jar,
-        imports_static_member, is_preferred_from, is_visible_from, lookup_class_from,
-        modules_using, package_visible_from, place_of, window_group,
+        imports_static_member, in_other_source_set, is_preferred_from, is_visible_from,
+        lookup_class_from, modules_using, package_visible_from, place_of, window_group,
     },
 };
 pub use edit::{declare_text, edit_text};

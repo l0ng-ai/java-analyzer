@@ -823,6 +823,7 @@ fn manual_graph(
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         });
     }
     // 模块之间的依赖：没写 `dependencies` 的模块能看到所有其他模块
@@ -961,6 +962,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         }],
         libraries: Vec::new(),
         jdk: None,
@@ -2717,6 +2719,7 @@ mod tests {
                 .collect(),
             spring_active_profiles: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let missing = dir.join("missing.jar");
         let graph = ProjectGraph {
@@ -2925,6 +2928,7 @@ mod tests {
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let jar = |name: &str| LibraryData {
             name: name.to_owned(),
@@ -3100,6 +3104,7 @@ active_profiles = \"dev\"",
             spring_active_profiles: Some(vec![profile.into()]),
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let graph = |profile: &str| ProjectGraph {
             modules: vec![config(profile)],
@@ -3309,6 +3314,7 @@ active_profiles = \"dev\"",
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let graph = |modules| ProjectGraph {
             modules,
@@ -3408,6 +3414,7 @@ active_profiles = \"dev\"",
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let dep = |target| Dependency {
             target,
@@ -3523,6 +3530,7 @@ active_profiles = \"dev\"",
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let dep = |target| Dependency {
             target,

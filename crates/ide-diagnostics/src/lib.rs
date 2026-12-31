@@ -3775,6 +3775,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let count = roots
             .iter()
@@ -4011,6 +4012,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let project = ProjectGraph {
             modules: vec![module],
