@@ -18,7 +18,7 @@ pub use pattern_scope::can_complete_normally;
 
 use std::sync::Arc;
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, Evictable, SourceFile};
 use hir_def::{
     class_data, class_decl_file, class_header, file_scope, local_class_owner, lower_type,
     source_map, ClassId, ClassKind, DeclIdx, FieldId, MethodId, Name, Platform, TypeParamId,
@@ -834,8 +834,8 @@ pub(crate) fn suspend_lru(db: &mut dyn Db, suspend: bool) {
 
 // 体推断时用到，保存的是语法树子树（GreenNode）。按 LRU 淘汰后，大工程不会让所有体的语法
 // 子树常驻，base_db::parse 的 LRU 也才能真正把不再被引用的语法树释放掉。
-#[salsa::tracked(returns(clone), lru = 2048)]
-fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodySource>> {
+#[salsa::tracked(returns(ref), lru = 2048)]
+fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Evictable<Arc<BodySource>>> {
     let (file, node) = body_syntax(db, key.id(db))?;
     let anchor = body_anchor(&node);
     let offset = anchor.text_range().start();
@@ -843,51 +843,54 @@ fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodySource
         .decls_in(anchor.text_range())
         .map(|(idx, ptr)| (ptr.kind(), ptr.text_range() - offset, idx))
         .collect();
-    Some(Arc::new(BodySource {
+    Some(Evictable::new(Arc::new(BodySource {
         file,
         green: anchor.green().into_owned(),
         body: (node.kind(), node.text_range() - offset),
         decls,
-    }))
+    })))
 }
 
 /// 体的推断结果。
 pub fn infer(db: &dyn Db, body: BodyId) -> Arc<InferenceResult> {
     match body_key(db, body) {
-        Some(key) => infer_located(db, key),
+        Some(key) => Arc::clone(infer_located(db, key)),
         None => Arc::new(InferenceResult::new(Arc::default(), TextSize::default())),
     }
 }
 
 /// 把按相对位置存放的推断结果放到体在文件里的当前位置上。文件每次编辑后都会重新执行，
 /// 但只是换算位置，不重新推断。大工程里按 LRU 淘汰，避免所有体的推断结果常驻内存。
-#[salsa::tracked(returns(clone), lru = 2048)]
-fn infer_located<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<InferenceResult> {
-    let data = infer_tracked(db, key);
+#[salsa::tracked(returns(ref), lru = 2048)]
+fn infer_located<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Evictable<Arc<InferenceResult>> {
+    let data = Arc::clone(infer_tracked(db, key));
     let offset = body_syntax(db, key.id(db))
         .map(|(_, node)| body_anchor(&node).text_range().start())
         .unwrap_or_default();
-    Arc::new(InferenceResult::new(data, offset))
+    Evictable::new(Arc::new(InferenceResult::new(data, offset)))
 }
 
 // 只依赖体自己的语法（[`body_source`]）和签名级的查询：别的体、别的文件里的编辑，
 // 以及让这个体挪动位置的编辑，都不会让它重新执行。
 // 全量分析后所有体的推断中间结果不必常驻，超过上限按 LRU 淘汰、需要时重算。
-#[salsa::tracked(returns(clone), lru = 2048)]
-pub(crate) fn infer_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<BodyInference> {
+#[salsa::tracked(returns(ref), lru = 2048)]
+pub(crate) fn infer_tracked<'db>(
+    db: &'db dyn Db,
+    key: BodyKey<'db>,
+) -> Evictable<Arc<BodyInference>> {
     let body = key.id(db);
     let Some(source) = body_source(db, key) else {
-        return Arc::default();
+        return Evictable::new(Arc::default());
     };
     let root = source.root();
     let Some(node) = source.body_node(&root) else {
-        return Arc::default();
+        return Evictable::new(Arc::default());
     };
-    let mut cx = InferCtx::new(db, &source, body);
+    let mut cx = InferCtx::new(db, source, body);
     cx.infer_body(body, &node);
     cx.drop_enum_label_diagnostics(&node);
     cx.drop_enum_label_resolutions(&node);
-    Arc::new(cx.result.finish())
+    Evictable::new(Arc::new(cx.result.finish()))
 }
 
 /// 注解元素值 `value` 的推断。注解不在任何体里：按 `class` 里的一个表达式推断。

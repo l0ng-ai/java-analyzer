@@ -537,11 +537,13 @@ impl AnalysisHost {
             }
             let text = entry.source.text(&self.db).clone();
             let now = entry.source.declared(&self.db).clone();
-            entry
-                .source
-                .set_declared(&mut self.db)
-                .with_durability(declared)
-                .to(now);
+            base_db::free_in_background(|| {
+                entry
+                    .source
+                    .set_declared(&mut self.db)
+                    .with_durability(declared)
+                    .to(now)
+            });
             entry
                 .source
                 .set_text(&mut self.db)

@@ -35,9 +35,12 @@ pub fn edit_text<D: Db>(db: &mut D, file: SourceFile, text: Arc<str>, declared: 
     let before = edited
         .then(|| catch_unwind(AssertUnwindSafe(|| *declared_outline(&*db, file))).ok())
         .flatten();
-    file.set_text(db)
-        .with_durability(Durability::LOW)
-        .to(text.clone());
+    // The first write evicts what the queries since the last one left over the LRU capacities
+    base_db::free_in_background(|| {
+        file.set_text(db)
+            .with_durability(Durability::LOW)
+            .to(text.clone())
+    });
     let after = before.and_then(|_| {
         catch_unwind(AssertUnwindSafe(|| {
             let (tree, _) = edited_tree_and_map(&*db, file);
