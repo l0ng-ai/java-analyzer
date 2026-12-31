@@ -24841,6 +24841,34 @@ class UU7 { void m() { for (final int _; ; ) { break; } } }
         assert!(ok.is_empty(), "{ok:?}");
     }
 
+    /// 资源变量没有初值时报一条；括号还没写完时只有语法错误。
+    #[test]
+    fn unfinished_resources_report_once() {
+        let codes = |resource: &str| -> Vec<DiagnosticCode> {
+            let text = format!(
+                "class X implements AutoCloseable {{ public void close() {{}} void m() {{ try {resource} }} }}"
+            );
+            check(&text)
+                .into_iter()
+                .map(|(code, _)| code)
+                .filter(|code| {
+                    matches!(
+                        code,
+                        DiagnosticCode::InvalidDeclaration | DiagnosticCode::SyntaxError
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(codes("(X x) {}"), [DiagnosticCode::InvalidDeclaration]);
+        assert_eq!(
+            codes("(X x /* = */ ; X y = x) {}"),
+            [DiagnosticCode::InvalidDeclaration]
+        );
+        assert_eq!(codes("(X x = ) {}"), [DiagnosticCode::SyntaxError]);
+        assert_eq!(codes("(X _) {}"), [DiagnosticCode::SyntaxError]);
+        assert_eq!(codes("(X x {}"), [DiagnosticCode::SyntaxError]);
+    }
+
     /// 局部 enum / interface 从 Java 16 开始才有；局部记录已经按 16 门控。
     #[test]
     fn local_type_declarations_need_java_16() {
