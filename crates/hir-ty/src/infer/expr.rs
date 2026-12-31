@@ -1217,6 +1217,26 @@ fn hierarchy_reliable<'db>(db: &'db dyn base_db::Db, key: hir_def::ClassKey<'db>
         })
 }
 
+/// 类及其所有祖先有哪些成员是否都确定：父类型都解析成功，Lombok 加的成员也都合成了（外层类也看，它们的
+/// 注解会影响成员类）。按类缓存，理由同 [`hierarchy_reliable`]。
+#[salsa::tracked(returns(clone))]
+fn hierarchy_complete<'db>(db: &'db dyn base_db::Db, key: hir_def::ClassKey<'db>) -> bool {
+    let class = key.id(db);
+    hierarchy_resolved(db, key)
+        && std::iter::once(class)
+            .chain(all_supers(db, class).iter().copied())
+            .filter(|c| class_source_file(db, *c).is_some())
+            .all(|c| {
+                std::iter::successors(Some(c), |c| hir_def::outer_class(db, *c)).all(|c| {
+                    class_header(db, c).is_some_and(|data| {
+                        !data.flags.contains(Modifiers::LOMBOK_UNKNOWN_MEMBERS)
+                            && (!data.flags.contains(Modifiers::SYNTHETIC)
+                                || data.flags.contains(Modifiers::LOMBOK_KNOWN_BUILDER))
+                    })
+                })
+            })
+}
+
 /// 类及其所有祖先的父类型是否都确定。Lombok 不加父类型，所以别的 Lombok 注解都不影响；
 /// `@SuperBuilder` 除外：它的构建器 `KidBuilder<?, ?>` 上连着调用两个继承来的方法之后，`build()` 的类型
 /// 会退回父类（返回的捕获变量只剩父类构建器的上界），拿它下结论会误报。
@@ -2623,6 +2643,10 @@ impl InferCtx<'_> {
         hierarchy_resolved(self.db, hir_def::ClassKey::new(self.db, class))
     }
 
+    fn hierarchy_is_complete(&self, class: ClassId) -> bool {
+        hierarchy_complete(self.db, hir_def::ClassKey::new(self.db, class))
+    }
+
     /// 类及其所有祖先是否都解析成功，并且都不依赖会凭空生成成员的工具。
     /// 只有这样，"找不到成员"才是确定的。
     pub(super) fn hierarchy_is_reliable(&self, class: ClassId) -> bool {
@@ -2721,12 +2745,13 @@ impl InferCtx<'_> {
             && !self.extension_methods
             && !name.starts_with('$')
             && self.hierarchy_is_resolved(class)
-            && std::iter::once(class)
-                .chain(all_supers(db, class).iter().copied())
-                .all(|class| {
-                    !class_may_have_lombok_static_members(db, class)
-                        || only_builder_adds_static_members(db, class, value.is_some())
-                })
+            && (self.hierarchy_is_complete(class)
+                || std::iter::once(class)
+                    .chain(all_supers(db, class).iter().copied())
+                    .all(|class| {
+                        !class_may_have_lombok_static_members(db, class)
+                            || only_builder_adds_static_members(db, class, value.is_some())
+                    }))
             && match value {
                 Some(certain) => certain || !self.has_super_builder(class),
                 // `@SuperBuilder` 还生成 `XBuilderImpl`，没有建模
@@ -2871,7 +2896,7 @@ impl InferCtx<'_> {
                 self.hierarchy_is_resolved(class)
             }
         };
-        self.unqualified_sources_are(ok, false)
+        self.unqualified_sources_are(ok, None)
     }
 
     /// 同名的重载都在 `candidates` 里，形参类型也都确定：Lombok 生成的只有 [`has_known_lombok_params`]
@@ -2887,16 +2912,15 @@ impl InferCtx<'_> {
             !is_lombok_generated(db, candidate.id) || has_known_lombok_params(db, candidate.id)
         }) && match receiver {
             super::CallReceiver::Certain(Ty::Class(class, _)) => modeled(*class),
-            super::CallReceiver::Implicit => self.unqualified_sources_are(modeled, false),
+            super::CallReceiver::Implicit => self.unqualified_sources_are(modeled, None),
             _ => false,
         }
     }
 
-    /// Missing unqualified methods in logging-only classes, and conventional
-    /// accessor names that cannot be generated from any visible field, can be
-    /// diagnosed when implicit receivers and static imports are complete.
-    /// Keep the conservative path for arbitrary names, unknown Lombok
-    /// transformations and possible configured accessor spellings.
+    /// Missing unqualified methods can be diagnosed when all members of the
+    /// implicit receivers and static imports are known. With Lombok
+    /// transformations that are not modelled, only in logging-only classes and
+    /// for conventional accessor names that no visible field can generate.
     fn can_report_missing_unqualified_method(&self, name: &str) -> bool {
         if self.can_report_unqualified(true) {
             return true;
@@ -2905,6 +2929,21 @@ impl InferCtx<'_> {
             return false;
         }
         let db = self.db;
+        // 没登记的匿名类只看得到父类型；局部的 `@Helper` 类的方法不写接收者也能调用，没有建模
+        let has_unseen = || {
+            self.frames.iter().any(|frame| frame.anonymous)
+                || hir_def::item_tree(db, self.source.file)
+                    .classes
+                    .iter()
+                    .flat_map(|class| &class.annotations)
+                    .any(|annotation| annotation.contains("Helper"))
+        };
+        if !name.starts_with('$')
+            && self.unqualified_sources_are(|class| self.hierarchy_is_complete(class), Some(name))
+            && !has_unseen()
+        {
+            return true;
+        }
         self.unqualified_sources_are(
             |class| {
                 self.hierarchy_is_resolved(class)
@@ -2917,14 +2956,15 @@ impl InferCtx<'_> {
                                     && lombok_adds_no_method_like(db, class, name)
                         })
             },
-            true,
+            Some(name),
         )
     }
 
+    /// 不写接收者的名字可能来自的类都符合 `ok`。静态导入只看可能带进来 `imported` 的。
     fn unqualified_sources_are(
         &self,
         ok: impl Fn(ClassId) -> bool,
-        check_import_hierarchy: bool,
+        imported: Option<&str>,
     ) -> bool {
         let frames_ok = self.frames.iter().all(|frame| match &frame.this_ty {
             Ty::Class(class, _) => ok(*class),
@@ -2948,7 +2988,12 @@ impl InferCtx<'_> {
                 &import.segments[..import.segments.len().saturating_sub(1)]
             };
             resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
-                .is_some_and(|class| !check_import_hierarchy || ok(class))
+                .is_some_and(|class| {
+                    let brings = |name: &str| {
+                        import.is_on_demand || import.segments.last().is_some_and(|s| s == name)
+                    };
+                    !imported.is_some_and(brings) || ok(class)
+                })
         })
     }
 
@@ -7162,14 +7207,13 @@ impl InferCtx<'_> {
         let Some(name_ref) = method_ref.name_ref() else {
             return Ty::Unknown;
         };
-        let written = receiver.clone();
         let candidates = lookup_methods(db, self.platform, &receiver, &name_ref.text());
         if candidates.is_empty() {
             // 和调用一样，接收者的成员确定完整时才报找不到；同一个方法引用可能推断不止一遍
             let range = name_ref.syntax().text_range();
-            // 按函数类型换成的参数化接收者可能是 classpath 上另一份同名类，只在还是同一个类时报
-            if matches!((&written, &receiver), (Ty::Class(a, _), Ty::Class(b, _)) if a == b)
-                && (self.method_ref_receiver_is_certain(method_ref, &written, is_type)
+            // 类型变量和交叉类型不报：上界里 Lombok 生成的方法、接口的静态方法不在候选里
+            if matches!(receiver, Ty::Class(..) | Ty::Array(_))
+                && (self.method_ref_receiver_is_certain(method_ref, &receiver, is_type)
                     || !is_type
                         && method_ref
                             .receiver_expr()

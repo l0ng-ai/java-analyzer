@@ -684,7 +684,10 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
         if data.decl_range.start() > selection.end() || !refs.iter().any(|r| inside(&r)) {
             continue;
         }
-        if data.ty.contains_unknown() || matches!(data.ty, Ty::Null | Ty::Intersection(_)) {
+        if data.ty.contains_unknown()
+            || data.ty.contains_intersection()
+            || matches!(data.ty, Ty::Null)
+        {
             return None;
         }
         params.push((
@@ -703,7 +706,7 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
     }
     let output = match outputs.pop() {
         Some((ty, _, _))
-            if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Intersection(_)) =>
+            if ty.contains_unknown() || ty.contains_intersection() || matches!(ty, Ty::Null) =>
         {
             return None;
         }
@@ -1083,7 +1086,8 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let ret = match ctx.sema.type_of_expr(ctx.file, &expr) {
         Some(ty)
             if !ty.contains_unknown()
-                && !matches!(ty, Ty::Null | Ty::Void | Ty::Intersection(_)) =>
+                && !ty.contains_intersection()
+                && !matches!(ty, Ty::Null | Ty::Void) =>
         {
             ty
         }

@@ -18,7 +18,7 @@ use crate::{
 pub(crate) fn source_roots(dir: &Path) -> Vec<SourceRoot> {
     let mut roots: Vec<SourceRoot> = Vec::new();
     let mut push = |path: PathBuf, kind: SourceRootKind| {
-        let path = crate::without_cur_dirs(&path);
+        let path = crate::source_dir(dir, path);
         if path.probe_dir() && !roots.iter().any(|r| r.path == path) {
             roots.push(SourceRoot { path, kind });
         }

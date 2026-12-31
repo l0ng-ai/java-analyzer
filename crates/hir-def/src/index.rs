@@ -157,6 +157,7 @@ fn lombok_config_tracked(
     let mut config = crate::lombok::LombokConfig {
         unknown_constructors: !lombok_configs_are_harmless(db, workspace(db), Known::Constructors),
         unknown_members: !lombok_configs_are_harmless(db, workspace(db), Known::Members),
+        unknown_names: !lombok_configs_are_harmless(db, workspace(db), Known::Names),
         sets_accessors: lombok_configs_set_accessors(db, workspace(db)),
         ..Default::default()
     };

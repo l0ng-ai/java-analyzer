@@ -91,6 +91,20 @@ impl Ty {
         }
     }
 
+    /// An intersection can't be written as the type of a declaration, also not as an array element
+    /// or a type argument.
+    pub fn contains_intersection(&self) -> bool {
+        match self {
+            Ty::Intersection(_) => true,
+            Ty::Class(_, args) => args.iter().any(Ty::contains_intersection),
+            Ty::Array(element) => element.contains_intersection(),
+            Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+                bound.contains_intersection()
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_primitive(&self) -> bool {
         matches!(self, Ty::Primitive(_))
     }
@@ -297,19 +311,27 @@ impl Ty {
 
     /// 用简单名渲染，例如 `Map<String, List<Integer>>`。
     pub fn display(&self, db: &dyn Db) -> String {
-        let mut out = String::new();
-        self.render(db, false, &mut out);
-        out
+        self.display_with(db, &mut |_| false)
     }
 
     /// 用全限定名渲染。
     pub fn display_qualified(&self, db: &dyn Db) -> String {
+        self.display_with(db, &mut |_| true)
+    }
+
+    /// 按每个类决定写成简单名还是全限定名（`qualify` 返回 `true` 时用全限定名）。
+    pub fn display_with(&self, db: &dyn Db, qualify: &mut impl FnMut(ClassId) -> bool) -> String {
         let mut out = String::new();
-        self.render(db, true, &mut out);
+        self.render_with(db, qualify, &mut out);
         out
     }
 
-    fn render(&self, db: &dyn Db, qualified: bool, out: &mut String) {
+    fn render_with(
+        &self,
+        db: &dyn Db,
+        qualify: &mut impl FnMut(ClassId) -> bool,
+        out: &mut String,
+    ) {
         match self {
             Ty::Primitive(p) => out.push_str(p.name()),
             Ty::Void => out.push_str("void"),
@@ -319,35 +341,35 @@ impl Ty {
                 // 匿名类按 javac 的写法显示成 `<anonymous Runnable>`
                 out.push_str("<anonymous ");
                 match crate::lower::class_supertypes(db, *id).first() {
-                    Some(sup) => sup.render(db, qualified, out),
+                    Some(sup) => sup.render_with(db, qualify, out),
                     None => out.push('?'),
                 }
                 out.push('>');
             }
-            Ty::Class(id, args) => render_class(db, *id, args, qualified, out),
+            Ty::Class(id, args) => render_class_with(db, *id, args, qualify, out),
             Ty::TypeParam(id) => out.push_str(&type_param_name(db, *id)),
             Ty::Array(element) => {
-                element.render(db, qualified, out);
+                element.render_with(db, qualify, out);
                 out.push_str("[]");
             }
             Ty::Wildcard(Wildcard::Unbounded) => out.push('?'),
             Ty::Wildcard(Wildcard::Extends(bound)) => {
                 out.push_str("? extends ");
-                bound.render(db, qualified, out);
+                bound.render_with(db, qualify, out);
             }
             Ty::Wildcard(Wildcard::Super(bound)) => {
                 out.push_str("? super ");
-                bound.render(db, qualified, out);
+                bound.render_with(db, qualify, out);
             }
             // 捕获变量不是源码里写出来的类型：按它的界显示
             Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => match lower {
                 Some(lower) => {
                     out.push_str("? super ");
-                    lower.render(db, qualified, out);
+                    lower.render_with(db, qualify, out);
                 }
                 None => {
                     out.push_str("? extends ");
-                    upper.render(db, qualified, out);
+                    upper.render_with(db, qualify, out);
                 }
             },
             Ty::Intersection(parts) => {
@@ -355,7 +377,7 @@ impl Ty {
                     if i > 0 {
                         out.push_str(" & ");
                     }
-                    part.render(db, qualified, out);
+                    part.render_with(db, qualify, out);
                 }
             }
         }
@@ -363,11 +385,17 @@ impl Ty {
 }
 
 /// 渲染类类型：本类的实参在前，外层类的在后面时写成 `Outer<String>.Inner`（见 [`Ty::Class`]）。
-fn render_class(db: &dyn Db, id: ClassId, args: &[Ty], qualified: bool, out: &mut String) {
+fn render_class_with(
+    db: &dyn Db,
+    id: ClassId,
+    args: &[Ty],
+    qualify: &mut impl FnMut(ClassId) -> bool,
+    out: &mut String,
+) {
     let own = class_header(db, id).map_or(0, |data| data.type_params.len());
     if args.len() <= own {
-        render_class_name(db, id, qualified, out);
-        render_type_args(db, args, qualified, out);
+        render_class_name(db, id, qualify(id), out);
+        render_type_args_with(db, args, qualify, out);
         return;
     }
     // 从内到外收集每一层自己的实参
@@ -383,14 +411,14 @@ fn render_class(db: &dyn Db, id: ClassId, args: &[Ty], qualified: bool, out: &mu
     }
     for (i, (class, args)) in chain.iter().enumerate().rev() {
         if i + 1 == chain.len() {
-            render_class_name(db, *class, qualified, out);
+            render_class_name(db, *class, qualify(*class), out);
         } else {
             out.push('.');
             if let Some(data) = class_header(db, *class) {
                 out.push_str(&data.name);
             }
         }
-        render_type_args(db, args, qualified, out);
+        render_type_args_with(db, args, qualify, out);
     }
 }
 
@@ -421,7 +449,12 @@ fn render_class_name(db: &dyn Db, id: ClassId, qualified: bool, out: &mut String
     }
 }
 
-fn render_type_args(db: &dyn Db, args: &[Ty], qualified: bool, out: &mut String) {
+fn render_type_args_with(
+    db: &dyn Db,
+    args: &[Ty],
+    qualify: &mut impl FnMut(ClassId) -> bool,
+    out: &mut String,
+) {
     if args.is_empty() {
         return;
     }
@@ -430,7 +463,7 @@ fn render_type_args(db: &dyn Db, args: &[Ty], qualified: bool, out: &mut String)
         if i > 0 {
             out.push_str(", ");
         }
-        arg.render(db, qualified, out);
+        arg.render_with(db, qualify, out);
     }
     out.push('>');
 }
@@ -462,7 +495,7 @@ pub fn type_param_name(db: &dyn Db, id: TypeParamId) -> String {
 /// 类型参数 → 类型 的替换。条目很少，线性查找即可。
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Subst {
-    entries: Vec<(TypeParamId, Ty)>,
+    pub(crate) entries: Vec<(TypeParamId, Ty)>,
 }
 
 impl Subst {

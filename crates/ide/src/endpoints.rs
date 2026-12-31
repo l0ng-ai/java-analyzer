@@ -1163,7 +1163,7 @@ fn route_overrides(
         }
         let root_ty = hir::this_ty(db, root);
         let platform = hir::Platform::of_class(db, root);
-        let Some(args) = hir::all_super_tys(db, platform, &root_ty)
+        let Some(args) = hir::member_super_tys(db, platform, &root_ty)
             .into_iter()
             .find_map(|ty| {
                 if let hir::Ty::Class(class, args) = ty {

@@ -171,10 +171,8 @@ fn module_graph_tracked(db: &dyn Db, platform: u32, group: WindowGroup) -> Arc<M
     }
     let class_paths = workspace(db).class_paths(db);
     let class_path = class_paths.view(platform);
-    for (module, container) in class_path.modules() {
-        if !group.has_container(db, class_paths.global(platform, container)) {
-            continue;
-        }
+    let seen = |container| group.has_container(db, class_paths.global(platform, container));
+    for (module, container) in class_path.modules(seen) {
         let name = SmolStr::new(&module.name);
         graph
             .modules

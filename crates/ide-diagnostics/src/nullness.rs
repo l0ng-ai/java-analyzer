@@ -2150,11 +2150,29 @@ impl Analysis<'_> {
                     Some(condition) => self.cond(condition),
                     None => (self.state.clone(), self.state.clone()),
                 };
-                let entry = self.state.clone();
+                // 有 break 时条件为真也可能离开循环，只有真假两边都成立的事实才留下
+                let exit = if has_break(node) {
+                    let mut exit = self.state.clone();
+                    let sides = [&when_true, &when_false];
+                    if let Some(facts) = &mut exit {
+                        facts.retain(|var, fact| {
+                            let holds = sides
+                                .iter()
+                                .filter_map(|side| side.as_ref())
+                                .all(|side| side.get(var) == Some(&*fact));
+                            if !holds && *fact == Nullness::Null {
+                                *fact = Nullness::MaybeNull;
+                            }
+                            holds || *fact == Nullness::MaybeNull
+                        });
+                    }
+                    exit
+                } else {
+                    when_false
+                };
                 let body = node.children().find(|c| ast::Stmt::can_cast(c.kind()));
                 self.branch(body.as_ref(), when_true);
-                // 有 break 时循环可能在任何地方结束，条件为假的事实不一定成立
-                self.state = if has_break(node) { entry } else { when_false };
+                self.state = exit;
             }
             // 断言可能被关掉，它的条件不能当作之后成立的事实；但断言里提到的变量说明
             // 作者认为它在这里不是 null，不再当作可能为 null
@@ -3445,5 +3463,66 @@ class A {
 "#,
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn a_loop_left_by_break_keeps_only_what_holds_on_both_ways() {
+        let of = |body: &str| {
+            nullness(&format!(
+                r#"
+import java.util.*;
+import org.jetbrains.annotations.*;
+class A {{
+    A next;
+    @Nullable A find() {{ return null; }}
+    @NotNull A get() {{ return this; }}
+    boolean flag() {{ return true; }}
+    boolean ready(Object o) {{ return o != null; }}
+    int size() {{ return 0; }}
+    void use(@Nullable A a, @Nullable Object o, int n) {{ {body} }}
+}}
+"#
+            ))
+            .into_iter()
+            .map(|(code, _)| code)
+            .collect::<Vec<_>>()
+        };
+        for body in [
+            // 条件的一半说 a 不是 null，离开之后不一定
+            "while (a != null && n > 0) { break; } if (a == null) return; a.size();",
+            "while (n > 0 && a != null) { break; } if (a == null) return; a.size();",
+            "while (a == null || n > 0) { break; } if (a == null) return; a.size();",
+            "while (o instanceof A && n > 0) { break; } if (o == null) return;",
+            "A b = this; while (b != null && n > 0) { b = b.next; if (n == 1) break; } if (b == null) return;",
+            "while (a != null && n > 0) { if (n == 2) continue; if (n == 1) break; } if (a == null) return;",
+            // 已经检查过的变量不会重新当作可能为 null
+            "while (Objects.requireNonNull(a).flag() && n > 0) { break; } a.size();",
+            "while (ready(a) && n > 0) { break; } a.size();",
+            "while (ready(a) && a.flag()) { break; } a.size();",
+            "while (a == null || n > 0) { if (a == null) return; break; } a.size();",
+            "@Nullable A b = a; while (b == null) { b = this; break; } b.size();",
+            "@Nullable A b = get(); while (b != null) { break; } b.size();",
+            // 没有 break：离开时条件一定为假
+            "while (a == null || n > 0) { a = next; } a.size();",
+        ] {
+            assert_eq!(of(body), [], "{body}");
+        }
+        for body in [
+            // 条件的一半说 a 是 null，离开之后可能是
+            "while (a == null && n > 0) { if (n == 1) break; a = next; } a.size();",
+            "while (a != null || n > 0) { break; } a.size();",
+            // 条件里赋的值
+            "A b; while ((b = find()) != null) { if (b.flag()) break; } b.size();",
+            // for、do-while 离开之后是进入之前的事实
+            "for (; a != null && n > 0; ) { break; } a.size();",
+            "do { if (n == 1) break; } while (a != null && n > 0); a.size();",
+        ] {
+            assert_eq!(of(body), [DiagnosticCode::NullableDereference], "{body}");
+        }
+        // 真假两边都成立的事实还在
+        assert_eq!(
+            of("while (Objects.requireNonNull(a).flag() && n > 0) { break; } if (a == null) return;"),
+            [DiagnosticCode::ConstantCondition]
+        );
     }
 }

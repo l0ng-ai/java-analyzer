@@ -362,7 +362,11 @@ pub(super) fn create_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             for arg in args.args() {
                 let ty = ctx.sema.type_of_expr(ctx.file, &arg);
                 let text = match &ty {
-                    Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null | Ty::Void) => {
+                    Some(ty)
+                        if !ty.contains_unknown()
+                            && !ty.contains_intersection()
+                            && !matches!(ty, Ty::Null | Ty::Void) =>
+                    {
                         if let Some(class) = ty.as_class() {
                             if let Some(data) = class_data(ctx.db, class) {
                                 let pkg = data.package().replace('/', ".");
@@ -796,7 +800,7 @@ pub(super) fn remove_final(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
 /// 类型能否直接写进源码。
 fn writable(ty: &Ty) -> bool {
-    !ty.contains_unknown() && !matches!(ty, Ty::Null | Ty::Void | Ty::Intersection(_))
+    !ty.contains_unknown() && !ty.contains_intersection() && !matches!(ty, Ty::Null | Ty::Void)
 }
 
 /// 类型不匹配：把变量的声明类型或者方法的返回类型改成值的类型。

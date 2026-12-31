@@ -603,23 +603,29 @@ fn outer_lombok_configs_only_affect_what_is_known() {
     let a = source(&fx, "/a/A.java");
     let class = |db: &RootDatabase| {
         let mut class = (*hir::item_tree(db, a).classes[0]).clone();
+        let has = |flag| class.flags.contains(flag);
         let known = [
-            hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS,
-            hir::Modifiers::LOMBOK_KNOWN_MEMBERS,
-        ]
-        .map(|flag| class.flags.contains(flag));
+            has(hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS),
+            has(hir::Modifiers::LOMBOK_KNOWN_MEMBERS),
+            !has(hir::Modifiers::LOMBOK_UNKNOWN_MEMBERS),
+        ];
         class.flags.remove(
-            hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | hir::Modifiers::LOMBOK_KNOWN_MEMBERS,
+            hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS
+                | hir::Modifiers::LOMBOK_KNOWN_MEMBERS
+                | hir::Modifiers::LOMBOK_UNKNOWN_MEMBERS,
         );
         (class, known)
     };
     let (before, known) = class(&fx.db);
-    assert_eq!(known, [true, true]);
+    assert_eq!(known, [true, true, true]);
     for (text, expected) in [
-        ("lombok.accessors.fluent = true", [true, true]),
-        ("lombok.builder.className = *Maker", [true, false]),
-        ("lombok.fieldDefaults.defaultFinal = true", [false, false]),
-        ("", [true, true]),
+        ("lombok.accessors.fluent = true", [true, true, false]),
+        ("lombok.builder.className = *Maker", [true, false, false]),
+        (
+            "lombok.fieldDefaults.defaultFinal = true",
+            [false, false, false],
+        ),
+        ("", [true, true, true]),
     ] {
         base_db::workspace(&fx.db)
             .set_lombok_configs(&mut fx.db)

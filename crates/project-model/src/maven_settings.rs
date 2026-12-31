@@ -293,6 +293,102 @@ pub(crate) fn settings_profiles(
     args: &[String],
     mvn_dir: Option<&Path>,
 ) -> Result<SettingsProfiles, String> {
+    // 换掉了跑不起来的也一样：中途变了的话要再运行一次 Maven
+    let wrapper =
+        |_: &Path, _: &Path| Err("Maven Wrapper 用自己下载的安装，不知道它的全局设置".to_owned());
+    let used = used_settings(root, args, mvn_dir, wrapper)?;
+    let mut profiles = SettingsProfiles::default();
+    for file in used.files {
+        let Some((ids, mut defined)) = profiles_in(&file) else {
+            return Err(format!("{} 读不全", file.display()));
+        };
+        let expand = |text: &mut String| *text = interpolate(text, &used.home, Some(&used.install));
+        for profile in &mut defined {
+            profile
+                .activation
+                .iter_mut()
+                .for_each(|a| a.edit_text(&expand));
+            profile.properties.iter_mut().for_each(|(_, v)| expand(v));
+        }
+        defined.retain(|own| profiles.defined.iter().all(|user| user.id != own.id));
+        profiles
+            .active
+            .extend(ids.into_iter().map(|id| (id, file.clone())));
+        profiles.defined.extend(defined);
+    }
+    Ok(profiles)
+}
+
+/// The settings files that Maven reads for the project at `root`, also with a wrapper. `None` when
+/// that is not certain or an option may add a local repository.
+pub(crate) fn settings_with_repositories(
+    root: &Path,
+    args: &[String],
+    mvn_dir: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    let wrapper = |wrapper: &Path, home: &Path| {
+        let works = wrapper_works(wrapper) != Some(false);
+        let install = works.then(|| wrapper_installation(wrapper, home)).flatten();
+        install.ok_or_else(|| "the wrapper has not downloaded its Maven".to_owned())
+    };
+    let used = used_settings(root, args, mvn_dir, wrapper).ok()?;
+    let options = option_sources(mvn_dir, &used.home, environment);
+    let adds_repository = options
+        .iter()
+        .flat_map(|text| text.split_whitespace())
+        .any(|word| word.contains("repo") && !word.contains("-Dmaven.repo.local="));
+    (!adds_repository).then_some(used.files)
+}
+
+/// An installation that `wrapper` has downloaded. Versions of the wrapper use different
+/// directories: `None` when the global settings in these differ.
+fn wrapper_installation(wrapper: &Path, home: &Path) -> Option<PathBuf> {
+    let properties = wrapper
+        .parent()?
+        .join(".mvn/wrapper/maven-wrapper.properties");
+    let properties = std::fs::read_to_string(properties).ok()?;
+    let url = |line: &'_ str| Some(line.trim().strip_prefix("distributionUrl=")?.to_owned());
+    let url = properties.lines().find_map(url)?;
+    let archive = url.rsplit('/').next()?.strip_suffix(".zip")?;
+    let name = archive.strip_suffix("-bin").unwrap_or(archive);
+    let user_home = Some(environment("MAVEN_USER_HOME")).filter(|dir| !dir.is_empty());
+    let user_home = user_home.map_or_else(|| home.join(".m2"), PathBuf::from);
+    let dists = user_home.join("wrapper/dists");
+    let folders = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    // `<name>/<hash>` of the script, `<name>-bin/<hash>/<name>` of the jar
+    let hashes = [name.to_owned(), format!("{name}-bin")]
+        .into_iter()
+        .flat_map(|name| folders(dists.join(name)))
+        .map(|hash| hash.path());
+    let mut found = hashes
+        .flat_map(|hash| [hash.join(name), hash])
+        .filter_map(|dir| Some((std::fs::read(dir.join("conf/settings.xml")).ok()?, dir)));
+    let (settings, install) = found.next()?;
+    found.all(|(other, _)| other == settings).then_some(install)
+}
+
+/// 单元测试不看开发者自己的环境变量
+fn environment(name: &str) -> String {
+    if cfg!(test) {
+        String::new()
+    } else {
+        std::env::var(name).unwrap_or_default()
+    }
+}
+
+struct UsedSettings {
+    home: PathBuf,
+    install: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+/// 说不准 Maven 实际读哪份设置时是 `Err`。`of_wrapper` 给出 Maven Wrapper 用的安装。
+fn used_settings(
+    root: &Path,
+    args: &[String],
+    mvn_dir: Option<&Path>,
+    of_wrapper: impl Fn(&Path, &Path) -> Result<PathBuf, String>,
+) -> Result<UsedSettings, String> {
     let client = CLIENT_SETUP.read().map(|s| s.clone()).unwrap_or_default();
     let setup = crate::configured_maven_setup(root)
         .unwrap_or_default()
@@ -309,26 +405,16 @@ pub(crate) fn settings_profiles(
             maven_opts: None,
         }
     });
-    // 单元测试不看开发者自己的环境变量
-    let var = |name: &str| {
-        if cfg!(test) {
-            String::new()
-        } else {
-            std::env::var(name).unwrap_or_default()
-        }
-    };
     let install = if let Some(maven) = configured {
         maven.install
+    } else if let Some(wrapper) = wrappers(root).next() {
+        of_wrapper(&wrapper, &env.home)?
     } else {
-        // 换掉了跑不起来的也一样：中途变了的话要再运行一次 Maven
-        if wrappers(root).next().is_some() {
-            return Err("Maven Wrapper 用自己下载的安装，不知道它的全局设置".to_owned());
-        }
         let mvn = mvn_on_path().into_iter().next().filter(|_| !cfg!(test));
         let Some(install) = running_installation(mvn.as_deref(), env.install.clone()) else {
             return Err("找不到 mvn 所在的安装目录，不知道它的全局设置".to_owned());
         };
-        if is_other_installation(&var("M2_HOME"), &install) {
+        if is_other_installation(&environment("M2_HOME"), &install) {
             return Err("M2_HOME 指向另一个安装".to_owned());
         }
         install
@@ -337,33 +423,18 @@ pub(crate) fn settings_profiles(
     if is_maven4(&install) {
         return Err("Maven 4 可能读别的设置文件".to_owned());
     }
-    if settings_redirected(args, mvn_dir, &env.home, var) {
+    if settings_redirected(args, mvn_dir, &env.home, environment) {
         return Err("Maven 选项可能换掉设置文件或停用 profile".to_owned());
     }
     let user = setup
         .settings
         .map(|path| env.expand(&path))
         .filter(|path| path.is_file());
-    let mut profiles = SettingsProfiles::default();
-    for file in settings_files(&env.home, user.as_deref(), Some(&install)) {
-        let Some((ids, mut defined)) = profiles_in(&file) else {
-            return Err(format!("{} 读不全", file.display()));
-        };
-        let expand = |text: &mut String| *text = interpolate(text, &env.home, Some(&install));
-        for profile in &mut defined {
-            profile
-                .activation
-                .iter_mut()
-                .for_each(|a| a.edit_text(&expand));
-            profile.properties.iter_mut().for_each(|(_, v)| expand(v));
-        }
-        defined.retain(|own| profiles.defined.iter().all(|user| user.id != own.id));
-        profiles
-            .active
-            .extend(ids.into_iter().map(|id| (id, file.clone())));
-        profiles.defined.extend(defined);
-    }
-    Ok(profiles)
+    Ok(UsedSettings {
+        files: settings_files(&env.home, user.as_deref(), Some(&install)),
+        home: env.home,
+        install,
+    })
 }
 
 /// 设置文件里的 `<activeProfile>` 和 `<profile>`；`<activeProfile>` 有读不准的（带前缀的元素、`${...}`、
@@ -422,20 +493,15 @@ fn is_other_installation(m2_home: &str, install: &Path) -> bool {
     !m2_home.is_empty() && real(install) != real(Path::new(m2_home))
 }
 
-/// Maven 的命令行或 JVM 选项是否可能让它读别的设置文件，或者停用里面的 profile。`var` 读环境变量。
-fn settings_redirected(
-    args: &[String],
+/// `MAVEN_ARGS`，然后是可能有 JVM 选项的变量和文件。
+fn option_sources(
     mvn_dir: Option<&Path>,
     home: &Path,
     var: impl Fn(&str) -> String,
-) -> bool {
+) -> [String; 12] {
     let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
-    let maven_args = var("MAVEN_ARGS");
-    let mut options = args
-        .iter()
-        .map(String::as_str)
-        .chain(maven_args.split_whitespace());
-    let jvm = [
+    [
+        var("MAVEN_ARGS"),
         var("MAVEN_OPTS"),
         var("MAVEN_DEBUG_OPTS"),
         var("JDK_JAVA_OPTIONS"),
@@ -448,7 +514,21 @@ fn settings_redirected(
         read(home.join("mavenrc_pre.cmd")),
         read(PathBuf::from("/etc/mavenrc")),
         read(PathBuf::from("/usr/local/etc/mavenrc")),
-    ];
+    ]
+}
+
+/// Maven 的命令行或 JVM 选项是否可能让它读别的设置文件，或者停用里面的 profile。`var` 读环境变量。
+fn settings_redirected(
+    args: &[String],
+    mvn_dir: Option<&Path>,
+    home: &Path,
+    var: impl Fn(&str) -> String,
+) -> bool {
+    let [maven_args, jvm @ ..] = option_sources(mvn_dir, home, var);
+    let mut options = args
+        .iter()
+        .map(String::as_str)
+        .chain(maven_args.split_whitespace());
     // `MAVEN_ARGS` 里的 `-P` 不读，里面可能有 `!id`
     let deactivates = maven_args
         .split_whitespace()

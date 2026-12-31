@@ -353,10 +353,21 @@ fn same_method_family(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
     // 签名要按父类型实参代换之后相同（泛型方法自己的类型参数按位置对应），
     // 数组元素类型也就递归比较了
     let overrides = |sub: MethodId, sup: MethodId| {
-        overridden_methods(db, sub)
-            .methods
-            .iter()
-            .any(|m| m.method == sup)
+        let mut chain = vec![sub];
+        let mut next = 0;
+        while let Some(&method) = chain.get(next) {
+            next += 1;
+            for overridden in overridden_methods(db, method).methods {
+                if overridden.method == sup {
+                    return true;
+                }
+                // 经由原始类型继承时只直接覆写到中间的类，再往上要接着追
+                if overridden.erase && !chain.contains(&overridden.method) {
+                    chain.push(overridden.method);
+                }
+            }
+        }
+        false
     };
     overrides(a, b) || overrides(b, a)
 }
