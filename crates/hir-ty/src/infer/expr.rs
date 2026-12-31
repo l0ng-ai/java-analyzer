@@ -4,11 +4,10 @@ pub(crate) mod call_inference;
 use base_db::Db;
 pub(crate) use call_inference::{LambdaMemo, Pending, ReceiverMemo, Scopes};
 use hir_def::{
-    all_supers, borrowed_member_type, borrowed_qualified_type, borrowed_simple_type, class_data,
-    class_header, class_source_file, direct_supers, lookup_class, lower_type, member_type,
-    nested_class, package_exists, permitted_subclasses, resolve_qualified_class_from,
-    resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name,
-    PrimitiveType, TypeNs, TypeParamId, Visibility,
+    borrowed_member_type, borrowed_qualified_type, borrowed_simple_type, class_data, class_header,
+    class_source_file, lookup_class, lower_type, member_type, nested_class, package_exists,
+    permitted_subclasses, resolve_qualified_class_from, resolve_simple_type, ClassId, ClassKind,
+    GenericOwner, MethodId, Modifiers, Name, PrimitiveType, TypeNs, TypeParamId, Visibility,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -20,7 +19,10 @@ use super::{
     CallInfo, InferCtx, InferDiagnostic, InferDiagnosticKind, LocalKind, Resolution, ResultTy,
 };
 use crate::{
-    lower::{class_supertypes, method_sig, non_interface_components, this_ty, type_param_bounds},
+    lower::{
+        class_supertypes, class_supertypes_from, method_sig, method_sig_from,
+        non_interface_components, this_ty, type_param_bounds_from,
+    },
     members::{
         constructors, functional_method, generic_functional_method, lookup_field, lookup_methods,
         InheritedField, MethodCandidate,
@@ -96,7 +98,7 @@ fn method_ref_witness_subst(
     candidate: &MethodCandidate,
     explicit: &[Ty],
 ) -> Option<Subst> {
-    let sig = method_sig(db, candidate.id);
+    let sig = method_sig_from(db, platform, candidate.id);
     let mut subst = Subst::empty();
     if explicit.is_empty() || candidate.raw || sig.n_type_params == 0 {
         return Some(subst);
@@ -129,8 +131,9 @@ fn method_ref_witness_subst(
     }
     let invalid = explicit.iter().enumerate().any(|(idx, arg)| {
         certain(db, arg)
-            && type_param_bounds(
+            && type_param_bounds_from(
                 db,
+                platform,
                 TypeParamId {
                     owner,
                     idx: idx as u32,
@@ -370,7 +373,10 @@ fn method_ref_target<'a>(
                 crate::lower::method_flags(db, method).is_some_and(|flags| flags.is_static())
             };
             let same_signature = {
-                let (a_sig, b_sig) = (method_sig(db, a.id), method_sig(db, b.id));
+                let (a_sig, b_sig) = (
+                    method_sig_from(db, platform, a.id),
+                    method_sig_from(db, platform, b.id),
+                );
                 a_sig.params == b_sig.params && is_static(a.id) == is_static(b.id)
             };
             if same_signature {
@@ -390,8 +396,8 @@ fn method_ref_target<'a>(
             let overrides = !is_static(a.id)
                 && !is_static(b.id)
                 && a.id.class != b.id.class
-                && (hir_def::is_subclass_of(db, a.id.class, b.id.class)
-                    || hir_def::is_subclass_of(db, b.id.class, a.id.class));
+                && (hir_def::is_subclass_from(db, platform, a.id.class, b.id.class)
+                    || hir_def::is_subclass_from(db, platform, b.id.class, a.id.class));
             let (a_generic, b_generic) = (
                 method_sig(db, a.id).n_type_params > 0,
                 method_sig(db, b.id).n_type_params > 0,
@@ -518,12 +524,14 @@ fn infer_method_ref_formals(
     // 由通配符实参近似出来的绑定不拿来判断违反上界
     let within_bounds = bindings.iter().all(|(param, binding)| {
         inference.approximate.contains(&param)
-            || type_param_bounds(db, param).iter().all(|bound| {
-                let bound = bound.subst(&candidate.subst).subst(bindings);
-                bound.contains_unknown()
-                    || mentions_type_param(&bound)
-                    || is_subtype(db, platform, binding, &bound)
-            })
+            || type_param_bounds_from(db, platform, param)
+                .iter()
+                .all(|bound| {
+                    let bound = bound.subst(&candidate.subst).subst(bindings);
+                    bound.contains_unknown()
+                        || mentions_type_param(&bound)
+                        || is_subtype(db, platform, binding, &bound)
+                })
     });
     within_bounds.then(|| formals.iter().map(|f| f.subst(bindings)).collect())
 }
@@ -659,7 +667,7 @@ fn involves_raw_bound(
 ) -> bool {
     match ty {
         _ if depth > 8 => false,
-        Ty::TypeParam(param) => crate::lower::type_param_bounds(db, *param)
+        Ty::TypeParam(param) => type_param_bounds_from(db, platform, *param)
             .iter()
             .any(|bound| involves_raw_bound(db, platform, bound, depth + 1)),
         Ty::Intersection(parts) => parts
@@ -668,7 +676,7 @@ fn involves_raw_bound(
         Ty::Wildcard(_) => {
             involves_raw_bound(db, platform, &ty.upper_bound(db, platform), depth + 1)
         }
-        _ => crate::subtype::involves_raw(db, ty),
+        _ => crate::subtype::involves_raw(db, platform, ty),
     }
 }
 
@@ -851,7 +859,7 @@ fn is_lombok_generated(db: &dyn base_db::Db, method: MethodId) -> bool {
 /// Lombok 没往类和它的祖先里加没合成出来的方法（方法上的 `@Delegate` 等）。
 fn lombok_methods_are_modeled(db: &dyn base_db::Db, class: ClassId) -> bool {
     std::iter::once(class)
-        .chain(all_supers(db, class).iter().copied())
+        .chain(hir_def::all_supers(db, class).iter().copied())
         .all(|class| {
             class_header(db, class)
                 .is_some_and(|data| !data.flags.contains(Modifiers::LOMBOK_UNMODELED_METHODS))
@@ -1190,7 +1198,7 @@ pub(crate) fn hierarchy_resolved<'db>(
 ) -> bool {
     let class = key.id(db);
     std::iter::once(class)
-        .chain(all_supers(db, class).iter().copied())
+        .chain(hir_def::all_supers(db, class).iter().copied())
         .all(|c| {
             let Some(data) = class_header(db, c) else {
                 return false;
@@ -1207,7 +1215,7 @@ pub(crate) fn hierarchy_resolved<'db>(
 fn hierarchy_reliable<'db>(db: &'db dyn base_db::Db, key: hir_def::ClassKey<'db>) -> bool {
     let class = key.id(db);
     std::iter::once(class)
-        .chain(all_supers(db, class).iter().copied())
+        .chain(hir_def::all_supers(db, class).iter().copied())
         .all(|c| {
             let Some(data) = class_header(db, c) else {
                 return false;
@@ -1224,7 +1232,7 @@ fn hierarchy_complete<'db>(db: &'db dyn base_db::Db, key: hir_def::ClassKey<'db>
     let class = key.id(db);
     hierarchy_resolved(db, key)
         && std::iter::once(class)
-            .chain(all_supers(db, class).iter().copied())
+            .chain(hir_def::all_supers(db, class).iter().copied())
             .filter(|c| class_source_file(db, *c).is_some())
             .all(|c| {
                 std::iter::successors(Some(c), |c| hir_def::outer_class(db, *c)).all(|c| {
@@ -1245,7 +1253,7 @@ fn supertypes_certain<'db>(db: &'db dyn base_db::Db, key: hir_def::ClassKey<'db>
     let class = key.id(db);
     hierarchy_resolved(db, key)
         && std::iter::once(class)
-            .chain(all_supers(db, class).iter().copied())
+            .chain(hir_def::all_supers(db, class).iter().copied())
             .all(|c| !class_or_outer_has_lombok_annotation(db, c, Some("SuperBuilder")))
 }
 
@@ -1339,7 +1347,10 @@ impl InferCtx<'_> {
             };
             if !self.hierarchy_is_resolved(scope)
                 || has_builder(scope)
-                || all_supers(db, scope).iter().copied().any(has_builder)
+                || hir_def::all_supers_from(db, self.platform, scope)
+                    .iter()
+                    .copied()
+                    .any(has_builder)
             {
                 return false;
             }
@@ -2187,7 +2198,7 @@ impl InferCtx<'_> {
             if current == target {
                 return true;
             }
-            let next = crate::lower::type_param_bounds(self.db, current)
+            let next = type_param_bounds_from(self.db, self.platform, current)
                 .iter()
                 .find_map(|bound| match bound {
                     Ty::TypeParam(p) => Some(*p),
@@ -2288,8 +2299,9 @@ impl InferCtx<'_> {
             InheritedField::One(field) => {
                 let visible = crate::lower::field_flags(db, field.id).is_none_or(|flags| {
                     flags.visibility() != hir_def::Visibility::Private
-                        || crate::members::is_accessible(
+                        || crate::members::is_accessible_from(
                             db,
+                            self.platform,
                             flags,
                             field.id.class,
                             Some(self.class),
@@ -2325,7 +2337,7 @@ impl InferCtx<'_> {
                 .iter()
                 .all(|frame| frame.this_ty.as_class().is_some())
             && crate::lower::field_data(self.db, field).is_some_and(|data| {
-                class_supertypes(self.db, field.class)
+                class_supertypes_from(self.db, self.platform, field.class)
                     .iter()
                     .all(|sup| lookup_field(self.db, self.platform, sup, &data.name).is_none())
             })
@@ -2573,8 +2585,9 @@ impl InferCtx<'_> {
                 let field = lookup_field(db, self.platform, &ty, &name).filter(|field| {
                     member_type(db, class, &name).is_none()
                         || crate::lower::field_flags(db, field.id).is_none_or(|flags| {
-                            crate::members::is_accessible(
+                            crate::members::is_accessible_from(
                                 db,
+                                self.platform,
                                 flags,
                                 field.id.class,
                                 Some(self.class),
@@ -2720,7 +2733,7 @@ impl InferCtx<'_> {
         {
             return false;
         }
-        let supers = all_supers(db, *class);
+        let supers = hir_def::all_supers_from(db, self.platform, *class);
         let mut classes = std::iter::once(*class).chain(supers.iter().copied());
         if !certain && self.has_super_builder(*class) {
             return false;
@@ -2745,7 +2758,11 @@ impl InferCtx<'_> {
             && self.hierarchy_is_resolved(class)
             && (self.hierarchy_is_complete(class)
                 || std::iter::once(class)
-                    .chain(all_supers(db, class).iter().copied())
+                    .chain(
+                        hir_def::all_supers_from(db, self.platform, class)
+                            .iter()
+                            .copied(),
+                    )
                     .all(|class| {
                         !class_may_have_lombok_static_members(db, class)
                             || only_builder_adds_static_members(db, class, value.is_some())
@@ -2775,7 +2792,7 @@ impl InferCtx<'_> {
                 return None;
             };
             // 类型变量里最后一个是 `B`；`build()` 返回的是它前面的 `C`
-            let Ty::TypeParam(ret) = method_sig(db, *method).ret else {
+            let Ty::TypeParam(ret) = method_sig_from(db, self.platform, *method).ret else {
                 break;
             };
             let last = class_header(db, method.class).map_or(0, |data| data.type_params.len());
@@ -2799,9 +2816,11 @@ impl InferCtx<'_> {
         // 设置方法返回的是最后一个实参：它写成了子类的构建器时，后面的成员比起点的多
         (matches!(args.last(), Some(Ty::Wildcard(Wildcard::Unbounded)))
             && is_generated(*class)
-            && all_supers(db, *class).iter().all(|class| {
-                is_generated(*class) || class.binary_name(db).as_str() == "java/lang/Object"
-            }))
+            && hir_def::all_supers_from(db, self.platform, *class)
+                .iter()
+                .all(|class| {
+                    is_generated(*class) || class.binary_name(db).as_str() == "java/lang/Object"
+                }))
         .then_some(ty)
     }
 
@@ -2809,7 +2828,11 @@ impl InferCtx<'_> {
     fn has_super_builder(&self, class: ClassId) -> bool {
         let db = self.db;
         std::iter::once(class)
-            .chain(all_supers(db, class).iter().copied())
+            .chain(
+                hir_def::all_supers_from(db, self.platform, class)
+                    .iter()
+                    .copied(),
+            )
             .any(|class| class_or_outer_has_lombok_annotation(db, class, Some("SuperBuilder")))
     }
 
@@ -2846,7 +2869,7 @@ impl InferCtx<'_> {
             _ => false,
         };
         let mut any = false;
-        for bound in crate::lower::type_param_bounds(self.db, param).iter() {
+        for bound in type_param_bounds_from(self.db, self.platform, param).iter() {
             if *bound == object {
                 // class 文件里没写上界的类型参数记着 `Object`，和源码里的空上界一样
                 continue;
@@ -2946,7 +2969,11 @@ impl InferCtx<'_> {
             |class| {
                 self.hierarchy_is_resolved(class)
                     && std::iter::once(class)
-                        .chain(all_supers(db, class).iter().copied())
+                        .chain(
+                            hir_def::all_supers_from(db, self.platform, class)
+                                .iter()
+                                .copied(),
+                        )
                         .all(|class| {
                             !class_may_have_lombok_members(db, class)
                                 || only_logging_lombok(db, class, name)
@@ -3024,9 +3051,12 @@ impl InferCtx<'_> {
             let same_package = |c| crate::members::same_package(self.db, c, declaring);
             (!anonymous || same_package(self.class))
                 && same_package(*class)
-                && hir_def::all_supers(self.db, *class)
+                && hir_def::all_supers_from(self.db, self.platform, *class)
                     .iter()
-                    .all(|c| !hir_def::is_subclass_of(self.db, *c, declaring) || same_package(*c))
+                    .all(|c| {
+                        !hir_def::is_subclass_from(self.db, self.platform, *c, declaring)
+                            || same_package(*c)
+                    })
         };
         crate::members::lookup_methods_where(self.db, self.platform, ty, name, |id| {
             if id.class == *class && !anonymous {
@@ -3059,14 +3089,21 @@ impl InferCtx<'_> {
                 let flags = method_flags(self, candidate.id);
                 let class = candidate.id.class;
                 from_classes.iter().any(|from| match receiver {
-                    Some(receiver) => crate::members::is_accessible_via(
+                    Some(receiver) => crate::members::is_accessible_via_from(
                         self.db,
+                        self.platform,
                         flags,
                         class,
                         Some(*from),
                         receiver,
                     ),
-                    None => crate::members::is_accessible(self.db, flags, class, Some(*from)),
+                    None => crate::members::is_accessible_from(
+                        self.db,
+                        self.platform,
+                        flags,
+                        class,
+                        Some(*from),
+                    ),
                 })
             })
             .collect()
@@ -3365,7 +3402,7 @@ impl InferCtx<'_> {
                     Some(Ty::Wildcard(Wildcard::Super(_)))
                 )
             {
-                for bound in type_param_bounds(db, *param).iter() {
+                for bound in type_param_bounds_from(db, self.platform, *param).iter() {
                     parts.push(bound.subst(&call.receiver_subst));
                 }
             }
@@ -3806,7 +3843,7 @@ impl InferCtx<'_> {
             && extra_owners.is_empty()
             && resolved.as_ref().is_some_and(|call| {
                 let mut fitting = candidates.iter().filter(|candidate| {
-                    let sig = method_sig(db, candidate.id);
+                    let sig = method_sig_from(db, self.platform, candidate.id);
                     if sig.varargs {
                         args.len() + 1 >= sig.params.len()
                     } else {
@@ -3817,7 +3854,7 @@ impl InferCtx<'_> {
             });
         if let (Some(name), Some(call)) = (&report_inapplicable, &resolved) {
             let lambdas_fit = |method: MethodId| {
-                let sig = method_sig(db, method);
+                let sig = method_sig_from(db, self.platform, method);
                 arg_exprs.iter().enumerate().all(|(idx, arg)| {
                     let ast::Expr::LambdaExpr(lambda) = arg else {
                         return true;
@@ -3829,7 +3866,8 @@ impl InferCtx<'_> {
                     else {
                         return false;
                     };
-                    let returns_value = method_sig(db, functional.id).ret != Ty::Void;
+                    let returns_value =
+                        method_sig_from(db, self.platform, functional.id).ret != Ty::Void;
                     lambda_shape_fits(lambda, returns_value) == Some(true)
                 })
             };
@@ -3973,7 +4011,7 @@ impl InferCtx<'_> {
                             .filter_map(|name| lookup_class(db, self.platform, name))
                             .map(Ty::class)
                             .collect();
-                        let throws = &method_sig(db, *method).throws;
+                        let throws = &method_sig_from(db, self.platform, *method).throws;
                         throws
                             .iter()
                             .all(|ty| {
@@ -4196,8 +4234,9 @@ impl InferCtx<'_> {
         };
         explicit.iter().enumerate().any(|(idx, arg)| {
             certain(arg)
-                && type_param_bounds(
+                && type_param_bounds_from(
                     db,
+                    self.platform,
                     TypeParamId {
                         owner,
                         idx: idx as u32,
@@ -4654,7 +4693,8 @@ impl InferCtx<'_> {
                         && self.supertypes_are_certain(**c)
                 }) =>
             {
-                hir_def::is_subclass_of(self.db, *a, *b) || hir_def::is_subclass_of(self.db, *b, *a)
+                hir_def::is_subclass_from(self.db, self.platform, *a, *b)
+                    || hir_def::is_subclass_from(self.db, self.platform, *b, *a)
             }
             _ => true,
         }
@@ -4793,7 +4833,7 @@ impl InferCtx<'_> {
                 info.candidates
                     .iter()
                     .filter(|candidate| {
-                        let sig = method_sig(self.db, candidate.id);
+                        let sig = method_sig_from(self.db, self.platform, candidate.id);
                         if sig.varargs {
                             n + 1 >= sig.params.len()
                         } else {
@@ -4902,7 +4942,9 @@ impl InferCtx<'_> {
             self.result.type_of(receiver.syntax().text_range()),
             Some(Ty::Wildcard(Wildcard::Capture { .. }))
         ) && !self.inner_of_generic(method.class)
-            && !method_sig(self.db, method).ret.mentions_params_of(class)
+            && !method_sig_from(self.db, self.platform, method)
+                .ret
+                .mentions_params_of(class)
     }
 
     fn is_raw_member(&self, member: &ast::Expr, receiver: &ast::Expr, declaring: ClassId) -> bool {
@@ -5133,7 +5175,7 @@ impl InferCtx<'_> {
         let mut current = self.class;
         loop {
             if current == target
-                || all_supers(self.db, current).contains(&target)
+                || hir_def::all_supers_from(self.db, self.platform, current).contains(&target)
                 || !self.hierarchy_is_resolved(current)
             {
                 return true;
@@ -5196,7 +5238,10 @@ impl InferCtx<'_> {
                 .and_then(|c| class_header(db, c))
                 .is_some_and(|data| !data.is_interface())
         };
-        match class_supertypes(db, *current).first().cloned() {
+        match class_supertypes_from(db, self.platform, *current)
+            .first()
+            .cloned()
+        {
             Some(sup) if is_superclass(&sup) => sup.subst(&subst),
             // 写了 `extends X` 但 X 解析不了：父类不知道，不能当成 `Object`
             _ => Ty::Unknown,
@@ -5256,7 +5301,7 @@ impl InferCtx<'_> {
         let declared = class_header(db, current).map_or(0, |data| {
             data.superclass.iter().count() + data.interfaces.len()
         });
-        let direct = direct_supers(db, current);
+        let direct = hir_def::direct_supers_from(db, self.platform, current);
         if direct.len() != declared {
             return None;
         }
@@ -5506,8 +5551,8 @@ impl InferCtx<'_> {
                     // （那只是未经检查的转换）时才下结论。
                     if mentions_type_param(from)
                         || mentions_type_param(to)
-                        || crate::subtype::involves_raw(db, from)
-                        || crate::subtype::involves_raw(db, to)
+                        || crate::subtype::involves_raw(db, self.platform, from)
+                        || crate::subtype::involves_raw(db, self.platform, to)
                     {
                         return false;
                     }
@@ -5540,7 +5585,7 @@ impl InferCtx<'_> {
 
     /// 类型变量的上界；没写上界时是 `Object`。
     fn type_param_bounds_or_object(&self, param: hir_def::TypeParamId) -> Vec<Ty> {
-        let bounds = crate::lower::type_param_bounds(self.db, param);
+        let bounds = type_param_bounds_from(self.db, self.platform, param);
         if bounds.is_empty() {
             vec![Ty::object(self.db, self.platform)]
         } else {
@@ -5791,8 +5836,9 @@ impl InferCtx<'_> {
                 bound
                     .as_class()
                     .is_some_and(|class| class.binary_name(db) == "java/lang/Object")
-                    || type_param_bounds(
+                    || type_param_bounds_from(
                         db,
+                        self.platform,
                         hir_def::TypeParamId {
                             owner: GenericOwner::Class(*to_class),
                             idx: idx as u32,
@@ -5820,7 +5866,7 @@ impl InferCtx<'_> {
                 }
                 if is_subtype(db, self.platform, from, to) {
                     // 继承链上经过原始类型时，类型实参是擦除后的，运行时检查不了
-                    crate::subtype::involves_raw(db, from)
+                    crate::subtype::involves_raw(db, self.platform, from)
                 } else if from_class.binary_name(db) == "java/lang/Object" {
                     true
                 } else if is_subtype(db, self.platform, to, from) {
@@ -5893,7 +5939,7 @@ impl InferCtx<'_> {
             };
             match (
                 arg,
-                crate::lower::type_param_bounds(self.db, own).as_slice(),
+                type_param_bounds_from(self.db, self.platform, own).as_slice(),
             ) {
                 (Ty::Wildcard(Wildcard::Unbounded), [bound])
                     if !bound.mentions_params_where(&|_| true) =>
@@ -5916,7 +5962,7 @@ impl InferCtx<'_> {
             Ty::Wildcard(Wildcard::Capture { .. }) => ty.clone(),
             ty => ty.wildcard_bound(db, self.platform),
         });
-        let sig = method_sig(db, method.id);
+        let sig = method_sig_from(db, self.platform, method.id);
         // the function type of a raw type is erased (JLS 9.9)
         let seen = |ty: &Ty| match ty.subst(&subst) {
             ty if method.raw => ty.erasure(db, self.platform),
@@ -5956,7 +6002,7 @@ impl InferCtx<'_> {
         {
             return None;
         }
-        let sig = method_sig(db, method.id);
+        let sig = method_sig_from(db, self.platform, method.id);
         if sig.n_type_params != 0
             || sig.params.iter().any(Ty::contains_unknown)
             || sig.ret.contains_unknown()
@@ -6036,7 +6082,7 @@ impl InferCtx<'_> {
             );
             return;
         };
-        let sig = method_sig(db, method.id);
+        let sig = method_sig_from(db, self.platform, method.id);
         // 抽象方法自己是泛型方法：不是合法的函数式接口描述符（JLS §15.27.3）
         if method.has_generic_function_type(db) {
             let name = crate::lower::method_data(db, method.id)
@@ -6321,7 +6367,7 @@ impl InferCtx<'_> {
         let mut fitting = info
             .candidates
             .iter()
-            .map(|candidate| method_sig(self.db, candidate.id))
+            .map(|candidate| method_sig_from(self.db, self.platform, candidate.id))
             .filter(|sig| sig.params.len() == n || sig.varargs && n + 1 >= sig.params.len())
             .peekable();
         let Some(ret) = fitting.peek().map(|sig| sig.ret.clone()) else {
@@ -6387,7 +6433,7 @@ impl InferCtx<'_> {
         let Some(sam) = functional_method(db, self.platform, formal) else {
             return;
         };
-        let sig = method_sig(db, sam.id);
+        let sig = method_sig_from(db, self.platform, sam.id);
         if sam.raw
             || sig.n_type_params != 0
             || !self.hierarchy_is_reliable(sam.id.class)
@@ -6509,7 +6555,7 @@ impl InferCtx<'_> {
         };
         let mut out = Vec::new();
         for candidate in &candidates {
-            let sig = method_sig(db, candidate.id);
+            let sig = method_sig_from(db, self.platform, candidate.id);
             let is_static = !constructor && method_flags(self, candidate.id).is_static();
             if !is_type && is_static {
                 // `expr::m` 不能引用静态方法
@@ -6826,7 +6872,7 @@ impl InferCtx<'_> {
             };
             let takes = |count: usize| {
                 candidates.iter().any(|c| {
-                    let sig = method_sig(db, c.id);
+                    let sig = method_sig_from(db, self.platform, c.id);
                     if sig.varargs {
                         count + 1 >= sig.params.len()
                     } else {
@@ -7015,7 +7061,7 @@ impl InferCtx<'_> {
         let exact_raw_target = raw_functional.is_some();
         let approximate_target = !exact_raw_target
             && target.is_some_and(|t| {
-                super::contains_wildcard(t) || crate::subtype::involves_raw(db, t)
+                super::contains_wildcard(t) || crate::subtype::involves_raw(db, self.platform, t)
             });
         let functional = raw_functional.or_else(|| target.and_then(|t| self.functional_sig(t)));
         let fn_params = functional.as_ref().map(|(params, _)| params.clone());
@@ -7243,7 +7289,7 @@ impl InferCtx<'_> {
             // `expr::m`（包括 `super::m`）是绑定查找：静态方法没有接收者，不能这样引用
             // （JLS 15.13.1，javac："unexpected static method ... found in bound lookup"）
             let arity_matches = |candidate: &MethodCandidate| {
-                let sig = method_sig(db, candidate.id);
+                let sig = method_sig_from(db, self.platform, candidate.id);
                 fn_params.as_ref().is_some_and(|params| {
                     if sig.varargs {
                         params.len() + 1 >= sig.params.len()
@@ -7302,16 +7348,16 @@ impl InferCtx<'_> {
         let raw_receiver = candidates.iter().any(|c| !is_type || takes_receiver(c))
             && involves_raw_bound(db, self.platform, &receiver, 0);
         let hides_varargs = candidates.iter().any(|c| {
-            let sig = method_sig(db, c.id);
+            let sig = method_sig_from(db, self.platform, c.id);
             !sig.varargs
                 && matches!(sig.params.last(), Some(Ty::Array(_)))
-                && crate::lower::class_supertypes(db, c.id.class)
+                && class_supertypes_from(db, self.platform, c.id.class)
                     .iter()
                     .any(|sup| {
                         lookup_methods(db, self.platform, sup, &name_ref.text())
                             .iter()
                             .any(|m| {
-                                let hidden = method_sig(db, m.id);
+                                let hidden = method_sig_from(db, self.platform, m.id);
                                 hidden.varargs
                                     && hidden.params.len() == sig.params.len()
                                     && !candidates.iter().any(|x| x.id == m.id)
@@ -7449,18 +7495,18 @@ impl InferCtx<'_> {
                 // （`List::of` 的 `E`）由下面的推断确定
                 if raw_generic_receiver
                     && matches!(&receiver, Ty::Class(class, _)
-                        if method_sig(db, candidate.id)
+                        if method_sig_from(db, self.platform, candidate.id)
                             .ret
                             .mentions_params_of(GenericOwner::Class(*class))
                             // 继承来的方法用的是父类型的类型参数（`List::stream`）
                             || fn_params.as_deref().and_then(<[Ty]>::first).is_none_or(Ty::is_unknown)
-                                && method_sig(db, candidate.id)
+                                && method_sig_from(db, self.platform, candidate.id)
                                     .ret
                                     .mentions_params_of(GenericOwner::Class(candidate.id.class)))
                 {
                     return Ty::Unknown;
                 }
-                let sig = method_sig(db, candidate.id);
+                let sig = method_sig_from(db, self.platform, candidate.id);
                 // 泛型方法引用（`map(List::of)`）：被引用方法的类型参数由函数类型的形参推断，
                 // 和普通调用一样先按定长形式、再按可变参数展开合一，最后用返回类型对齐目标。
                 // 不推断时 `List::of` 的 `E` 只能擦成未知，`toList()` 就得到 `List<?>`。
@@ -7547,7 +7593,7 @@ impl InferCtx<'_> {
         self.functional_sig(target).is_some()
             && !target.contains_unknown()
             && !super::contains_wildcard(target)
-            && !crate::subtype::involves_raw(self.db, target)
+            && !crate::subtype::involves_raw(self.db, self.platform, target)
             && match target {
                 Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
                 _ => false,
@@ -7565,10 +7611,17 @@ impl InferCtx<'_> {
         let flags = crate::lower::method_flags(self.db, candidate.id)?;
         Some(self.access_sites().into_iter().any(|from| {
             if matches!(receiver_expr, Some(ast::Expr::SuperExpr(_))) {
-                crate::members::is_accessible(self.db, flags, candidate.id.class, Some(from))
-            } else {
-                crate::members::is_accessible_via(
+                crate::members::is_accessible_from(
                     self.db,
+                    self.platform,
+                    flags,
+                    candidate.id.class,
+                    Some(from),
+                )
+            } else {
+                crate::members::is_accessible_via_from(
+                    self.db,
+                    self.platform,
                     flags,
                     candidate.id.class,
                     Some(from),
@@ -7631,7 +7684,13 @@ impl InferCtx<'_> {
         if self.solved_target
             || (method_sig(self.db, method).n_type_params != 0 && !fixed_explicit)
             || !crate::lower::method_flags(self.db, method).is_some_and(|flags| {
-                crate::members::is_accessible(self.db, flags, method.class, Some(self.class))
+                crate::members::is_accessible_from(
+                    self.db,
+                    self.platform,
+                    flags,
+                    method.class,
+                    Some(self.class),
+                )
             })
             || target.contains_unknown()
             || produced.contains_unknown()

@@ -1082,3 +1082,67 @@ pub fn imports_static_member(db: &dyn Db, file: SourceFile, name: &str) -> bool 
                 .is_some_and(|last| last.as_str() == name)
     })
 }
+
+/// The copy of `class` that the module of `platform` compiles against. `class` itself when it sees none, and
+/// on a platform without a module.
+pub fn class_seen_from(db: &dyn Db, platform: Platform, class: ClassId) -> ClassId {
+    let Some(place) = platform.seat().checked_sub(1) else {
+        return class;
+    };
+    let name = class.binary_name(db);
+    if !class.is_copy() && !has_copies(db, platform, &name) {
+        return class;
+    }
+    let (module, test) = (ModuleId(place / 2), place % 2 == 1);
+    let visibility = visibility_index(db, workspace(db));
+    let Some(sights) = visibility.modules.get(module.0 as usize) else {
+        return class;
+    };
+    let sight = &sights[usize::from(test)];
+    let index = source_class_index(db, platform);
+    let class_paths = workspace(db).class_paths(db);
+    origins(&index, class_paths, platform, &name)
+        .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
+        .min_by_key(|(rank, origin)| (is_misplaced(class_paths, *origin, &name), *rank))
+        .and_then(|(_, origin)| class_in_origin(db, &name, origin))
+        .unwrap_or(class)
+}
+
+/// [`crate::direct_supers`] as the code of `platform` compiles against them.
+pub fn direct_supers_from(db: &dyn Db, platform: Platform, class: ClassId) -> Arc<Vec<ClassId>> {
+    let supers = crate::direct_supers(db, class);
+    if !platform.has_seat() {
+        return supers;
+    }
+    Arc::new((supers.iter().map(|sup| class_seen_from(db, platform, *sup))).collect())
+}
+
+/// [`crate::all_supers`] as the code of `platform` compiles against them.
+pub fn all_supers_from(db: &dyn Db, platform: Platform, class: ClassId) -> Arc<Vec<ClassId>> {
+    let supers = crate::all_supers(db, class);
+    if !platform.has_seat()
+        || (supers.iter()).all(|sup| class_seen_from(db, platform, *sup) == *sup)
+    {
+        return supers;
+    }
+    let mut seen = FxHashSet::from_iter([class]);
+    let mut queue = std::collections::VecDeque::from([class]);
+    let mut res = Vec::new();
+    while let Some(current) = queue.pop_front() {
+        for sup in direct_supers_from(db, platform, current).iter() {
+            if seen.insert(*sup) {
+                res.push(*sup);
+                queue.push_back(*sup);
+            }
+        }
+    }
+    // As in [`crate::all_supers`]
+    let object = crate::lookup_class(db, platform, "java/lang/Object");
+    res.extend(object.filter(|object| seen.insert(*object)));
+    Arc::new(res)
+}
+
+/// [`crate::is_subclass_of`] as the code of `platform` compiles against them.
+pub fn is_subclass_from(db: &dyn Db, platform: Platform, sub: ClassId, sup: ClassId) -> bool {
+    sub == sup || all_supers_from(db, platform, sub).contains(&sup)
+}

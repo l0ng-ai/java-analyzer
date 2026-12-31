@@ -10,7 +10,7 @@ use hir_def::{ClassId, ClassKey, PrimitiveType};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    lower::{class_supertypes, class_supertypes_tracked, type_param_bounds},
+    lower::{class_supertypes, type_param_bounds_from},
     ty::{Subst, Ty, Wildcard},
 };
 
@@ -77,7 +77,7 @@ fn all_super_tys_impl<E: SuperEntry>(db: &dyn Db, platform: hir_def::Platform, t
                 }
                 let key = ClassKey::new(db, *class);
                 let n = own_type_params(db, key);
-                let supertypes = class_supertypes_tracked(db, key);
+                let supertypes = crate::lower::seen_supertypes(db, platform, key);
                 // An erased path stays erased beyond a non-generic bridge:
                 // Raw<T> extends Fixed, Fixed extends Box<String>.
                 if E::ERASE_RAW && (erased || args.len() < n) {
@@ -99,7 +99,7 @@ fn all_super_tys_impl<E: SuperEntry>(db: &dyn Db, platform: hir_def::Platform, t
                 if !seen_params.insert(*param) {
                     continue;
                 }
-                for bound in type_param_bounds(db, *param).iter() {
+                for bound in type_param_bounds_from(db, platform, *param).iter() {
                     queue.push_back(E::new(bound.clone(), false));
                 }
             }
@@ -173,7 +173,7 @@ fn own_type_params(db: &dyn Db, key: ClassKey<'_>) -> usize {
 
 /// 类型本身是原始类型，或者它的父类型链上经过了原始类型（`class TreeList extends AbstractList`）：
 /// 这样的值转换成参数化的父类型要靠未经检查的转换。
-pub fn involves_raw(db: &dyn Db, ty: &Ty) -> bool {
+pub fn involves_raw(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> bool {
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     let mut queue: VecDeque<Ty> = VecDeque::new();
     queue.push_back(ty.clone());
@@ -188,7 +188,11 @@ pub fn involves_raw(db: &dyn Db, ty: &Ty) -> bool {
         if !seen.insert(*class) || seen.len() > 64 {
             continue;
         }
-        queue.extend(class_supertypes_tracked(db, key).iter().cloned());
+        queue.extend(
+            crate::lower::seen_supertypes(db, platform, key)
+                .iter()
+                .cloned(),
+        );
     }
     false
 }
@@ -223,7 +227,7 @@ pub fn find_super_keeping_raw(
                 let key = ClassKey::new(db, *class);
                 let n = own_type_params(db, key);
                 let raw = erased || args.len() < n;
-                let supers = class_supertypes_tracked(db, key);
+                let supers = crate::lower::seen_supertypes(db, platform, key);
                 if raw {
                     for sup in supers.iter() {
                         queue.push_back((sup.erasure(db, platform), true));
@@ -241,7 +245,7 @@ pub fn find_super_keeping_raw(
                 if !seen_params.insert(*param) {
                     continue;
                 }
-                for bound in type_param_bounds(db, *param).iter() {
+                for bound in type_param_bounds_from(db, platform, *param).iter() {
                     queue.push_back((bound.clone(), false));
                 }
             }
@@ -356,11 +360,11 @@ pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) 
 }
 
 /// 两个类型相同：结构相同，其中的类可以是同一个类在不同 jar 里的副本（javac 只按名字认类）。
-pub(crate) fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
+pub(crate) fn same_type(db: &dyn Db, platform: hir_def::Platform, a: &Ty, b: &Ty) -> bool {
     if a == b {
         return true;
     }
-    let same = |x: &Ty, y: &Ty| same_type(db, x, y);
+    let same = |x: &Ty, y: &Ty| same_type(db, platform, x, y);
     match (a, b) {
         // `? extends Object` is `?` (JLS 4.5.1)
         (Ty::Wildcard(Wildcard::Unbounded), Ty::Wildcard(Wildcard::Extends(bound)))
@@ -374,15 +378,15 @@ pub(crate) fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
             let common = xs.len().min(ys.len());
             same_class(db, *x, *y)
                 && common >= n
-                && same_args(db, *x, &xs[..common], &ys[..common], &same)
+                && same_args(db, platform, *x, &xs[..common], &ys[..common], &same)
         }
         (Ty::Class(x, xs), Ty::Class(y, ys)) => {
-            same_class(db, *x, *y) && same_args(db, *x, xs, ys, &same)
+            same_class(db, *x, *y) && same_args(db, platform, *x, xs, ys, &same)
         }
-        (Ty::Array(x), Ty::Array(y)) => same_type(db, x, y),
+        (Ty::Array(x), Ty::Array(y)) => same_type(db, platform, x, y),
         (Ty::Wildcard(Wildcard::Extends(x)), Ty::Wildcard(Wildcard::Extends(y)))
         | (Ty::Wildcard(Wildcard::Super(x)), Ty::Wildcard(Wildcard::Super(y))) => {
-            same_type(db, x, y)
+            same_type(db, platform, x, y)
         }
         (Ty::Intersection(xs), Ty::Intersection(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| same(x, y))
@@ -397,19 +401,20 @@ pub(crate) fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
 /// `class C<T extends Number>` 的 `C<?>` 和 `C<? extends Number>` 是同一个类型。
 pub fn same_args(
     db: &dyn Db,
+    platform: hir_def::Platform,
     class: ClassId,
     xs: &[Ty],
     ys: &[Ty],
     same: &dyn Fn(&Ty, &Ty) -> bool,
 ) -> bool {
     let is_declared_bound = |idx: usize, bound: &Ty| {
-        let platform = hir_def::Platform::of_class(db, class);
+        let platform = platform.or_of_class(db, class);
         let mut subst = Subst::for_class(db, platform, class, xs);
         let Some(&(param, _)) = subst.entries.get(idx) else {
             return false;
         };
         subst.entries.retain(|(_, arg)| !arg.is_wildcard());
-        type_param_bounds(db, param)
+        type_param_bounds_from(db, platform, param)
             .iter()
             .any(|declared| is_strict_subtype(db, platform, &declared.subst(&subst), bound))
     };
@@ -485,7 +490,7 @@ fn type_arg_contains(db: &dyn Db, platform: hir_def::Platform, sup: &Ty, sub: &T
             _ => is_subtype(db, platform, bound, sub),
         },
         _ => {
-            same_type(db, sub, sup)
+            same_type(db, platform, sub, sup)
                 || sub.contains_unknown()
                 || sup.contains_unknown()
                 || matches!(sub, Ty::TypeParam(_))
@@ -592,7 +597,7 @@ impl<'a> Incompatibility<'a> {
 
     /// 类型变量的上界（没写时是 `Object`）。
     fn bounds_of(&self, param: hir_def::TypeParamId) -> Vec<Ty> {
-        let bounds = type_param_bounds(self.db, param);
+        let bounds = type_param_bounds_from(self.db, self.platform, param);
         if bounds.is_empty() {
             vec![Ty::object(self.db, self.platform)]
         } else {
@@ -753,7 +758,7 @@ impl<'a> Incompatibility<'a> {
             // `ListCellRenderer<Object>`），这种情形不下结论
             _ => match wildcard {
                 Ty::Wildcard(Wildcard::Super(lower)) if **lower == *sup_arg => {
-                    match type_param_bounds(self.db, param).as_slice() {
+                    match type_param_bounds_from(self.db, self.platform, param).as_slice() {
                         [] => lower.as_class().is_some_and(|c| !is_object(self.db, c)),
                         [bound] if self.is_plain(bound) => *bound != **lower,
                         _ => false,
@@ -789,7 +794,7 @@ impl<'a> Incompatibility<'a> {
             }
             _ => {}
         }
-        for declared in type_param_bounds(self.db, param).iter() {
+        for declared in type_param_bounds_from(self.db, self.platform, param).iter() {
             if crate::method_resolution::mentions_type_param(declared) || !self.is_plain(declared) {
                 return None;
             }
@@ -941,7 +946,7 @@ pub(crate) fn minimal_common_supertypes(
         for part in parts {
             match part {
                 Ty::Class(class, _) => {
-                    with_supers.extend(hir_def::all_supers(db, *class).iter());
+                    with_supers.extend(hir_def::all_supers_from(db, platform, *class).iter());
                     with_supers.push(*class);
                 }
                 Ty::Array(_) => {
@@ -975,7 +980,7 @@ pub(crate) fn minimal_common_supertypes(
         .filter(|&sup| {
             !common
                 .iter()
-                .any(|&other| other != sup && hir_def::is_subclass_of(db, other, sup))
+                .any(|&other| other != sup && hir_def::is_subclass_from(db, platform, other, sup))
         })
         .collect();
     // The erasure of an intersection is its first type (`getClass()`), so the order is that of
@@ -984,7 +989,7 @@ pub(crate) fn minimal_common_supertypes(
         let mut ranks = FxHashMap::default();
         minimal.sort_by_cached_key(|&class| {
             let interface = hir_def::class_header(db, class).is_some_and(|d| d.is_interface());
-            let rank = rank(db, class, &mut ranks);
+            let rank = rank(db, platform, class, &mut ranks);
             (interface, Reverse(rank), javac_name(db, class))
         });
     }
@@ -1006,14 +1011,22 @@ fn javac_name(db: &dyn Db, class: ClassId) -> String {
 }
 
 /// The length of the longest chain of supertypes.
-fn rank(db: &dyn Db, class: ClassId, ranks: &mut FxHashMap<ClassId, u32>) -> u32 {
+fn rank(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    class: ClassId,
+    ranks: &mut FxHashMap<ClassId, u32>,
+) -> u32 {
     if let Some(&rank) = ranks.get(&class) {
         return rank;
     }
     // ends a cyclic hierarchy
     ranks.insert(class, 0);
-    let supers = hir_def::direct_supers(db, class);
-    let longest = supers.iter().map(|&sup| rank(db, sup, ranks)).max();
+    let supers = hir_def::direct_supers_from(db, platform, class);
+    let longest = supers
+        .iter()
+        .map(|&sup| rank(db, platform, sup, ranks))
+        .max();
     let res = longest.map_or(0, |longest| longest + 1);
     ranks.insert(class, res);
     res

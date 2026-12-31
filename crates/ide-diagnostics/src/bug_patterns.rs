@@ -10,7 +10,7 @@
 //! - `if` / `else` 两个分支完全相同；`if` / `else if` 链里重复的条件。
 
 use base_db::Db;
-use hir::{class_header, method_sig, InferenceResult, Modifiers, PrimitiveType, Resolution, Ty};
+use hir::{class_header, InferenceResult, Modifiers, PrimitiveType, Resolution, Ty};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
@@ -751,7 +751,7 @@ fn redundant_array_creation(
     else {
         return;
     };
-    let sig = method_sig(db, method);
+    let sig = hir::method_sig(db, method);
     if !sig.varargs || sig.params.len() != list.args().count() {
         return;
     }

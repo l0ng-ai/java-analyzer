@@ -10,7 +10,7 @@ use syntax::{
 use super::Scopes;
 use crate::{
     infer::InferCtx,
-    lower::{method_sig, type_param_bounds},
+    lower::{method_sig_from, type_param_bounds_from},
     subtype::{find_super_keeping_raw, is_assignable, is_subtype},
     ty::{bound_leads_to, Subst, Ty, Wildcard, MAX_DEPENDENT_BOUNDS},
 };
@@ -196,6 +196,7 @@ pub(super) fn unnumbered(ty: &Ty) -> Ty {
 /// The variables that the wildcards of one type are captured as.
 struct Captured<'a> {
     db: &'a dyn base_db::Db,
+    platform: hir_def::Platform,
     args: &'a [Ty],
     /// the number of the one for the first argument
     first: u32,
@@ -205,7 +206,7 @@ impl Captured<'_> {
     /// The bound of the variable for `param`, in which the others that its declaration names have their number: with
     /// `M extends Map<K, V>` it is a map of just those two. Their bounds do not tell `K` and `V` apart.
     fn bound(&self, param: TypeParamId, bound: &Ty, depth: u32) -> Ty {
-        let declared = type_param_bounds(self.db, param);
+        let declared = type_param_bounds_from(self.db, self.platform, param);
         let number = |ty: &Ty| {
             declared
                 .iter()
@@ -313,7 +314,7 @@ pub(crate) fn projected(db: &dyn base_db::Db, platform: hir_def::Platform, ty: &
                             owner: GenericOwner::Class(*c),
                             idx: idx as u32,
                         };
-                        let declared = type_param_bounds(db, own);
+                        let declared = type_param_bounds_from(db, platform, own);
                         // the bound of the class says as much
                         let mut itself = Subst::empty();
                         itself.set(own, Ty::Wildcard(Wildcard::Unbounded));
@@ -354,7 +355,7 @@ impl InferCtx<'_> {
         generic: bool,
         fixed: &[Ty],
     ) -> Subst {
-        let sig = method_sig(self.db, method);
+        let sig = method_sig_from(self.db, self.platform, method);
         let mut origs: Vec<TypeParamId> = Vec::new();
         let owner = GenericOwner::Method(method);
         if generic {
@@ -383,11 +384,11 @@ impl InferCtx<'_> {
             }
         }
         for (o, f) in &map {
-            if type_param_bounds(self.db, *o).is_empty() {
+            if type_param_bounds_from(self.db, self.platform, *o).is_empty() {
                 let object = Ty::object(self.db, self.platform);
                 self.add_bound(s, *f, BoundKind::Upper, object);
             }
-            for bound in type_param_bounds(self.db, *o).iter() {
+            for bound in type_param_bounds_from(self.db, self.platform, *o).iter() {
                 // own variables first: the receiver's arguments may name the same parameters (a recursive call)
                 let bound = bound.subst(&theta).subst(receiver);
                 self.add_bound(s, *f, BoundKind::Upper, bound);
@@ -468,7 +469,11 @@ impl InferCtx<'_> {
                     // `T extends T` does not compile
                     if !seen.contains(p) {
                         seen.push(*p);
-                        open.extend(type_param_bounds(self.db, *p).iter().cloned());
+                        open.extend(
+                            type_param_bounds_from(self.db, self.platform, *p)
+                                .iter()
+                                .cloned(),
+                        );
                     }
                 }
                 Ty::Wildcard(_) => open.push(ty.upper_bound(self.db, self.platform)),
@@ -490,6 +495,7 @@ impl InferCtx<'_> {
         let first = s.captures + 1;
         s.captures += args.len() as u32;
         let captured = Captured {
+            platform: self.platform,
             db: self.db,
             args: &args,
             first,
@@ -523,7 +529,7 @@ impl InferCtx<'_> {
             .collect();
         // `S extends A`: what `S` captures is below what `A` captures
         for (idx, param) in class_params(self.db, class).enumerate() {
-            let other = type_param_bounds(self.db, param)
+            let other = type_param_bounds_from(self.db, self.platform, param)
                 .iter()
                 .find_map(|b| match b {
                     Ty::TypeParam(p) if p.owner == param.owner => args.get(p.idx as usize),
@@ -641,23 +647,25 @@ impl InferCtx<'_> {
             return false;
         };
         self.type_param_in_scope(p)
-            && type_param_bounds(self.db, p).iter().all(|bound| {
-                let parts = if let Ty::Intersection(parts) = bound {
-                    &parts[..]
-                } else {
-                    std::slice::from_ref(bound)
-                };
-                parts.iter().all(|t| match t {
-                    Ty::Class(c, _) => self.supertypes_are_certain(*c),
-                    Ty::TypeParam(q) if !seen.contains(q) => {
-                        seen.push(*q);
-                        let settled = self.bounds_settled(seen);
-                        seen.pop();
-                        settled
-                    }
-                    _ => false,
+            && type_param_bounds_from(self.db, self.platform, p)
+                .iter()
+                .all(|bound| {
+                    let parts = if let Ty::Intersection(parts) = bound {
+                        &parts[..]
+                    } else {
+                        std::slice::from_ref(bound)
+                    };
+                    parts.iter().all(|t| match t {
+                        Ty::Class(c, _) => self.supertypes_are_certain(*c),
+                        Ty::TypeParam(q) if !seen.contains(q) => {
+                            seen.push(*q);
+                            let settled = self.bounds_settled(seen);
+                            seen.pop();
+                            settled
+                        }
+                        _ => false,
+                    })
                 })
-            })
     }
 
     fn reduce_sub(&mut self, s: &mut BoundSet, sub: &Ty, sup: &Ty) {
@@ -735,7 +743,12 @@ impl InferCtx<'_> {
             }
             if let (Ty::Class(..), Ty::Class(class, args)) = (from, to) {
                 s.unchecked |= !args.iter().all(|a| {
-                    crate::subtype::same_type(self.db, a, &Ty::Wildcard(Wildcard::Unbounded))
+                    crate::subtype::same_type(
+                        self.db,
+                        self.platform,
+                        a,
+                        &Ty::Wildcard(Wildcard::Unbounded),
+                    )
                 }) && find_super_keeping_raw(db, self.platform, from, *class)
                     .is_some_and(|t| t.type_args().is_empty());
             }
@@ -761,7 +774,7 @@ impl InferCtx<'_> {
                 while let Some(t) = below.get(i).cloned() {
                     let more = match &t {
                         Ty::TypeParam(q) if q == p => return,
-                        Ty::TypeParam(q) => crate::lower::type_param_bounds(db, *q).to_vec(),
+                        Ty::TypeParam(q) => type_param_bounds_from(db, self.platform, *q).to_vec(),
                         Ty::Intersection(parts) => parts.to_vec(),
                         Ty::Wildcard(_) => vec![t.upper_bound(db, self.platform)],
                         _ => Vec::new(),
@@ -797,7 +810,7 @@ impl InferCtx<'_> {
                 let mut i = 0;
                 while let Some(t) = from.get(i).cloned() {
                     let more = match &t {
-                        Ty::TypeParam(p) => crate::lower::type_param_bounds(db, *p).to_vec(),
+                        Ty::TypeParam(p) => type_param_bounds_from(db, self.platform, *p).to_vec(),
                         Ty::Intersection(parts) => parts.to_vec(),
                         _ => Vec::new(),
                     };
@@ -833,7 +846,12 @@ impl InferCtx<'_> {
                     // to a reifiable type no unchecked conversion is needed, and in a call with a target
                     // javac sees none while the type of a nested call is not inferred yet
                     let converts = !args.iter().all(|a| {
-                        crate::subtype::same_type(self.db, a, &Ty::Wildcard(Wildcard::Unbounded))
+                        crate::subtype::same_type(
+                            self.db,
+                            self.platform,
+                            a,
+                            &Ty::Wildcard(Wildcard::Unbounded),
+                        )
                     });
                     if vars_of(sub).is_empty() {
                         s.unchecked |= converts;
@@ -1453,7 +1471,7 @@ impl InferCtx<'_> {
                             lifted.iter().map(|t| t.type_args()[i].clone()).collect();
                         if column
                             .iter()
-                            .all(|t| crate::subtype::same_type(db, t, &column[0]))
+                            .all(|t| crate::subtype::same_type(db, platform, t, &column[0]))
                         {
                             return column[0].clone();
                         }

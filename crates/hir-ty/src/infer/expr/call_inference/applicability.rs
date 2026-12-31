@@ -9,7 +9,7 @@ use crate::{
         expr::{is_diamond_new_expr, lambda_shape_fits, unparen_lambda},
         InferCtx,
     },
-    lower::{method_sig, type_param_bounds},
+    lower::{method_sig_from, type_param_bounds_from},
     members::{functional_method, MethodCandidate},
     method_resolution::{resolve_call, Arg, Call},
     subtype::{find_super_keeping_raw, is_subtype},
@@ -41,7 +41,7 @@ impl InferCtx<'_> {
         }
         // whether an argument fits a parameter that is a type parameter depends on its bound
         let bounded = candidates.len() > 1 && candidates.iter().any(|c| {
-            method_sig(self.db, c.id).params.iter().any(|p| matches!(p, Ty::TypeParam(p) if type_param_bounds(self.db, *p).iter().any(|b| !b.type_args().is_empty())))
+            method_sig_from(self.db, self.platform, c.id).params.iter().any(|p| matches!(p, Ty::TypeParam(p) if type_param_bounds_from(self.db, self.platform, *p).iter().any(|b| !b.type_args().is_empty())))
         });
         if !explicit.is_empty()
             || !arg_exprs.iter().any(|a| self.is_poly_call(a))
@@ -506,7 +506,7 @@ impl InferCtx<'_> {
                 .filter(|info| info.choice_certain)
                 .and_then(|info| info.chosen)
                 .is_some_and(|m| {
-                    let sig = method_sig(self.db, m);
+                    let sig = method_sig_from(self.db, self.platform, m);
                     sig.n_type_params > 0 && sig.ret.mentions_params_of(GenericOwner::Method(m))
                 }),
             e => is_diamond_new_expr(e),
@@ -527,7 +527,7 @@ impl InferCtx<'_> {
                 .and_then(|l| self.result.calls.get(&l.syntax().text_range()))
                 .and_then(|info| info.chosen)
                 .is_some_and(|m| {
-                    let ret = &method_sig(self.db, m).ret;
+                    let ret = &method_sig_from(self.db, self.platform, m).ret;
                     ret.mentions_params_of(GenericOwner::Method(m))
                 }),
             _ => false,

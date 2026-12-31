@@ -13,7 +13,7 @@ use base_db::Db;
 use hir_def::{GenericOwner, MethodId, TypeParamId};
 
 use crate::{
-    lower::{method_sig, type_param_bounds, MethodSig},
+    lower::{method_sig_from, type_param_bounds_from, MethodSig},
     members::{functional_method, MethodCandidate},
     subtype::{
         find_super, find_super_keeping_raw, is_assignable, is_subtype, lub, lub_intersection,
@@ -142,7 +142,7 @@ impl Inference {
                     } else {
                         self.approximate.retain(|p| p != param);
                     }
-                    if crate::subtype::involves_raw(db, actual) {
+                    if crate::subtype::involves_raw(db, platform, actual) {
                         if !self.from_raw.contains(param) {
                             self.from_raw.push(*param);
                         }
@@ -294,7 +294,7 @@ impl Inference {
                 .collect();
             let before = self.bindings.clone();
             for (param, binding) in bound {
-                for declared in type_param_bounds(db, param).iter() {
+                for declared in type_param_bounds_from(db, platform, param).iter() {
                     let declared = declared.subst(receiver_subst);
                     if !self
                         .owners
@@ -537,7 +537,7 @@ pub(crate) fn effective_sig(
     platform: hir_def::Platform,
     candidate: &MethodCandidate,
 ) -> Arc<MethodSig> {
-    let sig = method_sig(db, candidate.id);
+    let sig = method_sig_from(db, platform, candidate.id);
     if !candidate.raw {
         return sig;
     }
@@ -815,25 +815,27 @@ fn bound_violation(db: &dyn Db, platform: hir_def::Platform, call: &Call) -> Opt
         if binding.contains_unknown() {
             return None;
         }
-        type_param_bounds(db, param).iter().find_map(|bound| {
-            let bound = bound
-                .subst(&call.receiver_subst)
-                .subst(&call.inference.bindings);
-            let unclear = bound.contains_unknown()
-                || call
-                    .inference
-                    .owners
-                    .iter()
-                    .any(|owner| bound.mentions_params_of(*owner));
-            // 还没定下来的只是上界的类型实参时，它们是什么都不影响绑定是不是这个类的子类型：
-            // `P extends Proxy<P, T>` 绑定成 `Class<User>` 时，`T` 未知也不满足
-            let bound = match bound {
-                Ty::Class(class, _) if unclear => Ty::class(class),
-                _ if unclear => return None,
-                bound => bound,
-            };
-            (!is_subtype(db, platform, binding, &bound)).then(|| (binding.clone(), bound))
-        })
+        type_param_bounds_from(db, platform, param)
+            .iter()
+            .find_map(|bound| {
+                let bound = bound
+                    .subst(&call.receiver_subst)
+                    .subst(&call.inference.bindings);
+                let unclear = bound.contains_unknown()
+                    || call
+                        .inference
+                        .owners
+                        .iter()
+                        .any(|owner| bound.mentions_params_of(*owner));
+                // 还没定下来的只是上界的类型实参时，它们是什么都不影响绑定是不是这个类的子类型：
+                // `P extends Proxy<P, T>` 绑定成 `Class<User>` 时，`T` 未知也不满足
+                let bound = match bound {
+                    Ty::Class(class, _) if unclear => Ty::class(class),
+                    _ if unclear => return None,
+                    bound => bound,
+                };
+                (!is_subtype(db, platform, binding, &bound)).then(|| (binding.clone(), bound))
+            })
     })
 }
 
@@ -845,7 +847,7 @@ pub fn certainly_violates_bounds(
     candidate: &MethodCandidate,
     args: &[Arg],
 ) -> bool {
-    let sig = method_sig(db, candidate.id);
+    let sig = method_sig_from(db, platform, candidate.id);
     if candidate.raw || sig.n_type_params == 0 || sig.params.len() != args.len() {
         return false;
     }
@@ -884,7 +886,7 @@ pub fn explicit_type_args_within_bounds(
     candidate: &MethodCandidate,
     explicit: &[Ty],
 ) -> bool {
-    let sig = method_sig(db, candidate.id);
+    let sig = method_sig_from(db, platform, candidate.id);
     if explicit.len() != sig.n_type_params as usize {
         return false;
     }
@@ -902,8 +904,9 @@ pub fn explicit_type_args_within_bounds(
     let certain = |ty: &Ty| !ty.contains_unknown() && !mentions_type_param(ty);
     explicit.iter().enumerate().all(|(idx, arg)| {
         certain(arg)
-            && type_param_bounds(
+            && type_param_bounds_from(
                 db,
+                platform,
                 TypeParamId {
                     owner,
                     idx: idx as u32,
@@ -990,7 +993,7 @@ fn args_applicable(
                 ..
             } => match &param {
                 Ty::Class(..) => functional_method(db, platform, &param).is_some_and(|method| {
-                    let sig = method_sig(db, method.id);
+                    let sig = method_sig_from(db, platform, method.id);
                     sig.params.len() == params.len()
                         && if sig.ret == Ty::Void {
                             *void_compatible
@@ -1038,7 +1041,7 @@ fn functional_args_fit(
         let Some(method) = functional_method(db, platform, &call.param_ty(idx)) else {
             return true;
         };
-        let sig = method_sig(db, method.id);
+        let sig = method_sig_from(db, platform, method.id);
         match arg {
             Arg::Lambda { params, .. } => lambda_params_fit(db, platform, params, &method),
             Arg::MethodRef {
@@ -1049,7 +1052,7 @@ fn functional_args_fit(
                 let accepts = |(formal, given): (&Ty, &Ty)| match given {
                     // 类型变量传给具体类型的形参要靠它的上界；没写上界的只传得进 `Object`
                     Ty::TypeParam(p) if p.owner == owner && !unclear(formal) => {
-                        let bounds = type_param_bounds(db, *p);
+                        let bounds = type_param_bounds_from(db, platform, *p);
                         let mut bounds = bounds.iter().map(|bound| bound.subst(&method.subst));
                         formal
                             .as_class()
@@ -1091,7 +1094,7 @@ fn method_ref_applicable(
     allow_boxing: bool,
     lower_bounded_ret: bool,
 ) -> bool {
-    let func_sig = method_sig(db, func_method.id);
+    let func_sig = method_sig_from(db, platform, func_method.id);
     let n = func_sig.params.len();
     let Some(candidates) = candidates else {
         return true;
@@ -1292,11 +1295,19 @@ fn certain_ambiguity(
     {
         return Some(second.call.method);
     }
-    let unrelated_statics =
-        maximal.iter().all(|s| {
-            crate::lower::method_flags(db, s.call.method).is_some_and(|flags| flags.is_static())
-        }) && !hir_def::is_subclass_of(db, first.call.method.class, second.call.method.class)
-            && !hir_def::is_subclass_of(db, second.call.method.class, first.call.method.class);
+    let unrelated_statics = maximal.iter().all(|s| {
+        crate::lower::method_flags(db, s.call.method).is_some_and(|flags| flags.is_static())
+    }) && !hir_def::is_subclass_from(
+        db,
+        platform,
+        first.call.method.class,
+        second.call.method.class,
+    ) && !hir_def::is_subclass_from(
+        db,
+        platform,
+        second.call.method.class,
+        first.call.method.class,
+    );
     unrelated_statics.then_some(second.call.method)
 }
 
@@ -1523,12 +1534,14 @@ fn declared_more_specific(
             let Some(binding) = inference.bindings.get(param) else {
                 return true;
             };
-            type_param_bounds(db, param).iter().all(|bound| {
-                let bound = bound
-                    .subst(&b.call.receiver_subst)
-                    .subst(&inference.bindings);
-                bound.contains_unknown() || is_subtype(db, platform, binding, &bound)
-            })
+            type_param_bounds_from(db, platform, param)
+                .iter()
+                .all(|bound| {
+                    let bound = bound
+                        .subst(&b.call.receiver_subst)
+                        .subst(&inference.bindings);
+                    bound.contains_unknown() || is_subtype(db, platform, binding, &bound)
+                })
         })
     })
 }

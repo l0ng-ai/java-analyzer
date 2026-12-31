@@ -9,7 +9,7 @@
 //! 类。只看擦除后的类，类型变量、数组和未知类型都不判断。
 
 use base_db::Db;
-use hir::{class_header, is_subclass_of, ClassId, ClassKind, InferenceResult, Resolution, Ty};
+use hir::{class_header, ClassId, ClassKind, InferenceResult, Resolution, Ty};
 use syntax::ast::{self, AstNode};
 
 use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
@@ -33,7 +33,7 @@ fn inconvertible(db: &dyn Db, platform: hir::Platform, a: &Ty, b: &Ty) -> bool {
     ) else {
         return false;
     };
-    if is_subclass_of(db, a, b) || is_subclass_of(db, b, a) {
+    if hir::is_subclass_from(db, platform, a, b) || hir::is_subclass_from(db, platform, b, a) {
         return false;
     }
     match (is_interface(db, a), is_interface(db, b)) {
@@ -80,7 +80,7 @@ fn check_call(
     let args: Vec<ast::Expr> = call.arg_list()?.args().collect();
     let type_of = |e: &ast::Expr| result.type_of(e.syntax().text_range()).cloned();
     let owner = class_named(db, method.class);
-    let sig = hir::method_sig(db, *method);
+    let sig = hir::method_sig_from(db, platform, *method);
     let object_param = |i: usize| {
         sig.params
             .get(i)

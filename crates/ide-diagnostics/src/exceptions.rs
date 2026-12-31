@@ -25,8 +25,8 @@ use std::{cell::RefCell, sync::Arc};
 
 use base_db::{Db, SourceFile};
 use hir::{
-    is_subclass_of, is_subtype, lookup_class, lookup_methods, method_sig, BodyId, ClassId,
-    ClassKind, InferenceResult, LocalId, LocalKind, MethodId, Resolution, Ty,
+    is_subtype, lookup_class, lookup_methods, BodyId, ClassId, ClassKind, InferenceResult, LocalId,
+    LocalKind, MethodId, Resolution, Ty,
 };
 use rustc_hash::FxHashMap;
 use syntax::{
@@ -102,7 +102,12 @@ impl<'a> Checker<'a> {
         }
         let mut types = Vec::new();
         if hir::method_data(self.db, method).is_some_and(|m| !m.throws.is_empty()) {
-            types.extend(method_sig(self.db, method).throws.iter().cloned());
+            types.extend(
+                hir::method_sig_from(self.db, self.view.platform, method)
+                    .throws
+                    .iter()
+                    .cloned(),
+            );
         }
         types.extend(self.inherited_constructor_throws(method));
         let cached = (!types.is_empty()).then(|| Arc::from(types.into_boxed_slice()));
@@ -137,10 +142,18 @@ impl<'a> Checker<'a> {
         let mut out = Vec::new();
         if hierarchy_is_resolved(self.db, class) && !crate::typeck::lombok_involved(self.db, class)
         {
-            if let Some(Ty::Class(sup, _)) = hir::class_supertypes(self.db, class).first().cloned()
+            if let Some(Ty::Class(sup, _)) =
+                hir::class_supertypes_from(self.db, self.view.platform, class)
+                    .first()
+                    .cloned()
             {
                 if let Some(ctor) = self.no_arg_constructor(class, sup) {
-                    out.extend(method_sig(self.db, ctor).throws.iter().cloned());
+                    out.extend(
+                        hir::method_sig_from(self.db, self.view.platform, ctor)
+                            .throws
+                            .iter()
+                            .cloned(),
+                    );
                     if hir::method_data(self.db, ctor)
                         .is_some_and(|m| m.flags.contains(hir::Modifiers::SYNTHETIC))
                     {
@@ -469,7 +482,10 @@ impl<'a> Checker<'a> {
                 continue;
             }
             terminal = true;
-            match self.throws_cover(&method_sig(self.db, ctor).throws, thrown) {
+            match self.throws_cover(
+                &hir::method_sig_from(self.db, self.view.platform, ctor).throws,
+                thrown,
+            ) {
                 Some(true) => {}
                 Some(false) => return Some(false),
                 None => unsure = true,
@@ -613,7 +629,7 @@ impl Checker<'_> {
                 .candidates
                 .iter()
                 .filter(|candidate| {
-                    let sig = method_sig(self.db, candidate.id);
+                    let sig = hir::method_sig_from(self.db, self.view.platform, candidate.id);
                     sig.params.len() == n_args || sig.varargs
                 })
                 .collect();
@@ -623,7 +639,7 @@ impl Checker<'_> {
                     return None;
                 }
                 for candidate in same_arity.iter().filter(|c| c.id != chosen) {
-                    let sig = method_sig(self.db, candidate.id);
+                    let sig = hir::method_sig_from(self.db, self.view.platform, candidate.id);
                     let formal = match sig.params.get(idx).or(sig.params.last())? {
                         Ty::Array(element) if sig.varargs => element,
                         formal => formal,
@@ -654,7 +670,7 @@ impl Checker<'_> {
         let Some(lambda) = ast::LambdaExpr::cast(arg.clone()) else {
             return Some(true);
         };
-        let sig = method_sig(self.db, method.id);
+        let sig = hir::method_sig_from(self.db, self.view.platform, method.id);
         let mut params = lambda.param_list().into_iter().flat_map(|p| p.params());
         if params.clone().count() != sig.params.len() {
             return Some(false);
@@ -686,7 +702,9 @@ impl Checker<'_> {
         let throws = if erased || method.throws.is_some() {
             method.throws_tys(self.db, self.view.platform)
         } else {
-            method_sig(self.db, method.id).throws.clone()
+            hir::method_sig_from(self.db, self.view.platform, method.id)
+                .throws
+                .clone()
         };
         if throws
             .iter()
@@ -714,7 +732,7 @@ impl Checker<'_> {
         let n_args = list.args().count();
         // what the interface method throws besides `E`, when it passes `E` on to the call
         let besides = |method: MethodId, idx: usize| {
-            let sig = method_sig(self.db, method);
+            let sig = hir::method_sig_from(self.db, self.view.platform, method);
             let formal = sig.params.get(idx).filter(|_| !sig.varargs)?;
             let function = hir::functional_method(self.db, self.view.platform, formal)?;
             let (passed, others): (Vec<Ty>, Vec<Ty>) = function
@@ -736,7 +754,7 @@ impl Checker<'_> {
                 .candidates
                 .iter()
                 .filter(|candidate| {
-                    let sig = method_sig(self.db, candidate.id);
+                    let sig = hir::method_sig_from(self.db, self.view.platform, candidate.id);
                     sig.params.len() == n_args || sig.varargs
                 })
                 .map(|candidate| besides(candidate.id, idx))
@@ -764,7 +782,9 @@ impl Checker<'_> {
             let Ty::TypeParam(param) = ty else {
                 return self.checkedness(&ty);
             };
-            ty = hir::type_param_bounds(self.db, param).first()?.clone();
+            ty = hir::type_param_bounds_from(self.db, self.view.platform, param)
+                .first()?
+                .clone();
         }
         None
     }
@@ -795,7 +815,11 @@ impl Checker<'_> {
             thrown.complete = false;
             return thrown;
         }
-        let Some(Ty::Class(sup, _)) = hir::class_supertypes(self.db, class).first().cloned() else {
+        let Some(Ty::Class(sup, _)) =
+            hir::class_supertypes_from(self.db, self.view.platform, class)
+                .first()
+                .cloned()
+        else {
             thrown.complete = false;
             return thrown;
         };
@@ -870,7 +894,11 @@ impl Checker<'_> {
         }
         lookup_methods(self.db, self.view.platform, ty, "close")
             .into_iter()
-            .find(|candidate| method_sig(self.db, candidate.id).params.is_empty())?
+            .find(|candidate| {
+                hir::method_sig_from(self.db, self.view.platform, candidate.id)
+                    .params
+                    .is_empty()
+            })?
             .throws
             .map(|throws| throws.to_vec())
     }
@@ -881,7 +909,7 @@ impl Checker<'_> {
             return None;
         }
         match ty {
-            Ty::TypeParam(id) => hir::type_param_bounds(self.db, *id)
+            Ty::TypeParam(id) => hir::type_param_bounds_from(self.db, self.view.platform, *id)
                 .iter()
                 .find_map(|bound| self.close_throws_of(bound, depth + 1)),
             Ty::Intersection(bounds) => bounds
@@ -893,16 +921,29 @@ impl Checker<'_> {
                 }
                 let candidates: Vec<_> = lookup_methods(self.db, self.view.platform, ty, "close")
                     .into_iter()
-                    .filter(|candidate| method_sig(self.db, candidate.id).params.is_empty())
+                    .filter(|candidate| {
+                        hir::method_sig_from(self.db, self.view.platform, candidate.id)
+                            .params
+                            .is_empty()
+                    })
                     .collect();
                 // 取最派生的那个声明（子类覆写时可以收窄 `throws`）
                 let most_derived = candidates.iter().find(|candidate| {
                     candidates.iter().all(|other| {
                         other.id.class == candidate.id.class
-                            || !is_subclass_of(self.db, other.id.class, candidate.id.class)
+                            || !hir::is_subclass_from(
+                                self.db,
+                                self.view.platform,
+                                other.id.class,
+                                candidate.id.class,
+                            )
                     })
                 })?;
-                Some(method_sig(self.db, most_derived.id).throws.clone())
+                Some(
+                    hir::method_sig_from(self.db, self.view.platform, most_derived.id)
+                        .throws
+                        .clone(),
+                )
             }
             _ => None,
         }
@@ -1147,7 +1188,7 @@ impl Checker<'_> {
         if !hierarchy_is_resolved(self.db, method.class) || self.unreliable_local_call(call) {
             return None;
         }
-        let ret = &method_sig(self.db, method).ret;
+        let ret = &hir::method_sig_from(self.db, self.view.platform, method).ret;
         let own_class = hir::GenericOwner::Class(method.class);
         // 方法自己的类型参数要靠推断；外层类的类型参数（内部类的方法）不知道怎么代换
         if ret.mentions_params_where(&|param| param.owner != own_class) {
@@ -1767,7 +1808,11 @@ impl Checker<'_> {
             // 查找结果按代换后的形参去重，原始类型、通配符下父类的另一个重载可能被并掉，
             // 所以要整条继承链上只声明过这一个同名方法
             let same_name = std::iter::once(receiver)
-                .chain(hir::all_supers(self.db, receiver).iter().copied())
+                .chain(
+                    hir::all_supers_from(self.db, self.view.platform, receiver)
+                        .iter()
+                        .copied(),
+                )
                 .map(|class| hir::methods_named(self.db, class, &name).len())
                 .sum::<usize>();
             if candidates.len() != 1

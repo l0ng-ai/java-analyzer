@@ -188,10 +188,12 @@ impl Ty {
         match self {
             Ty::Class(id, _) => Ty::class(*id),
             Ty::Array(element) => Ty::array(element.erasure_inner(db, platform, depth + 1)),
-            Ty::TypeParam(id) => match crate::lower::type_param_bounds(db, *id).first() {
-                Some(bound) => bound.erasure_inner(db, platform, depth + 1),
-                None => Ty::object(db, platform),
-            },
+            Ty::TypeParam(id) => {
+                match crate::lower::type_param_bounds_from(db, platform, *id).first() {
+                    Some(bound) => bound.erasure_inner(db, platform, depth + 1),
+                    None => Ty::object(db, platform),
+                }
+            }
             Ty::Intersection(list) => list.first().map_or(Ty::Unknown, |first| {
                 first.erasure_inner(db, platform, depth + 1)
             }),
@@ -689,7 +691,7 @@ impl Subst {
         let Ty::TypeParam(param) = receiver else {
             return Subst::capture_receiver(db, platform, receiver);
         };
-        let bounds = crate::lower::type_param_bounds(db, *param);
+        let bounds = crate::lower::type_param_bounds_from(db, platform, *param);
         if !bounds
             .iter()
             .any(|b| b.type_args().iter().any(Ty::is_wildcard))
@@ -805,13 +807,13 @@ fn capture_arg(
         }
         push_upper_bound(db, platform, &mut uppers, (**bound).clone());
     }
-    for declared in crate::lower::type_param_bounds(db, id).iter() {
+    for declared in crate::lower::type_param_bounds_from(db, platform, id).iter() {
         // 上界是另一个类型参数、它的实参也是通配符时，取那个捕获变量的上界
         let bound = match declared {
             Ty::TypeParam(other)
                 if *other != id && plain.get(*other).is_some_and(Ty::is_wildcard) =>
             {
-                crate::lower::type_param_bounds(db, *other)
+                crate::lower::type_param_bounds_from(db, platform, *other)
                     .first()
                     .map_or(Ty::Unknown, |b| b.subst(plain))
             }
@@ -854,7 +856,7 @@ fn bound_names(db: &dyn Db, param: TypeParamId, other: TypeParamId) -> bool {
 /// `T extends Comparable<T>`: the bound of the captured variable is written `Comparable<?>`, which no longer
 /// says that it is comparable to itself. For `B extends Builder<B>` the class of the bound says it again.
 fn loses_itself(db: &dyn Db, platform: hir_def::Platform, param: TypeParamId) -> bool {
-    crate::lower::type_param_bounds(db, param)
+    crate::lower::type_param_bounds_from(db, platform, param)
         .iter()
         .any(|bound| {
             let Ty::Class(class, args) = bound else {
@@ -866,7 +868,7 @@ fn loses_itself(db: &dyn Db, platform: hir_def::Platform, param: TypeParamId) ->
                     idx: idx as u32,
                 };
                 arg.mentions_params_where(&|p| p == param)
-                    && crate::lower::type_param_bounds(db, own)
+                    && crate::lower::type_param_bounds_from(db, platform, own)
                         .iter()
                         .all(|b| *b == Ty::object(db, platform))
             })

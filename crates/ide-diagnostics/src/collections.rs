@@ -327,7 +327,7 @@ pub(crate) fn mismatched_collection_fields(view: &View<'_>, out: &mut Vec<Diagno
         if serializable {
             continue;
         }
-        let ty = hir::field_ty(db, field);
+        let ty = hir::field_ty_from(db, view.platform, field);
         if !is_collection(db, view.platform, &ty) {
             continue;
         }

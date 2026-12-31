@@ -19,8 +19,8 @@ use base_db::{Db, SourceFile};
 use std::cell::RefCell;
 
 use hir::{
-    field_ty, find_super_keeping_raw, method_sig, this_ty, ClassId, FieldId, GenericOwner,
-    InferenceResult, LocalKind, MethodId, Resolution, Semantics, Subst, Ty, TypeParamId, Wildcard,
+    find_super_keeping_raw, this_ty, ClassId, FieldId, GenericOwner, InferenceResult, LocalKind,
+    MethodId, Resolution, Semantics, Subst, Ty, TypeParamId, Wildcard,
 };
 use rustc_hash::FxHashMap;
 use syntax::{
@@ -538,7 +538,7 @@ fn signature(db: &dyn Db, method: MethodId) -> String {
     } else {
         m.name.to_string()
     };
-    let params: Vec<String> = method_sig(db, method)
+    let params: Vec<String> = hir::method_sig(db, method)
         .params
         .iter()
         .map(|p| p.display(db))
@@ -550,6 +550,7 @@ struct Checker<'a> {
     db: &'a dyn Db,
     sema: &'a Semantics<'a>,
     file: SourceFile,
+    platform: hir::Platform,
     root: SyntaxNode,
     result: &'a InferenceResult,
     /// 表达式范围 → 可靠类型
@@ -604,12 +605,7 @@ impl Checker<'_> {
         if site.contains_unknown() {
             return None;
         }
-        let ty = find_super_keeping_raw(
-            self.db,
-            hir::Platform::of_file(self.db, self.file),
-            site,
-            owner,
-        )?;
+        let ty = find_super_keeping_raw(self.db, self.platform, site, owner)?;
         Some(MemberView { ty })
     }
 
@@ -639,12 +635,9 @@ impl Checker<'_> {
             if !hierarchy_is_resolved(self.db, class) {
                 return None;
             }
-            if let Some(ty) = find_super_keeping_raw(
-                self.db,
-                hir::Platform::of_file(self.db, self.file),
-                &this_ty(self.db, class),
-                owner,
-            ) {
+            if let Some(ty) =
+                find_super_keeping_raw(self.db, self.platform, &this_ty(self.db, class), owner)
+            {
                 return Some(MemberView { ty });
             }
         }
@@ -743,7 +736,7 @@ impl Checker<'_> {
         at: &SyntaxNode,
         depth: u32,
     ) -> Option<Ty> {
-        let declared = field_ty(self.db, field);
+        let declared = hir::field_ty_from(self.db, self.platform, field);
         if declared.contains_unknown() {
             return None;
         }
@@ -755,12 +748,7 @@ impl Checker<'_> {
             return None;
         }
         self.member_view(receiver, at, field.class, depth)?
-            .member_ty(
-                self.db,
-                hir::Platform::of_file(self.db, self.file),
-                field.class,
-                &declared,
-            )
+            .member_ty(self.db, self.platform, field.class, &declared)
     }
 
     /// 表达式的类型，只在能确定和 javac 一致时给出（见模块注释）。
@@ -845,7 +833,7 @@ impl Checker<'_> {
                 if literal.kind() != Some(SyntaxKind::STRING_LITERAL) {
                     return None;
                 }
-                Ty::string(self.db, hir::Platform::of_file(self.db, self.file))
+                Ty::string(self.db, self.platform)
             }
             _ => return None,
         };
@@ -857,12 +845,14 @@ impl Checker<'_> {
     /// 类型参数时）。
     fn call_result_ty(&self, call: &ast::MethodCall, depth: u32) -> Option<Ty> {
         let method = self.chosen(call.arg_list()?)?;
-        let ret = method_sig(self.db, method).ret.clone();
+        let ret = hir::method_sig_from(self.db, self.platform, method)
+            .ret
+            .clone();
         if ret.contains_unknown() || matches!(ret, Ty::Void) {
             return None;
         }
         if !self.unchecked_args(call.syntax(), depth).is_empty() {
-            return Some(ret.erasure(self.db, hir::Platform::of_file(self.db, self.file)));
+            return Some(ret.erasure(self.db, self.platform));
         }
         let declared = if method_is_static(self.db, method)? {
             ret
@@ -874,17 +864,12 @@ impl Checker<'_> {
             }
             let view = self.member_view(call.receiver(), call.syntax(), method.class, depth)?;
             if view.is_raw(self.db) {
-                return Some(ret.erasure(self.db, hir::Platform::of_file(self.db, self.file)));
+                return Some(ret.erasure(self.db, self.platform));
             }
             if ret.mentions_params_of(GenericOwner::Method(method)) {
                 return None;
             }
-            view.member_ty(
-                self.db,
-                hir::Platform::of_file(self.db, self.file),
-                method.class,
-                &ret,
-            )?
+            view.member_ty(self.db, self.platform, method.class, &ret)?
         };
         if declared.mentions_params_of(GenericOwner::Method(method)) {
             return None;
@@ -913,7 +898,7 @@ impl Checker<'_> {
             // 原始类型的成员：形参类型整个被擦除
             return res;
         }
-        let sig = method_sig(self.db, method);
+        let sig = hir::method_sig_from(self.db, self.platform, method);
         let fixed = if sig.varargs {
             sig.params.len().saturating_sub(1)
         } else {
@@ -985,12 +970,7 @@ impl Checker<'_> {
         if !matches!(source, Ty::Class(..) | Ty::TypeParam(_)) {
             return None;
         }
-        let view = find_super_keeping_raw(
-            self.db,
-            hir::Platform::of_file(self.db, self.file),
-            &source,
-            target_class,
-        )?;
+        let view = find_super_keeping_raw(self.db, self.platform, &source, target_class)?;
         is_raw(self.db, &view).then_some(source)
     }
 
@@ -1038,7 +1018,7 @@ impl Checker<'_> {
                         }
                     }
                     SyntaxKind::FIELD_DECL => match self.sema.field_of_decl(self.file, node) {
-                        Some(field) => field_ty(self.db, field),
+                        Some(field) => hir::field_ty_from(self.db, self.platform, field),
                         None => return,
                     },
                     _ => return,
@@ -1109,14 +1089,14 @@ impl Checker<'_> {
         if hir::has_versioned_copy(self.db, method.class) {
             return None;
         }
-        let sig = method_sig(self.db, method);
+        let sig = hir::method_sig_from(self.db, self.platform, method);
         // Inferred method type arguments are not stored in the call info.
         // Do not approximate them from the declared element type.
         if !sig.varargs || sig.n_type_params != 0 {
             return None;
         }
         let formal = sig.params.last()?;
-        let platform = hir::Platform::of_file(self.db, self.file);
+        let platform = self.platform;
         let substituted = if method_is_static(self.db, method)? {
             formal.clone()
         } else if let Some(call) = ast::MethodCall::cast(node.clone()) {
@@ -1175,7 +1155,7 @@ impl Checker<'_> {
             return;
         };
         if site_raw {
-            let sig = method_sig(self.db, method);
+            let sig = hir::method_sig_from(self.db, self.platform, method);
             if sig.params.iter().any(|p| p.contains_unknown()) {
                 return;
             }
@@ -1285,13 +1265,22 @@ impl Checker<'_> {
                     return true;
                 }
                 if is_raw(self.db, source) {
-                    return hir::is_subclass_of(self.db, *source_class, *target_class)
-                        || hir::is_subclass_of(self.db, *target_class, *source_class);
+                    return hir::is_subclass_from(
+                        self.db,
+                        self.platform,
+                        *source_class,
+                        *target_class,
+                    ) || hir::is_subclass_from(
+                        self.db,
+                        self.platform,
+                        *target_class,
+                        *source_class,
+                    );
                 }
                 // 非泛型的父类型没有类型实参可以传给目标类型
                 !is_generic(self.db, *source_class)
                     && *source_class != *target_class
-                    && hir::is_subclass_of(self.db, *target_class, *source_class)
+                    && hir::is_subclass_from(self.db, self.platform, *target_class, *source_class)
             }
             _ => false,
         }
@@ -1318,7 +1307,7 @@ impl Checker<'_> {
                 true
             }
             Ty::TypeParam(p) => {
-                let bounds = hir::type_param_bounds(self.db, *p);
+                let bounds = hir::type_param_bounds_from(self.db, self.platform, *p);
                 bounds.iter().any(|b| b.contains_unknown())
                     || bounds
                         .iter()
@@ -1340,6 +1329,7 @@ pub(crate) fn unchecked_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
             db,
             sema,
             file,
+            platform: view.platform,
             root: view.root.clone(),
             result: &result,
             reliable: RefCell::default(),

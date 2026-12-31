@@ -14,7 +14,8 @@ use rustc_hash::FxHashSet;
 use crate::{
     infer::hierarchy_resolved,
     lower::{
-        field_ty, method_data, method_flags, method_sig, this_ty, type_param_bounds, MethodSig,
+        class_supertypes_from, field_ty_from, method_data, method_flags, method_sig,
+        method_sig_from, this_ty, type_param_bounds, type_param_bounds_from, MethodSig,
     },
     subtype::{all_super_tys, is_subtype},
     ty::{Subst, Ty, Wildcard},
@@ -44,7 +45,7 @@ pub struct MethodCandidate {
 impl MethodCandidate {
     /// 代换后的形参类型。
     pub fn param_tys(&self, db: &dyn Db, platform: hir_def::Platform) -> Vec<Ty> {
-        let sig = method_sig(db, self.id);
+        let sig = method_sig_from(db, platform, self.id);
         if self.raw {
             return sig.params.iter().map(|p| p.erasure(db, platform)).collect();
         }
@@ -52,7 +53,7 @@ impl MethodCandidate {
     }
 
     pub fn ret_ty(&self, db: &dyn Db, platform: hir_def::Platform) -> Ty {
-        let ret = method_sig(db, self.id).ret.clone();
+        let ret = method_sig_from(db, platform, self.id).ret.clone();
         if self.raw {
             ret.erasure(db, platform)
         } else {
@@ -67,7 +68,7 @@ impl MethodCandidate {
             return (self.param_tys(db, platform), self.ret_ty(db, platform));
         }
         let subst = self.subst.map_types(|ty| ty.wildcard_bound(db, platform));
-        let sig = method_sig(db, self.id);
+        let sig = method_sig_from(db, platform, self.id);
         (
             sig.params.iter().map(|p| p.subst(&subst)).collect(),
             sig.ret.subst(&subst),
@@ -85,7 +86,7 @@ impl MethodCandidate {
         if let Some(throws) = &self.throws {
             return throws.to_vec();
         }
-        let sig = method_sig(db, self.id);
+        let sig = method_sig_from(db, platform, self.id);
         if self.raw {
             return sig.throws.iter().map(|t| t.erasure(db, platform)).collect();
         }
@@ -123,7 +124,7 @@ pub fn lookup_field(
         if let Some(idx) = field_named(db, *class, name) {
             let id = FieldId { class: *class, idx };
             let subst = Subst::for_member_access(db, platform, *class, args);
-            let declared = field_ty(db, id);
+            let declared = field_ty_from(db, platform, id);
             return Some(FieldCandidate {
                 id,
                 // 原始类型的成员类型整体擦除：`Box<T> next` 在原始 `Box` 上是 `Box`
@@ -191,7 +192,7 @@ pub fn inherited_field(
                 });
             if inherited && !found.iter().any(|field| field.id == id) {
                 let subst = Subst::for_member_access(db, platform, *current, args);
-                let declared = field_ty(db, id);
+                let declared = field_ty_from(db, platform, id);
                 found.push(FieldCandidate {
                     id,
                     ty: if raw_field_erasure(db, id, *current, args) {
@@ -208,12 +209,12 @@ pub fn inherited_field(
         // The superclass of a raw generic receiver is erased even if its
         // declaration fixes a concrete argument, e.g. Raw<T> extends Box<String>.
         if erased || raw_receiver(db, *current, args) {
-            for sup in crate::lower::class_supertypes(db, *current).iter() {
+            for sup in class_supertypes_from(db, platform, *current).iter() {
                 queue.push_back((sup.erasure(db, platform), same_path, true));
             }
         } else {
             let subst = Subst::for_class(db, platform, *current, args);
-            for sup in crate::lower::class_supertypes(db, *current).iter() {
+            for sup in class_supertypes_from(db, platform, *current).iter() {
                 queue.push_back((sup.subst(&subst), same_path, false));
             }
         }
@@ -324,7 +325,7 @@ fn same_signature(
     if other_params == params {
         return true;
     }
-    // Overloads of one name are compared pairwise: most pairs end here, without a `method_sig` lookup
+    // Overloads of one name are compared pairwise: most pairs end here, without a `method_sig_from` lookup
     if other.class == id.class || other_params.len() != params.len() {
         return false;
     }
@@ -350,23 +351,26 @@ fn overrides_by_erasure(
     kept: MethodId,
     found: MethodId,
 ) -> bool {
-    // Overloads of one class: most pairs end here, without a `method_sig` lookup
+    // Overloads of one class: most pairs end here, without a `method_sig_from` lookup
     if kept.class == found.class {
         return false;
     }
     let erased = |method: MethodId| {
-        let sig = method_sig(db, method);
+        let sig = method_sig_from(db, platform, method);
         sig.n_type_params == 0
             && sig
                 .params
                 .iter()
                 .all(|p| !p.contains_unknown() && p.erasure(db, platform) == *p)
     };
-    let (kept_sig, found_sig) = (method_sig(db, kept), method_sig(db, found));
+    let (kept_sig, found_sig) = (
+        method_sig_from(db, platform, kept),
+        method_sig_from(db, platform, found),
+    );
     if kept_sig.params.len() != found_sig.params.len() || kept_sig.params == found_sig.params {
         return false;
     }
-    let related = hir_def::is_subclass_of(db, kept.class, found.class);
+    let related = hir_def::is_subclass_from(db, platform, kept.class, found.class);
     let from = if related {
         Some(kept.class)
     } else {
@@ -379,11 +383,11 @@ fn overrides_by_erasure(
             return false;
         };
         let subst = Subst::for_receiver(db, platform, &view);
-        method_sig(db, sup)
+        method_sig_from(db, platform, sup)
             .params
             .iter()
             .map(|p| p.subst(&subst).erasure(db, platform))
-            .eq(method_sig(db, sub).params.iter().cloned())
+            .eq(method_sig_from(db, platform, sub).params.iter().cloned())
     };
     same(kept, found) || !related && same(found, kept)
 }
@@ -445,7 +449,7 @@ fn common_throws(
             .chain(others.iter().copied())
             .any(|sub| {
                 sub.id.class != other.id.class
-                    && hir_def::is_subclass_of(db, sub.id.class, other.id.class)
+                    && hir_def::is_subclass_from(db, platform, sub.id.class, other.id.class)
             })
     };
     let unrelated: Vec<&MethodCandidate> = others
@@ -453,13 +457,14 @@ fn common_throws(
         .copied()
         .filter(|other| other.id.class != kept.id.class && !overridden(other))
         .collect();
-    let declared = |method: &MethodCandidate| method_sig(db, method.id).throws.clone();
+    let declared =
+        |method: &MethodCandidate| method_sig_from(db, platform, method.id).throws.clone();
     if unrelated.is_empty() {
         // For `close()` of a resource, which otherwise takes the first bound that declares it: in
         // `<T extends AutoCloseable & Closeable>` the last one is the most specific
         let overrides_all = others.iter().all(|other| {
             other.id.class != kept.id.class
-                && hir_def::is_subclass_of(db, kept.id.class, other.id.class)
+                && hir_def::is_subclass_from(db, platform, kept.id.class, other.id.class)
         });
         let throws = declared(kept);
         return (matches!(receiver, Ty::TypeParam(_))
@@ -471,7 +476,7 @@ fn common_throws(
         return None;
     }
     let is_interface = |class: ClassId| class_header(db, class).is_some_and(|d| d.is_interface());
-    let sig = method_sig(db, kept.id);
+    let sig = method_sig_from(db, platform, kept.id);
     let erased = |sig: &MethodSig| -> Vec<Ty> {
         sig.params.iter().map(|p| p.erasure(db, platform)).collect()
     };
@@ -484,7 +489,7 @@ fn common_throws(
     };
     let selected_together = public_abstract(kept)
         && unrelated.iter().all(|other| {
-            let other_sig = method_sig(db, other.id);
+            let other_sig = method_sig_from(db, platform, other.id);
             public_abstract(other)
                 && other_sig.n_type_params == sig.n_type_params
                 && other_sig.varargs == sig.varargs
@@ -598,7 +603,7 @@ fn inherited_wins(
     // 覆写 `Node` 的 `Spliterator<T> spliterator()`）
     if !is_interface(existing.id.class)
         || !is_interface(found.id.class)
-        || hir_def::is_subclass_of(db, existing.id.class, found.id.class)
+        || hir_def::is_subclass_from(db, platform, existing.id.class, found.id.class)
     {
         return false;
     }
@@ -626,7 +631,7 @@ fn sub_interface_overrides(
     if sub.class == sup.class
         || !is_interface(sub.class)
         || !is_interface(sup.class)
-        || !hir_def::is_subclass_of(db, sub.class, sup.class)
+        || !hir_def::is_subclass_from(db, platform, sub.class, sup.class)
     {
         return false;
     }
@@ -635,7 +640,10 @@ fn sub_interface_overrides(
             flags.visibility() != hir_def::Visibility::Private && !flags.is_static()
         })
     };
-    let (sub_sig, sup_sig) = (method_sig(db, sub), method_sig(db, sup));
+    let (sub_sig, sup_sig) = (
+        method_sig_from(db, platform, sub),
+        method_sig_from(db, platform, sup),
+    );
     if !inherited(sub)
         || !inherited(sup)
         || sub_sig.n_type_params != 0
@@ -721,9 +729,9 @@ pub fn all_fields_matching(
             res.push(FieldCandidate {
                 id,
                 ty: if raw_field_erasure(db, id, *class, args) {
-                    field_ty(db, id).erasure(db, platform)
+                    field_ty_from(db, platform, id).erasure(db, platform)
                 } else {
-                    field_ty(db, id).subst(&subst)
+                    field_ty_from(db, platform, id).subst(&subst)
                 },
             });
         }
@@ -824,7 +832,7 @@ pub fn functional_method(
     ty: &Ty,
 ) -> Option<MethodCandidate> {
     let class = ty.as_class()?;
-    let id = functional_method_id(db, hir_def::ClassKey::new(db, class))?;
+    let id = functional_method_from(db, platform, class)?;
     Some(functional_candidate(db, platform, ty, id))
 }
 
@@ -836,8 +844,42 @@ pub fn generic_functional_method(
     ty: &Ty,
 ) -> Option<MethodCandidate> {
     let class = ty.as_class()?;
-    let id = generic_functional_method_id(db, hir_def::ClassKey::new(db, class))?;
+    let id = if has_own_supers(db, platform, class) {
+        seen_abstract_method(db, base_db::workspace(db), platform, class)
+            .filter(|id| method_sig(db, *id).n_type_params != 0)?
+    } else {
+        generic_functional_method_id(db, hir_def::ClassKey::new(db, class))?
+    };
     Some(functional_candidate(db, platform, ty, id))
+}
+
+fn functional_method_from(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    class: ClassId,
+) -> Option<MethodId> {
+    if has_own_supers(db, platform, class) {
+        seen_abstract_method(db, base_db::workspace(db), platform, class)
+    } else {
+        functional_method_id(db, hir_def::ClassKey::new(db, class))
+    }
+}
+
+/// Whether the code of `platform` sees other supertypes of `class` than its declaration does.
+fn has_own_supers(db: &dyn Db, platform: hir_def::Platform, class: ClassId) -> bool {
+    platform.has_seat()
+        && hir_def::all_supers_from(db, platform, class) != hir_def::all_supers(db, class)
+}
+
+/// [`functional_method_id`] for the supertypes that the code of `platform` sees.
+#[salsa::tracked(returns(clone))]
+fn seen_abstract_method(
+    db: &dyn Db,
+    _workspace: base_db::Workspace,
+    platform: hir_def::Platform,
+    class: ClassId,
+) -> Option<MethodId> {
+    single_abstract_method(db, platform, class)
 }
 
 /// 在 `ty` 的父类型链上找到声明 `id` 的那个接口，代入类型实参。
@@ -937,7 +979,7 @@ fn canonical_params(params: &[Ty], method: MethodId, class: ClassId) -> Vec<Ty> 
 #[salsa::tracked(returns(clone))]
 fn functional_method_id<'db>(db: &'db dyn Db, key: hir_def::ClassKey<'db>) -> Option<MethodId> {
     // 泛型抽象方法也返回：形参类型还要用它来“绑定”，是否合法由调用处的诊断判断
-    single_abstract_method(db, key.id(db))
+    single_abstract_method(db, hir_def::Platform::of_class(db, key.id(db)), key.id(db))
 }
 
 /// 唯一抽象方法是泛型方法时返回它（诊断用）。
@@ -946,14 +988,16 @@ fn generic_functional_method_id<'db>(
     db: &'db dyn Db,
     key: hir_def::ClassKey<'db>,
 ) -> Option<MethodId> {
-    let id = single_abstract_method(db, key.id(db))?;
+    let id = single_abstract_method(db, hir_def::Platform::of_class(db, key.id(db)), key.id(db))?;
     (method_sig(db, id).n_type_params != 0).then_some(id)
 }
 
-fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
+fn single_abstract_method(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    class: ClassId,
+) -> Option<MethodId> {
     let data = class_data(db, class)?;
-    // 只看接口的声明：父类型里的 JDK 名字在声明它的平台里解析
-    let platform = hir_def::Platform::of_class(db, class);
     if data.kind != ClassKind::Interface || data.flags.contains(Modifiers::SEALED) {
         return None;
     }
@@ -973,7 +1017,7 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
         }
     };
 
-    let all_supers = hir_def::all_supers(db, class);
+    let all_supers = hir_def::all_supers_from(db, platform, class);
     let supers = std::iter::once(class).chain(all_supers.iter().copied());
     for sup_class in supers {
         let Some(sup_data) = class_data(db, sup_class) else {
@@ -991,19 +1035,19 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
                 class: sup_class,
                 idx: idx as u32,
             };
-            let params: Vec<Ty> = method_sig(db, id)
+            let params: Vec<Ty> = method_sig_from(db, platform, id)
                 .params
                 .iter()
                 .map(|param| param.subst(&subst))
                 .collect();
-            let sig = method_sig(db, id);
+            let sig = method_sig_from(db, platform, id);
             let owner = GenericOwner::Method(id);
             // 另一个方法里序号相同的类型参数对应 `own` 里的
             let own = (0..sig.n_type_params)
                 .map(|idx| TypeParamId { owner, idx })
                 .collect();
             let bounds: Vec<Vec<Ty>> = (0..sig.n_type_params)
-                .map(|idx| type_param_bounds(db, TypeParamId { owner, idx }))
+                .map(|idx| type_param_bounds_from(db, platform, TypeParamId { owner, idx }))
                 .map(|bounds| bounds.iter().map(|bound| bound.subst(&subst)).collect())
                 .collect();
             let ret = sig.ret.subst(&subst);
@@ -1030,7 +1074,7 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
             let implemented = |m: &InterfaceMethod| {
                 !m.is_abstract
                     && m.key == key
-                    && !hir_def::is_subclass_of(db, sup_class, m.id.class)
+                    && !hir_def::is_subclass_from(db, platform, sup_class, m.id.class)
             };
             let unimplemented = is_abstract
                 && !is_object_method(db, platform, &method.name, &params)
@@ -1054,8 +1098,8 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
     let overridden = |m: &InterfaceMethod| {
         methods.iter().any(|n| {
             n.id.class != m.id.class
-                && (!n.is_abstract && n.key == m.key || is_raw_form(db, n, m))
-                && hir_def::is_subclass_of(db, n.id.class, m.id.class)
+                && (!n.is_abstract && n.key == m.key || is_raw_form(db, platform, n, m))
+                && hir_def::is_subclass_from(db, platform, n.id.class, m.id.class)
         })
     };
     let left: Vec<&InterfaceMethod> = methods
@@ -1065,7 +1109,9 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
     // 几个声明合成一个函数类型：其中一个的签名是其余各个的子签名，返回类型也能代替它们的（JLS §9.8）
     let represents = |n: &InterfaceMethod| {
         left.iter().all(|m| {
-            (n.key == m.key || is_raw_form(db, n, m) && method_sig(db, m.id).throws.is_empty())
+            (n.key == m.key
+                || is_raw_form(db, platform, n, m)
+                    && method_sig_from(db, platform, m.id).throws.is_empty())
                 && return_fits(db, platform, n, m)
         })
     };
@@ -1171,8 +1217,13 @@ fn return_fits(
 
 /// `n` 的形参写出来就是 `m` 的形参擦除后的样子，它的签名是 `m` 的子签名（JLS §8.4.2）。
 /// 说不准时返回 `false`。
-fn is_raw_form(db: &dyn Db, n: &InterfaceMethod, m: &InterfaceMethod) -> bool {
-    let declared = method_sig(db, n.id);
+fn is_raw_form(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    n: &InterfaceMethod,
+    m: &InterfaceMethod,
+) -> bool {
+    let declared = method_sig_from(db, platform, n.id);
     n.key.name == m.key.name
         && n.key != m.key
         && declared.n_type_params == 0
@@ -1187,6 +1238,18 @@ pub fn is_accessible(
     declaring_class: ClassId,
     from_class: Option<ClassId>,
 ) -> bool {
+    let platform = hir_def::Platform::of_workspace(db);
+    is_accessible_from(db, platform, flags, declaring_class, from_class)
+}
+
+/// [`is_accessible`] with the superclasses that code on `platform` compiles against.
+pub fn is_accessible_from(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    flags: Modifiers,
+    declaring_class: ClassId,
+    from_class: Option<ClassId>,
+) -> bool {
     use hir_def::Visibility;
     let Some(from) = from_class else {
         return flags.visibility() == Visibility::Public;
@@ -1197,8 +1260,8 @@ pub fn is_accessible(
         Visibility::Package => same_package(db, declaring_class, from),
         Visibility::Protected => {
             same_package(db, declaring_class, from)
-                || hir_def::is_subclass_of(db, from, declaring_class)
-                || hir_def::is_subclass_of(db, outermost_class(db, from), declaring_class)
+                || extends(db, platform, from, declaring_class)
+                || extends(db, platform, outermost_class(db, from), declaring_class)
         }
     }
 }
@@ -1249,7 +1312,20 @@ pub fn is_accessible_via(
     from_class: Option<ClassId>,
     receiver: &Ty,
 ) -> bool {
-    if !is_accessible(db, flags, declaring_class, from_class) {
+    let platform = hir_def::Platform::of_workspace(db);
+    is_accessible_via_from(db, platform, flags, declaring_class, from_class, receiver)
+}
+
+/// [`is_accessible_via`] with the superclasses that code on `platform` compiles against.
+pub fn is_accessible_via_from(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    flags: Modifiers,
+    declaring_class: ClassId,
+    from_class: Option<ClassId>,
+    receiver: &Ty,
+) -> bool {
+    if !is_accessible_from(db, platform, flags, declaring_class, from_class) {
         return false;
     }
     let (Some(from), Ty::Class(receiver, _)) = (from_class, receiver) else {
@@ -1264,7 +1340,7 @@ pub fn is_accessible_via(
     let outer = outermost_class(db, from);
     [from, outer]
         .into_iter()
-        .any(|class| *receiver == class || hir_def::is_subclass_of(db, *receiver, class))
+        .any(|class| *receiver == class || extends(db, platform, *receiver, class))
 }
 
 pub(crate) fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
@@ -1275,4 +1351,13 @@ pub(crate) fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
 
 fn outermost_class(db: &dyn Db, class: ClassId) -> ClassId {
     hir_def::outermost_class(db, class)
+}
+
+/// On a platform with a seat any copy of the superclass will do: `sup` can be the copy that is exchanged.
+fn extends(db: &dyn Db, platform: hir_def::Platform, sub: ClassId, sup: ClassId) -> bool {
+    if !platform.has_seat() {
+        return hir_def::is_subclass_of(db, sub, sup);
+    }
+    let supers = hir_def::all_supers_from(db, platform, sub);
+    sub == sup || (supers.iter()).any(|class| crate::subtype::same_class(db, *class, sup))
 }

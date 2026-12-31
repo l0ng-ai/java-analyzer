@@ -13,7 +13,7 @@ use crate::{
         },
         InferCtx, LocalKind,
     },
-    lower::{method_sig, this_ty, type_param_bounds},
+    lower::{method_sig, method_sig_from, this_ty, type_param_bounds_from},
     members::{functional_method, MethodCandidate},
     subtype::find_super_keeping_raw,
     ty::{narrowest, Subst, Ty, Wildcard},
@@ -124,7 +124,7 @@ impl InferCtx<'_> {
                 .and_then(|i| i.chosen);
             if let (Some(list), Some(ctor)) = (list, chosen.filter(|m| m.class == class)) {
                 let args: Vec<ast::Expr> = list.args().map(unparen_lambda).collect();
-                let sig = method_sig(self.db, ctor);
+                let sig = method_sig_from(self.db, self.platform, ctor);
                 if sig.n_type_params == 0 && !sig.varargs {
                     for (idx, arg) in args.iter().enumerate() {
                         let formal = formal(&sig.params, idx, false).subst(&theta);
@@ -220,7 +220,7 @@ impl InferCtx<'_> {
         if candidate.raw {
             return false;
         }
-        let sig = method_sig(self.db, method);
+        let sig = method_sig_from(self.db, self.platform, method);
         let class = diamond.then_some(method.class);
         let ret = match class {
             Some(c) => self.constructed(expr, c),
@@ -549,7 +549,7 @@ impl InferCtx<'_> {
         let Some(method) = functional_method(self.db, self.platform, target) else {
             return;
         };
-        let vars: Vec<TypeParamId> = method_sig(self.db, method.id)
+        let vars: Vec<TypeParamId> = method_sig_from(self.db, self.platform, method.id)
             .throws
             .iter()
             .flat_map(|t| vars_of(&t.subst(&method.subst)))
@@ -587,7 +587,9 @@ impl InferCtx<'_> {
                 owner: GenericOwner::Class(*class),
                 idx: idx as u32,
             };
-            type_param_bounds(self.db, own).iter().all(|b| *b == object)
+            type_param_bounds_from(self.db, self.platform, own)
+                .iter()
+                .all(|b| *b == object)
         };
         let args = args.iter().enumerate().map(|(idx, arg)| match arg {
             Ty::Wildcard(Wildcard::Extends(b) | Wildcard::Super(b)) if plain(idx) => (**b).clone(),
@@ -889,7 +891,7 @@ impl InferCtx<'_> {
         theta: &Subst,
     ) {
         for (param, var) in params {
-            for bound in type_param_bounds(self.db, *param).iter() {
+            for bound in type_param_bounds_from(self.db, self.platform, *param).iter() {
                 self.add_bound(s, *var, BoundKind::Upper, bound.subst(class).subst(theta));
             }
         }
@@ -913,7 +915,7 @@ impl InferCtx<'_> {
         let Some(Resolution::Method(id)) = key.and_then(|k| self.result.resolutions.get(&k)) else {
             return false;
         };
-        let sig = method_sig(self.db, *id);
+        let sig = method_sig_from(self.db, self.platform, *id);
         sig.n_type_params > 0
             && sig.ret.mentions_params_of(GenericOwner::Method(*id))
             && !written_type_args(mref).any(|_| true)
@@ -933,7 +935,7 @@ impl InferCtx<'_> {
         let Some(Resolution::Method(id)) = self.result.resolutions.get(&key) else {
             return None;
         };
-        let sig = method_sig(self.db, *id);
+        let sig = method_sig_from(self.db, self.platform, *id);
         let expand = |params: &[Ty], given: &[Ty]| -> Option<Vec<Ty>> {
             let arity = given.len();
             // the last value is the array itself, or one of its elements (JLS 15.12.2.4)
@@ -1072,7 +1074,7 @@ impl InferCtx<'_> {
         given: &[Ty],
     ) -> bool {
         let id = candidate.id;
-        let sig = method_sig(self.db, id);
+        let sig = method_sig_from(self.db, self.platform, id);
         let is_static =
             crate::lower::method_flags(self.db, id).is_some_and(|flags| flags.is_static());
         // the first value is the receiver of an instance method that a type names
@@ -1142,7 +1144,7 @@ impl InferCtx<'_> {
                         .is_some_and(|t| raw_generic(self.db, t, true))
                     && {
                         // its members are those of the parameterization that the first value gives
-                        let sig = method_sig(self.db, *id);
+                        let sig = method_sig_from(self.db, self.platform, *id);
                         let mut all = sig.params.iter().chain([&sig.ret]);
                         let name = mref.name_ref().map(|n| n.text());
                         !name.is_some_and(|n| is_get_class(self.db, *id, &n))

@@ -95,6 +95,11 @@ impl<'db> Semantics<'db> {
         }
     }
 
+    /// 文件的平台。
+    pub fn platform(&self, file: SourceFile) -> hir_def::Platform {
+        hir_def::Platform::of_file(self.db, file)
+    }
+
     /// 体的推断结果。在体的语法树上工作时，这个体的结果换算到树里的位置。
     pub fn infer(&self, body: BodyId) -> Arc<InferenceResult> {
         match &self.detached {
@@ -677,7 +682,7 @@ impl<'db> Semantics<'db> {
                     Some(TypeNs::TypeParam(param)) => Some(Definition::TypeParam(param)),
                     None => {
                         let package = segments.join("/");
-                        package_exists(db, hir_def::Platform::of_file(db, file), &package)
+                        package_exists(db, self.platform(file), &package)
                             .then(|| Definition::Package(SmolStr::new(package)))
                     }
                 }
@@ -746,7 +751,7 @@ impl<'db> Semantics<'db> {
         let Definition::Package(package) = self.classify_name_ref(file, &qualifier)? else {
             return None;
         };
-        let platform = hir_def::Platform::of_file(self.db, file);
+        let platform = self.platform(file);
         let binary_name = format!("{package}/{}", name_ref.text());
         hir_def::lookup_class(self.db, platform, &binary_name).map(Definition::Class)
     }
@@ -758,7 +763,7 @@ impl<'db> Semantics<'db> {
         file: SourceFile,
         name_ref: &ast::NameRef,
     ) -> Option<Definition> {
-        let platform = hir_def::Platform::of_file(self.db, file);
+        let platform = self.platform(file);
         let node = name_ref.syntax();
         node.ancestors()
             .find(|n| n.kind() == SyntaxKind::ANNOTATION_ARG_LIST)?;
@@ -777,7 +782,7 @@ impl<'db> Semantics<'db> {
 
     /// 限定名 `a.b.C.FIELD` 里 `.` 前面的部分：类或包。
     fn annotation_qualifier(&self, file: SourceFile, expr: &SyntaxNode) -> Option<Definition> {
-        let platform = hir_def::Platform::of_file(self.db, file);
+        let platform = self.platform(file);
         let def = match expr.kind() {
             SyntaxKind::NAME_EXPR => {
                 let name_ref = expr.children().find_map(ast::NameRef::cast)?;
@@ -832,7 +837,7 @@ impl<'db> Semantics<'db> {
         name: &str,
     ) -> Option<Definition> {
         let db = self.db;
-        let platform = hir_def::Platform::of_file(db, file);
+        let platform = self.platform(file);
         let scope = self.type_scope(file, node);
         let mut class = scope.class;
         while let Some(current) = class {
@@ -880,7 +885,7 @@ impl<'db> Semantics<'db> {
         segments: &[Name],
     ) -> Option<Definition> {
         let db = self.db;
-        let platform = hir_def::Platform::of_file(db, file);
+        let platform = self.platform(file);
         // 模块名不是包或类
         if import.is_module() {
             return None;

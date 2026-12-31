@@ -4,7 +4,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use base_db::{Db, Workspace};
-use hir::{class_header, class_supertypes, ClassId, GenericOwner, Platform, Subst, Ty, Wildcard};
+use hir::{class_header, ClassId, GenericOwner, Platform, Subst, Ty, Wildcard};
 use ide_db::overrides::same_ty;
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::TextRange;
@@ -20,7 +20,7 @@ pub(crate) fn diagnose(
 ) {
     // Object provides no generic superinterfaces. Most classes have at
     // most one other parent, so avoid creating a diagnostic query for them.
-    let direct = hir::direct_supers(db, class);
+    let direct = hir::direct_supers_from(db, platform, class);
     if direct.len() < 2
         || (direct.len() == 2
             && direct
@@ -52,10 +52,15 @@ pub(crate) fn diagnose(
 /// Keep just the relevant erased identities; this is shared by all children
 /// of a parent. Ordinary non-generic hierarchies never need substitution.
 #[salsa::tracked(returns(clone))]
-fn generic_interfaces(db: &dyn Db, _ws: Workspace, class: ClassId) -> Arc<Vec<ClassId>> {
+fn generic_interfaces(
+    db: &dyn Db,
+    _ws: Workspace,
+    platform: Platform,
+    class: ClassId,
+) -> Arc<Vec<ClassId>> {
     Arc::new(
         std::iter::once(class)
-            .chain(hir::all_supers(db, class).iter().copied())
+            .chain(hir::all_supers_from(db, platform, class).iter().copied())
             .filter(|&id| {
                 class_header(db, id).is_some_and(|d| d.is_interface() && !d.type_params.is_empty())
             })
@@ -70,7 +75,7 @@ fn conflicting_interfaces(
     platform: Platform,
     class: ClassId,
 ) -> Option<(ClassId, Ty, Ty)> {
-    let direct = hir::direct_supers(db, class);
+    let direct = hir::direct_supers_from(db, platform, class);
     if direct.len() < 2 {
         return None;
     }
@@ -80,12 +85,12 @@ fn conflicting_interfaces(
     // all-super-types traversal would lose the second instantiation.
     let mut first_parent = FxHashMap::default();
     for &parent in direct.iter() {
-        for &target in generic_interfaces(db, ws, parent).iter() {
+        for &target in generic_interfaces(db, ws, platform, parent).iter() {
             let previous = *first_parent.entry(target).or_insert(parent);
             if previous == parent {
                 continue;
             }
-            let supers = class_supertypes(db, class);
+            let supers = hir::class_supertypes_from(db, platform, class);
             let Some(first_ty) = supers.iter().find(|ty| ty.as_class() == Some(previous)) else {
                 continue;
             };
@@ -137,7 +142,7 @@ fn project_interface(db: &dyn Db, platform: Platform, parent: &Ty, target: Class
         if !seen.insert(*class) {
             continue;
         }
-        let supers = class_supertypes(db, *class);
+        let supers = hir::class_supertypes_from(db, platform, *class);
         if erased {
             queue.extend(
                 supers
@@ -170,21 +175,23 @@ fn reliable_hierarchy(db: &dyn Db, platform: Platform, root: ClassId) -> bool {
         return false;
     }
     std::iter::once(root)
-        .chain(hir::all_supers(db, root).iter().copied())
+        .chain(hir::all_supers_from(db, platform, root).iter().copied())
         .all(|class| {
             reliable_class(db, platform, class)
-                && class_supertypes(db, class).iter().all(|ty| {
-                    let Ty::Class(parent, args) = ty else {
-                        return false;
-                    };
-                    // Reject malformed arities instead of relying on the
-                    // substitution fallback, and avoid cycles.
-                    !ty.contains_unknown()
-                        && class_header(db, *parent).is_some_and(|data| {
-                            args.is_empty() || args.len() == data.type_params.len()
-                        })
-                        && !hir::all_supers(db, *parent).contains(&class)
-                })
+                && hir::class_supertypes_from(db, platform, class)
+                    .iter()
+                    .all(|ty| {
+                        let Ty::Class(parent, args) = ty else {
+                            return false;
+                        };
+                        // Reject malformed arities instead of relying on the
+                        // substitution fallback, and avoid cycles.
+                        !ty.contains_unknown()
+                            && class_header(db, *parent).is_some_and(|data| {
+                                args.is_empty() || args.len() == data.type_params.len()
+                            })
+                            && !hir::all_supers_from(db, platform, *parent).contains(&class)
+                    })
         })
 }
 

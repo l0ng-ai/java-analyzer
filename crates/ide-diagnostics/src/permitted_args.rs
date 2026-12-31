@@ -3,8 +3,8 @@
 
 use base_db::Db;
 use hir::{
-    class_header, find_super_keeping_raw, is_subtype, type_param_bounds, ClassId, GenericOwner,
-    Platform, Ty, TypeParamId, Wildcard,
+    class_header, find_super_keeping_raw, is_subtype, type_param_bounds_from, ClassId,
+    GenericOwner, Platform, Ty, TypeParamId, Wildcard,
 };
 
 use crate::{
@@ -65,7 +65,7 @@ impl Matcher<'_> {
             }
             // javac still asks for the subtype when the type variable has several bounds
             (Ty::Class(..) | Ty::Array(_), Ty::TypeParam(param)) => {
-                match type_param_bounds(self.db, *param).as_slice() {
+                match type_param_bounds_from(self.db, self.platform, *param).as_slice() {
                     [bound] => self.outside(formal, bound),
                     _ => false,
                 }
@@ -134,12 +134,12 @@ impl Matcher<'_> {
             return true;
         }
         self.bindings.push((param, actual.clone()));
-        type_param_bounds(self.db, param)
+        type_param_bounds_from(self.db, self.platform, param)
             .iter()
             .any(|bound| match actual {
                 Ty::Class(..) | Ty::Array(_) => self.outside(actual, bound),
                 Ty::Wildcard(Wildcard::Super(lower)) => self.outside(lower, bound),
-                Ty::TypeParam(actual) => type_param_bounds(self.db, *actual)
+                Ty::TypeParam(actual) => type_param_bounds_from(self.db, self.platform, *actual)
                     .iter()
                     .any(|upper| self.disjoint_bounds(upper, bound)),
                 _ => false,
@@ -168,7 +168,7 @@ impl Matcher<'_> {
         match (ty, bound) {
             (_, Ty::Intersection(parts)) => parts.iter().any(|part| self.outside(ty, part)),
             (Ty::Class(..) | Ty::Array(_), Ty::TypeParam(param)) => {
-                type_param_bounds(self.db, *param)
+                type_param_bounds_from(self.db, self.platform, *param)
                     .iter()
                     .any(|bound| self.outside(ty, bound))
             }

@@ -1374,7 +1374,7 @@ fn unresolved_qualified_names(
     known: &FxHashSet<String>,
     anchor: &SyntaxNode,
 ) -> Option<Diagnostic> {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     enum Prefix {
         Class(hir::ClassId),
         /// 包名，以及它是不是已知的包（`java` 这样只有子包的前缀不一定登记过）
@@ -1411,7 +1411,7 @@ fn unresolved_qualified_names(
             Prefix::Class(class) => match hir::member_type(db, class, &text) {
                 Some(member) => Prefix::Class(member),
                 None => {
-                    let supers = hir::all_supers(db, class);
+                    let supers = hir::all_supers_from(db, platform, class);
                     let mut classes = std::iter::once(class).chain(supers.iter().copied());
                     if !hierarchy_is_resolved(db, class)
                         || typeck::lombok_involved(db, class)

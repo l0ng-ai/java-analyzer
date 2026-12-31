@@ -32,7 +32,10 @@ use syntax::{
 };
 
 use crate::{
-    lower::{class_supertypes, field_ty, lower_type_ref, method_sig, this_ty},
+    lower::{
+        class_supertypes_from, field_ty_from, lower_type_ref, method_sig, method_sig_from, this_ty,
+        type_param_bounds_from,
+    },
     members::MethodCandidate,
     record_pattern::record_component_types,
     subtype::{find_super, is_assignable, lub},
@@ -883,7 +886,7 @@ pub(crate) fn infer_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<Body
     let Some(node) = source.body_node(&root) else {
         return Arc::default();
     };
-    let mut cx = InferCtx::new(db, &source, body);
+    let mut cx = InferCtx::new(db, &source, body, Platform::of_file(db, source.file));
     cx.infer_body(body, &node);
     cx.drop_enum_label_diagnostics(&node);
     cx.drop_enum_label_resolutions(&node);
@@ -909,7 +912,12 @@ pub fn infer_annotation_value(
         return InferenceResult::default();
     };
     // 没有对应的体：推断只用到它所在的类
-    let mut cx = InferCtx::new(db, &source, BodyId::Initializer { class, idx: 0 });
+    let mut cx = InferCtx::new(
+        db,
+        &source,
+        BodyId::Initializer { class, idx: 0 },
+        Platform::of_file(db, file),
+    );
     cx.infer_expr(&value, None);
     InferenceResult::new(Arc::new(cx.result.finish()), offset)
 }
@@ -1052,13 +1060,17 @@ fn static_imports(db: &dyn Db, file: SourceFile) -> Vec<hir_def::Import> {
 }
 
 impl<'a> InferCtx<'a> {
-    fn new(db: &'a dyn Db, source: &'a BodySource, body: BodyId) -> InferCtx<'a> {
+    fn new(
+        db: &'a dyn Db,
+        source: &'a BodySource,
+        body: BodyId,
+        platform: Platform,
+    ) -> InferCtx<'a> {
         let class = body.class();
         let scope = match body {
             BodyId::Method(m) => TypeScope::method(db, m),
             _ => TypeScope::class(db, class),
         };
-        let platform = Platform::of_file(db, source.file);
         let no_jdk = Ty::object(db, platform).is_unknown();
         let (receiver, extension_methods) =
             body_class_context(db, hir_def::ClassKey::new(db, class));
@@ -1127,7 +1139,7 @@ impl<'a> InferCtx<'a> {
         self.pattern_scopes = pattern_scope::pattern_scopes(node);
         match body {
             BodyId::Method(method) => {
-                let sig = method_sig(self.db, method);
+                let sig = method_sig_from(self.db, self.platform, method);
                 if let Some(decl) = ast::MethodDecl::cast(node.clone()) {
                     self.declare_params(decl.param_list(), &sig.params);
                     self.ret_expected.push(Some(sig.ret.clone()));
@@ -1159,7 +1171,7 @@ impl<'a> InferCtx<'a> {
                 }
             }
             BodyId::Field(field) => {
-                let ty = field_ty(self.db, field);
+                let ty = field_ty_from(self.db, self.platform, field);
                 if let Some(declarator) = ast::VariableDeclarator::cast(node.clone()) {
                     if let Some(init) = declarator.initializer() {
                         let actual = self.infer_expr(&init, Some(&ty));
@@ -1485,7 +1497,9 @@ impl<'a> InferCtx<'a> {
         match self.this_ty() {
             Ty::Class(class, args) => {
                 let subst = crate::ty::Subst::for_class(self.db, self.platform, class, &args);
-                let first = class_supertypes(self.db, class).first().cloned();
+                let first = class_supertypes_from(self.db, self.platform, class)
+                    .first()
+                    .cloned();
                 let is_superclass = |ty: &Ty| {
                     ty.as_class()
                         .and_then(|c| hir_def::class_header(self.db, c))
@@ -2137,7 +2151,7 @@ impl<'a> InferCtx<'a> {
         // 只有 int 及更窄的整型字段才是 int 常量表达式（long 会改变表达式的类型，
         // 包装类不是常量变量）
         if !matches!(
-            crate::lower::field_ty(self.db, field).as_primitive(),
+            field_ty_from(self.db, self.platform, field).as_primitive(),
             Some(
                 hir_def::PrimitiveType::Byte
                     | hir_def::PrimitiveType::Short
@@ -2396,7 +2410,7 @@ impl<'a> InferCtx<'a> {
                 if !declared {
                     return false;
                 }
-                let bounds = crate::lower::type_param_bounds(self.db, *param);
+                let bounds = type_param_bounds_from(self.db, self.platform, *param);
                 if bounds.is_empty() {
                     self.resource_bounds_exclude(
                         &Ty::object(self.db, self.platform),
@@ -3352,7 +3366,7 @@ impl<'a> InferCtx<'a> {
                 ast::Member::MethodDecl(method) => {
                     let id = class.and_then(|class| self.declared_method(class, method.syntax()));
                     let ret = match id {
-                        Some(id) => method_sig(self.db, id).ret.clone(),
+                        Some(id) => method_sig_from(self.db, self.platform, id).ret.clone(),
                         None => method
                             .return_type()
                             .map_or(Ty::Unknown, |t| self.lower_ty(&t)),
@@ -3401,7 +3415,7 @@ impl<'a> InferCtx<'a> {
         let saved_scope = self.scope;
         let sig = method.map(|method| {
             self.scope.method = Some(method);
-            method_sig(self.db, method)
+            method_sig_from(self.db, self.platform, method)
         });
         self.push_scope();
         if let Some(params) = params {

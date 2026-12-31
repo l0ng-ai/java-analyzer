@@ -17,7 +17,7 @@ use syntax::{
 use self::{bounds::*, poly_args::*};
 use super::{is_diamond_new_expr, own_return_values, unparen_lambda, InferCtx};
 use crate::{
-    lower::{method_sig, this_ty},
+    lower::{method_sig_from, this_ty},
     members::MethodCandidate,
     method_resolution::Call,
     ty::{Subst, Ty, Wildcard},
@@ -610,7 +610,7 @@ impl InferCtx<'_> {
                     && i.candidates
                         .iter()
                         .filter(|c| {
-                            let sig = method_sig(self.db, c.id);
+                            let sig = method_sig_from(self.db, self.platform, c.id);
                             if sig.varargs {
                                 n_args + 1 >= sig.params.len()
                             } else {
@@ -916,7 +916,7 @@ impl InferCtx<'_> {
         let raw_args = args.iter().any(|a| {
             let ty = self.result.type_of(a.syntax().text_range());
             matches!(ty.map(innermost), Some(Ty::Class(c, own)) if own.is_empty()
-                && crate::subtype::involves_raw(self.db, &Ty::class(*c)))
+                && crate::subtype::involves_raw(self.db, self.platform, &Ty::class(*c)))
         }) && call.sig.params.iter().any(|p| {
             let formal = p.subst(&call.receiver_subst);
             !innermost(&formal).type_args().is_empty()

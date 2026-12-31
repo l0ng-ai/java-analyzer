@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use base_db::Db;
 use hir_def::{
-    class_data, class_header, lookup_class_in_scope, resolve_type_param, resolve_type_path,
-    ClassId, FieldId, FieldRef, GenericOwner, MethodId, MethodRef, Modifiers, Platform, TypeNs,
-    TypeParamId, TypeRef, TypeScope, WildcardBound,
+    class_data, class_header, class_seen_from, lookup_class_in_scope, resolve_type_param,
+    resolve_type_path, ClassId, FieldId, FieldRef, GenericOwner, MethodId, MethodRef, Modifiers,
+    Platform, TypeNs, TypeParamId, TypeRef, TypeScope, WildcardBound,
 };
 
 use crate::ty::{Ty, Wildcard};
@@ -475,4 +475,66 @@ fn type_param_bounds_tracked(
             .map(|b| lower_type_ref(db, &scope, b))
             .collect(),
     )
+}
+
+/// `ty`, read from a declaration, with the copies of its classes that the module of `platform` compiles
+/// against, see [`Platform::has_seat`].
+fn see(db: &dyn Db, platform: Platform, ty: &Ty) -> Ty {
+    let list = |tys: &[Ty]| tys.iter().map(|ty| see(db, platform, ty)).collect();
+    let boxed = |ty: &Ty| Arc::new(see(db, platform, ty));
+    match ty {
+        Ty::Class(class, args) => Ty::Class(class_seen_from(db, platform, *class), list(args)),
+        Ty::Array(element) => Ty::Array(boxed(element)),
+        Ty::Intersection(parts) => Ty::Intersection(list(parts)),
+        Ty::Wildcard(Wildcard::Extends(bound)) => Ty::Wildcard(Wildcard::Extends(boxed(bound))),
+        Ty::Wildcard(Wildcard::Super(bound)) => Ty::Wildcard(Wildcard::Super(boxed(bound))),
+        _ => ty.clone(),
+    }
+}
+
+fn see_all(db: &dyn Db, platform: Platform, tys: Arc<Vec<Ty>>) -> Arc<Vec<Ty>> {
+    if !platform.has_seat() {
+        return tys;
+    }
+    Arc::new(tys.iter().map(|ty| see(db, platform, ty)).collect())
+}
+
+/// [`class_supertypes`] as the code of `platform` compiles against them. The same goes for the functions below.
+pub fn class_supertypes_from(db: &dyn Db, platform: Platform, class: ClassId) -> Arc<Vec<Ty>> {
+    see_all(db, platform, class_supertypes(db, class))
+}
+
+/// [`class_supertypes_from`] for a key at hand.
+pub(crate) fn seen_supertypes<'db>(
+    db: &'db dyn Db,
+    platform: Platform,
+    key: hir_def::ClassKey<'db>,
+) -> Arc<Vec<Ty>> {
+    see_all(db, platform, class_supertypes_tracked(db, key))
+}
+
+pub fn type_param_bounds_from(db: &dyn Db, platform: Platform, param: TypeParamId) -> Arc<Vec<Ty>> {
+    see_all(db, platform, type_param_bounds(db, param))
+}
+
+pub fn field_ty_from(db: &dyn Db, platform: Platform, field: FieldId) -> Ty {
+    let ty = field_ty(db, field);
+    if platform.has_seat() {
+        return see(db, platform, &ty);
+    }
+    ty
+}
+
+pub fn method_sig_from(db: &dyn Db, platform: Platform, method: MethodId) -> Arc<MethodSig> {
+    let sig = method_sig(db, method);
+    if !platform.has_seat() {
+        return sig;
+    }
+    let list = |tys: &[Ty]| tys.iter().map(|ty| see(db, platform, ty)).collect();
+    Arc::new(MethodSig {
+        params: list(&sig.params),
+        ret: see(db, platform, &sig.ret),
+        throws: list(&sig.throws),
+        ..(*sig).clone()
+    })
 }

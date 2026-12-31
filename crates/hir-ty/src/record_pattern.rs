@@ -6,7 +6,7 @@ use hir_def::{class_data, class_header, ClassId, FieldId, GenericOwner, Platform
 
 use crate::{
     infer::expr::call_inference::projected,
-    lower::{field_ty, this_ty, type_param_bounds},
+    lower::{field_ty_from, this_ty, type_param_bounds_from},
     subtype::{find_super_keeping_raw, same_class},
     ty::{Subst, Ty, Wildcard},
 };
@@ -38,8 +38,9 @@ pub fn record_component_types(
         .enumerate()
         .filter(|(_, field)| !field.flags.is_static())
         .map(|(idx, _)| {
-            let ty = field_ty(
+            let ty = field_ty_from(
                 db,
+                platform,
                 FieldId {
                     class: record,
                     idx: idx as u32,
@@ -111,7 +112,7 @@ fn bounds(db: &dyn Db, platform: Platform, ty: &Ty) -> Vec<Ty> {
             Ty::TypeParam(param) => {
                 if !seen.contains(param) {
                     seen.push(*param);
-                    stack.extend(type_param_bounds(db, *param).iter().cloned());
+                    stack.extend(type_param_bounds_from(db, platform, *param).iter().cloned());
                 }
             }
             _ => bounds.push(ty),

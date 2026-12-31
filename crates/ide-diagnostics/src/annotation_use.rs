@@ -7,9 +7,9 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    class_header, field_data, field_ty, is_assignable, lombok_onx_element, lookup_class,
-    method_sig, resolve_type_path, ClassId, ClassKind, Definition, InferDiagnosticKind, MethodData,
-    MethodId, Modifiers, PrimitiveType, Resolution, Semantics, Ty, TypeNs, Wildcard,
+    class_header, field_data, is_assignable, lombok_onx_element, lookup_class, resolve_type_path,
+    ClassId, ClassKind, Definition, InferDiagnosticKind, MethodData, MethodId, Modifiers,
+    PrimitiveType, Resolution, Semantics, Ty, TypeNs, Wildcard,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -115,7 +115,10 @@ fn check_annotation(
                 None => {}
             }
             if let Some((idx, _)) = element {
-                let expected = method_sig(db, MethodId { class, idx }).ret.clone();
+                let expected =
+                    hir::method_sig_from(db, sema.platform(file), MethodId { class, idx })
+                        .ret
+                        .clone();
                 let lombok_onx = onx_target.is_some() && raw_name.ends_with('_');
                 check_arg_value(&ctx, &expected, &arg, lombok_onx, out);
             }
@@ -816,7 +819,11 @@ fn literal_ty(db: &dyn Db, platform: hir::Platform, literal: &ast::Literal) -> O
 fn name_ty(ctx: &Ctx<'_, '_>, name_ref: &ast::NameRef) -> Option<Ty> {
     match ctx.sema.classify_name_ref(ctx.file, name_ref)? {
         // 常量变量 / 枚举常量：类型就是字段的类型
-        Definition::Field(field) => Some(field_ty(ctx.db, field)),
+        Definition::Field(field) => Some(hir::field_ty_from(
+            ctx.db,
+            ctx.sema.platform(ctx.file),
+            field,
+        )),
         _ => None,
     }
 }

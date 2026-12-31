@@ -22,7 +22,12 @@ use crate::{
 
 /// 一段代码编译时用的 JDK。只能从代码的位置得到：文件、声明或工作区。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Platform(u32);
+pub struct Platform {
+    index: u32,
+    /// Twice the module whose class path decides between the copies of a class, plus one for its main and two
+    /// for its test code. 0 is none: types read from a declaration name the classes that it was resolved to.
+    seat: u32,
+}
 
 impl Platform {
     /// 文件 `file` 里的代码的平台。
@@ -33,19 +38,20 @@ impl Platform {
     /// 同 [`Platform::of_file`]，已经知道有几个平台时用：名字解析的热路径上少查一次。
     pub(crate) fn of_file_in(db: &dyn Db, count: u32, file: SourceFile) -> Platform {
         if count == 1 {
-            return Platform(0);
+            return Platform::from_index(0);
         }
-        crate::visibility::file_kind_of(db, file)
-            .map_or(Platform(0), |kind| Platform::of_kind(db, file, kind))
+        crate::visibility::file_kind_of(db, file).map_or(Platform::from_index(0), |kind| {
+            Platform::of_kind(db, file, kind)
+        })
     }
 
     /// 同 [`Platform::of_file`]，已经知道文件的角色时用。
     pub fn of_kind(db: &dyn Db, file: SourceFile, kind: FileKind) -> Platform {
         let platforms = workspace(db).platforms(db);
         if platforms.count == 1 {
-            return Platform(0);
+            return Platform::from_index(0);
         }
-        Platform(match kind {
+        Platform::from_index(match kind {
             FileKind::Workspace {
                 module: Some(module),
                 ..
@@ -63,9 +69,9 @@ impl Platform {
     pub fn of_resource(db: &dyn Db, resource: &ResourceFile) -> Platform {
         let platforms = workspace(db).platforms(db);
         if platforms.count == 1 {
-            return Platform(0);
+            return Platform::from_index(0);
         }
-        Platform(match resource.module {
+        Platform::from_index(match resource.module {
             Some(module) => platforms.platform(module),
             None => loose_platform(db, workspace(db), resource.dir.clone()),
         })
@@ -73,26 +79,44 @@ impl Platform {
 
     /// 类 `class` 的声明所在的平台：它的签名里的名字在这里解析。
     pub fn of_class(db: &dyn Db, class: ClassId) -> Platform {
-        class.platform(db).unwrap_or(Platform(0))
+        class.platform(db).unwrap_or(Platform::from_index(0))
     }
 
     /// 工作区的 JDK 的平台：不属于任何文件或声明的查找（没有文件的作用域）。
     pub fn of_workspace(_db: &dyn Db) -> Platform {
-        Platform(0)
+        Platform::from_index(0)
     }
 
     /// 全部平台，工作区的 JDK 在前。
     pub fn all(db: &dyn Db) -> impl ExactSizeIterator<Item = Platform> {
-        (0..workspace(db).platforms(db).count).map(Platform)
+        (0..workspace(db).platforms(db).count).map(Platform::from_index)
     }
 
     /// 这个平台在 [`base_db::ClassPaths`] 里的编号。
     pub fn index(self) -> u32 {
-        self.0
+        self.index
+    }
+
+    /// Itself when it has a seat, else the platform where `class` is declared.
+    pub fn or_of_class(self, db: &dyn Db, class: ClassId) -> Platform {
+        if self.has_seat() {
+            self
+        } else {
+            Platform::of_class(db, class)
+        }
+    }
+
+    /// A module decides between the copies of a class.
+    pub fn has_seat(self) -> bool {
+        self.seat != 0
+    }
+
+    pub(crate) fn seat(self) -> u32 {
+        self.seat
     }
 
     pub(crate) fn from_index(index: u32) -> Platform {
-        Platform(index)
+        Platform { index, seat: 0 }
     }
 }
 
@@ -131,17 +155,17 @@ pub fn is_on_earlier_platform(
     binary_name: &str,
     scope: WindowScope,
 ) -> bool {
-    if platform.0 == 0 {
+    if platform.index == 0 {
         return false;
     }
     let first = workspace(db)
         .class_paths(db)
-        .containers_of(platform.0, binary_name)
+        .containers_of(platform.index, binary_name)
         .find(|container| scope.has_container(db, *container));
     first.is_some_and(|container| {
-        let mut earlier = (0..platform.0).filter(|p| scope.has_platform(db, *p));
+        let mut earlier = (0..platform.index).filter(|p| scope.has_platform(db, *p));
         earlier.any(|p| {
-            let mut same = containers_on(db, container, binary_name, Platform(p));
+            let mut same = containers_on(db, container, binary_name, Platform::from_index(p));
             same.next().is_some()
         })
     })
@@ -156,7 +180,7 @@ fn containers_on<'a>(
 ) -> impl Iterator<Item = u32> + 'a {
     let class_paths = workspace(db).class_paths(db);
     let library = class_paths.library_of(container);
-    let containers = class_paths.containers_of(platform.0, binary_name);
+    let containers = class_paths.containers_of(platform.index, binary_name);
     containers.filter(move |c| class_paths.library_of(*c) == library)
 }
 

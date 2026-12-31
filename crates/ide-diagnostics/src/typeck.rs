@@ -22,12 +22,11 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, class_data, class_header, class_supertypes, find_super_keeping_raw,
-    is_accessible, is_accessible_via, is_assignable, is_constructor_accessible, is_subclass_of,
-    is_subtype, lower_modifiers, lower_type_ref, method_sig, non_interface_components, this_ty,
-    type_param_bounds, AnnotationTargets, BodyId, ClassId, ClassKind, Definition, GenericOwner,
-    InferenceResult, LocalKind, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
-    Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
+    all_super_tys, class_data, class_header, find_super_keeping_raw, is_accessible_from,
+    is_assignable, is_constructor_accessible, is_subtype, lower_modifiers, lower_type_ref,
+    non_interface_components, this_ty, AnnotationTargets, BodyId, ClassId, ClassKind, Definition,
+    GenericOwner, InferenceResult, LocalKind, MethodId, Modifiers, Name, PrimitiveType, Resolution,
+    Semantics, Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
@@ -40,7 +39,7 @@ use crate::{
     hierarchy_is_resolved, permitted_args, view::View, Diagnostic, DiagnosticCode, Severity,
 };
 use ide_db::overrides::{
-    erase_if, is_raw, overridden_methods, overridden_methods_of, raw_inherited_from_ty, same_ty,
+    erase_if, is_raw, overridden_methods_of_from, raw_inherited_from_ty_from, same_ty,
     visibility_rank, OverrideSource,
 };
 
@@ -164,7 +163,7 @@ fn final_assignments(
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     // 先按被赋值的变量收集赋值位置
     let mut local_targets: FxHashMap<usize, FxHashSet<TextRange>> = FxHashMap::default();
     for target in assignment_targets(body) {
@@ -724,7 +723,7 @@ fn not_effectively_final(
     // 在 lambda、内部类里给外面的变量赋值：不论变量是不是 effectively final 都不行
     let mut captured_writes = FxHashSet::default();
     // 解析靠得住的赋值里的变量
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let mut assigned: FxHashSet<_> = assignment_targets(body)
         .into_iter()
         .filter_map(|target| {
@@ -1127,7 +1126,7 @@ fn receiver_type_access(
     }
     if enclosing_classes(db, sema, file, access, from)
         .into_iter()
-        .any(|from| is_accessible(db, data.flags, declaring, Some(from)))
+        .any(|from| is_accessible_from(db, sema.platform(file), data.flags, declaring, Some(from)))
     {
         return false;
     }
@@ -1245,10 +1244,19 @@ fn member_access(
         let accessible = enclosing_classes(db, sema, file, &access, from)
             .into_iter()
             .any(|class| match &receiver_ty {
-                Some(receiver) => is_accessible_via(db, flags, declaring, Some(class), receiver),
-                None => is_accessible(db, flags, declaring, Some(class)),
+                Some(receiver) => hir::is_accessible_via_from(
+                    db,
+                    sema.platform(file),
+                    flags,
+                    declaring,
+                    Some(class),
+                    receiver,
+                ),
+                None => is_accessible_from(db, sema.platform(file), flags, declaring, Some(class)),
             })
-            || anonymous_super.is_some_and(|superclass| is_subclass_of(db, superclass, declaring));
+            || anonymous_super.is_some_and(|superclass| {
+                hir::is_subclass_from(db, sema.platform(file), superclass, declaring)
+            });
         if accessible {
             continue;
         }
@@ -1349,7 +1357,7 @@ pub(crate) fn instance_available(
     target: ClassId,
     exact: bool,
 ) -> Option<bool> {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let mut barrier = false;
     // 切断之前有类的继承关系没解析全：它可能就是 target 的子类，不能确定报错
     let mut uncertain = false;
@@ -1761,7 +1769,7 @@ fn multicatch_subclass_checks(
     clause: &ast::CatchClause,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let Some(ast::Type::UnionType(union)) = clause.param().and_then(|p| p.ty()) else {
         return;
     };
@@ -1895,7 +1903,7 @@ fn check_constructor_access(
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let Some((flags, true)) = method_flags(db, ctor) else {
         return;
     };
@@ -1972,7 +1980,7 @@ fn constructor_selection_is_certain(
         .iter()
         .map(|arg| result.type_of(arg.syntax().text_range()).cloned())
         .collect();
-    let sig = method_sig(db, ctor);
+    let sig = hir::method_sig_from(db, platform, ctor);
     if arg_exprs.len() != sig.params.len() {
         return false;
     }
@@ -1986,7 +1994,7 @@ fn constructor_selection_is_certain(
     // 个数相同、形参和实参的类型都已知时，能确定某个候选不适用（`P(String)` 收 `int`）。
     // 形参是类型变量 / 通配符或类型未知时不下结论。
     let certainly_inapplicable = |candidate: &hir::MethodCandidate| {
-        let sig = method_sig(db, candidate.id);
+        let sig = hir::method_sig_from(db, platform, candidate.id);
         if sig.varargs || sig.params.len() != arg_exprs.len() {
             return false;
         }
@@ -2001,7 +2009,7 @@ fn constructor_selection_is_certain(
         })
     };
     let mut fitting = info.candidates.iter().filter(|candidate| {
-        let sig = method_sig(db, candidate.id);
+        let sig = hir::method_sig_from(db, platform, candidate.id);
         let arity = if sig.varargs {
             arg_exprs.len() + 1 >= sig.params.len()
         } else {
@@ -3130,7 +3138,7 @@ fn inherited_method_checks(
         return None;
     }
     let methods = inherited_methods(db, platform, class)?;
-    method_clashes(db, class, &methods, range, out);
+    method_clashes(db, platform, class, &methods, range, out);
     default_method_conflicts(db, platform, class, &methods, range, out);
     if !matches!(
         data.kind,
@@ -3202,7 +3210,7 @@ fn inherited_methods_from_ty(
     root: &Ty,
 ) -> Option<Vec<InheritedMethod>> {
     let mut res = Vec::new();
-    let raw = raw_inherited_from_ty(db, root);
+    let raw = raw_inherited_from_ty_from(db, platform, root);
     for ty in hir::member_super_tys(db, platform, root) {
         let Ty::Class(owner, args) = &ty else {
             continue;
@@ -3222,7 +3230,7 @@ fn inherited_methods_from_ty(
                 class: owner,
                 idx: idx as u32,
             };
-            let sig = method_sig(db, id);
+            let sig = hir::method_sig_from(db, platform, id);
             res.push(InheritedMethod {
                 id,
                 owner,
@@ -3287,7 +3295,7 @@ fn anonymous_methods(
     file: SourceFile,
     body: &ast::ClassBody,
 ) -> Vec<AnonymousMethod> {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let subst = Subst::empty();
     body.members()
         .filter_map(|member| {
@@ -3381,7 +3389,7 @@ fn functional_interface_annotation(
     class: ClassId,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let Some(list) = decl.modifier_list() else {
         return;
     };
@@ -3484,11 +3492,12 @@ fn raw_initializer_diamond_supertype(
             return None;
         }
     }
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let mut args = Vec::with_capacity(header.type_params.len());
     for idx in 0..header.type_params.len() {
-        let bounds = hir::type_param_bounds(
+        let bounds = hir::type_param_bounds_from(
             db,
+            platform,
             hir::TypeParamId {
                 owner: hir::GenericOwner::Class(*class),
                 idx: idx as u32,
@@ -3518,7 +3527,7 @@ fn anonymous_body_checks(
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     // 父类型的类型实参还没定下来时不检查：目标类型是通配符
     // （`names.sort(new Comparator<>() {...})` 的 `Comparator<? super String>`）时，
     // 推断结果只是目标类型，不一定是匿名类真正的父类型实例。
@@ -3594,7 +3603,7 @@ fn missing_implementation_in_anonymous(
         .filter(|m| m.is_abstract())
         .filter(|m| {
             !hir::is_object_method(db, platform, &m.name, &m.params)
-                && is_accessible(db, m.flags, m.owner, Some(context))
+                && is_accessible_from(db, platform, m.flags, m.owner, Some(context))
                 && !methods
                     .iter()
                     .any(|c| !c.is_abstract() && inherited_implements(db, platform, c, m))
@@ -3654,7 +3663,7 @@ fn erased_param_keys(
     method: MethodId,
     subst: &Subst,
 ) -> Vec<Option<String>> {
-    method_sig(db, method)
+    hir::method_sig_from(db, platform, method)
         .params
         .iter()
         .map(|param| erased_param_key(db, platform, param, subst))
@@ -3668,7 +3677,7 @@ fn declared_erased_param_keys(
     platform: hir::Platform,
     method: MethodId,
 ) -> Vec<Option<String>> {
-    method_sig(db, method)
+    hir::method_sig_from(db, platform, method)
         .params
         .iter()
         .map(|param| {
@@ -3716,7 +3725,7 @@ fn erased_param_key(
 fn bound_substituted(db: &dyn Db, ty: &Ty, subst: &Subst, depth: u32) -> Ty {
     match ty {
         Ty::TypeParam(id) if matches!(id.owner, GenericOwner::Method(_)) && depth < 8 => {
-            match type_param_bounds(db, *id).first() {
+            match hir::type_param_bounds(db, *id).first() {
                 Some(bound) => bound_substituted(db, &bound.subst(subst), subst, depth + 1),
                 None => ty.clone(),
             }
@@ -3753,8 +3762,8 @@ fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
     }
 }
 
-fn overrides(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
-    overridden_methods(db, method)
+fn overrides(db: &dyn Db, platform: hir::Platform, method: MethodId, other: MethodId) -> bool {
+    ide_db::overrides::overridden_methods_from(db, platform, method)
         .methods
         .iter()
         .any(|o| o.method == other)
@@ -3762,8 +3771,13 @@ fn overrides(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
 
 /// 两个方法确定互不覆写：覆写关系已经算过，并且两个方向都没有判断不了的部分
 /// （[`hir::Overridden::undecided`] / [`hir::Overridden::uncertain`]）。
-fn certainly_not_overriding(db: &dyn Db, method: MethodId, other: MethodId) -> bool {
-    let relation = overridden_methods(db, method);
+fn certainly_not_overriding(
+    db: &dyn Db,
+    platform: hir::Platform,
+    method: MethodId,
+    other: MethodId,
+) -> bool {
+    let relation = ide_db::overrides::overridden_methods_from(db, platform, method);
     !relation.methods.iter().any(|o| o.method == other)
         && !relation.undecided
         && !relation.uncertain
@@ -3786,6 +3800,7 @@ fn params_text(db: &dyn Db, params: &[Ty]) -> String {
 /// `void f(List<String>)` 擦除后相同，又互不覆写，就是 name clash。
 fn method_clashes(
     db: &dyn Db,
+    platform: hir::Platform,
     class: ClassId,
     methods: &[InheritedMethod],
     fallback: TextRange,
@@ -3823,16 +3838,16 @@ fn method_clashes(
             if !keys_clash(&a.keys, &b.keys) && !keys_clash(&a.declared_keys, &b.declared_keys) {
                 continue;
             }
-            if !certainly_not_overriding(db, a.id, b.id)
-                || !certainly_not_overriding(db, b.id, a.id)
+            if !certainly_not_overriding(db, platform, a.id, b.id)
+                || !certainly_not_overriding(db, platform, b.id, a.id)
             {
                 continue;
             }
             // javac 比较的是声明处的擦除：`A<T>.f(T)` 擦除成 `f(Object)`，在 `A<List<String>>`
             // 的子类里和 `f(List<Integer>)` 只是重载。声明的方法覆写了的方法也要比较
-            if !same_declared_erasure(db, a.id, b.id)
-                && !(declared_a && overridden_clashes(db, a, b))
-                && !(declared_b && overridden_clashes(db, b, a))
+            if !same_declared_erasure(db, platform, a.id, b.id)
+                && !(declared_a && overridden_clashes(db, platform, a, b))
+                && !(declared_b && overridden_clashes(db, platform, b, a))
             {
                 continue;
             }
@@ -3866,10 +3881,10 @@ fn method_clashes(
 }
 
 /// 两个方法的形参在声明处擦除后相同，类和方法自己的类型参数都擦除成上界。
-fn same_declared_erasure(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
+fn same_declared_erasure(db: &dyn Db, platform: hir::Platform, a: MethodId, b: MethodId) -> bool {
     let erased = |method: MethodId| {
-        let platform = hir::Platform::of_class(db, method.class);
-        method_sig(db, method)
+        let platform = platform.or_of_class(db, method.class);
+        hir::method_sig_from(db, platform, method)
             .params
             .iter()
             .map(|param| erased_key(db, &param.erasure(db, platform)))
@@ -3881,12 +3896,17 @@ fn same_declared_erasure(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
 /// `own` 覆写的某个方法和 `other` 在声明处擦除后相同：`C implements A<List<String>>,
 /// B<List<Integer>>` 的 `put(List<String>)` 覆写 `A<T>.put(T)`，它和 `B<U>.put(U)` 都擦除成
 /// `put(Object)`。
-fn overridden_clashes(db: &dyn Db, own: &InheritedMethod, other: &InheritedMethod) -> bool {
+fn overridden_clashes(
+    db: &dyn Db,
+    platform: hir::Platform,
+    own: &InheritedMethod,
+    other: &InheritedMethod,
+) -> bool {
     !own.flags.is_static()
-        && overridden_methods(db, own.id)
+        && ide_db::overrides::overridden_methods_from(db, platform, own.id)
             .methods
             .iter()
-            .any(|o| same_declared_erasure(db, o.method, other.id))
+            .any(|o| same_declared_erasure(db, platform, o.method, other.id))
 }
 
 /// `concrete` 只是代换之后再擦除才和 `abstract_method` 相同，并没有实现它：
@@ -3894,6 +3914,7 @@ fn overridden_clashes(db: &dyn Db, own: &InheritedMethod, other: &InheritedMetho
 /// 除了 `class` 自己的方法，只看继承了抽象方法的非泛型父类里的。
 fn is_unrelated_overload(
     db: &dyn Db,
+    platform: hir::Platform,
     class: ClassId,
     concrete: &InheritedMethod,
     abstract_method: &InheritedMethod,
@@ -3901,9 +3922,9 @@ fn is_unrelated_overload(
     let owner = concrete.owner;
     (owner == class
         || (class_header(db, owner).is_some_and(|data| data.type_params.is_empty())
-            && hir::all_supers(db, owner).contains(&abstract_method.owner)))
-        && !same_declared_erasure(db, concrete.id, abstract_method.id)
-        && certainly_not_overriding(db, concrete.id, abstract_method.id)
+            && hir::all_supers_from(db, platform, owner).contains(&abstract_method.owner)))
+        && !same_declared_erasure(db, platform, concrete.id, abstract_method.id)
+        && certainly_not_overriding(db, platform, concrete.id, abstract_method.id)
 }
 
 /// 父类里的方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
@@ -3931,7 +3952,7 @@ fn implemented_in_superclass(
         {
             return None;
         }
-        overridden_methods(db, c.id)
+        ide_db::overrides::overridden_methods_from(db, platform, c.id)
             .methods
             .into_iter()
             .find(|o| o.method == abstract_method.id)
@@ -3948,11 +3969,11 @@ fn implemented_in_superclass(
     {
         return false;
     }
-    let own_ret = method_sig(db, concrete.id).ret.clone();
+    let own_ret = hir::method_sig_from(db, platform, concrete.id).ret.clone();
     let super_ret = erase_if(
         db,
         platform,
-        method_sig(db, abstract_method.id)
+        hir::method_sig_from(db, platform, abstract_method.id)
             .ret
             .subst(&overridden.subst),
         overridden.erase,
@@ -3996,12 +4017,12 @@ fn unimplemented_abstract_methods(
     // 直接父类不是抽象类时，父类那条继承链上的抽象方法由父类负责（javac 也只在父类上报）。
     // 枚举常量的类体例外：枚举可以把抽象方法留给每个常量的类体实现
     let mut settled_by_superclass: Vec<ClassId> = Vec::new();
-    for sup in hir::direct_supers(db, class).iter().copied() {
+    for sup in hir::direct_supers_from(db, platform, class).iter().copied() {
         if class_header(db, sup).is_some_and(|d| {
             !d.is_interface() && !d.flags.is_abstract() && d.kind != ClassKind::Enum
         }) {
             settled_by_superclass.push(sup);
-            settled_by_superclass.extend(hir::all_supers(db, sup).iter().copied());
+            settled_by_superclass.extend(hir::all_supers_from(db, platform, sup).iter().copied());
         }
     }
     // 继承链上任何地方有非抽象的、同名且形参类型覆写等价、返回类型兼容的方法，就认为实现了。
@@ -4015,7 +4036,7 @@ fn unimplemented_abstract_methods(
         .filter(|m| m.flags.visibility() != Visibility::Private)
         .filter(|m| {
             !hir::is_object_method(db, platform, &m.name, &m.params)
-                && is_accessible(db, m.flags, m.owner, Some(class))
+                && is_accessible_from(db, platform, m.flags, m.owner, Some(class))
                 // 接口的默认方法不算实现了另一个接口的抽象方法（JLS §8.4.8.4）：
                 // 真正覆写了它的话，抽象方法已经在上面被过滤掉了
                 && !methods.iter().any(|c| {
@@ -4023,7 +4044,7 @@ fn unimplemented_abstract_methods(
                         && !c.owner_is_interface
                         && is_inherited(db, class, c)
                         && inherited_implements(db, platform, c, m)
-                        && !is_unrelated_overload(db, class, c, m)
+                        && !is_unrelated_overload(db, platform, class, c, m)
                 })
                 && !implemented_in_superclass(db, platform, class, methods, m)
         })
@@ -4051,7 +4072,7 @@ fn overridden_by_inherited(
             && other.keys.len() == method.keys.len()
             && !other.flags.is_static()
             && is_inherited(db, class, other)
-            && overrides(db, other.id, method.id)
+            && overrides(db, platform, other.id, method.id)
             && inherited_implements(db, platform, other, method)
     })
 }
@@ -4080,7 +4101,7 @@ fn visible_copies(
 ) -> Option<Vec<(ClassId, ClassId)>> {
     let file = hir::class_source_file(db, class)?;
     let root = this_ty(db, class);
-    if !raw_inherited_from_ty(db, &root).is_empty() {
+    if !raw_inherited_from_ty_from(db, platform, &root).is_empty() {
         return None;
     }
     let mut inherited_args = FxHashMap::default();
@@ -4091,7 +4112,7 @@ fn visible_copies(
         };
         let owner = *owner;
         let subst = Subst::for_class(db, platform, owner, args);
-        for sup in class_supertypes(db, owner).iter() {
+        for sup in hir::class_supertypes_from(db, platform, owner).iter() {
             let Ty::Class(id, args) = sup.subst(&subst) else {
                 continue;
             };
@@ -4110,14 +4131,19 @@ fn visible_copies(
             continue;
         }
         let (ours, theirs) = (class_header(db, owner)?, class_header(db, visible)?);
-        let supers: Vec<Ty> = class_supertypes(db, visible)
+        let supers: Vec<Ty> = hir::class_supertypes_from(db, platform, visible)
             .iter()
             .map(|sup| sup.subst(&copy_subst(db, platform, visible, owner)))
             .collect();
         if ours.kind != theirs.kind
             || ours.type_params.len() != theirs.type_params.len()
             || !hierarchy_is_resolved(db, visible)
-            || !same_tys(db, platform, &class_supertypes(db, owner), &supers)
+            || !same_tys(
+                db,
+                platform,
+                &hir::class_supertypes_from(db, platform, owner),
+                &supers,
+            )
         {
             return None;
         }
@@ -4170,7 +4196,10 @@ fn same_named_methods(
     let (ours, theirs) = (named(a), named(b));
     let copy = copy_subst(db, platform, b, a);
     let same_method = |x: MethodId, y: MethodId| {
-        let (sig_x, sig_y) = (method_sig(db, x), method_sig(db, y));
+        let (sig_x, sig_y) = (
+            hir::method_sig_from(db, platform, x),
+            hir::method_sig_from(db, platform, y),
+        );
         if sig_x.n_type_params != sig_y.n_type_params || flags(x) != flags(y) {
             return false;
         }
@@ -4194,8 +4223,8 @@ fn same_named_methods(
             && same(&sig_x.throws, &sig_y.throws)
             && (0..sig_x.n_type_params).all(|idx| {
                 same(
-                    &type_param_bounds(db, param(x, idx)),
-                    &type_param_bounds(db, param(y, idx)),
+                    &hir::type_param_bounds_from(db, platform, param(x, idx)),
+                    &hir::type_param_bounds_from(db, platform, param(y, idx)),
                 )
             })
     };
@@ -4261,14 +4290,14 @@ fn default_method_conflicts(
     // None）时，这里看到的签名和继承关系不可靠
     let more_specific = |n: &InheritedMethod, m: &InheritedMethod| {
         n.owner != m.owner
-            && hir::is_subclass_of(db, n.owner, m.owner)
+            && hir::is_subclass_from(db, platform, n.owner, m.owner)
             && (return_type_compatible(db, platform, &n.ret, &m.ret, true)
                 || return_type_compatible(db, platform, &m.ret, &n.ret, true))
             && copies.is_some()
     };
     // 枚举常量的类体自己覆写了，枚举的冲突还在，仍然报在常量上
     let is_enum_constant_body = data.flags.contains(Modifiers::ANONYMOUS)
-        && hir::direct_supers(db, class)
+        && hir::direct_supers_from(db, platform, class)
             .iter()
             .any(|sup| class_header(db, *sup).is_some_and(|d| d.kind == ClassKind::Enum));
     // 形参写成原始类型的方法也覆写这一组（子签名，JLS §8.4.2），但签名不同，不在组里。
@@ -4286,11 +4315,16 @@ fn default_method_conflicts(
                     && !(is_enum_constant_body && n.owner == class)
                     && is_inherited(db, class, n)
                     && !group.iter().any(|m| m.id == n.id)
-                    && same_tys(db, platform, &method_sig(db, n.id).params, &erased)
+                    && same_tys(
+                        db,
+                        platform,
+                        &hir::method_sig_from(db, platform, n.id).params,
+                        &erased,
+                    )
             })
             .collect();
         let overrides_group = |n: &InheritedMethod| {
-            let throws = &method_sig(db, n.id).throws;
+            let throws = &hir::method_sig_from(db, platform, n.id).throws;
             let unclear = |ty: &Ty| ty.contains_unknown() || ty.mentions_params_where(&|_| true);
             !n.flags.is_static()
                 && n.rank() == 3
@@ -4298,7 +4332,7 @@ fn default_method_conflicts(
                 && !n.ret.contains_unknown()
                 && hir::method_data(db, n.id).is_some_and(|d| d.type_params.is_empty())
                 && group.iter().all(|m| {
-                    let overridden = &method_sig(db, m.id).throws;
+                    let overridden = &hir::method_sig_from(db, platform, m.id).throws;
                     return_type_compatible(db, platform, &n.ret, &m.ret, n.is_abstract())
                         && !throws.iter().chain(overridden.iter()).any(unclear)
                         && wider_checked_exception(db, platform, throws, overridden).is_none()
@@ -4314,7 +4348,7 @@ fn default_method_conflicts(
             && candidates.iter().any(|n| {
                 group
                     .iter()
-                    .all(|m| hir::is_subclass_of(db, n.owner, m.owner))
+                    .all(|m| hir::is_subclass_from(db, platform, n.owner, m.owner))
             })
     };
     let mut same_in_copies = FxHashMap::default();
@@ -4346,7 +4380,9 @@ fn default_method_conflicts(
             .copied()
             .filter(|m| {
                 !group.iter().any(|n| {
-                    n.id != m.id && (overrides(db, n.id, m.id) || no_generic && more_specific(n, m))
+                    n.id != m.id
+                        && (overrides(db, platform, n.id, m.id)
+                            || no_generic && more_specific(n, m))
                 })
             })
             .collect();
@@ -4377,7 +4413,7 @@ fn default_method_conflicts(
                     twins(twin, m)
                         && group
                             .iter()
-                            .any(|n| !same_owner(n, m) && overrides(db, n.id, twin.id))
+                            .any(|n| !same_owner(n, m) && overrides(db, platform, n.id, twin.id))
                 });
                 if !overridden && !kept.iter().any(|k| twins(k, m)) {
                     kept.push(m);
@@ -4459,8 +4495,9 @@ fn inherited_implementation_problem(
 ) -> Option<String> {
     for abstract_method in methods.iter().filter(|m| m.is_abstract()) {
         if abstract_method.keys.iter().any(Option::is_none)
-            || !is_accessible(
+            || !is_accessible_from(
                 db,
+                platform,
                 abstract_method.flags,
                 abstract_method.owner,
                 Some(class),
@@ -4479,10 +4516,15 @@ fn inherited_implementation_problem(
         // 类自己的重载、没有继承到的方法都挡不住父类里真正的实现；没有继承到、但所在的类自己就
         // 实现了那个接口的，仍然是（不合格的）实现
         if (implementation.owner == class
-            && is_unrelated_overload(db, class, implementation, abstract_method))
+            && is_unrelated_overload(db, platform, class, implementation, abstract_method))
             || (!implementation.is_abstract()
                 && !is_inherited(db, class, implementation)
-                && !hir::is_subclass_of(db, implementation.owner, abstract_method.owner))
+                && !hir::is_subclass_from(
+                    db,
+                    platform,
+                    implementation.owner,
+                    abstract_method.owner,
+                ))
         {
             let Some(inherited) = candidates.find(|m| {
                 is_inherited(db, class, m) && m.same_params(db, platform, abstract_method)
@@ -4672,7 +4714,7 @@ fn override_checks(
     if decl.is_constructor {
         return;
     }
-    let sig = method_sig(db, method);
+    let sig = hir::method_sig_from(db, platform, method);
     override_checks_of(
         db,
         platform,
@@ -4721,8 +4763,9 @@ fn override_checks_of(
     } else {
         visibility_rank(own.flags.visibility())
     };
-    let overridden = overridden_methods_of(
+    let overridden = overridden_methods_of_from(
         db,
+        platform,
         &OverrideSource {
             root: &own.root,
             class: own.class,
@@ -4765,7 +4808,7 @@ fn override_checks_of(
         if annotation_only {
             continue;
         }
-        let super_sig = method_sig(db, candidate_id);
+        let super_sig = hir::method_sig_from(db, platform, candidate_id);
         let owner_name = &owner_data.name;
         if candidate.flags.is_static() != own.flags.is_static() {
             let message = if own.flags.is_static() {
@@ -4893,7 +4936,7 @@ fn is_unconditional(db: &dyn Db, platform: hir::Platform, ty: &Ty, pattern: &Ty)
         (Ty::Class(..), Ty::Primitive(b)) => {
             Some(ty.unboxed(db).is_some_and(|a| exact_primitive(a, *b)))
         }
-        (Ty::Class(c, _), Ty::Class(p, _)) => Some(hir::is_subclass_of(db, *c, *p)),
+        (Ty::Class(c, _), Ty::Class(p, _)) => Some(hir::is_subclass_from(db, platform, *c, *p)),
         _ => None,
     }
 }
@@ -5071,7 +5114,7 @@ fn type_args_conflict(
         {
             return false;
         }
-        for sup in class_supertypes(db, class).iter() {
+        for sup in hir::class_supertypes_from(db, platform, class).iter() {
             let Ty::Class(sup_class, sup_args) = sup else {
                 continue;
             };
@@ -5146,7 +5189,7 @@ fn declared_member_type(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode
         else {
             return None;
         };
-        let sig = method_sig(db, *method);
+        let sig = hir::method_sig(db, *method);
         return (plain(method.class) && sig.params.is_empty() && sig.n_type_params == 0)
             .then(|| sig.ret.clone());
     }
@@ -5246,14 +5289,20 @@ fn narrowed_component_tys(
 }
 
 /// 记录组件的类型（按声明顺序）。
-fn record_component_tys(db: &dyn Db, class: ClassId, data: &hir::ClassData) -> Option<Vec<Ty>> {
+fn record_component_tys(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+    data: &hir::ClassData,
+) -> Option<Vec<Ty>> {
     let mut tys = Vec::new();
     for (idx, field) in data.fields.iter().enumerate() {
         if field.flags.is_static() {
             continue;
         }
-        let ty = hir::field_ty(
+        let ty = hir::field_ty_from(
             db,
+            platform,
             hir::FieldId {
                 class,
                 idx: idx as u32,
@@ -5483,7 +5532,7 @@ fn leaf_covered(
         Ty::Class(class, _) => class_data(db, *class)
             .filter(|data| data.kind == ClassKind::Record)
             .map(|data| {
-                let declared = record_component_tys(db, *class, &data)?;
+                let declared = record_component_tys(db, platform, *class, &data)?;
                 Some(if pass.narrow {
                     narrowed_component_tys(db, platform, ty, *class, &declared, rows)
                 } else {
@@ -5715,7 +5764,7 @@ fn record_pattern_is_total(
     file: SourceFile,
     pattern: &ast::RecordPattern,
 ) -> Option<bool> {
-    let platform = hir::Platform::of_file(sema.db, file);
+    let platform = sema.platform(file);
     let ty = sema.resolve_type(file, &pattern.ty()?);
     let Ty::Class(class, _) = &ty else {
         return None;
@@ -5739,8 +5788,9 @@ fn record_pattern_is_total(
                     continue;
                 }
                 let sub_ty = sema.resolve_type(file, &written);
-                let component_ty = hir::field_ty(
+                let component_ty = hir::field_ty_from(
                     sema.db,
+                    platform,
                     hir::FieldId {
                         class: *class,
                         idx: data
@@ -5855,7 +5905,7 @@ fn switch_exhaustiveness(
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     for switch in node.descendants() {
         let is_expr = switch.kind() == SyntaxKind::SWITCH_EXPR;
         if !is_expr && switch.kind() != SyntaxKind::SWITCH_STMT {
@@ -6048,7 +6098,7 @@ fn switch_dominance(
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let dominated = |range: TextRange| {
         error(
             range,
@@ -6267,7 +6317,7 @@ fn primitive_pattern_applicability(
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let mut check = |operand: &Ty, written: &ast::Type, range: TextRange| {
         if written.syntax().text() == "var" || operand.contains_unknown() {
             return;
@@ -6476,7 +6526,7 @@ fn has_enclosing_instance(db: &dyn Db, class: ClassId, required: ClassId) -> boo
         if !hierarchy_is_resolved(db, outer) {
             return true;
         }
-        if is_subclass_of(db, outer, required) {
+        if hir::is_subclass_of(db, outer, required) {
             return true;
         }
         let Some(outer_data) = class_header(db, outer) else {
@@ -6866,7 +6916,7 @@ fn type_access(
     // 方法，子类里 `P.I` 形式的成员类型引用 javac 也接受。访问处的各层外层类都算。
     let accessible = enclosing_classes(db, sema, file, class_ty.syntax(), from)
         .into_iter()
-        .any(|from| is_accessible(db, data.flags, declaring, Some(from)));
+        .any(|from| is_accessible_from(db, sema.platform(file), data.flags, declaring, Some(from)));
     if accessible {
         return;
     }
@@ -6909,7 +6959,7 @@ fn class_type_checks(
     lombok: bool,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let ty = sema.resolve_type(file, &ast::Type::ClassType(class_ty.clone()));
     type_access(db, sema, file, class_ty, &ty, out);
     let has_args = class_ty
@@ -7444,7 +7494,7 @@ fn type_arg_bounds(
             owner: hir::GenericOwner::Class(class),
             idx: idx as u32,
         };
-        let bounds = hir::type_param_bounds(db, param);
+        let bounds = hir::type_param_bounds_from(db, platform, param);
         if bounds.is_empty()
             || (wildcard
                 && bounds.iter().all(|bound| {
@@ -7838,6 +7888,7 @@ fn has_super_cycle(db: &dyn Db, class: ClassId) -> bool {
 /// 或者构造器体不以 `this(...)` / `super(...)` 开头，都会隐式调用 `super()`。
 fn implicit_super_calls(
     db: &dyn Db,
+    platform: hir::Platform,
     class: ClassId,
     decl: &ast::TypeDecl,
     out: &mut Vec<Diagnostic>,
@@ -7851,7 +7902,10 @@ fn implicit_super_calls(
     {
         return;
     }
-    let Some(Ty::Class(sup, _)) = hir::class_supertypes(db, class).first().cloned() else {
+    let Some(Ty::Class(sup, _)) = hir::class_supertypes_from(db, platform, class)
+        .first()
+        .cloned()
+    else {
         return;
     };
     // 只看源码里的父类：class 文件里内部类的构造器带着合成的外层实例形参
@@ -8004,11 +8058,13 @@ fn superclass_name_is_certain(
 /// instance of the direct superclass. Never guess missing class identities.
 fn qualified_super_constructor_receiver(
     db: &dyn Db,
+    platform: hir::Platform,
     class: ClassId,
     call: &ast::ExplicitConstructorCall,
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
+    let platform = platform.or_of_class(db, class);
     let Some(ast::Expr::SuperExpr(target)) = call.target() else {
         return;
     };
@@ -8018,7 +8074,6 @@ fn qualified_super_constructor_receiver(
     let Some(owner) = class_header(db, class) else {
         return;
     };
-    let platform = hir::Platform::of_class(db, class);
     let scope = TypeScope::class_header(db, class);
     let sup_ty = match &owner.superclass {
         Some(superclass) => lower_type_ref(db, &scope, superclass),
@@ -8158,6 +8213,7 @@ fn qualified_super_constructor_receiver(
 /// `this(...)` 链也不能回到自己（javac 的 recursive constructor invocation）。
 fn constructor_invocations(
     db: &dyn Db,
+    platform: hir::Platform,
     body: BodyId,
     node: &SyntaxNode,
     result: &InferenceResult,
@@ -8212,7 +8268,7 @@ fn constructor_invocations(
         return;
     };
     if first.is_super() {
-        qualified_super_constructor_receiver(db, method.class, first, result, out);
+        qualified_super_constructor_receiver(db, platform, method.class, first, result, out);
         return;
     }
     let Some(target) = first.target() else {
@@ -8293,7 +8349,7 @@ fn call_resolution_is_certain(
         .arg_list()
         .map(|list| list.args().collect())
         .unwrap_or_default();
-    args.len() == method_sig(db, target).params.len()
+    args.len() == hir::method_sig(db, target).params.len()
         && args.iter().all(|arg| {
             result
                 .type_of(arg.syntax().text_range())
@@ -8329,7 +8385,7 @@ fn constructor_prologue(
     out: &mut Vec<Diagnostic>,
     has_new_expr: bool,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     // Flexible constructor bodies require Java 25, but a direct constructor
     // invocation has always forbidden capturing the instance under construction.
     let flexible = crate::language_level::language_level(db, file).is_none_or(|level| level >= 25);
@@ -8445,7 +8501,7 @@ fn check_prologue_inner_creation(
     };
     // Use class identity, independent of inferred type arguments or same-named
     // class-file copies. The enclosing-instance rule is about the class itself.
-    if is_subclass_of(db, class, outer) {
+    if hir::is_subclass_of(db, class, outer) {
         report_prologue_inner_creation(node, out);
     }
 }
@@ -8505,7 +8561,7 @@ fn check_nested_prologue_inner_creations(
         let Some(outer) = prologue_required_outer(db, result, &node) else {
             continue;
         };
-        if !is_subclass_of(db, class, outer) {
+        if !hir::is_subclass_of(db, class, outer) {
             continue;
         }
         let mut anonymous = None;
@@ -8536,7 +8592,7 @@ fn check_nested_prologue_inner_creations(
                     };
                     if anonymous.is_some()
                         || prologue_required_outer(db, result, &creation)
-                            .is_some_and(|required| is_subclass_of(db, class, required))
+                            .is_some_and(|required| hir::is_subclass_of(db, class, required))
                     {
                         uncertain = true;
                         break;
@@ -8552,7 +8608,7 @@ fn check_nested_prologue_inner_creations(
         }
         if let Some(receiver) = anonymous.filter(|_| !uncertain) {
             if hierarchy_is_resolved(db, receiver)
-                && !is_subclass_of(db, receiver, outer)
+                && !hir::is_subclass_of(db, receiver, outer)
                 && !lombok_involved(db, receiver)
             {
                 report_prologue_inner_creation(&node, out);
@@ -9191,7 +9247,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     out,
                 );
             }
-            implicit_super_calls(db, class, &decl, out);
+            implicit_super_calls(db, view.platform, class, &decl, out);
             // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
             if let Some(name) = node.children().find_map(ast::Name::cast) {
                 if !enum_has_constant_bodies(&node) {
@@ -9262,7 +9318,7 @@ fn compact_source_member_checks(
     node: &SyntaxNode,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let Some(cu) = ast::CompilationUnit::cast(node.clone()) else {
         return;
     };
@@ -9417,7 +9473,7 @@ fn throws_clause_checks(
     throws: &ast::ThrowsClause,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let Some(throwable) = hir::lookup_class(db, platform, "java/lang/Throwable") else {
         return;
     };
@@ -9459,7 +9515,7 @@ fn throws_type_is_throwable(
             Some(is_subtype(db, platform, ty, throwable))
         }
         Ty::TypeParam(param) => {
-            let bounds = type_param_bounds(db, *param);
+            let bounds = hir::type_param_bounds_from(db, platform, *param);
             // 没写上界（隐式 Object）：确定不是 Throwable 的子类型
             if bounds.is_empty() {
                 return Some(false);
@@ -10175,7 +10231,7 @@ fn implicit_enum_member_clashes(
     body: &SyntaxNode,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let Some(enum_decl) = body.parent().and_then(ast::EnumDecl::cast) else {
         return;
     };
@@ -10321,14 +10377,14 @@ fn duplicate_methods(
     body: &SyntaxNode,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let mut seen: FxHashSet<(String, Vec<Ty>)> = FxHashSet::default();
     for method in body.children().filter_map(ast::MethodDecl::cast) {
         let Some(name) = method.name() else { continue };
         let Some(id) = member_method_id(sema, file, method.syntax()) else {
             continue;
         };
-        let sig = method_sig(db, id);
+        let sig = hir::method_sig_from(db, platform, id);
         // 擦除不出来的签名（解析不全）不比较
         if erased_signature(db, platform, &sig.params).is_none() {
             continue;
@@ -10366,7 +10422,7 @@ fn duplicate_constructors(
     body: &SyntaxNode,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     struct Ctor {
         id: MethodId,
         name: ast::Name,
@@ -10379,7 +10435,7 @@ fn duplicate_constructors(
         let Some(id) = member_method_id(sema, file, ctor.syntax()) else {
             continue;
         };
-        let sig = method_sig(db, id);
+        let sig = hir::method_sig_from(db, platform, id);
         let erased = erased_signature(db, platform, &sig.params);
         ctors.push(Ctor {
             id,
@@ -10626,7 +10682,7 @@ fn type_param_bound_targets(db: &dyn Db, id: hir::TypeParamId) -> Vec<hir::TypeP
         }
     }
     let mut out = Vec::new();
-    for bound in type_param_bounds(db, id).iter() {
+    for bound in hir::type_param_bounds(db, id).iter() {
         collect(bound, &mut out);
     }
     out
@@ -11670,7 +11726,7 @@ fn canonical_constructor_shape(
     components: &[RecordComponent],
     ctor: &ast::ConstructorDecl,
 ) -> CanonicalShape {
-    let platform = hir::Platform::of_file(db, file);
+    let platform = sema.platform(file);
     let Some(params) = ctor.param_list() else {
         return CanonicalShape::NotCanonical;
     };
@@ -12209,7 +12265,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             constant_case_labels(db, view.platform, &node, &result, out);
         }
         if ast::ConstructorDecl::can_cast(node.kind()) {
-            constructor_invocations(db, body, &node, &result, out);
+            constructor_invocations(db, view.platform, body, &node, &result, out);
             if features.explicit_ctor {
                 constructor_prologue(db, sema, file, &node, &result, out, features.new_expr);
             }

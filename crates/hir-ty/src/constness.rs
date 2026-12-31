@@ -8,7 +8,7 @@ use syntax::{
     SyntaxKind, SyntaxNode,
 };
 
-use crate::{body_syntax, field_data, field_ty, BodyId, Ty};
+use crate::{body_syntax, field_data, BodyId, Ty};
 
 /// 只有基本类型和 `String` 的变量可以是常量变量。看声明里写的类型：`String` 可能解析到别的局部类，用解析
 /// 结果会把常量变量当成不是。解析不出来的也不算，那可能是写法没有读对。
@@ -39,7 +39,7 @@ fn field_never_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: Fie
     if f.is_enum_constant() || f.constant.is_some() {
         return false;
     }
-    if never_constant_type(&f.ty, &field_ty(db, field)) {
+    if never_constant_type(&f.ty, &crate::lower::field_ty(db, field)) {
         return true;
     }
     match body_syntax(db, BodyId::Field(field)) {
