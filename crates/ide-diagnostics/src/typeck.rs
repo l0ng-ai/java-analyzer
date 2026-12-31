@@ -6896,9 +6896,6 @@ fn type_access(
     ));
 }
 
-/// `Box<String>`：写明的类型实参是否在类型参数的上界之内。
-///
-/// 只看实参和（代换后的）上界都是已知的具体类型的情形；通配符、类型变量、继承链解析不全的跳过。
 /// 类型引用上的检查。几项检查共用一次类型解析。
 fn class_type_checks(
     db: &dyn Db,
@@ -7238,6 +7235,103 @@ pub(crate) fn wildcard_bound_certain(db: &dyn Db, ty: &Ty) -> bool {
     }
 }
 
+/// Nothing in `ty` is unknown, including the ancestors of its classes and the bounds of its type variables.
+fn fully_resolved(db: &dyn Db, ty: &Ty, seen: &mut Vec<hir::TypeParamId>) -> bool {
+    match ty {
+        Ty::Class(class, args) => {
+            hierarchy_is_resolved(db, *class)
+                && args.iter().all(|arg| fully_resolved(db, arg, seen))
+        }
+        Ty::Array(element) => fully_resolved(db, element, seen),
+        Ty::Primitive(_) | Ty::Wildcard(Wildcard::Unbounded) => true,
+        Ty::Wildcard(Wildcard::Extends(ty) | Wildcard::Super(ty)) => fully_resolved(db, ty, seen),
+        Ty::Intersection(parts) => parts.iter().all(|part| fully_resolved(db, part, seen)),
+        Ty::TypeParam(param) => {
+            if seen.contains(param) {
+                return true;
+            }
+            seen.push(*param);
+            hir::type_param_bounds(db, *param)
+                .iter()
+                .all(|bound| fully_resolved(db, bound, seen))
+        }
+        _ => false,
+    }
+}
+
+/// Proof that a type is not a subtype of a declared bound that has wildcards or type variables in it.
+/// `is_subtype` cannot give it: whether `X<?>` fits `Y<? extends Z>` depends on the capture of the wildcard.
+/// What holds for every capture is that a class is missing among the supertypes, or that an argument
+/// written without wildcards is another type. The types have to be `fully_resolved`.
+///
+/// `budget` is the number of comparisons left for one type argument. A class like
+/// `E implements Comparable<Comparable<? super E>>` leads back to itself; without budget there is no proof.
+fn outside_bound(
+    db: &dyn Db,
+    platform: hir::Platform,
+    ty: &Ty,
+    bound: &Ty,
+    budget: &mut u32,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match (ty, bound) {
+        (Ty::Class(..) | Ty::TypeParam(_) | Ty::Array(_), Ty::Class(class, args)) => {
+            !is_subtype(db, platform, ty, &Ty::class(*class))
+                || find_super_keeping_raw(db, platform, ty, *class).is_some_and(|found| {
+                    found.type_args().len() == args.len()
+                        && found
+                            .type_args()
+                            .iter()
+                            .zip(args.iter())
+                            .any(|(arg, expected)| {
+                                argument_differs(db, platform, arg, expected, budget)
+                            })
+                })
+        }
+        (Ty::Array(a), Ty::Array(b)) => outside_bound(db, platform, a, b, budget),
+        _ => false,
+    }
+}
+
+/// The same proof for one type argument: `expected` does not contain `arg`.
+fn argument_differs(
+    db: &dyn Db,
+    platform: hir::Platform,
+    arg: &Ty,
+    expected: &Ty,
+    budget: &mut u32,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match (arg, expected) {
+        (Ty::Wildcard(_), _) => false,
+        (_, Ty::Wildcard(Wildcard::Extends(upper))) => {
+            outside_bound(db, platform, arg, upper, budget)
+        }
+        (_, Ty::Wildcard(Wildcard::Super(lower))) => {
+            outside_bound(db, platform, lower, arg, budget)
+        }
+        (Ty::Class(a, xs), Ty::Class(b, ys)) => {
+            let (a, b) = (Ty::class(*a), Ty::class(*b));
+            !is_subtype(db, platform, &a, &b)
+                || !is_subtype(db, platform, &b, &a)
+                || (xs.len() == ys.len()
+                    && xs.iter().zip(ys.iter()).any(|(x, y)| {
+                        !y.is_wildcard() && argument_differs(db, platform, x, y, budget)
+                    }))
+        }
+        (Ty::Array(a), Ty::Array(b)) => argument_differs(db, platform, a, b, budget),
+        (Ty::Array(_), Ty::Class(..)) | (Ty::Class(..), Ty::Array(_)) => true,
+        (Ty::Primitive(a), Ty::Primitive(b)) => a != b,
+        _ => false,
+    }
+}
+
 // A dependent declaration bound (U extends T, or List<T>) referring to
 // a wildcard type argument must be checked against its capture variable,
 // not against the wildcard's containment rules. Keep those cases
@@ -7407,6 +7501,9 @@ fn wildcard_args_disjoint(
     }
 }
 
+/// `Box<String>`：写明的类型实参是否在类型参数的上界之内。
+///
+/// 只跳过不确定的那一个实参：含有未知类型、继承链解析不全，或者要看通配符的捕获才能判断。
 fn type_arg_bounds(
     db: &dyn Db,
     platform: hir::Platform,
@@ -7436,10 +7533,12 @@ fn type_arg_bounds(
             Ty::Wildcard(Wildcard::Extends(ty) | Wildcard::Super(ty)) => ty.as_ref(),
             _ => arg,
         };
-        if !matches!(candidate, Ty::Class(..) | Ty::Array(_)) {
+        let wildcard = matches!(arg, Ty::Wildcard(Wildcard::Extends(_) | Wildcard::Super(_)));
+        if !matches!(candidate, Ty::Class(..) | Ty::Array(_))
+            && (wildcard || !matches!(candidate, Ty::TypeParam(_)))
+        {
             continue;
         }
-        let wildcard = matches!(arg, Ty::Wildcard(Wildcard::Extends(_) | Wildcard::Super(_)));
         let param = hir::TypeParamId {
             owner: hir::GenericOwner::Class(class),
             idx: idx as u32,
@@ -7455,10 +7554,11 @@ fn type_arg_bounds(
         {
             continue;
         }
+        let resolved = !wildcard && fully_resolved(db, candidate, &mut Vec::new());
         let clear = if wildcard {
             wildcard_bound_certain(db, candidate)
         } else {
-            !candidate.contains_unknown() && !mentions_type_param(candidate)
+            resolved || (!candidate.contains_unknown() && !mentions_type_param(candidate))
         };
         if !clear {
             continue;
@@ -7470,6 +7570,7 @@ fn type_arg_bounds(
                 }
             }
         }
+        let open = |bound: &Ty| mentions_type_param(candidate) || mentions_type_param(bound);
         for bound in bounds.iter() {
             if wildcard && bound_uses_wildcard_capture(bound, &subst) {
                 continue;
@@ -7477,8 +7578,13 @@ fn type_arg_bounds(
             let bound = bound.subst(&subst);
             let checkable = if wildcard {
                 wildcard_bound_certain(db, &bound)
+            } else if open(&bound) {
+                // The class of `outer.new Inner<T>()` is a member of the type of `outer`, not looked up here
+                resolved
+                    && !has_outer_instance(class_ty)
+                    && fully_resolved(db, &bound, &mut Vec::new())
             } else {
-                !bound.contains_unknown() && !mentions_type_param(&bound)
+                !bound.contains_unknown()
             };
             if !checkable {
                 continue;
@@ -7490,6 +7596,8 @@ fn type_arg_bounds(
                 Ty::Wildcard(Wildcard::Super(lower)) => {
                     invalid_wildcard_lower(db, platform, lower, &bound)
                 }
+                // javac puts the arguments into the bound as written, wildcards included
+                _ if open(&bound) => outside_bound(db, platform, arg, &bound, &mut 64),
                 _ => !is_subtype(db, platform, arg, &bound),
             };
             if invalid {
@@ -7572,6 +7680,17 @@ fn type_arg_shape(db: &dyn Db, ty: &Ty, class_ty: &ast::ClassType, out: &mut Vec
     }
 }
 
+/// `outer.new Inner()` 的外层实例是 `outer`
+fn has_outer_instance(class_ty: &ast::ClassType) -> bool {
+    class_ty.syntax().parent().is_some_and(|parent| {
+        parent.kind() == SyntaxKind::NEW_EXPR
+            && class_ty
+                .syntax()
+                .siblings(syntax::Direction::Prev)
+                .any(|node| ast::Expr::can_cast(node.kind()))
+    })
+}
+
 /// 在静态上下文里用到了外层类的类型参数（`static T value;`、`static List<T> of()`），或者泛型外层类的
 /// 内部类：`Inner` 是 `Outer<T>.Inner` 的简写，同样带着 `T`。
 fn static_type_param(
@@ -7591,15 +7710,7 @@ fn static_type_param(
             _ => return,
         },
         Ty::Class(class, _) => {
-            // `outer.new Inner()` 的外层实例是 `outer`
-            let has_outer = class_ty.syntax().parent().is_some_and(|parent| {
-                parent.kind() == SyntaxKind::NEW_EXPR
-                    && class_ty
-                        .syntax()
-                        .siblings(syntax::Direction::Prev)
-                        .any(|node| ast::Expr::can_cast(node.kind()))
-            });
-            if has_outer {
+            if has_outer_instance(class_ty) {
                 return;
             }
             let Some(owner) = hir::outer_class(db, *class) else {
