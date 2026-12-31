@@ -5,7 +5,9 @@
 //! 可以有占位符，也可以没有。决定结果的实参类型不明时不报。
 
 use base_db::Db;
-use hir::{class_header, lookup_class, ClassId, InferenceResult, Resolution, Ty};
+use hir::{
+    class_header, lookup_class, ClassId, ClassKind, InferenceResult, Platform, Resolution, Ty,
+};
 use syntax::ast::{self, AstNode};
 
 use crate::{hierarchy_is_resolved, view::View, Diagnostic, DiagnosticCode, Severity};
@@ -21,32 +23,28 @@ fn placeholders(message: &str) -> usize {
         .count()
 }
 
-fn is_class(db: &dyn Db, ty: &Ty, binary: &str) -> bool {
-    ty.as_class()
-        .and_then(|c| class_header(db, c))
-        .is_some_and(|d| &*d.binary_name == binary)
+/// 按名字比较而不是按类：几个模块可以用同一个库的不同版本，每个版本是不同的类。
+fn is_subclass_of(db: &dyn Db, class: ClassId, names: &[&str]) -> bool {
+    std::iter::once(class)
+        .chain(hir::all_supers(db, class).iter().copied())
+        .any(|c| names.contains(&c.binary_name(db).as_str()))
 }
 
-/// 调用的是不是 `Logger` 的日志方法；是的话返回消息实参的位置（第一个形参可以是 `Marker`）。
+fn is_class(db: &dyn Db, ty: &Ty, binary: &str) -> bool {
+    ty.as_class().is_some_and(|c| c.binary_name(db) == binary)
+}
+
+/// 调用的是不是 `Logger` 的日志方法；是的话返回消息实参的位置（第一个形参可以是 `Marker`），以及方法是不是变长的。
 /// 子类型自己加的同名方法形参不同，规则不明，不算。
-fn message_index(
-    db: &dyn Db,
-    logger: ClassId,
-    result: &InferenceResult,
-    name: &ast::NameRef,
-) -> Option<usize> {
+fn log_call(db: &dyn Db, result: &InferenceResult, name: &ast::NameRef) -> Option<(usize, bool)> {
     let Resolution::Method(method) = result.resolution(name.syntax().text_range())? else {
         return None;
     };
-    if !hir::is_subclass_of(db, method.class, logger) {
+    if !is_subclass_of(db, method.class, &["org/slf4j/Logger"]) {
         return None;
     }
     let sig = hir::method_sig(db, *method);
-    let marker = sig
-        .params
-        .first()
-        .is_some_and(|p| is_class(db, p, "org/slf4j/Marker"));
-    let index = usize::from(marker);
+    let index = usize::from(is_class(db, sig.params.first()?, "org/slf4j/Marker"));
     let (message, rest) = sig.params.get(index..)?.split_first()?;
     let known = is_class(db, message, "java/lang/String")
         && rest.iter().all(|p| match p {
@@ -56,16 +54,61 @@ fn message_index(
                     || is_class(db, other, "java/lang/Throwable")
             }
         });
-    known.then_some(index)
+    known.then_some((index, sig.varargs))
 }
 
-/// `ty` 是不是 `class` 的子类型；说不准时也返回 `true`。
-fn may_be(db: &dyn Db, ty: Option<&Ty>, class: Option<ClassId>) -> bool {
+/// 实参的类型。条件表达式有一个分支的类型不明时，推断只用另一个分支的类型，这里算不明。
+fn arg_type(db: &dyn Db, platform: Platform, result: &InferenceResult, arg: &ast::Expr) -> Ty {
+    let known = match arg {
+        ast::Expr::ParenExpr(paren) => {
+            return paren
+                .expr()
+                .map_or(Ty::Unknown, |e| arg_type(db, platform, result, &e))
+        }
+        ast::Expr::ConditionalExpr(cond) => [cond.then_expr(), cond.else_expr()]
+            .into_iter()
+            .all(|e| e.is_some_and(|e| arg_type(db, platform, result, &e) != Ty::Unknown)),
+        ast::Expr::SwitchExpr(_) => false,
+        _ => true,
+    };
+    match result.type_of(arg.syntax().text_range()) {
+        Some(ty) if known => ty.upper_bound(db, platform),
+        _ => Ty::Unknown,
+    }
+}
+
+/// 值写进 JSON，不需要占位符。`Markers.append` 声明成 `LogstashMarker`，返回的对象也是 `StructuredArgument`。
+/// 说不准时也返回 `true`。
+fn may_be_structured(db: &dyn Db, ty: &Ty) -> bool {
     match ty {
-        Some(Ty::Primitive(_) | Ty::Array(_)) => false,
-        Some(Ty::Class(id, _)) => {
+        Ty::Primitive(_) | Ty::Array(_) => false,
+        Ty::Class(id, _) => {
             !hierarchy_is_resolved(db, *id)
-                || class.is_some_and(|class| hir::is_subclass_of(db, *id, class))
+                || is_subclass_of(
+                    db,
+                    *id,
+                    &[
+                        "net/logstash/logback/argument/StructuredArgument",
+                        "net/logstash/logback/marker/LogstashMarker",
+                    ],
+                )
+        }
+        _ => true,
+    }
+}
+
+/// 值可能是异常：`Throwable` 的子类型、`Object`，以及异常类可以实现的接口（Spring 的 `ErrorResponse`）。
+/// JDK 的接口（`List`、`CharSequence`）不算。
+fn may_be_throwable(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Primitive(_) | Ty::Array(_) => false,
+        Ty::Class(id, _) => {
+            let name = id.binary_name(db);
+            !hierarchy_is_resolved(db, *id)
+                || matches!(name.as_str(), "java/lang/Object" | "java/io/Serializable")
+                || is_subclass_of(db, *id, &["java/lang/Throwable"])
+                || !name.starts_with("java/")
+                    && class_header(db, *id).is_some_and(|d| d.kind == ClassKind::Interface)
         }
         _ => true,
     }
@@ -73,15 +116,9 @@ fn may_be(db: &dyn Db, ty: Option<&Ty>, class: Option<ClassId>) -> bool {
 
 pub(crate) fn log_placeholder_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
-    let Some(logger) = lookup_class(db, view.platform, "org/slf4j/Logger") else {
+    if lookup_class(db, view.platform, "org/slf4j/Logger").is_none() {
         return;
-    };
-    let throwable = lookup_class(db, view.platform, "java/lang/Throwable");
-    let structured = lookup_class(
-        db,
-        view.platform,
-        "net/logstash/logback/argument/StructuredArgument",
-    );
+    }
     for body in &view.bodies {
         let result = body.result(view);
         for call in body.node.descendants().filter_map(ast::MethodCall::cast) {
@@ -94,7 +131,7 @@ pub(crate) fn log_placeholder_diagnostics(view: &View<'_>, out: &mut Vec<Diagnos
             ) {
                 continue;
             }
-            let Some(index) = message_index(db, logger, &result, &name) else {
+            let Some((index, varargs)) = log_call(db, &result, &name) else {
                 continue;
             };
             let args: Vec<ast::Expr> = call
@@ -104,53 +141,50 @@ pub(crate) fn log_placeholder_diagnostics(view: &View<'_>, out: &mut Vec<Diagnos
             let Some((message, rest)) = args.get(index..).and_then(<[_]>::split_first) else {
                 continue;
             };
-            let Some(hir::Constant::Str(text)) = hir::expr_constant(db, &result, message.syntax())
+            let Ok(hir::Constant::Str(text)) =
+                hir::strict_expr_constant(db, &result, message.syntax())
             else {
                 continue;
             };
             let found = placeholders(&text);
-            if found == rest.len() {
+            let given = rest.len();
+            if found == given {
                 continue;
             }
-            let types: Vec<Option<&Ty>> = rest
+            let types: Vec<Ty> = rest
                 .iter()
-                .map(|arg| result.type_of(arg.syntax().text_range()))
+                .map(|arg| arg_type(db, view.platform, &result, arg))
                 .collect();
             // 唯一的实参是数组时，它的元素依次填进占位符，数不清个数
-            if matches!(
-                types[..],
-                [None | Some(Ty::Array(_) | Ty::Null | Ty::Unknown)]
-            ) {
-                continue;
+            if let [single] = &types[..] {
+                if varargs || matches!(single, Ty::Array(_) | Ty::Null | Ty::Unknown) {
+                    continue;
+                }
             }
-            let last = types.len().wrapping_sub(1);
             let optional = types
                 .iter()
                 .enumerate()
                 .filter(|(i, ty)| {
-                    may_be(db, **ty, structured)
-                        || *i == last
-                            && (may_be(db, **ty, throwable)
-                                // 声明成 `Object` 的值也可能是异常
-                                || ty.and_then(Ty::as_class).is_some_and(|c| {
-                                    throwable.is_some_and(|t| hir::is_subclass_of(db, t, c))
-                                }))
+                    may_be_structured(db, ty) || i + 1 == given && may_be_throwable(db, ty)
                 })
                 .count();
-            let required = rest.len() - optional;
-            let given = if found > rest.len() {
-                rest.len()
+            let required = given - optional;
+            let text = if found > given {
+                base_db::tr!(
+                    "日志消息有 {found} 个占位符 `{{}}`，只给了 {given} 个实参",
+                    "Log message has {found} `{{}}` placeholder(s) but {given} argument(s) given"
+                )
             } else if found < required {
-                required
+                base_db::tr!(
+                    "日志消息有 {found} 个占位符 `{{}}`，实参至少需要 {required} 个，多出来的值不会输出",
+                    "Log message has {found} `{{}}` placeholder(s) but its arguments need at least {required}; the rest are not logged"
+                )
             } else {
                 continue;
             };
             out.push(Diagnostic {
                 range: message.syntax().text_range(),
-                message: base_db::tr!(
-                    "日志消息的占位符 `{{}}` 有 {found} 个，实参有 {given} 个",
-                    "Log message has {found} `{{}}` placeholder(s) but {given} argument(s)"
-                ),
+                message: text,
                 severity: Severity::Warning,
                 code: DiagnosticCode::LogPlaceholderMismatch,
                 unused: false,
@@ -180,6 +214,12 @@ public interface Logger {
 //- /net/logstash/logback/argument/StructuredArgument.java
 package net.logstash.logback.argument;
 public interface StructuredArgument {}
+//- /net/logstash/logback/marker/LogstashMarker.java
+package net.logstash.logback.marker;
+public class LogstashMarker implements org.slf4j.Marker {}
+//- /app/ErrorResponse.java
+package app;
+public interface ErrorResponse {}
 "#;
 
     /// `statements` 里被报的消息。
@@ -193,7 +233,8 @@ import org.slf4j.Marker;
 class Main {{
     static final String CONSTANT = "constant";
     void run(Logger log, Marker marker, String s, int n, Object any, Object[] array, String[] strings,
-             Exception e, StructuredArgument kv, Missing missing, Broken broken) {{
+             Exception e, StructuredArgument kv, Missing missing, Broken broken, app.ErrorResponse response,
+             java.util.List<String> list, net.logstash.logback.marker.LogstashMarker field) {{
         {statements}
     }}
 }}
@@ -266,9 +307,16 @@ class Broken extends Missing {{}}
         log.info("not last", e, s);
         log.info("value lost", s, e);
         log.info("too many {} {}", e);
+        log.info("may be implemented by an exception", response);
+        log.info("no exception is a list", list);
 "#
             ),
-            ["\"not last\"", "\"value lost\"", "\"too many {} {}\""]
+            [
+                "\"not last\"",
+                "\"value lost\"",
+                "\"too many {} {}\"",
+                "\"no exception is a list\""
+            ]
         );
     }
 
@@ -282,6 +330,7 @@ class Broken extends Missing {{}}
         log.info("saved {}", s, kv);
         log.info("saved", kv, e);
         log.info("lost", kv, s);
+        log.info("appended {}", s, field);
 "#
             ),
             ["\"lost\""]
@@ -298,6 +347,8 @@ class Broken extends Missing {{}}
         log.info("strings {} {}", strings);
         log.info("created {} {}", new Object[] {s, n});
         log.info("two arrays", array, strings);
+        java.util.function.Supplier<? extends Object[]> supplier = null;
+        log.info("captured {} {}", supplier.get());
 "#
             ),
             ["\"two arrays\""]
@@ -314,9 +365,13 @@ class Broken extends Missing {{}}
         log.info(String.valueOf(n), n);
         log.info(CONSTANT, n);
         log.info("joined " + "text", n);
+        final String local = "local";
+        log.info(local, n);
+        String variable = "variable";
+        log.info(variable, n);
 "#
             ),
-            ["CONSTANT", "\"joined \" + \"text\""]
+            ["CONSTANT", "\"joined \" + \"text\"", "local"]
         );
     }
 
@@ -346,11 +401,17 @@ class Broken extends Missing {{}}
         log.info("may be an array {} {}", missing);
         log.info("first {}", missing, s);
         log.info("null", null, null);
+        log.info("one branch", n > 0 ? missing : "none");
+        log.info("both branches", n > 0 ? s : "none");
         log.info("lost either way", missing, s, s);
         log.info("too many {} {} {}", missing, s);
 "#
             ),
-            ["\"lost either way\"", "\"too many {} {} {}\"",]
+            [
+                "\"both branches\"",
+                "\"lost either way\"",
+                "\"too many {} {} {}\"",
+            ]
         );
     }
 
@@ -364,6 +425,7 @@ class Main {
     void run(app.MyLogger mine, shaded.org.slf4j.Logger shaded) {
         mine.info("inherited", "a");
         mine.info("own", 1, "a");
+        mine.info("declared again {}", "a", "b");
         shaded.info("relocated", "a");
     }
     @SuppressWarnings("LoggingPlaceholderCountMatchesArgumentCount")
@@ -379,6 +441,7 @@ class Main {
 package app;
 public interface MyLogger extends org.slf4j.Logger {
     void info(String format, int code, String name);
+    @Override void info(String format, Object arg1, Object arg2);
 }
 //- /shaded/org/slf4j/Logger.java
 package shaded.org.slf4j;
@@ -387,7 +450,7 @@ public interface Logger {
 }
 "#
             ),
-            ["\"inherited\""]
+            ["\"inherited\"", "\"declared again {}\""]
         );
     }
 }
