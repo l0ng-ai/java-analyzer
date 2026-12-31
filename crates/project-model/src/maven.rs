@@ -35,8 +35,8 @@ use crate::{
     maven_output::reported_error,
     maven_settings::{
         maven_cancelled, maven_command, maven_in_background, maven_wrapper, resolved_setup,
-        run_maven, run_maven_for_output, run_maven_for_reason, settings_profiles, MavenCancel,
-        ResolvedSetup, SettingsProfiles,
+        run_maven, run_maven_for_output, run_maven_for_reason, settings_profiles,
+        settings_with_repositories, MavenCancel, ResolvedSetup, SettingsProfiles,
     },
     xml::{self, XmlNode},
     Missing, ModuleLink,
@@ -158,6 +158,8 @@ struct CombineFacts {
     repository_modules: FxHashSet<Coord>,
     /// 有找不到的父 POM 或 BOM
     unreadable: bool,
+    /// What a dependency requires in an exact version, which Maven then uses everywhere
+    hard: FxHashSet<Coord>,
     /// 各模块的 POM 和它们继承的父 POM
     files: FxHashSet<PathBuf>,
     /// The parent POMs taken from another project, which Maven itself does not find
@@ -2401,6 +2403,8 @@ struct Resolver<'a> {
     missing_hits: usize,
     /// 见 [`CombineFacts::repository_modules`]
     repository_modules: FxHashSet<Coord>,
+    /// See [`CombineFacts::hard`]
+    hard: FxHashSet<Coord>,
     /// See [`CombineFacts::other_parents`]
     other_parents: FxHashSet<MissingArtifact>,
     /// 正在解析的模块直接声明的依赖里缺的
@@ -3726,6 +3730,9 @@ impl Resolver<'_> {
             } else {
                 self.relocate_dependency(root, &pending)
             };
+            if pending.hard_requirement.is_some() {
+                self.hard.insert(coord.clone());
+            }
             let kind = pending.dep.kind.as_deref().unwrap_or("jar");
             // POM 和 jar 是不同的构件；`test-jar` 和同一模块的普通依赖也是不同的构件，
             // 但 `test-jar` 和带 `<classifier>tests</classifier>` 的 jar 是同一个构件
@@ -5075,6 +5082,10 @@ fn resolve_root<'a>(
         not_fetched.set(true);
         return done(poms, import, None, false);
     }
+    if no_repository_has(&missing, &import.facts, root_pom) {
+        tracing::info!("缺的都是 SNAPSHOT，没有仓库提供 SNAPSHOT，不运行 Maven");
+        return done(poms, import, None, false);
+    }
     // 不能直接在模块目录里让 Maven 解析依赖：兄弟模块没有 install 到本地仓库时整个解析都会失败。
     // 这里的解析结果已经是 Maven 会选的那些版本，把缺的构件逐个交给 Maven 下载就行
     let key = setup.key();
@@ -5184,6 +5195,63 @@ fn resolve_root<'a>(
         failure: None,
     };
     done(poms, import, Some(listing), false)
+}
+
+/// Whether Maven is certain to find nothing of `missing`: snapshots, and every repository that the
+/// project or the settings declare, also in a profile that is not active, turns snapshots off.
+/// Central has none. Typical of modules of the workspace that are not installed.
+///
+/// Nothing is remembered: installing a module or adding a repository counts at the next import.
+fn no_repository_has(
+    missing: &FxHashSet<MissingArtifact>,
+    facts: &CombineFacts,
+    root_pom: &Path,
+) -> bool {
+    let snapshot = |m: &MissingArtifact| {
+        let coord = Coord {
+            group: m.group.clone(),
+            artifact: m.artifact.clone(),
+        };
+        m.version.ends_with("-SNAPSHOT")
+            && !m.version.contains("${")
+            && !facts.hard.contains(&coord)
+    };
+    // What only a library needs can come from a repository in the POM of the library
+    let declared = |m: &MissingArtifact| {
+        let mut modules = facts.incomplete_modules.iter();
+        modules.any(|module| module.direct.contains(m))
+    };
+    if facts.unreadable
+        || !missing.iter().chain(&facts.other_parents).all(snapshot)
+        || !missing.iter().all(declared)
+    {
+        return false;
+    }
+    let mvn_dir = maven_config_dir(root_pom);
+    if mvn_dir.is_some_and(|dir| !same_downloads(&dir.join(".mvn"))) {
+        return false;
+    }
+    let root = root_pom.parent().unwrap_or(Path::new("."));
+    let args = maven_config_args(root_pom);
+    let Some(settings) = settings_with_repositories(root, &args, mvn_dir) else {
+        return false;
+    };
+    !settings.iter().chain(&facts.files).any(|file| {
+        let text = inputs::read(file).unwrap_or_default();
+        let Some(node) = xml::parse(&String::from_utf8_lossy(&text)) else {
+            return true;
+        };
+        let profiles = node.children_named("profiles");
+        let profiles = profiles.flat_map(|list| list.children_named("profile"));
+        let declaring = std::iter::once(&node).chain(profiles);
+        let mut repositories = declaring
+            .flat_map(|node| node.children_named("repositories"))
+            .flat_map(|list| list.children_named("repository"));
+        repositories.any(|repository| {
+            let enabled = repository.path(&["snapshots", "enabled"]);
+            enabled.is_none_or(|enabled| enabled.text.trim() != "false")
+        })
+    })
 }
 
 /// 一个工程各模块的 (groupId, artifactId)。
@@ -5753,6 +5821,7 @@ fn resolve_once(
         missing_names: Vec::new(),
         missing_hits: 0,
         repository_modules: FxHashSet::default(),
+        hard: FxHashSet::default(),
         other_parents: FxHashSet::default(),
         missing_direct: Vec::new(),
         incomplete: Vec::new(),
@@ -6083,6 +6152,7 @@ fn resolve_once(
     import.messages = resolver.messages;
     import.notes.missing = resolver.missing_names;
     import.facts.repository_modules = resolver.repository_modules;
+    import.facts.hard = resolver.hard;
     import.facts.other_parents = resolver.other_parents;
     import.facts.unreadable |= resolver.missing_bom;
     (import, resolver.missing)
@@ -6127,6 +6197,7 @@ mod tests {
                 incomplete_modules,
                 repository_modules,
                 unreadable,
+                hard,
                 files,
                 other_parents,
             } = facts;
@@ -6138,6 +6209,7 @@ mod tests {
                 format!("{incomplete:#?} {unread_modules:#?} {failure:?} {library_poms:#?}"),
                 sorted(versions).join("\n"),
                 sorted(repository_modules).join("\n"),
+                sorted(hard).join("\n"),
                 sorted(files).join("\n"),
                 sorted(other_parents).join("\n"),
                 sorted(missing).join("\n"),
@@ -6636,6 +6708,7 @@ mod tests {
             missing: FxHashSet::default(),
             missing_names: Vec::new(),
             missing_hits: 0,
+            hard: FxHashSet::default(),
             repository_modules: FxHashSet::default(),
             other_parents: FxHashSet::default(),
             missing_direct: Vec::new(),
@@ -11912,6 +11985,96 @@ mod tests {
         };
         let (mut imports, deferred) = super::import_deferring_with(vec![root], setup.clone());
         (imports.pop().unwrap().unwrap(), deferred)
+    }
+
+    /// Only snapshots are missing, and no repository could have them.
+    #[test]
+    fn snapshots_that_no_repository_has_do_not_run_maven() {
+        let dir = temp_dir("no-snapshots");
+        let (home, maven) = (dir.join("home"), dir.join("maven"));
+        write(&maven.join("conf/settings.xml"), "<settings/>");
+        crate::maven_settings::PROFILE_DIRS
+            .with(|dirs| *dirs.borrow_mut() = (home.clone(), Some(maven)));
+        let setup = ResolvedSetup {
+            repo: dir.join("repo"),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let repository = |policy: &str| {
+            format!(
+                "<repositories><repository><id>corp</id><url>https://repo.example</url>{policy}\
+                 </repository></repositories>"
+            )
+        };
+        let off = repository("<snapshots><enabled>false</enabled></snapshots>");
+        let on = repository("<snapshots><enabled>true</enabled></snapshots>");
+        let in_profile =
+            |body: &str| format!("<profiles><profile><id>p</id>{body}</profile></profiles>");
+        let snapshot = |artifact: &str| {
+            format!(
+                "<dependency><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1-SNAPSHOT</version></dependency>"
+            )
+        };
+        let app = dir.join("app/pom.xml");
+        let settings = home.join(".m2/settings.xml");
+        let runs_with = |deps: &str, body: &str, user: &str| {
+            let text = pom("g", "app", deps).replace("</project>", &format!("{body}</project>"));
+            write(&app, &text);
+            write(&settings, &format!("<settings>{user}</settings>"));
+            FAILED_FETCHES.lock().unwrap().clear();
+            let before = maven_runs();
+            let import = import_with(&app, true, None, &setup).unwrap();
+            assert!(!import.unresolved.is_empty());
+            maven_runs() > before
+        };
+        let lib = snapshot("lib");
+        assert!(!runs_with(&lib, "", ""));
+        assert!(!runs_with(&lib, &off, &in_profile(&off)));
+        // A repository may have it: the default is that it has snapshots
+        assert!(runs_with(&lib, &on, ""));
+        assert!(runs_with(&lib, &repository(""), ""));
+        assert!(runs_with(&lib, &in_profile(&on), ""));
+        assert!(runs_with(&lib, "", &in_profile(&on)));
+        // The global settings of a wrapper are those of the Maven that it has downloaded
+        let wrapper = dir.join(if cfg!(windows) {
+            "app/mvnw.cmd"
+        } else {
+            "app/mvnw"
+        });
+        write(&wrapper, "");
+        let properties = dir.join("app/.mvn/wrapper/maven-wrapper.properties");
+        write(
+            &properties,
+            "distributionUrl=https://x/apache-maven-3.9.16-bin.zip",
+        );
+        assert!(runs_with(&lib, "", ""));
+        let dists = home.join(".m2/wrapper/dists");
+        let of_script = dists.join("apache-maven-3.9.16/1/conf/settings.xml");
+        let of_jar = dists.join("apache-maven-3.9.16-bin/2/apache-maven-3.9.16/conf/settings.xml");
+        write(&of_script, "<settings/>");
+        write(&of_jar, "<settings/>");
+        assert!(!runs_with(&lib, "", ""));
+        write(
+            &of_jar,
+            &format!("<settings>{}</settings>", in_profile(&on)),
+        );
+        assert!(runs_with(&lib, "", ""));
+        std::fs::remove_file(&of_script).unwrap();
+        assert!(runs_with(&lib, "", ""));
+        std::fs::remove_file(&wrapper).unwrap();
+        // Central has releases
+        assert!(runs_with(&(lib.clone() + &dep("release", "")), "", ""));
+        // An extension can add repositories
+        let extensions = dir.join("app/.mvn/extensions.xml");
+        write(&extensions, "<extensions/>");
+        assert!(runs_with(&lib, "", ""));
+        std::fs::remove_file(&extensions).unwrap();
+        // So can the POM of a library that needs it
+        install(&setup.repo, "library", &lib);
+        assert!(runs_with(&dep("library", ""), "", ""));
+        assert!(!runs_with(&lib, "", ""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
