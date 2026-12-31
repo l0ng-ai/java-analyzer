@@ -278,6 +278,9 @@ impl Modifiers {
     pub const LOMBOK_KNOWN_STATICS: u32 = 1 << 30;
     /// 方法带 Lombok 的 `@Tolerate`：Lombok 生成同名方法时当作没有它
     pub const LOMBOK_TOLERATED: u32 = 1 << 31;
+    /// 类：Lombok 可能往类里加了没有合成的成员。
+    /// 位用完了，和只用在方法上的 `LOMBOK_TOLERATED` 共用一位
+    pub const LOMBOK_UNKNOWN_MEMBERS: u32 = 1 << 31;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {

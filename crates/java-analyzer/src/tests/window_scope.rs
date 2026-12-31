@@ -1463,8 +1463,45 @@ fn overlapping_source_directories_belong_to_every_window() {
     for (window, root) in &mut windows {
         assert_eq!(probe(window), alone(&[root], probe), "{}", root.display());
     }
+    // 一个窗口里还没保存的修改，另一个窗口也看得到
+    let rest = project.url("shared/src/rest/InSharedRest.java");
+    let edited = "package rest;\n\npublic class InSharedEdited {}\n";
+    windows[0].0.open(&rest, edited);
+    names(&mut windows[0].0, "InShared");
+    for (window, _) in &mut windows[..2] {
+        assert_eq!(names(window, "InShared"), ["InShared", "InSharedEdited"]);
+    }
     drop(windows);
     daemon.join();
+}
+
+/// 两个工程各取同一个目录的一部分：每个窗口看到的和单独打开时一样，不管先开哪个。
+#[test]
+fn projects_that_share_a_module_directory_keep_their_own_sources() {
+    let config = |sources| format!("[[module]]\nroot = \"../shared\"\nsources = [{sources}]\n");
+    let project = project(&[
+        file("one/java-analyzer.toml", config("\"first\"")),
+        file("two/java-analyzer.toml", config("\"first\", \"second\"")),
+        file(
+            "shared/first/a/InFirst.java",
+            "package a;\n\npublic class InFirst {}\n",
+        ),
+        file(
+            "shared/second/b/InSecond.java",
+            "package b;\n\npublic class InSecond {}\n",
+        ),
+    ]);
+    let probe = |client: &mut Client| [names(client, "InFirst"), names(client, "InSecond")];
+    for order in [["one", "two"], ["two", "one"]] {
+        let daemon = daemon();
+        let mut windows = order.map(|root| (connect(&daemon, &project.path(root)), root));
+        for (window, root) in &mut windows {
+            let expected = alone(&[&project.path(root)], probe);
+            assert_eq!(probe(window), expected, "{root} of {order:?}");
+        }
+        drop(windows);
+        daemon.join();
+    }
 }
 
 /// 结果里每一处的位置，`project` 里的写成相对路径和行号，库里的只留文件名。

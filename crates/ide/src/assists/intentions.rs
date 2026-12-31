@@ -1890,6 +1890,7 @@ pub(super) fn convert_to_enhanced_for(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         return;
     };
     if element_ty.contains_unknown()
+        || element_ty.contains_intersection()
         || matches!(element_ty, Ty::Null | Ty::Void)
         || list_element.is_some_and(|element| element != element_ty)
     {

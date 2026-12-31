@@ -6,7 +6,7 @@
 
 use base_db::Db;
 use hir::{
-    all_super_tys, class_data, class_header, method_sig, ClassId, GenericOwner, MethodId,
+    class_data, class_header, member_super_tys, method_sig, ClassId, GenericOwner, MethodId,
     Modifiers, Name, Subst, Ty, Visibility, Wildcard,
 };
 
@@ -101,7 +101,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
     let own_generic = src.n_type_params > 0;
     let raw = raw_inherited_from_ty(db, src.root);
 
-    for super_ty in all_super_tys(db, platform, src.root) {
+    for super_ty in member_super_tys(db, platform, src.root) {
         let Ty::Class(owner, args) = &super_ty else {
             continue;
         };
@@ -178,12 +178,22 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                 res.undecided = true;
                 continue;
             }
-            // 签名相同，或者（非泛型的）覆写方法的签名等于被覆写方法签名的擦除
+            // 签名相同，或者（非泛型的）覆写方法的签名等于被覆写方法签名的擦除。
+            // 泛型方法的类型参数上界也要相同（JLS 8.4.4）；上界解析不出来、或者方法是从别的类
+            // 继承来的（上界里是那个类的类型参数）时当作相同
+            let same_bounds = match src.method {
+                _ if !own_generic => Some(true),
+                Some(method) if method.class == src.class => {
+                    same_type_param_bounds(db, platform, method, candidate_id, &subst)
+                }
+                _ => None,
+            };
             let exact = src
                 .params
                 .iter()
                 .zip(&super_params)
-                .all(|(own, sup)| same_ty(db, platform, own, sup));
+                .all(|(own, sup)| same_ty(db, platform, own, sup))
+                && (erase || same_bounds != Some(false));
             let by_erasure = !exact
                 && !own_generic
                 && src.params.iter().zip(&super_params).all(|(own, sup)| {
@@ -194,23 +204,6 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
             // 继承时签名照原样，`new Raw() { void decode(List<Object> out) }` 仍覆写它。泛型方法还要
             // 类型参数按位置的上界相同。
             // 只补上覆写关系；返回类型等后续检查仍按擦除后的签名，和以前一样宽松。
-            let same_bounds = || {
-                let Some(method) = src.method.filter(|_| own_generic) else {
-                    return !own_generic;
-                };
-                (0..src.n_type_params as u32).all(|idx| {
-                    let bounds = |method| {
-                        let owner = GenericOwner::Method(method);
-                        hir::type_param_bounds(db, hir::TypeParamId { owner, idx })
-                    };
-                    let (own, sup) = (bounds(method), bounds(candidate_id));
-                    own.len() == sup.len()
-                        && own
-                            .iter()
-                            .zip(sup.iter())
-                            .all(|(own, sup)| same_ty(db, platform, own, &sup.subst(&subst)))
-                })
-            };
             let unerased = !exact
                 && !by_erasure
                 && erase
@@ -220,7 +213,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                 && src.params.iter().zip(&super_sig.params).all(|(own, sup)| {
                     !sup.contains_unknown() && same_ty(db, platform, own, &sup.subst(&subst))
                 })
-                && same_bounds();
+                && same_bounds == Some(true);
             if exact || by_erasure || unerased {
                 res.methods.push(OverriddenMethod {
                     method: candidate_id,
@@ -286,6 +279,42 @@ fn raw_supertypes_of_chain(db: &dyn Db, class: ClassId, raw: &mut rustc_hash::Fx
     }
 }
 
+/// 泛型方法 `own` 和 `sup` 的类型参数个数相同，按位置对应后上界是否也相同；有解析不出来的上界时
+/// 返回 `None`。`subst` 把 `sup` 的签名换成 `own` 所在类看到的样子。
+pub fn same_type_param_bounds(
+    db: &dyn Db,
+    platform: hir::Platform,
+    own: MethodId,
+    sup: MethodId,
+    subst: &Subst,
+) -> Option<bool> {
+    let object = Ty::object(db, platform);
+    let bounds = |method, idx, subst: &Subst| -> Vec<Ty> {
+        let owner = GenericOwner::Method(method);
+        hir::type_param_bounds(db, hir::TypeParamId { owner, idx })
+            .iter()
+            .map(|bound| bound.subst(subst))
+            // 没写上界的类型参数在 class 文件里记着 `Object`
+            .filter(|bound| !same_ty(db, platform, bound, &object))
+            .collect()
+    };
+    let mut same = true;
+    for idx in 0..method_sig(db, own).n_type_params {
+        // `own` 的上界里和 `subst` 同名的类型参数是它自己看到的那个（内部类继承外层类），不代换
+        let own = bounds(own, idx, &Subst::empty());
+        let sup = bounds(sup, idx, subst);
+        if own.iter().chain(&sup).any(Ty::contains_unknown) {
+            return None;
+        }
+        // 交叉类型的上界不看先后，和 javac 一样
+        same &= own.len() == sup.len()
+            && own
+                .iter()
+                .all(|own| sup.iter().any(|sup| same_ty(db, platform, own, sup)));
+    }
+    Some(same)
+}
+
 pub fn erase_if(db: &dyn Db, platform: hir::Platform, ty: Ty, erase: bool) -> Ty {
     if erase {
         ty.erasure(db, platform)
@@ -318,11 +347,7 @@ pub fn same_ty(db: &dyn Db, platform: hir::Platform, a: &Ty, b: &Ty) -> bool {
         }
         (Ty::Class(ac, aa), Ty::Class(bc, ba)) => {
             ac.binary_name(db) == bc.binary_name(db)
-                && aa.len() == ba.len()
-                && aa
-                    .iter()
-                    .zip(ba.iter())
-                    .all(|(a, b)| same_ty(db, platform, a, b))
+                && hir::same_args(db, *ac, aa, ba, &|a, b| same_ty(db, platform, a, b))
         }
         (Ty::Array(a), Ty::Array(b))
         | (Ty::Wildcard(Wildcard::Extends(a)), Ty::Wildcard(Wildcard::Extends(b)))

@@ -17,7 +17,7 @@ use std::{
     cmp::Ordering,
     collections::VecDeque,
     ffi::OsString,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -3830,9 +3830,15 @@ impl Resolver<'_> {
                 let stem = format!("{}-{}", coord.artifact, version);
                 let suffix = artifact_suffix(&pending.dep);
                 let file = dir.join(format!("{stem}{suffix}"));
-                if file.probe_file() {
+                let found = file.probe_file();
+                // Maven uses a type it does not know as the extension: `protoc` is an `exe`
+                let own_extension = || {
+                    let classifier = suffix.strip_suffix(".jar").filter(|_| kind != "jar");
+                    classifier.is_some_and(|c| dir.join(format!("{stem}{c}.{kind}")).probe_file())
+                };
+                if found || own_extension() {
                     repository_modules.extend([pending.dep.coord(), coord.clone()]);
-                    if suffix.ends_with(".jar") {
+                    if found && suffix.ends_with(".jar") {
                         let sources = dir.join(format!("{stem}-sources.jar"));
                         result.push(ResolvedDep::Library {
                             name: format!("{}:{}:{}", coord.group, coord.artifact, version),
@@ -4182,22 +4188,14 @@ fn module_pom(dir: &Path, module: &str) -> PathBuf {
 
 /// `<sourceDirectory>` 这类配置写的源码目录。
 fn source_path(eff: &Effective, dir: &str) -> PathBuf {
-    crate::without_cur_dirs(&eff.dir.join(interpolate(dir, &eff.properties)))
-}
-
-fn without_parent_dirs(path: PathBuf) -> PathBuf {
-    if path.components().any(|part| part == Component::ParentDir) {
-        inputs::canonicalize(&path).unwrap_or(path)
-    } else {
-        path
-    }
+    crate::source_dir(&eff.dir, interpolate(dir, &eff.properties))
 }
 
 fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
-    let resolve = |dir: &str| source_path(eff, dir);
+    let resolve = |dir: &str| PathBuf::from(interpolate(dir, &eff.properties));
     let mut roots = Vec::new();
     let mut add = |path: PathBuf, kind, configured| {
-        let path = without_parent_dirs(path);
+        let path = crate::source_dir(&eff.dir, path);
         // 显式配置的目录可能稍后才创建。
         let keep = match path.probe() {
             Ok(metadata) => metadata.is_dir(),
@@ -4334,7 +4332,7 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
             sources: std::iter::once(own[set])
                 .chain(added)
                 .map(|dir| CompiledDir {
-                    path: without_parent_dirs(source_path(eff, dir)),
+                    path: source_path(eff, dir),
                     links: Vec::new(),
                     filters: filters.clone(),
                 })
@@ -5650,6 +5648,11 @@ fn fetch_artifacts(
                 ),
             )
     };
+    // A wrapper passes the project's `.mvn/maven.config`. With `${session.rootDirectory}` in it, Maven
+    // stops unless the POM or a directory above it has a `.mvn`
+    if maven_config_dir(&pom).is_none() {
+        let _ = std::fs::create_dir(dir.join(".mvn"));
+    }
     let ran = written && {
         // 其中有下载不到的构件时 Maven 会报错，但能下载的那些已经放进了本地仓库；
         // `-fae`：一组失败了也接着下载其他组
@@ -9427,7 +9430,7 @@ mod tests {
                     ),
                     (dir.join("app/src/test/java"), SourceRootKind::Test),
                     (dir.join("app/src/generated"), SourceRootKind::Main),
-                    (runner.join("../../app/src/late-test"), SourceRootKind::Test),
+                    (dir.join("app/src/late-test"), SourceRootKind::Test),
                 ],
                 "{tools}"
             );
@@ -9442,6 +9445,24 @@ mod tests {
             );
             std::fs::create_dir_all(dir.join("app/src/late-test")).unwrap();
             assert_eq!(source_roots(&eff)[3].path, dir.join("app/src/late-test"));
+            // `<module>../app</module>`：模块目录里有 `..`，约定的和生成的源码目录也不带
+            std::fs::create_dir_all(dir.join("app/target/generated-sources/api")).unwrap();
+            let eff = Effective {
+                dir: runner.join("../../app"),
+                ..Effective::default()
+            };
+            assert_eq!(
+                source_roots(&eff)
+                    .iter()
+                    .map(|root| root.path.as_path())
+                    .collect::<Vec<_>>(),
+                [
+                    "src/main/java",
+                    "src/test/java",
+                    "target/generated-sources/api"
+                ]
+                .map(|path| dir.join("app").join(path))
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -9615,6 +9636,45 @@ mod tests {
             .map(|g| g.iter().map(|a| a.version.as_str()).collect())
             .collect();
         assert_eq!(versions, vec![vec!["1", "1", "2", "3"], vec!["2"]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A type without a handler in Maven, such as the `exe` of `protoc`, is also the extension.
+    #[test]
+    fn unknown_types_are_their_own_extension() {
+        let dir = temp_dir("own-extension");
+        let app_pom = dir.join("app/pom.xml");
+        let found = |kind: &str, classifier: &str, file: Option<&str>| {
+            let version = dir.join("repo/g/tool/1");
+            let _ = std::fs::remove_dir_all(&version);
+            write(&version.join("tool-1.pom"), &pom("g", "tool", ""));
+            if let Some(file) = file {
+                write(&version.join(file), "");
+            }
+            let extra = format!("<type>{kind}</type>{classifier}");
+            write(&app_pom, &pom("g", "app", &dep("tool", &extra)));
+            let mut resolver = resolver(dir.join("repo"));
+            let eff = resolver.effective(&app_pom, 0).unwrap();
+            let deps = resolver.resolve_dependencies(&eff);
+            let is_library = |dep: &ResolvedDep| matches!(dep, ResolvedDep::Library { .. });
+            (
+                resolver.missing.is_empty(),
+                deps.iter().filter(|dep| is_library(dep)).count(),
+            )
+        };
+        let linux = "<classifier>linux</classifier>";
+        assert_eq!(found("exe", linux, Some("tool-1-linux.exe")), (true, 0));
+        assert_eq!(found("exe", "", Some("tool-1.exe")), (true, 0));
+        // Not of another platform
+        assert_eq!(found("exe", linux, Some("tool-1-osx.exe")), (false, 0));
+        assert_eq!(found("jar", "", Some("tool-1.exe")), (false, 0));
+        for kind in ["exe", "bundle", "ejb", "maven-plugin", "jar"] {
+            assert_eq!(found(kind, "", Some("tool-1.jar")), (true, 1), "{kind}");
+            assert_eq!(found(kind, "", None), (false, 0), "{kind}");
+        }
+        let tests = Some("tool-1-tests.jar");
+        assert_eq!(found("test-jar", "", tests), (true, 1));
+        assert_eq!(found("test-jar", "", Some("tool-1.jar")), (false, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11985,6 +12045,33 @@ mod tests {
         };
         let (mut imports, deferred) = super::import_deferring_with(vec![root], setup.clone());
         (imports.pop().unwrap().unwrap(), deferred)
+    }
+
+    /// `${session.rootDirectory}` in the project's `.mvn/maven.config` needs one.
+    #[test]
+    fn downloads_run_below_a_maven_root_directory() {
+        let dir = temp_dir("fetch-root");
+        let root = reactor(&dir, &dep("absent", ""));
+        let setup = ResolvedSetup {
+            repo: dir.join("repo"),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let has_root = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = has_root.clone();
+        let stub = move |command: &std::process::Command| {
+            let args: Vec<_> = command.get_args().collect();
+            if args.contains(&std::ffi::OsStr::new("dependency:resolve")) {
+                let file = args.iter().position(|arg| *arg == "-f").unwrap() + 1;
+                seen.set(maven_config_dir(Path::new(args[file])).is_some());
+            }
+            String::new()
+        };
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+        import_with(&root, true, None, &setup).unwrap();
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+        assert!(has_root.get());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only snapshots are missing, and no repository could have them.

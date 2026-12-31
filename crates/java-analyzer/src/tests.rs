@@ -1978,6 +1978,164 @@ fn lombok_imports_are_found_in_directories_written_with_a_dot() {
     }
 }
 
+/// 源码目录在打开的目录外面：编辑器用没有 `..` 的路径打开里面的文件，改了以后工程看得到，类也只有一份。
+#[test]
+fn edits_in_source_directories_outside_the_project_are_seen() {
+    const USE: &str = "package app;\n\nclass Use {\n    void run() {\n        shared.Common.first();\n        shared.Common.second();\n    }\n}\n";
+    const COMMON: &str =
+        "package shared;\n\npublic class Common {\n    public static void first() {}\n}\n";
+    let pom = |artifact: &str, body: &str| {
+        format!("<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>{body}</project>")
+    };
+    let parent = pom(
+        "parent",
+        "<packaging>pom</packaging><modules><module>../app</module><module>../lib</module></modules>",
+    );
+    let app = pom(
+        "app",
+        "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1</version></dependency></dependencies>",
+    );
+    let borrowed = pom(
+        "borrowed",
+        "<build><sourceDirectory>../code</sourceDirectory></build>",
+    );
+    let project = TempProject::new(&[
+        (
+            "manual/one/java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nsources = [\"src\", \"../lib/src\"]\n",
+        ),
+        ("manual/one/src/app/Use.java", USE),
+        ("manual/lib/src/shared/Common.java", COMMON),
+        ("maven/parent/pom.xml", &parent),
+        ("maven/app/pom.xml", &app),
+        ("maven/lib/pom.xml", &pom("lib", "")),
+        ("maven/app/src/main/java/app/Use.java", USE),
+        ("maven/lib/src/main/java/shared/Common.java", COMMON),
+        ("borrowed/one/pom.xml", &borrowed),
+        ("borrowed/code/app/Use.java", USE),
+        ("borrowed/code/shared/Common.java", COMMON),
+        ("linked/one/pom.xml", &borrowed),
+        ("linked/real/app/Use.java", USE),
+        ("linked/real/shared/Common.java", COMMON),
+    ]);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases = vec![
+        ("manual/one", "manual/one/src", "manual/lib/src"),
+        (
+            "maven/parent",
+            "maven/app/src/main/java",
+            "maven/lib/src/main/java",
+        ),
+        ("borrowed/one", "borrowed/code", "borrowed/code"),
+    ];
+    // 经链接打开的工程，编辑器报告的路径也经过那个链接
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(project.path("borrowed"), project.path("link")).unwrap();
+        cases.push(("link/one", "link/code", "link/code"));
+        // `../code` 自己是链接：里面的文件按目标的路径打开
+        std::os::unix::fs::symlink(project.path("linked/real"), project.path("linked/code"))
+            .unwrap();
+        cases.push(("linked/one", "linked/real", "linked/real"));
+    }
+    for (root, uses, common) in cases {
+        let options = json!({ "maven": { "useCli": false } });
+        let mut client = Client::start_with_options(&project.path(root), json!({}), options);
+        let url = project.url(&format!("{uses}/app/Use.java"));
+        client.open(&url, USE);
+        let params = |name| json!({ "textDocument": { "uri": url }, "position": position_of(USE, name, 0, 1) });
+        let common = format!("{common}/shared/Common.java");
+        let (file, common) = (project.path(&common), project.url(&common));
+        let found = request_until_found(&mut client, "textDocument/definition", &params("first"));
+        assert_eq!(found[0]["uri"], common.as_str(), "{root}");
+
+        client.open(&common, COMMON);
+        let edited = COMMON.replace("first", "second");
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": common, "version": 2 },
+                "contentChanges": [{ "text": edited }],
+            }),
+        );
+        let found = client.request_raw("textDocument/definition", params("second"));
+        assert_eq!(found[0]["uri"], common.as_str(), "{root}: {found}");
+        let symbols = client.request_raw("workspace/symbol", json!({ "query": "Common" }));
+        let symbols = symbols.as_array().unwrap().iter();
+        let classes = symbols.filter(|symbol| symbol["containerName"] == "shared");
+        assert_eq!(classes.count(), 1, "{root}");
+
+        // 别的程序改了磁盘上的文件：客户端不监听时由自带的监听器发现
+        client.notify_raw(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": common } }),
+        );
+        let found = client.request_raw("textDocument/definition", params("second"));
+        assert!(
+            found.as_array().is_none_or(Vec::is_empty),
+            "{root}: {found}"
+        );
+        // macOS 按真实路径报告链接里的文件
+        if !root.starts_with("link/") {
+            std::fs::write(&file, &edited).unwrap();
+            request_until_found(&mut client, "textDocument/definition", &params("second"));
+            std::fs::write(&file, COMMON).unwrap();
+        }
+        client.shutdown();
+    }
+}
+
+/// 源码目录在打开的目录外面：它上面各级目录里的 `lombok.config` 照样管辖里面的文件，改了也看得到。
+#[test]
+fn lombok_configs_above_source_directories_outside_the_project_apply() {
+    const USE: &str = "package app;\n\nclass Use {\n    void run(Model model) {\n        model.getSize();\n        model.size();\n    }\n}\n";
+    const FLUENT: &str = "lombok.accessors.fluent = true\n";
+    let pom = |artifact: &str, body: &str| {
+        format!("<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>{body}</project>")
+    };
+    let modules = "<packaging>pom</packaging><modules><module>../lib</module></modules>";
+    let cases = [
+        (
+            "java-analyzer.toml",
+            "[[module]]\nroot = \"../lib\"\nsources = [\"src/main/java\"]\n".to_owned(),
+        ),
+        (
+            "java-analyzer.toml",
+            "[[module]]\nsources = [\"../lib/src/main/java\"]\n".to_owned(),
+        ),
+        ("pom.xml", pom("parent", modules)),
+    ];
+    for (name, text) in &cases {
+        let project = TempProject::new(&[
+            (&format!("one/{name}"), text),
+            ("lib/pom.xml", &pom("lib", "")),
+            ("lib/lombok.config", FLUENT),
+            (
+                "lib/src/main/java/lombok/Data.java",
+                "package lombok;\n\npublic @interface Data {}\n",
+            ),
+            (
+                "lib/src/main/java/app/Model.java",
+                "package app;\n\n@lombok.Data\nclass Model {\n    private int size;\n}\n",
+            ),
+            ("lib/src/main/java/app/Use.java", USE),
+        ]);
+        let options = json!({ "maven": { "useCli": false } });
+        let mut client = Client::start_with_options(&project.path("one"), json!({}), options);
+        let url = project.url("lib/src/main/java/app/Use.java");
+        client.open(&url, USE);
+        let params = |name| json!({ "textDocument": { "uri": url }, "position": position_of(USE, name, 0, 1) });
+        request_until_found(&mut client, "textDocument/definition", &params("size()"));
+        std::fs::write(project.path("lib/lombok.config"), "").unwrap();
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": project.url("lib/lombok.config"), "type": 2 }] }),
+        );
+        request_until_found(&mut client, "textDocument/definition", &params("getSize"));
+        client.shutdown();
+    }
+}
+
 /// A decoded editor overlay must resolve closed files from the same Maven
 /// source root, even when their UTF-16 bytes happen to be valid UTF-8.
 #[test]

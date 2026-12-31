@@ -289,6 +289,8 @@ impl AnalysisHost {
             ws.set_window_groups(&mut self.db)
                 .with_durability(salsa::Durability::HIGH)
                 .to(groups);
+            // A file outside every module resolves names in what its group has open
+            self.usages = Arc::default();
         }
         let previous = std::mem::take(&mut self.windows);
         // 先定下内容没变的，免得它们的范围被别的窗口改写
@@ -326,6 +328,7 @@ impl AnalysisHost {
                             .with_durability(salsa::Durability::LOW)
                             .to(Arc::new(files));
                     }
+                    self.usages.forget(WindowScope::Window(scope));
                     scope
                 }
                 None => {

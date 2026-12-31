@@ -14,7 +14,7 @@ mod xml;
 use std::{
     collections::BTreeMap,
     ops::Range,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -649,6 +649,34 @@ pub(crate) fn without_cur_dirs(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
+/// 构建文件里写的源码目录 `dir`（相对于 `base`），写成编辑器和文件监听报告它的样子：没有 `.` 和 `..`。否则打开的
+/// 文件和导入时加载的是两个文件，改了也看不到；按目录生效的配置比的也是字符串。
+///
+/// `..` 按磁盘上的来：链接的上级是链接目标的上级，经过的链接换成目标。结果还在 `base` 的某个上级里面时沿用
+/// `base` 的写法：经链接打开的工程里，编辑器报告的路径也经过那个链接。还不存在的部分按字面化简。
+pub(crate) fn source_dir(base: &Path, dir: impl AsRef<Path>) -> PathBuf {
+    let path = base.join(dir);
+    let has_parent = |path: &&Path| path.components().any(|part| part == Component::ParentDir);
+    if !has_parent(&path.as_path()) {
+        return path.components().collect();
+    }
+    let real = |dir: &Path| inputs::canonicalize(dir).ok();
+    let existing = |dir: &Path| Some((real(dir)?, path.strip_prefix(dir).ok()?));
+    let Some((mut res, missing)) = path.ancestors().find_map(existing) else {
+        return path;
+    };
+    for part in missing.components() {
+        match part {
+            Component::ParentDir => drop(res.pop()),
+            part => res.push(part),
+        }
+    }
+    let as_opened = |dir: &Path| Some(dir.join(res.strip_prefix(real(dir)?).ok()?));
+    let mut bases = base.ancestors().skip_while(has_parent);
+    let opened = bases.find_map(as_opened).unwrap_or(res);
+    opened.components().collect()
+}
+
 /// 展开 classpath 条目：jar 文件、目录（取其中的 jar）、`dir/*` 或 `dir/*.jar`。
 fn expand_classpath_entry(base: &Path, entry: &str) -> Vec<PathBuf> {
     let (dir, wildcard) = match entry
@@ -711,7 +739,7 @@ fn manual_graph(
             (&module.test_sources, SourceRootKind::Test),
         ] {
             for dir in dirs {
-                let path = absolutize(&module_root, dir);
+                let path = source_dir(&module_root, dir);
                 if path.is_dir() {
                     source_roots.push(SourceRoot { path, kind });
                 } else {
@@ -3088,6 +3116,95 @@ active_profiles = \"dev\"",
         assert_eq!(first.modules[0].spring_active_profiles, None);
         merge_graph(&mut first, &mut paths, graph("dev"));
         assert_eq!(first.modules[0].spring_active_profiles, None);
+    }
+
+    /// 两个模块编译同一个目录时，文件归目录所在的工程，不管先打开哪个：只有它有这些文件的依赖。
+    #[test]
+    fn a_borrowed_directory_belongs_to_the_project_around_it() {
+        let dir = std::env::temp_dir().join(format!("ja-borrowed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+                   <artifactId>home</artifactId><version>1</version></project>";
+        for path in ["home/src/main/java", "user"] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        std::fs::write(dir.join("home/pom.xml"), pom).unwrap();
+        let options = LoadOptions {
+            maven_use_cli: false,
+            ..LoadOptions::default()
+        };
+        let file = dir.join("home/src/main/java/A.java");
+        for borrowed in [
+            "root = '../home'\nsources = ['src/main/java']",
+            "sources = ['../home/src/main/java']",
+        ] {
+            let config = format!("[[module]]\nname = 'user'\n{borrowed}\n");
+            std::fs::write(dir.join("user").join(CONFIG_FILE_NAME), config).unwrap();
+            for roots in [["home", "user"], ["user", "home"]] {
+                let graph = load_projects(&roots.map(|root| dir.join(root)), &options).graph;
+                let (owner, _) = graph.source_root_of(&file).unwrap();
+                assert_eq!(graph.module(owner).name, "home", "{roots:?}: {borrowed}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 比较文本：`Path` 的比较不看 `.`。
+    #[test]
+    fn source_directories_have_one_spelling() {
+        let dir = std::env::temp_dir().join(format!("ja-source-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for path in ["w/app/src", "w/lib/src", "away/app", "away/lib/src"] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        let dir = canonicalize(&dir).unwrap();
+        let at = |path: &str| {
+            path.split('/')
+                .fold(dir.clone(), |dir, part| dir.join(part))
+        };
+        let check = |base: &str, path: &str, expected: &str| {
+            let found = source_dir(&at(base), path);
+            assert_eq!(
+                found.as_os_str(),
+                at(expected).as_os_str(),
+                "{base}: {path}"
+            );
+        };
+        check("w/app", ".", "w/app");
+        check("w/app/.", "./src", "w/app/src");
+        check("w/app", "src//", "w/app/src");
+        check("w/app", "../lib/src", "w/lib/src");
+        check("w/app/src", "../../lib/./src/..", "w/lib");
+        // 稍后才创建的目录
+        check("w/app", "../late/src", "w/late/src");
+        check("w/app", "../late/../lib/src", "w/lib/src");
+        // 工程目录自己写了 `..`
+        check("w/lib/../app", "src", "w/app/src");
+        check("w/lib/../app", "../lib/src", "w/lib/src");
+        let absolute = at("w/lib");
+        assert_eq!(source_dir(&at("w/app"), &absolute), absolute);
+        let root = dir.ancestors().last().unwrap();
+        assert_eq!(source_dir(root, "../.."), root);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(at("w"), at("link")).unwrap();
+            symlink(at("away/app"), at("w/elsewhere")).unwrap();
+            // 经链接打开的工程保留链接的写法
+            check("link/app", "../lib/src", "link/lib/src");
+            // `..` 离开链接自己：上级是链接目标的上级
+            check("w/elsewhere", "../lib/src", "away/lib/src");
+            check("link/app", "../elsewhere/../lib/src", "away/lib/src");
+            // 模块目录、源码目录本身是链接时照旧
+            check("w", "elsewhere", "w/elsewhere");
+            // 写了 `..` 的换成目标：那里的文件多半属于另一个模块，编辑器按目标的路径打开
+            symlink(at("w/lib"), at("w/borrowed")).unwrap();
+            check("w/app", "../borrowed/src", "w/lib/src");
+            check("link/app", "../borrowed/src", "link/lib/src");
+            check("link/app", "../borrowed/late", "link/lib/late");
+            check("w/app", "../app", "w/app");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

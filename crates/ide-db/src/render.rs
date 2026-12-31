@@ -17,12 +17,26 @@ fn push_modifiers(out: &mut String, flags: Modifiers) {
 
 /// `T extends Comparable<T>`
 pub fn type_param_decl(db: &dyn Db, param: TypeParamId) -> String {
+    type_param_decl_with(db, param, &Subst::empty(), &mut |ty| ty.display(db))
+}
+
+/// 同 [`type_param_decl`]，按 `subst` 代换界里的类型参数，并用 `render_ty` 渲染每个界。
+pub fn type_param_decl_with(
+    db: &dyn Db,
+    param: TypeParamId,
+    subst: &Subst,
+    render_ty: &mut impl FnMut(&Ty) -> String,
+) -> String {
     let mut out = hir::type_param_name(db, param);
     let bounds = type_param_bounds(db, param);
     let shown: Vec<String> = bounds
         .iter()
-        .map(|b| b.display(db))
-        .filter(|b| b != "Object")
+        .map(|b| b.subst(subst))
+        .filter(|b| {
+            b.as_class()
+                .is_none_or(|c| c.binary_name(db) != "java/lang/Object")
+        })
+        .map(|b| render_ty(&b))
         .collect();
     if !shown.is_empty() {
         out.push_str(" extends ");
@@ -209,6 +223,16 @@ pub fn record_components(db: &dyn Db, class: ClassId) -> Vec<String> {
 
 /// 形参的展示文本，例如 `["int a", "String... rest"]`。
 pub fn method_params(db: &dyn Db, method: MethodId, subst: &Subst) -> Vec<String> {
+    method_params_with(db, method, subst, &mut |ty| ty.display(db))
+}
+
+/// 同 [`method_params`]，用调用方提供的渲染器格式化每个形参类型。
+pub fn method_params_with(
+    db: &dyn Db,
+    method: MethodId,
+    subst: &Subst,
+    render_ty: &mut impl FnMut(&Ty) -> String,
+) -> Vec<String> {
     let sig = method_sig(db, method);
     let last = sig.params.len().saturating_sub(1);
     let names = hir::method_param_names(db, method);
@@ -218,8 +242,8 @@ pub fn method_params(db: &dyn Db, method: MethodId, subst: &Subst) -> Vec<String
         .map(|(idx, ty)| {
             let ty = ty.subst(subst);
             let ty_text = match (&ty, sig.varargs && idx == last) {
-                (Ty::Array(element), true) => format!("{}...", element.display(db)),
-                _ => ty.display(db),
+                (Ty::Array(element), true) => format!("{}...", render_ty(element)),
+                _ => render_ty(&ty),
             };
             match names.get(idx).and_then(|name| name.as_ref()) {
                 Some(name) => format!("{ty_text} {name}"),

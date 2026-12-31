@@ -24,6 +24,7 @@ class Throwing {
         } catch (Exception e) {
         }
         take(/*@arg*/Throwing::risky);
+        new Thread(/*@overloaded*/Throwing::risky);
     }
 }
 //? diag unhandled-exception field
@@ -31,5 +32,6 @@ class Throwing {
 //? diag unhandled-exception unbound
 //? diag unhandled-exception inTry
 //? diag unhandled-exception arg
+//? diag unhandled-exception overloaded
 //? diag only unhandled-exception
 //? diag exact

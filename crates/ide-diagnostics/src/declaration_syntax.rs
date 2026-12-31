@@ -1,7 +1,7 @@
 //! 声明上 javac 在语法分析或进入类时就拒绝、分析器的语法树照样接受的写法：重复的修饰符、没有返回
 //! 类型的方法（名字和所在类型不同的“构造器”）、方法和记录头参数表末尾多余的逗号、不在最后的变长
 //! 参数、方法和构造器里重名的形参、接收者参数的类型或名字和所在的类不一致，以及类里既没有方法体
-//! 也不是 abstract / native 的方法、有方法体的 native 方法。
+//! 也不是 abstract / native 的方法、有方法体的 native 方法，没有初值的资源变量，以及不该空着的 `<>`。
 
 use base_db::Db;
 use hir::{class_header, outer_class, ClassId};
@@ -391,6 +391,51 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
                         base_db::trs!("接口字段必须有初值", "= expected").to_owned(),
                     );
                 }
+            }
+            SyntaxKind::RESOURCE => {
+                // 资源声明必须带初值（javac: = expected）
+                let name = ast::Resource::cast(node.clone())
+                    .and_then(|resource| resource.declarator())
+                    .filter(|declarator| declarator.initializer().is_none())
+                    .and_then(|declarator| declarator.name());
+                if let Some(name) = name {
+                    push(
+                        name.syntax().text_range(),
+                        DiagnosticCode::InvalidDeclaration,
+                        base_db::trs!("try 的资源变量必须有初值", "= expected").to_owned(),
+                    );
+                }
+            }
+            SyntaxKind::TYPE_ARG_LIST | SyntaxKind::TYPE_PARAM_LIST => {
+                // 只有 `new C<>` 的类型实参可以省略（JLS 15.9）；数组创建由类型检查报
+                let created = node.parent().is_some_and(|ty| {
+                    ty.kind() == SyntaxKind::CLASS_TYPE
+                        && ty.parent().is_some_and(|new| {
+                            matches!(
+                                new.kind(),
+                                SyntaxKind::NEW_EXPR | SyntaxKind::ARRAY_CREATION_EXPR
+                            )
+                        })
+                });
+                if created || node.children().next().is_some() {
+                    continue;
+                }
+                push(
+                    node.text_range(),
+                    DiagnosticCode::InvalidDeclaration,
+                    if node.kind() == SyntaxKind::TYPE_ARG_LIST {
+                        base_db::trs!(
+                            "尖括号里必须写类型实参",
+                            "illegal start of type: type argument expected"
+                        )
+                    } else {
+                        base_db::trs!(
+                            "尖括号里必须写类型参数",
+                            "<identifier> expected: type parameter"
+                        )
+                    }
+                    .to_owned(),
+                );
             }
             SyntaxKind::METHOD_DECL => {
                 let Some(method) = ast::MethodDecl::cast(node.clone()) else {

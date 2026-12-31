@@ -132,8 +132,8 @@ pub struct ClassPath {
     packages: FxHashSet<SmolStr>,
     /// 父类型二进制名 → 直接子类型在 `summaries` 里的下标
     subtypes: FxHashMap<SmolStr, Vec<u32>>,
-    /// 各容器里的模块声明（同名的取靠前的），第一次用到时才读
-    modules: OnceLock<(Vec<ModuleDescriptor>, Vec<u32>)>,
+    /// 各容器里的模块声明，第一次用到这个容器时才读
+    modules: Vec<OnceLock<Vec<ModuleDescriptor>>>,
     /// 规整过的容器路径 → 下标（几个容器路径相同时取靠前的），第一次用到时才建
     paths: OnceLock<FxHashMap<std::path::PathBuf, u32>>,
     /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序，放错路径的在最后）
@@ -146,18 +146,15 @@ pub struct ClassPath {
     content_keys: Vec<Option<u64>>,
 }
 
-/// 对每个容器求 `f`（按容器顺序），给在查询里调用的方法用。
+/// 对每个容器（或者它的下标）求 `f`（按原来的顺序），给在查询里调用的方法用。
 ///
 /// 当前线程是 rayon 线程时按顺序读：它等待并行任务时会去偷别的任务，偷到用另一个数据库
 /// 句柄的查询时 salsa 报 `Cannot change database mid-query`。
-fn map_containers<T: Send>(
-    containers: &[Arc<dyn ClassContainer>],
-    f: impl Fn(&dyn ClassContainer) -> T + Sync + Send,
-) -> Vec<T> {
+fn map_containers<C: Sync, T: Send>(containers: &[C], f: impl Fn(&C) -> T + Sync + Send) -> Vec<T> {
     if rayon::current_thread_index().is_some() {
-        return containers.iter().map(|c| f(c.as_ref())).collect();
+        return containers.iter().map(f).collect();
     }
-    containers.par_iter().map(|c| f(c.as_ref())).collect()
+    containers.par_iter().map(f).collect()
 }
 
 impl std::fmt::Debug for ClassPath {
@@ -186,6 +183,7 @@ impl ClassPath {
             .unzip();
 
         let mut res = ClassPath {
+            modules: containers.iter().map(|_| OnceLock::new()).collect(),
             containers,
             content_keys,
             ..ClassPath::default()
@@ -229,7 +227,7 @@ impl ClassPath {
         let mut res = self.clone();
         res.content_keys.push(None);
         res.containers.push(container);
-        res.modules = OnceLock::new();
+        res.modules.push(OnceLock::new());
         res.paths = OnceLock::new();
         res.add_index(res.containers.len() as u32 - 1, index);
         res.sort_names();
@@ -637,26 +635,20 @@ impl ClassPath {
     }
 
     /// 类路径上的模块：JDK 的各个模块、模块化 jar、普通 jar 对应的自动模块，和声明它的容器的下标。
-    /// 几个容器声明了同名的模块时都在，按类路径的顺序。
-    pub fn modules(&self) -> impl Iterator<Item = (&ModuleDescriptor, u32)> {
-        let (modules, containers) = self.indexed_modules();
-        modules.iter().zip(containers.iter().copied())
-    }
-
-    /// 模块声明和与之一一对应的容器下标。
-    fn indexed_modules(&self) -> &(Vec<ModuleDescriptor>, Vec<u32>) {
-        self.modules.get_or_init(|| {
-            let mut res: Vec<ModuleDescriptor> = Vec::new();
-            let mut containers = Vec::new();
-            let per_container = map_containers(&self.containers, |c| c.modules());
-            for (idx, modules) in per_container.into_iter().enumerate() {
-                for module in modules {
-                    res.push(module);
-                    containers.push(idx as u32);
-                }
-            }
-            (res, containers)
-        })
+    /// 几个容器声明了同名的模块时都在，按类路径的顺序。只有 `wanted` 的容器，别的也不读：要打开每个
+    /// jar，几个窗口的加起来要好几秒。
+    pub fn modules(
+        &self,
+        wanted: impl Fn(u32) -> bool,
+    ) -> impl Iterator<Item = (&ModuleDescriptor, u32)> {
+        let containers = 0..self.containers.len() as u32;
+        let wanted: Vec<u32> = containers.filter(|idx| wanted(*idx)).collect();
+        let found = map_containers(&wanted, |idx| {
+            let idx = *idx as usize;
+            self.modules[idx].get_or_init(|| self.containers[idx].modules())
+        });
+        let found = found.into_iter().zip(wanted);
+        found.flat_map(|(modules, idx)| modules.iter().map(move |module| (module, idx)))
     }
 
     /// 直接继承 / 实现了给定类型的类。
@@ -1262,6 +1254,85 @@ mod tests {
         assert_eq!(modules[0].name, "other");
         assert!(modules[0].automatic);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 有这些模块的容器，数一数它们被读了几次。
+    struct Modules(&'static [&'static str], std::sync::atomic::AtomicUsize);
+
+    impl ClassContainer for Modules {
+        fn display_name(&self) -> String {
+            String::new()
+        }
+        fn path(&self) -> &std::path::Path {
+            "".as_ref()
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn modules(&self) -> Vec<ModuleDescriptor> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let module = |name: &&str| ModuleDescriptor {
+                name: (*name).to_owned(),
+                ..Default::default()
+            };
+            self.0.iter().map(module).collect()
+        }
+    }
+
+    #[test]
+    fn modules_are_read_once_from_the_wanted_containers() {
+        let new = |names| Arc::new(Modules(names, Default::default()));
+        let containers = [
+            new(&["java.sql", "java.base"]),
+            new(&["shared"]),
+            new(&[]),
+            new(&["shared", "other"]),
+            new(&["far"]),
+        ];
+        let reads = || {
+            let reads = containers.iter();
+            reads
+                .map(|c| c.1.load(std::sync::atomic::Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        };
+        let as_containers = containers.iter().cloned();
+        let class_path = ClassPath::build(as_containers.map(|c| c as _).collect());
+        let modules = |class_path: &ClassPath, wanted: &[u32]| {
+            let modules = class_path.modules(|idx| wanted.contains(&idx));
+            modules
+                .map(|(module, idx)| (module.name.clone(), idx))
+                .collect::<Vec<_>>()
+        };
+        let named = |all: &[(&str, u32)]| {
+            let all = all.iter().map(|(name, idx)| (name.to_string(), *idx));
+            all.collect::<Vec<_>>()
+        };
+        let near = [
+            ("java.sql", 0),
+            ("java.base", 0),
+            ("shared", 1),
+            ("shared", 3),
+            ("other", 3),
+        ];
+        assert_eq!(reads(), [0, 0, 0, 0, 0]);
+        for _ in 0..2 {
+            assert_eq!(modules(&class_path, &[3, 0, 1, 2]), named(&near));
+            assert_eq!(reads(), [1, 1, 1, 1, 0]);
+        }
+        assert_eq!(modules(&class_path, &[3]), named(&near[3..]));
+        assert_eq!(modules(&class_path, &[]), []);
+        let mut all = near.to_vec();
+        all.push(("far", 4));
+        assert_eq!(modules(&class_path, &[0, 1, 2, 3, 4]), named(&all));
+        assert_eq!(reads(), [1, 1, 1, 1, 1]);
+
+        let more = class_path.with_container(new(&["last"]));
+        all.push(("last", 5));
+        assert_eq!(modules(&more, &[0, 1, 2, 3, 4, 5]), named(&all));
+        assert_eq!(reads(), [1, 1, 1, 1, 1]);
     }
 
     #[test]

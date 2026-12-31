@@ -16,6 +16,9 @@ public @interface Map {
 //- /app/Sub.java
 package app;
 public @interface Sub { int value() default 0; }
+//- /app/Types.java
+package app;
+public @interface Types { Class<?>[] value(); }
 //- /app/Codes.java
 package app;
 public interface Codes { int INHERITED = 1; class Nested { public static final int DEEP = 2; } }
@@ -49,10 +52,34 @@ class Main implements Codes {
     /** 编译后的 Kotlin / 生成类目录在类路径上时不报错。 */
     @Map(type = CompiledKotlin.class, code = CompiledKotlin.CODE) void compiled(@Map(type = app.CompiledKotlin.class) int p) {}
 
+    /** 限定的类字面量和方法体里一样检查。 */
+    @Map(type = Codes./*@literal*/Nope.class, sub = @Sub(1)) void literal() {}
+    @Map(type = app.Codes./*@qualified_literal*/Nope.class) void qualifiedLiteral(@Map(type = Codes.Nested./*@deep_literal*/Nope.class) int p) {}
+    @Types({Codes.Nested.class, Codes./*@literal_in_array*/Nope.class}) int types;
+    @Types({Codes.Nested.class, app.Codes.Nested.class, Codes.Nested[].class, Inner.class, java.util.Map.Entry.class}) int validTypes;
+
     /** 已经在 import 上报过。 */
     @Map(type = Missing.class, code = Missing.CODE) void imported() {}
 
     enum Inner { @Sub(OWN) A, @Sub(/*@on_constant*/NOPE) B }
+}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder { String builderClassName() default ""; }
+//- /app/Built.java
+package app;
+import lombok.Builder;
+/** Lombok 生成的 builder 类。 */
+@Map(type = Built.BuiltBuilder.class)
+@Builder class Built {
+    int size;
+    static class ByMethod {
+        @Builder String text() { return null; }
+        @Builder static int number() { return 1; }
+    }
+    static class Sub extends ByMethod {}
+    @Types({ByMethod.StringBuilder.class, ByMethod.IntBuilder.class, Sub.StringBuilder.class}) int types;
+    @Map(type = Codes./*@beside_builder*/Nope.class) int other;
 }
 //- /app/Scopes.java
 package app;
@@ -96,12 +123,14 @@ import static app.Partial.*;
 class UsesPartial {
     @Map(code = INHERITED_CONSTANT) void a() {}
     @Map(code = Partial.INHERITED_CONSTANT) void b() {}
+    @Map(type = Partial.InheritedMember.class) void c() {}
 }
 //- /app/Inherits.java
 package app;
 /** `Twin` 可能是从没有读到的父类型继承来的成员类。 */
 class Inherits extends Partial {
     @Sub(Twin.INHERITED_CONSTANT) int i;
+    @Map(type = Twin.InheritedMember.class) int k;
     @Sub(app.Twin./*@qualified*/NOPE) int j;
 }
 //- /app/Imports.java
@@ -123,6 +152,11 @@ class UnimportedEnum {
 //? diag unresolved-field in_array
 //? diag unresolved-name simple
 //? diag unresolved-field in_binary
+//? diag unresolved-field beside_builder
+//? diag unresolved-field literal
+//? diag unresolved-field qualified_literal
+//? diag unresolved-field deep_literal
+//? diag unresolved-field literal_in_array
 //? diag unresolved-field library
 //? diag unresolved-field nested
 //? diag unresolved-name param

@@ -654,6 +654,8 @@ pub struct LombokConfig {
     pub unknown_constructors: bool,
     /// 同上，可能改变生成的其他成员
     pub unknown_members: bool,
+    /// 同上，可能改变访问器或日志字段的名字
+    pub unknown_names: bool,
     /// 同样的范围里有 `lombok.config` 写了 `lombok.accessors.*`：构建器的设置方法叫什么受它影响，没有建模
     pub sets_accessors: bool,
 }
@@ -2034,7 +2036,13 @@ pub(crate) fn apply(
         });
         Some(idx)
     });
-    let initialized = |idx| generated_logger == Some(idx) || input.initialized(idx);
+    // `@Builder.Default` 的初值会被移走，按没有初值算
+    let has_builder = has(&class_ann, "Builder") || has(&class_ann, "SuperBuilder");
+    let builder_default = |idx: usize| has_qualified(input.annotations(idx), "Builder.Default");
+    let initialized = |idx| {
+        generated_logger == Some(idx)
+            || input.initialized(idx) && !(has_builder && builder_default(idx))
+    };
 
     // 访问器
     let class_getter =
@@ -2213,22 +2221,18 @@ pub(crate) fn apply(
         .iter()
         .filter(|(_, f)| !f.flags.is_static() && !f.is_enum_constant() && !f.name.starts_with('$'))
         .collect();
-    let builder_default = |idx: usize| has_qualified(input.annotations(idx), "Builder.Default");
-    // 全参：有初值的 final 字段除外（`@Builder.Default` 的初值会被移走，算在内）
+    // 全参：有初值的 final 字段除外
     let all_args: Vec<&(usize, FieldData)> = instance_fields
         .iter()
         .copied()
-        .filter(|(idx, f)| !(f.flags.is_final() && initialized(*idx) && !builder_default(*idx)))
+        .filter(|(idx, f)| !(f.flags.is_final() && initialized(*idx)))
         .collect();
     // 构建器设置的字段：`@Value` 的类里有初值的字段除外，`@FieldDefaults` 让它不是 final 时也一样
     let builder_args: Vec<&(usize, FieldData)> = all_args
         .iter()
         .copied()
         .filter(|(idx, _)| {
-            !(is_value
-                && initialized(*idx)
-                && !builder_default(*idx)
-                && !has(input.annotations(*idx), "NonFinal"))
+            !(is_value && initialized(*idx) && !has(input.annotations(*idx), "NonFinal"))
         })
         .collect();
     // 必需：没有初值的 final 字段和 `@NonNull` 字段

@@ -9,10 +9,14 @@ use syntax::{
 
 use super::{Assist, AssistCtx, AssistKind};
 
-/// 类型的源码写法；未知类型和 `null` 写成 `Object`。
+/// 类型的源码写法；未知类型、`null` 和写不出来的交集写成 `Object`。
 pub(super) fn ty_text(ctx: &AssistCtx<'_>, ty: Option<&Ty>) -> String {
     match ty {
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null | Ty::Void) => {
+        Some(ty)
+            if !ty.contains_unknown()
+                && !ty.contains_intersection()
+                && !matches!(ty, Ty::Null | Ty::Void) =>
+        {
             ty.display(ctx.db)
         }
         _ => "Object".to_owned(),
@@ -125,7 +129,8 @@ pub(super) fn expected_type_text(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Opti
                 .flatten()
                 .find(|operand| operand.syntax() != expr)?;
             let ty = ctx.sema.type_of_expr(ctx.file, &other)?;
-            (!ty.contains_unknown() && !matches!(ty, Ty::Null)).then(|| ty.display(ctx.db))
+            (!ty.contains_unknown() && !ty.contains_intersection() && !matches!(ty, Ty::Null))
+                .then(|| ty.display(ctx.db))
         }
         SyntaxKind::ASSIGN_EXPR => {
             let assign = ast::AssignExpr::cast(parent)?;
@@ -415,6 +420,10 @@ pub(super) fn handle_exception(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         }
     }
 
+    // a type variable cannot be caught (JLS 14.20)
+    if matches!(target.ty, Ty::TypeParam(_)) {
+        return;
+    }
     // try/catch：包住所在的语句。声明语句包起来会改变变量的作用域，不提供
     let statement = site
         .ancestors()
@@ -444,8 +453,9 @@ pub(super) fn handle_exception(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let name = catch_name(&statement);
     let replacement = format!(
-        "try {{\n{body}\n{indent}}} catch ({exception} e) {{\n{indent}    throw new RuntimeException(e);\n{indent}}}"
+        "try {{\n{body}\n{indent}}} catch ({exception} {name}) {{\n{indent}    throw new RuntimeException({name});\n{indent}}}"
     );
     let mut edits = vec![TextEdit::replace(statement.text_range(), replacement)];
     edits.extend(import);
@@ -459,6 +469,48 @@ pub(super) fn handle_exception(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         AssistKind::QuickFix,
         edits,
     ));
+}
+
+/// `e`, or `e1`, `e2` … when a variable around `statement` already has that name.
+fn catch_name(statement: &SyntaxNode) -> String {
+    let member = statement
+        .ancestors()
+        .take_while(|n| n.kind() != SyntaxKind::CLASS_BODY)
+        .last();
+    let in_scope: Vec<String> = member
+        .iter()
+        .flat_map(|member| member.descendants())
+        .filter_map(ast::Name::cast)
+        .filter(|name| {
+            let scope = name.syntax().ancestors().find(|n| {
+                matches!(
+                    n.kind(),
+                    SyntaxKind::BLOCK
+                        | SyntaxKind::LAMBDA_EXPR
+                        | SyntaxKind::CATCH_CLAUSE
+                        | SyntaxKind::FOR_STMT
+                        | SyntaxKind::FOREACH_STMT
+                        | SyntaxKind::TRY_STMT
+                        | SyntaxKind::SWITCH_CASE
+                        | SyntaxKind::METHOD_DECL
+                        | SyntaxKind::CONSTRUCTOR_DECL
+                )
+            });
+            !statement
+                .text_range()
+                .contains_range(name.syntax().text_range())
+                && scope.is_some_and(|s| s.text_range().contains_range(statement.text_range()))
+        })
+        .map(|name| name.text().to_string())
+        .collect();
+    let mut name = "e".to_owned();
+    for i in 1.. {
+        if !in_scope.contains(&name) {
+            break;
+        }
+        name = format!("e{i}");
+    }
+    name
 }
 
 fn is_atomic(expr: &ast::Expr) -> bool {

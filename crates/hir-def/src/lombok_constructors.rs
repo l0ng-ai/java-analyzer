@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind,
+    SyntaxKind, SyntaxNode,
 };
 
 use crate::{
@@ -31,6 +31,8 @@ pub(crate) enum Known {
     Members,
     /// 成员类型（构建器、`Fields`）和静态工厂方法叫什么。没用 Lombok 的类也算确定
     Statics,
+    /// 同 [`Known::Members`]，加上访问器和日志字段叫什么（[`may_add_unknown_members`]）。只用来看配置
+    Names,
 }
 
 /// 生成构造器的注解。
@@ -119,6 +121,26 @@ const ON_FIELD_WITH_BUILDER: &[&str] = &[
     "lombok.Singular",
 ];
 
+/// 只用于 [`may_add_unknown_members`]：另外认得的注解。它们不加成员，或者加的都合成了。
+const ON_CLASS_FOR_NAMES: &[&str] = &[
+    "lombok.CustomLog",
+    "lombok.Generated",
+    "lombok.SneakyThrows",
+    "lombok.Synchronized",
+    "lombok.experimental.Accessors",
+    "lombok.experimental.StandardException",
+    "lombok.experimental.UtilityClass",
+];
+const ON_MEMBER_FOR_NAMES: &[&str] = &[
+    "lombok.Generated",
+    "lombok.Locked",
+    "lombok.Locked.Read",
+    "lombok.Locked.Write",
+    "lombok.experimental.Accessors",
+    "lombok.experimental.NonFinal",
+    "lombok.experimental.PackagePrivate",
+];
+
 /// Lombok 的注解的简单名（嵌套的也算）。叫这些名字而不在上面的清单里的注解都算不认得，
 /// 不管来自哪里。
 const LOMBOK_NAMES: &[&str] = &[
@@ -203,6 +225,15 @@ const CONFIG_KEYS: &[&str] = &[
     "lombok.tostring.onlyexplicitlyincluded",
 ];
 
+/// 上面这些键里会改名字的，[`Known::Names`] 不认。
+const NAME_KEYS: &[&str] = &[
+    "lombok.accessors.capitalization",
+    "lombok.accessors.fluent",
+    "lombok.accessors.prefix",
+    "lombok.getter.noisprefix",
+    "lombok.log.fieldname",
+];
+
 /// 只影响方法、成员类型和字段常量的其他键，只用于 [`Known::Constructors`]。
 const CONFIG_KEYS_FOR_COUNT: &[&str] = &[
     "lombok.builder.classname",
@@ -226,7 +257,7 @@ const CONFIG_SWITCHES: &[&str] = &[
 pub(crate) fn config_is_harmless(text: &str, imports_are_known: bool, what: Known) -> bool {
     let for_count = what == Known::Constructors;
     let harmless = |key: &str| {
-        CONFIG_KEYS.contains(&key)
+        (CONFIG_KEYS.contains(&key) && !(what == Known::Names && NAME_KEYS.contains(&key)))
             || (for_count && CONFIG_KEYS_FOR_COUNT.contains(&key))
             || (key.starts_with("lombok.")
                 && key.ends_with(".flagusage")
@@ -467,7 +498,7 @@ fn has_plain_arguments(annotation: &ast::Annotation) -> bool {
                 .is_some_and(|name| !name.contains(['"', '\\'])),
             // `*` 会换成类名
             "builderClassName" => is_plain_name(value),
-            "force" | "toBuilder" | "makeFinal" => matches!(value, "true" | "false"),
+            "chain" | "force" | "toBuilder" | "makeFinal" => matches!(value, "true" | "false"),
             "onConstructor" | "onConstructor_" => true,
             _ => false,
         }
@@ -718,6 +749,110 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>, what: Known
                 && in_plain_file(class, Known::Constructors)
     };
     plain && uses_lombok && (for_count || names_are_known())
+}
+
+/// Lombok 可能往类里加了没有合成的成员，或者名字和合成的不一样。只放过完全认得的写法：注解、它的参数、
+/// 类的形式（`form_is_known`）和 `lombok.config`（`names_are_known`）有一处不认得就算可能。
+/// `body` 是类体（或紧凑源文件），`decl` 是类的声明，匿名类和隐式类没有。
+pub(crate) fn may_add_unknown_members(
+    decl: Option<&ast::TypeDecl>,
+    body: &SyntaxNode,
+    form_is_known: bool,
+    names_are_known: bool,
+    imports: &Imports<'_>,
+) -> bool {
+    let enclosing = |node: &SyntaxNode| node.ancestors().skip(1).filter_map(ast::TypeDecl::cast);
+    let start = decl.map_or(body, |decl| decl.syntax());
+    // 注解的名字从它所在的类开始解析
+    let from = decl.cloned().or_else(|| enclosing(body).next());
+    let is_lombok = |segments: &[SmolStr]| {
+        let name = segments.last().and_then(|name| name.rsplit('$').next());
+        segments.first().is_some_and(|name| name == "lombok")
+            || name.is_some_and(|name| LOMBOK_NAMES.contains(&name))
+                && from
+                    .as_ref()
+                    .is_none_or(|class| may_be_lombok(&segments.join("."), class, imports))
+    };
+    let mut uses_lombok = false;
+    let mut is_known = |annotation: ast::Annotation, more: &[&[&'static str]]| {
+        let segments = segments(&annotation);
+        if !is_lombok(&segments) || segments.last().is_some_and(|name| is_non_null_name(name)) {
+            return true;
+        }
+        uses_lombok = true;
+        let find = |allowed: &&[&'static str]| known_annotation(&segments, imports, allowed);
+        more.iter().find_map(find).is_some_and(|name| {
+            // 合成时按写出来的 `Builder.Default` 找
+            if name == "lombok.Builder.Default" && segments.len() == 1 {
+                return false;
+            }
+            let sets_names = CONSTRUCTORS.contains(&name)
+                || SUPER_BUILDER.contains(&name)
+                || name == "lombok.experimental.Accessors";
+            !sets_names || has_plain_arguments(&annotation)
+        })
+    };
+    let on_class = [
+        CONSTRUCTORS,
+        SUPER_BUILDER,
+        ON_CLASS,
+        ON_CLASS_WITH_BUILDER,
+        ON_CLASS_FOR_NAMES,
+    ];
+    let on_member = [
+        ON_FIELD,
+        ON_FIELD_WITH_BUILDER,
+        ON_METHOD_FOR_COUNT,
+        ON_MEMBER_FOR_NAMES,
+    ];
+    let mut known = decl
+        .into_iter()
+        .flat_map(|decl| header_annotations(decl.syntax()))
+        .all(|a| is_known(a, &on_class));
+    // 没解析出来的内容可能是字段或注解的一部分
+    let is_error = |node: &SyntaxNode| {
+        node.children_with_tokens()
+            .any(|e| matches!(e.kind(), SyntaxKind::ERROR | SyntaxKind::ERROR_TOKEN))
+    };
+    known &= !is_error(body);
+    for member in body.children().filter_map(ast::Member::cast) {
+        let member = member.syntax();
+        if ast::TypeDecl::can_cast(member.kind()) {
+            continue;
+        }
+        known &= !is_error(member);
+        known &= header_annotations(member).all(|a| is_known(a, &on_member));
+    }
+    let in_builder = enclosing(start).any(|outer| has_builder(outer.modifier_list()));
+    if !uses_lombok {
+        // 可能是手写的构建器，Lombok 会往里面加成员
+        return in_builder;
+    }
+    let is_local = start.ancestors().skip(1).any(|n| {
+        matches!(
+            n.kind(),
+            SyntaxKind::BLOCK | SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT
+        )
+    });
+    !(known && form_is_known && names_are_known && !in_builder && !is_local)
+}
+
+/// 声明 `node` 上的注解，包括写在别的注解里的；方法体和类体里的不算。
+fn header_annotations(node: &SyntaxNode) -> impl Iterator<Item = ast::Annotation> {
+    let mut walk = node.preorder();
+    std::iter::from_fn(move || {
+        while let Some(event) = walk.next() {
+            let syntax::WalkEvent::Enter(node) = event else {
+                continue;
+            };
+            if matches!(node.kind(), SyntaxKind::BLOCK | SyntaxKind::CLASS_BODY) {
+                walk.skip_subtree();
+            } else if let Some(annotation) = ast::Annotation::cast(node) {
+                return Some(annotation);
+            }
+        }
+        None
+    })
 }
 
 /// [`Known::Statics`]：名字写得明白就算得出来。
@@ -972,6 +1107,20 @@ mod tests {
         ] {
             assert_eq!(
                 config_is_harmless(text, false, Known::Members),
+                harmless,
+                "{text}"
+            );
+        }
+        for (text, harmless) in [
+            ("lombok.accessors.chain = true", true),
+            ("lombok.data.flagUsage = warning", true),
+            ("lombok.accessors.prefix += m", false),
+            ("lombok.accessors.fluent = true", false),
+            ("lombok.log.fieldName =", false),
+            ("import shared.properties", false),
+        ] {
+            assert_eq!(
+                config_is_harmless(text, false, Known::Names),
                 harmless,
                 "{text}"
             );

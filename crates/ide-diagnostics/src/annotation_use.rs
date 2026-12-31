@@ -539,12 +539,18 @@ fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
                 Some(Definition::Class(_))
             ) && !std::iter::successors(Some(class), |class| hir::outer_class(db, *class))
                 .all(|class| hierarchy_is_resolved(db, class));
+        // Lombok 按成员生成的 builder 类没有全部建模（实例方法、基本类型的返回值……）
+        let may_be_generated = name
+            .syntax()
+            .ancestors()
+            .any(|n| n.kind() == SyntaxKind::CLASS_LITERAL)
+            && matches!(
+                path.last().and_then(|name| ctx.sema.classify_name_ref(file, name)),
+                Some(Definition::Class(class)) if has_generating_member(db, class)
+            );
         !import_failed
             && !may_be_inherited
-            && !name
-                .syntax()
-                .ancestors()
-                .any(|n| n.kind() == SyntaxKind::CLASS_LITERAL)
+            && !may_be_generated
             && path.iter().all(|name| {
                 match (
                     ctx.sema.classify_name_ref(file, name),
@@ -591,6 +597,16 @@ fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
             })
         })
         .collect()
+}
+
+/// 类或它的父类型里有 Lombok 会据此生成成员的方法、构造器或字段。
+fn has_generating_member(db: &dyn Db, class: ClassId) -> bool {
+    std::iter::once(class)
+        .chain(hir::all_supers(db, class).iter().copied())
+        .any(|class| {
+            class_header(db, class)
+                .is_some_and(|data| data.flags.contains(Modifiers::LOMBOK_MEMBER_GENERATES))
+        })
 }
 
 /// 类、它的父类型或外层类上有没有 `@FieldNameConstants`：生成的类和常量可能改了名。

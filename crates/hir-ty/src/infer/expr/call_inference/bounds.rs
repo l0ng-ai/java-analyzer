@@ -1025,8 +1025,9 @@ impl InferCtx<'_> {
                     .filter(|u| **u != ty && **u != object && ty != object)
                 {
                     let pair = [u.clone(), ty.clone()];
-                    for class in crate::subtype::minimal_common_supertypes(self.db, &pair)
-                        .unwrap_or_default()
+                    for class in
+                        crate::subtype::minimal_common_supertypes(self.db, self.platform, &pair)
+                            .unwrap_or_default()
                     {
                         let [one, two] = pair
                             .each_ref()
@@ -1423,7 +1424,13 @@ impl InferCtx<'_> {
                 t => t.clone(),
             })
             .collect();
-        let Some(classes) = crate::subtype::minimal_common_supertypes(db, &tys) else {
+        if let Some(elements) = crate::subtype::reference_elements(&tys) {
+            return match self.whole_lub(&elements, depth) {
+                Ty::Unknown => Ty::Unknown,
+                element => Ty::array(element),
+            };
+        }
+        let Some(classes) = crate::subtype::minimal_common_supertypes(db, platform, &tys) else {
             return Ty::Unknown;
         };
         let parts: Vec<Ty> = classes

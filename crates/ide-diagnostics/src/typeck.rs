@@ -3195,7 +3195,7 @@ fn inherited_methods_from_ty(
 ) -> Option<Vec<InheritedMethod>> {
     let mut res = Vec::new();
     let raw = raw_inherited_from_ty(db, root);
-    for ty in all_super_tys(db, platform, root) {
+    for ty in hir::member_super_tys(db, platform, root) {
         let Ty::Class(owner, args) = &ty else {
             continue;
         };
@@ -3898,10 +3898,11 @@ fn is_unrelated_overload(
         && certainly_not_overriding(db, concrete.id, abstract_method.id)
 }
 
-/// 父类里的具体方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
+/// 父类里的方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
 /// direct implementation，按方法所在类看到的签名判断）。`B<E extends Number>` 的
 /// `on(Number)` 靠擦除覆写 `A<E>.on(E)`，到 `C extends B<Integer>` 里代换成 `on(Integer)` 后
-/// 形参就对不上了，仍然算实现。
+/// 形参就对不上了，仍然算实现。覆写它的方法自己也是抽象的（`abstract class B<T> implements A<String>`
+/// 重新声明 `put(String)`）时，只要求实现那一个。
 ///
 /// 和 javac 一样只看沿父类链最近的那个覆写方法，在它自己的类里连返回类型一起检查，到子类里
 /// 再查一遍（`Check.checkOverride`）：静态、访问级别更窄、返回类型不兼容的都不算。在子类里
@@ -3932,7 +3933,6 @@ fn implemented_in_superclass(
         return false;
     };
     if concrete.owner == class
-        || concrete.is_abstract()
         || concrete.flags.is_static()
         || param_keys_match(&concrete.keys, &abstract_method.keys)
         || concrete.rank() < abstract_method.rank()
@@ -10971,7 +10971,7 @@ fn repeated_annotation_group(
         let Some(name) = class_header(db, class).map(|data| data.name.to_string()) else {
             continue;
         };
-        match repeatability(db, sema, class) {
+        match repeatability(db, sema, file, class) {
             Repeatability::NotRepeatable => {
                 for extra in &uses[1..] {
                     out.push(error(
@@ -11041,11 +11041,17 @@ enum Repeatability {
     Repeatable(ClassId),
     /// 写了 `@Repeatable`，但容器注解不合法
     Invalid,
-    /// 容器信息看不出来（例如来自 class 文件），保守当作可重复
+    /// 容器信息看不出来，保守当作可重复
     Unknown,
 }
 
-fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatability {
+/// `use_file`：注解用在哪个文件。
+fn repeatability(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    use_file: SourceFile,
+    class: ClassId,
+) -> Repeatability {
     let Some(data) = class_header(db, class) else {
         return Repeatability::Unknown;
     };
@@ -11073,9 +11079,11 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
     {
         return Repeatability::NotRepeatable;
     }
-    // class 文件里只有注解名，拿不到 @Repeatable 的实参
     if !data.is_source {
-        return Repeatability::Unknown;
+        // 编译过的声明不再报它的问题：容器读不出来或者对不上时不下结论
+        return binary_repeatable_container(db, use_file, class)
+            .filter(|&container| repeatable_container_problems(db, class, container).is_empty())
+            .map_or(Repeatability::Unknown, Repeatability::Repeatable);
     }
     let Some((file, annotation)) = repeatable_annotation_of(db, sema, class) else {
         return if has_marker
@@ -11100,6 +11108,22 @@ fn repeatability(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> Repeatabi
     } else {
         Repeatability::Invalid
     }
+}
+
+/// class 文件里 `@Repeatable` 写的容器。和 javac 一样取使用处看到的那一份，不一定和注解在同一个 jar 里。
+fn binary_repeatable_container(
+    db: &dyn Db,
+    use_file: SourceFile,
+    class: ClassId,
+) -> Option<ClassId> {
+    let annotations = hir::binary_null_annotations(db, class)?;
+    let repeatable = annotations
+        .class
+        .iter()
+        .find(|annotation| annotation.name == "java/lang/annotation/Repeatable")?;
+    let (_, values) = repeatable.elements.first()?;
+    let container = values.first()?.strip_prefix('L')?.strip_suffix(';')?;
+    hir::lookup_class_from(db, Some(use_file), container)
 }
 
 /// 注解类型声明上的 `@Repeatable` 注解。
