@@ -1530,17 +1530,17 @@ impl<'a> InferCtx<'a> {
     /// 只在两边类型都完全确定、且都是"简单"类型（基本类型或非泛型类）时才报类型不匹配。
     #[inline(never)]
     fn check_assignable(&mut self, range: TextRange, from: &Ty, to: &Ty, expr: &ast::Expr) {
-        // lambda 的"类型"就是目标类型，要检查的是它和目标函数式接口的形状、返回类型
-        if let ast::Expr::LambdaExpr(lambda) = expr {
-            self.check_lambda(lambda, to);
-            return;
-        }
         let mut inner = expr.clone();
         while let ast::Expr::ParenExpr(paren) = &inner {
             match paren.expr() {
                 Some(e) => inner = e,
                 None => return,
             }
+        }
+        // lambda 的"类型"就是目标类型，要检查的是它和目标函数式接口的形状、返回类型
+        if let ast::Expr::LambdaExpr(lambda) = &inner {
+            self.check_lambda(lambda, to);
+            return;
         }
         if let ast::Expr::ConditionalExpr(cond) = &inner {
             self.check_conditional_assignable(range, cond, from, to);

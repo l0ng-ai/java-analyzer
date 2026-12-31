@@ -4318,15 +4318,18 @@ impl InferCtx<'_> {
                 value_compatible,
                 ret,
             } => {
-                idx < fixed
-                    && self.lambda_candidate_rejects(
-                        &formals[idx],
-                        params,
-                        *implicit,
-                        *void_compatible,
-                        *value_compatible,
-                        ret.as_ref(),
-                    )
+                let options = formal_options(idx);
+                !options.is_empty()
+                    && options.iter().all(|formal| {
+                        self.lambda_candidate_rejects(
+                            formal,
+                            params,
+                            *implicit,
+                            *void_compatible,
+                            *value_compatible,
+                            ret.as_ref(),
+                        )
+                    })
             }
             Arg::MethodRef { .. } => false,
             Arg::Ty(arg) => {
@@ -4337,8 +4340,8 @@ impl InferCtx<'_> {
     }
 
     /// lambda 实参确定不能传给形参 `formal`：形参是已知、可靠的函数式接口，但形参个数、
-    /// 体的形状或者返回类型不相容；或者形参根本不是函数式接口。类型未知、涉及类型参数
-    /// 或者层次结构不可靠时不下结论。
+    /// 体的形状或者返回类型不相容；或者形参根本不是函数式接口（基本类型、数组也不是）。类型未知
+    /// 或者层次结构不可靠时不下结论。待推断的类型参数不影响形参个数和有没有返回值。
     fn lambda_candidate_rejects(
         &self,
         formal: &Ty,
@@ -4349,13 +4352,16 @@ impl InferCtx<'_> {
         ret: Option<&Ty>,
     ) -> bool {
         let db = self.db;
-        if formal.contains_unknown() || mentions_type_param(formal) {
+        if formal.contains_unknown() {
             return false;
         }
-        let Some(class) = formal.as_class() else {
+        if matches!(formal, Ty::Primitive(_) | Ty::Array(_)) {
+            return true;
+        }
+        let Ty::Class(class, _) = formal else {
             return false;
         };
-        if !self.hierarchy_is_reliable(class) {
+        if !self.hierarchy_is_reliable(*class) {
             return false;
         }
         let Some(method) = functional_method(db, self.platform, formal) else {

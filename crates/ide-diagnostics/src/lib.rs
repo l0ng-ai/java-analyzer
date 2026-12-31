@@ -25299,6 +25299,65 @@ class O {
         assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "1".to_owned())]);
     }
 
+    /// An overload with an array, a primitive or type parameters in its signature does not keep a lambda of
+    /// the wrong shape from being reported. An unfinished body is not a wrong shape.
+    #[test]
+    fn lambda_shape_rules_out_generic_and_non_functional_overloads() {
+        let check_calls = |calls: &str| {
+            check(&format!(
+                r#"
+interface F<A, R> {{ R apply(A a); }}
+interface BF<A, B, R> {{ R apply(A a, B b); }}
+interface R {{ void run(); }}
+class O {{
+    static <T, V> V then(T t, F<T, V> f) {{ return null; }}
+    static <T, V> V then(T t, BF<T, String, V> f) {{ return null; }}
+    static void on(String p, R r) {{ }}
+    static void on(String p, long n) {{ }}
+    static void on(String... ps) {{ }}
+    void m(boolean b) {{
+        {calls}
+    }}
+}}
+"#
+            ))
+        };
+        for call in [
+            r#"then("", (x, y) -> { if (b) return x; });"#,
+            r#"then("", (x, y) -> { if (b) return; return x; });"#,
+            r#"then("", () -> 1);"#,
+            r#"on("", x -> { });"#,
+            r#"on("", () -> 1);"#,
+            r#"on("", (() -> 1));"#,
+        ] {
+            let name = call.split('(').next().unwrap().to_owned();
+            assert_eq!(
+                check_calls(call),
+                [(DiagnosticCode::ArgumentMismatch, name)],
+                "{call}"
+            );
+        }
+        for call in [
+            r#"then("", (x, y) -> { if (b) return x; return y; });"#,
+            r#"then("", x -> { throw new RuntimeException(); });"#,
+            r#"on("", () -> { });"#,
+            r#"on("", (() -> { return; }));"#,
+            r#"then("", (x, y) -> );"#,
+            r#"then("", (x, y) -> { if (b) return x; return });"#,
+            r#"then("", (x, "#,
+            r#"on("", (() -> );"#,
+        ] {
+            let diags = check_calls(call);
+            let reported = diags.iter().any(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::ArgumentMismatch | DiagnosticCode::TypeMismatch
+                )
+            });
+            assert!(!reported, "{call}: {diags:?}");
+        }
+    }
+
     /// 本身不是语句的表达式语句（`this;`）里 javac 只报 `not.stmt`：不再叠加引用和赋值的错误。
     #[test]
     fn constructor_rules_leave_rejected_statements() {
