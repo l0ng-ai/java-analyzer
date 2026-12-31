@@ -5582,6 +5582,11 @@ fn fetch_artifacts(
                 ),
             )
     };
+    // A wrapper passes the project's `.mvn/maven.config`. With `${session.rootDirectory}` in it, Maven
+    // stops unless the POM or a directory above it has a `.mvn`
+    if maven_config_dir(&pom).is_none() {
+        let _ = std::fs::create_dir(dir.join(".mvn"));
+    }
     let ran = written && {
         // 其中有下载不到的构件时 Maven 会报错，但能下载的那些已经放进了本地仓库；
         // `-fae`：一组失败了也接着下载其他组
@@ -11912,6 +11917,33 @@ mod tests {
         };
         let (mut imports, deferred) = super::import_deferring_with(vec![root], setup.clone());
         (imports.pop().unwrap().unwrap(), deferred)
+    }
+
+    /// `${session.rootDirectory}` in the project's `.mvn/maven.config` needs one.
+    #[test]
+    fn downloads_run_below_a_maven_root_directory() {
+        let dir = temp_dir("fetch-root");
+        let root = reactor(&dir, &dep("absent", ""));
+        let setup = ResolvedSetup {
+            repo: dir.join("repo"),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let has_root = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = has_root.clone();
+        let stub = move |command: &std::process::Command| {
+            let args: Vec<_> = command.get_args().collect();
+            if args.contains(&std::ffi::OsStr::new("dependency:resolve")) {
+                let file = args.iter().position(|arg| *arg == "-f").unwrap() + 1;
+                seen.set(maven_config_dir(Path::new(args[file])).is_some());
+            }
+            String::new()
+        };
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+        import_with(&root, true, None, &setup).unwrap();
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+        assert!(has_root.get());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
