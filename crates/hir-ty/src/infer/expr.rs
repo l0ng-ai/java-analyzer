@@ -7162,14 +7162,13 @@ impl InferCtx<'_> {
         let Some(name_ref) = method_ref.name_ref() else {
             return Ty::Unknown;
         };
-        let written = receiver.clone();
         let candidates = lookup_methods(db, self.platform, &receiver, &name_ref.text());
         if candidates.is_empty() {
             // 和调用一样，接收者的成员确定完整时才报找不到；同一个方法引用可能推断不止一遍
             let range = name_ref.syntax().text_range();
-            // 按函数类型换成的参数化接收者可能是 classpath 上另一份同名类，只在还是同一个类时报
-            if matches!((&written, &receiver), (Ty::Class(a, _), Ty::Class(b, _)) if a == b)
-                && (self.method_ref_receiver_is_certain(method_ref, &written, is_type)
+            // 类型变量和交叉类型不报：上界里 Lombok 生成的方法、接口的静态方法不在候选里
+            if matches!(receiver, Ty::Class(..) | Ty::Array(_))
+                && (self.method_ref_receiver_is_certain(method_ref, &receiver, is_type)
                     || !is_type
                         && method_ref
                             .receiver_expr()
