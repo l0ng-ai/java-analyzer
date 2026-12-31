@@ -40,6 +40,10 @@ fn keys(code: DiagnosticCode) -> &'static [&'static str] {
         RedundantModifier => &["RedundantModifier"],
         RedundantLocal => &["UnnecessaryLocalVariable"],
         MalformedFormatString => &["MalformedFormatString"],
+        LogPlaceholderMismatch => &[
+            "LoggingPlaceholderCountMatchesArgumentCount",
+            "PlaceholderCountMatchesArgumentCount",
+        ],
         SuspiciousCall => &[
             "SuspiciousMethodCalls",
             "EqualsBetweenInconvertibleTypes",

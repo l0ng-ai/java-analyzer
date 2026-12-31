@@ -37,6 +37,7 @@ when a client reclassifies its severity.
 | `int-multiplication-to-long` | `IntegerMultiplicationImplicitCastToLong` |
 | `integer-division` | `IntegerDivisionInFloatingPointContext` |
 | `lambda-to-method-ref` | `Convert2MethodRef` |
+| `log-placeholder-mismatch` | `LoggingPlaceholderCountMatchesArgumentCount`, `PlaceholderCountMatchesArgumentCount` |
 | `loop-condition-not-updated` | `LoopConditionNotUpdatedInsideLoop`, `InfiniteLoopStatement` |
 | `malformed-format-string` | `MalformedFormatString` |
 | `map-api` | `Java8MapApi` |

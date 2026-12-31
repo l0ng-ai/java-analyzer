@@ -47,6 +47,7 @@ mod lambda_rules;
 mod lambdas;
 mod language_level;
 mod literals;
+mod log_placeholders;
 mod lombok_rules;
 mod loops;
 mod map_api;
@@ -214,6 +215,7 @@ pub enum DiagnosticCode {
     RedundantModifier,
     RedundantLocal,
     MalformedFormatString,
+    LogPlaceholderMismatch,
     SuspiciousCall,
     IgnoredResult,
     ArrayEquals,
@@ -407,6 +409,7 @@ impl DiagnosticCode {
             DiagnosticCode::RedundantModifier => "redundant-modifier",
             DiagnosticCode::RedundantLocal => "redundant-local",
             DiagnosticCode::MalformedFormatString => "malformed-format-string",
+            DiagnosticCode::LogPlaceholderMismatch => "log-placeholder-mismatch",
             DiagnosticCode::SuspiciousCall => "suspicious-call",
             DiagnosticCode::IgnoredResult => "ignored-result",
             DiagnosticCode::ArrayEquals => "array-equals",
@@ -2758,6 +2761,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("format_strings::format_string_diagnostics", || {
         format_strings::format_string_diagnostics(view, out)
+    });
+    timing::timed("log_placeholders::log_placeholder_diagnostics", || {
+        log_placeholders::log_placeholder_diagnostics(view, out)
     });
     timing::timed("suspicious_calls::suspicious_calls", || {
         suspicious_calls::suspicious_calls(view, out)
