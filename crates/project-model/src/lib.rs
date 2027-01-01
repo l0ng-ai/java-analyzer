@@ -20,7 +20,7 @@ use std::{
 
 use base_db::{
     ClassPaths, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId, ModuleData,
-    PlatformPlan, ProjectGraph, Scope, SourceRoot, SourceRootKind,
+    PlatformPlan, ProjectGraph, Rules, Scope, SourceRoot, SourceRootKind,
 };
 use classfile::{ClassContainer, ClassPath, DirContainer, JarContainer};
 use rayon::prelude::*;
@@ -83,6 +83,10 @@ pub fn gradle_reload(root: &Path) -> Result<(), String> {
 /// preview = false
 /// # 依赖的其他模块（按名字）；不写时能看到所有其他模块
 /// dependencies = ["core"]
+///
+/// # Severity of diagnostics by code: error, warning or off
+/// [rules]
+/// raw-type = "off"
 /// ```
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(default)]
@@ -91,6 +95,8 @@ pub struct ManualConfig {
     pub maven: Option<MavenSetup>,
     /// Kept as a TOML value so an invalid optional assumption does not discard the import config.
     pub spring: Option<toml::Value>,
+    /// TOML values for the same reason
+    pub rules: std::collections::BTreeMap<String, toml::Value>,
     #[serde(rename = "module")]
     pub modules: Vec<ManualModule>,
 }
@@ -112,6 +118,14 @@ impl ManualConfig {
         profiles.sort();
         profiles.dedup();
         Some(profiles)
+    }
+
+    fn rules(&self) -> Rules {
+        let text = |value: &toml::Value| value.as_str().map_or(value.to_string(), str::to_owned);
+        let rules = self.rules.iter();
+        rules
+            .map(|(code, level)| (code.clone(), text(level)))
+            .collect()
     }
 }
 
@@ -372,6 +386,8 @@ pub struct ImportedProject {
     pub libraries: Vec<LibraryId>,
     messages: Vec<String>,
     notes: maven::MavenNotes,
+    /// `[rules]` of its `java-analyzer.toml`
+    pub rules: Arc<Rules>,
     /// 别的工程先导入了的模块：那个工程和模块的名字。Maven 在那里运行，失败也记在那里
     imported_by: Vec<(usize, String)>,
     /// 它的源码根里、文件可能归了别的导入的那个模块的目录
@@ -721,6 +737,17 @@ fn expand_classpath_entry(base: &Path, entry: &str) -> Vec<PathBuf> {
     }
 }
 
+/// `dir` has a configuration of its own. A file with just `[rules]` is none: it says nothing about the
+/// import, so the projects that are found stay the same.
+fn has_import_config(dir: &Path) -> bool {
+    let path = dir.join(CONFIG_FILE_NAME);
+    let only_rules = |text: String| {
+        let config = text.parse::<toml::Table>();
+        config.is_ok_and(|config| config.len() == 1 && config.contains_key("rules"))
+    };
+    path.is_file() && !std::fs::read_to_string(&path).is_ok_and(only_rules)
+}
+
 fn read_manual_config(root: &Path, messages: &mut Vec<String>) -> ManualConfig {
     let path = root.join(CONFIG_FILE_NAME);
     let Ok(content) = std::fs::read_to_string(&path) else {
@@ -837,6 +864,7 @@ fn manual_graph(
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -976,6 +1004,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -1232,7 +1261,9 @@ fn load_root(
     problems.extend(unresolved_problems(&missing, failure.as_ref()));
 
     let profiles = config.spring_active_profiles();
+    let rules = Arc::new(config.rules());
     for module in &mut graph.modules {
+        module.rules = rules.clone();
         module.spring_active_profiles = profiles.clone();
     }
 
@@ -1287,7 +1318,7 @@ const SCAN_DEPTH: usize = 4;
 fn discover_build_roots(dir: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
     if is_project_dir(dir) {
         roots.push(dir.to_path_buf());
-        if !dir.join(CONFIG_FILE_NAME).is_file() && !gradle::is_gradle_root(dir) {
+        if !has_import_config(dir) && !gradle::is_gradle_root(dir) {
             let reactor = maven::reactor_module_dirs(dir);
             for sub in subdirs_to_scan(dir, excluded) {
                 discover_beside_reactor(&sub, SCAN_DEPTH - 1, &reactor, excluded, roots);
@@ -1322,7 +1353,7 @@ fn discover_beside_reactor(
     if reactor.contains(&canonical) || gradle::is_gradle_root(dir) {
         return;
     }
-    if dir.join(CONFIG_FILE_NAME).is_file() || dir.join("pom.xml").is_file() {
+    if has_import_config(dir) || dir.join("pom.xml").is_file() {
         roots.push(dir.to_path_buf());
         return;
     }
@@ -1371,9 +1402,7 @@ fn excluded_dirs(roots: &[PathBuf], excluded: &[PathBuf]) -> Vec<PathBuf> {
 
 /// 目录自己是一个工程（手动配置、Gradle、Maven）。
 pub fn is_project_dir(dir: &Path) -> bool {
-    dir.join(CONFIG_FILE_NAME).is_file()
-        || dir.join("pom.xml").is_file()
-        || gradle::is_gradle_root(dir)
+    has_import_config(dir) || dir.join("pom.xml").is_file() || gradle::is_gradle_root(dir)
 }
 
 /// 一个路径（文件或目录）可能属于哪些构建。
@@ -1439,7 +1468,7 @@ fn path_builds(
     }
     // Gradle 自己往上找 settings 文件，没有 settings 的目录是那个构建的一部分；buildSrc 总是单独的构建
     let is_part = |dir: &Path| {
-        let is_configured = has_pom(dir) || dir.join(CONFIG_FILE_NAME).is_file();
+        let is_configured = has_pom(dir) || has_import_config(dir);
         let mut above = above.iter();
         !is_configured
             && !dir.ends_with("buildSrc")
@@ -1804,6 +1833,11 @@ impl RootImport {
                 libraries: (0..graph.libraries.len() as u32).map(LibraryId).collect(),
                 messages: project.messages.clone(),
                 notes: project.maven_notes.clone(),
+                rules: graph
+                    .modules
+                    .first()
+                    .map(|m| m.rules.clone())
+                    .unwrap_or_default(),
                 imported_by: Vec::new(),
                 shared_roots: Vec::new(),
             },
@@ -2910,6 +2944,7 @@ mod tests {
                 .map(|jar| ((*jar).clone(), Scope::Compile))
                 .collect(),
             spring_active_profiles: None,
+            rules: Default::default(),
             transitive_dependencies: false,
             source_sets: Vec::new(),
         };
@@ -3156,6 +3191,7 @@ mod tests {
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -3332,6 +3368,7 @@ active_profiles = \"dev\"",
             output_dirs: vec![],
             encoding: None,
             spring_active_profiles: Some(vec![profile.into()]),
+            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -3542,6 +3579,7 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -3642,6 +3680,7 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -3758,6 +3797,7 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -4757,6 +4797,32 @@ active_profiles = \"dev\"",
         assert_eq!(module_deps(&loaded.graph, "app"), ["lib"]);
         assert!(loaded.build_files.contains(&dir.join("b/lib/pom.xml")));
 
+        // Files with just `[rules]` do not change which projects are found
+        let rules = "[rules]\nraw-type = 'off'\n";
+        for place in ["", "b", "b/lib", "worktrees", "b/example/src"] {
+            let config = Path::new(place).join(CONFIG_FILE_NAME);
+            write(config.to_str().unwrap(), rules);
+        }
+        let same = load_projects(std::slice::from_ref(&dir), &options);
+        let same: Vec<_> = same
+            .graph
+            .modules
+            .iter()
+            .map(|m| (&m.root, m.rules.len()))
+            .collect();
+        let own = [0, 1, 1, 0, 0];
+        assert_eq!(same, roots.iter().zip(own).collect::<Vec<_>>());
+
+        write(
+            &format!("b/{CONFIG_FILE_NAME}"),
+            &format!("[maven]\n{rules}"),
+        );
+        let loaded = load_project(&dir.join("b"), &options);
+        assert_eq!(loaded.graph.modules.len(), 2);
+        write(CONFIG_FILE_NAME, &format!("[maven]\n{rules}"));
+        assert_eq!(load_project(&dir, &options).kind, ProjectKind::Plain);
+        write(CONFIG_FILE_NAME, "");
+        assert_eq!(load_project(&dir, &options).kind, ProjectKind::Plain);
         write(CONFIG_FILE_NAME, "[maven]\n");
         assert_eq!(load_project(&dir, &options).kind, ProjectKind::Plain);
         write(CONFIG_FILE_NAME, "[[module]]\nname = 'manual'\n");
@@ -4764,6 +4830,31 @@ active_profiles = \"dev\"",
         assert_eq!(manual.kind, ProjectKind::Manual);
         assert_eq!(manual.graph.modules.len(), 1);
         assert_eq!(manual.graph.modules[0].name, "manual");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A subproject with its own `[rules]` still belongs to the build above it.
+    #[test]
+    fn gradle_subprojects_with_rules_are_no_builds() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("settings.gradle"), "include 'sub'\n").unwrap();
+        std::fs::write(sub.join("build.gradle"), "").unwrap();
+        let file = sub.join("A.java");
+        std::fs::write(&file, "class A {}").unwrap();
+        for (config, builds) in [
+            ("[rules]\nraw-type = 'off'\n", vec![real_path(&dir)]),
+            (
+                "[jdk]\nhome = '/jdk'\n",
+                vec![real_path(&dir), real_path(&sub)],
+            ),
+        ] {
+            std::fs::write(sub.join(CONFIG_FILE_NAME), config).unwrap();
+            let around = builds_around(std::slice::from_ref(&file), &dir).remove(0);
+            assert_eq!(around.candidates, builds, "{config}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

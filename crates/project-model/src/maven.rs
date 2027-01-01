@@ -6077,6 +6077,7 @@ fn resolve_once(
                 replaced_jars: Vec::new(),
                 repackaged_jars: Vec::new(),
                 spring_active_profiles: None,
+                rules: Default::default(),
                 artifact: None,
                 transitive_dependencies: false,
                 source_sets: Vec::new(),
@@ -6336,6 +6337,7 @@ fn resolve_once(
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            rules: Default::default(),
             transitive_dependencies: true,
             source_sets: Vec::new(),
         });

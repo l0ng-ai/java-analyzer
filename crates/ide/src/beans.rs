@@ -2940,6 +2940,7 @@ class Consumer {
             repackaged_jars: vec![],
             artifact: None,
             spring_active_profiles: profiles,
+            rules: Default::default(),
             transitive_dependencies: false,
             source_sets: Vec::new(),
         };

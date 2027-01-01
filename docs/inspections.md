@@ -6,13 +6,17 @@ register the diagnostics in its own inspection settings, map them onto the sever
 inspection profile, or import and export `inspection/*.xml` profiles, without matching on
 messages.
 
+To turn a warning or hint off for a whole project, or to report it with another severity, list its code under
+[`[rules]` in `java-analyzer.toml`](configuration.md#rule-severities). It applies to the editor and to
+`java-analyzer check`.
+
 Warnings and hints can be suppressed in the source in two ways: a `@SuppressWarnings("...")`
 annotation on a class, method, constructor, field, local variable or parameter, or a
 `//noinspection A,B` comment on the line before a statement or member. Each diagnostic accepts,
 case-insensitively, its own code, `all`, and the keys in the table below: javac names such as
 `unused`, IDEA inspection shortNames such as `DataFlowIssue`, and names other tools use. The
-first key in each row is the one the quick fix inserts. Diagnostics the server reports as errors
-are not filtered by suppression; the keys they list are the names such a diagnostic answers to
+first key in each row is the one the quick fix inserts. Diagnostics that are errors by
+default are not filtered by suppression; the keys they list are the names such a diagnostic answers to
 when a client reclassifies its severity.
 
 | Code | Suppression keys |

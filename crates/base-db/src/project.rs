@@ -188,6 +188,10 @@ pub struct ReplacedJar {
     pub window: Option<Arc<[ModuleId]>>,
 }
 
+/// `[rules]` as it is written: diagnostic code → severity. What the two mean is known to
+/// `ide_diagnostics::rule_problems` and `ide_diagnostics::apply_rules`.
+pub type Rules = std::collections::BTreeMap<String, String>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModuleData {
     pub name: String,
@@ -227,6 +231,8 @@ pub struct ModuleData {
     /// Explicit assumed Spring profiles for this application; None means unknown.
     /// A configured empty list uses the standard Spring default profile.
     pub spring_active_profiles: Option<Vec<String>>,
+    /// `[rules]` in the `java-analyzer.toml` of the imported project
+    pub rules: std::sync::Arc<Rules>,
     /// `dependencies` 已经是按构建工具规则解析出的完整传递闭包（Maven 导入：版本仲裁、
     /// exclusion、optional 都处理过，经由依赖模块到达的库和模块也在里面）。这时拼运行时
     /// 类路径不能再展开依赖模块自己的依赖，否则会带进被排除的和 optional 的依赖。

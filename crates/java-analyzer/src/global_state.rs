@@ -3731,7 +3731,15 @@ impl GlobalState {
                 .iter()
                 .filter(|(dir, _)| self.root_modules.awaits_maven(dir));
             told.extend(unknown.cloned());
-            for warning in self.root_modules.warnings(&roots) {
+            let rules = self.root_modules.projects_of(&roots).flat_map(|project| {
+                let config = project.root.join(project_model::CONFIG_FILE_NAME);
+                let problems = ide::rule_problems(&config, &project.rules).into_iter();
+                problems.map(|text| project_model::Warning {
+                    about: vec![(project.root.clone(), text.clone())],
+                    text,
+                })
+            });
+            for warning in self.root_modules.warnings(&roots).into_iter().chain(rules) {
                 if warning.about.iter().any(|about| !seen.contains(about)) {
                     messages.push((client, warning.text));
                 }

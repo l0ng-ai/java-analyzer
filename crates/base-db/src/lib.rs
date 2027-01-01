@@ -34,7 +34,7 @@ pub use crate::{
     parse_cache::{IdentifierCounts, ParseCache},
     project::{
         Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
-        ModuleData, ModuleId, PathFilter, ProjectGraph, ReplacedJar, Scope, SourceRoot,
+        ModuleData, ModuleId, PathFilter, ProjectGraph, ReplacedJar, Rules, Scope, SourceRoot,
         SourceRootKind, SourceSet,
     },
     window_scope::{

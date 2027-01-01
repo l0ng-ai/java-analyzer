@@ -86,7 +86,8 @@ pub fn format_text(text: &str, options: &FormatOptions) -> Vec<TextEdit> {
     formatting::format(&parse, text, None, options)
 }
 pub use ide_diagnostics::{
-    timing as diagnostics_timing, Diagnostic, DiagnosticCode, DiagnosticsConfig, Severity,
+    rule_problems, timing as diagnostics_timing, Diagnostic, DiagnosticCode, DiagnosticsConfig,
+    Severity,
 };
 pub use salsa::Cancelled;
 
@@ -916,16 +917,38 @@ impl Analysis {
         })
     }
 
+    fn apply_rules(
+        db: &RootDatabase,
+        module: Option<base_db::ModuleId>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let project = base_db::workspace(db).project(db);
+        if let Some(module) = module.and_then(|id| project.modules.get(id.0 as usize)) {
+            ide_diagnostics::apply_rules(&module.rules, diagnostics);
+        }
+    }
+
     pub fn diagnostics(
         &self,
         file_id: FileId,
         config: &DiagnosticsConfig,
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
-            Some(file) => ide_diagnostics::diagnostics(db, file, config),
+            Some(file) => {
+                let mut diagnostics = ide_diagnostics::diagnostics(db, file, config);
+                let entry = base_db::workspace(db).files(db).get(file_id);
+                if let Some(FileKind::Workspace { module, .. }) = entry.map(|entry| entry.kind) {
+                    Self::apply_rules(db, module, &mut diagnostics);
+                }
+                diagnostics
+            }
             None => Self::config_file(db, file_id)
                 .filter(|_| config.semantic)
-                .map(|r| ide_diagnostics::config_file_diagnostics(db, &r))
+                .map(|r| {
+                    let mut diagnostics = ide_diagnostics::config_file_diagnostics(db, &r);
+                    Self::apply_rules(db, r.module, &mut diagnostics);
+                    diagnostics
+                })
                 .unwrap_or_default(),
         })
     }

@@ -98,15 +98,46 @@ language_level = 21
 preview = false
 output = "out/classes"          # Used to assemble the runtime class path
 test_output = "out/test-classes"
+
+[rules]                         # See "Rule severities" below
+raw-type = "off"
 ```
 
-Any `[[module]]` entry selects manual import. A file with just `[jdk]` or `[maven]` still allows
-build-tool import. With no explicit output paths, runtime lookup uses existing directories such
+Any `[[module]]` entry selects manual import. A file with just `[jdk]`, `[maven]` or `[rules]` still
+allows build-tool import. With no explicit output paths, runtime lookup uses existing directories such
 as `target/classes`, `build/classes/java/main` or `bin`.
 
 The values in `[maven]` override `maven.home`, `maven.settings`, `maven.localRepository` and `maven.profiles` individually. Relative
 paths are resolved against the workspace root. With multiple workspace folders the first one
 with a `[maven]` section supplies the project-level Maven settings.
+
+### Rule severities
+
+`[rules]` sets the severity of warnings and hints for a project, in the editor and in
+[`java-analyzer check`](#check-from-the-command-line):
+
+```toml
+[rules]
+raw-type = "off"
+field-may-be-final = "off"
+nullable-dereference = "error"
+```
+
+The keys are the codes that `check` prints in brackets, such as `raw-type` in `warning[raw-type]`, and the
+values are `error`, `warning` and `off`. Rules that are not listed keep their severity.
+
+- `@SuppressWarnings` and `//noinspection` are applied first, so they also excuse a place from a rule that is
+  an `error`.
+- Hints, such as `unused-import`, can be raised. `check` then prints them.
+- Syntax and compile errors cannot be turned off or lowered.
+- An unknown code, a code that is always an error and an unknown value are reported, and the rest of the file
+  still applies. The editor shows a warning, `check` exits with 2.
+- The file is read in the root directory of each imported project and applies to all modules of that project.
+  Files in the directories of its modules, or in a directory that only contains separate projects, are not
+  read.
+- A file with just `[rules]` does not change which projects are found. With any other content, a file in the
+  root of a Maven project ends the search for separate projects below it that its POM does not list.
+- The editor's `diagnostics` object can still turn groups of diagnostics off in the editor.
 
 ### JDK selection
 
@@ -536,19 +567,20 @@ with 123 when `check` finds an error or could not check something.
 Each line is `path:line:column: severity[code] message`, sorted by path and position. Paths below the
 current directory are relative to it, columns count UTF-8 bytes from 1. Hints, such as unused imports,
 are not printed. The diagnostics are those of the language server with its default settings:
-`@SuppressWarnings` and `//noinspection` apply, the editor's `diagnostics` object does not.
+`@SuppressWarnings`, `//noinspection` and [`[rules]`](#rule-severities) apply, the editor's `diagnostics`
+object does not.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | No errors; there may be warnings |
 | 1 | At least one error |
-| 2 | Something could not be checked. The reason goes to standard error: bad arguments, no usable JDK, no Java files, a project that could not be imported, or a module with dependencies that could not be resolved. The diagnostics of such modules are not printed, those of the others are |
+| 2 | Something could not be checked. The reason goes to standard error: bad arguments, no usable JDK, no Java files, a project that could not be imported, a module with dependencies that could not be resolved, or an entry in `[rules]` that has no effect. The diagnostics of modules with an incomplete class path are not printed, all others are |
 
 - The project of a path is the outermost one that includes it, among the directories above it with
-  `java-analyzer.toml`, `pom.xml` or a Gradle build file and the POMs beside a module that list it. The
-  search goes up to the directory with `.git` or, outside a repository, the current directory, and it
-  imports a project to see what that includes. When an outer project cannot be imported and an inner one
-  is used instead, the reason goes to standard error.
+  `java-analyzer.toml` (unless it has just `[rules]`), `pom.xml` or a Gradle build file and the POMs beside a
+  module that list it. The search goes up to the directory with `.git` or, outside a repository, the current
+  directory, and it imports a project to see what that includes. When an outer project cannot be imported
+  and an inner one is used instead, the reason goes to standard error.
 - Files in no source root of the project, such as templates, are skipped with a note. Exit code 2 when
   nothing is left to check.
 - With paths inside a project, unresolved dependencies matter only in the modules of these paths and those

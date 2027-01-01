@@ -2858,6 +2858,7 @@ public class Lib { public Lib() {} void hidden(int n) {} public static class Ent
             repackaged_jars: Vec::new(),
             artifact: None,
             spring_active_profiles: None,
+            rules: Default::default(),
             transitive_dependencies: false,
             source_sets: Vec::new(),
         };
