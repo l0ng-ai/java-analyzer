@@ -4,13 +4,21 @@
 //! 最后一个 `Throwable`（SLF4J 输出它的堆栈）和 logstash-logback-encoder 的 `StructuredArgument`（写进 JSON）
 //! 可以有占位符，也可以没有。决定结果的实参类型不明时不报。
 
-use base_db::Db;
+use base_db::{Db, Workspace};
 use hir::{
-    class_header, lookup_class, ClassId, ClassKind, InferenceResult, Platform, Resolution, Ty,
+    class_header, lookup_any_class, ClassId, ClassKind, InferenceResult, Platform, Resolution, Ty,
 };
 use syntax::ast::{self, AstNode};
 
 use crate::{hierarchy_is_resolved, view::View, Diagnostic, DiagnosticCode, Severity};
+
+const METHODS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
+
+/// 平台上有没有 SLF4J。单独缓存：不然每个体都依赖平台上有哪些类。
+#[salsa::tracked(returns(clone))]
+fn has_slf4j(db: &dyn Db, _ws: Workspace, platform: Platform) -> bool {
+    lookup_any_class(db, platform, "org/slf4j/Logger").is_some()
+}
 
 /// 消息里的占位符个数，规则同 SLF4J 的 `MessageFormatter`：`\{}` 是转义，`\\{}` 又是占位符。
 fn placeholders(message: &str) -> usize {
@@ -130,19 +138,19 @@ fn may_be_throwable(db: &dyn Db, ty: &Ty) -> bool {
 
 pub(crate) fn log_placeholder_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
-    if lookup_class(db, view.platform, "org/slf4j/Logger").is_none() {
-        return;
-    }
     for body in &view.bodies {
+        let text = body.text(view);
+        if !METHODS.iter().any(|name| text.contains(name))
+            || !has_slf4j(db, base_db::workspace(db), view.platform)
+        {
+            continue;
+        }
         let result = body.result(view);
         for call in body.node.descendants().filter_map(ast::MethodCall::cast) {
             let Some(name) = call.name_ref() else {
                 continue;
             };
-            if !matches!(
-                name.text().as_str(),
-                "trace" | "debug" | "info" | "warn" | "error"
-            ) {
+            if !METHODS.contains(&name.text().as_str()) {
                 continue;
             }
             let Some((index, varargs)) = log_call(db, &result, &name) else {
@@ -169,7 +177,7 @@ pub(crate) fn log_placeholder_diagnostics(view: &View<'_>, out: &mut Vec<Diagnos
                 .iter()
                 .map(|arg| arg_type(db, view.platform, &result, arg))
                 .collect();
-            // 唯一的实参是数组时，它的元素依次填进占位符，数不清个数
+            // 唯一的实参是对象数组时，它的元素依次填进占位符，数不清个数；别的数组也不看
             if let [single] = &types[..] {
                 if varargs || matches!(single, Ty::Array(_) | Ty::Null | Ty::Unknown) {
                     continue;
@@ -190,8 +198,8 @@ pub(crate) fn log_placeholder_diagnostics(view: &View<'_>, out: &mut Vec<Diagnos
                 )
             } else if found < required {
                 base_db::tr!(
-                    "消息有 {found} 个占位符 `{{}}`，实参至少需要 {required} 个，多出来的值不会输出",
-                    "Log message has {found} `{{}}` placeholder(s) but its arguments need at least {required}, so a value is not logged"
+                    "消息只有 {found} 个占位符 `{{}}`，至少要有 {required} 个才能输出所有的值",
+                    "Log message has {found} `{{}}` placeholder(s) but needs at least {required} to log every value"
                 )
             } else {
                 continue;
@@ -318,7 +326,7 @@ class Broken extends Missing {{}}
         log.info("failed {}", s, e);
         log.info("failed {} {}", s, e);
         log.info("maybe an exception", any);
-        log.info("not last", e, s);
+        log.info("not last {}", e, s);
         log.info("value lost", s, e);
         log.info("too many {} {}", e);
         log.info("may be implemented by an exception", response);
@@ -326,7 +334,7 @@ class Broken extends Missing {{}}
 "#
             ),
             [
-                "\"not last\"",
+                "\"not last {}\"",
                 "\"value lost\"",
                 "\"too many {} {}\"",
                 "\"no exception is a list\""
@@ -359,6 +367,7 @@ class Broken extends Missing {{}}
         log.info("array {} {}", array);
         log.info("array", array);
         log.info("strings {} {}", strings);
+        log.info("numbers {} {}", new int[] {1, 2});
         log.info("created {} {}", new Object[] {s, n});
         log.info("two arrays", array, strings);
         java.util.function.Supplier<? extends Object[]> supplier = null;
