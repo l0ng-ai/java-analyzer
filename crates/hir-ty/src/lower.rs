@@ -296,7 +296,63 @@ pub fn this_ty(db: &dyn Db, class: ClassId) -> Ty {
     Ty::Class(class, args)
 }
 
-/// 直接父类型（父类在前，接口在后），类型实参用本类的类型参数表示。
+/// `ty` as it can be written in source: an anonymous class has no name, its superclass or interface has.
+pub fn denotable(db: &dyn Db, ty: &Ty) -> Ty {
+    match ty {
+        Ty::Class(class, args) => {
+            let anonymous = class_header(db, *class)
+                .is_some_and(|data| data.flags.contains(Modifiers::ANONYMOUS));
+            let sup = anonymous
+                .then(|| {
+                    diamond_super(db, *class, args)
+                        .or_else(|| class_supertypes(db, *class).first().cloned())
+                })
+                .flatten();
+            match sup {
+                Some(sup) => denotable(db, &sup),
+                None => Ty::Class(*class, args.iter().map(|arg| denotable(db, arg)).collect()),
+            }
+        }
+        Ty::Array(element) => Ty::array(denotable(db, element)),
+        _ => ty.clone(),
+    }
+}
+
+/// `class` 是菱形匿名类 `new X<>() { ... }`。
+pub fn is_diamond_anonymous(db: &dyn Db, class: ClassId) -> bool {
+    class_header(db, class).is_some_and(|data| data.flags.contains(Modifiers::DIAMOND))
+}
+
+/// 匿名类自己的类型，`created` 是推断出的 `new` 表达式的类型。
+///
+/// 菱形匿名类的父类型的实参不在声明里（声明层不能依赖推断）：它自己没有类型参数，`Ty::Class` 的实参
+/// 借来放父类型的实参，由 [`diamond_super`] 还原。实参没定下来时不带，父类型的实参是未知。
+pub fn anonymous_ty(db: &dyn Db, class: ClassId, created: &Ty) -> Ty {
+    match created {
+        Ty::Class(id, _) if *id == class => created.clone(),
+        Ty::Class(sup, args)
+            if is_diamond_anonymous(db, class)
+                && !args.iter().any(Ty::is_wildcard)
+                && class_supertypes(db, class)
+                    .first()
+                    .is_some_and(|ty| ty.as_class() == Some(*sup)) =>
+        {
+            Ty::Class(class, args.clone())
+        }
+        _ => this_ty(db, class),
+    }
+}
+
+/// `class<args>` 是带着父类型实参的菱形匿名类（见 [`anonymous_ty`]）时，它的父类型。
+pub(crate) fn diamond_super(db: &dyn Db, class: ClassId, args: &[Ty]) -> Option<Ty> {
+    if args.is_empty() || !is_diamond_anonymous(db, class) {
+        return None;
+    }
+    let sup = class_supertypes(db, class).first()?.as_class()?;
+    Some(Ty::Class(sup, args.into()))
+}
+
+/// 直接父类型（父类在前，接口在后），类型实参用本类的类型参数表示。菱形匿名类的是未知。
 pub fn class_supertypes(db: &dyn Db, class: ClassId) -> Arc<Vec<Ty>> {
     class_supertypes_tracked(db, hir_def::ClassKey::new(db, class))
 }
@@ -316,6 +372,14 @@ pub(crate) fn class_supertypes_tracked<'db>(
         .iter()
         .chain(data.interfaces.iter())
         .map(|ty| lower_type_ref(db, &scope, ty))
+        .map(|ty| match ty {
+            // 不是原始类型：成员的签名不能擦除
+            Ty::Class(sup, _) if data.flags.contains(Modifiers::DIAMOND) => {
+                let n = class_header(db, sup).map_or(0, |sup| sup.type_params.len());
+                Ty::Class(sup, vec![Ty::Unknown; n].into())
+            }
+            ty => ty,
+        })
         .filter(|ty| matches!(ty, Ty::Class(sup, _) if *sup != class))
         .collect();
     Arc::new(res)

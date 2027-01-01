@@ -200,7 +200,7 @@ fn static_methods(db: &dyn Db, file: SourceFile, imported: ClassId, name: &str) 
 
 impl Body {
     /// 类体里不带限定的调用 `name(…)` 是否在这一层找得到 `accept` 的方法：自己声明的或继承来的。
-    /// 菱形匿名类自己声明的方法没有登记，对 `accept` 是 `None`。
+    /// `outer.new Inner<>() { ... }` 自己声明的方法没有登记，对 `accept` 是 `None`。
     fn sees_method(
         &self,
         db: &dyn Db,

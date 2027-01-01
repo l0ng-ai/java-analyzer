@@ -787,6 +787,61 @@ class Main {
     );
 }
 
+/// 菱形匿名类：签名和类体里的成员用推断出的父类型实参。
+#[test]
+fn diamond_anonymous_class_body_uses_the_inferred_type_arguments() {
+    let source = |body: &str| {
+        format!(
+            r#"
+abstract class Handler<T> {{
+    T current() {{ return null; }}
+    abstract T handle(T value, int count);
+}}
+class Main {{
+    void take(Handler<? super String> h) {{}}
+    void f() {{
+        take(new Handler<>() {{
+            {body}
+        }});
+    }}
+}}
+"#
+        )
+    };
+    let items = complete(&source("han$0"));
+    let item = find(&items, "String handle(String value, int count) {...}");
+    assert!(
+        item.insert_text
+            .contains("String handle(String value, int count)"),
+        "{}",
+        item.insert_text
+    );
+    let items = complete(&source(
+        "String handle(String value, int count) { return current().tri$0 }",
+    ));
+    find(&items, "trim");
+}
+
+/// No target fixes the arguments: there is no type to write in the generated method.
+#[test]
+fn diamond_anonymous_class_body_without_known_type_arguments() {
+    let items = complete(
+        r#"
+interface Read<T extends Comparable<T>> {
+    void onItem(T value);
+    default void onEnd() {}
+}
+class Main {
+    Object read = new Read<>() {
+        on$0
+    };
+}
+"#,
+    );
+    find(&items, "public void onEnd() {...}");
+    assert!(items.iter().all(|item| !item.insert_text.contains('?')));
+}
+
 /// 抽象类做父类型时，抽象方法进候选。
 #[test]
 fn override_abstract_method_in_anonymous_class_body() {
@@ -1770,6 +1825,7 @@ class Main {}
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         }],
         ..ProjectGraph::default()
     };

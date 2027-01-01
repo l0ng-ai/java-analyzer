@@ -166,12 +166,13 @@ impl Default for LoadOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProjectKind {
     Manual,
     Maven,
     Gradle,
     /// 没有识别出构建系统，按目录约定猜的源码根
+    #[default]
     Plain,
 }
 
@@ -215,6 +216,8 @@ pub enum ImportProblem {
     /// `path` 处的工程、模块或者配置没有导入
     NotImported {
         path: PathBuf,
+        /// 导入的是哪个工程，同 [`ImportedProject::root`]
+        root: PathBuf,
         /// 因此按别的方式导入了的模块：依赖不对
         modules: Vec<base_db::ModuleId>,
         reason: String,
@@ -362,7 +365,8 @@ pub struct RootModules {
 /// 别的窗口打开的模块。
 #[derive(Debug, Clone, Default)]
 pub struct ImportedProject {
-    root: PathBuf,
+    pub root: PathBuf,
+    pub kind: ProjectKind,
     /// 合并后的编号，包括因为重复没有留下的那些（记的是留下的那个）
     pub modules: Vec<base_db::ModuleId>,
     pub libraries: Vec<LibraryId>,
@@ -443,14 +447,7 @@ impl RootModules {
 
     /// 打开了 `roots` 的窗口的各次导入。
     fn imports_of(&self, roots: &[PathBuf]) -> Vec<usize> {
-        let mut imports: Vec<usize> = roots
-            .iter()
-            .filter_map(|root| self.projects.get(root))
-            .flatten()
-            .copied()
-            .collect();
-        imports.sort_unstable();
-        imports.dedup();
+        let mut imports = self.own_imports(roots);
         if let [only] = imports[..] {
             imports.extend(self.siblings.get(&only).into_iter().flatten());
         }
@@ -475,6 +472,24 @@ impl RootModules {
             self.siblings.insert(only, siblings);
         }
         lacks
+    }
+
+    /// 在 `roots` 下面找到的工程，不含补进来的兄弟模块。
+    pub fn own_projects(&self, roots: &[PathBuf]) -> Vec<&ImportedProject> {
+        let imports = self.own_imports(roots).into_iter();
+        imports.map(|import| &self.imports[import]).collect()
+    }
+
+    fn own_imports(&self, roots: &[PathBuf]) -> Vec<usize> {
+        let mut imports: Vec<usize> = roots
+            .iter()
+            .filter_map(|root| self.projects.get(root))
+            .flatten()
+            .copied()
+            .collect();
+        imports.sort_unstable();
+        imports.dedup();
+        imports
     }
 
     /// 打开了 `roots` 的窗口自己的工程。还没有导入的根没有工程。
@@ -824,6 +839,7 @@ fn manual_graph(
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         });
     }
     // 模块之间的依赖：没写 `dependencies` 的模块能看到所有其他模块
@@ -962,6 +978,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         }],
         libraries: Vec::new(),
         jdk: None,
@@ -1132,6 +1149,7 @@ fn load_root(
                         false => base_db::trs!("找不到 POM", "the POM does not exist").to_owned(),
                     },
                     path: pom,
+                    root: root.to_path_buf(),
                     modules: Vec::from_iter(module),
                 }));
                 for module in &import.modules {
@@ -1201,6 +1219,7 @@ fn load_root(
     ] {
         problems.extend(reason.map(|reason| ImportProblem::NotImported {
             path,
+            root: root.to_path_buf(),
             modules: modules.clone(),
             reason,
         }));
@@ -1355,6 +1374,126 @@ pub fn is_project_dir(dir: &Path) -> bool {
     dir.join(CONFIG_FILE_NAME).is_file()
         || dir.join("pom.xml").is_file()
         || gradle::is_gradle_root(dir)
+}
+
+/// 一个路径（文件或目录）可能属于哪些构建。
+pub struct PathBuilds {
+    /// 依次导入这些目录，看哪个有 `builds`，最外层的在前。构建文件不运行就看不出来一个构建包含哪些目录
+    pub candidates: Vec<PathBuf>,
+    /// 离路径最近的构建；路径是放着几个构建的目录时，是里面的各个构建
+    pub builds: Vec<PathBuf>,
+    /// `builds` 在路径里面
+    pub is_container: bool,
+}
+
+/// 往上找到放着 `.git` 的目录为止。不在仓库里的只找到 `current_dir` 为止：再往上（例如 `/tmp`）可以是
+/// 别人的构建，导入会运行它。
+pub fn builds_around(paths: &[PathBuf], current_dir: &Path) -> Vec<PathBuilds> {
+    let limits = [current_dir.to_path_buf(), real_path(current_dir)];
+    let mut aggregators = FxHashMap::default();
+    let around = |path: &PathBuf| path_builds(path, &limits, &mut aggregators);
+    paths.iter().map(around).collect()
+}
+
+/// `aggregators`：见 [`maven::aggregators_in`]，几个路径共用。
+fn path_builds(
+    path: &Path,
+    limits: &[PathBuf],
+    aggregators: &mut FxHashMap<PathBuf, Vec<(PathBuf, Vec<PathBuf>)>>,
+) -> PathBuilds {
+    let mut dirs = Vec::new();
+    for dir in path.ancestors().skip(usize::from(!path.is_dir())) {
+        dirs.push(dir);
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    if !dirs.last().is_some_and(|dir| dir.join(".git").exists()) {
+        let is_below = |dir: &&&Path| limits.iter().any(|limit| dir.starts_with(limit));
+        let below = dirs.iter().take_while(is_below).count();
+        dirs.truncate(below.max(1));
+    }
+    let boundary = dirs.last().map(|dir| real_path(dir)).unwrap_or_default();
+    let has_settings = |dir: &Path| {
+        let names = ["settings.gradle", "settings.gradle.kts"];
+        names.iter().any(|name| dir.join(name).is_file())
+    };
+    let has_pom = |dir: &Path| dir.join("pom.xml").is_file();
+    let mut above: Vec<&Path> = dirs
+        .into_iter()
+        .filter(|dir| is_project_dir(dir) && (*dir == path || !is_fixture(dir)))
+        .collect();
+    // 有 settings 文件的是单独的构建；同时是 Maven 模块的除外
+    let own_build = above
+        .iter()
+        .position(|dir| has_settings(dir) && !has_pom(dir));
+    above.truncate(own_build.map_or(above.len(), |index| index + 1));
+    // 聚合旁边目录的 POM：模块不在这个目录下面，它自己就是要导入的构建
+    let aggregates_beside = |dir: &Path| {
+        let real = real_path(dir);
+        let mut modules = maven::reactor_module_dirs(dir).into_iter();
+        has_pom(dir) && modules.any(|module| !module.starts_with(&real))
+    };
+    if above.len() > 1 && above[0] == path && aggregates_beside(path) {
+        above.truncate(1);
+    }
+    // Gradle 自己往上找 settings 文件，没有 settings 的目录是那个构建的一部分；buildSrc 总是单独的构建
+    let is_part = |dir: &Path| {
+        let is_configured = has_pom(dir) || dir.join(CONFIG_FILE_NAME).is_file();
+        let mut above = above.iter();
+        !is_configured
+            && !dir.ends_with("buildSrc")
+            && !has_settings(dir)
+            && above.any(|outer| *outer != dir && dir.starts_with(outer) && has_settings(outer))
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let nearest = above.iter().find(|dir| **dir == path || !is_part(dir));
+    for dir in above
+        .iter()
+        .rev()
+        .filter(|dir| **dir == path || !is_part(dir))
+    {
+        let real = real_path(dir);
+        // 平铺的模块，聚合它的 POM 在旁边
+        if let Some(parent) = real
+            .parent()
+            .filter(|parent| has_pom(dir) && parent.starts_with(&boundary))
+        {
+            let beside = aggregators.entry(parent.to_path_buf());
+            let beside = beside.or_insert_with(|| maven::aggregators_in(parent));
+            let beside = beside
+                .iter()
+                .filter(|(dir, modules)| real_path(dir) != real && modules.contains(&real));
+            candidates.extend(beside.map(|(dir, _)| real_path(dir)));
+        }
+        candidates.push(real);
+    }
+    let mut seen = FxHashSet::default();
+    candidates.retain(|dir| seen.insert(dir.clone()));
+    let mut inside = Vec::new();
+    if path.is_dir() && !is_project_dir(path) {
+        inside = discover_opened_root(path, &[]);
+        inside.retain(|dir| is_project_dir(dir) && !is_part(dir) && !is_fixture(dir));
+    }
+    let is_container = !inside.is_empty();
+    let builds = match is_container {
+        true => inside.iter().map(|dir| real_path(dir)).collect(),
+        false => nearest.map(|dir| real_path(dir)).into_iter().collect(),
+    };
+    PathBuilds {
+        candidates,
+        builds,
+        is_container,
+    }
+}
+
+/// 工程的源码目录里的构建是测试夹具、模板之类，同 [`discover_beside_reactor`]；`src` 本身也可以是放模块的目录。
+fn is_fixture(dir: &Path) -> bool {
+    let source_sets = ["src/main", "src/test", "src/it"];
+    dir.ancestors().any(|set| {
+        let project = set.parent().and_then(Path::parent);
+        source_sets.iter().any(|name| set.ends_with(name)) && project.is_some_and(is_project_dir)
+    })
 }
 
 /// 导入多个工作区根并合并成一张工程图。
@@ -1658,6 +1797,7 @@ impl RootImport {
             modules: 0..graph.modules.len(),
             project: ImportedProject {
                 root: root.to_path_buf(),
+                kind: project.kind,
                 modules: (0..graph.modules.len() as u32)
                     .map(base_db::ModuleId)
                     .collect(),
@@ -2771,6 +2911,7 @@ mod tests {
                 .collect(),
             spring_active_profiles: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let missing = dir.join("missing.jar");
         let graph = ProjectGraph {
@@ -3017,6 +3158,7 @@ mod tests {
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let jar = |name: &str| LibraryData {
             name: name.to_owned(),
@@ -3192,6 +3334,7 @@ active_profiles = \"dev\"",
             spring_active_profiles: Some(vec![profile.into()]),
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let graph = |profile: &str| ProjectGraph {
             modules: vec![config(profile)],
@@ -3401,6 +3544,7 @@ active_profiles = \"dev\"",
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let graph = |modules| ProjectGraph {
             modules,
@@ -3500,6 +3644,7 @@ active_profiles = \"dev\"",
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let dep = |target| Dependency {
             target,
@@ -3615,6 +3760,7 @@ active_profiles = \"dev\"",
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let dep = |target| Dependency {
             target,

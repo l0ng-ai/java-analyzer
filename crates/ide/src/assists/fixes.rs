@@ -17,7 +17,7 @@ pub(super) fn ty_text(ctx: &AssistCtx<'_>, ty: Option<&Ty>) -> String {
                 && !ty.contains_intersection()
                 && !matches!(ty, Ty::Null | Ty::Void) =>
         {
-            ty.display(ctx.db)
+            hir::denotable(ctx.db, ty).display(ctx.db)
         }
         _ => "Object".to_owned(),
     }
@@ -130,7 +130,7 @@ pub(super) fn expected_type_text(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Opti
                 .find(|operand| operand.syntax() != expr)?;
             let ty = ctx.sema.type_of_expr(ctx.file, &other)?;
             (!ty.contains_unknown() && !ty.contains_intersection() && !matches!(ty, Ty::Null))
-                .then(|| ty.display(ctx.db))
+                .then(|| hir::denotable(ctx.db, &ty).display(ctx.db))
         }
         SyntaxKind::ASSIGN_EXPR => {
             let assign = ast::AssignExpr::cast(parent)?;

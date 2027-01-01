@@ -678,7 +678,11 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
 
         if declared_inside {
             if used_after {
-                outputs.push((data.ty.clone(), data.name.to_string(), true));
+                outputs.push((
+                    hir::denotable(ctx.db, &data.ty),
+                    data.name.to_string(),
+                    true,
+                ));
             }
             continue;
         }
@@ -688,18 +692,23 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
         if data.ty.contains_unknown()
             || data.ty.contains_intersection()
             || matches!(data.ty, Ty::Null)
+            || (data.ty.as_class()).is_some_and(|class| super::adds_members(ctx.db, class))
         {
             return None;
         }
         params.push((
             decl_range.start(),
-            data.ty.display(ctx.db),
+            hir::denotable(ctx.db, &data.ty).display(ctx.db),
             data.name.to_string(),
         ));
-        types.push(data.ty.clone());
+        types.push(hir::denotable(ctx.db, &data.ty));
         let written_inside = refs.iter().filter(inside).any(|r| r.kind.is_write());
         if written_inside && used_after {
-            outputs.push((data.ty.clone(), data.name.to_string(), false));
+            outputs.push((
+                hir::denotable(ctx.db, &data.ty),
+                data.name.to_string(),
+                false,
+            ));
         }
     }
     if outputs.len() > 1 {
@@ -1092,7 +1101,7 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 && !ty.contains_intersection()
                 && !matches!(ty, Ty::Null | Ty::Void) =>
         {
-            ty
+            hir::denotable(ctx.db, &ty)
         }
         _ => return,
     };

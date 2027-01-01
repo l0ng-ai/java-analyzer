@@ -162,7 +162,7 @@ struct CombineFacts {
     hard: FxHashSet<Coord>,
     /// 各模块的 POM 和它们继承的父 POM
     files: FxHashSet<PathBuf>,
-    /// The parent POMs taken from another project, which Maven itself does not find
+    /// The parent POMs and BOMs taken from another project, which Maven itself does not find
     other_parents: FxHashSet<MissingArtifact>,
 }
 
@@ -1017,6 +1017,22 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
         }
         modules_besides(root, &path, &aggregator)
     })
+}
+
+/// `parent` 的子目录里的聚合 POM 和它们的 reactor（见 [`reactor_module_dirs`]），按路径排序。
+pub(crate) fn aggregators_in(parent: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let entries = inputs::read_dir(parent).into_iter().flatten();
+    let mut dirs: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
+    dirs.sort();
+    dirs.retain(|dir| {
+        read_raw_pom(&dir.join("pom.xml")).is_some_and(|pom| !pom.modules.is_empty())
+    });
+    dirs.into_iter()
+        .map(|dir| {
+            let reactor = reactor_module_dirs(&dir);
+            (dir, reactor)
+        })
+        .collect()
 }
 
 /// A relative path is only a hint. Maven checks the candidate's raw GAV
@@ -2038,6 +2054,9 @@ struct Effective {
     files: Vec<PathBuf>,
     /// 继承链上找不到的父 POM 和导入的 BOM，写成给用户看的样子
     missing_poms: Vec<String>,
+    /// `incomplete` and `missing_poms` of the parents alone: a child imports every BOM again, with
+    /// its own properties, and can find one that its parent did not
+    lineage: (bool, Vec<String>),
     /// 自己的 `<modules>`，不继承
     modules: Vec<String>,
 }
@@ -3121,20 +3140,73 @@ impl Resolver<'_> {
             .unwrap_or_else(|| parent.version.clone());
         let (relocated, version) = self.relocate(&coord, &version, false);
         let installed = self.repo_pom(&relocated.group, &relocated.artifact, &version);
-        let other = self
-            .other_parent
-            .filter(|_| {
-                !pom_path.starts_with(&self.repo)
-                    && !parent.version.contains("${")
-                    && !self
-                        .repo_pom(&parent.group, &parent.artifact, &parent.version)
-                        .probe_file()
-            })
-            .and_then(|find| find(&(coord, parent.version.clone())));
-        if other.is_some() {
-            self.other_parents.insert(missing_parent(parent));
-        }
+        let other = self.other_pom(pom_path, coord, &parent.version);
         (other.unwrap_or(installed), false)
+    }
+
+    /// The POM of another project for a parent or BOM that `pom_path` names and that is not installed.
+    /// A POM from the repository takes both from the repository only.
+    fn other_pom(&mut self, pom_path: &Path, coord: Coord, version: &str) -> Option<PathBuf> {
+        let find = self.other_parent?;
+        if pom_path.starts_with(&self.repo)
+            || version.contains("${")
+            || self
+                .repo_pom(&coord.group, &coord.artifact, version)
+                .probe_file()
+        {
+            return None;
+        }
+        let key = (coord, version.to_owned());
+        let found = find(&key)?;
+        let (Coord { group, artifact }, version) = key;
+        self.other_parents.insert(MissingArtifact {
+            group,
+            artifact,
+            version,
+            kind: "pom".to_owned(),
+            classifier: None,
+        });
+        Some(found)
+    }
+
+    /// The BOM that another project has at `path`, as Maven reads it once that project is installed.
+    /// `None` when what gets installed is not this POM.
+    fn borrowed_bom(
+        &mut self,
+        path: &Path,
+        bom: &RawDep,
+        version: &str,
+        depth: u32,
+        role: PomRole,
+    ) -> Option<Arc<Effective>> {
+        let found = self.effective_as(path, depth, role, false)?;
+        if (
+            found.group.as_str(),
+            found.artifact.as_str(),
+            found.version.as_str(),
+        ) != (bom.group.as_str(), bom.artifact.as_str(), version)
+        {
+            return None;
+        }
+        match flatten_mode(&found.files).as_deref() {
+            None | Some("resolveCiFriendliesOnly") => Some(found),
+            Some("bom") => {
+                // Installed without its parent, so without the versions that only the parent manages
+                let raw = self.read_raw_pom_as(path, role)?;
+                let Some(parent) = &raw.parent else {
+                    return Some(found);
+                };
+                let (parent, _) = self.parent_pom(path, parent);
+                let mut parent = (*self.effective_as(&parent, depth + 1, role, false)?).clone();
+                parent.raw_managed.clear();
+                let parent = Some(Arc::new(parent));
+                Some(Arc::new(
+                    self.compute_effective(path, raw, parent, depth, role),
+                ))
+            }
+            // Without dependencyManagement, or a mode that is not known here
+            Some(_) => None,
+        }
     }
 
     fn compute_effective(
@@ -3170,7 +3242,7 @@ impl Resolver<'_> {
             artifact: raw.artifact.clone(),
             packaging: raw.packaging.clone(),
             incomplete: match &parent {
-                Some(parent) => parent.incomplete,
+                Some(parent) => parent.lineage.0,
                 None => raw.parent.is_some(),
             },
             ..Effective::default()
@@ -3182,7 +3254,7 @@ impl Resolver<'_> {
                 .push(format!("{}:{}:{} (pom)", p.group, p.artifact, p.version));
         }
         if let Some(parent) = &parent {
-            eff.missing_poms.clone_from(&parent.missing_poms);
+            eff.missing_poms.clone_from(&parent.lineage.1);
             eff.files.extend(parent.files.iter().cloned());
             eff.properties = parent.properties.clone();
             for (key, value) in &parent.shadowed_properties {
@@ -3283,7 +3355,20 @@ impl Resolver<'_> {
         eff.properties.insert("pom.basedir".into(), basedir.clone());
         eff.properties.insert("basedir".into(), basedir);
 
+        eff.lineage = (eff.incomplete, eff.missing_poms.clone());
+        let unfound = parent.as_ref().is_some_and(|parent| parent.incomplete);
         // 自己声明的 dependencyManagement 覆盖继承来的；BOM 只补缺（先导入的优先，子模块的在前）
+        // Like Maven, a BOM that the child imports again replaces the inherited import
+        let again: FxHashSet<_> = raw
+            .managed
+            .iter()
+            .filter(|dep| dep.scope.as_deref() == Some("import"))
+            .map(|dep| dep.managed_key())
+            .collect();
+        if !again.is_empty() {
+            eff.raw_managed
+                .retain(|dep| !again.contains(&dep.managed_key()));
+        }
         eff.raw_managed.splice(0..0, raw.managed.iter().cloned());
         let mut boms: Vec<RawDep> = Vec::new();
         for dep in &eff.raw_managed {
@@ -3311,13 +3396,21 @@ impl Resolver<'_> {
                 continue;
             };
             self.repository_modules.insert(bom.coord());
+            let named = version.clone();
             let (bom_coord, version) = self.relocate(&bom.coord(), &version, false);
-            let path = self.pom_for(&bom_coord, &version);
+            let mut path = self.pom_for(&bom_coord, &version);
             let bom_role = match role {
                 PomRole::Project | PomRole::Module | PomRole::Import => PomRole::Import,
                 PomRole::Descriptor => PomRole::Descriptor,
             };
-            match self.effective_as(&path, depth + 1, bom_role, false) {
+            let mut found = self.effective_as(&path, depth + 1, bom_role, false);
+            if found.is_none() {
+                if let Some(other) = self.other_pom(pom_path, bom.coord(), &named) {
+                    found = self.borrowed_bom(&other, &bom, &named, depth + 1, bom_role);
+                    path = other;
+                }
+            }
+            match found {
                 Some(imported) => {
                     eff.incomplete |= imported.incomplete;
                     eff.missing_poms
@@ -3335,6 +3428,8 @@ impl Resolver<'_> {
                         .push(format!("{}:{}:{version} (pom)", bom.group, bom.artifact));
                 }
                 None => {
+                    // As before, for a BOM that an incomplete parent names
+                    eff.incomplete |= unfound;
                     eff.missing_poms
                         .push(format!("{}:{}:{version} (pom)", bom.group, bom.artifact));
                     self.missing_bom = true;
@@ -4713,8 +4808,8 @@ pub struct MavenRoot {
     pub windows: Vec<(usize, PathBuf)>,
 }
 
-/// The POMs that can be the parent of another project, each with the index of its project.
-type ParentPoms = FxHashMap<(Coord, String), Vec<(usize, PathBuf)>>;
+/// The POMs that can be the parent or a BOM of another project.
+type ParentPoms = FxHashMap<Coord, Vec<OtherPom>>;
 type OtherParent<'a> = dyn Fn(&(Coord, String)) -> Option<PathBuf> + 'a;
 
 /// What reading the POMs of a project needs besides the files: found once per project, as it looks
@@ -4752,6 +4847,69 @@ struct Reactor {
     names: ModuleNames,
 }
 
+struct OtherPom {
+    /// The index of its project
+    root: usize,
+    path: PathBuf,
+    /// As written
+    version: String,
+    /// The settings of its project, when the version is written with properties
+    settings: Option<PomSettings>,
+    /// That version, by the settings it was read with
+    expanded: std::cell::RefCell<Vec<(PomSettings, String)>>,
+}
+
+impl OtherPom {
+    /// Whether it has this version, for its own project and as the project being resolved reads it.
+    fn has_version(&self, version: &str) -> bool {
+        let Some(own) = &self.settings else {
+            return self.version == version;
+        };
+        let current = PomSettings::current();
+        if self.version_with(&current) != version {
+            return false;
+        }
+        own.apply();
+        let same = self.version_with(own) == version;
+        current.apply();
+        same
+    }
+
+    /// `settings` are the ones now set.
+    fn version_with(&self, settings: &PomSettings) -> String {
+        let mut expanded = self.expanded.borrow_mut();
+        if let Some((_, version)) = expanded.iter().find(|(with, _)| with == settings) {
+            return version.clone();
+        }
+        let version = expanded_version(&self.path, &self.version);
+        expanded.push((PomSettings::current(), version.clone()));
+        version
+    }
+}
+
+/// The `flattenMode` of flatten-maven-plugin for the first of `files` (a POM and its parents): the
+/// nearest one written. `Some("")` when the plugin is named without one, or with two.
+fn flatten_mode(files: &[PathBuf]) -> Option<String> {
+    let mut named = false;
+    for file in files {
+        let text = inputs::read(file).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        named |= text.contains("<artifactId>flatten-maven-plugin<");
+        let mut modes = text
+            .split("<flattenMode>")
+            .skip(1)
+            .map(|rest| rest.split('<').next().unwrap_or_default().trim());
+        if let Some(mode) = modes.next() {
+            return Some(if modes.all(|other| other == mode) {
+                mode.to_owned()
+            } else {
+                String::new()
+            });
+        }
+    }
+    named.then(String::new)
+}
+
 fn missing_parent(parent: &RawParent) -> MissingArtifact {
     MissingArtifact {
         group: parent.group.clone(),
@@ -4762,7 +4920,7 @@ fn missing_parent(parent: &RawParent) -> MissingArtifact {
     }
 }
 
-/// Reads the modules of `roots[index]` and adds those that can be a parent to `parents`.
+/// Reads the modules of `roots[index]` and adds those that can be a parent or BOM to `parents`.
 fn read_reactor(
     index: usize,
     root: &MavenRoot,
@@ -4805,8 +4963,13 @@ fn read_reactor(
                 group: group.to_owned(),
                 artifact: artifact.to_owned(),
             };
-            let found = parents.entry((coord, version.to_owned())).or_default();
-            found.push((index, path.to_path_buf()));
+            parents.entry(coord).or_default().push(OtherPom {
+                root: index,
+                path: path.to_path_buf(),
+                version: version.to_owned(),
+                settings: version.contains("${").then(PomSettings::current),
+                expanded: Default::default(),
+            });
         }
     });
     Reactor {
@@ -4816,19 +4979,48 @@ fn read_reactor(
     }
 }
 
-/// The parent POM of a module of `roots[index]` that is neither in its reactor nor installed: the
+/// `version`, as written in the workspace POM `path`, with the properties of that POM and its local
+/// parents, and the user properties now set.
+fn expanded_version(path: &Path, version: &str) -> String {
+    let mut properties = USER_PROPERTIES.with(|user| user.borrow().clone());
+    let mut path = path.to_path_buf();
+    let mut expanded = version.to_owned();
+    let mut next = read_raw_pom(&path);
+    for _ in 0..32 {
+        let Some(pom) = next else { break };
+        for (key, value) in pom.properties.into_iter().rev() {
+            properties.entry(key).or_insert(value);
+        }
+        expanded = interpolate(version, &properties);
+        let Some(parent) = pom.parent.filter(|_| expanded.contains("${")) else {
+            break;
+        };
+        path = module_pom(
+            pom_dir(&path),
+            parent.relative_path.as_deref().unwrap_or("../pom.xml"),
+        );
+        next = read_raw_pom(&path).filter(|found| local_parent_matches(&parent, found));
+    }
+    expanded
+}
+
+/// The parent POM or BOM of a module of `roots[index]` that is neither in its reactor nor installed: the
 /// only one in the projects of the same opened folder, else the only one in the same window. Of two
 /// copies (two checkouts of a repository) none is chosen.
 fn other_parent(
     index: usize,
     roots: &[MavenRoot],
     parents: &ParentPoms,
-    key: &(Coord, String),
+    (coord, version): &(Coord, String),
 ) -> Option<PathBuf> {
     let root = &roots[index];
-    let found = parents.get(key)?;
+    let mut found = parents.get(coord)?.iter().collect::<Vec<_>>();
+    found.retain(|pom| pom.has_version(version));
     let only = |of: &dyn Fn(&MavenRoot) -> bool| {
-        let mut paths = found.iter().filter(|(i, _)| of(&roots[*i])).map(|(_, p)| p);
+        let mut paths = found
+            .iter()
+            .filter(|pom| of(&roots[pom.root]))
+            .map(|pom| &pom.path);
         let first = paths.next()?;
         // Two projects can list the same module
         let same = |path: &PathBuf| crate::real_path(path) == crate::real_path(first);
@@ -5887,6 +6079,7 @@ fn resolve_once(
                 spring_active_profiles: None,
                 artifact: None,
                 transitive_dependencies: false,
+                source_sets: Vec::new(),
             });
             continue;
         };
@@ -6144,6 +6337,7 @@ fn resolve_once(
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
             transitive_dependencies: true,
+            source_sets: Vec::new(),
         });
     }
 
@@ -10553,6 +10747,348 @@ mod tests {
         let _maven = FakeMaven::new(Vec::new(), (Vec::new(), String::new()));
         let imported = import_roots(&dir, &repo, &["a-library", "others/far"]);
         assert_eq!(imported[0].1, ["g:with-parent:1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A BOM of another project counts as it will be installed, and as the project that imports it says.
+    #[test]
+    fn bom_of_another_project_reads_as_installed() {
+        let dir = temp_dir("other-bom-installed");
+        let repo = dir.join("repo");
+        let pom = |body: &str| format!("<packaging>pom</packaging>{body}");
+        let managed = |artifact: &str, version: &str, more: &str| {
+            format!(
+                "<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+                 <version>{version}</version>{more}</dependency></dependencies></dependencyManagement>"
+            )
+        };
+        let import = |artifact: &str, version: &str| {
+            managed(artifact, version, "<type>pom</type><scope>import</scope>")
+        };
+        let project = |path: &str, body: &str| {
+            write(
+                &dir.join(path).join("pom.xml"),
+                &format!("<project><groupId>g</groupId><artifactId>{path}</artifactId><version>1</version>{body}</project>"),
+            )
+        };
+        let parent = |artifact: &str, path: &str| {
+            format!("<parent><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>{path}</parent>")
+        };
+        let flatten = |mode: &str| {
+            format!("<build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId>{mode}</plugin></plugins></build>")
+        };
+        let mode = |mode: &str| {
+            flatten(&format!(
+                "<configuration><flattenMode>{mode}</flattenMode></configuration>"
+            ))
+        };
+        install_version(&repo, "lib", "1", "");
+        install_version(&repo, "lib", "2", "");
+        install_version(&repo, "uses-lib", "1", &needs(&dep("lib", "")));
+        let uses = needs(&dep("uses-lib", ""));
+
+        // flatten-maven-plugin installs a BOM without its parent, or without managed versions
+        project("company", &pom(&managed("lib", "2", "")));
+        let company = parent("company", "<relativePath>../company/pom.xml</relativePath>");
+        let own = managed("other", "1", "");
+        for (name, plugin) in [
+            (
+                "plain",
+                "<!-- instead of flatten-maven-plugin -->".to_owned(),
+            ),
+            ("ci", mode("resolveCiFriendliesOnly")),
+            ("bom", mode("bom")),
+            ("oss", mode("oss")),
+            ("default", flatten("")),
+        ] {
+            project(name, &(company.clone() + &pom(&own) + &plugin));
+            project(&format!("app-{name}"), &(import(name, "1") + &uses));
+        }
+        project("alone", &(pom(&managed("lib", "2", "")) + &mode("bom")));
+        project("app-alone", &(import("alone", "1") + &uses));
+        // The project imports another version than its parent does
+        project("old", &pom(&managed("lib", "2", "")));
+        install_version(&repo, "old", "2", &pom(""));
+        install_version(&repo, "imports-old", "1", &pom(&import("old", "1")));
+        let inherits = parent("imports-old", "<relativePath/>") + &uses;
+        project("app-again", &(inherits.clone() + &import("old", "2")));
+        project("app-inherits", &inherits);
+
+        let _maven = FakeMaven::new(Vec::new(), (Vec::new(), String::new()));
+        let roots = [
+            "app-plain",
+            "app-ci",
+            "app-bom",
+            "app-oss",
+            "app-default",
+            "app-again",
+            "app-inherits",
+            "app-alone",
+            "alone",
+            "company",
+            "plain",
+            "ci",
+            "bom",
+            "oss",
+            "default",
+            "old",
+        ];
+        let lib = |version: &str| vec![format!("g:lib:{version}"), "g:uses-lib:1".to_owned()];
+        for ((module, mut libraries), version) in import_roots(&dir, &repo, &roots)
+            .into_iter()
+            .zip(["2", "2", "1", "1", "1", "1", "2", "2"])
+        {
+            libraries.sort();
+            assert_eq!(libraries, lib(version), "{module}");
+        }
+
+        // What the installed parent did not find by itself is not missing
+        let runs = maven_runs();
+        let roots = [
+            "app-again",
+            "app-inherits",
+            "app-bom",
+            "old",
+            "bom",
+            "company",
+        ];
+        let roots = roots.map(|root| MavenRoot {
+            pom: dir.join(root).join("pom.xml"),
+            jdk_version: None,
+            use_cli: true,
+            windows: vec![(0, dir.clone())],
+        });
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        for import in super::import_with(&roots, &setup).into_iter().flatten() {
+            assert!(import.incomplete.is_empty(), "{:?}", import.incomplete);
+        }
+        assert_eq!(maven_runs(), runs);
+    }
+
+    /// An imported BOM is looked for like a parent: the other projects are the last choice.
+    #[test]
+    fn bom_of_another_project_is_the_last_choice() {
+        let dir = temp_dir("other-bom-order");
+        let repo = dir.join("repo");
+        let managed = |list: &str| {
+            format!(
+                "<dependencyManagement><dependencies>{list}</dependencies></dependencyManagement>"
+            )
+        };
+        let lib = |version: &str| {
+            managed(&format!(
+                "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>{version}</version></dependency>"
+            ))
+        };
+        let import = |artifact: &str, version: &str| {
+            managed(&format!(
+                "<dependency><groupId>g</groupId><artifactId>{artifact}</artifactId><version>{version}</version>\
+                 <type>pom</type><scope>import</scope></dependency>"
+            ))
+        };
+        let project = |path: &str, artifact: &str, version: &str, body: &str| {
+            write(
+                &dir.join(path).join("pom.xml"),
+                &format!("<project><groupId>g</groupId><artifactId>{artifact}</artifactId><version>{version}</version>{body}</project>"),
+            )
+        };
+        let parent = |artifact: &str| {
+            format!("<parent><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version><relativePath/></parent>")
+        };
+        let pom = "<packaging>pom</packaging>";
+        let uses =
+            needs("<dependency><groupId>g</groupId><artifactId>lib</artifactId></dependency>");
+        for version in ["1", "2"] {
+            install_version(&repo, "lib", version, "");
+        }
+        // Another repository has version 2 of the library in all of its BOMs
+        for name in ["reactor", "installed", "only", "far"] {
+            project(
+                &format!("others/{name}"),
+                name,
+                "1",
+                &(pom.to_owned() + &lib("2")),
+            );
+        }
+        project(
+            "others/chain",
+            "chain",
+            "1",
+            &(pom.to_owned() + &import("only", "1")),
+        );
+        project(
+            "others/build",
+            "build",
+            "${revision}",
+            "<packaging>pom</packaging><properties><revision>3</revision></properties><modules><module>bom</module></modules>",
+        );
+        write(
+            &dir.join("others/build/bom/pom.xml"),
+            &format!(
+                "<project><parent><groupId>g</groupId><artifactId>build</artifactId><version>${{revision}}</version></parent>\
+                 <artifactId>revision</artifactId>{pom}{}</project>",
+                lib("2")
+            ),
+        );
+        project(
+            "others/first",
+            "first",
+            "1",
+            &(pom.to_owned() + &import("second", "1")),
+        );
+        project(
+            "others/second",
+            "second",
+            "1",
+            &(pom.to_owned() + &import("first", "1") + &uses),
+        );
+
+        project(
+            "reactor",
+            "a",
+            "1",
+            &format!("{pom}<modules><module>bom</module><module>app</module></modules>"),
+        );
+        project("reactor/bom", "reactor", "1", &(pom.to_owned() + &lib("1")));
+        project(
+            "reactor/app",
+            "a-reactor",
+            "1",
+            &(import("reactor", "1") + &uses),
+        );
+        install_version(&repo, "installed", "1", &(pom.to_owned() + &lib("1")));
+        project(
+            "a-installed",
+            "a-installed",
+            "1",
+            &(import("installed", "1") + &uses),
+        );
+        project("a-only", "a-only", "1", &(import("only", "1") + &uses));
+        project(
+            "a-property",
+            "a-property",
+            "1",
+            &format!(
+                "<properties><bom>1</bom></properties>{}{uses}",
+                import("only", "${bom}")
+            ),
+        );
+        project("a-chain", "a-chain", "1", &(import("chain", "1") + &uses));
+        project(
+            "a-revision",
+            "a-revision",
+            "1",
+            &(import("revision", "3") + &uses),
+        );
+        // The parent imports it: installed, or a parent of another project
+        install_version(
+            &repo,
+            "importing",
+            "1",
+            &(pom.to_owned() + &import("only", "1")),
+        );
+        // An installed POM that only names another one: Maven does not look further either
+        let moved = "<distributionManagement><relocation><artifactId>only</artifactId></relocation></distributionManagement>";
+        install_version(&repo, "moved", "1", &(pom.to_owned() + moved));
+        project("b-moved", "b-moved", "1", &(import("moved", "1") + &uses));
+        project("a-parent", "a-parent", "1", &(parent("importing") + &uses));
+        project(
+            "others/open",
+            "open",
+            "1",
+            &(pom.to_owned() + &import("only", "1")),
+        );
+        project("a-open", "a-open", "1", &(parent("open") + &uses));
+
+        let runs = maven_runs();
+        let others = [
+            "others/reactor",
+            "others/installed",
+            "others/only",
+            "others/chain",
+            "others/build",
+            "others/open",
+        ];
+        let apps = [
+            ("reactor", "a-reactor", "g:lib:1"),
+            ("a-installed", "a-installed", "g:lib:1"),
+            ("a-only", "a-only", "g:lib:2"),
+            ("a-property", "a-property", "g:lib:2"),
+            ("a-chain", "a-chain", "g:lib:2"),
+            ("a-revision", "a-revision", "g:lib:2"),
+            ("a-parent", "a-parent", "g:lib:2"),
+            ("a-open", "a-open", "g:lib:2"),
+        ];
+        let roots: Vec<&str> = apps.iter().map(|(root, ..)| *root).chain(others).collect();
+        let imported = import_roots(&dir, &repo, &roots);
+        for (_, module, expected) in apps {
+            let found = imported.iter().find(|(name, _)| name == module);
+            assert_eq!(found.unwrap().1, [expected], "{module}");
+        }
+        assert_eq!(maven_runs(), runs);
+
+        // Another version, two copies, a cycle, and the BOM of an installed library
+        let _maven = FakeMaven::new(Vec::new(), (Vec::new(), String::new()));
+        project(
+            "b-version",
+            "b-version",
+            "1",
+            &(import("only", "2") + &uses),
+        );
+        project(
+            "b-revision",
+            "b-revision",
+            "1",
+            &(import("revision", "1") + &uses),
+        );
+        project("b-copies", "b-copies", "1", &(import("far", "1") + &uses));
+        project("others/far-copy", "far", "1", &(pom.to_owned() + &lib("1")));
+        project("b-cycle", "b-cycle", "1", &(import("first", "1") + &uses));
+        install_version(&repo, "with-bom", "1", &(import("only", "1") + &uses));
+        project("b-library", "b-library", "1", &needs(&dep("with-bom", "")));
+        // The property set for one project says nothing about the version of another one
+        project(
+            "b-config",
+            "b-config",
+            "1",
+            &(import("revision", "1") + &uses),
+        );
+        write(&dir.join("b-config/.mvn/maven.config"), "-Drevision=1");
+        let configured = pom.to_owned() + "<properties><revision>3</revision></properties>";
+        project(
+            "others/set",
+            "set",
+            "${revision}",
+            &(configured + &lib("2")),
+        );
+        write(&dir.join("others/set/.mvn/maven.config"), "-Drevision=4");
+        project("b-set", "b-set", "1", &(import("set", "3") + &uses));
+        let roots = [
+            "b-moved",
+            "b-config",
+            "b-set",
+            "b-version",
+            "b-revision",
+            "b-copies",
+            "b-cycle",
+            "b-library",
+            "others/only",
+            "others/build",
+            "others/far",
+            "others/far-copy",
+            "others/first",
+            "others/second",
+            "others/set",
+        ];
+        let imported = import_roots(&dir, &repo, &roots);
+        for (module, libraries) in &imported[..7] {
+            assert!(libraries.is_empty(), "{module}: {libraries:?}");
+        }
+        assert_eq!(imported[7].1, ["g:with-bom:1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

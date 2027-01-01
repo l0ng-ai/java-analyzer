@@ -2701,3 +2701,58 @@ fn body_reuse_after_unrelated_method_and_import() {
         "{added:?} {imported:?}"
     );
 }
+
+/// Reports the thread that frees it.
+#[derive(Debug, PartialEq, Eq)]
+struct EvictedProbe;
+
+static PROBES_FREED_BY: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl Drop for EvictedProbe {
+    fn drop(&mut self) {
+        let thread = std::thread::current().id();
+        PROBES_FREED_BY.lock().unwrap().push(thread);
+    }
+}
+
+#[salsa::tracked(returns(ref), lru = 1)]
+fn evicted_probe(db: &dyn base_db::Db, file: SourceFile) -> base_db::Evictable<EvictedProbe> {
+    let _ = file.text(db);
+    base_db::Evictable::new(EvictedProbe)
+}
+
+/// An edit does not wait until the results it evicts are freed.
+#[test]
+fn an_edit_frees_evicted_results_in_the_background() {
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    let change = |i: u32, text: &str| {
+        let path = format!("/p/F{i}.java");
+        (
+            FileId(i),
+            Some(FileChange::at_path(&path, Arc::from(text), kind)),
+        )
+    };
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files: (0..400).map(|i| change(i, "class F {}")).collect(),
+        ..Change::default()
+    });
+    for i in 0..400 {
+        evicted_probe(&host.db, base_db::source_file(&host.db, FileId(i)).unwrap());
+    }
+    host.apply_change(Change {
+        files: vec![change(0, "class F { }")],
+        ..Change::default()
+    });
+    let start = std::time::Instant::now();
+    while PROBES_FREED_BY.lock().unwrap().len() < 399 {
+        assert!(start.elapsed().as_secs() < 60);
+        std::thread::yield_now();
+    }
+    let here = std::thread::current().id();
+    assert!(PROBES_FREED_BY.lock().unwrap().iter().all(|&id| id != here));
+}

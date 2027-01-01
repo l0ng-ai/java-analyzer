@@ -666,6 +666,16 @@ pub(crate) fn override_methods(
 
         let label_params = render::method_params(db, candidate.id, &candidate.subst);
         let ret = candidate.ret_ty(db, ctx.platform);
+        // the type arguments of a diamond are not known: there is no signature to write
+        if data.flags.contains(Modifiers::DIAMOND)
+            && (ret.contains_unknown()
+                || hir::method_sig(db, candidate.id)
+                    .params
+                    .iter()
+                    .any(|param| param.subst(&candidate.subst).contains_unknown()))
+        {
+            continue;
+        }
         let visibility = if flags.visibility() == Visibility::Public || owner.is_interface() {
             "public "
         } else if flags.visibility() == Visibility::Protected {

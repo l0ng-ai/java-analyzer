@@ -22,8 +22,8 @@ use std::{
 };
 
 use base_db::{
-    workspace, ClassPaths, Db, DependencyTarget, FileKind, ModuleId, Place, Scope, SourceFile,
-    SourceRootKind, WindowGroup, Workspace,
+    workspace, ClassPaths, Db, DependencyTarget, FileKind, ModuleData, ModuleId, Place, Scope,
+    SourceFile, SourceRootKind, WindowGroup, Workspace,
 };
 use classfile::ClassContainer;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -384,10 +384,12 @@ pub fn is_visible_from(db: &dyn Db, from: Option<SourceFile>, class: ClassId) ->
     };
     match file_sight(db, from) {
         None => true,
-        Some(FileSight::Module(module, test)) => visibility_index(db, workspace(db))
-            .modules
-            .get(module.0 as usize)
-            .is_none_or(|sight| sight[test as usize].sees(db, class)),
+        Some(FileSight::Module(module, test)) => {
+            let index = visibility_index(db, workspace(db));
+            let sight = index.modules.get(module.0 as usize);
+            sight.is_none_or(|sight| sight[test as usize].sees(db, class))
+                || class_origin(db, class).is_some_and(|origin| uses_test_code(db, from, origin))
+        }
         Some(FileSight::Loose(group)) => {
             class_origin(db, class).is_none_or(|origin| group_has(db, group, origin))
         }
@@ -501,7 +503,12 @@ pub fn lookup_class_from(
             return Some(primary);
         }
     }
-    first_copy_seen_by(db, module, test, platform, binary_name)
+    first_copy_seen_by(db, module, test, platform, binary_name).or_else(|| {
+        let index = source_class_index(db, platform);
+        let origin = origins(&index, workspace(db).class_paths(db), platform, binary_name)
+            .find(|origin| uses_test_code(db, from, *origin))?;
+        class_in_origin(db, binary_name, origin)
+    })
 }
 
 /// The copy of a class that comes first for the main or test code of `module`.
@@ -520,6 +527,52 @@ fn first_copy_seen_by(
         .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
         .min_by_key(|(rank, origin)| (is_misplaced(class_paths, *origin, binary_name), *rank))?;
     class_in_origin(db, binary_name, best)
+}
+
+/// The indices in [`base_db::ModuleData::source_sets`] of those that compile `file`.
+#[salsa::tracked(returns(ref))]
+fn source_sets_of(db: &dyn Db, file: SourceFile) -> Vec<u32> {
+    let module = module_with_source_sets(db, file);
+    module.map_or(Vec::new(), |module| {
+        module.source_sets_of(Path::new(file.dir(db)))
+    })
+}
+
+fn module_with_source_sets(db: &dyn Db, file: SourceFile) -> Option<&ModuleData> {
+    let modules = &workspace(db).project(db).modules;
+    let (module, _) = file_place(db, file)?;
+    let module = modules.get(module.0 as usize)?;
+    (!module.source_sets.is_empty()).then_some(module)
+}
+
+/// Whether two files of a module are never compiled together, because they are in different source sets.
+pub fn in_other_source_set(db: &dyn Db, file: SourceFile, other: SourceFile) -> bool {
+    if module_with_source_sets(db, file).is_none() {
+        return false;
+    }
+    let (sets, others) = (source_sets_of(db, file), source_sets_of(db, other));
+    !sets.is_empty() && !others.is_empty() && !others.iter().any(|set| sets.contains(set))
+}
+
+/// Whether `origin` is test code of the module that is on the class path of `from`, which is no test code:
+/// benchmarks can use the tests, for example. The module only shows its test code to its test code.
+fn uses_test_code(db: &dyn Db, from: SourceFile, origin: ClassOrigin) -> bool {
+    let ClassOrigin::Source { file, .. } = origin else {
+        return false;
+    };
+    let Some(module) = module_with_source_sets(db, from) else {
+        return false;
+    };
+    let place = file_place(db, from);
+    let test_code =
+        place.is_some_and(|(owner, test)| !test && file_place(db, file) == Some((owner, true)));
+    let sets = source_sets_of(db, from);
+    test_code && !sets.is_empty() && {
+        let others = source_sets_of(db, file);
+        let uses = |set: &u32| &module.source_sets[*set as usize].uses;
+        sets.iter()
+            .all(|set| uses(set).iter().any(|used| others.contains(used)))
+    }
 }
 
 /// The module that `container` is an output directory of, and whether that is for test code, when the

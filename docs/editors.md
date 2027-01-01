@@ -1350,6 +1350,24 @@ take precedence over the corresponding arguments. VS Code fills missing `jdkHome
 Disconnecting from a launched JVM terminates it by default. Use
 `terminateDebuggee: false` to request detachment instead.
 
+### Force return and throw an exception
+
+Only the top, non-native frame of a suspended thread offers these custom requests.
+Check the frame returned by `stackTrace` before offering each action.
+
+- If `forceReturnType` is present, it names the Java return type. Send `forceReturn`
+  with `{"frameId": 5, "expression": "n + 1"}`. For `void`, omit `expression` or pass `null`.
+  The method skips its remaining code, including `finally` blocks.
+- If `canThrowException` is true, send `throwException` with
+  `{"frameId": 5, "expression": "new IllegalStateException()"}`. The result must
+  be a non-null `Throwable`. The JVM delivers it asynchronously. Normal exception
+  handlers, `finally` blocks and exception breakpoints apply.
+  Throw Exception requires Java 17 or later and leaves the thread interrupted.
+
+On a manually paused thread, use existing values. Method calls and constructors require an event stop such as a breakpoint or step.
+Expressions run in that frame and may have side effects. Both requests resume
+execution on success and return `allThreadsContinued` as `continue` does.
+
 ### Hot swap with `redefineClasses`
 
 Recompile the project, then use the custom `redefineClasses` request to reload changed

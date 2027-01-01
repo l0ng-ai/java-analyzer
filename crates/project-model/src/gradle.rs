@@ -16,7 +16,7 @@ use std::{
 
 use base_db::{
     Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
-    ModuleData, ModuleId, PathFilter, Scope, SourceRoot, SourceRootKind,
+    ModuleData, ModuleId, PathFilter, Scope, SourceRoot, SourceRootKind, SourceSet,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -1613,6 +1613,33 @@ fn push_source_root(roots: &mut Vec<SourceRoot>, root: SourceRoot) {
     }
 }
 
+fn source_sets(project: &GradleProject) -> Vec<SourceSet> {
+    let sets = &project.source_sets;
+    if sets.len() < 2 {
+        return Vec::new();
+    }
+    let source_set = |set: &GradleSourceSet| {
+        let compiled = set.compiled_dirs.iter().map(|dir| &dir.path);
+        let mut roots: Vec<PathBuf> = set.src_dirs.iter().chain(compiled).cloned().collect();
+        // Annotation processors write here, and usually no source set lists it
+        let generated = "generated/sources/annotationProcessor/java";
+        let generated = project.build_dir.join(generated).join(&set.name);
+        if !sets.iter().any(|other| other.src_dirs.contains(&generated)) {
+            roots.push(generated);
+        }
+        let uses = |other: &GradleSourceSet| {
+            let mut class_path = set.classpath.iter();
+            other.name != set.name && class_path.any(|entry| other.output_dirs.contains(entry))
+        };
+        let others = (0..).zip(sets).filter(|(_, other)| uses(other));
+        SourceSet {
+            roots,
+            uses: others.map(|(idx, _)| idx).collect(),
+        }
+    };
+    sets.iter().map(source_set).collect()
+}
+
 fn convert(projects: Vec<GradleProject>) -> GradleImport {
     let mut import = GradleImport::default();
     let mut library_ids: FxHashMap<PathBuf, LibraryId> = FxHashMap::default();
@@ -1843,6 +1870,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: source_sets(project),
         });
     }
     import
@@ -3246,6 +3274,34 @@ fi
             "{files:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn source_sets_know_their_sources_and_each_other() {
+        let model = r#"[
+            {"name": "app", "dir": "/w/app", "buildDir": "/w/app/build", "sourceSets": [
+                {"name": "jmh", "srcDirs": ["/w/app/src/jmh", "/w/app/src/shared"], "outputDirs": ["/w/app/build/jmh"],
+                 "classpath": ["/w/app/build/main", "/w/app/build/test"]},
+                {"name": "main", "srcDirs": ["/w/app/src/main"], "outputDirs": ["/w/app/build/main"],
+                 "compiledDirs": [{"path": "/w/app/src/shared/more", "filters": []}],
+                 "classpath": ["/w/app/build/main"]},
+                {"name": "test", "srcDirs": ["/w/app/src/test"], "outputDirs": ["/w/app/build/test"],
+                 "classpath": ["/w/app/build/main"]}]},
+            {"name": "single", "dir": "/w/b", "buildDir": "/w/b/build", "sourceSets": [
+                {"name": "main", "srcDirs": ["/w/b/src"], "classpath": []}]}
+        ]"#;
+        let import = convert(serde_json::from_str(model).unwrap());
+        let app = &import.modules[0];
+        let uses: Vec<&[u32]> = app.source_sets.iter().map(|set| &set.uses[..]).collect();
+        assert_eq!(uses, [&[1, 2][..], &[], &[1]]);
+        let sets_of = |dir: &str| app.source_sets_of(&Path::new("/w/app").join(dir));
+        assert_eq!(sets_of("src/jmh/p"), [0]);
+        assert_eq!(sets_of("src/main/p"), [1]);
+        assert_eq!(sets_of("src/shared/more/p"), [0, 1]);
+        assert_eq!(
+            sets_of("build/generated/sources/annotationProcessor/java/test/p"),
+            [2]
+        );
+        assert_eq!(import.modules[1].source_sets, []);
     }
 
     #[test]

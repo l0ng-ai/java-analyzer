@@ -43,6 +43,10 @@ pub(crate) fn module_access(db: &dyn Db, file: SourceFile) -> Option<Arc<ModuleA
     let info = named_module(db, &graph, project_module)?;
     let source = info.source?;
     if source != file {
+        // Another source set is compiled without this module declaration
+        if hir::in_other_source_set(db, file, source) {
+            return None;
+        }
         return module_access(db, source);
     }
     ModuleAccess::new(db, file, project_module, info, &graph).map(Arc::new)

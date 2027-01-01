@@ -167,6 +167,14 @@ fn unknown_name(name: &str) -> String {
     tr!("找不到名字 `{name}`", "Cannot find name `{name}`")
 }
 
+/// 旧方法的局部变量读不到，同名的字段不能冒充它。
+pub(crate) fn obsolete_name(name: &str) -> String {
+    tr!(
+        "旧方法的局部变量读不到，`{name}` 可能是局部变量；读写字段请写 `this.{name}` 或 `类名.{name}`",
+        "`{name}` may be a local variable of the obsolete method, which is unavailable; for a field, use `this.{name}` or `ClassName.{name}`"
+    )
+}
+
 fn type_not_value(signature: &str) -> String {
     tr!(
         "`{}` 是类型，不是值",
@@ -507,6 +515,7 @@ impl Session {
         let vm = cx.vm.clone();
         let frame = cx.frame;
         let place = |(declaring, field), object| {
+            anyhow::ensure!(frame.location.method != 0, obsolete_name(name));
             Ok(Some(Place::Field {
                 declaring,
                 field,
@@ -3541,7 +3550,7 @@ impl Session {
         if result.is_err() {
             self.forget_consumed_step();
         }
-        self.refresh_frames(&vm, thread, cx);
+        self.refresh_frames(&vm, thread, Some(&mut cx.frame));
         let data = result.map_err(|err| {
             if jdwp::is_error(&err, jdwp::error_code::INVALID_THREAD)
                 || jdwp::is_error(&err, jdwp::error_code::THREAD_NOT_SUSPENDED)
@@ -3585,7 +3594,7 @@ impl Session {
                 continue;
             };
             let mut cx = Cx::new(vm.clone(), frame, true);
-            self.refresh_frames(&vm, call.thread, &mut cx);
+            self.refresh_frames(&vm, call.thread, Some(&mut cx.frame));
             let exception = reply_result(reply)
                 .and_then(|data| vm.invoke_result(&data))
                 .map_or(0, |(_, exception)| exception);
@@ -3677,35 +3686,35 @@ impl Session {
         step
     }
 
-    /// 线程恢复过：按调用栈位置重新取这个线程的帧 ID（会话里记着的栈帧和当前求值的栈帧）。
-    fn refresh_frames(&mut self, vm: &Vm, thread: u64, cx: &mut Cx) {
-        let Ok(frames) = vm.frames(thread, 0, -1) else {
-            self.stacks.remove(&thread);
-            return;
-        };
+    /// 求值调用或热替换之后，按栈深更新帧 ID 和位置。
+    pub(crate) fn refresh_frames(&mut self, vm: &Vm, thread: u64, current: Option<&mut FrameRef>) {
+        let frames = vm.frames(thread, 0, -1).unwrap_or_default();
         if let Some(stack) = self.stacks.get_mut(&thread) {
             match crate::session::StepOrigin::new(&frames) {
                 Some(now) => *stack = now,
                 None => drop(self.stacks.remove(&thread)),
             }
         }
+        // 求值时照旧保留没能刷新的帧。热替换后旧 ID 可能指向新方法，不能再用。
+        let keep_missing = current.is_some();
         let update = |frame: &mut FrameRef| {
             if frame.thread == thread {
-                if let Some((id, location)) = frames.get(frame.depth as usize) {
-                    frame.frame = *id;
-                    frame.location = *location;
-                }
+                let Some((id, location)) = frames.get(frame.depth as usize) else {
+                    return keep_missing;
+                };
+                frame.frame = *id;
+                frame.location = *location;
             }
+            true
         };
-        for frame in self.frames.values_mut() {
+        self.frames.retain(|_, frame| update(frame));
+        self.vars.retain(|_, var| match var {
+            VarRef::Locals(frame) => update(frame),
+            _ => true,
+        });
+        if let Some(frame) = current {
             update(frame);
         }
-        for var in self.vars.values_mut() {
-            if let VarRef::Locals(frame) = var {
-                update(frame);
-            }
-        }
-        update(&mut cx.frame);
     }
 
     /// 调用对象的无参实例方法 `name`（签名 `signature`），按运行时类型分派。

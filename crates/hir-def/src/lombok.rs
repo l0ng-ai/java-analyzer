@@ -3630,6 +3630,25 @@ lombok.getter.noIsPrefix = true",
     }
 
     #[test]
+    fn enclosing_accessors_supply_missing_options() {
+        let text = r#"
+            import lombok.Setter;
+            import lombok.experimental.Accessors;
+            @Accessors(chain = true, prefix = "m") class A {
+                @Setter static class B { int mId; }
+                @Accessors(fluent = true) class C {
+                    @Setter @Accessors(chain = false) int mSize;
+                }
+            }
+        "#;
+        assert_eq!(
+            find(&class_of(text, "B"), "setId").ret,
+            TypeRef::class("A$B")
+        );
+        assert_eq!(find(&class_of(text, "C"), "size").ret, TypeRef::Void);
+    }
+
+    #[test]
     fn accessor_prefixes() {
         let text = "@lombok.Getter @lombok.Setter @lombok.experimental.Accessors(prefix = {\"m\", \"_\"}, chain = true) class F { String mName; boolean mActive; String _id; String other; String mixed; }";
         let data = class_of(text, "F");

@@ -500,6 +500,23 @@ impl Ctx<'_> {
             crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
                 && !crate::lombok_constructors::has_no_effect(annotation, decl, &self.imports)
         });
+        // @Accessors 的每个参数取最近的显式设置。外层类型的参数排在本类之后，先找到的生效。
+        if outer.is_some() && (!lombok.class.is_empty() || !lombok.fields.is_empty()) {
+            for outer in crate::lombok_constructors::enclosing_types(decl) {
+                for annotation in outer.modifier_list().iter().flat_map(|m| m.annotations()) {
+                    let Some(name) = annotation.name().map(|n| n.text()) else {
+                        continue;
+                    };
+                    if name.rsplit('.').next() == Some("Accessors")
+                        && crate::lombok_constructors::may_be_lombok(&name, &outer, &self.imports)
+                    {
+                        lombok
+                            .class
+                            .extend(crate::lombok::annotation_options(&annotation, &name));
+                    }
+                }
+            }
+        }
         let known = |what| {
             let unknown_config = match what {
                 Known::Constructors => self.lombok_config.unknown_constructors,
@@ -729,9 +746,9 @@ impl Ctx<'_> {
                 continue;
             }
             if node.kind() == SyntaxKind::CLASS_BODY {
-                if let Some(superclass) = anonymous_superclass(&node, outer) {
+                if let Some((superclass, flags)) = anonymous_superclass(&node, outer) {
                     walk.skip_subtree();
-                    self.lower_anonymous(&node, superclass, outer, owner);
+                    self.lower_anonymous(&node, superclass, flags, outer, owner);
                 }
                 continue;
             }
@@ -739,7 +756,7 @@ impl Ctx<'_> {
                 continue;
             };
             walk.skip_subtree();
-            // 没有登记成类的匿名类（菱形等）的成员类型不是局部类，这里不管
+            // 没有登记成类的匿名类（`outer.new Inner() {}`）的成员类型不是局部类，这里不管
             if node
                 .parent()
                 .is_some_and(|p| p.kind() == SyntaxKind::CLASS_BODY)
@@ -794,6 +811,7 @@ impl Ctx<'_> {
         &mut self,
         body: &SyntaxNode,
         superclass: TypeRef,
+        flags: u32,
         outer: &str,
         owner: Option<u32>,
     ) {
@@ -817,9 +835,7 @@ impl Ctx<'_> {
             name: Name::default(),
             binary_name: binary_name.clone(),
             kind: ClassKind::Class,
-            flags: Modifiers(
-                Modifiers::LOCAL_CLASS | Modifiers::ANONYMOUS | Modifiers::LOMBOK_KNOWN_STATICS,
-            ),
+            flags: Modifiers(Modifiers::LOCAL_CLASS | flags | Modifiers::LOMBOK_KNOWN_STATICS),
             type_params: Vec::new(),
             superclass: Some(superclass),
             interfaces: Vec::new(),
@@ -909,13 +925,14 @@ impl Ctx<'_> {
     }
 }
 
-/// 匿名类的类体（`new T(..) { ... }`、枚举常量的类体）的父类型。枚举常量的类体在
-/// `enum_binary_name` 的类里。限定的 `outer.new Inner() { ... }` 和菱形 `new T<>() { ... }`
-/// 的父类型要靠推断才知道，不登记成类（它们的成员在体里按局部符号处理）。
-fn anonymous_superclass(body: &SyntaxNode, enum_binary_name: &str) -> Option<TypeRef> {
+/// 匿名类的类体（`new T(..) { ... }`、枚举常量的类体）的父类型，和类自己的标志。枚举常量的类体在
+/// `enum_binary_name` 的类里。菱形 `new T<>() { ... }` 只有类型实参要推断，父类就是写出来的
+/// `T`（见 [`Modifiers::DIAMOND`]）。限定的 `outer.new Inner() { ... }` 连父类都要推断才知道，
+/// 不登记成类（它的成员在体里按局部符号处理）。
+fn anonymous_superclass(body: &SyntaxNode, enum_binary_name: &str) -> Option<(TypeRef, u32)> {
     let parent = body.parent()?;
     match parent.kind() {
-        SyntaxKind::ENUM_CONSTANT => Some(TypeRef::class(enum_binary_name)),
+        SyntaxKind::ENUM_CONSTANT => Some((TypeRef::class(enum_binary_name), Modifiers::ANONYMOUS)),
         SyntaxKind::NEW_EXPR => {
             let new = ast::NewExpr::cast(parent)?;
             if new.qualifier().is_some() {
@@ -924,15 +941,15 @@ fn anonymous_superclass(body: &SyntaxNode, enum_binary_name: &str) -> Option<Typ
             let ast::Type::ClassType(ty) = new.ty()? else {
                 return None;
             };
-            if ty
-                .syntax()
-                .descendants()
-                .filter_map(ast::TypeArgList::cast)
-                .any(|list| list.args().next().is_none())
-            {
-                return None;
-            }
-            Some(lower_type(&ast::Type::ClassType(ty)))
+            let diamond = ty
+                .type_arg_list()
+                .is_some_and(|list| list.args().next().is_none());
+            let flags = if diamond {
+                Modifiers::DIAMOND
+            } else {
+                Modifiers::ANONYMOUS
+            };
+            Some((lower_type(&ast::Type::ClassType(ty)), flags))
         }
         _ => None,
     }
@@ -1615,11 +1632,12 @@ mod tests {
             .iter()
             .map(|c| c.binary_name.as_str())
             .collect();
-        // 菱形的匿名类不登记
         assert_eq!(
             names,
-            ["A", "A$1", "A$2", "A$2$1L", "A$2$1", "A$E", "A$E$1"]
+            ["A", "A$1", "A$2", "A$2$1L", "A$2$1", "A$3", "A$E", "A$E$1"]
         );
+        assert!(tree.classes[5].flags.contains(Modifiers::DIAMOND));
+        assert!(!tree.classes[2].flags.contains(Modifiers::DIAMOND));
         let anon = &tree.classes[1];
         assert!(anon
             .flags
@@ -1632,7 +1650,7 @@ mod tests {
             matches!(&tree.classes[2].superclass, Some(TypeRef::Path(p)) if p[0].name == "Runnable")
         );
         // 枚举常量的类体继承枚举本身
-        assert_eq!(tree.classes[6].superclass, Some(TypeRef::class("A$E")));
+        assert_eq!(tree.classes[7].superclass, Some(TypeRef::class("A$E")));
         // 匿名类里方法体中的局部类属于匿名类的那个方法
         let local = tree
             .local_classes

@@ -252,6 +252,7 @@ pub(crate) mod tests {
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
             dependencies: dependencies
                 .into_iter()
                 .map(|(target, scope)| Dependency { target, scope })

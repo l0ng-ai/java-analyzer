@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 
 pub(crate) mod other_languages;
 mod scope_guard;
+mod source_sets;
 mod usages_by_module;
 mod window_scope;
 

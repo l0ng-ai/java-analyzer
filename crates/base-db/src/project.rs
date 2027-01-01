@@ -233,9 +233,27 @@ pub struct ModuleData {
     /// 其他情况为 `false`，依赖模块的依赖要展开：手动配置的模块；Gradle 导入的是编译类路径，
     /// 依赖模块的 `implementation` 依赖不在里面，运行时却需要
     pub transitive_dependencies: bool,
+    /// The Gradle source sets, when there are several. `dependencies` has the class paths of all of them
+    pub source_sets: Vec<SourceSet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SourceSet {
+    /// The directories it compiles. Another source set may compile them too
+    pub roots: Vec<PathBuf>,
+    /// The indices in [`ModuleData::source_sets`] of those whose output directory is on its class path
+    pub uses: Vec<u32>,
 }
 
 impl ModuleData {
+    /// The indices in [`Self::source_sets`] of those that compile the files in `dir`.
+    pub fn source_sets_of(&self, dir: &Path) -> Vec<u32> {
+        let sets = self.source_sets.iter().enumerate();
+        sets.filter(|(_, set)| set.roots.iter().any(|root| dir.starts_with(root)))
+            .map(|(idx, _)| idx as u32)
+            .collect()
+    }
+
     /// Whether it is built with another version of the module `id`, which it depends on.
     fn uses_other_version(&self, id: ModuleId) -> bool {
         let mut replaced = self.replaced_jars.iter();

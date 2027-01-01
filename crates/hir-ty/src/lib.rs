@@ -20,9 +20,9 @@ pub use crate::{
     },
     lombok::{lombok_adds_constructors, lombok_may_add_method, lombok_may_add_static},
     lower::{
-        class_supertypes, field_data, field_flags, field_sig, field_ty, lower_type_ref,
-        method_data, method_flags, method_sig, non_interface_components, this_ty,
-        type_param_bounds, FieldSig, MethodSig,
+        anonymous_ty, class_supertypes, denotable, field_data, field_flags, field_sig, field_ty,
+        is_diamond_anonymous, lower_type_ref, method_data, method_flags, method_sig,
+        non_interface_components, this_ty, type_param_bounds, FieldSig, MethodSig,
     },
     members::{
         all_fields, all_fields_matching, all_methods, all_methods_matching, constructors,

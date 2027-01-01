@@ -261,6 +261,9 @@ impl Modifiers {
     pub const NOT_NULL: u32 = 1 << 22;
     /// 匿名类（`new T() { ... }`、枚举常量的类体）；同时带 `LOCAL_CLASS`
     pub const ANONYMOUS: u32 = 1 << 23;
+    /// 菱形匿名类（`new T<>() { ... }`）：父类型的类型实参要靠推断。32 位都用完了，借只有方法才有的
+    /// `VARARGS` 位
+    pub const DIAMOND: u32 = Self::ANONYMOUS | Self::VARARGS;
     /// 类的成员上有会让 Lombok 往类里加成员类型或静态字段的注解（见 [`crate::lombok`]）
     pub const LOMBOK_MEMBER_GENERATES: u32 = 1 << 24;
     /// 类：Lombok 生成哪些构造器、各有哪些形参是确定的（见 `lombok_constructors`）

@@ -10,6 +10,9 @@
 //! method of a functional interface, elements of annotations, constructors, members of records and
 //! enums, [`UNNAMED`]) and every other declaration change searches everything again.
 //!
+//! Opening or closing a library source keeps the results when other files see the same classes before and
+//! after ([`library_classes`]); else everything is searched again.
+//!
 //! 不做成 salsa 的查询：按（文件，名字）缓存时，每次编辑后要核对的缓存有文件数乘名字数那么多。
 
 use std::{
@@ -17,14 +20,19 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use base_db::{Db, SourceFile, WindowScope};
-use hir::{ClassId, ClassKind, Definition, ItemTree, MethodData, Name};
+use base_db::{workspace, Db, FileKind, SourceFile, WindowScope};
+use hir::{
+    ClassData, ClassId, ClassKind, ClassOrigin, Definition, FieldData, ItemTree, MethodData,
+    Modifiers, Name, PrimitiveType, Ty, TypeRef, TypeScope,
+};
 use ide_db::search::{self, Reference};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use syntax::{ast, AstNode, NodeOrToken, SyntaxKind, SyntaxNode, WalkEvent};
 
 /// 缓存里引用总数的上限（每条 16 字节），每个条目另外按 [`ENTRY_COST`] 条计。超过时全部丢掉重来。
 const MAX_COST: usize = 200_000;
+/// For more library sources opened or closed at once, comparing their classes is not worth it.
+pub(crate) const MAX_LIBRARY_FILES: usize = 8;
 const ENTRY_COST: usize = 16;
 /// 编辑记录超过这么多时全部丢掉重来。
 const MAX_EDITS: usize = 256;
@@ -64,6 +72,8 @@ struct Edit {
     file: SourceFile,
     before: Arc<str>,
     outline: OnceLock<Arc<Outline>>,
+    /// Not a changed text: this library source was opened or closed.
+    library: Option<Library>,
     /// The last [`UsageCache::changed_methods`] and the text it was for.
     changed: Mutex<Option<(Arc<str>, Changed)>>,
 }
@@ -132,7 +142,121 @@ struct Entry {
     seen: usize,
 }
 
+/// A library source that was opened or closed.
+#[derive(Debug)]
+pub(crate) struct Library {
+    file: SourceFile,
+    container: Option<u32>,
+    /// [`library_classes`] before that.
+    before: LibraryClasses,
+}
+
+type LibraryClasses = Arc<Vec<(ClassData, Vec<Ty>)>>;
+
+impl Library {
+    /// `None` when the results cannot be kept.
+    pub(crate) fn new(db: &dyn Db, file: SourceFile, container: Option<u32>) -> Option<Library> {
+        let before = library_classes(db, file, container)?;
+        Some(Library {
+            file,
+            container,
+            before,
+        })
+    }
+}
+
+/// The classes of the class path that the library source `file` of `container` declares, and the types in
+/// their signatures, as other files see them now. `None` when they can mean something else while it is
+/// open although this stays the same, or when the class path lacks one of them, such as the private ones
+/// in the signatures of a JDK for an older release.
+#[salsa::tracked(returns(clone))]
+fn library_classes(
+    db: &dyn Db,
+    file: SourceFile,
+    container: Option<u32>,
+) -> Option<LibraryClasses> {
+    let container = container?;
+    // Other files cannot name the classes in bodies: see [`UsageCache::outdated`] for their members
+    let tree = hir::item_tree(db, file);
+    let named = tree.classes.iter().filter(|c| !in_body(&c.binary_name));
+    let classes = named.map(|class| {
+        let origin = ClassOrigin::Binary { container };
+        let id = hir::class_in_origin(db, &class.binary_name, origin)?;
+        let mut data = ClassData::clone(&*hir::class_data(db, id)?);
+        if data.fields.iter().any(may_get_constant) {
+            return None;
+        }
+        // Where it is declared, and names of parameters
+        data.decl = None;
+        for method in &mut data.methods {
+            method.decl = None;
+            method.params.iter_mut().for_each(|param| param.name = None);
+        }
+        data.fields.iter_mut().for_each(|field| field.decl = None);
+        // The same name can lead to another copy of a class
+        let scope = TypeScope::class(db, id);
+        let types = signature_types(&data).map(|ty| hir::lower_type_ref(db, &scope, ty));
+        let types = types.collect();
+        Some((data, types))
+    });
+    classes.collect::<Option<_>>().map(Arc::new)
+}
+
+/// Of a local or anonymous class, or a class in one: `Outer$1Local`, `Outer$1`.
+fn in_body(binary_name: &str) -> bool {
+    let mut parts = binary_name.split('$').skip(1);
+    parts.any(|part| part.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn signature_types(class: &ClassData) -> impl Iterator<Item = &TypeRef> {
+    let methods = class.methods.iter().flat_map(|method| {
+        let bounds = method.type_params.iter().flat_map(|param| &param.bounds);
+        let params = method.params.iter().map(|param| &param.ty);
+        bounds
+            .chain(params)
+            .chain([&method.ret])
+            .chain(&method.throws)
+    });
+    let bounds = class.type_params.iter().flat_map(|param| &param.bounds);
+    let supers = class.superclass.iter().chain(&class.interfaces);
+    let fields = class.fields.iter().map(|field| &field.ty);
+    let types = bounds.chain(supers).chain(&class.permits);
+    types.chain(fields).chain(methods)
+}
+
+/// Whether the source may give the field a constant value that the class file does not. Only constants
+/// of these types have a part in the type of an expression.
+fn may_get_constant(field: &FieldData) -> bool {
+    use PrimitiveType::{Byte, Char, Int, Short};
+
+    field.constant.is_none()
+        && field.flags.contains(Modifiers::STATIC)
+        && field.flags.contains(Modifiers::FINAL)
+        && matches!(field.ty, TypeRef::Primitive(Byte | Char | Int | Short))
+}
+
 impl UsageCache {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().entries.is_empty()
+    }
+
+    pub(crate) fn library_file_changed(&self, library: Library) {
+        let mut state = self.0.lock().unwrap();
+        if state.entries.is_empty() || state.edits.len() >= MAX_EDITS {
+            *state = State::default();
+            return;
+        }
+        state.edits.push(Arc::new(Edit {
+            file: library.file,
+            before: Arc::from(""),
+            outline: OnceLock::new(),
+            library: Some(library),
+            changed: Mutex::default(),
+        }));
+        // Its classes were read with the texts of now: a later edit of any of them counts
+        state.seen = state.edits.len();
+    }
+
     /// Drops what was found in `window`, after its content was replaced (no query still uses the old one).
     pub(crate) fn forget(&self, window: WindowScope) {
         let mut state = self.0.lock().unwrap();
@@ -170,12 +294,14 @@ impl UsageCache {
                 file,
                 before: Arc::from(""),
                 outline: outline.into(),
+                library: None,
                 changed: Mutex::default(),
             },
             None => Edit {
                 file,
                 before,
                 outline: OnceLock::new(),
+                library: None,
                 changed: Mutex::default(),
             },
         }));
@@ -238,14 +364,42 @@ impl UsageCache {
     ) -> Option<Vec<SourceFile>> {
         let mut names = Vec::new();
         for edit in edits {
-            names.extend(self.changed_methods(db, edit)?);
+            match &edit.library {
+                Some(library) => {
+                    let now = library_classes(db, library.file, library.container)?;
+                    if now != library.before {
+                        return None;
+                    }
+                }
+                None => names.extend(self.changed_methods(db, edit)?),
+            }
+        }
+        let mut files: Vec<SourceFile> = edits.iter().map(|edit| edit.file).collect();
+        if edits.iter().any(|edit| edit.library.is_some()) {
+            // The source shows whether a field can be a label, and a class in a body is not compared
+            let class = match def {
+                Definition::Class(class) => Some(*class),
+                _ => def.container_class(),
+            };
+            let of_library = |class: &ClassId| {
+                let origin = hir::class_origin(db, *class);
+                matches!(origin, Some(ClassOrigin::Binary { .. }))
+            };
+            if class.filter(of_library).is_some_and(|class| {
+                matches!(def, Definition::Field(_)) || in_body(&class.binary_name(db))
+            }) {
+                return None;
+            }
+            // Usages in copies of a library count once, so its open sources are searched together
+            let sources = workspace(db).files(db).iter();
+            let sources = sources.filter(|(_, e)| matches!(e.kind, FileKind::Library { .. }));
+            files.extend(sources.map(|(_, entry)| entry.source));
         }
         names.sort_unstable();
         names.dedup();
         if names.len() > MAX_NAMES || (!names.is_empty() && search::searches_libraries(db, def)) {
             return None;
         }
-        let mut files: Vec<SourceFile> = edits.iter().map(|edit| edit.file).collect();
         if !names.is_empty() {
             files.extend(self.files_naming(db, names).iter());
         }
@@ -475,7 +629,7 @@ fn is_body(node: &SyntaxNode) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use base_db::{FileId, FileKind, SourceRootKind, WindowScope};
     use test_fixture::{split_fixture, MINICORE};
@@ -1405,6 +1559,52 @@ public class Open {
     }
 
     /// Two JDKs, each with its own source of one library. Of a usage at the same place only one counts.
+    /// A usage in several open copies of a library source is listed in one of them, whichever is left.
+    #[test]
+    fn open_copies_of_a_library_take_over() {
+        let source =
+            "package api;\npublic class Lib { public Lib() {} public void stop() { stop(); } }\n";
+        let user =
+            "//- /p/User.java\npackage p;\nclass User { void use(api.Lib lib) { lib.stop(); } }\n";
+        let files =
+            format!("{user}//- /jar0/api/Lib.java\n{source}//- /jar1/api/Lib.java\n{source}");
+        let mut project = Project::of(&files);
+        let jdk = |version: u32| base_db::JdkInfo {
+            home: format!("/jdk-{version}").into(),
+            version,
+            java_version: version.to_string(),
+            src_zip: None,
+        };
+        let plan = base_db::PlatformPlan {
+            jdks: vec![jdk(8)],
+            api_releases: vec![None; 2],
+            ..Default::default()
+        };
+        let paths = [(); 2].map(|()| {
+            let methods = [INIT, (PUBLIC, "stop", "()V")];
+            let lib = class_file("api/Lib", OBJECT, PUBLIC, &[], &methods);
+            let library = Classes(Mutex::new(vec![("api/Lib", lib)]));
+            classfile::ClassPath::build(vec![
+                Arc::new(library) as Arc<dyn classfile::ClassContainer>
+            ])
+        });
+        let paths = base_db::ClassPaths::new(paths.into(), Some(&jdk(21)), plan, Vec::new());
+        project.host.apply_change(Change {
+            class_paths: Some(Arc::new(paths)),
+            ..Change::default()
+        });
+        let copies = ["/jar0/api/Lib.java", "/jar1/api/Lib.java"].map(|path| project.id(path));
+        project.check("both");
+        for copy in copies {
+            let usages = project.host.usages.clone();
+            project.close(&[copy]);
+            project.check("one left");
+            project.apply(&[copy]);
+            project.check("both again");
+            assert!(Arc::ptr_eq(&usages, &project.host.usages));
+        }
+    }
+
     #[test]
     fn copies_of_a_library_count_once() {
         let mut project = Project::of(
@@ -1519,6 +1719,17 @@ public class B { public void bar() {} static B self() { return null; } void use(
         project.files[new].0 = "/p/Renamed.java".into();
         project.apply(&[new]);
         project.check("renamed");
+        // Another kind
+        let (path, text) = project.files[new].clone();
+        let library = FileKind::Library { container: None };
+        for kind in [library, kind(&path)] {
+            let change = FileChange::at_path(&path, Arc::from(text.as_str()), kind);
+            project.host.apply_change(Change {
+                files: vec![(FileId(new as u32), Some(change))],
+                ..Change::default()
+            });
+            project.check(&format!("{kind:?}"));
+        }
         // 删除
         project.host.apply_change(Change {
             files: vec![(FileId(new as u32), None)],
@@ -1648,6 +1859,909 @@ public class Q { public void hit() {} }
         project.check("statement");
     }
 
+    /// A class file with these methods and constants of type int, given by access, name and descriptor.
+    fn class_file(
+        name: &str,
+        super_name: &str,
+        class_access: u16,
+        fields: &[(u16, &str, &str)],
+        methods: &[(u16, &str, &str)],
+    ) -> Vec<u8> {
+        let short = |out: &mut Vec<u8>, value: usize| out.extend((value as u16).to_be_bytes());
+        let utf8 = |out: &mut Vec<u8>, text: &str| {
+            out.push(1);
+            short(out, text.len());
+            out.extend(text.as_bytes());
+        };
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        short(&mut out, 5 + 2 * (fields.len() + methods.len()));
+        utf8(&mut out, name); // 1
+        out.extend([7, 0, 1]); // 2
+        utf8(&mut out, super_name); // 3
+        out.extend([7, 0, 3]); // 4
+        for (_, name, descriptor) in fields.iter().chain(methods) {
+            utf8(&mut out, name);
+            utf8(&mut out, descriptor);
+        }
+        for value in [class_access, 2, 4, 0] {
+            out.extend(value.to_be_bytes());
+        }
+        let mut constant = 5;
+        for members in [fields, methods] {
+            short(&mut out, members.len());
+            for (access, _, _) in members {
+                for value in [*access as usize, constant, constant + 1, 0] {
+                    short(&mut out, value);
+                }
+                constant += 2;
+            }
+        }
+        short(&mut out, 0);
+        out
+    }
+
+    #[derive(Debug)]
+    struct Classes(Mutex<Vec<(&'static str, Vec<u8>)>>);
+
+    impl classfile::ClassContainer for Classes {
+        fn display_name(&self) -> String {
+            "lib.jar".to_owned()
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("/none/lib.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            let classes = self.0.lock().unwrap();
+            let names = classes.iter().map(|(name, _)| (*name).to_owned());
+            names.collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            let classes = self.0.lock().unwrap();
+            let class = classes.iter().find(|(name, _)| *name == binary_name);
+            class.map(|(_, bytes)| bytes.clone())
+        }
+    }
+
+    const PUBLIC: u16 = classfile::access::PUBLIC;
+    const OBJECT: &str = "java/lang/Object";
+    const INIT: (u16, &str, &str) = (PUBLIC, "<init>", "()V");
+
+    impl Project {
+        /// `classes` on the class path, those of package `p` in a jar of their own, and the library
+        /// sources closed.
+        fn with_library(files: &str, classes: Vec<(&'static str, Vec<u8>)>) -> Project {
+            let (own, library) = classes
+                .into_iter()
+                .partition(|(name, _)| name.starts_with("p/"));
+            let jar = |classes| Arc::new(Classes(Mutex::new(classes)));
+            Project::with_jars(files, [jar(library), jar(own)])
+        }
+
+        fn with_jars<const N: usize>(files: &str, jars: [Arc<Classes>; N]) -> Project {
+            let mut project = Project::of(files);
+            let jars = jars.map(|jar| jar as Arc<dyn classfile::ClassContainer>);
+            let class_path = classfile::ClassPath::build(jars.into());
+            project.host.apply_change(Change {
+                class_paths: Some(Arc::new(base_db::ClassPaths::single(class_path))),
+                ..Change::default()
+            });
+            let library = project.library_files();
+            project.close(&library);
+            project
+        }
+
+        fn library_files(&self) -> Vec<usize> {
+            let files = 0..self.files.len();
+            files
+                .filter(|&file| self.files[file].0.starts_with("/jar0/"))
+                .collect()
+        }
+
+        fn close(&mut self, files: &[usize]) {
+            let files = files.iter().map(|&file| (FileId(file as u32), None));
+            self.host.apply_change(Change {
+                files: files.collect(),
+                ..Change::default()
+            });
+        }
+
+        /// The usages in the workspace of every identifier of the workspace, from the cache.
+        fn usages(&self) -> Vec<String> {
+            let analysis = self.host.analysis(WindowScope::All);
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            let mut found = Vec::new();
+            for (file, (path, text)) in self.files.iter().enumerate() {
+                if !path.starts_with("/p/") {
+                    continue;
+                }
+                for (offset, _) in text.match_indices(ident) {
+                    if text[..offset].ends_with(ident) {
+                        continue;
+                    }
+                    let position = FilePosition {
+                        file_id: FileId(file as u32),
+                        offset: (offset as u32).into(),
+                    };
+                    let usages = analysis.find_all_refs(position, true).unwrap();
+                    let in_workspace =
+                        |file: FileId| self.files[file.0 as usize].0.starts_with("/p/");
+                    let usages = usages.into_iter().flatten();
+                    let usages: Vec<_> = usages.filter(|u| in_workspace(u.file_id)).collect();
+                    let word = &text[offset..text.len().min(offset + 12)];
+                    found.push(format!("{path} {word:?} {usages:?}"));
+                }
+            }
+            found
+        }
+    }
+
+    /// What the source of a library class declares and its class file does not changes what names mean
+    /// in the workspace while the source is open, in files that name it and in others.
+    #[test]
+    fn declarations_only_in_a_library_source_reach_the_workspace() {
+        use classfile::access::{ABSTRACT, FINAL, INTERFACE, STATIC};
+
+        let lib = |methods: &[_]| {
+            (
+                "api/Lib",
+                class_file("api/Lib", OBJECT, PUBLIC, &[], methods),
+            )
+        };
+        let cases = [
+            (
+                "a nested class, through a signature",
+                vec![lib(&[INIT])],
+                r#"
+//- /p/Entry.java
+package p;
+public class Entry { public void hit() {} }
+//- /p/Sub.java
+package p;
+public class Sub extends api.Lib { public Entry entry() { return null; } }
+//- /p/User.java
+package p;
+class User { void use(Sub sub) { sub.entry().hit(); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public static class Entry { public void hit() {} } }
+"#,
+            ),
+            (
+                "a method that is not public",
+                vec![lib(&[INIT, (PUBLIC, "put", "(Ljava/lang/Object;)V")])],
+                r#"
+//- /p/Sub.java
+package p;
+public class Sub extends api.Lib { void put(String s) {} void use(Sub sub) { sub.put(""); sub.add(1); } }
+//- /p/Other.java
+package p;
+class Other extends Sub { void add(int n) {} void more(api.Lib lib) { lib.add(1); add(1); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public void put(Object o) {} void add(int n) {} }
+"#,
+            ),
+            (
+                "a constructor",
+                vec![lib(&[(PUBLIC, "<init>", "(Ljava/lang/Object;)V")])],
+                r#"
+//- /p/Sub.java
+package p;
+class Sub extends api.Lib {
+    Sub() { super(text(1)); }
+    Sub(int n) {}
+    static String text(int n) { return ""; }
+}
+//- /p/Deep.java
+package p;
+class Deep extends Sub { Deep() { super(1); } }
+//- /p/Plain.java
+package p;
+class Plain extends Sub {}
+//- /p/Anonymous.java
+package p;
+class Anonymous { Object made = new api.Lib(Sub.text(2)) {}; Object other = new api.Lib() {}; }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib(Object o) {} Lib() {} Lib(String s) {} }
+"#,
+            ),
+            (
+                "a superclass missing on the class path",
+                vec![(
+                    "api/Lib",
+                    class_file("api/Lib", "api/Missing", PUBLIC, &[], &[INIT]),
+                )],
+                r#"
+//- /p/Sub.java
+package p;
+public class Sub extends api.Lib {}
+//- /p/Target.java
+package p;
+public class Target { void take(Object o) {} void take(int n) {} }
+//- /p/User.java
+package p;
+class User { void use(Target target, Sub sub) { target.take(sub.count()); } }
+//- /jar0/api/Missing.java
+package api;
+public class Missing { public Missing() {} public int count() { return 1; } }
+"#,
+            ),
+            (
+                "an abstract method",
+                vec![(
+                    "api/Lib",
+                    class_file(
+                        "api/Lib",
+                        OBJECT,
+                        PUBLIC | INTERFACE | ABSTRACT,
+                        &[],
+                        &[(PUBLIC | ABSTRACT, "run", "(Lp/Target;)V")],
+                    ),
+                )],
+                r#"
+//- /p/Target.java
+package p;
+public class Target { public void hit() {} }
+//- /p/User.java
+package p;
+class User { api.Lib lib = target -> target.hit(); }
+//- /jar0/api/Lib.java
+package api;
+public interface Lib { void run(p.Target target); void stop(); }
+"#,
+            ),
+            (
+                "the value of a constant, through another constant",
+                vec![(
+                    "api/Lib",
+                    class_file(
+                        "api/Lib",
+                        OBJECT,
+                        PUBLIC,
+                        &[(PUBLIC | STATIC | FINAL, "LIMIT", "I")],
+                        &[INIT],
+                    ),
+                )],
+                r#"
+//- /p/Own.java
+package p;
+public class Own extends api.Lib { static final int OWN = LIMIT; }
+//- /p/User.java
+package p;
+class User {
+    void take(char c) {}
+    void take(int n) {}
+    void use(boolean b) { take(b ? 'a' : Own.OWN); }
+}
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public static final int LIMIT = 1; public Lib() {} }
+"#,
+            ),
+            (
+                "a constant, through another constant",
+                vec![lib(&[INIT])],
+                r#"
+//- /p/Own.java
+package p;
+public class Own extends api.Lib { static final int OWN = LIMIT; }
+//- /p/User.java
+package p;
+class User {
+    void take(char c) {}
+    void take(int n) {}
+    void use(boolean b) { take(b ? 'a' : Own.OWN); }
+}
+//- /jar0/api/Lib.java
+package api;
+public class Lib { static final int LIMIT = 1; public Lib() {} }
+"#,
+            ),
+            (
+                "a default method for a function that has none",
+                vec![
+                    (
+                        "api/Parent",
+                        class_file(
+                            "api/Parent",
+                            OBJECT,
+                            PUBLIC | INTERFACE | ABSTRACT,
+                            &[],
+                            &[(PUBLIC | ABSTRACT, "run", "(Lp/Target;)V")],
+                        ),
+                    ),
+                    lib(&[INIT]),
+                ],
+                r#"
+//- /p/Target.java
+package p;
+public class Target { public void hit() {} }
+//- /p/User.java
+package p;
+class User { api.Parent parent = target -> target.hit(); }
+//- /jar0/api/Parent.java
+package api;
+public interface Parent { default void run(p.Target target) {} void stop(); }
+"#,
+            ),
+            (
+                "a field that is synthetic in the class file",
+                vec![(
+                    "api/Lib",
+                    class_file(
+                        "api/Lib",
+                        OBJECT,
+                        PUBLIC,
+                        &[(PUBLIC | classfile::access::SYNTHETIC, "state", "Lp/Target;")],
+                        &[INIT],
+                    ),
+                )],
+                r#"
+//- /p/Target.java
+package p;
+public class Target { public void hit() {} }
+//- /p/User.java
+package p;
+class User { void use(api.Lib lib) { lib.state.hit(); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public p.Target state; }
+"#,
+            ),
+            (
+                "a class of the workspace that the library has too",
+                vec![
+                    lib(&[INIT, (PUBLIC, "make", "()Lp/Target;")]),
+                    (
+                        "p/Target",
+                        class_file(
+                            "p/Target",
+                            OBJECT,
+                            PUBLIC,
+                            &[],
+                            &[INIT, (PUBLIC, "hit", "()V")],
+                        ),
+                    ),
+                ],
+                r#"
+//- /p/Target.java
+package p;
+public class Target { public void hit() {} }
+//- /p/User.java
+package p;
+class User { void use(api.Lib lib) { lib.make().hit(); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public p.Target make() { return null; } }
+"#,
+            ),
+            (
+                "members and types that differ",
+                vec![lib(&[
+                    INIT,
+                    (PUBLIC, "gone", "()V"),
+                    (PUBLIC, "take", "(I)V"),
+                    (PUBLIC, "make", "()Lp/Target;"),
+                ])],
+                r#"
+//- /p/Target.java
+package p;
+public class Target { public void hit() {} }
+//- /p/User.java
+package p;
+class User extends api.Lib { void use() { gone(); take(1); take(""); make().hit(); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public void take(String s) {} public String make() { return null; } }
+"#,
+            ),
+        ];
+        let mut unchanged = Vec::new();
+        for (what, classes, files) in cases {
+            let mut project = Project::with_library(files, classes);
+            let library = project.library_files();
+            let closed = project.usages();
+            project.check(what);
+            project.apply(&library);
+            if project.usages() == closed {
+                unchanged.push(what);
+            }
+            project.check(&format!("{what}, open"));
+            project.close(&library);
+            assert_eq!(project.usages(), closed, "{what}, closed again");
+            project.check(&format!("{what}, closed again"));
+        }
+        // What the class file declares wins, whatever the source says
+        assert_eq!(unchanged, ["members and types that differ"]);
+    }
+
+    /// Two sources of one class with different texts, such as a stub and the downloaded source: which
+    /// of them counts changes when one is closed.
+    #[test]
+    fn another_open_source_of_a_class_takes_over() {
+        let mut project = Project::with_library(
+            r#"
+//- /p/Target.java
+package p;
+public class Target { void take(Object o) {} void take(int n) {} }
+//- /p/First.java
+package p;
+class First { void use(Target target, api.Lib lib) { target.take(lib.first()); } }
+//- /p/Second.java
+package p;
+class Second { void use(Target target, api.Lib lib) { target.take(lib.second()); } }
+//- /jar0/a/Lib.java
+package api;
+public class Lib { public Lib() {} public int first() { return 1; } }
+//- /jar0/b/Other.java
+package api;
+public class Other {}
+class Lib { public Lib() {} public int second() { return 1; } }
+"#,
+            vec![
+                (
+                    "api/Lib",
+                    class_file("api/Lib", OBJECT, PUBLIC, &[], &[INIT]),
+                ),
+                (
+                    "api/Other",
+                    class_file("api/Other", OBJECT, PUBLIC, &[], &[INIT]),
+                ),
+            ],
+        );
+        let library = project.library_files();
+        project.check("closed");
+        for (one, other) in [(0, 1), (1, 0)] {
+            project.apply(&library[one..=one]);
+            project.check("one open");
+            project.apply(&library[other..=other]);
+            project.check("both open");
+            project.close(&library[one..=one]);
+            project.check("the other left");
+            project.close(&library[other..=other]);
+            project.check("closed again");
+        }
+    }
+
+    /// Looking at a library source and coming back checks the source, and no file of the workspace.
+    #[test]
+    fn opening_a_library_source_keeps_the_usages_in_the_workspace() {
+        let mut project = Project::with_library(
+            r#"
+//- /p/Base.java
+package p;
+public class Base extends api.Lib { public void run() {} }
+//- /p/User.java
+package p;
+class User { void use(Base base) { base.run(); base.stop(1); } }
+//- /p/Names.java
+package p;
+class Names { void use(Base base) { base.run(); base.hidden(); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public void stop(int times) { new p.Base().run(); } }
+//- /jar0/api/More.java
+package api;
+public class More { public More() {} void hidden() { new p.Base().run(); } }
+"#,
+            vec![
+                (
+                    "api/Lib",
+                    class_file(
+                        "api/Lib",
+                        OBJECT,
+                        PUBLIC,
+                        &[],
+                        &[INIT, (PUBLIC, "stop", "(I)V")],
+                    ),
+                ),
+                (
+                    "api/More",
+                    class_file("api/More", OBJECT, PUBLIC, &[], &[INIT]),
+                ),
+            ],
+        );
+        let count = |project: &Project, path: &str, name: &str| {
+            let file = project.id(path);
+            let position = FilePosition {
+                file_id: FileId(file as u32),
+                offset: (project.files[file].1.find(name).unwrap() as u32).into(),
+            };
+            let analysis = project.host.analysis(WindowScope::All);
+            let (found, executed, validated) = analysis.record_query_events(|a| {
+                a.code_lens_count(position, CodeLensKind::References)
+                    .unwrap()
+            });
+            // A result that is still valid is not computed again, but checked
+            (found, executed.count("parse") + validated.count("parse"))
+        };
+        let run = |project: &Project| count(project, "/p/Base.java", "run()");
+        let all = run(&project);
+        assert_eq!(all.0, 2);
+        assert!(all.1 >= 3, "{all:?}");
+        let [lib, more] = project.library_files()[..] else {
+            unreachable!()
+        };
+        project.apply(&[lib]);
+        assert_eq!(run(&project), (2, 1), "opened");
+        project.close(&[lib]);
+        assert_eq!(run(&project), (2, 1), "closed");
+        // Everything again: the class file lacks a method
+        project.apply(&[more]);
+        assert_eq!(run(&project), (2, 4), "opened with another method");
+        project.close(&[more]);
+        assert_eq!(run(&project), (2, 4), "closed with another method");
+        project.check("closed");
+    }
+
+    /// Opening the source reads the class file again, which can have changed in a directory of classes.
+    #[test]
+    fn class_file_compiled_again_since_the_search() {
+        let make = |ty: &str| {
+            let methods = [INIT, (PUBLIC, "make", ty)];
+            let bytes = class_file("api/Lib", OBJECT, PUBLIC, &[], &methods);
+            vec![("api/Lib", bytes)]
+        };
+        let library = Arc::new(Classes(Mutex::new(make("()Ljava/lang/Object;"))));
+        let mut project = Project::with_jars(
+            r#"
+//- /p/Target.java
+package p;
+public class Target { public void hit() {} }
+//- /p/User.java
+package p;
+class User { void use(api.Lib lib) { lib.make().hit(); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public Object make() { return null; } }
+"#,
+            [library.clone()],
+        );
+        project.check("closed");
+        *library.0.lock().unwrap() = make("()Lp/Target;");
+        let files = project.library_files();
+        project.apply(&files);
+        project.check("open");
+    }
+
+    /// With nothing to keep, the classes of the source are not read.
+    #[test]
+    fn empty_cache_is_replaced_when_a_library_source_closes() {
+        let mut project = Project::with_library(
+            "//- /jar0/api/Lib.java\npackage api;\npublic class Lib { public Lib() {} }\n",
+            vec![(
+                "api/Lib",
+                class_file("api/Lib", OBJECT, PUBLIC, &[], &[INIT]),
+            )],
+        );
+        let library = project.library_files();
+        project.apply(&library);
+        let searched = project.host.usages.clone();
+        project.close(&library);
+        assert!(!Arc::ptr_eq(&searched, &project.host.usages));
+    }
+
+    /// Each window sees its own usages only, whichever window opened or closed a library source.
+    #[test]
+    fn windows_keep_their_usages_when_a_library_source_opens() {
+        use base_db::{WindowFiles, WindowProject};
+
+        let mut project = Project::with_library(
+            r#"
+//- /p/one/A.java
+package p.one;
+class A { void use(api.Lib lib) { lib.stop(); } }
+//- /p/two/B.java
+package p.two;
+class B { void use(api.Lib lib) { lib.stop(); lib.stop(); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public void stop() {} }
+"#,
+            vec![(
+                "api/Lib",
+                class_file(
+                    "api/Lib",
+                    OBJECT,
+                    PUBLIC,
+                    &[],
+                    &[INIT, (PUBLIC, "stop", "()V")],
+                ),
+            )],
+        );
+        let window = |id, root: &str| {
+            let files = WindowFiles {
+                roots: vec![root.into()],
+                ..WindowFiles::default()
+            };
+            let project = WindowProject {
+                libraries: [0].into_iter().collect(),
+                ..WindowProject::default()
+            };
+            (id, Arc::new(project), files)
+        };
+        let windows = vec![window(1, "/p/one"), window(2, "/p/two")];
+        project.host.set_windows(windows);
+        let check = |project: &Project, what: &str| {
+            for (window, path, usages) in [(1, "/p/one/A.java", 1), (2, "/p/two/B.java", 2)] {
+                let file = project.id(path);
+                let position = FilePosition {
+                    file_id: FileId(file as u32),
+                    offset: (project.files[file].1.find("stop").unwrap() as u32).into(),
+                };
+                let analysis = project.host.analysis(project.host.window_scope(window));
+                let found = analysis.find_all_refs(position, false).unwrap().unwrap();
+                let files: Vec<_> = found.iter().map(|usage| usage.file_id).collect();
+                assert_eq!(
+                    files,
+                    vec![position.file_id; usages],
+                    "{what}, window {window}"
+                );
+            }
+        };
+        let library = project.library_files();
+        check(&project, "closed");
+        project.apply(&library);
+        check(&project, "open");
+        project.close(&library);
+        check(&project, "closed again");
+    }
+
+    /// A preview of a library source, and a rename that is undone, with no search between them that
+    /// stored a result.
+    const CHAIN: &str = r#"
+//- /p/Foo.java
+package p;
+public class Foo { public void hit() {} }
+//- /p/User.java
+package p;
+class User { void use(api.Lib lib) { lib.make().hit(); } }
+//- /jar0/a/Lib.java
+package api;
+public class Lib { public Lib() {} public p.Foo make() { return null; } }
+//- /jar0/b/Copy.java
+package api;
+public class Copy { public Copy() {} }
+class Lib { public Lib() {} public p.Foo make() { return null; } }
+//- /jar0/c/More.java
+package api;
+public class More { public More() {} public Lib lib() { return null; } }
+"#;
+
+    fn chain() -> Project {
+        let lib = [INIT, (PUBLIC, "make", "()Lp/Foo;")];
+        let more = [INIT, (PUBLIC, "lib", "()Lapi/Lib;")];
+        let foo = [INIT, (PUBLIC, "hit", "()V")];
+        Project::with_library(
+            CHAIN,
+            vec![
+                ("api/Lib", class_file("api/Lib", OBJECT, PUBLIC, &[], &lib)),
+                (
+                    "api/Copy",
+                    class_file("api/Copy", OBJECT, PUBLIC, &[], &[INIT]),
+                ),
+                (
+                    "api/More",
+                    class_file("api/More", OBJECT, PUBLIC, &[], &more),
+                ),
+                ("p/Foo", class_file("p/Foo", OBJECT, PUBLIC, &[], &foo)),
+            ],
+        )
+    }
+
+    #[test]
+    fn edit_undone_after_a_library_source_closes() {
+        let mut project = chain();
+        let lib = project.library_files()[0];
+        project.apply(&[lib]);
+        project.check("open");
+        project.edit("/p/Foo.java", "class Foo", "class Fox");
+        project.close(&[lib]);
+        project.edit("/p/Foo.java", "class Fox", "class Foo");
+        project.check("closed");
+    }
+
+    #[test]
+    fn any_order_of_library_sources_edits_and_searches() {
+        for seed in 0..40u64 {
+            let mut project = chain();
+            let library = project.library_files();
+            let mut open = [false; 3];
+            let mut renamed = false;
+            let mut random = seed;
+            let mut steps = Vec::new();
+            for _ in 0..12 {
+                random = random
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let step = (random >> 33) % 6;
+                steps.push(step);
+                match step {
+                    0..=2 => {
+                        let which = step as usize;
+                        open[which] = !open[which];
+                        if open[which] {
+                            project.apply(&[library[which]]);
+                        } else {
+                            project.close(&[library[which]]);
+                        }
+                    }
+                    3 | 4 => {
+                        let (from, to) = [("class Foo", "class Fox"), ("class Fox", "class Foo")]
+                            [usize::from(renamed)];
+                        project.edit("/p/Foo.java", from, to);
+                        renamed = !renamed;
+                    }
+                    _ => drop(project.usages()),
+                }
+            }
+            project.check(&format!("{steps:?}"));
+        }
+    }
+
+    /// The class an anonymous class of a library extends can change in a directory of classes.
+    #[test]
+    fn anonymous_library_class_compiled_again() {
+        let classes = |parent: &str| {
+            let hit = [INIT, (PUBLIC, "hit", "()V")];
+            let make = [INIT, (PUBLIC, "make", "()Ljava/lang/Object;")];
+            vec![
+                ("api/A", class_file("api/A", OBJECT, PUBLIC, &[], &hit)),
+                ("api/B", class_file("api/B", OBJECT, PUBLIC, &[], &hit)),
+                ("api/Lib", class_file("api/Lib", OBJECT, PUBLIC, &[], &make)),
+                ("api/Lib$1", class_file("api/Lib$1", parent, 0, &[], &hit)),
+            ]
+        };
+        let library = Arc::new(Classes(Mutex::new(classes("api/A"))));
+        let mut project = Project::with_jars(
+            r#"
+//- /p/User.java
+package p;
+class User { void use(api.A a, api.B b) { a.hit(); b.hit(); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} public Object make() { return new A() { public void hit() {} }; } }
+"#,
+            [library.clone()],
+        );
+        let files = project.library_files();
+        project.apply(&files);
+        project.check("open");
+        project.close(&files);
+        *library.0.lock().unwrap() = classes("api/B");
+        project.apply(&files);
+        project.check("open again");
+    }
+
+    /// A label that cannot be a constant is no usage of the field, and only the source shows that.
+    #[test]
+    fn labels_depend_on_the_initializer_of_a_library_field() {
+        use classfile::access::{FINAL, STATIC};
+
+        let fields = [
+            (PUBLIC | STATIC | FINAL, "READY", "Ljava/lang/String;"),
+            (PUBLIC | STATIC, "ready", "I"),
+        ];
+        let mut project = Project::with_library(
+            r#"
+//- /p/User.java
+package p;
+import static api.Lib.READY;
+import static api.Lib.ready;
+class User {
+    void use(Unknown unknown) {
+        switch (unknown.text()) { case READY: break; }
+        switch (unknown.number()) { case ready: break; }
+    }
+}
+//- /jar0/api/Lib.java
+package api;
+public class Lib {
+    public Lib() {}
+    public static final String READY = Config.PREFIX + "_READY";
+    public static int ready = 0;
+}
+"#,
+            vec![(
+                "api/Lib",
+                class_file("api/Lib", OBJECT, PUBLIC, &fields, &[INIT]),
+            )],
+        );
+        let library = project.library_files();
+        project.check("closed");
+        project.apply(&library);
+        project.check("open");
+        project.close(&library);
+        project.check("closed again");
+    }
+
+    /// Comparing the classes of many library sources costs more than the results they would keep.
+    #[test]
+    fn many_library_sources_drop_the_cache() {
+        const NAMES: [&str; 9] = [
+            "api/L0", "api/L1", "api/L2", "api/L3", "api/L4", "api/L5", "api/L6", "api/L7",
+            "api/L8",
+        ];
+        let sources = NAMES.map(|name| {
+            let simple = &name["api/".len()..];
+            format!("//- /jar0/{name}.java\npackage api;\npublic class {simple} {{ public {simple}() {{}} }}\n")
+        });
+        let files = "//- /p/User.java\npackage p;\nclass User { api.L0 l; }\n".to_owned();
+        let mut project = Project::with_library(
+            &(files + &sources.concat()),
+            NAMES
+                .map(|name| (name, class_file(name, OBJECT, PUBLIC, &[], &[INIT])))
+                .into(),
+        );
+        let library = project.library_files();
+        for (count, kept) in [(8, true), (9, false)] {
+            project.check("closed");
+            let usages = project.host.usages.clone();
+            project.apply(&library[..count]);
+            assert_eq!(Arc::ptr_eq(&usages, &project.host.usages), kept, "{count}");
+            project.close(&library[..count]);
+        }
+    }
+
+    /// One change that opens or closes a library source and edits the workspace.
+    #[test]
+    fn library_sources_and_edits_in_one_change() {
+        let mut project = Project::with_library(
+            r#"
+//- /p/Sub.java
+package p;
+public class Sub extends api.Lib { public void own(int n) {} }
+//- /p/User.java
+package p;
+class User { void use(Sub sub) { sub.hidden(1); sub.own(1); } }
+//- /p/Extra.java
+package p;
+class Extra extends Sub { void hidden(int n) {} void use() { hidden(1); own(1); added(1); } }
+//- /jar0/api/Lib.java
+package api;
+public class Lib { public Lib() {} void hidden(int n) {} public static class Entry {} }
+"#,
+            vec![(
+                "api/Lib",
+                class_file("api/Lib", OBJECT, PUBLIC, &[], &[INIT]),
+            )],
+        );
+        project.check("closed");
+        let sub = project.id("/p/Sub.java");
+        let user = project.id("/p/User.java");
+        let lib = project.id("/jar0/api/Lib.java");
+        let sources = [
+            "public void own(int n) {} public void added(int n) {}",
+            "public Entry own(int n) { return null; }",
+            "public void own(Object o) {}",
+        ];
+        let mut from = "public void own(int n) {}";
+        for to in sources {
+            for (file, from, to) in [(sub, from, to), (user, "sub.own(1);", "sub.own(1); ")] {
+                let text = &mut project.files[file].1;
+                *text = text.replacen(from, to, 1);
+            }
+            from = to;
+            project.apply(&[sub, lib, user]);
+            project.check(&format!("opened, {to}"));
+            let text = &mut project.files[sub].1;
+            *text = text.replacen("extends api.Lib {", "extends api.Lib { int n; ", 1);
+            let change = {
+                let (path, text) = &project.files[sub];
+                FileChange::at_path(path, Arc::from(text.as_str()), kind(path))
+            };
+            project.host.apply_change(Change {
+                files: vec![
+                    (FileId(lib as u32), None),
+                    (FileId(sub as u32), Some(change)),
+                ],
+                ..Change::default()
+            });
+            project.check(&format!("closed, {to}"));
+        }
+    }
+
     #[test]
     fn hosts_do_not_share_results() {
         let (mut one, two) = (Project::new(), Project::new());
@@ -1745,6 +2859,7 @@ public class Q { public void hit() {} }
             artifact: None,
             spring_active_profiles: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let on = |id| Some(DependencyTarget::Module(ModuleId(id)));
         let tests_of = |id| Some(DependencyTarget::ModuleTests(ModuleId(id)));

@@ -172,7 +172,7 @@ pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult
             let anonymous =
                 class_data(db, class).is_some_and(|d| d.flags.contains(hir::Modifiers::ANONYMOUS));
             if anonymous {
-                hir::Ty::class(class).display(db)
+                hir::this_ty(db, class).display(db)
             } else {
                 class.qualified_name(db)
             }

@@ -20,6 +20,9 @@ use crate::{
     breakpoints::{ExceptionBreakpoint, SourceBreakpoints},
     data_breakpoints::DataBreakpoints,
     decompiled::{outermost, Decompiled},
+    eval,
+    evaluator::Cx,
+    fragment::is_constant,
     function_breakpoints::FunctionBreakpoints,
     hotswap::ClassFiles,
     jdwp::{
@@ -38,8 +41,12 @@ pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 启动的 JVM 连回调试器的最长等待时间
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `VirtualMachine.CapabilitiesNew` 里 `canPopFrames` 的下标
-const CAN_POP_FRAMES: usize = 10;
+/// `VirtualMachine.CapabilitiesNew` 中的栈帧操作。
+#[derive(Clone, Copy, Default)]
+struct FrameCapabilities {
+    pop: bool,
+    force_return: bool,
+}
 
 /// 单步时跳过的类：JDK 自己的代码
 const STEP_EXCLUDES: &[&str] = &["java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*"];
@@ -263,8 +270,8 @@ pub struct Session {
     pub(crate) class_files: ClassFiles,
     /// 目标 JVM 是否支持替换类（第一次用时查询）
     pub(crate) can_redefine: Option<bool>,
-    /// 目标 JVM 是否支持弹出栈帧（第一次用时查询）
-    can_pop_frames: Option<bool>,
+    frame_capabilities: Option<FrameCapabilities>,
+    can_throw_exception: bool,
     /// 已加载的类：`(Java 名字, 类 ID)`，按名字排序（补全类型和包用）。停下或继续运行时清空
     pub(crate) loaded_names: Option<Rc<Vec<(String, u64)>>>,
     terminated_sent: bool,
@@ -320,7 +327,8 @@ impl Session {
             class_sources: HashMap::new(),
             class_files: ClassFiles::default(),
             can_redefine: None,
-            can_pop_frames: None,
+            frame_capabilities: None,
+            can_throw_exception: false,
             loaded_names: None,
             terminated_sent: false,
             done: false,
@@ -421,6 +429,8 @@ impl Session {
             "exceptionInfo" => self.exception_info(args),
             "redefineClasses" => self.redefine_classes(args),
             "restartFrame" => self.restart_frame(args),
+            "forceReturn" => self.exit_frame(args, false),
+            "throwException" => self.exit_frame(args, true),
             "terminate" => self.terminate(),
             "disconnect" => self.disconnect(args),
             other => Err(anyhow::anyhow!(tr!(
@@ -734,11 +744,18 @@ impl Session {
         let vm = Rc::new(Vm::new(conn)?);
         self.compiled.reset();
         self.can_redefine = None;
-        self.can_pop_frames = None;
-        match vm.version() {
-            Ok(version) => tracing::info!("已连接到 {version}"),
-            Err(err) => tracing::warn!("读取 JVM 版本失败: {err:#}"),
-        }
+        self.frame_capabilities = None;
+        // 旧版 JVM 可能等断点方法返回后才投递 ThreadReference.Stop 的异常。
+        self.can_throw_exception = match vm.version_info() {
+            Ok((description, version, _)) => {
+                tracing::info!("已连接到 {description}");
+                project_model::parse_feature_version(&version).is_some_and(|v| v >= 17)
+            }
+            Err(err) => {
+                tracing::warn!("读取 JVM 版本失败: {err:#}");
+                false
+            }
+        };
         vm.set_event(event_kind::THREAD_START, suspend_policy::NONE, &[])?;
         vm.set_event(event_kind::THREAD_DEATH, suspend_policy::NONE, &[])?;
         self.vm = Some(vm);
@@ -1332,8 +1349,8 @@ impl Session {
         vm.thread_resume(thread)
     }
 
-    /// 单步或重新开始帧后让 `thread` 运行：它是单独挂起的就只恢复它，否则恢复全部线程。
-    fn resume_for_step(&mut self, thread: u64) -> anyhow::Result<()> {
+    /// 单步或栈帧操作后让 `thread` 运行：它是单独挂起的就只恢复它，否则恢复全部线程。
+    fn resume_after_action(&mut self, thread: u64) -> anyhow::Result<()> {
         if self.alone(thread) {
             self.resume_thread(thread)
         } else {
@@ -1426,7 +1443,7 @@ impl Session {
                 alone: self.alone(thread),
             },
         )?;
-        self.resume_for_step(thread)?;
+        self.resume_after_action(thread)?;
         Ok(Value::Null)
     }
 
@@ -1436,7 +1453,7 @@ impl Session {
         let vm = self.vm()?;
         let frame = self.frame_arg(args)?;
         anyhow::ensure!(
-            self.can_pop_frames()?,
+            self.frame_capabilities()?.pop,
             trs!(
                 "目标 JVM 不支持弹出栈帧",
                 "The target JVM does not support popping frames"
@@ -1486,23 +1503,100 @@ impl Session {
                 alone: self.alone(frame.thread),
             },
         )?;
-        self.resume_for_step(frame.thread)?;
+        self.resume_after_action(frame.thread)?;
         Ok(Value::Null)
     }
 
-    /// 目标 JVM 是否支持 `PopFrames`（`canPopFrames`，第一次用时查询）。
-    fn can_pop_frames(&mut self) -> anyhow::Result<bool> {
-        if let Some(can) = self.can_pop_frames {
-            return Ok(can);
+    fn frame_capabilities(&mut self) -> anyhow::Result<FrameCapabilities> {
+        if let Some(caps) = self.frame_capabilities {
+            return Ok(caps);
         }
-        let can = self
-            .vm()?
-            .capabilities()?
-            .get(CAN_POP_FRAMES)
-            .copied()
-            .unwrap_or(false);
-        self.can_pop_frames = Some(can);
-        Ok(can)
+        let bits = self.vm()?.capabilities()?;
+        let caps = FrameCapabilities {
+            pop: bits.get(10) == Some(&true),
+            force_return: bits.get(20) == Some(&true),
+        };
+        self.frame_capabilities = Some(caps);
+        Ok(caps)
+    }
+
+    /// JDWP 的 ForceEarlyReturn 和 Stop 只接受线程 ID，不能指定栈帧。
+    fn exit_frame(&mut self, args: &Value, throw: bool) -> anyhow::Result<Value> {
+        let vm = self.vm()?;
+        let frame = self.frame_arg(args)?;
+        let method = vm.method(frame.location.class, frame.location.method)?;
+        let result = frame_return_signature(frame.depth, method.as_ref()).context(trs!(
+            "只能操作栈顶的非 native 方法",
+            "Select the top frame of a non-native method"
+        ))?;
+        let target = if throw {
+            anyhow::ensure!(
+                self.can_throw_exception,
+                trs!(
+                    "抛出异常需要 Java 17 或更高版本，旧版 JVM 可能在方法返回后才抛出异常",
+                    "Throw Exception requires Java 17 or later because older JVMs may throw after the method returns"
+                )
+            );
+            "Ljava/lang/Throwable;"
+        } else {
+            anyhow::ensure!(
+                self.frame_capabilities()?.force_return,
+                trs!(
+                    "目标 JVM 不支持强制返回",
+                    "The target JVM does not support forced return"
+                )
+            );
+            result
+        };
+        let value = if target == "V" {
+            anyhow::ensure!(
+                args["expression"].is_null(),
+                trs!(
+                    "void 方法不接受返回值",
+                    "A void method cannot return a value"
+                )
+            );
+            jdwp::Value::Void
+        } else {
+            let expression = args["expression"]
+                .as_str()
+                .context(trs!("缺少 expression", "Missing expression"))?;
+            let expr = eval::parse(expression).map_err(anyhow::Error::msg)?;
+            let mut cx = Cx::new(vm.clone(), frame, true);
+            let value = self.eval_value(&mut cx, &expr)?;
+            let constant = is_constant(&cx, &expr);
+            self.convert_for_assignment(&mut cx, value, target, constant)?
+        };
+        // 求值可能调用方法并使帧 ID 失效，发送命令前核对栈顶位置。
+        anyhow::ensure!(
+            self.top_frame(&vm, frame.thread)?.location == frame.location,
+            trs!("栈顶帧已改变", "The top frame has changed")
+        );
+        // 对象已被回收时，ForceEarlyReturn 即使报错也可能让方法返回 null。
+        if let Some(id) = value.object_id() {
+            self.pin(&vm, id, false);
+            anyhow::ensure!(
+                self.pinned.contains_key(&id),
+                trs!(
+                    "无法阻止求值结果被回收",
+                    "Could not keep the expression result from being collected"
+                )
+            );
+        }
+        if throw {
+            let throwable = value
+                .object_id()
+                .context(trs!("不能抛出 null", "Cannot throw null"))?;
+            vm.thread_stop(frame.thread, throwable)?;
+        } else {
+            vm.force_early_return(frame.thread, &value)?;
+        }
+        let all = !self.alone(frame.thread);
+        self.resume_after_action(frame.thread).context(trs!(
+            "JVM 已接受栈帧操作，但无法确认线程已恢复",
+            "The JVM accepted the frame action but resuming could not be confirmed"
+        ))?;
+        Ok(json!({ "allThreadsContinued": all }))
     }
 
     fn pause(&mut self, args: &Value) -> anyhow::Result<Value> {
@@ -1590,7 +1684,7 @@ impl Session {
         let column = if self.columns_start_at1 { 1 } else { 0 };
         let locations: Vec<Location> = frames.iter().map(|(_, location)| *location).collect();
         vm.prefetch_frames(&locations);
-        let can_pop = self.can_pop_frames().unwrap_or(false);
+        let caps = self.frame_capabilities().unwrap_or_default();
         let native: Vec<bool> = frames
             .iter()
             .map(|(_, location)| {
@@ -1629,9 +1723,21 @@ impl Session {
                 "column": column,
             });
             // 不是最底下的帧，自己和调用方都不是 native 方法
-            let can_restart = can_pop && depth + 1 < total && !native[depth] && !native[depth + 1];
+            let can_restart = caps.pop && depth + 1 < total && !native[depth] && !native[depth + 1];
             entry["canRestart"] = json!(can_restart);
-            if let Some(source) = self.source_of_class(&vm, location.class) {
+            if let Some(result) = frame_return_signature(depth as u32, method.as_ref()) {
+                if self.can_throw_exception {
+                    entry["canThrowException"] = json!(true);
+                }
+                if caps.force_return {
+                    entry["forceReturnType"] = json!(signature_to_type_name(result));
+                }
+            }
+            if location.method == 0 {
+                entry["name"] = json!(tr!("{class_name} <旧方法>", "{class_name} <obsolete>"));
+                entry["column"] = json!(0);
+                entry["presentationHint"] = json!("subtle");
+            } else if let Some(source) = self.source_of_class(&vm, location.class) {
                 entry["source"] = source;
             } else if let Some((source, decompiled)) = self.decompiled_source(&class_name) {
                 let line = decompiled.line_of(
@@ -1793,6 +1899,12 @@ impl Session {
             },
         }))
     }
+}
+
+/// 栈顶的非 native 方法才能强制返回或抛出异常。
+fn frame_return_signature(depth: u32, method: Option<&jdwp::MethodInfo>) -> Option<&str> {
+    let method = method.filter(|m| depth == 0 && !m.is_native())?;
+    Some(method.signature.split_once(')')?.1)
 }
 
 /// 客户端把太长的类路径写进一个 jar 的清单、只传这一个 jar 时，展开成清单里列出的条目（jar 自己

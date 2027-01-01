@@ -167,7 +167,8 @@ set `preview = true`.
   `.mvn/maven.config` override the project's POM properties and activate
   `<activation><property>` profiles, as on Maven's command line. Profiles listed with `-P`
   there or in `maven.profiles` are activated (or deactivated with `!id`) in the project's POMs and their parents.
-  A parent POM that is neither in the project nor installed is taken from another open project.
+  A parent POM or imported BOM that is neither in the project nor installed is taken from
+  another open project.
   The static importer uses the local repository
   and calls Maven when needed if `maven.useCli` allows it. Every Maven invocation logs its
   reason, command line and elapsed time. When Maven fails, the import warning quotes the first
@@ -510,7 +511,7 @@ unstaged on purpose.
 ## Check from the command line
 
 `java-analyzer check` imports the projects it is given, like opening them in an editor, and prints
-their errors and warnings, for CI:
+their errors and warnings, for CI and commit hooks:
 
 ```sh
 java-analyzer check .
@@ -519,6 +520,18 @@ java-analyzer check .
 ```text
 src/main/java/com/example/Main.java:12:9: error[unresolved-type] Cannot resolve type `Missing`
 ```
+
+A path selects what is printed, not what is imported. For a module, a source directory or a file, the
+project it belongs to is imported as a whole and named on standard error, and only the diagnostics in the
+path are printed. The directory of a module stands for that module: its source roots elsewhere are included,
+modules in directories below it are not. To check the files of a commit, as they are in the working tree:
+
+```sh
+git diff --cached --name-only --diff-filter=ACMR -z -- '*.java' | xargs -0 -r java-analyzer check
+```
+
+A change can break a file that is not in the list, so still check the whole project in CI. `xargs` exits
+with 123 when `check` finds an error or could not check something.
 
 Each line is `path:line:column: severity[code] message`, sorted by path and position. Paths below the
 current directory are relative to it, columns count UTF-8 bytes from 1. Hints, such as unused imports,
@@ -531,10 +544,17 @@ are not printed. The diagnostics are those of the language server with its defau
 | 1 | At least one error |
 | 2 | Something could not be checked. The reason goes to standard error: bad arguments, no usable JDK, no Java files, a project that could not be imported, or a module with dependencies that could not be resolved. The diagnostics of such modules are not printed, those of the others are |
 
-- Give it the root directory of each project, the one with `pom.xml`, `settings.gradle` or
-  `java-analyzer.toml`. If neither the directory nor one below it has a build file, as in `src`,
-  it is checked as plain sources without dependencies, and the names from libraries are reported as
-  unresolved.
+- The project of a path is the outermost one that includes it, among the directories above it with
+  `java-analyzer.toml`, `pom.xml` or a Gradle build file and the POMs beside a module that list it. The
+  search goes up to the directory with `.git` or, outside a repository, the current directory, and it
+  imports a project to see what that includes. When an outer project cannot be imported and an inner one
+  is used instead, the reason goes to standard error.
+- Files in no source root of the project, such as templates, are skipped with a note. Exit code 2 when
+  nothing is left to check.
+- With paths inside a project, unresolved dependencies matter only in the modules of these paths and those
+  they use.
+- If there is no build file above a directory, in it or below it, it is checked as plain sources without
+  dependencies, and the names from libraries are reported as unresolved.
 - Generate sources first, for example with `mvn generate-sources generate-test-sources`. `check` does not
   know that they are missing and reports the names in them as unresolved.
 - Exit code 2 covers what the import notices. A few incomplete class paths go unnoticed, such as a missing
@@ -542,6 +562,84 @@ are not printed. The diagnostics are those of the language server with its defau
 - The import can run Maven or Gradle and download dependencies, so only check projects you trust.
 - It does not replace the compiler: code without errors here can still fail to compile, see
   [limitations](limitations.md).
+
+### GitHub Actions
+
+This workflow checks a Maven project on pushes to `main` and on pull requests. The problem matcher in it turns
+the errors and warnings into annotations on their lines:
+
+```yaml
+name: java-analyzer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # To update, take the checksum from java-analyzer-linux-x86_64.gz.sha256 of the new release
+  JA_VERSION: v0.3.41
+  JA_SHA256: da7b4a78b27777cdf3ff32f0829e3588ab0c94d9838228784f11030999afe488
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/java-analyzer
+          key: java-analyzer-${{ env.JA_VERSION }}-${{ hashFiles('**/pom.xml') }}
+      - name: Install java-analyzer
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo java-analyzer.gz "https://github.com/l0ng-ai/java-analyzer/releases/download/$JA_VERSION/java-analyzer-linux-x86_64.gz"
+          echo "$JA_SHA256  java-analyzer.gz" | sha256sum --check
+          gunzip java-analyzer.gz
+          chmod +x java-analyzer
+          cat > java-analyzer.json <<'EOF'
+          {
+            "problemMatcher": [
+              {
+                "owner": "java-analyzer",
+                "pattern": [
+                  {
+                    "regexp": "^(.+):(\\d+):(\\d+): (error|warning)(\\[.+)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "severity": 4,
+                    "message": 5
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+      - name: Generate sources
+        run: ./mvnw -B generate-sources generate-test-sources
+      # Maven stops at a compile error in the previous step. Check anyway, the job still fails
+      - name: Check
+        if: ${{ !cancelled() }}
+        run: |
+          echo "::add-matcher::$RUNNER_TEMP/java-analyzer.json"
+          "$RUNNER_TEMP/java-analyzer" check .
+```
+
+- Exit codes 1 and 2 both fail the job. Don't pipe the output of `check` into another command in this step:
+  the default shell runs without `pipefail`, so the step would get the exit code of that command.
+- GitHub shows at most 10 errors and 10 warnings per step next to the code. The log has all of them.
+- Without a Maven wrapper, use `mvn` instead of `./mvnw`.
+- For Gradle, set `cache: gradle`, use `hashFiles('**/*.gradle*', '**/gradle-wrapper.properties')` in the cache key and run
+  the tasks that generate the sources of the project, if it has any. `check` runs Gradle itself.
 
 ## Caches
 

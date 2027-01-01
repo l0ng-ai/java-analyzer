@@ -22,6 +22,32 @@ use syntax::{
 
 use crate::definition::{Definition, LocalDef};
 
+/// `class` 在自己内部看到的类型，同 [`hir_ty::this_ty`]；菱形匿名类带上推断出的父类型实参。
+///
+/// 会去推断类所在的体：推断自己和声明层不能用。
+pub fn this_ty(db: &dyn Db, class: ClassId) -> Ty {
+    if hir_ty::is_diamond_anonymous(db, class) {
+        diamond_self_ty(db, hir_def::ClassKey::new(db, class))
+    } else {
+        hir_ty::this_ty(db, class)
+    }
+}
+
+#[salsa::tracked(returns(clone))]
+fn diamond_self_ty<'db>(db: &'db dyn Db, key: hir_def::ClassKey<'db>) -> Ty {
+    let class = key.id(db);
+    let created = || {
+        let source = Definition::Class(class).source(db)?;
+        let new = base_db::parse(db, source.file)
+            .syntax_node()
+            .covering_element(source.full_range)
+            .ancestors()
+            .find_map(ast::NewExpr::cast)?;
+        Semantics::new(db).type_of_expr(source.file, &ast::Expr::NewExpr(new))
+    };
+    hir_ty::anonymous_ty(db, class, &created().unwrap_or(Ty::Unknown))
+}
+
 pub struct Semantics<'db> {
     pub db: &'db dyn Db,
     /// 同一个 `Semantics` 上反复用到的"声明节点 → 类 / 体"。整个文件逐个名字地查（高亮、
@@ -216,8 +242,8 @@ impl<'db> Semantics<'db> {
         Some(hir_def::class_in_file(self.db, file, &binary_name))
     }
 
-    /// 匿名类（`new T() { ... }`、枚举常量的类体）的类体对应的类。菱形等没有登记成类的
-    /// 匿名类返回 `None`。
+    /// 匿名类（`new T() { ... }`、枚举常量的类体）的类体对应的类。没有登记成类的
+    /// `outer.new Inner() { ... }` 返回 `None`。
     pub fn anonymous_class_of_body(&self, file: SourceFile, body: &SyntaxNode) -> Option<ClassId> {
         if body.kind() != SyntaxKind::CLASS_BODY
             || !body.parent().is_some_and(|p| {

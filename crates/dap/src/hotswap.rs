@@ -5,7 +5,7 @@
 //! 时逐个重试，能换的照样换上，换不了的给出原因。JDWP 替换类时会清掉类里的断点，替换后重新装上。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -406,6 +406,17 @@ impl Session {
             );
         }
         if !redefined.is_empty() {
+            // 已展开的栈帧也可能还在跑旧方法，而原来的方法 ID 现在指向新代码。
+            let changed: HashSet<_> = redefined.iter().copied().collect();
+            let threads: HashSet<_> = self
+                .frames
+                .values()
+                .filter(|f| changed.contains(&f.location.class))
+                .map(|f| f.thread)
+                .collect();
+            for thread in threads {
+                self.refresh_frames(&vm, thread, None);
+            }
             for class in &redefined {
                 self.class_sources.remove(class);
             }

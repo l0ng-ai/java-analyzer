@@ -26,8 +26,8 @@ use hir::{
     is_accessible, is_accessible_via, is_assignable, is_constructor_accessible, is_subclass_of,
     is_subtype, lower_modifiers, lower_type_ref, method_sig, non_interface_components, this_ty,
     type_param_bounds, AnnotationTargets, BodyId, ClassId, ClassKind, Definition, GenericOwner,
-    InferenceResult, LocalKind, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
-    Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
+    InferenceResult, LocalKind, MethodId, Modifiers, PrimitiveType, Resolution, Semantics, Subst,
+    Ty, TypeNs, TypeScope, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
@@ -996,9 +996,9 @@ fn class_at(sema: &Semantics<'_>, file: SourceFile, node: &SyntaxNode) -> Option
 }
 
 /// Whether the node sits inside the body of an anonymous class the lowering did not
-/// register: a creation written with a diamond or through a qualifier. Such a class has
-/// no superclass in the model (the diamond's arguments need inference), so a `protected`
-/// decision that hinges on the anonymous class being a subclass cannot be concluded.
+/// register: a creation through a qualifier. Such a class has no superclass in the model
+/// (it is found through the type of the qualifier), so a `protected` decision that hinges
+/// on the anonymous class being a subclass cannot be concluded.
 fn inside_unregistered_anonymous_body(node: &SyntaxNode) -> bool {
     let mut current = node.clone();
     loop {
@@ -1013,16 +1013,7 @@ fn inside_unregistered_anonymous_body(node: &SyntaxNode) -> bool {
         let Some(new) = ast::NewExpr::cast(current.clone()) else {
             continue;
         };
-        let unregistered = new.qualifier().is_some()
-            || new.ty().is_some_and(|ty| match ty {
-                ast::Type::ClassType(class) => class
-                    .syntax()
-                    .descendants()
-                    .filter_map(ast::TypeArgList::cast)
-                    .any(|list| list.args().next().is_none()),
-                _ => false,
-            });
-        if unregistered {
+        if new.qualifier().is_some() {
             return true;
         }
     }
@@ -1032,8 +1023,7 @@ fn inside_unregistered_anonymous_body(node: &SyntaxNode) -> bool {
 /// type's class. A protected static member is decided by the enclosing class alone (JLS
 /// 6.6.2 has no receiver rule for static members), and a local or nested class inside the
 /// anonymous body still counts as being within the subclass's body — so the anonymous is a
-/// subclass of this class. The lowering does not register a diamond or qualified anonymous
-/// class, so [`enclosing_classes`] cannot see it; named and local classes in between do not
+/// subclass of this class. The lowering does not register a qualified anonymous class, so [`enclosing_classes`] cannot see it; named and local classes in between do not
 /// stop the walk (javac accepts the access from there too).
 fn anonymous_superclass_class(node: &SyntaxNode, result: &InferenceResult) -> Option<ClassId> {
     let mut current = node.clone();
@@ -1265,7 +1255,7 @@ fn member_access(
         {
             continue;
         }
-        // 菱形或带限定符的匿名类没有登记成类，它的父类未知：匿名类是不是声明类的子类决定
+        // 带限定符的匿名类没有登记成类，它的父类未知：匿名类是不是声明类的子类决定
         // 隐式 this / super 对 protected 成员的访问，javac 恰好在是子类时接受 —— 得不出结论
         // 就不报。写出了接收者的访问由 JLS 6.6.2.1 的接收者规则决定，维持原判。
         let implicit_this_or_super = receiver
@@ -3192,18 +3182,10 @@ fn inherited_methods(
     platform: hir::Platform,
     class: ClassId,
 ) -> Option<Vec<InheritedMethod>> {
-    inherited_methods_from_ty(db, platform, &hir::this_ty(db, class))
-}
-
-/// 从 `root` 开始的继承链（`root` 自己也在最前）里声明的方法。菱形匿名类传推断出的父类型。
-fn inherited_methods_from_ty(
-    db: &dyn Db,
-    platform: hir::Platform,
-    root: &Ty,
-) -> Option<Vec<InheritedMethod>> {
+    let root = hir::this_ty(db, class);
     let mut res = Vec::new();
-    let raw = raw_inherited_from_ty(db, root);
-    for ty in hir::member_super_tys(db, platform, root) {
+    let raw = raw_inherited_from_ty(db, &root);
+    for ty in hir::member_super_tys(db, platform, &root) {
         let Ty::Class(owner, args) = &ty else {
             continue;
         };
@@ -3251,93 +3233,6 @@ fn contains_wildcard(ty: &Ty) -> bool {
         Ty::Array(element) => contains_wildcard(element),
         _ => false,
     }
-}
-
-/// 菱形匿名类里直接声明的一个方法：没有 `MethodId`，签名从语法树和推断出的父类型来。
-struct AnonymousMethod {
-    name: Name,
-    name_range: TextRange,
-    flags: Modifiers,
-    params: Vec<Ty>,
-    ret: Ty,
-    /// 声明的受检异常（`throws` 子句）
-    throws: Vec<Ty>,
-    n_type_params: usize,
-    /// 擦除后的形参类型，见 [`erased_param_key`]
-    keys: Vec<Option<String>>,
-    override_range: Option<TextRange>,
-}
-
-impl AnonymousMethod {
-    /// 两个方法的形参类型完全相同（不只是擦除后相同）。
-    fn same_params(&self, db: &dyn Db, platform: hir::Platform, other: &InheritedMethod) -> bool {
-        self.params.len() == other.params.len()
-            && self
-                .params
-                .iter()
-                .zip(&other.params)
-                .all(|(a, b)| same_ty(db, platform, a, b))
-    }
-}
-
-/// 菱形匿名类的类体里直接声明的方法。
-fn anonymous_methods(
-    db: &dyn Db,
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    body: &ast::ClassBody,
-) -> Vec<AnonymousMethod> {
-    let platform = hir::Platform::of_file(db, file);
-    let subst = Subst::empty();
-    body.members()
-        .filter_map(|member| {
-            let ast::Member::MethodDecl(method) = member else {
-                return None;
-            };
-            let name = method.name()?;
-            let params: Vec<Ty> = method
-                .param_list()
-                .into_iter()
-                .flat_map(|list| list.params())
-                // 接收者参数 `Foo this` 没有名字节点，不算形参
-                .filter(|p| p.name().is_some())
-                .map(|p| {
-                    let mut ty = p.ty().map_or(Ty::Unknown, |t| sema.resolve_type(file, &t));
-                    for _ in 0..(p.extra_dims() + usize::from(p.is_varargs())) {
-                        ty = Ty::array(ty);
-                    }
-                    ty
-                })
-                .collect();
-            let ret = method
-                .return_type()
-                .map_or(Ty::Unknown, |t| sema.resolve_type(file, &t));
-            let throws: Vec<Ty> = method
-                .throws_clause()
-                .into_iter()
-                .flat_map(|clause| clause.types())
-                .map(|t| sema.resolve_type(file, &t))
-                .collect();
-            let (flags, _) = lower_modifiers(method.modifier_list());
-            let keys = params
-                .iter()
-                .map(|param| erased_param_key(db, platform, param, &subst))
-                .collect();
-            Some(AnonymousMethod {
-                name: name.text(),
-                name_range: name.syntax().text_range(),
-                flags,
-                params,
-                ret,
-                throws,
-                n_type_params: method
-                    .type_param_list()
-                    .map_or(0, |list| list.type_params().count()),
-                keys,
-                override_range: override_annotation_range(db, sema, file, &method),
-            })
-        })
-        .collect()
 }
 
 /// 方法上（修饰符列表里，或泛型方法的返回类型前面）的 `@Override` 注解的范围。
@@ -3419,230 +3314,6 @@ fn functional_interface_annotation(
             ),
         ));
     }
-}
-
-/// `new T<>()`：类型实参列表是空的。
-fn is_diamond_type(ty: &ast::Type) -> bool {
-    matches!(
-        ty,
-        ast::Type::ClassType(class_ty)
-            if class_ty.type_arg_list().is_some_and(|list| list.args().next().is_none())
-    )
-}
-
-// A diamond anonymous interface with no constructor arguments and a
-// direct raw/var initializer has no target constraints on its parameters.
-// For simple independent upper bounds, the default instantiation is known;
-// this is not true for arbitrary poly-expression or incomplete contexts.
-fn raw_initializer_diamond_supertype(
-    db: &dyn Db,
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    new_expr: &ast::NewExpr,
-    super_ty: &Ty,
-) -> Option<Ty> {
-    if !is_raw(db, super_ty)
-        || new_expr.qualifier().is_some()
-        || new_expr.arg_list()?.args().next().is_some()
-    {
-        return None;
-    }
-    let Ty::Class(class, _) = super_ty else {
-        return None;
-    };
-    if sema.resolve_type(file, &new_expr.ty()?).as_class() != Some(*class) {
-        return None;
-    }
-    let header = class_header(db, *class)?;
-    // Interfaces have no constructor constraints. Avoid guessing about
-    // generic class constructors or enclosing type arguments.
-    if !header.is_interface() || header.type_params.is_empty() {
-        return None;
-    }
-    let mut initializer = new_expr.syntax().clone();
-    while let Some(parent) = initializer
-        .parent()
-        .filter(|p| p.kind() == SyntaxKind::PAREN_EXPR)
-    {
-        initializer = parent;
-    }
-    let declarator = initializer
-        .parent()
-        .and_then(ast::VariableDeclarator::cast)?;
-    if declarator.initializer()?.syntax() != &initializer || declarator.extra_dims() != 0 {
-        return None;
-    }
-    let declaration = declarator.syntax().parent()?;
-    let target = match declaration.kind() {
-        SyntaxKind::LOCAL_VAR_DECL => ast::LocalVarDecl::cast(declaration)?.ty()?,
-        SyntaxKind::FIELD_DECL => ast::FieldDecl::cast(declaration)?.ty()?,
-        _ => return None,
-    };
-    if target.syntax().text() != "var" {
-        let target = sema.resolve_type(file, &target);
-        if target.as_class() != Some(*class) || !is_raw(db, &target) {
-            return None;
-        }
-    }
-    let platform = hir::Platform::of_file(db, file);
-    let mut args = Vec::with_capacity(header.type_params.len());
-    for idx in 0..header.type_params.len() {
-        let bounds = hir::type_param_bounds(
-            db,
-            hir::TypeParamId {
-                owner: hir::GenericOwner::Class(*class),
-                idx: idx as u32,
-            },
-        );
-        let bound = match bounds.as_slice() {
-            [] => Ty::object(db, platform),
-            [bound @ Ty::Class(_, args)] if args.is_empty() && !is_raw(db, bound) => bound.clone(),
-            _ => return None,
-        };
-        if bound.contains_unknown() {
-            return None;
-        }
-        args.push(bound);
-    }
-    Some(Ty::class_with_args(*class, args))
-}
-
-/// 菱形匿名类的类体检查。它没有登记成类，用推断出的父类型代替 `ClassId`：方法按父类型的
-/// 成员检查覆写，类按父类型的抽象方法检查实现。
-fn anonymous_body_checks(
-    db: &dyn Db,
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    body: &ast::ClassBody,
-    super_ty: &Ty,
-    range: TextRange,
-    out: &mut Vec<Diagnostic>,
-) {
-    let platform = hir::Platform::of_file(db, file);
-    // 父类型的类型实参还没定下来时不检查：目标类型是通配符
-    // （`names.sort(new Comparator<>() {...})` 的 `Comparator<? super String>`）时，
-    // 推断结果只是目标类型，不一定是匿名类真正的父类型实例。
-    // 推断没能定出类型实参时结果是原始类型（构造器实参位置上的 `new Function<>() {..}`
-    // 等），擦除后的父类型方法和匿名类里的签名对不上，同样不检查。
-    if super_ty.contains_unknown() || contains_wildcard(super_ty) || is_raw(db, super_ty) {
-        return;
-    }
-    let Ty::Class(super_class, _) = super_ty else {
-        return;
-    };
-    let Some(context) = sema.type_scope(file, body.syntax()).class else {
-        return;
-    };
-    let methods = anonymous_methods(db, sema, file, body);
-    for method in &methods {
-        override_checks_of(
-            db,
-            platform,
-            &OwnMethod {
-                class: context,
-                root: super_ty.clone(),
-                root_is_self: false,
-                hierarchy: *super_class,
-                name: method.name.clone(),
-                flags: method.flags,
-                params: method.params.clone(),
-                ret: method.ret.clone(),
-                throws: method.throws.clone(),
-                n_type_params: method.n_type_params,
-                is_constructor: false,
-                is_interface: false,
-                kind: ClassKind::Class,
-                is_anonymous: true,
-                method: None,
-            },
-            method.name_range,
-            method.override_range,
-            out,
-        );
-    }
-    missing_implementation_in_anonymous(db, platform, context, super_ty, &methods, range, out);
-}
-
-/// 菱形匿名类（`new T<>() { ... }`）有没有实现父类型的抽象方法。父类型的类型实参已按推断
-/// 结果代换；类体自己声明的方法算实现。
-fn missing_implementation_in_anonymous(
-    db: &dyn Db,
-    platform: hir::Platform,
-    context: ClassId,
-    super_ty: &Ty,
-    own: &[AnonymousMethod],
-    range: TextRange,
-    out: &mut Vec<Diagnostic>,
-) {
-    let Ty::Class(super_class, _) = super_ty else {
-        return;
-    };
-    if uses_lombok(db, *super_class) || !hierarchy_is_resolved(db, *super_class) {
-        return;
-    }
-    let Some(methods) = inherited_methods_from_ty(db, platform, super_ty) else {
-        return;
-    };
-    // 直接父类型是具体类时，它的继承链上的抽象方法由它负责（javac 也只在它上报）
-    if class_header(db, *super_class).is_some_and(|data| {
-        !data.is_interface() && !data.flags.is_abstract() && data.kind != ClassKind::Enum
-    }) {
-        return;
-    }
-    let mut missing: Vec<String> = methods
-        .iter()
-        .filter(|m| m.is_abstract())
-        .filter(|m| {
-            !hir::is_object_method(db, platform, &m.name, &m.params)
-                && is_accessible(db, m.flags, m.owner, Some(context))
-                && !methods
-                    .iter()
-                    .any(|c| !c.is_abstract() && inherited_implements(db, platform, c, m))
-                && !own
-                    .iter()
-                    .any(|c| !c.flags.is_abstract() && anonymous_implements(db, platform, c, m))
-                && !implemented_in_superclass(db, platform, context, &methods, m)
-        })
-        .map(|m| m.name.to_string())
-        .collect();
-    missing.sort();
-    missing.dedup();
-    let Some(first) = missing.first() else {
-        return;
-    };
-    let name = format!("<anonymous {}>", super_ty.display(db));
-    out.push(error(
-        range,
-        DiagnosticCode::MissingImplementation,
-        base_db::tr!(
-            "`{name}` 不是抽象类，却没有实现抽象方法 `{first}`{}",
-            "`{name}` is not abstract and does not implement abstract method `{first}`{}",
-            if missing.len() > 1 {
-                base_db::tr!(" 等 {} 个方法", " and {} more", missing.len())
-            } else {
-                String::new()
-            }
-        ),
-    ));
-}
-
-/// 菱形匿名类自己声明的方法 `concrete` 是否实现了抽象方法 `abstract_method`。
-fn anonymous_implements(
-    db: &dyn Db,
-    platform: hir::Platform,
-    concrete: &AnonymousMethod,
-    abstract_method: &InheritedMethod,
-) -> bool {
-    concrete.name == abstract_method.name
-        && param_keys_match(&concrete.keys, &abstract_method.keys)
-        && (concrete.flags.is_static()
-            || return_type_compatible(
-                db,
-                platform,
-                &concrete.ret,
-                &abstract_method.ret,
-                concrete.same_params(db, platform, abstract_method),
-            ))
 }
 
 /// 方法在某个父类型里看到的形参类型（父类型的类型实参代换之后再擦除），用于判断覆写等价。
@@ -4079,7 +3750,7 @@ fn visible_copies(
     class: ClassId,
 ) -> Option<Vec<(ClassId, ClassId)>> {
     let file = hir::class_source_file(db, class)?;
-    let root = this_ty(db, class);
+    let root = hir::this_ty(db, class);
     if !raw_inherited_from_ty(db, &root).is_empty() {
         return None;
     }
@@ -4090,6 +3761,10 @@ fn visible_copies(
             continue;
         };
         let owner = *owner;
+        // 菱形匿名类的父类型实参只在 `root` 上，它声明的是未知
+        if owner == class && hir::is_diamond_anonymous(db, class) {
+            continue;
+        }
         let subst = Subst::for_class(db, platform, owner, args);
         for sup in class_supertypes(db, owner).iter() {
             let Ty::Class(id, args) = sup.subst(&subst) else {
@@ -4568,17 +4243,12 @@ fn return_type_compatible(
     !(plain(own) && plain(sup) && !own.type_args().is_empty() && !sup.type_args().is_empty())
 }
 
-/// 要检查的一个方法声明。普通方法有 `MethodId`；菱形匿名类的方法没有，签名从语法树和
-/// 推断出的父类型来。
+/// 要检查的一个方法声明。
 struct OwnMethod {
-    /// 方法所在（匿名类：所属外层）的类
+    /// 方法所在的类
     class: ClassId,
     /// 解析被覆写方法时的起点类型
     root: Ty,
-    /// `root` 就是 `class` 自己的类型
-    root_is_self: bool,
-    /// 查继承链、判断 `@Override` 是否匹配时用的类（匿名类是它的父类型）
-    hierarchy: ClassId,
     name: hir::Name,
     flags: Modifiers,
     params: Vec<Ty>,
@@ -4679,8 +4349,6 @@ fn override_checks(
         &OwnMethod {
             class: method.class,
             root: hir::this_ty(db, method.class),
-            root_is_self: true,
-            hierarchy: method.class,
             name: decl.name.clone(),
             flags: decl.flags,
             params: sig.params.clone(),
@@ -4726,7 +4394,7 @@ fn override_checks_of(
         &OverrideSource {
             root: &own.root,
             class: own.class,
-            root_is_self: own.root_is_self,
+            root_is_self: true,
             name: &own.name,
             params: &own.params,
             n_type_params: own.n_type_params,
@@ -4738,9 +4406,9 @@ fn override_checks_of(
     let mut unmatched_annotation =
         override_range.filter(|_| !overridden.undecided && !overridden.uncertain);
 
-    for overridden in overridden.methods {
-        let candidate_id = overridden.method;
-        let (subst, erase, exact) = (overridden.subst, overridden.erase, overridden.exact);
+    for found in overridden.methods {
+        let candidate_id = found.method;
+        let (subst, erase, exact) = (found.subst, found.erase, found.exact);
         let (Some(owner_data), Some(candidate)) = (
             class_header(db, candidate_id.class),
             hir::method_data(db, candidate_id),
@@ -4762,7 +4430,8 @@ fn override_checks_of(
         {
             unmatched_annotation = None;
         }
-        if annotation_only {
+        // 菱形匿名类的类型没定下来时，不精确的覆写关系是按形参个数猜的
+        if annotation_only || (overridden.undecided && !exact) {
             continue;
         }
         let super_sig = method_sig(db, candidate_id);
@@ -4843,15 +4512,15 @@ fn override_checks_of(
         }
     }
     if let Some(range) = unmatched_annotation.filter(|_| {
-        hierarchy_is_resolved(db, own.hierarchy)
+        hierarchy_is_resolved(db, own.class)
             && hir::lookup_class(db, platform, "java/lang/Object").is_some()
-            && !((annotation_only || lombok_in_hierarchy(db, own.hierarchy))
+            && !((annotation_only || lombok_in_hierarchy(db, own.class))
                 && lombok_may_add_overridden(db, own))
             // JLS 9.6.4.4 也允许显式声明的记录组件访问器标注 @Override。
             && !(own.kind == ClassKind::Record
                 && own.params.is_empty()
                 && !own.flags.is_static()
-                && class_data(db, own.hierarchy).is_some_and(|data| {
+                && class_data(db, own.class).is_some_and(|data| {
                     data.fields.iter().any(|field| !field.flags.is_static() && field.name == own.name)
                 }))
     }) {
@@ -6855,7 +6524,7 @@ fn type_access(
     {
         return;
     }
-    // 和成员访问一样：菱形或带限定符的匿名类没有登记成类，父类未知，它是不是声明类的
+    // 和成员访问一样：带限定符的匿名类没有登记成类，父类未知，它是不是声明类的
     // 子类得不出结论，javac 恰好在是子类时接受这类引用 —— 不报。类型名不受接收者规则
     // 约束，这里没有写不写出接收者之分。
     if visibility == Visibility::Protected && inside_unregistered_anonymous_body(class_ty.syntax())
@@ -6896,9 +6565,6 @@ fn type_access(
     ));
 }
 
-/// `Box<String>`：写明的类型实参是否在类型参数的上界之内。
-///
-/// 只看实参和（代换后的）上界都是已知的具体类型的情形；通配符、类型变量、继承链解析不全的跳过。
 /// 类型引用上的检查。几项检查共用一次类型解析。
 fn class_type_checks(
     db: &dyn Db,
@@ -7238,6 +6904,103 @@ pub(crate) fn wildcard_bound_certain(db: &dyn Db, ty: &Ty) -> bool {
     }
 }
 
+/// Nothing in `ty` is unknown, including the ancestors of its classes and the bounds of its type variables.
+fn fully_resolved(db: &dyn Db, ty: &Ty, seen: &mut Vec<hir::TypeParamId>) -> bool {
+    match ty {
+        Ty::Class(class, args) => {
+            hierarchy_is_resolved(db, *class)
+                && args.iter().all(|arg| fully_resolved(db, arg, seen))
+        }
+        Ty::Array(element) => fully_resolved(db, element, seen),
+        Ty::Primitive(_) | Ty::Wildcard(Wildcard::Unbounded) => true,
+        Ty::Wildcard(Wildcard::Extends(ty) | Wildcard::Super(ty)) => fully_resolved(db, ty, seen),
+        Ty::Intersection(parts) => parts.iter().all(|part| fully_resolved(db, part, seen)),
+        Ty::TypeParam(param) => {
+            if seen.contains(param) {
+                return true;
+            }
+            seen.push(*param);
+            hir::type_param_bounds(db, *param)
+                .iter()
+                .all(|bound| fully_resolved(db, bound, seen))
+        }
+        _ => false,
+    }
+}
+
+/// Proof that a type is not a subtype of a declared bound that has wildcards or type variables in it.
+/// `is_subtype` cannot give it: whether `X<?>` fits `Y<? extends Z>` depends on the capture of the wildcard.
+/// What holds for every capture is that a class is missing among the supertypes, or that an argument
+/// written without wildcards is another type. The types have to be `fully_resolved`.
+///
+/// `budget` is the number of comparisons left for one type argument. A class like
+/// `E implements Comparable<Comparable<? super E>>` leads back to itself; without budget there is no proof.
+fn outside_bound(
+    db: &dyn Db,
+    platform: hir::Platform,
+    ty: &Ty,
+    bound: &Ty,
+    budget: &mut u32,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match (ty, bound) {
+        (Ty::Class(..) | Ty::TypeParam(_) | Ty::Array(_), Ty::Class(class, args)) => {
+            !is_subtype(db, platform, ty, &Ty::class(*class))
+                || find_super_keeping_raw(db, platform, ty, *class).is_some_and(|found| {
+                    found.type_args().len() == args.len()
+                        && found
+                            .type_args()
+                            .iter()
+                            .zip(args.iter())
+                            .any(|(arg, expected)| {
+                                argument_differs(db, platform, arg, expected, budget)
+                            })
+                })
+        }
+        (Ty::Array(a), Ty::Array(b)) => outside_bound(db, platform, a, b, budget),
+        _ => false,
+    }
+}
+
+/// The same proof for one type argument: `expected` does not contain `arg`.
+fn argument_differs(
+    db: &dyn Db,
+    platform: hir::Platform,
+    arg: &Ty,
+    expected: &Ty,
+    budget: &mut u32,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match (arg, expected) {
+        (Ty::Wildcard(_), _) => false,
+        (_, Ty::Wildcard(Wildcard::Extends(upper))) => {
+            outside_bound(db, platform, arg, upper, budget)
+        }
+        (_, Ty::Wildcard(Wildcard::Super(lower))) => {
+            outside_bound(db, platform, lower, arg, budget)
+        }
+        (Ty::Class(a, xs), Ty::Class(b, ys)) => {
+            let (a, b) = (Ty::class(*a), Ty::class(*b));
+            !is_subtype(db, platform, &a, &b)
+                || !is_subtype(db, platform, &b, &a)
+                || (xs.len() == ys.len()
+                    && xs.iter().zip(ys.iter()).any(|(x, y)| {
+                        !y.is_wildcard() && argument_differs(db, platform, x, y, budget)
+                    }))
+        }
+        (Ty::Array(a), Ty::Array(b)) => argument_differs(db, platform, a, b, budget),
+        (Ty::Array(_), Ty::Class(..)) | (Ty::Class(..), Ty::Array(_)) => true,
+        (Ty::Primitive(a), Ty::Primitive(b)) => a != b,
+        _ => false,
+    }
+}
+
 // A dependent declaration bound (U extends T, or List<T>) referring to
 // a wildcard type argument must be checked against its capture variable,
 // not against the wildcard's containment rules. Keep those cases
@@ -7407,6 +7170,9 @@ fn wildcard_args_disjoint(
     }
 }
 
+/// `Box<String>`：写明的类型实参是否在类型参数的上界之内。
+///
+/// 只跳过不确定的那一个实参：含有未知类型、继承链解析不全，或者要看通配符的捕获才能判断。
 fn type_arg_bounds(
     db: &dyn Db,
     platform: hir::Platform,
@@ -7436,10 +7202,12 @@ fn type_arg_bounds(
             Ty::Wildcard(Wildcard::Extends(ty) | Wildcard::Super(ty)) => ty.as_ref(),
             _ => arg,
         };
-        if !matches!(candidate, Ty::Class(..) | Ty::Array(_)) {
+        let wildcard = matches!(arg, Ty::Wildcard(Wildcard::Extends(_) | Wildcard::Super(_)));
+        if !matches!(candidate, Ty::Class(..) | Ty::Array(_))
+            && (wildcard || !matches!(candidate, Ty::TypeParam(_)))
+        {
             continue;
         }
-        let wildcard = matches!(arg, Ty::Wildcard(Wildcard::Extends(_) | Wildcard::Super(_)));
         let param = hir::TypeParamId {
             owner: hir::GenericOwner::Class(class),
             idx: idx as u32,
@@ -7455,10 +7223,11 @@ fn type_arg_bounds(
         {
             continue;
         }
+        let resolved = !wildcard && fully_resolved(db, candidate, &mut Vec::new());
         let clear = if wildcard {
             wildcard_bound_certain(db, candidate)
         } else {
-            !candidate.contains_unknown() && !mentions_type_param(candidate)
+            resolved || (!candidate.contains_unknown() && !mentions_type_param(candidate))
         };
         if !clear {
             continue;
@@ -7470,6 +7239,7 @@ fn type_arg_bounds(
                 }
             }
         }
+        let open = |bound: &Ty| mentions_type_param(candidate) || mentions_type_param(bound);
         for bound in bounds.iter() {
             if wildcard && bound_uses_wildcard_capture(bound, &subst) {
                 continue;
@@ -7477,8 +7247,13 @@ fn type_arg_bounds(
             let bound = bound.subst(&subst);
             let checkable = if wildcard {
                 wildcard_bound_certain(db, &bound)
+            } else if open(&bound) {
+                // The class of `outer.new Inner<T>()` is a member of the type of `outer`, not looked up here
+                resolved
+                    && !has_outer_instance(class_ty)
+                    && fully_resolved(db, &bound, &mut Vec::new())
             } else {
-                !bound.contains_unknown() && !mentions_type_param(&bound)
+                !bound.contains_unknown()
             };
             if !checkable {
                 continue;
@@ -7490,6 +7265,8 @@ fn type_arg_bounds(
                 Ty::Wildcard(Wildcard::Super(lower)) => {
                     invalid_wildcard_lower(db, platform, lower, &bound)
                 }
+                // javac puts the arguments into the bound as written, wildcards included
+                _ if open(&bound) => outside_bound(db, platform, arg, &bound, &mut 64),
                 _ => !is_subtype(db, platform, arg, &bound),
             };
             if invalid {
@@ -7572,6 +7349,17 @@ fn type_arg_shape(db: &dyn Db, ty: &Ty, class_ty: &ast::ClassType, out: &mut Vec
     }
 }
 
+/// `outer.new Inner()` 的外层实例是 `outer`
+fn has_outer_instance(class_ty: &ast::ClassType) -> bool {
+    class_ty.syntax().parent().is_some_and(|parent| {
+        parent.kind() == SyntaxKind::NEW_EXPR
+            && class_ty
+                .syntax()
+                .siblings(syntax::Direction::Prev)
+                .any(|node| ast::Expr::can_cast(node.kind()))
+    })
+}
+
 /// 在静态上下文里用到了外层类的类型参数（`static T value;`、`static List<T> of()`），或者泛型外层类的
 /// 内部类：`Inner` 是 `Outer<T>.Inner` 的简写，同样带着 `T`。
 fn static_type_param(
@@ -7591,15 +7379,7 @@ fn static_type_param(
             _ => return,
         },
         Ty::Class(class, _) => {
-            // `outer.new Inner()` 的外层实例是 `outer`
-            let has_outer = class_ty.syntax().parent().is_some_and(|parent| {
-                parent.kind() == SyntaxKind::NEW_EXPR
-                    && class_ty
-                        .syntax()
-                        .siblings(syntax::Direction::Prev)
-                        .any(|node| ast::Expr::can_cast(node.kind()))
-            });
-            if has_outer {
+            if has_outer_instance(class_ty) {
                 return;
             }
             let Some(owner) = hir::outer_class(db, *class) else {
@@ -7737,9 +7517,9 @@ fn lombok_may_hide_supertype(db: &dyn Db, class: ClassId) -> bool {
 
 /// Lombok 可能让 `@Override` 的方法有得覆写：某个父类型多出了没有合成的同名方法，或者合成的同名方法签名不全。
 fn lombok_may_add_overridden(db: &dyn Db, own: &OwnMethod) -> bool {
-    let supers = hir::all_supers(db, own.hierarchy);
-    let hierarchy = || std::iter::once(own.hierarchy).chain(supers.iter().copied());
-    let overridable = || hierarchy().filter(|class| !(own.root_is_self && *class == own.hierarchy));
+    let supers = hir::all_supers(db, own.class);
+    let hierarchy = || std::iter::once(own.class).chain(supers.iter().copied());
+    let overridable = || supers.iter().copied();
     let same_name = |class: ClassId, matches: &dyn Fn(&hir::MethodData) -> bool| {
         class_data(db, class).is_none_or(|data| {
             data.methods
@@ -9048,7 +8828,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                         .as_ref()
                         .and_then(|body| sema.anonymous_class_of_body(file, body.syntax()));
                     if let Some(class) = anonymous {
-                        let name = Ty::class(class).display(db);
+                        let name = hir::this_ty(db, class).display(db);
                         missing_implementation(
                             db,
                             view.platform,
@@ -9057,26 +8837,6 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                             ty.syntax().text_range(),
                             out,
                         );
-                    } else if is_diamond_type(&ty) {
-                        // 菱形匿名类的父类型要推断：用推断结果做类层面和方法层面的检查
-                        if let Some(body) = body {
-                            let expr = ast::Expr::NewExpr(new_expr.clone());
-                            if let Some(super_ty) = sema.type_of_expr(file, &expr) {
-                                let super_ty = raw_initializer_diamond_supertype(
-                                    db, sema, file, &new_expr, &super_ty,
-                                )
-                                .unwrap_or(super_ty);
-                                anonymous_body_checks(
-                                    db,
-                                    sema,
-                                    file,
-                                    &body,
-                                    &super_ty,
-                                    ty.syntax().text_range(),
-                                    out,
-                                );
-                            }
-                        }
                     }
                 }
             }
@@ -9213,7 +8973,12 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             remaining_modifier_checks(&node, out);
             let id = member_method_id(sema, file, &node);
             if let (Some(id), Some(name)) = (id, method.name()) {
-                let override_range = override_annotation_range(db, sema, file, &method);
+                // 菱形匿名类的非私有方法都当作标了 `@Override`（JLS §15.9.5）
+                let implied = hir::method_data(db, id)
+                    .is_some_and(|m| m.flags.visibility() != Visibility::Private)
+                    && hir::is_diamond_anonymous(db, id.class);
+                let override_range = override_annotation_range(db, sema, file, &method)
+                    .or_else(|| implied.then(|| name.syntax().text_range()));
                 override_checks(
                     db,
                     view.platform,
