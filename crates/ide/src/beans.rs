@@ -2941,6 +2941,7 @@ class Consumer {
             artifact: None,
             spring_active_profiles: profiles,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let make_project = |profiles: Option<Vec<String>>| ProjectGraph {
             modules: vec![

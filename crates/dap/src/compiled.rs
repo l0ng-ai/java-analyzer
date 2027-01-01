@@ -254,6 +254,10 @@ impl Session {
                 }
                 for (i, outer) in enclosing.iter().enumerate() {
                     if let Some((_, field)) = find_field(&vm, outer.class, &first)? {
+                        anyhow::ensure!(
+                            cx.frame.location.method != 0,
+                            crate::evaluator::obsolete_name(&first)
+                        );
                         qualify(
                             enclosing,
                             i,

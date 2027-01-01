@@ -65,6 +65,7 @@ mod cmd {
     pub const TR_FRAMES: (u8, u8) = (11, 6);
     pub const TR_FRAME_COUNT: (u8, u8) = (11, 7);
     pub const TR_SUSPEND_COUNT: (u8, u8) = (11, 12);
+    pub const TR_FORCE_EARLY_RETURN: (u8, u8) = (11, 14);
     pub const TR_IS_VIRTUAL: (u8, u8) = (11, 15);
     pub const AR_LENGTH: (u8, u8) = (13, 1);
     pub const AR_GET_VALUES: (u8, u8) = (13, 2);
@@ -362,12 +363,19 @@ pub struct EventSet {
 /// `(类, 方法)`
 type MethodKey = (u64, u64);
 
+/// 热替换后还在执行的旧方法没有可用的 ID。把 0 发回去查方法信息会让 HotSpot 退出。
+fn method_key(class: u64, method: u64) -> Result<MethodKey, super::JdwpError> {
+    (method != 0)
+        .then_some((class, method))
+        .ok_or(super::JdwpError(error_code::ABSENT_INFORMATION))
+}
+
 /// 一个已连接的目标 JVM。只在会话线程上使用，缓存用 `RefCell`。
 pub struct Vm {
     conn: Arc<Connection>,
     pub sizes: IdSizes,
     classes: RefCell<HashMap<u64, ClassInfo>>,
-    line_tables: RefCell<HashMap<(u64, u64), Rc<LineTable>>>,
+    line_tables: RefCell<HashMap<MethodKey, Rc<LineTable>>>,
     variable_tables: RefCell<HashMap<MethodKey, Rc<Vec<Variable>>>>,
     /// 线程是不是虚拟线程：线程创建后不会变，问过一次就记下
     virtual_threads: RefCell<HashMap<u64, bool>>,
@@ -423,21 +431,25 @@ impl Vm {
     // ---------------------------------------------------------------
 
     pub fn version(&self) -> anyhow::Result<String> {
+        self.version_info().map(|(description, _, _)| description)
+    }
+
+    pub(crate) fn version_info(&self) -> anyhow::Result<(String, String, String)> {
         let data = self.send(cmd::VM_VERSION, Vec::new())?;
         let mut r = Reader::new(&data, self.sizes);
         let description = r.string()?;
-        Ok(description.lines().next().unwrap_or_default().to_owned())
+        let _major = r.i32()?;
+        let _minor = r.i32()?;
+        Ok((
+            description.lines().next().unwrap_or_default().to_owned(),
+            r.string()?,
+            r.string()?,
+        ))
     }
 
     /// The JVM implementation name from VirtualMachine.Version, not the JDWP agent description.
     pub fn vm_name(&self) -> anyhow::Result<String> {
-        let data = self.send(cmd::VM_VERSION, Vec::new())?;
-        let mut r = Reader::new(&data, self.sizes);
-        let _description = r.string()?;
-        let _major = r.i32()?;
-        let _minor = r.i32()?;
-        let _version = r.string()?;
-        r.string()
+        self.version_info().map(|(_, _, name)| name)
     }
 
     /// 已加载的、签名完全相同的类：`(类型标签, 类型 ID, 状态)`。
@@ -732,6 +744,12 @@ impl Vm {
         self.send(cmd::TR_STOP, w.finish()).map(drop)
     }
 
+    pub fn force_early_return(&self, thread: u64, value: &Value) -> anyhow::Result<()> {
+        let mut w = self.writer();
+        w.object(thread).value(value);
+        self.send(cmd::TR_FORCE_EARLY_RETURN, w.finish()).map(drop)
+    }
+
     pub fn thread_resume(&self, thread: u64) -> anyhow::Result<()> {
         let mut w = self.writer();
         w.object(thread);
@@ -865,7 +883,9 @@ impl Vm {
                         wants.push(Want::Methods(class));
                     }
                 }
-                let method = (class, location.method);
+                let Ok(method) = method_key(class, location.method) else {
+                    continue;
+                };
                 if seen_methods.insert(method) && !line_tables.contains_key(&method) {
                     wants.push(Want::LineTable(method));
                 }
@@ -1014,6 +1034,7 @@ impl Vm {
     }
 
     pub fn method(&self, class: u64, method: u64) -> anyhow::Result<Option<MethodInfo>> {
+        method_key(class, method)?;
         Ok(self
             .methods(class)?
             .iter()
@@ -1355,7 +1376,8 @@ impl Vm {
         method: u64,
         empty_on_error: bool,
     ) -> anyhow::Result<Rc<LineTable>> {
-        if let Some(table) = self.line_tables.borrow().get(&(class, method)) {
+        let key = method_key(class, method)?;
+        if let Some(table) = self.line_tables.borrow().get(&key) {
             return Ok(table.clone());
         }
         let mut w = self.writer();
@@ -1402,7 +1424,8 @@ impl Vm {
 
     /// 局部变量表。编译时没有 `-g`（或 `-g:vars`）时返回 `ABSENT_INFORMATION` 错误。
     pub fn variable_table(&self, class: u64, method: u64) -> anyhow::Result<Rc<Vec<Variable>>> {
-        if let Some(table) = self.variable_tables.borrow().get(&(class, method)) {
+        let key = method_key(class, method)?;
+        if let Some(table) = self.variable_tables.borrow().get(&key) {
             return Ok(table.clone());
         }
         let mut w = self.writer();
@@ -1422,9 +1445,7 @@ impl Vm {
             });
         }
         let vars = Rc::new(vars);
-        self.variable_tables
-            .borrow_mut()
-            .insert((class, method), vars.clone());
+        self.variable_tables.borrow_mut().insert(key, vars.clone());
         Ok(vars)
     }
 
@@ -1434,6 +1455,7 @@ impl Vm {
         class: u64,
         method: u64,
     ) -> anyhow::Result<Vec<(u64, i32, String)>> {
+        method_key(class, method)?;
         let mut w = self.writer();
         w.ref_type(class).method(method);
         let data = self.send(cmd::M_VARIABLE_TABLE_WITH_GENERIC, w.finish())?;

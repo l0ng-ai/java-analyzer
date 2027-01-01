@@ -946,7 +946,7 @@ pub(crate) fn rename(
                 add_declaration(&member_def, &mut items);
             }
             overload::check(db, window, &family, new_name)?;
-            // 菱形匿名类里的覆写（没有登记成类，覆写链里没有它们）
+            // `outer.new Inner<>() {}` 里的覆写（没有登记成类，覆写链里没有它们）
             for (file, member) in
                 crate::navigation::diamond_anonymous_overrides(db, window, &family)
             {

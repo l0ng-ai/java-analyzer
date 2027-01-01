@@ -266,6 +266,30 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   importing never runs the generator or evaluates its output providers. Nothing extra is imported when the
   source set also has a lazy or a Groovy directory, or before Gradle 6.3. A directory that two
   modules compile this way belongs to one of them and is resolved with that module's libraries.
+- **Classes written in another language of the project** (Kotlin, Scala, Groovy, AspectJ) are read from
+  the output directories of the modules, so they are the ones of the last build. Before the first
+  build they are unresolved, a member added since is not found, and a class whose source was deleted
+  is found until the build removes it. Only a class file is used whose `SourceFile` attribute names a
+  file that is not `.java`, and only when no module has a Java source for the class.
+  - A new build is noticed within seconds, and in projects with thousands of packages within about half
+    a minute. Some changes only count with the next change in the same directory, or when the project is
+    opened again: a class file from Java that is overwritten with one from another language, as when a
+    Java class of a Maven project is rewritten in Kotlin, and a deleted Java source whose class is also
+    there from another language. A `X$.class` that is added without `X.class` waits until another class
+    changes. A project without a build tool only uses the output directories that it had when it was
+    opened, and still finds a deleted class while its decompiled file is open.
+  - They are visible like the sources of their module. The classes that a Gradle project compiles in
+    other source sets that are not tests, such as `jmh`, are visible to its main code. When a module
+    depends on an older version of another module that is also open, it also sees the classes of the
+    modules that only the open version depends on, and one of them can hide a class with the same name.
+    Using a class of a module without a `module-info.java` in a named module, or importing a whole
+    package that is not exported, is not reported. Test classes in a `test-jar` that main code depends on
+    are only visible to test code. A type in the signature of such a class that its module does not see
+    is unknown, and uses of it are not checked.
+  - The classes in a directory that an editor sends with `java-analyzer/replaceLibraries` go first. The
+    signature of another class in the same output directory can still mean the older copy there. With
+    several JDKs, a module finds the classes in its own output directory even if the editor sends the
+    directory to other modules only. A directory sent through a symbolic link is also checked for changes.
 - **Directories compiled by several modules**: a Gradle module can compile source directories that
   belong to another module (`compileJava { source "../new/src/main/java" }`,
   `srcDir "../new/src/main/java"`). In that module, and in modules that depend on it, uses of

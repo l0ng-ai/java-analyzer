@@ -7,7 +7,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Context;
@@ -15,7 +15,7 @@ use base_db::{
     DependencyTarget, ModuleId, ProjectGraph, SourceRootKind, WindowFiles, WindowProject,
     WindowScope,
 };
-use classfile::{ClassContainer as _, FileStamp};
+use classfile::{ClassContainer as _, CompiledFrom, FileStamp};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
@@ -169,7 +169,168 @@ pub enum Task {
 /// Only stat the archives already on the class path. Watching entire external
 /// Maven/Gradle repositories (or registering thousands of native watches) is
 /// unnecessary, and client watchers are usually limited to the workspace.
-pub(crate) type ArchiveStamps = FxHashMap<PathBuf, Option<FileStamp>>;
+pub(crate) type JarStamps = FxHashMap<PathBuf, Option<FileStamp>>;
+
+pub(crate) struct ArchiveStamps {
+    jars: JarStamps,
+    outputs: Vec<OutputStamps>,
+    /// The index of the output directory to check next
+    next_output: usize,
+}
+
+impl ArchiveStamps {
+    /// A check stops after the output directory with which it has looked at this many files and
+    /// directories, and the next one goes on: large projects have thousands, and most never have a class
+    /// that counts.
+    const CHECKED: usize = 1000;
+
+    /// Adds the files in the output directories that `class_path` was read from.
+    fn add_files(&mut self, class_path: &base_db::ClassPaths) {
+        let outputs = self.outputs.iter_mut();
+        let mut outputs: FxHashMap<PathBuf, &mut OutputStamps> =
+            outputs.map(|output| (output.dir.clone(), output)).collect();
+        for (dir, file, stamp) in class_path.watched_files() {
+            if let Some(output) = outputs.get_mut(dir) {
+                output.files.insert(file, Some(stamp));
+            }
+        }
+    }
+
+    /// The output directories that changed, among the ones whose turn it is.
+    pub(crate) fn changed_outputs(&mut self) -> Vec<PathBuf> {
+        let mut changed = Vec::new();
+        let mut checked = 0;
+        let count = self.outputs.len();
+        for _ in 0..count {
+            let output = &mut self.outputs[self.next_output];
+            self.next_output = (self.next_output + 1) % count;
+            if output.update() {
+                changed.push(output.dir.clone());
+            }
+            checked += output.packages.len() + output.files.len();
+            if checked >= Self::CHECKED {
+                break;
+            }
+        }
+        changed
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    FileStamp::new(&std::fs::metadata(path).ok()?)
+}
+
+/// `None` also for a directory that has just changed, to read it again at the next check: the clock of a
+/// file system has steps, up to 16 ms on Windows, so its time can stay the same when more is added.
+fn dir_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    let age = meta.modified().ok()?.elapsed();
+    let is_new = age.is_ok_and(|age| age < DIR_TIME_STEP);
+    (!is_new).then(|| FileStamp::new(meta))?
+}
+
+const DIR_TIME_STEP: Duration = Duration::from_millis(100);
+
+/// What tells whether a build changed the classes of other languages in an output directory.
+#[derive(Clone)]
+pub(crate) struct OutputStamps {
+    dir: PathBuf,
+    /// `dir`, which may not exist yet, and the directories of the packages in it that were found so far
+    packages: Vec<PackageStamp>,
+    /// The files of the classes on the class path. A build can write one again in place
+    files: JarStamps,
+    /// The class path was read after this
+    since: SystemTime,
+}
+
+#[derive(Clone)]
+struct PackageStamp {
+    dir: PathBuf,
+    stamp: Option<FileStamp>,
+    /// Not checked yet, and there when the class path was read unless it changed later
+    is_initial: bool,
+}
+
+impl OutputStamps {
+    /// Made before the class path is read. Only looks at the directories when they are first checked, so
+    /// it costs an import nothing.
+    pub(crate) fn new(dir: PathBuf) -> OutputStamps {
+        let root = PackageStamp {
+            dir: dir.clone(),
+            stamp: None,
+            is_initial: true,
+        };
+        OutputStamps {
+            dir,
+            packages: vec![root],
+            files: JarStamps::default(),
+            since: SystemTime::now(),
+        }
+    }
+
+    /// Whether the class path may have to change. Java classes do not count.
+    pub(crate) fn update(&mut self) -> bool {
+        let replace = |previous: &mut Option<FileStamp>, current| {
+            std::mem::replace(previous, current) != current
+        };
+        let mut changed = false;
+        for (file, stamp) in &mut self.files {
+            changed |= replace(stamp, file_stamp(file));
+        }
+        let mut next = 0;
+        while next < self.packages.len() {
+            let package = &mut self.packages[next];
+            next += 1;
+            let meta = std::fs::metadata(&package.dir).ok();
+            let is_initial = std::mem::take(&mut package.is_initial);
+            if !replace(&mut package.stamp, meta.as_ref().and_then(dir_stamp)) {
+                continue;
+            }
+            // Then its classes were read with the class path
+            let is_unchanged = is_initial
+                && meta
+                    .and_then(|meta| meta.modified().ok())
+                    .is_some_and(|time| {
+                        let before = self.since.duration_since(time);
+                        before.is_ok_and(|before| before > DIR_TIME_STEP)
+                    });
+            for entry in std::fs::read_dir(&package.dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                if is_unchanged && !is_dir {
+                    continue;
+                }
+                let path = entry.path();
+                if is_dir {
+                    if is_unchanged || !self.packages.iter().any(|known| known.dir == path) {
+                        // Without a stamp, to look into it next
+                        self.packages.push(PackageStamp {
+                            dir: path,
+                            stamp: None,
+                            is_initial: is_unchanged,
+                        });
+                    }
+                } else if !changed && !self.files.contains_key(&path) {
+                    let name = entry.file_name();
+                    let name = name.to_str().and_then(|name| name.strip_suffix(".class"));
+                    // A nested class counts when its top level class does
+                    let may_count = name.is_some_and(|name| match name.split_once('$') {
+                        Some((outer, _)) => {
+                            let outer = path.with_file_name(format!("{outer}.class"));
+                            self.files.contains_key(&outer)
+                        }
+                        None => true,
+                    });
+                    changed = may_count
+                        && classfile::compiled_from(&self.dir, &path) != CompiledFrom::Java;
+                }
+            }
+        }
+        changed
+    }
+}
 
 fn archive_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
@@ -191,18 +352,27 @@ fn archive_stamps(graph: &ProjectGraph) -> ArchiveStamps {
         .map(PathBuf::as_path)
         .chain(artifacts)
         .collect();
-    jars.into_iter()
-        .filter(|jar| !jar.is_dir())
-        .map(|jar| (jar.to_owned(), archive_stamp(jar)))
-        .collect()
+    let jars = jars.into_iter().filter(|jar| !jar.is_dir());
+    let outputs = graph.modules.iter().flat_map(|m| &m.output_dirs);
+    let outputs: FxHashSet<&PathBuf> = outputs.map(|dir| &dir.path).collect();
+    ArchiveStamps {
+        jars: jars
+            .map(|jar| (jar.to_owned(), archive_stamp(jar)))
+            .collect(),
+        outputs: outputs
+            .into_iter()
+            .map(|dir| OutputStamps::new(dir.clone()))
+            .collect(),
+        next_output: 0,
+    }
 }
 
 /// Without the jars that hold only classes of the modules: they are not on the class path, and every
 /// build writes them. A jar that does not exist yet, or is only half written, may be a repackaged one.
 pub(crate) fn watched_archives(
-    mut stamps: ArchiveStamps,
+    mut stamps: JarStamps,
     class_paths: &base_db::ClassPaths,
-) -> ArchiveStamps {
+) -> JarStamps {
     let on_class_path: FxHashSet<&Path> = (0..class_paths.container_count() as u32)
         .filter_map(|container| class_paths.container_path_at(container))
         .collect();
@@ -240,7 +410,7 @@ fn source_archive_keys(
 /// stamps as the classfile index cache and opens no archive handles (important
 /// when Maven renames a SNAPSHOT on Windows).
 fn watch_archives(mut stamps: ArchiveStamps, tx: Sender<Task>) -> Option<Sender<()>> {
-    if stamps.is_empty() {
+    if stamps.jars.is_empty() && stamps.outputs.is_empty() {
         return None;
     }
     let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
@@ -251,8 +421,8 @@ fn watch_archives(mut stamps: ArchiveStamps, tx: Sender<Task>) -> Option<Sender<
                 stopped.recv_timeout(Duration::from_secs(2)),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout)
             ) {
-                let mut changed = Vec::new();
-                for (path, previous) in &mut stamps {
+                let mut changed = stamps.changed_outputs();
+                for (path, previous) in &mut stamps.jars {
                     let current = archive_stamp(path);
                     if current != *previous {
                         *previous = current;
@@ -1129,8 +1299,9 @@ impl GlobalState {
             .flat_map(|module| &self.project.module(*module).repackaged_jars)
             .map(|(jar, _)| jar.as_path())
             .chain(own.modules.iter().flat_map(|module| {
-                let module = self.project.module(*module);
-                self.project.artifacts_used_by(module)
+                let data = self.project.module(*module);
+                let outputs = self.project.outputs_seen_by(*module, true);
+                self.project.artifacts_used_by(data).chain(outputs)
             }))
             .collect();
         if !repackaged.is_empty() {
@@ -2830,15 +3001,23 @@ impl GlobalState {
             .flatten()
     }
 
-    fn watch_class_path(&mut self, stamps: ArchiveStamps) {
+    fn watch_class_path(&mut self, mut stamps: ArchiveStamps) {
+        // An editor that sends an output directory as a library also sends its changes
+        let libraries: FxHashSet<&Path> = (0..self.class_path.container_count() as u32)
+            .filter(|container| !self.class_path.is_repackaged_container(*container))
+            .filter_map(|container| self.class_path.container_path_at(container))
+            .collect();
+        let is_library = |output: &OutputStamps| libraries.contains(output.dir.as_path());
+        stamps.outputs.retain(|output| !is_library(output));
+        stamps.add_files(&self.class_path);
         // An artifact with nothing but the classes of its module may get more in the next build
         let modules = self.project.modules.iter();
         let artifacts: FxHashSet<&Path> = modules.filter_map(|m| m.artifact.as_deref()).collect();
-        let (artifacts, others): (ArchiveStamps, ArchiveStamps) = stamps
+        let (artifacts, others): (JarStamps, JarStamps) = std::mem::take(&mut stamps.jars)
             .into_iter()
             .partition(|(jar, _)| artifacts.contains(jar.as_path()));
-        let mut stamps = watched_archives(others, &self.class_path);
-        stamps.extend(artifacts);
+        stamps.jars = watched_archives(others, &self.class_path);
+        stamps.jars.extend(artifacts);
         self.archive_watcher = watch_archives(stamps, self.task_tx.clone());
     }
 
@@ -2846,6 +3025,13 @@ impl GlobalState {
     fn is_class_path_entry(&self, path: &Path) -> bool {
         if self.class_path.container_index(path).is_some() {
             return true;
+        }
+        // The first class of another language may be new
+        if path.extension().is_none_or(|ext| ext != "java") {
+            let mut outputs = self.project.modules.iter().flat_map(|m| &m.output_dirs);
+            if outputs.any(|dir| dir.path == path) {
+                return true;
+            }
         }
         // A repackaged jar may be new. The list is long, and most of the changed files are sources
         if path.extension().is_some_and(|ext| ext == "jar") {
@@ -2905,7 +3091,10 @@ impl GlobalState {
         self.watch_class_path(archive_stamps);
         // 物化过的库源码桩来自旧的类，重新打开时再生成
         self.libraries.clear();
+        // The containers behind one that appeared or disappeared have another index
+        let kinds = self.file_kinds(|path| self.libraries.is_library_path(path));
         self.host.apply_change(Change {
+            kinds,
             class_paths: Some(class_path),
             ..Change::default()
         });
@@ -3022,15 +3211,18 @@ impl GlobalState {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|id, _| !withdrawn.contains(id));
         }
-        let kinds: Vec<(FileId, FileKind)> = {
-            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
-            vfs.iter()
-                .filter(|(_, path)| !vfs::is_resource_file(path))
-                .filter_map(|(id, path)| Some((id, self.file_kind(path)?)))
-                .collect()
-        };
+        let kinds = self.file_kinds(|path| !vfs::is_resource_file(path));
         let (files, opened, resources, _) = self.take_file_changes();
         (kinds, files, opened, resources)
+    }
+
+    /// The current roles of the files whose path is `wanted`.
+    fn file_kinds(&self, wanted: impl Fn(&Path) -> bool) -> Vec<(FileId, FileKind)> {
+        let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+        vfs.iter()
+            .filter(|(_, path)| wanted(path))
+            .filter_map(|(id, path)| Some((id, self.file_kind(path)?)))
+            .collect()
     }
 
     // ------------------------------------------------------------------
@@ -4978,7 +5170,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 重新打包的 jar 不在库的编号里：有用到它的模块的窗口才看得到里面的类。
+    /// A check looks at some of the output directories, and the next one goes on. A nested class counts when
+    /// its top level class is on the class path.
+    #[test]
+    fn output_directories_are_checked_in_turn() {
+        let dir = std::env::temp_dir().join(format!("ja-output-turns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let class = |name: &str| crate::tests::other_languages::class(name, "a", Some("A.kt"));
+        let outputs = [0, 1, 2].map(|output| {
+            let output = dir.join(output.to_string());
+            for package in 0..ArchiveStamps::CHECKED * 6 / 10 {
+                std::fs::create_dir_all(output.join(format!("p{package}"))).unwrap();
+            }
+            std::fs::write(output.join("p0/A.class"), class("p0/A")).unwrap();
+            output
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let mut stamps = ArchiveStamps {
+            jars: JarStamps::default(),
+            outputs: outputs.iter().cloned().map(OutputStamps::new).collect(),
+            next_output: 0,
+        };
+        for output in &mut stamps.outputs {
+            let file = output.dir.join("p0/A.class");
+            let stamp = file_stamp(&file);
+            output.files.insert(file, stamp);
+        }
+        for name in ["A$In", "B$In"] {
+            let file = format!("p0/{name}.class");
+            std::fs::write(outputs[2].join(file), class(&format!("p0/{name}"))).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            let checks = [(); 3].map(|()| stamps.changed_outputs());
+            let expected = [outputs[2].clone()];
+            let expected = if name == "A$In" { &expected[..] } else { &[] };
+            assert_eq!(checks.concat(), expected);
+            // Read again: it is on the class path now
+            let nested = outputs[2].join("p0/A$In.class");
+            let stamp = file_stamp(&nested);
+            stamps.outputs[2].files.insert(nested, stamp);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first check looks at what the class path was read from: only what a build wrote since counts.
+    #[test]
+    fn first_check_of_an_output_directory_only_finds_later_builds() {
+        let dir = std::env::temp_dir().join(format!("ja-first-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = dir.join("out");
+        let write = |name: &str| {
+            let file = output.join(format!("{name}.class"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let class = crate::tests::other_languages::class(name, "a", Some("A.kt"));
+            std::fs::write(file, class).unwrap();
+        };
+        // Also has a Java source, for example: it is not on the class path, and that is no change
+        write("p/q/A");
+        std::thread::sleep(Duration::from_millis(300));
+        let before = OutputStamps::new(output.clone());
+        assert!(!before.clone().update());
+        write("p/q/B");
+        std::thread::sleep(Duration::from_millis(200));
+        let mut later = before.clone();
+        assert!(later.update());
+        assert!(!later.update());
+        std::fs::remove_file(output.join("p/q/B.class")).unwrap();
+        // A package that is moved here keeps its old time
+        std::thread::sleep(Duration::from_millis(300));
+        let moved = OutputStamps::new(output.clone());
+        assert!(!moved.clone().update());
+        std::fs::rename(output.join("p/q"), output.join("p/r")).unwrap();
+        let class = crate::tests::other_languages::class("p/r/A", "a", Some("A.kt"));
+        std::fs::write(output.join("p/r/A.class"), class).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(moved.clone().update());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重新打包的 jar 和输出目录里别的语言的类不在库的编号里：有用到它的模块的窗口才看得到里面的类。
     #[test]
     fn scopes_include_the_repackaged_jars_of_their_modules() {
         let dir = std::env::temp_dir().join(format!("ja-repackaged-scope-{}", std::process::id()));
@@ -5001,6 +5270,14 @@ mod tests {
         };
         let mut loaded = project_model::load_window_projects(&windows, &options);
         loaded.graph.modules[0].repackaged_jars = vec![(jar, base_db::Scope::Compile)];
+        let output = roots[0].join("out");
+        std::fs::create_dir_all(output.join("lib")).unwrap();
+        let class = crate::tests::other_languages::class("lib/OnlyKotlin", "make", Some("A.kt"));
+        std::fs::write(output.join("lib/OnlyKotlin.class"), class).unwrap();
+        loaded.graph.modules[0].output_dirs = vec![base_db::SourceRoot {
+            path: output,
+            kind: base_db::SourceRootKind::Main,
+        }];
         let config = Config::new(
             &lsp_types::ClientCapabilities::default(),
             &serde_json::Value::Null,
@@ -5023,8 +5300,10 @@ mod tests {
         state.update_scopes();
         for (client, expected) in [(0, 1), (1, 0)] {
             let analysis = state.host.analysis(state.scope_of(Some(ClientId(client))));
-            let symbols = analysis.workspace_symbols("OnlyRepackaged", 10).unwrap();
-            assert_eq!(symbols.len(), expected, "{client}");
+            for class in ["OnlyRepackaged", "OnlyKotlin"] {
+                let symbols = analysis.workspace_symbols(class, 10).unwrap();
+                assert_eq!(symbols.len(), expected, "{client} {class}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

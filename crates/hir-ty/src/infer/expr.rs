@@ -680,6 +680,67 @@ fn involves_raw_bound(
     }
 }
 
+/// What the target type says about the type parameters of an interface diamond.
+#[derive(Default)]
+struct DiamondConstraints {
+    exact: Vec<(TypeParamId, Ty)>,
+    lower: Vec<(TypeParamId, Ty)>,
+    upper: Vec<(TypeParamId, Ty)>,
+}
+
+impl DiamondConstraints {
+    fn ids(&self) -> impl Iterator<Item = TypeParamId> + '_ {
+        [&self.exact, &self.lower, &self.upper]
+            .into_iter()
+            .flatten()
+            .map(|(id, _)| *id)
+    }
+
+    /// `arg` is contained in `target` (JLS 18.2.3). `None` when it is not reduced here.
+    fn contained(&mut self, owner: GenericOwner, arg: &Ty, target: &Ty) -> Option<()> {
+        if !arg.mentions_params_where(&|p| p.owner == owner) {
+            return Some(());
+        }
+        match (arg, target) {
+            (_, Ty::Wildcard(Wildcard::Unbounded)) => {}
+            (_, Ty::Wildcard(Wildcard::Capture { .. })) => return None,
+            (Ty::TypeParam(id), Ty::Wildcard(Wildcard::Extends(bound))) => {
+                self.upper.push((*id, (**bound).clone()));
+            }
+            (Ty::TypeParam(id), Ty::Wildcard(Wildcard::Super(bound))) => {
+                self.lower.push((*id, (**bound).clone()));
+            }
+            (Ty::TypeParam(id), exact) => self.exact.push((*id, exact.clone())),
+            (_, Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound))) => {
+                self.contained(owner, arg, bound)?;
+            }
+            (Ty::Class(class, args), Ty::Class(target, targets))
+                if class == target && args.len() == targets.len() =>
+            {
+                for (arg, target) in args.iter().zip(targets.iter()) {
+                    // equal type arguments: a wildcard equals only a wildcard
+                    if matches!(arg, Ty::Wildcard(_)) || matches!(target, Ty::Wildcard(_)) {
+                        return None;
+                    }
+                    self.contained(owner, arg, target)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+/// The type every constraint on `id` names; the outer `None` when they differ.
+fn one_of(constraints: &[(TypeParamId, Ty)], id: TypeParamId) -> Option<Option<Ty>> {
+    let mut types = constraints
+        .iter()
+        .filter(|(p, _)| *p == id)
+        .map(|(_, ty)| ty);
+    let first = types.next();
+    types.all(|ty| Some(ty) == first).then(|| first.cloned())
+}
+
 /// 没有写明类型实参的菱形构造 `new Foo<>(..)`（匿名类除外）。它在调用上下文里是多态
 /// 表达式（JLS §15.9），类型实参要和外层调用的目标类型一起推断。
 fn is_diamond_new_expr(arg: &ast::Expr) -> bool {
@@ -1401,7 +1462,7 @@ impl InferCtx<'_> {
                 }
                 current = hir_def::outer_class(db, site);
                 if let Some(outer) = current {
-                    site_ty = this_ty(db, outer);
+                    site_ty = self.enclosing_this_ty(outer);
                 }
             }
         }
@@ -1935,7 +1996,7 @@ impl InferCtx<'_> {
                 && p.first_child().is_some_and(|first| first == outer)
         });
         match self.class_of_body(&body) {
-            Some(class) if is_receiver => this_ty(db, class),
+            Some(class) if is_receiver => crate::lower::anonymous_ty(db, class, &result),
             _ => result,
         }
     }
@@ -2343,6 +2404,27 @@ impl InferCtx<'_> {
             })
     }
 
+    /// 第 `depth` 层找到的 `field` 也是更里面某一层的父类型声明的，只是被中间一个类的私有同名字段挡住：
+    /// javac 按里面那层的类型实参算它的类型。
+    fn inner_field_ty(&self, depth: usize, field: hir_def::FieldId) -> Option<Ty> {
+        let db = self.db;
+        let flags = crate::lower::field_flags(db, field)?;
+        // a package-private field may not be inherited through a class of another package
+        if flags.is_static()
+            || matches!(
+                flags.visibility(),
+                hir_def::Visibility::Private | hir_def::Visibility::Package
+            )
+        {
+            return None;
+        }
+        self.frames[depth + 1..].iter().rev().find_map(|inner| {
+            let sup = crate::subtype::find_super(db, self.platform, &inner.this_ty, field.class)?;
+            let subst = Subst::for_member_access(db, self.platform, field.class, sup.type_args());
+            Some(crate::lower::field_ty(db, field).subst(&subst))
+        })
+    }
+
     fn resolve_simple_name(&mut self, name_ref: &ast::NameRef) -> Value {
         let db = self.db;
         let name = name_ref.text();
@@ -2371,7 +2453,7 @@ impl InferCtx<'_> {
                     self.result
                         .resolutions
                         .insert(range, Resolution::Field(field.id));
-                    return Value::Ty(field.ty);
+                    return Value::Ty(self.inner_field_ty(depth, field.id).unwrap_or(field.ty));
                 }
                 InheritedField::Ambiguous => {
                     self.diagnostic(range, InferDiagnosticKind::AmbiguousField { name });
@@ -2691,6 +2773,18 @@ impl InferCtx<'_> {
                 .frames
                 .last()
                 .is_some_and(|frame| frame.anonymous && frame.this_ty == *ty)
+    }
+
+    /// The type of `this` in `class`, which encloses the current position: the arguments of the supertype of an
+    /// anonymous class with a diamond are known to its frame only.
+    fn enclosing_this_ty(&self, class: ClassId) -> Ty {
+        self.frames
+            .iter()
+            .rev()
+            .map(|frame| &frame.this_ty)
+            .find(|ty| ty.as_class() == Some(class))
+            .cloned()
+            .unwrap_or_else(|| this_ty(self.db, class))
     }
 
     /// The type of `this`. The body of an anonymous class with a diamond is inferred again once it is known.
@@ -3558,7 +3652,7 @@ impl InferCtx<'_> {
                 let Some(enclosing) = hir_def::outer_class(db, site) else {
                     break;
                 };
-                site_ty = this_ty(db, enclosing);
+                site_ty = self.enclosing_this_ty(enclosing);
             }
         }
         false
@@ -3639,7 +3733,10 @@ impl InferCtx<'_> {
         if candidates.is_empty() {
             self.infer_args_untargeted(args);
             return if diamond {
-                diamond_fallback()
+                is_interface
+                    .then(|| self.diamond_interface_ty(class, &generic, args.syntax(), expected))
+                    .flatten()
+                    .unwrap_or_else(diamond_fallback)
             } else {
                 class_ty.clone()
             };
@@ -3727,6 +3824,106 @@ impl InferCtx<'_> {
             None if diamond => diamond_fallback(),
             None => class_ty.clone(),
         }
+    }
+
+    /// The type of `new I<>() { .. }` for an interface `I`: it has no constructor, so only the target and the
+    /// declared bounds constrain the arguments (JLS 15.9.3, 18.5.1). `None` when one of them is not certain.
+    fn diamond_interface_ty(
+        &self,
+        class: ClassId,
+        generic: &Ty,
+        args: &SyntaxNode,
+        expected: Option<&Ty>,
+    ) -> Option<Ty> {
+        let db = self.db;
+        let owner = GenericOwner::Class(class);
+        let own = class_header(db, class)?.type_params.len();
+        let mut constraints = DiamondConstraints::default();
+        match expected {
+            // an argument or a result of a lambda gets its target later
+            None => {
+                let mut outer = args.parent()?;
+                while let Some(parent) = outer
+                    .parent()
+                    .filter(|p| p.kind() == SyntaxKind::PAREN_EXPR)
+                {
+                    outer = parent;
+                }
+                if !matches!(
+                    outer.parent()?.kind(),
+                    SyntaxKind::VARIABLE_DECLARATOR
+                        | SyntaxKind::EXPR_STMT
+                        | SyntaxKind::METHOD_CALL
+                        | SyntaxKind::FIELD_ACCESS
+                ) {
+                    return None;
+                }
+            }
+            Some(Ty::Class(target, target_args)) => {
+                let sup =
+                    crate::subtype::find_super_keeping_raw(db, self.platform, generic, *target);
+                if let Some(sup) = sup.filter(|sup| sup.type_args().len() == target_args.len()) {
+                    for (arg, target) in sup.type_args().iter().zip(target_args.iter()) {
+                        constraints.contained(owner, arg, target)?;
+                    }
+                }
+            }
+            Some(_) => return None,
+        }
+        let param = |idx: usize| TypeParamId {
+            owner,
+            idx: idx as u32,
+        };
+        let below = |a: &Ty, b: &Ty| crate::subtype::is_subtype(db, self.platform, a, b);
+        let mut known = Subst::empty();
+        // a declared bound may name another parameter: that one has to be known first
+        for _ in 0..own {
+            for id in (0..own)
+                .map(param)
+                .filter(|id| !known.contains(*id))
+                .collect::<Vec<_>>()
+            {
+                let bounds = type_param_bounds_from(db, self.platform, id);
+                let solved = if let Some(exact) = one_of(&constraints.exact, id)? {
+                    exact
+                } else if let Some(lower) = one_of(&constraints.lower, id)? {
+                    lower
+                } else {
+                    // a parameter bounded by this one and fixed by the target would be a lower bound
+                    let bounds_a_fixed_one = constraints.ids().any(|other| {
+                        other != id
+                            && type_param_bounds_from(db, self.platform, other)
+                                .iter()
+                                .any(|bound| bound.mentions_params_where(&|p| p == id))
+                    });
+                    if bounds_a_fixed_one {
+                        return None;
+                    }
+                    let declared = match bounds.as_slice() {
+                        [] => Ty::object(db, self.platform),
+                        [bound] => bound.subst(&known),
+                        _ => return None,
+                    };
+                    if declared.mentions_params_where(&|p| p.owner == owner) {
+                        continue;
+                    }
+                    match one_of(&constraints.upper, id)? {
+                        Some(upper) if below(&upper, &declared) => upper,
+                        Some(upper) if !below(&declared, &upper) => return None,
+                        _ => declared,
+                    }
+                };
+                known.set(id, solved);
+            }
+        }
+        let mut solved = (0..own)
+            .map(|idx| known.get(param(idx)).cloned())
+            .collect::<Option<Vec<Ty>>>()?;
+        if solved.is_empty() || solved.iter().any(Ty::contains_unknown) {
+            return None;
+        }
+        solved.extend(generic.type_args().iter().skip(own).cloned());
+        Some(Ty::Class(class, solved.into()))
     }
 
     /// 菱形构造的类型实参是在决议之后才由实参、目标类型定下来的，`finish_call` 记下的

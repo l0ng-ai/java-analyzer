@@ -163,6 +163,21 @@ pub(crate) fn find_field(
     Ok(None)
 }
 
+/// 局部变量读不到的原因。
+fn no_locals(frame: &FrameRef) -> &'static str {
+    if frame.location.method == 0 {
+        trs!(
+            "无法读取旧方法的局部变量",
+            "Unavailable in an obsolete method"
+        )
+    } else {
+        trs!(
+            "没有局部变量信息（编译时加上 -g）",
+            "No local variable information (compile with -g)"
+        )
+    }
+}
+
 impl Session {
     pub(crate) fn describe(&self, vm: &Vm, value: &Value, declared: Option<&str>) -> Described {
         match self.try_describe(vm, value, declared) {
@@ -603,10 +618,7 @@ impl Session {
                     }
                     None => result.push(json!({
                         "name": trs!("<局部变量>", "<local variables>"),
-                        "value": trs!(
-                            "没有局部变量信息（编译时加上 -g）",
-                            "No local variable information (compile with -g)"
-                        ),
+                        "value": no_locals(&frame),
                         "variablesReference": 0,
                     })),
                 }
@@ -905,10 +917,7 @@ impl Session {
             VarRef::Locals(frame) => {
                 let var = self
                     .visible_locals(&vm, &frame)?
-                    .context(trs!(
-                        "没有局部变量信息（编译时加上 -g）",
-                        "No local variable information (compile with -g)"
-                    ))?
+                    .context(no_locals(&frame))?
                     .into_iter()
                     .find(|v| v.name == name)
                     .with_context(|| tr!("不能修改 `{name}`", "Cannot modify `{name}`"))?;

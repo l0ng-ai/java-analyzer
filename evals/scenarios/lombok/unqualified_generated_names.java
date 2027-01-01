@@ -107,7 +107,7 @@ class Bodies {
     Object list = new ArrayList<>() {
         @Getter @Accessors(prefix = PREFIX) int storedCount;
 
-        int count() { return getCount(); }
+        private int count() { return getCount(); }
     };
 
     factory.Range range() { return of(); }

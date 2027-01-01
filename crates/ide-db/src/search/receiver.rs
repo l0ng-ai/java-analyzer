@@ -131,7 +131,7 @@ impl<'a> ReceiverFilter<'a> {
             })
     }
 
-    /// 外围各层类，由内到外；有一层认不出来（菱形匿名类等）时为 `None`。
+    /// 外围各层类，由内到外；有一层认不出来（`outer.new Inner() {}` 等）时为 `None`。
     fn enclosing_classes(&self, sema: &Semantics<'_>, node: &SyntaxNode) -> Option<Vec<ClassId>> {
         let mut res = Vec::new();
         for ancestor in node.ancestors() {

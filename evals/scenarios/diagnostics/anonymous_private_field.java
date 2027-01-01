@@ -81,6 +81,13 @@ class Slot<A> {
             }
         };
     }
+    Cell<String> written() {
+        return new Cell<String>() {
+            {
+                held = "a";
+            }
+        };
+    }
 }
 //? diag unresolved-method parameter
 //? diag argument-mismatch inherited

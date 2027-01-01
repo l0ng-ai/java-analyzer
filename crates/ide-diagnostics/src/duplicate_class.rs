@@ -5,7 +5,7 @@
 //! 各写一个，都算重复，报在后面的声明上（编译顺序里靠后的那个）。报文用点分的全名。
 //!
 //! 不算重复的：顶层类和它的成员类同名；局部类 / 匿名类和任何类同名；不同包里的同名
-//! 顶层类；不同编译上下文（不同工程模块，或同一模块的 main 和 test 源码根（含各自生成代码））
+//! 顶层类；不同编译上下文（不同工程模块，或同一模块的不同 Gradle 源码集、main 和 test 源码根（含各自生成代码））
 //! 里的同名顶层类——javac 分开编译它们；类路径 / 依赖库里的类（那是多副本，不是
 //! duplicate class）。紧凑源文件的隐式类没有名字节点，靠另一边声明处的跨文件检查覆盖。
 
@@ -111,6 +111,7 @@ pub(crate) fn duplicate_class_diagnostics(
                     && base_db::file_entry(db, other.file_id(db))
                         .and_then(|entry| compile_context(entry.kind))
                         == own
+                    && !hir::in_other_source_set(db, file, other)
             });
         if !same_file && !cross_file {
             continue;

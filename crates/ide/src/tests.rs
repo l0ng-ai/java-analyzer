@@ -170,9 +170,10 @@ class Square implements Shape { public double area() { return 2; } }
     assert_eq!(containers, ["Circle", "Square"]);
 }
 
-/// 菱形匿名类也是实现；只有 `<>(…)` 后面真有类体的文件才解析。
+/// 菱形匿名类也是实现，从索引里找得到；只有可能写了 `outer.new Inner<>() {…}` 的文件才解析
+/// （有 Unicode 转义的文件按文本说不准）。
 #[test]
-fn goto_implementation_parses_only_files_with_diamond_bodies() {
+fn goto_implementation_finds_diamond_bodies_without_parsing() {
     let fx = fixture(
         r#"
 //- /p/Job.java
@@ -215,7 +216,7 @@ class Lists { java.util.List<String> run = new java.util.ArrayList<>(); }
     assert_eq!(result.info.len(), 6, "{:?}", result.info);
     assert_eq!(
         executions.count("diamond_anonymous_classes"),
-        3,
+        1,
         "{executions:?}"
     );
 }
@@ -1022,6 +1023,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![
@@ -1064,6 +1066,85 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
         hover::hover_for_definition(&fx.db, &def).docs.as_deref(),
         Some("Order operations."),
     );
+}
+
+/// 菱形匿名类和写明类型实参的一样：成员找得到，改名时每处只改一次，没覆写到的方法不动。
+#[test]
+fn diamond_anonymous_class_is_a_class_of_its_own() {
+    let source = |shape: &str, own: &str, used: &str| {
+        format!(
+            r#"
+//- /Shape.java
+abstract class Shape<T> {{ T last() {{ return null; }} abstract void {shape}(T value); }}
+//- /Main.java
+class Main {{
+    static void take(Shape<? super String> shape) {{ shape.draw("a"); }}
+    void f() {{
+        take(new Shape<>() {{
+            void draw(String value) {{ last().trim(); }}
+            private void draw(Integer value) {{}}
+        }});
+        var shape = new Shape<>() {{
+            int {own};
+            void draw(Object value) {{ size = 1; }}
+        }};
+        shape.{used} = 2;
+    }}
+}}
+"#
+        )
+    };
+    let renamed = |source: &str, name: &str| {
+        let fx = fixture(source);
+        let scope = crate::WindowScope::All;
+        let change = crate::rename::rename(&fx.db, scope, position(&fx), name).unwrap();
+        apply_change(&fx, &change)
+    };
+    let main_text = |files: &[(String, String)]| {
+        let main = files.iter().find(|(path, _)| path == "/Main.java");
+        main.unwrap().1.clone()
+    };
+    let files = renamed(&source("dr$0aw", "size", "size"), "paint");
+    let main = main_text(&files);
+    assert!(main.contains("shape.paint(\"a\")"), "{main}");
+    assert!(main.contains("void paint(String value)"), "{main}");
+    assert!(main.contains("void paint(Object value)"), "{main}");
+    assert!(main.contains("void draw(Integer value)"), "{main}");
+    let files = renamed(&source("draw", "size", "si$0ze"), "count");
+    let main = main_text(&files);
+    assert_eq!(main.matches("count").count(), 3, "{main}");
+
+    let fx = fixture(&source("dr$0aw", "size", "size"));
+    let found =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
+    assert_eq!(found.info.len(), 2, "{:?}", found.info);
+    let fx = fixture(&source("draw", "size", "size").replace("last().trim", "la$0st().trim"));
+    let hover = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
+    assert_eq!(hover.info.signature, "String last()");
+}
+
+/// The body can also declare a private overload, which overrides nothing.
+#[test]
+fn rename_leaves_private_overloads_of_diamond_bodies_alone() {
+    let fx = fixture(
+        r#"
+//- /Main.java
+interface Sink<T> { void accept(T value); }
+class Main {
+    void f() {
+        new Sink<>() {
+            public void accept(Object value) { accept(value.toString()); }
+            private void acc$0ept(String text) {}
+        }.accept(1);
+    }
+}
+"#,
+    );
+    let scope = crate::WindowScope::All;
+    let change = crate::rename::rename(&fx.db, scope, position(&fx), "fresh").unwrap();
+    let main = apply_change(&fx, &change).remove(0).1;
+    assert_eq!(main.matches("fresh").count(), 2, "{main}");
+    assert!(main.contains("fresh(value.toString())"), "{main}");
 }
 
 #[test]
@@ -1733,6 +1814,7 @@ fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         }],
         ..ProjectGraph::default()
     };
@@ -4092,7 +4174,7 @@ fn assist_equals_hash_code_follows_language_level() {
         "{text}"
     );
     assert!(
-        text.contains("return java.util.Objects.hash(x, name, data);"),
+        text.contains("return java.util.Objects.hash(x, name, java.util.Arrays.hashCode(data));"),
         "{text}"
     );
     assert!(!text.contains("31 * result"), "{text}");
@@ -6269,6 +6351,22 @@ fn assist_extract_field_replace_all_occurrences() {
 }
 
 #[test]
+fn assist_remove_unused_keeps_initializer_statements_in_blocks() {
+    for source in [
+        "class Main { private int sp$0are = init(); int init() { return 1; } }",
+        "class Main { private static final Object sp$0are = new Object(); }",
+    ] {
+        assert!(
+            assist(&fixture(source), "remove_unused").is_none(),
+            "{source}"
+        );
+    }
+    let fx = fixture("class Main { void f() { Object sp$0are = new Object(); } }");
+    let text = assist(&fx, "remove_unused").unwrap();
+    assert!(text.contains("void f() { new Object(); }"), "{text}");
+}
+
+#[test]
 fn assist_remove_unused_parameter() {
     let fx = fixture(
         r#"
@@ -6935,6 +7033,7 @@ class Main {}
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         let project = ProjectGraph {
             modules: vec![
@@ -7021,6 +7120,7 @@ record Pair(int a, int b) {}
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         }],
         ..ProjectGraph::default()
     };
@@ -7415,6 +7515,7 @@ class App {}
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![module("alpha"), module("beta")],
@@ -7578,6 +7679,7 @@ class Main extends spring.Holder {
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![
@@ -7832,6 +7934,7 @@ interface TwoCopies extends Deep<String, String>, ExtDeep<String, String> {}
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![
@@ -9629,6 +9732,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         spring_active_profiles: None,
         artifact: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![module("other", &[0, 2]), module("app", &[1])],
@@ -9851,6 +9955,7 @@ fn nested_types_of_another_library_version_come_last() {
         replaced_jars: Vec::new(),
         spring_active_profiles: None,
         transitive_dependencies: false,
+        source_sets: Vec::new(),
     };
     let project = ProjectGraph {
         modules: vec![module("old", &[0]), module("new", &[1, 2, 3])],
@@ -10747,6 +10852,7 @@ public class Same { public static int id() { return 1; } }
             spring_active_profiles: None,
             artifact: None,
             transitive_dependencies: false,
+            source_sets: Vec::new(),
         };
         ws.set_project(&mut fx.db).to(Arc::new(ProjectGraph {
             modules: vec![module],

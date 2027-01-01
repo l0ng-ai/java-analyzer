@@ -7,6 +7,7 @@
 //! - 以及不走 salsa 的 [`Interner`]（纯函数式的字符串驻留，不影响增量正确性）。
 
 mod class_paths;
+mod evictable;
 mod interner;
 #[path = "line_index.rs"]
 mod line_idx;
@@ -27,13 +28,14 @@ pub use vfs::{lombok_config_imports, FileId};
 
 pub use crate::{
     class_paths::{ClassPaths, ModulePlatforms, PlatformPlan},
+    evictable::{free_in_background, Evictable},
     interner::Interner,
     line_idx::{LineCol, LineIndex},
     parse_cache::{IdentifierCounts, ParseCache},
     project::{
         Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
         ModuleData, ModuleId, PathFilter, ProjectGraph, ReplacedJar, Scope, SourceRoot,
-        SourceRootKind,
+        SourceRootKind, SourceSet,
     },
     window_scope::{
         Place, ScopeContents, WindowFiles, WindowGroup, WindowGroups, WindowProject, WindowScope,
@@ -305,12 +307,28 @@ pub fn source_file(db: &dyn Db, file_id: FileId) -> Option<SourceFile> {
 /// 暂停（`true`）或恢复 [`parse`] 的 LRU 上限（和下面属性里的值一致），
 /// 见 `ide::AnalysisHost::release_replaced_results`。
 pub fn suspend_parse_lru(db: &mut dyn Db, suspend: bool) {
-    parse::set_lru_capacity(db, if suspend { usize::MAX } else { 256 });
+    tracked::set_parse_capacity(db, if suspend { usize::MAX } else { 256 });
 }
 
 /// 解析一个文件。语法树占内存较多，只保留最近使用的一批，其余按需重算。
-#[salsa::tracked(returns(clone), lru = 256)]
 pub fn parse(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {
+    (**tracked::parse(db, file)).clone()
+}
+
+mod tracked {
+    use super::*;
+
+    #[salsa::tracked(returns(ref), lru = 256)]
+    pub(super) fn parse(db: &dyn Db, file: SourceFile) -> Evictable<Parse<ast::CompilationUnit>> {
+        Evictable::new(parse_file(db, file))
+    }
+
+    pub(super) fn set_parse_capacity(db: &mut dyn Db, capacity: usize) {
+        parse::set_lru_capacity(db, capacity);
+    }
+}
+
+fn parse_file(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {
     let text = file.text(db);
     let file_id = file.file_id(db);
     let cache = db.parse_cache();

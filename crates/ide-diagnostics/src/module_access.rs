@@ -43,6 +43,10 @@ pub(crate) fn module_access(db: &dyn Db, file: SourceFile) -> Option<Arc<ModuleA
     let info = named_module(db, &graph, project_module)?;
     let source = info.source?;
     if source != file {
+        // Another source set is compiled without this module declaration
+        if hir::in_other_source_set(db, file, source) {
+            return None;
+        }
         return module_access(db, source);
     }
     ModuleAccess::new(db, file, project_module, info, &graph).map(Arc::new)
@@ -236,15 +240,18 @@ impl ModuleAccess {
 
     fn owner_of_class(&self, db: &dyn Db, graph: &ModuleGraph, class: ClassId) -> Option<SmolStr> {
         let package = package_of(&class.binary_name(db));
-        match hir::class_origin(db, class)? {
-            ClassOrigin::Source { file, .. } => {
-                let module = main_module_of(db, file)?;
-                if module == self.project_module {
-                    return Some(self.own.clone());
-                }
-                named_module(db, graph, module).map(|info| info.name.clone())
+        let of_module = |module| {
+            if module == self.project_module {
+                return Some(self.own.clone());
             }
+            named_module(db, graph, module).map(|info| info.name.clone())
+        };
+        match hir::class_origin(db, class)? {
+            ClassOrigin::Source { file, .. } => of_module(main_module_of(db, file)?),
             ClassOrigin::Binary { container } => {
+                if let Some((module, test)) = hir::module_of_output(db, container) {
+                    return (!test).then(|| of_module(module))?;
+                }
                 let owner = self.owner_of_package(graph, &package)?;
                 if self.has_automatic_dependency {
                     let class_paths = base_db::workspace(db).class_paths(db);

@@ -18,7 +18,7 @@ pub use pattern_scope::can_complete_normally;
 
 use std::sync::Arc;
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, Evictable, SourceFile};
 use hir_def::{
     class_data, class_decl_file, class_header, file_scope, local_class_owner, lower_type,
     source_map, ClassId, ClassKind, DeclIdx, FieldId, MethodId, Name, Platform, TypeParamId,
@@ -837,8 +837,8 @@ pub(crate) fn suspend_lru(db: &mut dyn Db, suspend: bool) {
 
 // 体推断时用到，保存的是语法树子树（GreenNode）。按 LRU 淘汰后，大工程不会让所有体的语法
 // 子树常驻，base_db::parse 的 LRU 也才能真正把不再被引用的语法树释放掉。
-#[salsa::tracked(returns(clone), lru = 2048)]
-fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodySource>> {
+#[salsa::tracked(returns(ref), lru = 2048)]
+fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Evictable<Arc<BodySource>>> {
     let (file, node) = body_syntax(db, key.id(db))?;
     let anchor = body_anchor(&node);
     let offset = anchor.text_range().start();
@@ -846,51 +846,54 @@ fn body_source<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Option<Arc<BodySource
         .decls_in(anchor.text_range())
         .map(|(idx, ptr)| (ptr.kind(), ptr.text_range() - offset, idx))
         .collect();
-    Some(Arc::new(BodySource {
+    Some(Evictable::new(Arc::new(BodySource {
         file,
         green: anchor.green().into_owned(),
         body: (node.kind(), node.text_range() - offset),
         decls,
-    }))
+    })))
 }
 
 /// 体的推断结果。
 pub fn infer(db: &dyn Db, body: BodyId) -> Arc<InferenceResult> {
     match body_key(db, body) {
-        Some(key) => infer_located(db, key),
+        Some(key) => Arc::clone(infer_located(db, key)),
         None => Arc::new(InferenceResult::new(Arc::default(), TextSize::default())),
     }
 }
 
 /// 把按相对位置存放的推断结果放到体在文件里的当前位置上。文件每次编辑后都会重新执行，
 /// 但只是换算位置，不重新推断。大工程里按 LRU 淘汰，避免所有体的推断结果常驻内存。
-#[salsa::tracked(returns(clone), lru = 2048)]
-fn infer_located<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<InferenceResult> {
-    let data = infer_tracked(db, key);
+#[salsa::tracked(returns(ref), lru = 2048)]
+fn infer_located<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Evictable<Arc<InferenceResult>> {
+    let data = Arc::clone(infer_tracked(db, key));
     let offset = body_syntax(db, key.id(db))
         .map(|(_, node)| body_anchor(&node).text_range().start())
         .unwrap_or_default();
-    Arc::new(InferenceResult::new(data, offset))
+    Evictable::new(Arc::new(InferenceResult::new(data, offset)))
 }
 
 // 只依赖体自己的语法（[`body_source`]）和签名级的查询：别的体、别的文件里的编辑，
 // 以及让这个体挪动位置的编辑，都不会让它重新执行。
 // 全量分析后所有体的推断中间结果不必常驻，超过上限按 LRU 淘汰、需要时重算。
-#[salsa::tracked(returns(clone), lru = 2048)]
-pub(crate) fn infer_tracked<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<BodyInference> {
+#[salsa::tracked(returns(ref), lru = 2048)]
+pub(crate) fn infer_tracked<'db>(
+    db: &'db dyn Db,
+    key: BodyKey<'db>,
+) -> Evictable<Arc<BodyInference>> {
     let body = key.id(db);
     let Some(source) = body_source(db, key) else {
-        return Arc::default();
+        return Evictable::new(Arc::default());
     };
     let root = source.root();
     let Some(node) = source.body_node(&root) else {
-        return Arc::default();
+        return Evictable::new(Arc::default());
     };
-    let mut cx = InferCtx::new(db, &source, body, Platform::of_file(db, source.file));
+    let mut cx = InferCtx::new(db, source, body, Platform::of_file(db, source.file));
     cx.infer_body(body, &node);
     cx.drop_enum_label_diagnostics(&node);
     cx.drop_enum_label_resolutions(&node);
-    Arc::new(cx.result.finish())
+    Evictable::new(Arc::new(cx.result.finish()))
 }
 
 /// 注解元素值 `value` 的推断。注解不在任何体里：按 `class` 里的一个表达式推断。
@@ -925,7 +928,7 @@ pub fn infer_annotation_value(
 /// 一层"当前类"。最外层是体所属的具名类，匿名类 / 局部类的类体各压一层。
 struct Frame {
     /// 有 `ClassId` 的类（具名类、局部类、登记过的匿名类）是它自己的类型；
-    /// 没有登记成类的匿名类（菱形、`outer.new Inner() { ... }`）是它的父类型
+    /// 没有登记成类的匿名类（`outer.new Inner() { ... }`）是它的父类型
     this_ty: Ty,
     /// 没有登记成类的匿名类：它自己声明的成员登记为局部符号
     anonymous: bool,
@@ -1497,9 +1500,11 @@ impl<'a> InferCtx<'a> {
         match self.this_ty() {
             Ty::Class(class, args) => {
                 let subst = crate::ty::Subst::for_class(self.db, self.platform, class, &args);
-                let first = class_supertypes_from(self.db, self.platform, class)
-                    .first()
-                    .cloned();
+                let first = crate::lower::diamond_super(self.db, class, &args).or_else(|| {
+                    class_supertypes_from(self.db, self.platform, class)
+                        .first()
+                        .cloned()
+                });
                 let is_superclass = |ty: &Ty| {
                     ty.as_class()
                         .and_then(|c| hir_def::class_header(self.db, c))
@@ -2546,7 +2551,7 @@ impl<'a> InferCtx<'a> {
                             && expr::is_anonymous_new(&init));
                     // `var x = new T() { ... }`：变量的类型是匿名类本身；没有登记成类的匿名类
                     // 表示不出来，按未知处理，避免把 `x.ownMember` 报成找不到。类体为空时不会有
-                    // 自己的成员，用推断出的父类型（菱形匿名类也能查到父类型的成员）。
+                    // 自己的成员，用推断出的父类型。
                     let anonymous = match &init {
                         ast::Expr::NewExpr(new) => new.body().map(|body| {
                             (self.class_of_body(&body), body.members().next().is_none())
@@ -2573,7 +2578,9 @@ impl<'a> InferCtx<'a> {
                     }
                     ty = match (actual, anonymous) {
                         (Ty::Null | Ty::Void, _) => Ty::Unknown,
-                        (_, Some((Some(class), _))) => this_ty(self.db, class),
+                        (actual, Some((Some(class), _))) => {
+                            crate::lower::anonymous_ty(self.db, class, &actual)
+                        }
                         (actual, Some((None, true))) => actual,
                         (_, Some((None, false))) => Ty::Unknown,
                         (other, None) => other,
@@ -3280,13 +3287,13 @@ impl<'a> InferCtx<'a> {
     /// 匿名类 / 局部类的类体，成员在这里就地推断（能看到外层的局部变量）。
     ///
     /// 有 `ClassId` 的类：`this` 是它自己，成员按类查找，类型名按它的作用域解析。
-    /// 没有登记成类的匿名类：`this` 记成父类型 `fallback_ty`，它自己声明的字段和方法登记为
+    /// 没有登记成类的匿名类：`this` 记成父类型 `super_ty`，它自己声明的字段和方法登记为
     /// 局部符号，这样类体内部对它们的引用可以解析和跳转。
-    fn infer_class_body(&mut self, body: &ast::ClassBody, fallback_ty: Ty) {
+    fn infer_class_body(&mut self, body: &ast::ClassBody, super_ty: Ty) {
         let class = self.class_of_body(body);
         let (this, anonymous) = match class {
-            Some(class) => (this_ty(self.db, class), false),
-            None => (fallback_ty, true),
+            Some(class) => (crate::lower::anonymous_ty(self.db, class, &super_ty), false),
+            None => (super_ty, true),
         };
         let saved_scope = self.scope;
         if let Some(class) = class {

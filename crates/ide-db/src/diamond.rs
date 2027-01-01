@@ -1,4 +1,4 @@
-//! 菱形匿名类（`new Comparator<>() {…}`）：父类型要推断才知道，没有登记成类。
+//! 带限定符的菱形匿名类（`outer.new Inner<>() {…}`）：父类要推断才知道，没有登记成类。
 //! 按文件找出它们的父类型和声明的方法，供"跳转到实现"、类型层级和重命名使用。
 
 use std::sync::Arc;
@@ -71,14 +71,24 @@ fn diamond_has_body(rest: &str) -> Option<bool> {
     }
 }
 
-/// 文本里有没有 `<>(…) {`：绝大多数 `<>` 后面没有类体，不必为它们解析整个文件。
+/// 文本里有没有 `x.new`（点后面可以有空白和注释）。
+fn has_qualified_new(text: &str) -> bool {
+    text.match_indices("new").any(|(at, _)| {
+        let before = text[..at].trim_end();
+        before.ends_with(['.', '/'])
+    })
+}
+
+/// 文本里有没有 `x.new` 和 `<>(…) {`：绝大多数文件没有，不必解析。
 #[salsa::tracked(returns(copy))]
 fn has_diamond_body(db: &dyn Db, file: SourceFile) -> bool {
     let text = file.text(db);
     // Unicode 转义可以写成括号、引号或换行，这种文件交给语法树
     let escapes = text.contains("\\u");
-    text.match_indices("<>")
-        .any(|(at, _)| escapes || diamond_has_body(&text[at + 2..]).unwrap_or(true))
+    (escapes || has_qualified_new(text))
+        && text
+            .match_indices("<>")
+            .any(|(at, _)| escapes || diamond_has_body(&text[at + 2..]).unwrap_or(true))
 }
 
 #[salsa::tracked(returns(clone))]
@@ -166,7 +176,19 @@ pub fn find_diamond_anonymous(
 
 #[cfg(test)]
 mod tests {
-    use super::diamond_has_body;
+    use super::{diamond_has_body, has_qualified_new};
+
+    #[test]
+    fn qualified_new_scan() {
+        for (text, expected) in [
+            ("a.new B<>() {}", true),
+            ("f()\n  . new B<>() {}", true),
+            ("a./* b */new B<>() {}", true),
+            ("x = new B<>() {}; renew();", false),
+        ] {
+            assert_eq!(has_qualified_new(text), expected, "{text}");
+        }
+    }
 
     #[test]
     fn diamond_body_scan() {

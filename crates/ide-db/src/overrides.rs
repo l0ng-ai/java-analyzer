@@ -30,12 +30,11 @@ pub struct Overridden {
     pub uncertain: bool,
 }
 
-/// 要检查的一个方法声明。普通方法来自 [`MethodId`]；菱形匿名类的方法没有 `MethodId`，
-/// 由调用方给出签名和推断出的父类型。
+/// 要检查的一个方法声明。
 pub struct OverrideSource<'a> {
-    /// 解析祖先方法时的起点类型：普通方法是所在类的 `this_ty`，匿名类是推断出的父类型。
+    /// 解析祖先方法时的起点类型：所在类的 [`hir::this_ty`]。
     pub root: &'a Ty,
-    /// 声明所在的类（匿名类用外层类）：包名和是否匿名的上下文。
+    /// 声明所在的类：包名和是否匿名的上下文。
     pub class: ClassId,
     /// `root` 就是 `class` 自己的类型：遍历祖先时跳过它。
     pub root_is_self: bool,
@@ -43,7 +42,7 @@ pub struct OverrideSource<'a> {
     pub params: &'a [Ty],
     pub n_type_params: usize,
     /// 泛型方法自己的 id：把父类型方法的类型参数按位置换成自己的。
-    /// 匿名类的方法没有 id，泛型时不做这个对应（比较会因含类型参数而判为不确定）。
+    /// 没有 id 时不做这个对应（比较会因含类型参数而判为不确定）。
     pub method: Option<MethodId>,
     /// 方法声明在匿名类里。
     pub is_anonymous: bool,
@@ -96,8 +95,7 @@ pub fn overridden_methods_from(
     )
 }
 
-/// 按 [`OverrideSource`] 描述的方法声明找它覆写的祖先方法。匿名类用它：起点是推断出来的
-/// 父类型，方法本身没有 `MethodId`。
+/// 按 [`OverrideSource`] 描述的方法声明找它覆写的祖先方法。
 pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridden {
     overridden_methods_of_from(db, hir::Platform::of_class(db, src.class), src)
 }
@@ -120,6 +118,11 @@ pub fn overridden_methods_of_from(
     // 自己的形参解析不出来时不比较签名，只记下有没有可能被覆写的同名同参数个数的方法
     let own_unknown = src.params.iter().any(Ty::contains_unknown);
     let own_generic = src.n_type_params > 0;
+    let diamond = data.flags.contains(Modifiers::DIAMOND);
+    let private = src
+        .method
+        .and_then(|method| hir::method_flags(db, method))
+        .is_some_and(|flags| flags.visibility() == Visibility::Private);
     let raw = raw_inherited_from_ty_from(db, platform, src.root);
 
     for super_ty in member_super_tys(db, platform, src.root) {
@@ -195,7 +198,33 @@ pub fn overridden_methods_of_from(
                 .iter()
                 .map(|p| erase_if(db, platform, p.subst(&subst), erase))
                 .collect();
-            if own_unknown || super_params.iter().any(Ty::contains_unknown) {
+            let undecided = own_unknown || super_params.iter().any(Ty::contains_unknown);
+            // 菱形匿名类的非私有方法必须覆写父类型的方法（JLS §15.9.5）：类型没定下来时，已知的形参
+            // 对得上就算
+            if diamond && undecided && private {
+                continue;
+            }
+            if diamond
+                && undecided
+                && src.params.iter().zip(&super_params).all(|(own, sup)| {
+                    // a type argument is never a primitive type
+                    let primitive = |ty: &Ty| matches!(ty, Ty::Primitive(_));
+                    !primitive(own)
+                        && !primitive(sup)
+                        && (own.contains_unknown() || sup.contains_unknown())
+                        || same_ty(db, platform, own, sup)
+                })
+            {
+                res.undecided = true;
+                res.methods.push(OverriddenMethod {
+                    method: candidate_id,
+                    subst,
+                    erase,
+                    exact: false,
+                });
+                continue;
+            }
+            if undecided {
                 res.undecided = true;
                 continue;
             }
@@ -258,6 +287,10 @@ pub fn overridden_methods_of_from(
                 res.uncertain = true;
             }
         }
+    }
+    // the overload with the same parameter types is the one that is overridden, not a possible one
+    if diamond && res.undecided && res.methods.iter().any(|m| m.exact) {
+        res.methods.retain(|m| m.exact);
     }
     res
 }

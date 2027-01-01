@@ -102,6 +102,8 @@ impl fmt::Display for JdwpError {
             24 => "INVALID_LOCATION",
             25 => "INVALID_FIELDID",
             30 => "INVALID_FRAMEID",
+            31 => "NO_MORE_FRAMES",
+            32 => "OPAQUE_FRAME",
             34 => "TYPE_MISMATCH",
             35 => "INVALID_SLOT",
             41 => "NOT_FOUND",

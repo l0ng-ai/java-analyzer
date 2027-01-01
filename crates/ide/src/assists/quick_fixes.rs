@@ -49,7 +49,8 @@ fn removal_of_decl(text: &str, decl: &SyntaxNode) -> TextRange {
     statement_removal_range(text, decl.text_range())
 }
 
-/// 未使用的局部变量 / 私有字段 / 私有方法：删掉它。初值有副作用时保留初值表达式。
+/// 未使用的局部变量 / 私有字段 / 私有方法：删掉它。局部变量的初值有副作用时保留成语句；
+/// 类体里放不下语句，这样的字段不提供删除。
 pub(super) fn remove_unused_symbol(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let diagnostics = ide_diagnostics::unused_symbols(ctx.db, ctx.file);
     let Some(diagnostic) = diagnostics
@@ -121,7 +122,9 @@ pub(super) fn remove_unused_symbol(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .collect();
     let init = declarator.initializer();
     let pure = init.as_ref().is_none_or(is_pure_argument);
-    let keeps_side_effects = !pure && init.as_ref().is_some_and(is_statement_expression);
+    let keeps_side_effects = !pure
+        && decl.kind() == SyntaxKind::LOCAL_VAR_DECL
+        && init.as_ref().is_some_and(is_statement_expression);
     if !pure && !keeps_side_effects {
         return;
     }
@@ -360,7 +363,10 @@ pub(super) fn create_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if let Some(args) = new.arg_list() {
             let mut params: Vec<String> = Vec::new();
             for arg in args.args() {
-                let ty = ctx.sema.type_of_expr(ctx.file, &arg);
+                let ty = ctx
+                    .sema
+                    .type_of_expr(ctx.file, &arg)
+                    .map(|ty| hir::denotable(ctx.db, &ty));
                 let text = match &ty {
                     Some(ty)
                         if !ty.contains_unknown()
@@ -833,6 +839,7 @@ pub(super) fn change_type_to_match(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(value_ty) = ctx.sema.type_of_expr(ctx.file, &value) else {
         return;
     };
+    let value_ty = hir::denotable(ctx.db, &value_ty);
     if !writable(&value_ty) {
         return;
     }

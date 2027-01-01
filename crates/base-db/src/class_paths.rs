@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use classfile::{ClassContainer, ClassFile, ClassPath};
+use classfile::{ClassContainer, ClassFile, ClassPath, FileStamp};
 
 use crate::{JdkInfo, ModuleId, ProjectGraph};
 
@@ -313,6 +313,14 @@ impl ClassPaths {
         self.locate(container).map_or(&[], |(platform, local)| {
             self.view(platform).bundled_libraries(local)
         })
+    }
+
+    /// The files of the containers that are [watched](ClassContainer::watched_files), with the paths of
+    /// the containers.
+    pub fn watched_files(&self) -> impl Iterator<Item = (&Path, PathBuf, FileStamp)> {
+        self.platforms
+            .iter()
+            .flat_map(|platform| platform.class_path.watched_files())
     }
 
     pub fn is_repackaged_container(&self, container: u32) -> bool {

@@ -233,9 +233,33 @@ pub struct ModuleData {
     /// 其他情况为 `false`，依赖模块的依赖要展开：手动配置的模块；Gradle 导入的是编译类路径，
     /// 依赖模块的 `implementation` 依赖不在里面，运行时却需要
     pub transitive_dependencies: bool,
+    /// The Gradle source sets, when there are several. `dependencies` has the class paths of all of them
+    pub source_sets: Vec<SourceSet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SourceSet {
+    /// The directories it compiles. Another source set may compile them too
+    pub roots: Vec<PathBuf>,
+    /// The indices in [`ModuleData::source_sets`] of those whose output directory is on its class path
+    pub uses: Vec<u32>,
 }
 
 impl ModuleData {
+    /// The indices in [`Self::source_sets`] of those that compile the files in `dir`.
+    pub fn source_sets_of(&self, dir: &Path) -> Vec<u32> {
+        let sets = self.source_sets.iter().enumerate();
+        sets.filter(|(_, set)| set.roots.iter().any(|root| dir.starts_with(root)))
+            .map(|(idx, _)| idx as u32)
+            .collect()
+    }
+
+    /// Whether it is built with another version of the module `id`, which it depends on.
+    fn uses_other_version(&self, id: ModuleId) -> bool {
+        let mut replaced = self.replaced_jars.iter();
+        replaced.any(|jar| jar.other_version == Some(true) && jar.module == id)
+    }
+
     pub(crate) fn source_root_candidates(
         &self,
     ) -> impl Iterator<Item = (&Path, bool, &SourceRoot)> {
@@ -280,6 +304,32 @@ impl ProjectGraph {
         &self.libraries[id.0 as usize]
     }
 
+    /// The [output directories](ModuleData::output_dirs) of the sources that the main or test code of
+    /// `module` sees, in the order of the class path. Only test code sees the output of tests.
+    pub fn outputs_seen_by(&self, module: ModuleId, test: bool) -> impl Iterator<Item = &Path> {
+        let user = self.module(module);
+        let seen =
+            move |dep: &&Dependency| test || !matches!(dep.scope, Scope::Test | Scope::Runtime);
+        let dependencies = user.dependencies.iter().filter(seen);
+        let dependencies = dependencies.filter_map(move |dep| match dep.target {
+            DependencyTarget::Module(id) => (!user.uses_other_version(id)).then_some((id, false)),
+            DependencyTarget::ModuleTests(id) => {
+                (test && !user.uses_other_version(id)).then_some((id, true))
+            }
+            DependencyTarget::Library(_) => None,
+        });
+        let own = [(module, true), (module, false)];
+        own.into_iter()
+            .skip(!test as usize)
+            .chain(dependencies)
+            .filter_map(|(id, tests)| Some((self.modules.get(id.0 as usize)?, tests)))
+            .flat_map(|(module, tests)| {
+                let dirs = module.output_dirs.iter();
+                dirs.filter(move |dir| dir.kind.is_test() == tests)
+            })
+            .map(|dir| dir.path.as_path())
+    }
+
     /// The [artifacts](ModuleData::artifact) of the modules that `module` depends on.
     pub fn artifacts_used_by<'a>(
         &'a self,
@@ -293,8 +343,7 @@ impl ProjectGraph {
 
     /// The artifact of `id` for `user`, which depends on it. None when `user` is built with another version.
     pub fn artifact_for(&self, user: &ModuleData, id: ModuleId) -> Option<&Path> {
-        let mut replaced = user.replaced_jars.iter();
-        if replaced.any(|jar| jar.other_version == Some(true) && jar.module == id) {
+        if user.uses_other_version(id) {
             return None;
         }
         self.modules.get(id.0 as usize)?.artifact.as_deref()

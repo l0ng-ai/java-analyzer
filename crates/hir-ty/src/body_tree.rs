@@ -104,7 +104,8 @@ impl BodyTree {
 
     /// 体的推断结果，范围换算到这棵树里。
     pub fn infer(&self, db: &dyn Db) -> InferenceResult {
-        let data = body_key(db, self.body).map_or_else(Arc::default, |key| infer_tracked(db, key));
+        let data = body_key(db, self.body)
+            .map_or_else(Arc::default, |key| Arc::clone(infer_tracked(db, key)));
         InferenceResult::new(data, self.infer_offset)
     }
 }

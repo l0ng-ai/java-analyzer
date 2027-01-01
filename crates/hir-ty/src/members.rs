@@ -212,6 +212,8 @@ pub fn inherited_field(
             for sup in class_supertypes_from(db, platform, *current).iter() {
                 queue.push_back((sup.erasure(db, platform), same_path, true));
             }
+        } else if let Some(sup) = crate::lower::diamond_super(db, *current, args) {
+            queue.push_back((sup, same_path, false));
         } else {
             let subst = Subst::for_class(db, platform, *current, args);
             for sup in class_supertypes_from(db, platform, *current).iter() {

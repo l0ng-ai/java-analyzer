@@ -537,7 +537,7 @@ pub(crate) fn has_no_effect(
     }
 }
 
-fn enclosing_types(class: &ast::TypeDecl) -> impl Iterator<Item = ast::TypeDecl> {
+pub(crate) fn enclosing_types(class: &ast::TypeDecl) -> impl Iterator<Item = ast::TypeDecl> {
     let ancestors = class.syntax().ancestors().skip(1);
     ancestors.filter_map(ast::TypeDecl::cast)
 }
@@ -742,7 +742,7 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>, what: Known
         ast::Member::ConstructorDecl(constructor) => !unknown(constructor.modifier_list()),
         _ => true,
     });
-    // 外层类的 `@Accessors` 会改变方法名，没有建模：只放过构造器也确定的类，它们早就在报
+    // 外层类的 `@Accessors` 还会改变构建器的方法名，没有建模：只放过构造器也确定的类，它们早就在报
     let names_are_known = || {
         !outer_has_accessors(class)
             || is_known(class, imports, Known::Constructors)
@@ -1001,12 +1001,7 @@ pub(crate) fn has_builder(modifiers: Option<ast::ModifierList>) -> bool {
 
 /// 外层类上有没有 `@Accessors`，不管来自哪里。
 fn outer_has_accessors(class: &ast::TypeDecl) -> bool {
-    class
-        .syntax()
-        .ancestors()
-        .skip(1)
-        .filter_map(ast::TypeDecl::cast)
-        .any(|outer| has_named(outer.modifier_list(), &["Accessors"]))
+    enclosing_types(class).any(|outer| has_named(outer.modifier_list(), &["Accessors"]))
 }
 
 fn has_named(modifiers: Option<ast::ModifierList>, names: &[&str]) -> bool {

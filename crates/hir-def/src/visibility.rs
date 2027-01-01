@@ -11,7 +11,7 @@
 //! 同名的类出现在多个模块、源码和 jar 或多个 jar 里时，每一份是一个独立的 `ClassId`。
 //! 从文件出发按名字解析时（[`lookup_class_from`]）按 javac 类路径的顺序挑看得到的那一份：
 //! 本模块（测试代码先看本模块的测试代码）→ JDK → 依赖（按依赖列表的顺序，模块和依赖库交错）→
-//! 散落文件 → 其他谁都能看到的类路径容器 → 模块列出的重新打包的 jar。JDK 排在依赖前面：javac 先查启动类路径（JDK 9 起
+//! 散落文件 → 其他谁都能看到的类路径容器 → 模块列出的重新打包的 jar → 编译输出目录里别的语言的类。JDK 排在依赖前面：javac 先查启动类路径（JDK 9 起
 //! JDK 模块里的包也不会从类路径上读），依赖 jar 里带的同名类（`xml-apis` 里旧版的
 //! `org.w3c.dom`）遮不住 JDK 的。jar 里放错路径的类 javac 读不到，只有看不到别的时才用。
 
@@ -22,8 +22,8 @@ use std::{
 };
 
 use base_db::{
-    workspace, ClassPaths, Db, DependencyTarget, FileKind, ModuleId, Place, Scope, SourceFile,
-    SourceRootKind, WindowGroup, Workspace,
+    workspace, ClassPaths, Db, DependencyTarget, FileKind, ModuleData, ModuleId, Place, Scope,
+    SourceFile, SourceRootKind, WindowGroup, Workspace,
 };
 use classfile::ClassContainer;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -96,11 +96,16 @@ const RANK_UNRESTRICTED: u32 = 1 << 24;
 const RANK_SHARED: u32 = 1 << 25;
 /// The position of [`base_db::ModuleData::repackaged_jars`] among the dependencies: after every other copy
 const REPACKAGED_POSITION: u32 = 1 << 26;
+/// The position of the classes in the output directories that have no Java source: the last ones
+const OUTPUT_POSITION: u32 = 1 << 27;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct VisibilityIndex {
     /// 每个模块两份：`[主代码, 测试代码]`
     modules: Vec<[Sight; 2]>,
+    /// Containers with classes from the output directories, with the module they belong to and whether
+    /// they are test code
+    outputs: FxHashMap<u32, (ModuleId, bool)>,
 }
 
 /// 每个模块能看到什么。取决于工程图、类路径和哪些模块里有文件；文件增删后结果通常不变，
@@ -123,6 +128,9 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     let library_jars: FxHashSet<&Path> = (project.libraries.iter().map(|l| l.jar.as_path()))
         .chain(repackaged.map(|(jar, _)| jar.as_path()))
         .chain(project.modules.iter().filter_map(|m| m.artifact.as_deref()))
+        .chain(
+            (project.modules.iter()).flat_map(|m| m.output_dirs.iter().map(|d| d.path.as_path())),
+        )
         .collect();
     let mut shared = BitSet::with_len(container_count);
     for idx in 0..container_count {
@@ -170,6 +178,14 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
 
     let mut index = VisibilityIndex::default();
     for (idx, module) in project.modules.iter().enumerate() {
+        for dir in &module.output_dirs {
+            let owner = (ModuleId(idx as u32), dir.kind.is_test());
+            for container in jar_containers.get(dir.path.as_path()).into_iter().flatten() {
+                if class_path.is_repackaged_container(*container as u32) {
+                    index.outputs.entry(*container as u32).or_insert(owner);
+                }
+            }
+        }
         let platform = class_path.plan().module_platform(ModuleId(idx as u32));
         let (all_containers, shared) = &platforms[platform as usize];
         let sight = |test: bool| {
@@ -254,6 +270,18 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                 for container in containers_at(jar) {
                     sight.containers.insert(container);
                     let pos = REPACKAGED_POSITION + pos as u32;
+                    sight.container_ranks.entry(container as u32).or_insert(pos);
+                }
+            }
+            let outputs = project.outputs_seen_by(ModuleId(idx as u32), test);
+            for (pos, dir) in outputs.enumerate() {
+                for container in containers_at(dir) {
+                    // Listed as a library elsewhere: it has the classes of the module too
+                    if !class_path.is_repackaged_container(container as u32) {
+                        continue;
+                    }
+                    sight.containers.insert(container);
+                    let pos = OUTPUT_POSITION + pos as u32;
                     sight.container_ranks.entry(container as u32).or_insert(pos);
                 }
             }
@@ -356,10 +384,12 @@ pub fn is_visible_from(db: &dyn Db, from: Option<SourceFile>, class: ClassId) ->
     };
     match file_sight(db, from) {
         None => true,
-        Some(FileSight::Module(module, test)) => visibility_index(db, workspace(db))
-            .modules
-            .get(module.0 as usize)
-            .is_none_or(|sight| sight[test as usize].sees(db, class)),
+        Some(FileSight::Module(module, test)) => {
+            let index = visibility_index(db, workspace(db));
+            let sight = index.modules.get(module.0 as usize);
+            sight.is_none_or(|sight| sight[test as usize].sees(db, class))
+                || class_origin(db, class).is_some_and(|origin| uses_test_code(db, from, origin))
+        }
         Some(FileSight::Loose(group)) => {
             class_origin(db, class).is_none_or(|origin| group_has(db, group, origin))
         }
@@ -438,6 +468,7 @@ pub fn lookup_class_from(
             Some(FileKind::Library { container }) => container
                 .and_then(|c| {
                     class_in_origin(db, binary_name, ClassOrigin::Binary { container: c })
+                        .or_else(|| lookup_class_from_output(db, c, platform, binary_name))
                 })
                 .or_else(|| crate::binary_class(db, platform, binary_name)),
             _ => None,
@@ -472,12 +503,95 @@ pub fn lookup_class_from(
             return Some(primary);
         }
     }
+    first_copy_seen_by(db, module, test, platform, binary_name).or_else(|| {
+        let index = source_class_index(db, platform);
+        let origin = origins(&index, workspace(db).class_paths(db), platform, binary_name)
+            .find(|origin| uses_test_code(db, from, *origin))?;
+        class_in_origin(db, binary_name, origin)
+    })
+}
+
+/// The copy of a class that comes first for the main or test code of `module`.
+fn first_copy_seen_by(
+    db: &dyn Db,
+    module: ModuleId,
+    test: bool,
+    platform: Platform,
+    binary_name: &str,
+) -> Option<ClassId> {
+    let class_paths = workspace(db).class_paths(db);
+    let index = source_class_index(db, platform);
     let visibility = visibility_index(db, workspace(db));
     let sight = &visibility.modules.get(module.0 as usize)?[test as usize];
     let (_, best) = origins(&index, class_paths, platform, binary_name)
         .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
         .min_by_key(|(rank, origin)| (is_misplaced(class_paths, *origin, binary_name), *rank))?;
     class_in_origin(db, binary_name, best)
+}
+
+/// The indices in [`base_db::ModuleData::source_sets`] of those that compile `file`.
+#[salsa::tracked(returns(ref))]
+fn source_sets_of(db: &dyn Db, file: SourceFile) -> Vec<u32> {
+    let module = module_with_source_sets(db, file);
+    module.map_or(Vec::new(), |module| {
+        module.source_sets_of(Path::new(file.dir(db)))
+    })
+}
+
+fn module_with_source_sets(db: &dyn Db, file: SourceFile) -> Option<&ModuleData> {
+    let modules = &workspace(db).project(db).modules;
+    let (module, _) = file_place(db, file)?;
+    let module = modules.get(module.0 as usize)?;
+    (!module.source_sets.is_empty()).then_some(module)
+}
+
+/// Whether two files of a module are never compiled together, because they are in different source sets.
+pub fn in_other_source_set(db: &dyn Db, file: SourceFile, other: SourceFile) -> bool {
+    if module_with_source_sets(db, file).is_none() {
+        return false;
+    }
+    let (sets, others) = (source_sets_of(db, file), source_sets_of(db, other));
+    !sets.is_empty() && !others.is_empty() && !others.iter().any(|set| sets.contains(set))
+}
+
+/// Whether `origin` is test code of the module that is on the class path of `from`, which is no test code:
+/// benchmarks can use the tests, for example. The module only shows its test code to its test code.
+fn uses_test_code(db: &dyn Db, from: SourceFile, origin: ClassOrigin) -> bool {
+    let ClassOrigin::Source { file, .. } = origin else {
+        return false;
+    };
+    let Some(module) = module_with_source_sets(db, from) else {
+        return false;
+    };
+    let place = file_place(db, from);
+    let test_code =
+        place.is_some_and(|(owner, test)| !test && file_place(db, file) == Some((owner, true)));
+    let sets = source_sets_of(db, from);
+    test_code && !sets.is_empty() && {
+        let others = source_sets_of(db, file);
+        let uses = |set: &u32| &module.source_sets[*set as usize].uses;
+        sets.iter()
+            .all(|set| uses(set).iter().any(|used| others.contains(used)))
+    }
+}
+
+/// The module that `container` is an output directory of, and whether that is for test code, when the
+/// container has only the classes compiled from other languages than Java.
+pub fn module_of_output(db: &dyn Db, container: u32) -> Option<(ModuleId, bool)> {
+    let visibility = visibility_index(db, workspace(db));
+    visibility.outputs.get(&container).copied()
+}
+
+/// What a class in the container `container` means by the name `binary_name`, when the container is an
+/// [output directory](module_of_output): what the module sees.
+pub(crate) fn lookup_class_from_output(
+    db: &dyn Db,
+    container: u32,
+    platform: Platform,
+    binary_name: &str,
+) -> Option<ClassId> {
+    let (module, test) = module_of_output(db, container)?;
+    first_copy_seen_by(db, module, test, platform, binary_name)
 }
 
 /// 名为 `binary_name` 的类在平台 `platform` 上的各份：先源码，再按类路径的顺序。

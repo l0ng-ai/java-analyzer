@@ -10,7 +10,7 @@ use hir_def::{ClassId, ClassKey, PrimitiveType};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    lower::{class_supertypes, type_param_bounds_from},
+    lower::{class_supertypes, diamond_super, type_param_bounds_from},
     ty::{Subst, Ty, Wildcard},
 };
 
@@ -87,6 +87,10 @@ fn all_super_tys_impl<E: SuperEntry>(db: &dyn Db, platform: hir_def::Platform, t
                 } else if E::ERASE_RAW && args.is_empty() {
                     // 不是泛型类，没有要替换的
                     queue.extend(supertypes.iter().cloned().map(|sup| E::new(sup, false)));
+                } else if let Some(sup) =
+                    (n == 0).then(|| diamond_super(db, *class, args)).flatten()
+                {
+                    queue.push_back(E::new(sup, false));
                 } else {
                     let subst = Subst::for_class_with(db, platform, *class, n, args);
                     for sup in supertypes.iter() {
@@ -234,6 +238,10 @@ pub fn find_super_keeping_raw(
                     }
                 } else if args.is_empty() {
                     queue.extend(supers.iter().cloned().map(|sup| (sup, false)));
+                } else if let Some(sup) =
+                    (n == 0).then(|| diamond_super(db, *class, args)).flatten()
+                {
+                    queue.push_back((sup, false));
                 } else {
                     let subst = Subst::for_class_with(db, platform, *class, n, args);
                     for sup in supers.iter() {
