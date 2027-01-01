@@ -12,10 +12,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     jimage::JImage,
-    reader::parse_module_info,
+    reader::{parse_module_info, source_file},
     summarize_class,
     zip_file::{self, CachedZip, Reopening},
-    ClassSummary, ModuleDescriptor,
+    ClassSummary, FileStamp, ModuleDescriptor,
 };
 
 pub trait ClassContainer: Send + Sync {
@@ -75,9 +75,14 @@ pub trait ClassContainer: Send + Sync {
     fn is_jdk(&self) -> bool {
         false
     }
-    /// See [`JarContainer::repackaged`].
+    /// See [`JarContainer::repackaged`] and [`DirContainer::other_languages`].
     fn is_repackaged(&self) -> bool {
         false
+    }
+    /// The files below [`path`](ClassContainer::path) that the container was read from, as they were
+    /// before that, when the path alone does not tell whether they changed
+    fn watched_files(&self) -> Vec<(PathBuf, FileStamp)> {
+        Vec::new()
     }
     /// Jars of libraries whose classes this jar has too, unchanged: whoever sees this jar sees them.
     fn bundled_libraries(&self) -> &[PathBuf] {
@@ -550,11 +555,92 @@ pub fn unlisted_classes(jar: &Path) -> (FxHashSet<String>, Vec<PathBuf>) {
 /// `target/classes` 或注解处理器的输出目录。目录里的其他文件按资源读取。
 pub struct DirContainer {
     path: PathBuf,
+    /// See [`DirContainer::other_languages`]; `None` for everything in the directory
+    selected: Option<SelectedClasses>,
+}
+
+struct SelectedClasses {
+    /// Their names, sorted
+    names: Vec<String>,
+    /// The files that were read for them, and the ones that were not complete
+    files: Vec<(PathBuf, FileStamp)>,
+}
+
+/// What a class file in an output directory was compiled from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompiledFrom {
+    OtherLanguage,
+    /// Java, or not known. A class in the wrong place, which javac does not find, too
+    Java,
+    /// The file is not complete yet, or cannot be read now
+    Unfinished,
+}
+
+/// Reads the class file `file` in the output directory `dir`.
+pub fn compiled_from(dir: &Path, file: &Path) -> CompiledFrom {
+    let Ok(bytes) = fs::read(file) else {
+        return CompiledFrom::Unfinished;
+    };
+    match source_file(&bytes) {
+        Ok((name, Some(source)))
+            if !source.ends_with(".java") && file == dir.join(format!("{name}.class")) =>
+        {
+            CompiledFrom::OtherLanguage
+        }
+        Ok(_) => CompiledFrom::Java,
+        Err(_) => CompiledFrom::Unfinished,
+    }
 }
 
 impl DirContainer {
     pub fn new(path: PathBuf) -> DirContainer {
-        DirContainer { path }
+        DirContainer {
+            path,
+            selected: None,
+        }
+    }
+
+    /// The output directory of a module, with only the classes compiled from Kotlin, Scala, Groovy
+    /// and the like, and none of its resources. Only the modules that see the sources of the module
+    /// know them. `None` when there is no such class.
+    ///
+    /// The file of a class is read unless `is_own`, and the class is then left out if `is_source`.
+    pub fn other_languages(
+        path: &Path,
+        mut is_own: impl FnMut(&str) -> bool,
+        mut is_source: impl FnMut(&str) -> bool,
+    ) -> Option<DirContainer> {
+        let mut names = DirContainer::new(path.to_owned()).class_names();
+        let mut files = Vec::new();
+        names.retain(|name| {
+            if is_own(name) {
+                return false;
+            }
+            let file = path.join(format!("{name}.class"));
+            // The stamp is taken first: if the file changes after that, the next check notices
+            let Some(stamp) = fs::metadata(&file).ok().and_then(|m| FileStamp::new(&m)) else {
+                return false;
+            };
+            let from = compiled_from(path, &file);
+            if from == CompiledFrom::Java || is_source(name) {
+                return false;
+            }
+            files.push((file, stamp));
+            from == CompiledFrom::OtherLanguage
+        });
+        (!files.is_empty()).then(|| DirContainer {
+            path: path.to_owned(),
+            selected: Some(SelectedClasses { names, files }),
+        })
+    }
+
+    fn is_visible(&self, binary_name: &str) -> bool {
+        self.selected.as_ref().is_none_or(|selected| {
+            let names = &selected.names;
+            names
+                .binary_search_by(|name| name.as_str().cmp(binary_name))
+                .is_ok()
+        })
     }
 
     /// `entry`（`a/b/C.class`、`META-INF/x`，开头的 `/` 会被忽略）→ 目录里的相对路径。
@@ -627,7 +713,25 @@ impl ClassContainer for DirContainer {
         &self.path
     }
 
+    fn is_repackaged(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    fn contents(&self) -> Option<u64> {
+        let mut hasher = DefaultHasher::new();
+        self.selected.as_ref()?.files.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
+    fn watched_files(&self) -> Vec<(PathBuf, FileStamp)> {
+        let selected = self.selected.as_ref();
+        selected.map_or(Vec::new(), |selected| selected.files.clone())
+    }
+
     fn class_names(&self) -> Vec<String> {
+        if let Some(selected) = &self.selected {
+            return selected.names.clone();
+        }
         let mut names = Vec::new();
         // 读不完整时仍然返回已经读到的类，但必须提示：快照重发会把没读到的类当成删除
         if let Err(err) = collect_classes(&self.path, &self.path, &mut names) {
@@ -639,6 +743,9 @@ impl ClassContainer for DirContainer {
     }
 
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+        if !self.is_visible(binary_name) {
+            return None;
+        }
         fs::read(self.class_file(binary_name)?).ok()
     }
 
@@ -651,10 +758,16 @@ impl ClassContainer for DirContainer {
     }
 
     fn read_resource(&self, entry: &str) -> Option<Vec<u8>> {
+        if self.is_repackaged() {
+            return None;
+        }
         fs::read(self.path.join(Self::relative_path(entry)?)).ok()
     }
 
     fn modules(&self) -> Vec<ModuleDescriptor> {
+        if self.is_repackaged() {
+            return Vec::new();
+        }
         let Ok(bytes) = fs::read(self.path.join("module-info.class")) else {
             return Vec::new();
         };

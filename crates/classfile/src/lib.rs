@@ -31,8 +31,8 @@ pub use crate::{
     bundled::{bundled, Bundled, PackagedJar},
     cache::{file_key, FileStamp},
     container::{
-        manifest_class_path, unlisted_classes, ClassContainer, CtSymContainer, DirContainer,
-        JImageContainer, JarContainer,
+        compiled_from, manifest_class_path, unlisted_classes, ClassContainer, CompiledFrom,
+        CtSymContainer, DirContainer, JImageContainer, JarContainer,
     },
     reader::{
         access, parse_class, parse_header, parse_module_info, AnnotationArgs, ClassFile,
@@ -550,12 +550,23 @@ impl ClassPath {
             .is_some_and(|c| c.is_jdk())
     }
 
-    /// The class is only in [repackaged jars](JarContainer::repackaged). The first container
+    /// The class is only in [repackaged jars](JarContainer::repackaged) and
+    /// [class directories](DirContainer::other_languages). The first container
     /// tells: the JDK goes first in the index, and libraries have smaller numbers
     pub fn is_only_repackaged(&self, binary_name: &str) -> bool {
         self.classes
             .get(binary_name)
             .is_some_and(|entry| self.is_repackaged_container(entry.container))
+    }
+
+    /// See [`ClassContainer::watched_files`].
+    pub fn watched_files(
+        &self,
+    ) -> impl Iterator<Item = (&std::path::Path, std::path::PathBuf, FileStamp)> {
+        self.containers.iter().flat_map(|c| {
+            let files = c.watched_files().into_iter();
+            files.map(|(file, stamp)| (c.path(), file, stamp))
+        })
     }
 
     pub fn is_repackaged_container(&self, idx: u32) -> bool {
@@ -755,6 +766,83 @@ mod tests {
         let missing = DirContainer::new(dir.join("missing"));
         assert!(missing.class_names().is_empty());
         assert!(missing.read_class("a/b/C").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without class files that are gone or that a source of the module has, and without resources.
+    #[test]
+    fn dir_container_with_classes_of_other_languages() {
+        let dir = std::env::temp_dir().join(format!("ja-other-languages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let class = |name: &str, source: &str| {
+            let mut bytes = simple_class_bytes(&format!("a/{name}"));
+            // The entries 5 and 6 of the constant pool, which ends 14 bytes before the end
+            let mut entries = Vec::new();
+            for text in ["SourceFile", source] {
+                entries.extend([1, 0, text.len() as u8]);
+                entries.extend(text.as_bytes());
+            }
+            let pool_end = bytes.len() - 14;
+            bytes.splice(pool_end..pool_end, entries);
+            bytes[9] = 7;
+            bytes.truncate(bytes.len() - 2);
+            bytes.extend([0, 1, 0, 5, 0, 0, 0, 2, 0, 6]);
+            bytes
+        };
+        let write = |file: &str, bytes: &[u8]| std::fs::write(dir.join(file), bytes).unwrap();
+        write("a/Kt.class", &class("Kt", "Kt.kt"));
+        write("a/Kt$In.class", &class("Kt$In", "Kt.kt"));
+        write("a/Old.class", &class("Old", "Old.scala"));
+        write("a/Java.class", &class("Java", "Java.java"));
+        write("a/None.class", &simple_class_bytes("a/None"));
+        // Not where javac looks for it
+        write("a/Moved.class", &class("b/Moved", "Moved.kt"));
+        write("x.json", b"{}");
+        let read =
+            || DirContainer::other_languages(&dir, |name| name == "a/Own", |name| name == "a/Old");
+        let container = read().unwrap();
+        assert_eq!(container.class_names(), ["a/Kt", "a/Kt$In"]);
+        assert!(container.is_repackaged());
+        assert!(container.read_class("a/Kt").is_some());
+        assert!(container.read_class("a/Java").is_none());
+        assert!(container.read_resource("x.json").is_none());
+        assert_eq!(container.watched_files().len(), 2);
+
+        let build = || ClassPath::build(vec![Arc::new(read().unwrap()) as Arc<dyn ClassContainer>]);
+        let built = build();
+        assert!(built.same_files(&build()));
+        write("a/Kt.class", &class("Kt", "Kt2.kt"));
+        assert!(!built.same_files(&build()));
+
+        // A file that is not complete yet is no class, but has to be read again
+        std::fs::remove_file(dir.join("a/Kt$In.class")).unwrap();
+        let complete = class("Kt", "Kt.kt");
+        for length in [20, complete.len() - 1] {
+            write("a/Kt.class", &complete[..length]);
+            assert_eq!(read().unwrap().watched_files().len(), 1);
+            assert!(!build().contains("a/Kt"));
+        }
+        // Nor is one that cannot be read now. Root can read every file
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write("a/Kt.class", &complete);
+            let file = dir.join("a/Kt.class");
+            let set_mode = |mode| {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&file, permissions).unwrap();
+            };
+            set_mode(0o000);
+            if std::fs::read(&file).is_err() {
+                assert_eq!(read().unwrap().watched_files().len(), 1);
+                assert!(!build().contains("a/Kt"));
+            }
+            set_mode(0o644);
+            assert!(build().contains("a/Kt"));
+        }
+        std::fs::remove_file(dir.join("a/Kt.class")).unwrap();
+        assert!(read().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

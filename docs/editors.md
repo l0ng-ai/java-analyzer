@@ -387,7 +387,8 @@ Replace the external libraries the server owns for each project. It is meant for
 compiled classes that are not part of the build-system class path: the compiled
 Kotlin output of OpenIDEA's Kotlin bridge, annotation-processor output, or any
 class-file directory or jar an editor keeps in sync. The analysis is language-neutral;
-no source files are parsed.
+no source files are parsed. Classes compiled from other languages than Java are also read from
+the output directories of the modules, after the libraries sent here.
 
 ```jsonc
 // Parameters

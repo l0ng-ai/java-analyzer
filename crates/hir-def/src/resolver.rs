@@ -23,7 +23,10 @@ use crate::{
     },
     platform::Platform,
     signatures::{class_header, file_scope, method_type_param, ClassHeader, FileScope},
-    visibility::{borrowed_class, borrows_sources, lookup_class_from, sees_class},
+    visibility::{
+        borrowed_class, borrows_sources, lookup_class_from, lookup_class_from_output,
+        module_of_output, sees_class,
+    },
 };
 
 /// 解析类型名时所处的位置。
@@ -826,6 +829,9 @@ pub fn lookup_class_in_scope(db: &dyn Db, scope: &TypeScope, binary_name: &str) 
                 .class_paths(db)
                 .is_repackaged_container(container) =>
         {
+            if module_of_output(db, container).is_some() {
+                return lookup_class_from_output(db, container, platform, binary_name);
+            }
             lookup_any_class
         }
         _ => lookup_class,

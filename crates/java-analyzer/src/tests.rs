@@ -14,6 +14,7 @@ use lsp_server::{Connection, Message, Notification, Request, RequestId, Response
 use lsp_types::{notification::Notification as _, request::Request as _, Url};
 use serde_json::{json, Value};
 
+pub(crate) mod other_languages;
 mod scope_guard;
 mod usages_by_module;
 mod window_scope;

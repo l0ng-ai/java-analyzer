@@ -492,6 +492,43 @@ pub fn parse_header(data: &[u8]) -> Result<ClassHeader> {
     })
 }
 
+/// The name of the class and the `SourceFile` attribute, without parsing the members. An error if the
+/// file is not complete.
+pub(crate) fn source_file(data: &[u8]) -> Result<(String, Option<String>)> {
+    let mut r = Reader::new(data);
+    if r.u32()? != MAGIC {
+        return Err(ClassFileError("魔数不对"));
+    }
+    r.skip(4)?;
+    let cp = ConstPool::parse(&mut r)?;
+    r.skip(2)?;
+    let name = cp.class_name(r.u16()?)?;
+    r.skip(2)?;
+    let n_interfaces = r.u16()?;
+    r.skip(n_interfaces as usize * 2)?;
+    // Fields, then methods
+    for _ in 0..2 {
+        for _ in 0..r.u16()? {
+            r.skip(6)?;
+            for _ in 0..r.u16()? {
+                r.skip(2)?;
+                let len = r.u32()? as usize;
+                r.skip(len)?;
+            }
+        }
+    }
+    let mut source = None;
+    for _ in 0..r.u16()? {
+        let name_idx = r.u16()?;
+        let len = r.u32()? as usize;
+        let mut body = Reader::new(r.bytes(len)?);
+        if cp.utf8_is(name_idx, "SourceFile") {
+            source = Some(cp.utf8(body.u16()?)?);
+        }
+    }
+    Ok((name, source))
+}
+
 pub fn parse_class(data: &[u8]) -> Result<ClassFile> {
     let mut r = Reader::new(data);
     if r.u32()? != MAGIC {

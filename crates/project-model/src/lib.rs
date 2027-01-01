@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     ops::Range,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use base_db::{
@@ -23,6 +23,7 @@ use base_db::{
     PlatformPlan, ProjectGraph, Scope, SourceRoot, SourceRootKind,
 };
 use classfile::{ClassContainer, ClassPath, DirContainer, JarContainer};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 
@@ -2358,6 +2359,7 @@ fn platform_containers(graph: &ProjectGraph, plan: &PlatformPlan) -> (Vec<Contai
     }
     let mut repackaged: FxHashMap<&Path, _> = repackaged_jars(graph).into_iter().collect();
     repackaged.extend(artifacts(graph));
+    repackaged.extend(other_languages(graph));
     // The slots after the libraries: jars that are no library anywhere
     let mut jars: Vec<&Path> = graph
         .libraries
@@ -2384,9 +2386,10 @@ fn platform_containers(graph: &ProjectGraph, plan: &PlatformPlan) -> (Vec<Contai
                 .filter(|(idx, _)| {
                     plan.module_platform(base_db::ModuleId(*idx as u32)) == platform as u32
                 })
-                .flat_map(|(_, module)| {
+                .flat_map(|(idx, module)| {
                     let jars = module.repackaged_jars.iter().map(|(jar, _)| jar.as_path());
                     jars.chain(graph.artifacts_used_by(module))
+                        .chain(graph.outputs_seen_by(base_db::ModuleId(idx as u32), true))
                 })
                 .collect();
             let container = |(slot, jar): (usize, &&Path)| {
@@ -2446,6 +2449,7 @@ fn class_path_containers(graph: &ProjectGraph) -> Containers {
         .collect();
     let mut repackaged = repackaged_jars(graph);
     repackaged.extend(artifacts(graph));
+    repackaged.extend(other_languages(graph));
     repackaged.retain(|(jar, _)| !libraries.contains(jar));
     containers.extend(repackaged.into_iter().map(|(_, container)| container));
     if let Some(jdk) = &graph.jdk {
@@ -2566,7 +2570,8 @@ fn artifacts(graph: &ProjectGraph) -> Vec<(&Path, Arc<dyn ClassContainer>)> {
                 return *own;
             }
             let mut dirs = module.output_dirs.iter().chain(&module.source_roots);
-            let is_own = dirs.any(|dir| !file_classes(&dir.path.join(package)).is_empty());
+            let is_own = dirs
+                .any(|dir| !file_classes(&dir.path.join(package), &CLASS_EXTENSIONS).is_empty());
             own.insert(package.to_owned(), is_own);
             is_own
         };
@@ -2591,15 +2596,56 @@ fn artifacts(graph: &ProjectGraph) -> Vec<(&Path, Arc<dyn ClassContainer>)> {
     containers
 }
 
+/// The [`ModuleData::output_dirs`] with classes compiled from other languages than Java, with only the
+/// ones that no module has in Java source.
+fn other_languages(graph: &ProjectGraph) -> Vec<(&Path, Arc<dyn ClassContainer>)> {
+    let sources = |modules: &[ModuleData]| {
+        let roots = modules.iter().flat_map(|m| &m.source_roots);
+        let roots = roots.map(|root| root.path.clone()).collect();
+        PackageClasses::with_extensions(roots, &["java"])
+    };
+    let mut seen = FxHashSet::default();
+    let outputs = graph.modules.iter().map(|module| {
+        let dirs = module.output_dirs.iter().map(|dir| dir.path.as_path());
+        let dirs: Vec<&Path> = dirs.filter(|dir| seen.insert(*dir)).collect();
+        (module, dirs)
+    });
+    let outputs: Vec<_> = outputs.collect();
+    let all_sources = Mutex::new(None);
+    let containers = outputs.par_iter().flat_map_iter(|(module, dirs)| {
+        // Nearly every class has its source here, which saves looking in all the other modules
+        let mut own = sources(std::slice::from_ref(*module));
+        let all_sources = &all_sources;
+        dirs.iter().filter_map(move |dir| {
+            let is_source = |name: &str| {
+                let mut all_sources = all_sources.lock().unwrap();
+                all_sources
+                    .get_or_insert_with(|| sources(&graph.modules))
+                    .has(name)
+            };
+            let container = DirContainer::other_languages(dir, |name| own.has(name), is_source)?;
+            Some((*dir, Arc::new(container) as Arc<dyn ClassContainer>))
+        })
+    });
+    containers.collect()
+}
+
 /// The classes that files below some directories declare, read a package at a time.
 struct PackageClasses {
+    /// Of the files that count
+    extensions: &'static [&'static str],
     dirs: FxHashMap<String, Vec<PathBuf>>,
     classes: FxHashMap<String, FxHashSet<String>>,
 }
 
 impl PackageClasses {
     fn new(roots: Vec<PathBuf>) -> PackageClasses {
+        PackageClasses::with_extensions(roots, &CLASS_EXTENSIONS)
+    }
+
+    fn with_extensions(roots: Vec<PathBuf>, extensions: &'static [&'static str]) -> PackageClasses {
         PackageClasses {
+            extensions,
             dirs: FxHashMap::from_iter([(String::new(), roots)]),
             classes: FxHashMap::default(),
         }
@@ -2610,7 +2656,8 @@ impl PackageClasses {
         let (package, class) = name.rsplit_once('/').unwrap_or(("", name));
         if !self.classes.contains_key(package) {
             find_package(&mut self.dirs, package);
-            let names = self.dirs[package].iter().flat_map(|dir| file_classes(dir));
+            let dirs = self.dirs[package].iter();
+            let names = dirs.flat_map(|dir| file_classes(dir, self.extensions));
             self.classes.insert(package.to_owned(), names.collect());
         }
         let classes = &self.classes[package];
@@ -2632,14 +2679,17 @@ fn find_package(dirs: &mut FxHashMap<String, Vec<PathBuf>>, package: &str) {
     dirs.insert(package.to_owned(), found);
 }
 
-/// Names of the class and source files in `dir`, without the extension
-fn file_classes(dir: &Path) -> Vec<String> {
+/// Class and source files
+const CLASS_EXTENSIONS: [&str; 4] = ["class", "java", "kt", "groovy"];
+
+/// Names of the files in `dir` with one of the `extensions`, without the extension
+fn file_classes(dir: &Path, extensions: &[&str]) -> Vec<String> {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             let (class, extension) = name.rsplit_once('.')?;
-            matches!(extension, "class" | "java" | "kt" | "groovy").then(|| class.to_owned())
+            extensions.contains(&extension).then(|| class.to_owned())
         })
         .collect()
 }
@@ -2681,9 +2731,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ja-repackaged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let jar = |name: &str, classes: &[&str]| write_jar(dir.join(name), classes);
-        for file in ["src/own/Source.java", "out/own/Compiled.class"] {
+        let compiled = class_bytes("own/Compiled");
+        for (file, bytes) in [
+            ("src/own/Source.java", &[][..]),
+            ("out/own/Compiled.class", &compiled),
+        ] {
             std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
-            std::fs::write(dir.join(file), "").unwrap();
+            std::fs::write(dir.join(file), bytes).unwrap();
         }
         let own = ["own/Source", "own/Source$In", "own/Compiled"];
         let mixed = [&own[..], &["own/Other", "shaded/Dep", "shaded/Dep$In"]].concat();
@@ -2775,6 +2829,44 @@ mod tests {
         };
         assert_eq!(slot(0, &library), Some(0));
         assert_eq!(slot(1, &mixed), Some(1));
+
+        let mut outputs = graph.clone();
+        let of_first = |name: &str, kind| SourceRoot {
+            path: dir.join(name),
+            kind,
+        };
+        outputs.modules[0].output_dirs = vec![
+            of_first("main", SourceRootKind::Main),
+            of_first("tests", SourceRootKind::Test),
+        ];
+        let first = base_db::ModuleId(0);
+        let targets = [
+            DependencyTarget::Module(first),
+            DependencyTarget::ModuleTests(first),
+        ];
+        let dependency = |target| Dependency {
+            target,
+            scope: Scope::Compile,
+        };
+        outputs.modules[1].dependencies = targets.map(dependency).to_vec();
+        let seen = |graph: &ProjectGraph, module: u32, test: bool| -> Vec<PathBuf> {
+            let seen = graph.outputs_seen_by(base_db::ModuleId(module), test);
+            seen.map(Path::to_owned).collect()
+        };
+        let [main, tests, out] = ["main", "tests", "out"].map(|name| dir.join(name));
+        assert_eq!(seen(&outputs, 0, true), [tests.clone(), main.clone()]);
+        assert_eq!(seen(&outputs, 1, true), [out.clone(), main.clone(), tests]);
+        assert_eq!(seen(&outputs, 1, false), [out.clone(), main]);
+        // It is built with a jar of another version of the first module
+        outputs.modules[1].replaced_jars = vec![base_db::ReplacedJar {
+            jar: dependency(DependencyTarget::Library(LibraryId(0))),
+            module: first,
+            window: None,
+            other_version: Some(true),
+        }];
+        for test in [false, true] {
+            assert_eq!(seen(&outputs, 1, test), std::slice::from_ref(&out));
+        }
 
         let mut without = graph.clone();
         without.modules[1].repackaged_jars.clear();
