@@ -10,7 +10,7 @@ use base_db::{ModuleId, ProjectGraph, Rules};
 
 use crate::{Diagnostic, Severity, ERRORS, RULES};
 
-/// What has no effect in the `[rules]` that `modules` follow.
+/// What is invalid in the `[rules]` that `modules` follow.
 pub fn rule_problems<'a>(
     graph: &ProjectGraph,
     modules: impl Iterator<Item = &'a ModuleId>,

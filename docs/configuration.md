@@ -136,6 +136,7 @@ values are `error`, `warning` and `off`. Rules that are not listed keep their se
   Files in the directories of its modules, or in a directory that only contains separate projects, are not
   read. Without a build file, a file with just `[rules]` is read when the directory itself is checked or
   opened, not for paths in it.
+- A module directory that is opened by itself in the editor is a project of its own, and its file is read.
 - When several projects that are checked or opened together import the same directory, each diagnostic in it
   has the highest severity that one of them gives it, whatever their order.
 - A file with just `[rules]` does not change which projects are found. With any other content, a file in the
@@ -580,7 +581,7 @@ object does not.
 |---|---|
 | 0 | No errors; there may be warnings |
 | 1 | At least one error |
-| 2 | Something could not be checked. The reason goes to standard error: bad arguments, no usable JDK, no Java files, a project that could not be imported, a module with dependencies that could not be resolved, or an entry in `[rules]` that has no effect. The diagnostics of modules with an incomplete class path are not printed, all others are |
+| 2 | Something could not be checked. The reason goes to standard error: bad arguments, no usable JDK, no Java files, a project that could not be imported, a module with dependencies that could not be resolved, or an invalid `[rules]` (see [Rule severities](#rule-severities)). The diagnostics of modules with an incomplete class path are not printed, all others are |
 
 - The project of a path is the outermost one that includes it, among the directories above it with
   `java-analyzer.toml` (unless it has just `[rules]`), `pom.xml` or a Gradle build file and the POMs beside a

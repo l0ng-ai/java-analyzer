@@ -2416,7 +2416,9 @@ fn rule_dirs(imports: &[RootImport], rules: &[Arc<Rules>]) -> BTreeMap<PathBuf, 
     }
     for dir in imports.iter().flat_map(|import| &import.dirs) {
         if !found.contains_key(dir) {
-            found.insert(dir.clone(), found[&real_path(dir)].clone());
+            // Gone when the directory changes during the import
+            let own = found.get(&real_path(dir)).cloned();
+            found.insert(dir.clone(), own.unwrap_or_default());
         }
     }
     found

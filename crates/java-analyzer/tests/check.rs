@@ -656,7 +656,17 @@ fn the_language_server_reports_the_same() {
     let mut stdout = BufReader::new(server.stdout.take().unwrap());
     let (messages, received) = mpsc::channel();
     std::thread::spawn(move || while messages.send(read(&mut stdout)).is_ok() {});
-    let root = lsp_types::Url::from_file_path(dir.path("")).unwrap();
+    // The temporary directory of macOS is behind a link. The server watches the real one there, and would
+    // load a file in a new source directory from both paths
+    let uri = |path: &Path| {
+        let real = if cfg!(windows) {
+            path.to_path_buf()
+        } else {
+            path.canonicalize().unwrap()
+        };
+        lsp_types::Url::from_file_path(real).unwrap()
+    };
+    let root = uri(&dir.path(""));
     send(
         &mut stdin,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -687,8 +697,9 @@ fn the_language_server_reports_the_same() {
         if message["method"] == "window/showMessage" {
             warnings.push(message["params"]["message"].as_str().unwrap().to_owned());
         }
-        // The project has been imported
-        if message["method"] == "workspace/diagnostic/refresh" {
+        // The project has been imported, or changed before the answer ("content modified")
+        let again = message["id"] == 2 && message["error"]["code"] == -32801;
+        if again || message["method"] == "workspace/diagnostic/refresh" {
             let params = json!({"previousResultIds": []});
             send(
                 stdin,
@@ -729,7 +740,7 @@ fn the_language_server_reports_the_same() {
         }
     };
     let config = dir.path("java-analyzer.toml");
-    let uri = lsp_types::Url::from_file_path(&config).unwrap();
+    let config_uri = uri(&config);
     for (rules, code, warning) in [
         ("", 1, ""),
         ("self-assignment = \"error\"\nunused-assignment = \"off\"\nunused-import = \"warning\"\n", 1, ""),
@@ -747,7 +758,7 @@ fn the_language_server_reports_the_same() {
             send(
                 &mut stdin,
                 json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {
-                    "changes": [{"uri": uri, "type": 2}],
+                    "changes": [{"uri": config_uri, "type": 2}],
                 }}),
             );
         }
@@ -776,7 +787,7 @@ fn the_language_server_reports_the_same() {
         );
         let mut printed: Vec<&str> = out.lines().collect();
         printed.sort();
-        let uri = lsp_types::Url::from_file_path(path).unwrap();
+        let uri = uri(path);
         send(
             &mut stdin,
             json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {
