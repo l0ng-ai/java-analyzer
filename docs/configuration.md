@@ -563,6 +563,35 @@ are not printed. The diagnostics are those of the language server with its defau
 - It does not replace the compiler: code without errors here can still fail to compile, see
   [limitations](limitations.md).
 
+### pre-commit
+
+With the [pre-commit](https://pre-commit.com) framework, a local hook runs the `java-analyzer` on `PATH` on the
+files of a commit. In `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: java-analyzer-check
+        name: java-analyzer check
+        entry: java-analyzer check
+        language: system
+        types: [java]
+        require_serial: true  # one import at a time
+```
+
+- The staged content is checked: pre-commit puts unstaged changes to tracked files aside while the hook runs.
+  Untracked files stay, so a commit that uses a class from a file you forgot to add still passes. Deleted
+  files are not passed, and a commit without `.java` files skips the hook.
+- pre-commit shows the output of a hook only when it fails. Add `verbose: true` to see the warnings as well.
+- The commit is also refused when `check` exits with 2, for example because a dependency is missing or the
+  commit has only `.java` files that are in no source root. Leave templates out with `exclude`, such as
+  `exclude: ^src/test/resources/`.
+- As above, a change or a deletion can break a file that is not in the commit.
+
+For [`format`](#format-from-the-command-line), add a hook with `entry: java-analyzer format --check`. It does not
+need `require_serial`, but templates need the same `exclude`.
+
 ### GitHub Actions
 
 This workflow checks a Maven project on pushes to `main` and on pull requests. The problem matcher in it turns
