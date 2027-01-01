@@ -4,10 +4,16 @@
 //! 方法自己的类型参数按位置）代换之后签名相同，或者非泛型的方法等于它的擦除；只算继承得到的
 //! 方法（不是私有的，包私有的要在同一个包里，接口的静态方法不算）。
 
+use std::cell::OnceCell;
+
 use base_db::Db;
 use hir::{
-    class_data, class_header, member_super_tys, method_sig, ClassId, GenericOwner, MethodId,
-    Modifiers, Name, Subst, Ty, Visibility, Wildcard,
+    class_data, class_header, member_super_tys, method_sig, ClassId, Definition, GenericOwner,
+    MethodId, Modifiers, Name, Subst, Ty, TypeParamId, Visibility, Wildcard,
+};
+use syntax::{
+    ast::{self, AstNode},
+    SyntaxKind, SyntaxNode,
 };
 
 /// `method` 覆写（或者以静态方法隐藏）的一个祖先方法。
@@ -26,7 +32,8 @@ pub struct Overridden {
     /// 有同名、同参数个数的继承方法因为形参类型解析不出来而判断不了
     pub undecided: bool,
     /// 可能漏掉了被覆写的方法：有父类型读不到成员，或者有同名、同参数个数的继承方法签名
-    /// 不同、但其中含没有代换掉的类型参数（菱形匿名类可能丢了推断出的父类型实参）
+    /// 不同、但说不准是不是真的不同（见 [`Comparison`]）。[`overridden_methods`] 不去分辨，有这样的
+    /// 方法就算
     pub uncertain: bool,
 }
 
@@ -50,8 +57,7 @@ pub struct OverrideSource<'a> {
 
 /// `method` 覆写（或者以静态方法隐藏）的祖先方法，按父类型的广度优先顺序。
 pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
-    let platform = hir::Platform::of_class(db, method.class);
-    overridden_methods_from(db, platform, method)
+    overridden_methods_from(db, hir::Platform::of_class(db, method.class), method)
 }
 
 /// [`overridden_methods`], with the supertypes that code on `platform` compiles against.
@@ -60,6 +66,19 @@ pub fn overridden_methods_from(
     platform: hir::Platform,
     method: MethodId,
 ) -> Overridden {
+    overridden(db, platform, method, false)
+}
+
+/// 和 [`overridden_methods_from`] 一样，并且分辨签名不同的同名方法是不是确定没有覆写。
+pub fn overridden_methods_with_certainty(
+    db: &dyn Db,
+    platform: hir::Platform,
+    method: MethodId,
+) -> Overridden {
+    overridden(db, platform, method, true)
+}
+
+fn overridden(db: &dyn Db, platform: hir::Platform, method: MethodId, compare: bool) -> Overridden {
     let platform = platform.or_of_class(db, method.class);
     let Some(decl) = hir::method_data(db, method) else {
         return Overridden {
@@ -79,7 +98,7 @@ pub fn overridden_methods_from(
     let root = hir::this_ty(db, method.class);
     let is_anonymous = class_header(db, method.class)
         .is_some_and(|data| data.flags.contains(Modifiers::ANONYMOUS));
-    overridden_methods_of_from(
+    overridden_of(
         db,
         platform,
         &OverrideSource {
@@ -92,6 +111,7 @@ pub fn overridden_methods_from(
             method: Some(method),
             is_anonymous,
         },
+        compare,
     )
 }
 
@@ -106,7 +126,17 @@ pub fn overridden_methods_of_from(
     platform: hir::Platform,
     src: &OverrideSource<'_>,
 ) -> Overridden {
+    overridden_of(db, platform, src, true)
+}
+
+fn overridden_of(
+    db: &dyn Db,
+    platform: hir::Platform,
+    src: &OverrideSource<'_>,
+    compare: bool,
+) -> Overridden {
     let platform = platform.or_of_class(db, src.class);
+    let comparison = compare.then(|| Comparison::new(db, platform, src));
     let mut res = Overridden {
         methods: Vec::new(),
         undecided: false,
@@ -272,17 +302,15 @@ pub fn overridden_methods_of_from(
                     exact,
                 });
             } else if !candidate.flags.is_static()
-                && (src
-                    .params
-                    .iter()
-                    .chain(&super_params)
-                    .any(|p| p.mentions_params_where(&|_| true))
-                    || (src.is_anonymous
-                        && erase
-                        && super_sig
-                            .params
-                            .iter()
-                            .any(|p| p.mentions_params_where(&|_| true))))
+                && !res.uncertain
+                && !comparison.as_ref().is_some_and(|comparison| {
+                    comparison.certainly_different(&Candidate {
+                        id: candidate_id,
+                        subst: &subst,
+                        erase,
+                        params: &super_params,
+                    })
+                })
             {
                 res.uncertain = true;
             }
@@ -293,6 +321,465 @@ pub fn overridden_methods_of_from(
         res.methods.retain(|m| m.exact);
     }
     res
+}
+
+/// 签名比不出相同时，找确定不同的地方：找到了才能断定没有覆写。代换和 [`same_ty`] 有它们算不准的
+/// 情形（外层类的类型实参、还没写完的类型、`?` 隐含的上界），比不出相同不等于不同。
+///
+/// 没写完只影响所在的那个形参，和 javac 一样；父类型和上界靠不住时影响所有要靠代换的比较。
+struct Comparison<'a> {
+    db: &'a dyn Db,
+    platform: hir::Platform,
+    src: &'a OverrideSource<'a>,
+    object: Ty,
+    /// 继承链上的父类型：没写完是 `None`，否则是里面有没有外层类的类型实参
+    supertypes: OnceCell<Option<bool>>,
+    own_bounds: OnceCell<bool>,
+}
+
+/// 和 [`Comparison::src`] 比较的父类型方法。
+struct Candidate<'a> {
+    id: MethodId,
+    subst: &'a Subst,
+    erase: bool,
+    /// 代换（经由原始类型时再擦除）之后的形参
+    params: &'a [Ty],
+}
+
+impl<'a> Comparison<'a> {
+    fn new(db: &'a dyn Db, platform: hir::Platform, src: &'a OverrideSource<'a>) -> Self {
+        Comparison {
+            db,
+            platform,
+            src,
+            object: Ty::object(db, platform),
+            supertypes: OnceCell::new(),
+            own_bounds: OnceCell::new(),
+        }
+    }
+
+    fn certainly_different(&self, candidate: &Candidate<'_>) -> bool {
+        let sig = hir::method_sig_from(self.db, self.platform, candidate.id);
+        // 类本身就不同时不用看类型实参和代换
+        let any_param = |differs: &dyn Fn(usize, &Ty) -> bool| {
+            self.src.params.iter().enumerate().any(|(i, own)| {
+                differs(i, own) && self.is_written(candidate.id, i, own, &sig.params[i])
+            })
+        };
+        let Some(outer_args) = *self.supertypes.get_or_init(|| self.supertypes()) else {
+            return false;
+        };
+        if any_param(&|i, own| self.heads_differ(own, &sig.params[i])) {
+            return true;
+        }
+
+        let own_generic = self.src.n_type_params > 0;
+        // 菱形匿名类可能丢了推断出的父类型实参，看上去像原始类型
+        let lost_args = self.src.is_anonymous
+            && candidate.erase
+            && [self.src.params, candidate.params, &sig.params]
+                .iter()
+                .any(|tys| tys.iter().any(|ty| ty.mentions_params_where(&|_| true)));
+        if outer_args || lost_args || !self.bounds_are_valid(candidate.id) {
+            return false;
+        }
+        let Some(owner) = class_header(self.db, candidate.id.class) else {
+            return false;
+        };
+        let substituted = |i: usize| self.substitute(candidate, &sig.params[i]);
+        let differs = if !candidate.erase {
+            any_param(&|i, own| self.differs(own, &substituted(i)))
+                || own_generic && self.bounds_differ(candidate)
+        } else if !owner.type_params.is_empty() {
+            any_param(&|i, own| self.differs(own, &candidate.params[i]))
+        } else if owner.outer.is_none() || owner.is_interface() || owner.flags.is_static() {
+            // 原始类型只擦除泛型类自己的成员
+            any_param(&|i, own| self.differs(own, &candidate.params[i]))
+                && (any_param(&|i, own| self.differs(own, &substituted(i)))
+                    || own_generic && self.bounds_differ(candidate))
+        } else {
+            false
+        };
+        differs
+            && (own_generic
+                || any_param(&|i, own| {
+                    self.differs(
+                        own,
+                        &self.erase_declared(candidate, &candidate.params[i], 0),
+                    )
+                }))
+    }
+
+    /// 擦除和代换都改变不了的差别：不同的类，类和数组、基本类型，类型参数和它们。
+    fn heads_differ(&self, own: &Ty, declared: &Ty) -> bool {
+        match (own, declared) {
+            (Ty::Class(a, _), Ty::Class(b, _)) => !self.same_class(*a, *b),
+            (Ty::Array(a), Ty::Array(b)) => self.heads_differ(a, b),
+            (_, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_)) => self.differs(own, declared),
+            _ => false,
+        }
+    }
+
+    /// 第 `i` 个形参的类型在两边都写完了，也不带外层类的类型实参。
+    fn is_written(&self, candidate: MethodId, i: usize, own: &Ty, declared: &Ty) -> bool {
+        self.args_match(own)
+            && self.args_match(declared)
+            && (!self.mentions_raw(own)
+                || self
+                    .src
+                    .method
+                    .is_some_and(|method| !param_has_empty_type_args(self.db, method, i)))
+            && (!self.mentions_raw(declared) || !param_has_empty_type_args(self.db, candidate, i))
+    }
+
+    /// 每个类的类型实参要么没写，要么和它声明的一样多，并且都是引用类型。
+    fn args_match(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Class(class, args) => {
+                args.is_empty()
+                    || args.len() == self.type_param_count(*class)
+                        && args.iter().all(|arg| match arg {
+                            Ty::Primitive(_) => false,
+                            Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+                                !matches!(**bound, Ty::Primitive(_)) && self.args_match(bound)
+                            }
+                            _ => self.args_match(arg),
+                        })
+            }
+            Ty::Array(element) => self.args_match(element),
+            Ty::Unknown | Ty::Wildcard(Wildcard::Capture { .. }) => false,
+            _ => true,
+        }
+    }
+
+    fn mentions_raw(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Class(class, args) if args.is_empty() => self.type_param_count(*class) > 0,
+            Ty::Class(_, args) => args.iter().any(|ty| self.mentions_raw(ty)),
+            Ty::Array(ty) | Ty::Wildcard(Wildcard::Extends(ty) | Wildcard::Super(ty)) => {
+                self.mentions_raw(ty)
+            }
+            _ => false,
+        }
+    }
+
+    fn type_param_count(&self, class: ClassId) -> usize {
+        class_header(self.db, class).map_or(0, |data| data.type_params.len())
+    }
+
+    fn supertypes(&self) -> Option<bool> {
+        let Ty::Class(root, root_args) = self.src.root else {
+            return None;
+        };
+        let mut outer_args = false;
+        for class in std::iter::once(*root).chain(
+            hir::all_supers_from(self.db, self.platform, *root)
+                .iter()
+                .copied(),
+        ) {
+            // 菱形匿名类的父类型实参是推断出来的，放在 `root` 上
+            let inferred = class == *root
+                && !root_args.is_empty()
+                && !root_args.iter().any(Ty::contains_unknown)
+                && hir::is_diamond_anonymous(self.db, class);
+            if inferred {
+                continue;
+            }
+            let supers = hir::class_supertypes_from(self.db, self.platform, class);
+            for sup in supers.iter() {
+                let Ty::Class(id, args) = sup else {
+                    continue;
+                };
+                let has_outer_args = args.len() > self.type_param_count(*id)
+                    && std::iter::successors(hir::outer_class(self.db, *id), |c| {
+                        hir::outer_class(self.db, *c)
+                    })
+                    .any(|outer| self.type_param_count(outer) > 0);
+                outer_args |= has_outer_args;
+                if args.iter().any(Ty::is_wildcard) || !has_outer_args && !self.args_match(sup) {
+                    return None;
+                }
+            }
+            if supers.iter().any(|sup| self.mentions_raw(sup))
+                && header_has_empty_type_args(self.db, class)
+            {
+                return None;
+            }
+        }
+        Some(outer_args)
+    }
+
+    /// 两个方法和它们所在的类的类型参数上界都解析得出来，也都合法。
+    fn bounds_are_valid(&self, candidate: MethodId) -> bool {
+        *self.own_bounds.get_or_init(|| {
+            self.valid_bounds(
+                GenericOwner::Class(self.src.class),
+                self.type_param_count(self.src.class),
+            ) && self.src.method.is_none_or(|method| {
+                self.valid_bounds(GenericOwner::Method(method), self.src.n_type_params)
+            })
+        }) && self.valid_bounds(
+            GenericOwner::Class(candidate.class),
+            self.type_param_count(candidate.class),
+        ) && self.valid_bounds(
+            GenericOwner::Method(candidate),
+            hir::method_sig_from(self.db, self.platform, candidate).n_type_params as usize,
+        )
+    }
+
+    fn valid_bounds(&self, owner: GenericOwner, count: usize) -> bool {
+        let mut raw = false;
+        let valid = (0..count as u32).all(|idx| {
+            let bounds =
+                hir::type_param_bounds_from(self.db, self.platform, TypeParamId { owner, idx });
+            raw |= bounds.iter().any(|bound| self.mentions_raw(bound));
+            bounds.iter().enumerate().all(|(i, bound)| {
+                let is_legal = match bound {
+                    Ty::Class(class, _) => {
+                        i == 0
+                            || class_header(self.db, *class).is_some_and(|data| data.is_interface())
+                    }
+                    Ty::TypeParam(_) => bounds.len() == 1,
+                    _ => false,
+                };
+                is_legal
+                    && self.args_match(bound)
+                    && !bound.contains_unknown()
+                    // 循环的上界擦除不了
+                    && !bound.erasure(self.db, self.platform).contains_unknown()
+            })
+        });
+        valid
+            && !(raw
+                && match owner {
+                    GenericOwner::Class(class) => header_has_empty_type_args(self.db, class),
+                    GenericOwner::Method(method) => {
+                        header_has_empty_type_args_of(self.db, Definition::Method(method))
+                    }
+                })
+    }
+
+    /// 代换声明里的一个类型；有类的类型参数没有实参可换时是 `Unknown`。
+    fn substitute(&self, candidate: &Candidate<'_>, ty: &Ty) -> Ty {
+        let unbound = |p: TypeParamId| {
+            matches!(p.owner, GenericOwner::Class(_)) && !candidate.subst.contains(p)
+        };
+        if ty.mentions_params_where(&unbound) {
+            return Ty::Unknown;
+        }
+        ty.subst(candidate.subst)
+    }
+
+    /// 擦除形参。`<S extends T> S save(S)` 在 `I<Foo>` 里擦除成 `save(Foo)`，[`Ty::erasure`] 却按
+    /// 声明处的上界擦除成 `save(Object)`。
+    fn erase_declared(&self, candidate: &Candidate<'_>, ty: &Ty, depth: u32) -> Ty {
+        match ty {
+            Ty::Array(element) => Ty::array(self.erase_declared(candidate, element, depth)),
+            Ty::TypeParam(p) if p.owner == GenericOwner::Method(candidate.id) => {
+                match hir::type_param_bounds_from(self.db, self.platform, *p).first() {
+                    _ if depth > 16 => Ty::Unknown,
+                    Some(bound) => self.erase_declared(
+                        candidate,
+                        &self.substitute(candidate, bound),
+                        depth + 1,
+                    ),
+                    None => self.object.clone(),
+                }
+            }
+            _ => ty.erasure(self.db, self.platform),
+        }
+    }
+
+    /// 两个类型参数个数相同的泛型方法，有一对类型参数的上界确定不同。
+    fn bounds_differ(&self, candidate: &Candidate<'_>) -> bool {
+        let Some(method) = self.src.method else {
+            return false;
+        };
+        let bounds = |method, idx| {
+            let owner = GenericOwner::Method(method);
+            hir::type_param_bounds_from(self.db, self.platform, TypeParamId { owner, idx })
+        };
+        (0..self.src.n_type_params as u32).any(|idx| {
+            let mut own = bounds(method, idx).to_vec();
+            let mut sup: Vec<Ty> = bounds(candidate.id, idx)
+                .iter()
+                .map(|bound| self.substitute(candidate, bound))
+                .collect();
+            // 没写上界的类型参数在 class 文件里记着 `Object`
+            own.retain(|bound| *bound != self.object);
+            sup.retain(|bound| *bound != self.object);
+            !sup.iter().any(Ty::contains_unknown)
+                && (own.len() != sup.len()
+                    || own
+                        .iter()
+                        .any(|own| sup.iter().all(|sup| self.differs(own, sup))))
+        })
+    }
+
+    fn same_class(&self, a: ClassId, b: ClassId) -> bool {
+        a == b
+            || matches!(
+                (class_header(self.db, a), class_header(self.db, b)),
+                (Some(a), Some(b)) if a.binary_name == b.binary_name
+            )
+    }
+
+    fn differs(&self, a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Class(x, xs), Ty::Class(y, ys)) => {
+                !self.same_class(*x, *y) || self.args_differ(*x, xs, ys)
+            }
+            (Ty::Array(a), Ty::Array(b)) => self.differs(a, b),
+            (Ty::TypeParam(a), Ty::TypeParam(b)) => {
+                a != b && self.in_scope(*a) && self.in_scope(*b)
+            }
+            (Ty::TypeParam(p), Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_))
+            | (Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_), Ty::TypeParam(p)) => {
+                self.in_scope(*p)
+            }
+            (
+                Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_),
+                Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_),
+            ) => a != b,
+            _ => false,
+        }
+    }
+
+    fn args_differ(&self, class: ClassId, xs: &[Ty], ys: &[Ty]) -> bool {
+        let n = self.type_param_count(class);
+        match (xs.len(), ys.len()) {
+            (0, 0) => false,
+            (0, len) | (len, 0) => len == n,
+            (x, y) if x == n && y == n => xs
+                .iter()
+                .zip(ys)
+                .enumerate()
+                .any(|(idx, (x, y))| self.arg_differs(class, idx as u32, x, y)),
+            // 还有外层类的类型实参，它们不一定记得对
+            _ => false,
+        }
+    }
+
+    fn arg_differs(&self, class: ClassId, idx: u32, x: &Ty, y: &Ty) -> bool {
+        match (x, y) {
+            (Ty::Unknown | Ty::Wildcard(Wildcard::Capture { .. }), _)
+            | (_, Ty::Unknown | Ty::Wildcard(Wildcard::Capture { .. })) => false,
+            (Ty::Wildcard(Wildcard::Extends(x)), Ty::Wildcard(Wildcard::Extends(y)))
+            | (Ty::Wildcard(Wildcard::Super(x)), Ty::Wildcard(Wildcard::Super(y))) => {
+                self.differs(x, y)
+            }
+            (Ty::Wildcard(Wildcard::Unbounded), Ty::Wildcard(Wildcard::Unbounded)) => false,
+            (Ty::Wildcard(Wildcard::Unbounded), Ty::Wildcard(Wildcard::Extends(bound)))
+            | (Ty::Wildcard(Wildcard::Extends(bound)), Ty::Wildcard(Wildcard::Unbounded)) => self
+                .excludes_implied_bound(
+                    TypeParamId {
+                        owner: GenericOwner::Class(class),
+                        idx,
+                    },
+                    bound,
+                ),
+            (Ty::Wildcard(_), _) | (_, Ty::Wildcard(_)) => true,
+            _ => self.differs(x, y),
+        }
+    }
+
+    /// `?` 的上界是类型参数声明的上界，它是 `bound` 的子类型时 `?` 和 `? extends bound` 相同。只比擦除：
+    /// 擦除了都不是子类型，就一定不是。
+    fn excludes_implied_bound(&self, param: TypeParamId, bound: &Ty) -> bool {
+        let bound = bound.erasure(self.db, self.platform);
+        if bound == self.object || bound.contains_unknown() {
+            return false;
+        }
+        let GenericOwner::Class(owner) = param.owner else {
+            return false;
+        };
+        self.valid_bounds(param.owner, self.type_param_count(owner))
+            && hir::type_param_bounds_from(self.db, self.platform, param)
+                .iter()
+                .all(|declared| {
+                    let Ty::Class(class, _) = declared else {
+                        return false;
+                    };
+                    self.has_known_supertypes(*class)
+                        && !hir::is_subtype(self.db, self.platform, &Ty::class(*class), &bound)
+                })
+    }
+
+    fn has_known_supertypes(&self, class: ClassId) -> bool {
+        std::iter::once(class)
+            .chain(
+                hir::all_supers_from(self.db, self.platform, class)
+                    .iter()
+                    .copied(),
+            )
+            .all(|class| {
+                class_header(self.db, class).is_some()
+                    && !hir::class_supertypes_from(self.db, self.platform, class)
+                        .iter()
+                        .any(Ty::contains_unknown)
+            })
+    }
+
+    /// 签名里可以直接提到的类型参数。别的是没有代换掉的，代表什么说不准。
+    fn in_scope(&self, p: TypeParamId) -> bool {
+        match p.owner {
+            GenericOwner::Class(owner) => {
+                std::iter::successors(Some(self.src.class), |c| hir::outer_class(self.db, *c))
+                    .any(|c| c == owner)
+            }
+            // 没有 `MethodId` 的泛型方法和父类型方法的类型参数对应不起来
+            GenericOwner::Method(_) => self.src.n_type_params == 0 || self.src.method.is_some(),
+        }
+    }
+}
+
+fn decl_node(db: &dyn Db, def: Definition) -> Option<SyntaxNode> {
+    let source = def.source(db)?;
+    base_db::parse(db, source.file)
+        .syntax_node()
+        .covering_element(source.full_range)
+        .ancestors()
+        .find(|n| n.text_range() == source.full_range)
+}
+
+/// 空的类型实参列表：写到一半的 `List<>` 解析出来和原始类型一样，要看源代码才分得开。
+fn has_empty_type_args(node: &SyntaxNode) -> bool {
+    node.descendants()
+        .filter_map(ast::TypeArgList::cast)
+        .any(|args| args.args().next().is_none())
+}
+
+fn param_has_empty_type_args(db: &dyn Db, method: MethodId, i: usize) -> bool {
+    decl_node(db, Definition::Method(method))
+        .and_then(ast::MethodDecl::cast)
+        .and_then(|method| method.param_list())
+        .and_then(|list| list.params().filter(|p| p.name().is_some()).nth(i))
+        .is_some_and(|param| has_empty_type_args(param.syntax()))
+}
+
+fn header_has_empty_type_args(db: &dyn Db, class: ClassId) -> bool {
+    header_has_empty_type_args_of(db, Definition::Class(class))
+}
+
+/// 类或方法的声明里，类体、方法体和形参以外的部分。匿名类看 `new` 表达式里的类型。
+fn header_has_empty_type_args_of(db: &dyn Db, def: Definition) -> bool {
+    let node = decl_node(db, def).and_then(|node| match node.kind() {
+        SyntaxKind::CLASS_BODY => node.parent(),
+        _ => Some(node),
+    });
+    node.is_some_and(|node| {
+        node.children()
+            .filter(|n| {
+                !matches!(
+                    n.kind(),
+                    SyntaxKind::CLASS_BODY
+                        | SyntaxKind::BLOCK
+                        | SyntaxKind::PARAM_LIST
+                        | SyntaxKind::ARG_LIST
+                )
+            })
+            .any(|n| has_empty_type_args(&n))
+    })
 }
 
 /// 经由原始类型继承来的父类型：某个父类型（或类自己）把它、或它的某个子类型写成了原始类型。

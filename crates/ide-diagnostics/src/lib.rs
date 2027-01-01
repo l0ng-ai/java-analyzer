@@ -22480,6 +22480,235 @@ class Raw implements Sink<List<String>> { public void put(List l) { } }
         );
     }
 
+    /// 体里的匿名类在体自己的语法树上检查：name clash 报在方法名上，不随体的位置错开。
+    #[test]
+    fn name_clash_in_a_body_is_reported_at_the_method() {
+        let diags = check(
+            r#"
+interface Order<T> { int compare(T a, T b); }
+
+class A {
+    Order<String> order() {
+        return new Order<String>() {
+            public int compare(Object a, Object b) {
+                int first = a == null ? 0 : 1;
+                int second = b == null ? 0 : 1;
+                return first - second;
+            }
+        };
+    }
+}
+"#,
+        );
+        assert!(
+            diags.contains(&(DiagnosticCode::NameClash, "compare".to_string())),
+            "{diags:?}"
+        );
+    }
+
+    /// 类型实参写到一半的方法（`Class<>`、`Map<String>`）覆写了什么说不准：不报没有实现、没有覆写，
+    /// 也不报 name clash，和 javac 一样只报类型实参。别的方法照常检查。
+    #[test]
+    fn half_written_type_arguments_do_not_decide_overriding() {
+        for (declared, written) in [
+            ("Class<T> type", "Class<> type"),
+            ("Class<T> type", "Class<T, T> type"),
+            ("Map<T, T> type", "Map<T> type"),
+            ("Map<T, Class<T>> type", "Map<T, Class<>> type"),
+            ("Class<> type", "Class<T> type"),
+        ] {
+            let diags = check(&format!(
+                "import java.util.Map;
+interface I {{ <T> T read({declared}); }}
+class C implements I {{
+    @Override public <T> T read({written}) {{ return null; }}
+}}
+interface J {{ void other(); }}
+class D implements I, J {{
+    public <T> T read({written}) {{ return null; }}
+}}
+enum E implements I {{
+    ONE {{ }}, TWO;
+    public <T> T read({written}) {{ return null; }}
+}}"
+            ));
+            let override_errors: Vec<_> = diags
+                .iter()
+                .filter(|(code, _)| {
+                    matches!(
+                        code,
+                        DiagnosticCode::NameClash
+                            | DiagnosticCode::InvalidOverride
+                            | DiagnosticCode::MissingImplementation
+                    )
+                })
+                .collect();
+            assert_eq!(
+                override_errors,
+                [&(DiagnosticCode::MissingImplementation, "D".to_string())],
+                "{declared} / {written}: {diags:?}"
+            );
+        }
+    }
+
+    /// 签名比不出相同、又说不准是不是不同时不报：和 javac 一样，这些程序要么没有错误，要么只报还没
+    /// 写完的那一处。
+    #[test]
+    fn undecided_overrides_are_not_reported() {
+        let sources = [
+            // 外层类和子类同名，外层类的类型实参对应错了
+            "abstract class Lib { static abstract class O<A> { class N { } abstract void f(Box<N> x); } }
+class Box<T> { }
+class O<T> extends Lib.O<String> { @Override void f(Box<O<T>.N> x) { } }",
+            // 外层类的 `?` 隐含的上界
+            "class O<A, B extends A> { class N { } }
+interface I { <T extends Number> void f(O<? extends T, ?>.N x); }
+class C implements I { @Override public <T extends Number> void f(O<? extends T, ? extends Number>.N x) { } }",
+            // 上界里面的 `?` 又有隐含的上界
+            "class N<E extends Number> { }
+class B<X extends N<?>> { }
+interface I { <T> void f(B<?> x, T t); }
+class C implements I { @Override public <T> void f(B<? extends N<? extends Number>> x, T t) { } }",
+            // 父类型的类型实参没写完，或者写成了通配符
+            "interface I<T> { void f(T x); }
+class C<T> implements I<> { @Override public void f(T x) { } }",
+            "interface I<T> { void f(T x); }
+interface J extends I<Class<>> { }
+class C<T> implements J { @Override public void f(Class<T> x) { } }",
+            "interface I<T> { void f(Class<T> x); }
+class C<T> implements I<? extends T> { @Override public void f(Class<T> x) { } }",
+            // 外层类写了类型实参，里面的没写完
+            "class O<T> { class N<X> { } }
+interface I<T> { void f(O<T>.N<T> x); }
+class C<T> implements I<T> { @Override public void f(O<T>.N<> x) { } }",
+            // 上界循环，或者不合法
+            "interface I { <T extends T> void f(Class<T> x); }
+class C implements I { @Override public <T extends Number> void f(Class<T> x) { } }",
+            "interface I { <T extends Number & Integer> void f(Class<T> x); }
+class C implements I { @Override public <T extends Number> void f(Class<T> x) { } }",
+            // `int` 后面还没写 `[]`
+            "interface I<T> { void f(Class<? extends T> x); }
+class C<T> implements I<T> { @Override public void f(Class<? extends int> x) { } }",
+        ];
+        for source in sources {
+            let diags = check(source);
+            assert!(
+                !diags.iter().any(|(code, _)| matches!(
+                    code,
+                    DiagnosticCode::NameClash
+                        | DiagnosticCode::InvalidOverride
+                        | DiagnosticCode::MissingImplementation
+                )),
+                "{source}: {diags:?}"
+            );
+        }
+    }
+
+    /// 菱形匿名类覆写了什么，看推断出来的父类型实参。
+    #[test]
+    fn a_wrong_override_in_a_diamond_anonymous_class_is_reported() {
+        let codes = |source: &str| {
+            let diags = check(source);
+            [
+                DiagnosticCode::InvalidOverride,
+                DiagnosticCode::MissingImplementation,
+                DiagnosticCode::NameClash,
+            ]
+            .map(|code| diags.iter().filter(|(c, _)| *c == code).count())
+        };
+        let types = "class Box<T> { }
+interface I<T> { void f(Box<T> x); }
+";
+        let wrong = format!(
+            "{types}class C {{ I<String> v = new I<>() {{ @Override public void f(Box<Integer> x) {{ }} }}; }}"
+        );
+        assert_eq!(codes(&wrong), [1, 1, 1]);
+        let unimplemented =
+            format!("{types}class C {{ I<String> v = new I<>() {{ public void g() {{ }} }}; }}");
+        assert_eq!(codes(&unimplemented)[1], 1);
+        let right = format!(
+            "{types}class C {{ I<String> v = new I<>() {{ @Override public void f(Box<String> x) {{ }} }}; }}"
+        );
+        assert_eq!(codes(&right), [0, 0, 0]);
+    }
+
+    /// 同名的重载多了以后，比较覆写关系的时间不能比重载不同名时多出好几十倍。
+    #[test]
+    fn many_overloads_are_compared_quickly() {
+        let time = |same_name: bool| {
+            let n = 72;
+            let name = |i: usize| {
+                if same_name {
+                    String::new()
+                } else {
+                    i.to_string()
+                }
+            };
+            let declarations: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "class N{i} {{ }}
+"
+                    )
+                })
+                .collect();
+            let inherited: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "void visit{}(N{i} node, Map rest);
+",
+                        name(i)
+                    )
+                })
+                .collect();
+            let own: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "public void visit{}(N{i} node, Map rest) {{ }}
+",
+                        name(i)
+                    )
+                })
+                .collect();
+            let source = format!(
+                "class Map<K, V> {{ }}
+{declarations}interface I<K> {{
+{inherited}}}
+class C<K> implements I<K> {{
+{own}}}"
+            );
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    check(&source);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (same, distinct) = (time(true), time(false));
+        assert!(same < distinct * 12, "{same:?} {distinct:?}");
+    }
+
+    /// 匿名类的方法体里写了 `<>`，不影响它的方法覆写了什么。
+    #[test]
+    fn a_diamond_in_an_anonymous_class_does_not_hide_a_wrong_override() {
+        let diags = check(
+            "class Box<T> { }
+interface I { void f(Box x); }
+class C {
+    I v = new I() { @Override public void f(Box<String> x) { Box<String> y = new Box<>(); } };
+}",
+        );
+        for code in [
+            DiagnosticCode::NameClash,
+            DiagnosticCode::InvalidOverride,
+            DiagnosticCode::MissingImplementation,
+        ] {
+            assert!(diags.iter().any(|(c, _)| *c == code), "{code:?}: {diags:?}");
+        }
+    }
+
     /// 声明的方法覆写的方法也参与 name clash：`put(List<String>)` 覆写 `First<T>.put(T)`，
     /// `Second<U>.put(U)` 同样擦除成 `put(Object)`。两个都覆写了就不冲突。
     #[test]
