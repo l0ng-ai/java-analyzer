@@ -209,6 +209,7 @@ name = "classfile"
 version = "0.3.41"
 dependencies = [
  "dirs",
+ "hashbrown 0.17.1",
  "hashlink 0.10.0",
  "memchr",
  "memmap2",

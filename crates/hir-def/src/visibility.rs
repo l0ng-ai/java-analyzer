@@ -25,7 +25,7 @@ use base_db::{
     workspace, ClassPaths, Db, DependencyTarget, FileKind, ModuleData, ModuleId, Place, Scope,
     SourceFile, SourceRootKind, WindowGroup, Workspace,
 };
-use classfile::ClassContainer;
+use classfile::{ClassContainer, ClassRef};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::{
@@ -442,8 +442,8 @@ pub fn lookup_class_from(
     let index = source_class_index(db, platform);
     let class_path = class_paths.view(platform.index());
     let source = index.get_with_kind(binary_name);
-    let in_class_path = class_path.contains(binary_name);
-    if source.is_none() && !in_class_path {
+    let library = class_path.class(binary_name);
+    if source.is_none() && library.is_none() {
         // Only an open library file can declare it
         return crate::library_decls::library_source_index(db, platform)
             .get(binary_name)
@@ -455,8 +455,8 @@ pub fn lookup_class_from(
         return Some(primary);
     };
     let copies = match source {
-        Some(_) => in_class_path || index.is_shadowed(binary_name),
-        None => class_path.is_shadowed(binary_name),
+        Some(_) => library.is_some() || index.is_shadowed(binary_name),
+        None => library.is_some_and(ClassRef::is_shadowed),
     };
     if !copies {
         return is_visible_from(db, Some(from), primary).then_some(primary);

@@ -50,9 +50,10 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
             let subtypes = (0..class_paths.platform_count() as u32)
                 .flat_map(|p| class_paths.view(p).direct_subtypes(&name));
             for subtype in subtypes {
-                if seen.insert(subtype.name.to_string()) {
-                    owners.push(subtype.name.to_string());
-                    pending.push(subtype.name.to_string());
+                let name = subtype.name().to_string();
+                if seen.insert(name.clone()) {
+                    owners.push(name.clone());
+                    pending.push(name);
                 }
             }
         }
@@ -74,25 +75,24 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
     let found: Vec<(String, String, u32)> = (0..class_paths.platform_count() as u32)
         .into_par_iter()
         .flat_map(|platform| {
-            class_paths
-                .view(platform)
-                .summaries()
-                .par_iter()
-                .map(move |summary| (platform, summary))
+            (0..class_paths.view(platform).len() as u32)
+                .into_par_iter()
+                .map(move |class| (platform, class))
         })
-        .filter_map(|(platform, summary)| {
+        .filter_map(|(platform, class)| {
             let class_path = class_paths.view(platform);
+            let name = class_path.class_at(class).name();
             // 排在前面的那一份可能在别的窗口的 jar 里
             let (local, container) = class_path
-                .containers_of(&summary.name)
+                .containers_of(&name)
                 .map(|local| (local, class_paths.global(platform, local)))
                 .find(|(_, container)| searchable.get(*container as usize) == Some(&true))?;
-            let bytes = class_path.read_class_bytes_from(local, &summary.name)?;
+            let bytes = class_path.read_class_bytes_from(local, &name)?;
             if bytes.len() > MAX_CLASS_BYTES || !mentions(&bytes, &owners, member) {
                 return None;
             }
-            let outermost = summary.name.split('$').next().unwrap_or(&summary.name);
-            Some((outermost.to_owned(), summary.name.to_string(), container))
+            let outermost = name.split('$').next().unwrap_or(&name);
+            Some((outermost.to_owned(), name.to_string(), container))
         })
         .collect();
     // 一个源文件对应一个最外层类：内部类命中时载入的是外层类的文件

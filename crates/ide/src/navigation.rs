@@ -536,20 +536,21 @@ pub(crate) fn all_subclasses(db: &dyn Db, scope: WindowScope, class: ClassId) ->
     let mut queue = vec![class];
     while let Some(current) = queue.pop() {
         for summary in class_path.direct_subtypes(&current.binary_name(db)) {
+            let name = summary.name();
             // Another build output, which must not keep a class of the workspace from being refactored
-            if class_path.is_only_repackaged(&summary.name) {
+            if class_path.is_only_repackaged(&name) {
                 continue;
             }
             if summary.is_anonymous_or_local() {
                 continue;
             }
             // 范围里没有这个类时也接着往下找：范围里的类可能经过它继承
-            let own = library_copy_in_scope(db, scope, platform, &summary.name);
+            let own = library_copy_in_scope(db, scope, platform, &name);
             if let Some(own) = own.filter(|own| seen.insert(*own)) {
                 res.push(own);
                 queue.push(own);
             }
-            let primary = ClassId::primary(db, platform, &summary.name);
+            let primary = ClassId::primary(db, platform, &name);
             if seen.insert(primary) {
                 queue.push(primary);
             }

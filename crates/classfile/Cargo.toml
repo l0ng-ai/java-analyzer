@@ -10,6 +10,7 @@ disk-cache = ["dep:dirs", "dep:rkyv"]
 
 [dependencies]
 dirs = { workspace = true, optional = true }
+hashbrown.workspace = true
 hashlink.workspace = true
 memchr.workspace = true
 memmap2.workspace = true

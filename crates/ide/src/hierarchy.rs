@@ -226,7 +226,8 @@ pub(crate) fn subtypes(
             if summary.is_anonymous_or_local() {
                 continue;
             }
-            let Some(candidate) = library_copy_in_scope(db, scope, platform, &summary.name) else {
+            let Some(candidate) = library_copy_in_scope(db, scope, platform, &summary.name())
+            else {
                 continue;
             };
             // 被源码遮蔽的同名类已经在上面处理过

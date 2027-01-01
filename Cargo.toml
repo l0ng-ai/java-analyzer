@@ -51,6 +51,7 @@ notify = "6"
 rayon = "1"
 rkyv = "0.8"
 rowan = "0.16"
+hashbrown = "0.17"
 rustc-hash = "2"
 salsa = "0.28.5"
 serde = { version = "1", features = ["derive"] }

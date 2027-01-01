@@ -14,10 +14,10 @@ mod jimage;
 mod reader;
 pub mod signature;
 mod sources;
+mod table;
 mod zip_file;
 
 use std::{
-    collections::hash_map::Entry,
     path::PathBuf,
     sync::{Arc, OnceLock},
 };
@@ -27,6 +27,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
 pub use crate::sources::read_source;
+pub use crate::table::ClassRef;
+use crate::table::ClassTable;
 pub use crate::{
     bundled::{bundled, Bundled, PackagedJar},
     cache::{file_key, FileStamp},
@@ -54,14 +56,6 @@ pub struct ClassSummary {
 }
 
 impl ClassSummary {
-    /// 匿名类、局部类和编译器合成类：名字里某一段以数字开头（`Outer$1`、`Outer$1Local`）。
-    pub fn is_anonymous_or_local(&self) -> bool {
-        self.name
-            .split('$')
-            .skip(1)
-            .any(|segment| segment.chars().next().is_some_and(|c| c.is_ascii_digit()))
-    }
-
     pub fn is_public(&self) -> bool {
         self.access & access::PUBLIC != 0
     }
@@ -70,6 +64,14 @@ impl ClassSummary {
     pub fn simple_name(&self) -> &str {
         simple_name(&self.name)
     }
+}
+
+/// 匿名类、局部类和编译器合成类：名字里某一段以数字开头（`Outer$1`、`Outer$1Local`）。
+/// `name` is without the package, which can have such a part too.
+pub(crate) fn is_anonymous_or_local(name: &str) -> bool {
+    name.split('$')
+        .skip(1)
+        .any(|segment| segment.chars().next().is_some_and(|c| c.is_ascii_digit()))
 }
 
 /// 二进制名的简单名部分。
@@ -103,41 +105,15 @@ pub fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-#[derive(Clone, Copy)]
-struct ClassEntry {
-    container: u32,
-    summary: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ShadowedCopy {
-    container: u32,
-    public: bool,
-    at_own_path: bool,
-}
-
 /// 合并后的类路径索引。靠前的容器优先（同名类取第一个）。
 #[derive(Default, Clone)]
 pub struct ClassPath {
     containers: Vec<Arc<dyn ClassContainer>>,
-    classes: FxHashMap<SmolStr, ClassEntry>,
-    summaries: Vec<ClassSummary>,
-    /// 每个容器的类在 `summaries` 里的起点（容器下标在后）：一个容器的类是连续的一段，
-    /// 放错路径的另成一段
-    summary_starts: Vec<(u32, u32)>,
-    /// 包（斜杠形式）→ 该包下的顶层类简单名
-    package_classes: FxHashMap<SmolStr, Vec<SmolStr>>,
-    /// 包 → 直接子包的最后一段名字
-    subpackages: FxHashMap<SmolStr, Vec<SmolStr>>,
-    packages: FxHashSet<SmolStr>,
-    /// 父类型二进制名 → 直接子类型在 `summaries` 里的下标
-    subtypes: FxHashMap<SmolStr, Vec<u32>>,
+    table: ClassTable,
     /// 各容器里的模块声明，第一次用到这个容器时才读
     modules: Vec<OnceLock<Vec<ModuleDescriptor>>>,
     /// 规整过的容器路径 → 下标（几个容器路径相同时取靠前的），第一次用到时才建
     paths: OnceLock<FxHashMap<std::path::PathBuf, u32>>,
-    /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序，放错路径的在最后）
-    shadowed: FxHashMap<SmolStr, Vec<ShadowedCopy>>,
     /// Classes below `META-INF/versions/N/` → the containers that have them
     versioned: FxHashMap<SmolStr, Vec<u32>>,
     /// JDK 的类所在的包
@@ -161,7 +137,7 @@ impl std::fmt::Debug for ClassPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClassPath")
             .field("containers", &self.containers.len())
-            .field("classes", &self.classes.len())
+            .field("classes", &self.table.len())
             .finish()
     }
 }
@@ -188,10 +164,8 @@ impl ClassPath {
             content_keys,
             ..ClassPath::default()
         };
-        // 逐个追加时容量按倍数增长，十几万个类能空出几 MB；先按上限预留，被遮蔽的类不进
-        // `summaries`，最后再收回多出的部分
         let total: usize = indexed.iter().map(|index| index.classes.len()).sum();
-        res.summaries.reserve_exact(total);
+        res.table = ClassTable::with_capacity(total);
         let (jdk, rest): (Vec<_>, Vec<_>) = indexed
             .into_iter()
             .enumerate()
@@ -216,8 +190,7 @@ impl ClassPath {
         for (container_idx, summaries) in misplaced {
             res.add_summaries(container_idx as u32, summaries);
         }
-        res.summaries.shrink_to_fit();
-        res.sort_names();
+        res.table.finish();
         res
     }
 
@@ -230,7 +203,7 @@ impl ClassPath {
         res.modules.push(OnceLock::new());
         res.paths = OnceLock::new();
         res.add_index(res.containers.len() as u32 - 1, index);
-        res.sort_names();
+        res.table.finish();
         res
     }
 
@@ -257,162 +230,93 @@ impl ClassPath {
         }
     }
 
-    // 同一个父类型名、同一个被遮蔽的类名在各个容器里各读出一份字符串；改用表里已有的键
-    // （`SmolStr` 克隆只增加引用计数），重复的那份随即释放。查表本来就要做，不多查一次。
     fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {
         let is_jdk = self.is_jdk_container(container_idx);
-        self.summary_starts
-            .push((self.summaries.len() as u32, container_idx));
-        for mut summary in summaries {
+        for summary in &summaries {
             if is_jdk && !self.jdk_packages.contains(package_of(&summary.name)) {
                 self.jdk_packages
                     .insert(SmolStr::new(package_of(&summary.name)));
             }
-            if let Some((name, _)) = self.classes.get_key_value(&summary.name) {
-                self.shadowed
-                    .entry(name.clone())
-                    .or_default()
-                    .push(ShadowedCopy {
-                        container: container_idx,
-                        public: summary.is_public(),
-                        at_own_path: summary.at_own_path,
-                    });
-                continue;
-            }
-            let summary_idx = self.summaries.len() as u32;
-            self.classes.insert(
-                summary.name.clone(),
-                ClassEntry {
-                    container: container_idx,
-                    summary: summary_idx,
-                },
-            );
-            self.register_package(&summary.name);
-            if !summary.is_anonymous_or_local() {
-                for parent in summary
-                    .super_name
-                    .iter_mut()
-                    .chain(summary.interfaces.iter_mut())
-                {
-                    match self.subtypes.entry(parent.clone()) {
-                        Entry::Occupied(mut entry) => {
-                            *parent = entry.key().clone();
-                            entry.get_mut().push(summary_idx);
-                        }
-                        Entry::Vacant(entry) => {
-                            entry.insert(vec![summary_idx]);
-                        }
-                    }
-                }
-            }
-            self.summaries.push(summary);
-        }
-    }
-
-    fn sort_names(&mut self) {
-        for names in self.package_classes.values_mut() {
-            names.sort_unstable();
-        }
-        for names in self.subpackages.values_mut() {
-            names.sort_unstable();
-            names.dedup();
-        }
-    }
-
-    fn register_package(&mut self, binary_name: &str) {
-        let package = package_of(binary_name);
-        let simple = &binary_name[if package.is_empty() {
-            0
-        } else {
-            package.len() + 1
-        }..];
-        if !simple.contains('$') {
-            self.package_classes
-                .entry(SmolStr::new(package))
-                .or_default()
-                .push(SmolStr::new(simple));
-        }
-        // 登记包及其所有祖先包
-        let mut current = package;
-        while !current.is_empty() && self.packages.insert(SmolStr::new(current)) {
-            let (parent, last) = match current.rfind('/') {
-                Some(i) => (&current[..i], &current[i + 1..]),
-                None => ("", current),
-            };
-            self.subpackages
-                .entry(SmolStr::new(parent))
-                .or_default()
-                .push(SmolStr::new(last));
-            current = parent;
+            self.table.push(container_idx, summary);
         }
     }
 
     pub fn len(&self) -> usize {
-        self.summaries.len()
+        self.table.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.summaries.is_empty()
+        self.len() == 0
     }
 
     pub fn contains(&self, binary_name: &str) -> bool {
-        self.classes.contains_key(binary_name)
+        self.class(binary_name).is_some()
     }
 
-    pub fn summary(&self, binary_name: &str) -> Option<&ClassSummary> {
-        self.classes
-            .get(binary_name)
-            .map(|e| &self.summaries[e.summary as usize])
+    pub fn class(&self, binary_name: &str) -> Option<ClassRef<'_>> {
+        self.table.class(binary_name)
     }
 
-    pub fn summaries(&self) -> &[ClassSummary] {
-        &self.summaries
+    /// The class with number `idx`, counting from 0 in class path order.
+    pub fn class_at(&self, idx: u32) -> ClassRef<'_> {
+        self.table.get(idx)
     }
 
-    /// `summaries()[summary]` 所在的容器。
-    pub fn container_of_summary(&self, summary: u32) -> u32 {
-        let starts = &self.summary_starts;
-        starts[starts.partition_point(|(start, _)| *start <= summary) - 1].1
+    /// Copies every header; for tests. Of a broken class file with interfaces but no superclass, the
+    /// first interface is the superclass.
+    pub fn summaries(&self) -> Vec<ClassSummary> {
+        (0..self.len() as u32)
+            .map(|idx| {
+                let class = self.class_at(idx);
+                let mut parents = self.table.parent_names(idx);
+                ClassSummary {
+                    name: class.name(),
+                    access: class.access(),
+                    super_name: parents.next(),
+                    interfaces: parents.collect(),
+                    at_own_path: class.at_own_path(),
+                }
+            })
+            .collect()
     }
 
     /// 只统计 `containers` 里的类的指纹（二进制名、容器和摘要）：路径没变但目录里的
     /// class 文件重新编译过时，用它判断重建后的类路径是否真的不同。同名类被更靠前的
     /// 容器遮蔽时摘要不可见，只记名字、容器和能不能导入。
+    /// Swapping the superclass and an interface of a class changes it, but not giving a broken class
+    /// without a superclass its first interface as one.
     pub fn fingerprint_of(&self, containers: &[u32]) -> u64 {
         use std::hash::{Hash, Hasher};
         let wanted: FxHashSet<u32> = containers.iter().copied().collect();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let mut entries: Vec<_> = self
-            .classes
-            .iter()
-            .filter(|(_, entry)| wanted.contains(&entry.container))
-            .collect();
-        entries.sort_unstable_by_key(|(name, _)| *name);
-        for (name, entry) in entries {
-            name.hash(&mut hasher);
-            entry.container.hash(&mut hasher);
-            let summary = &self.summaries[entry.summary as usize];
-            summary.name.hash(&mut hasher);
-            summary.access.hash(&mut hasher);
-            summary.super_name.hash(&mut hasher);
-            summary.interfaces.hash(&mut hasher);
-            summary.at_own_path.hash(&mut hasher);
+        if wanted.is_empty() {
+            return hasher.finish();
         }
-        let mut shadowed: Vec<_> = self
-            .shadowed
-            .iter()
-            .filter(|(_, copies)| copies.iter().any(|copy| wanted.contains(&copy.container)))
-            .collect();
-        shadowed.sort_unstable_by_key(|(name, _)| *name);
-        for (name, copies) in shadowed {
-            name.hash(&mut hasher);
-            for copy in copies
-                .iter()
-                .filter(|copy| wanted.contains(&copy.container))
-            {
+        // A sum, so that the order of the classes makes no difference
+        let mut classes = 0u64;
+        for idx in 0..self.len() as u32 {
+            let class = self.class_at(idx);
+            let mut copies = class
+                .copies()
+                .filter(|(container, ..)| wanted.contains(container))
+                .peekable();
+            if copies.peek().is_none() {
+                continue;
+            }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            class.name().hash(&mut hasher);
+            for copy in copies {
                 copy.hash(&mut hasher);
             }
+            if wanted.contains(&class.container()) {
+                class.access().hash(&mut hasher);
+                for parent in self.table.parent_names(idx) {
+                    parent.hash(&mut hasher);
+                }
+            }
+            classes = classes.wrapping_add(hasher.finish());
         }
+        classes.hash(&mut hasher);
         let mut versioned: Vec<_> = self
             .versioned
             .iter()
@@ -430,8 +334,8 @@ impl ClassPath {
 
     /// 读取并解析完整的 class 文件。
     pub fn load(&self, binary_name: &str) -> Option<ClassFile> {
-        let entry = self.classes.get(binary_name)?;
-        let bytes = self.containers[entry.container as usize].read_class(binary_name)?;
+        let container = self.class(binary_name)?.container();
+        let bytes = self.containers[container as usize].read_class(binary_name)?;
         match parse_class(&bytes) {
             Ok(class) => Some(class),
             Err(err) => {
@@ -458,13 +362,13 @@ impl ClassPath {
 
     /// 这个类是否出现在不止一个容器里。
     pub fn is_shadowed(&self, binary_name: &str) -> bool {
-        self.shadowed.contains_key(binary_name)
+        self.class(binary_name).is_some_and(ClassRef::is_shadowed)
     }
 
     /// 类文件的原始字节（反编译要读方法体，[`ClassPath::load`] 不保留这些）。
     pub fn read_class_bytes(&self, binary_name: &str) -> Option<Vec<u8>> {
-        let entry = self.classes.get(binary_name)?;
-        self.containers[entry.container as usize].read_class(binary_name)
+        let container = self.class(binary_name)?.container();
+        self.containers[container as usize].read_class(binary_name)
     }
 
     /// 从第 `container` 个容器读取类文件的原始字节。
@@ -514,8 +418,8 @@ impl ClassPath {
 
     /// 类所在容器对应的磁盘路径（jar 文件等）。
     pub fn container_path(&self, binary_name: &str) -> Option<&std::path::Path> {
-        let entry = self.classes.get(binary_name)?;
-        Some(self.containers[entry.container as usize].path())
+        let container = self.class(binary_name)?.container();
+        Some(self.containers[container as usize].path())
     }
 
     /// 容器的个数。容器下标就是 [`ClassPath::build`] 时传入的顺序。
@@ -554,9 +458,8 @@ impl ClassPath {
     /// [class directories](DirContainer::other_languages). The first container
     /// tells: the JDK goes first in the index, and libraries have smaller numbers
     pub fn is_only_repackaged(&self, binary_name: &str) -> bool {
-        self.classes
-            .get(binary_name)
-            .is_some_and(|entry| self.is_repackaged_container(entry.container))
+        self.class(binary_name)
+            .is_some_and(|class| self.is_repackaged_container(class.container()))
     }
 
     /// See [`ClassContainer::watched_files`].
@@ -583,17 +486,9 @@ impl ClassPath {
 
     /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后，放错路径的在最后。
     pub fn containers_of(&self, binary_name: &str) -> impl Iterator<Item = u32> + '_ {
-        self.classes
-            .get(binary_name)
-            .map(|e| e.container)
+        self.class(binary_name)
             .into_iter()
-            .chain(
-                self.shadowed
-                    .get(binary_name)
-                    .into_iter()
-                    .flatten()
-                    .map(|copy| copy.container),
-            )
+            .flat_map(ClassRef::containers)
     }
 
     /// 包里有没有 JDK 的类。JDK 9 起别处的同名包读不到，JDK 自己的包又不一定导出。
@@ -620,29 +515,24 @@ impl ClassPath {
         binary_name: &str,
         accept: impl Fn(bool, bool) -> bool,
     ) -> bool {
-        let primary = self.classes.get(binary_name).is_some_and(|entry| {
-            let summary = &self.summaries[entry.summary as usize];
-            entry.container == container && accept(summary.is_public(), summary.at_own_path)
-        });
-        primary
-            || self.shadowed.get(binary_name).is_some_and(|copies| {
-                let mut copies = copies.iter().filter(|copy| copy.container == container);
-                copies.any(|copy| accept(copy.public, copy.at_own_path))
-            })
+        self.class(binary_name).is_some_and(|class| {
+            let mut copies = class.copies().filter(|copy| copy.0 == container);
+            copies.any(|(_, public, at_own_path)| accept(public, at_own_path))
+        })
     }
 
     pub fn has_package(&self, package: &str) -> bool {
-        self.packages.contains(package)
+        self.table.has_package(package)
     }
 
     /// 包下的顶层类简单名（已排序）。
-    pub fn package_classes(&self, package: &str) -> &[SmolStr] {
-        self.package_classes.get(package).map_or(&[], Vec::as_slice)
+    pub fn package_classes(&self, package: &str) -> impl ExactSizeIterator<Item = &str> {
+        self.table.package_classes(package)
     }
 
     /// 直接子包的最后一段名字（已排序）；`""` 表示根。
-    pub fn subpackages(&self, package: &str) -> &[SmolStr] {
-        self.subpackages.get(package).map_or(&[], Vec::as_slice)
+    pub fn subpackages(&self, package: &str) -> impl ExactSizeIterator<Item = &str> {
+        self.table.subpackages(package)
     }
 
     /// 类路径上的模块：JDK 的各个模块、模块化 jar、普通 jar 对应的自动模块，和声明它的容器的下标。
@@ -663,12 +553,8 @@ impl ClassPath {
     }
 
     /// 直接继承 / 实现了给定类型的类。
-    pub fn direct_subtypes(&self, binary_name: &str) -> impl Iterator<Item = &ClassSummary> {
-        self.subtypes
-            .get(binary_name)
-            .into_iter()
-            .flatten()
-            .map(|idx| &self.summaries[*idx as usize])
+    pub fn direct_subtypes(&self, binary_name: &str) -> impl Iterator<Item = ClassRef<'_>> {
+        self.table.direct_subtypes(binary_name)
     }
 }
 
@@ -1103,13 +989,13 @@ mod tests {
         assert_eq!(importable("a/Boot"), [1]);
         // 编译器读不到放错路径的那一份，它排在前面也不遮蔽别处的
         assert_eq!(path.containers_of("a/Boot").collect::<Vec<_>>(), [1, 0]);
-        assert!(path.summary("a/Boot").unwrap().at_own_path);
+        assert!(path.class("a/Boot").unwrap().at_own_path());
         assert!(path.is_importable(0, "a/Both"));
         assert!(!path.is_importable(1, "a/Both"));
         assert!(path.is_jdk_package("j") && !path.is_jdk_package("a"));
         for (idx, summary) in path.summaries().iter().enumerate() {
             let first = path.containers_of(&summary.name).next();
-            assert_eq!(Some(path.container_of_summary(idx as u32)), first);
+            assert_eq!(Some(path.class_at(idx as u32).container()), first);
         }
 
         // 被遮蔽的那一份改成非公开：指纹要变，不然查到的还是旧结果
@@ -1246,6 +1132,112 @@ mod tests {
         assert_eq!(versioned(&replaced), ["a/Plain"]);
         assert_ne!(first.fingerprint_of(&[1]), replaced.fingerprint_of(&[1]));
         assert_eq!(first.fingerprint_of(&[0]), replaced.fingerprint_of(&[0]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `name` with a superclass and an interface, each a class entry of the constant pool or 0.
+    fn class_bytes(name: &str, access: u16, super_name: &str, interface: &str) -> Vec<u8> {
+        let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 7];
+        for (idx, text) in [name, super_name, interface].into_iter().enumerate() {
+            bytes.push(1);
+            bytes.extend((text.len() as u16).to_be_bytes());
+            bytes.extend(text.as_bytes());
+            bytes.extend([7, 0, idx as u8 * 2 + 1]);
+        }
+        bytes.extend(access.to_be_bytes());
+        bytes.extend([
+            0,
+            2,
+            0,
+            if super_name.is_empty() { 0 } else { 4 },
+            0,
+            1,
+            0,
+            6,
+        ]);
+        bytes.extend([0; 6]);
+        bytes
+    }
+
+    #[test]
+    fn fingerprint_notices_a_recompiled_class_directory() {
+        let dir = std::env::temp_dir().join(format!("ja-recompiled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["out/a", "other/a"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let write = |file: &str, bytes: Vec<u8>| std::fs::write(dir.join(file), bytes).unwrap();
+        let fingerprint = || {
+            let dirs = ["out", "other"]
+                .map(|sub| Arc::new(DirContainer::new(dir.join(sub))) as Arc<dyn ClassContainer>);
+            ClassPath::build(dirs.to_vec()).fingerprint_of(&[0])
+        };
+        write("out/a/A.class", class_bytes("a/A", 0x21, "a/Base", "a/I"));
+        write("out/a/B.class", class_bytes("a/B", 0x21, "a/Base", "a/I"));
+        let first = fingerprint();
+        assert_eq!(first, fingerprint());
+        write("other/a/C.class", class_bytes("a/C", 0x21, "a/Base", "a/I"));
+        assert_eq!(first, fingerprint(), "another container");
+
+        let mut seen = vec![first];
+        for (access, super_name, interface) in [
+            (0x20, "a/Base", "a/I"),
+            (0x21, "a/Base2", "a/I"),
+            (0x21, "a/Base", "a/J"),
+            (0x21, "a/I", "a/Base"),
+        ] {
+            write(
+                "out/a/A.class",
+                class_bytes("a/A", access, super_name, interface),
+            );
+            seen.push(fingerprint());
+        }
+        write("out/a/A.class", class_bytes("a/A", 0x21, "a/Base", "a/I"));
+        write("out/a/D.class", class_bytes("a/D", 0x21, "a/Base", "a/I"));
+        seen.push(fingerprint());
+        std::fs::remove_file(dir.join("out/a/D.class")).unwrap();
+        std::fs::remove_file(dir.join("out/a/B.class")).unwrap();
+        seen.push(fingerprint());
+        let distinct: FxHashSet<u64> = seen.iter().copied().collect();
+        assert_eq!(distinct.len(), seen.len(), "{seen:?}");
+        write("out/a/B.class", class_bytes("a/B", 0x21, "a/Base", "a/I"));
+        assert_eq!(first, fingerprint());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn broken_class_files_do_not_stop_the_index() {
+        let dir = std::env::temp_dir().join(format!("ja-broken-classes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let write = |file: &str, bytes: &[u8]| std::fs::write(dir.join(file), bytes).unwrap();
+        // No superclass, its own superclass, not complete
+        write(
+            "a/NoSuper.class",
+            &class_bytes("a/NoSuper", 0x21, "", "a/I"),
+        );
+        write(
+            "a/Self.class",
+            &class_bytes("a/Self", 0x21, "a/Self", "a/Self"),
+        );
+        let whole = class_bytes("a/Cut", 0x21, "a/Base", "a/I");
+        write("a/Cut.class", &whole[..30]);
+        write(
+            "a/Good.class",
+            &class_bytes("a/Good", 0x21, "a/NoSuper", "a/I"),
+        );
+        let path = ClassPath::build(vec![Arc::new(DirContainer::new(dir.clone()))]);
+        let subtypes = |name: &str| {
+            let mut names: Vec<_> = path.direct_subtypes(name).map(ClassRef::name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(subtypes("a/I"), ["a/Good", "a/NoSuper"]);
+        assert_eq!(subtypes("a/NoSuper"), ["a/Good"]);
+        assert_eq!(subtypes("a/Self"), ["a/Self", "a/Self"]);
+        assert!(path.load("a/NoSuper").unwrap().super_name.is_none());
+        assert_eq!(path.summaries().len(), path.len());
+        path.fingerprint_of(&[0]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1446,17 +1438,10 @@ mod tests {
 
     #[test]
     fn anonymous_detection() {
-        let mk = |name: &str| ClassSummary {
-            name: SmolStr::new(name),
-            access: 0,
-            super_name: None,
-            interfaces: vec![],
-            at_own_path: true,
-        };
-        assert!(mk("a/B$1").is_anonymous_or_local());
-        assert!(mk("a/B$1Local").is_anonymous_or_local());
-        assert!(!mk("a/B$Inner").is_anonymous_or_local());
-        assert!(!mk("a/B").is_anonymous_or_local());
+        assert!(is_anonymous_or_local("B$1"));
+        assert!(is_anonymous_or_local("B$1Local"));
+        assert!(!is_anonymous_or_local("B$Inner"));
+        assert!(!is_anonymous_or_local("B"));
     }
 
     /// 数一数 `path()` 被读了几次的空容器。

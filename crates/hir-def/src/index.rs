@@ -1055,8 +1055,7 @@ pub fn package_classes(db: &dyn Db, platform: Platform, package: &str) -> Vec<Na
             .class_paths(db)
             .view(platform.index())
             .package_classes(package)
-            .iter()
-            .cloned(),
+            .map(Name::new),
     );
     res.sort_unstable();
     res.dedup();
@@ -1078,8 +1077,7 @@ pub fn subpackages(db: &dyn Db, platform: Platform, package: &str) -> Vec<Name> 
             .class_paths(db)
             .view(platform.index())
             .subpackages(package)
-            .iter()
-            .cloned(),
+            .map(Name::new),
     );
     res.sort_unstable();
     res.dedup();

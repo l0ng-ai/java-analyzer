@@ -331,12 +331,12 @@ impl std::fmt::Debug for SymbolIndex {
     }
 }
 
-fn class_kind(summary: &classfile::ClassSummary) -> SymbolKind {
-    if summary.access & access::ANNOTATION != 0 {
+fn class_kind(class: classfile::ClassRef) -> SymbolKind {
+    if class.access() & access::ANNOTATION != 0 {
         SymbolKind::Annotation
-    } else if summary.access & access::INTERFACE != 0 {
+    } else if class.access() & access::INTERFACE != 0 {
         SymbolKind::Interface
-    } else if summary.access & access::ENUM != 0 {
+    } else if class.access() & access::ENUM != 0 {
         SymbolKind::Enum
     } else {
         SymbolKind::Class
@@ -359,8 +359,8 @@ pub fn copy_in_scope(
 }
 
 impl SymbolIndex {
-    fn name(&self, idx: u32) -> &SmolStr {
-        &self.class_path.summaries()[idx as usize].name
+    fn name(&self, idx: u32) -> SmolStr {
+        self.class_path.class_at(idx).name()
     }
 
     /// 类有没有哪一份在 `scope` 里。多半是生效的那一份，不必按名字查。
@@ -370,19 +370,19 @@ impl SymbolIndex {
         }
         let class_paths = workspace(db).class_paths(db);
         let platform = self.platform.index();
-        let first = class_paths.global(platform, self.class_path.container_of_summary(idx));
+        let first = class_paths.global(platform, self.class_path.class_at(idx).container());
         scope.has_container(db, first)
             || class_paths
-                .containers_of(platform, self.name(idx))
+                .containers_of(platform, &self.name(idx))
                 .any(|container| scope.has_container(db, container))
     }
 
     fn entry(&self, db: &dyn Db, (idx, kind): (u32, SymbolKind)) -> SymbolEntry {
         let name = self.name(idx);
         SymbolEntry {
-            def: Definition::Class(ClassId::primary(db, self.platform, name)),
+            def: Definition::Class(ClassId::primary(db, self.platform, &name)),
             kind,
-            container: container_of(name),
+            container: container_of(&name),
             deprecated: false,
         }
     }
@@ -391,7 +391,7 @@ impl SymbolIndex {
     fn own_entry(&self, db: &dyn Db, scope: WindowScope, item: (u32, SymbolKind)) -> SymbolEntry {
         let mut entry = self.entry(db, item);
         if scope != WindowScope::All {
-            if let Some((own, _)) = copy_in_scope(db, scope, self.platform, self.name(item.0)) {
+            if let Some((own, _)) = copy_in_scope(db, scope, self.platform, &self.name(item.0)) {
                 entry.def = Definition::Class(own);
             }
         }
@@ -428,9 +428,11 @@ impl SymbolIndex {
         query: &str,
         limit: usize,
     ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
+        let first = self.platform.index() == 0;
         let visible = |&(idx, _): &(u32, SymbolKind)| {
             self.is_visible(db, scope, idx)
-                && !hir::is_on_earlier_platform(db, self.platform, self.name(idx), scope)
+                && (first
+                    || !hir::is_on_earlier_platform(db, self.platform, &self.name(idx), scope))
         };
         NameIndex::search_many([&self.index], query, limit, |_| true, visible)
             .into_iter()
@@ -912,23 +914,19 @@ mod tracked {
 
     fn build(class_paths: &base_db::ClassPaths, platform: hir::Platform) -> SymbolIndex {
         let class_path = class_paths.view(platform.index());
-        let summaries = class_path.summaries();
-        let mut indices: Vec<u32> = summaries
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_public() && !s.is_anonymous_or_local())
-            .map(|(idx, _)| idx as u32)
+        let mut indices: Vec<u32> = (0..class_path.len() as u32)
+            .filter(|&idx| {
+                let class = class_path.class_at(idx);
+                class.is_public() && !class.is_anonymous_or_local()
+            })
             .collect();
         // 稳定排序：同一档里保持类路径顺序；`NameIndex::build` 按名字排序也是稳定的
-        indices.sort_by_cached_key(|&idx| binary_preference(&summaries[idx as usize].name));
+        indices.sort_by_cached_key(|&idx| binary_preference(&class_path.class_at(idx).name()));
         let items = indices
             .into_iter()
             .map(|idx| {
-                let summary = &summaries[idx as usize];
-                (
-                    SmolStr::new(summary.simple_name()),
-                    (idx, class_kind(summary)),
-                )
+                let class = class_path.class_at(idx);
+                (SmolStr::new(class.simple_name()), (idx, class_kind(class)))
             })
             .collect();
         SymbolIndex {
@@ -1134,7 +1132,6 @@ pub fn source_enums_with_constant(db: &dyn Db, scope: WindowScope, name: &str) -
 /// `scope` 的依赖库和 JDK 里的公开枚举。JDK 内部包里没有无条件导出的不算：工作区的代码用不到。
 pub fn library_enums(db: &dyn Db, scope: WindowScope, platform: hir::Platform) -> Vec<ClassId> {
     let index = binary_class_index(db, platform);
-    let summaries = index.class_path.summaries();
     let graph = hir::platform_module_graph(db, platform);
     let exported: Option<FxHashSet<String>> = graph.get("java.base").map(|_| {
         graph
@@ -1158,11 +1155,11 @@ pub fn library_enums(db: &dyn Db, scope: WindowScope, platform: hir::Platform) -
         .entries()
         .iter()
         .filter(|(_, (_, kind))| *kind == SymbolKind::Enum)
-        .map(|(_, (idx, _))| &summaries[*idx as usize].name)
+        .map(|(_, (idx, _))| index.name(*idx))
         .filter(|name| usable(name))
         .filter_map(|name| match scope {
-            WindowScope::All => Some(ClassId::primary(db, platform, name)),
-            _ => copy_in_scope(db, scope, platform, name).map(|(class, _)| class),
+            WindowScope::All => Some(ClassId::primary(db, platform, &name)),
+            _ => copy_in_scope(db, scope, platform, &name).map(|(class, _)| class),
         })
         .collect()
 }
