@@ -912,7 +912,10 @@ impl Analysis {
         config: &DiagnosticsConfig,
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
-            Some(file) => ide_diagnostics::whole_file_diagnostics(db, file, config),
+            Some(file) => {
+                let diagnostics = ide_diagnostics::whole_file_diagnostics(db, file, config);
+                Self::apply_rules(db, Self::module_of(db, file_id), diagnostics)
+            }
             None => Vec::new(),
         })
     }
@@ -920,11 +923,19 @@ impl Analysis {
     fn apply_rules(
         db: &RootDatabase,
         module: Option<base_db::ModuleId>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
+        mut diagnostics: Vec<Diagnostic>,
+    ) -> Vec<Diagnostic> {
         let project = base_db::workspace(db).project(db);
         if let Some(module) = module.and_then(|id| project.modules.get(id.0 as usize)) {
-            ide_diagnostics::apply_rules(&module.rules, diagnostics);
+            ide_diagnostics::apply_rules(&module.rules, &mut diagnostics);
+        }
+        diagnostics
+    }
+
+    fn module_of(db: &RootDatabase, file_id: FileId) -> Option<base_db::ModuleId> {
+        match base_db::workspace(db).files(db).get(file_id)?.kind {
+            FileKind::Workspace { module, .. } => module,
+            _ => None,
         }
     }
 
@@ -935,19 +946,14 @@ impl Analysis {
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
             Some(file) => {
-                let mut diagnostics = ide_diagnostics::diagnostics(db, file, config);
-                let entry = base_db::workspace(db).files(db).get(file_id);
-                if let Some(FileKind::Workspace { module, .. }) = entry.map(|entry| entry.kind) {
-                    Self::apply_rules(db, module, &mut diagnostics);
-                }
-                diagnostics
+                let diagnostics = ide_diagnostics::diagnostics(db, file, config);
+                Self::apply_rules(db, Self::module_of(db, file_id), diagnostics)
             }
             None => Self::config_file(db, file_id)
                 .filter(|_| config.semantic)
                 .map(|r| {
-                    let mut diagnostics = ide_diagnostics::config_file_diagnostics(db, &r);
-                    Self::apply_rules(db, r.module, &mut diagnostics);
-                    diagnostics
+                    let diagnostics = ide_diagnostics::config_file_diagnostics(db, &r);
+                    Self::apply_rules(db, r.module, diagnostics)
                 })
                 .unwrap_or_default(),
         })

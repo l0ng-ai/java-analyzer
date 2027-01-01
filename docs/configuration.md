@@ -134,10 +134,13 @@ values are `error`, `warning` and `off`. Rules that are not listed keep their se
   still applies. The editor shows a warning, `check` exits with 2.
 - The file is read in the root directory of each imported project and applies to all modules of that project.
   Files in the directories of its modules, or in a directory that only contains separate projects, are not
-  read.
+  read. Without a build file, it is read when the directory itself is checked or opened, not for paths in it.
 - A file with just `[rules]` does not change which projects are found. With any other content, a file in the
   root of a Maven project ends the search for separate projects below it that its POM does not list.
 - The editor's `diagnostics` object can still turn groups of diagnostics off in the editor.
+- `unknown-config-property` and `deprecated-config-property` are about Spring configuration files. These are
+  only checked in the editor, `check` reports on Java files.
+- `off` removes the diagnostics, not the quick fixes for the same code.
 
 ### JDK selection
 

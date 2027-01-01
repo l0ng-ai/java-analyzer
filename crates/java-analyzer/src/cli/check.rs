@@ -179,16 +179,10 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
         report(&describe(problem, &project.graph));
     }
     let mut code = if problems.iter().any(concerns) { 2 } else { 0 };
-    for project in imported.own_projects(&opened) {
-        let is_checked = |module| wanted.iter().any(|wanted| wanted.contains(module));
-        if !project.modules.iter().any(is_checked) {
-            continue;
-        }
-        let config = project.root.join(project_model::CONFIG_FILE_NAME);
-        for problem in ide::rule_problems(&config, &project.rules) {
-            report(&problem);
-            code = 2;
-        }
+    let modules = wanted.iter().flatten();
+    for problem in ide::rule_problems(&project.graph, modules) {
+        report(&problem);
+        code = 2;
     }
     for (target, _) in targets.iter().zip(&found).filter(|(_, found)| !**found) {
         if target.is_project() {

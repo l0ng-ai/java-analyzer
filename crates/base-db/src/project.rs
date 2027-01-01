@@ -188,9 +188,17 @@ pub struct ReplacedJar {
     pub window: Option<Arc<[ModuleId]>>,
 }
 
-/// `[rules]` as it is written: diagnostic code → severity. What the two mean is known to
-/// `ide_diagnostics::rule_problems` and `ide_diagnostics::apply_rules`.
-pub type Rules = std::collections::BTreeMap<String, String>;
+/// `[rules]` as it is written. What it means is known to `ide_diagnostics::rule_problems` and
+/// `ide_diagnostics::apply_rules`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Rules {
+    /// The `java-analyzer.toml` of the imported project, which does not have to exist
+    pub config: PathBuf,
+    /// Diagnostic code → severity
+    pub levels: std::collections::BTreeMap<String, String>,
+    /// `rules` is there but no table
+    pub malformed: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModuleData {
@@ -231,7 +239,7 @@ pub struct ModuleData {
     /// Explicit assumed Spring profiles for this application; None means unknown.
     /// A configured empty list uses the standard Spring default profile.
     pub spring_active_profiles: Option<Vec<String>>,
-    /// `[rules]` in the `java-analyzer.toml` of the imported project
+    /// Of the project that lists this module, when the module was also found as a project of its own
     pub rules: std::sync::Arc<Rules>,
     /// `dependencies` 已经是按构建工具规则解析出的完整传递闭包（Maven 导入：版本仲裁、
     /// exclusion、optional 都处理过，经由依赖模块到达的库和模块也在里面）。这时拼运行时

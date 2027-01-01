@@ -12,6 +12,7 @@ mod sources;
 mod xml;
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -95,8 +96,8 @@ pub struct ManualConfig {
     pub maven: Option<MavenSetup>,
     /// Kept as a TOML value so an invalid optional assumption does not discard the import config.
     pub spring: Option<toml::Value>,
-    /// TOML values for the same reason
-    pub rules: std::collections::BTreeMap<String, toml::Value>,
+    /// A TOML value for the same reason
+    pub rules: Option<toml::Value>,
     #[serde(rename = "module")]
     pub modules: Vec<ManualModule>,
 }
@@ -120,12 +121,17 @@ impl ManualConfig {
         Some(profiles)
     }
 
-    fn rules(&self) -> Rules {
+    fn rules(&self, root: &Path) -> Rules {
         let text = |value: &toml::Value| value.as_str().map_or(value.to_string(), str::to_owned);
-        let rules = self.rules.iter();
-        rules
-            .map(|(code, level)| (code.clone(), text(level)))
-            .collect()
+        let table = self.rules.as_ref().and_then(toml::Value::as_table);
+        let levels = table.into_iter().flatten();
+        Rules {
+            config: root.join(CONFIG_FILE_NAME),
+            levels: levels
+                .map(|(code, level)| (code.clone(), text(level)))
+                .collect(),
+            malformed: self.rules.is_some() && table.is_none(),
+        }
     }
 }
 
@@ -386,8 +392,6 @@ pub struct ImportedProject {
     pub libraries: Vec<LibraryId>,
     messages: Vec<String>,
     notes: maven::MavenNotes,
-    /// `[rules]` of its `java-analyzer.toml`
-    pub rules: Arc<Rules>,
     /// 别的工程先导入了的模块：那个工程和模块的名字。Maven 在那里运行，失败也记在那里
     imported_by: Vec<(usize, String)>,
     /// 它的源码根里、文件可能归了别的导入的那个模块的目录
@@ -1261,7 +1265,7 @@ fn load_root(
     problems.extend(unresolved_problems(&missing, failure.as_ref()));
 
     let profiles = config.spring_active_profiles();
-    let rules = Arc::new(config.rules());
+    let rules = Arc::new(config.rules(root));
     for module in &mut graph.modules {
         module.rules = rules.clone();
         module.spring_active_profiles = profiles.clone();
@@ -1402,7 +1406,11 @@ fn excluded_dirs(roots: &[PathBuf], excluded: &[PathBuf]) -> Vec<PathBuf> {
 
 /// 目录自己是一个工程（手动配置、Gradle、Maven）。
 pub fn is_project_dir(dir: &Path) -> bool {
-    has_import_config(dir) || dir.join("pom.xml").is_file() || gradle::is_gradle_root(dir)
+    has_build_file(dir) || has_import_config(dir)
+}
+
+fn has_build_file(dir: &Path) -> bool {
+    dir.join("pom.xml").is_file() || gradle::is_gradle_root(dir)
 }
 
 /// 一个路径（文件或目录）可能属于哪些构建。
@@ -1420,16 +1428,26 @@ pub struct PathBuilds {
 pub fn builds_around(paths: &[PathBuf], current_dir: &Path) -> Vec<PathBuilds> {
     let limits = [current_dir.to_path_buf(), real_path(current_dir)];
     let mut aggregators = FxHashMap::default();
-    let around = |path: &PathBuf| path_builds(path, &limits, &mut aggregators);
+    let configured = RefCell::new(FxHashMap::default());
+    let has_import_config = |dir: &Path| -> bool {
+        let mut configured = configured.borrow_mut();
+        *configured
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| has_import_config(dir))
+    };
+    let around = |path: &PathBuf| path_builds(path, &limits, &mut aggregators, &has_import_config);
     paths.iter().map(around).collect()
 }
 
-/// `aggregators`：见 [`maven::aggregators_in`]，几个路径共用。
+/// `aggregators`：见 [`maven::aggregators_in`]，几个路径共用。`has_import_config` 也是，配置文件只读一次。
 fn path_builds(
     path: &Path,
     limits: &[PathBuf],
     aggregators: &mut FxHashMap<PathBuf, Vec<(PathBuf, Vec<PathBuf>)>>,
+    has_import_config: &dyn Fn(&Path) -> bool,
 ) -> PathBuilds {
+    let is_project_dir = |dir: &Path| has_build_file(dir) || has_import_config(dir);
+    let is_fixture = |dir: &Path| is_fixture(dir, &is_project_dir);
     let mut dirs = Vec::new();
     for dir in path.ancestors().skip(usize::from(!path.is_dir())) {
         dirs.push(dir);
@@ -1517,7 +1535,7 @@ fn path_builds(
 }
 
 /// 工程的源码目录里的构建是测试夹具、模板之类，同 [`discover_beside_reactor`]；`src` 本身也可以是放模块的目录。
-fn is_fixture(dir: &Path) -> bool {
+fn is_fixture(dir: &Path, is_project_dir: &dyn Fn(&Path) -> bool) -> bool {
     let source_sets = ["src/main", "src/test", "src/it"];
     dir.ancestors().any(|set| {
         let project = set.parent().and_then(Path::parent);
@@ -1803,6 +1821,7 @@ struct RootImport {
     modules: Range<usize>,
     /// 还没有算 `shared_roots`
     project: ImportedProject,
+    rules: Arc<Rules>,
     /// `project.modules` 的下标和那个模块的源码根
     source_roots: Vec<(usize, PathBuf)>,
     /// 各模块的根目录和源码根
@@ -1833,14 +1852,14 @@ impl RootImport {
                 libraries: (0..graph.libraries.len() as u32).map(LibraryId).collect(),
                 messages: project.messages.clone(),
                 notes: project.maven_notes.clone(),
-                rules: graph
-                    .modules
-                    .first()
-                    .map(|m| m.rules.clone())
-                    .unwrap_or_default(),
                 imported_by: Vec::new(),
                 shared_roots: Vec::new(),
             },
+            rules: graph
+                .modules
+                .first()
+                .map(|m| m.rules.clone())
+                .unwrap_or_default(),
             source_roots: graph
                 .modules
                 .iter()
@@ -2365,9 +2384,45 @@ fn load_and_merge(
             }
         }
     }
+    share_rules(&mut merged.graph, &imports);
     merged.build_files.sort();
     merged.build_files.dedup();
     (merged, imports)
+}
+
+/// A project that another one lists as a module follows the `[rules]` of that one, as it does when only the
+/// other one is found.
+fn share_rules(graph: &mut ProjectGraph, imports: &[RootImport]) {
+    let is_empty = |rules: &Rules| rules.levels.is_empty() && !rules.malformed;
+    if imports.len() < 2 || imports.iter().all(|import| is_empty(&import.rules)) {
+        return;
+    }
+    let roots: Vec<PathBuf> = imports.iter().map(|i| real_path(&i.project.root)).collect();
+    let listed: Vec<FxHashSet<PathBuf>> = imports
+        .iter()
+        .map(|import| {
+            let modules = import.project.modules.iter();
+            modules
+                .map(|id| real_path(&graph.module(*id).root))
+                .collect()
+        })
+        .collect();
+    let lists = |outer: usize, inner: usize| {
+        listed[outer].contains(&roots[inner]) && !listed[inner].contains(&roots[outer])
+    };
+    for (index, import) in imports.iter().enumerate() {
+        let mut owner = index;
+        // With different profiles in each `.mvn`, projects can list each other in a circle
+        for _ in imports {
+            let outer = (0..imports.len()).find(|outer| lists(*outer, owner));
+            owner = outer.unwrap_or(owner);
+        }
+        if owner != index {
+            for module in &import.project.modules {
+                graph.modules[module.0 as usize].rules = imports[owner].rules.clone();
+            }
+        }
+    }
 }
 
 /// 前面的根已经导入了 `root` 这个 Maven 工程的所有模块，不用再为它运行 Maven：合并时重复的模块只留
@@ -3166,6 +3221,7 @@ mod tests {
             api_release: Some(Some(release)),
             modules: module..module + 1,
             project: ImportedProject::default(),
+            rules: Default::default(),
             source_roots: Vec::new(),
             dirs: vec![PathBuf::from(dir)],
             coordinates: Vec::new(),
@@ -4808,7 +4864,7 @@ active_profiles = \"dev\"",
             .graph
             .modules
             .iter()
-            .map(|m| (&m.root, m.rules.len()))
+            .map(|m| (&m.root, m.rules.levels.len()))
             .collect();
         let own = [0, 1, 1, 0, 0];
         assert_eq!(same, roots.iter().zip(own).collect::<Vec<_>>());

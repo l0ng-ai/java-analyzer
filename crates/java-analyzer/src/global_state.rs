@@ -3731,13 +3731,13 @@ impl GlobalState {
                 .iter()
                 .filter(|(dir, _)| self.root_modules.awaits_maven(dir));
             told.extend(unknown.cloned());
-            let rules = self.root_modules.projects_of(&roots).flat_map(|project| {
-                let config = project.root.join(project_model::CONFIG_FILE_NAME);
-                let problems = ide::rule_problems(&config, &project.rules).into_iter();
-                problems.map(|text| project_model::Warning {
-                    about: vec![(project.root.clone(), text.clone())],
-                    text,
-                })
+            let projects = self.root_modules.projects_of(&roots);
+            let modules = projects.flat_map(|project| &project.modules);
+            let rules = ide::rule_problems(&self.project, modules).into_iter();
+            // The text names the file
+            let rules = rules.map(|text| project_model::Warning {
+                about: vec![(PathBuf::new(), text.clone())],
+                text,
             });
             for warning in self.root_modules.warnings(&roots).into_iter().chain(rules) {
                 if warning.about.iter().any(|about| !seen.contains(about)) {

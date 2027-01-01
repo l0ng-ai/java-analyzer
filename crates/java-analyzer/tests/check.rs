@@ -1647,6 +1647,23 @@ class A {
         }
     }
 
+    // Not a table: the rest of the file still applies
+    for rules in ["[[rules]]\nself-assignment = 'error'\n", "rules = false\n"] {
+        write(&dir.path("java-analyzer.toml"), format!("{rules}{module}"));
+        let (code, out, err) = dir.check(&["."]);
+        assert_eq!((code, out.lines().count()), (2, all.len()), "{err}");
+        assert!(err.contains("rules has to be a table"), "{err}");
+    }
+
+    // Both ways to compute the diagnostics follow the rules
+    check("[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\n");
+    let mut stats = dir.command();
+    stats
+        .args(["analysis-stats", "."])
+        .env("JA_DIAG_VERIFY", "1");
+    let out = String::from_utf8(stats.output().unwrap().stdout).unwrap();
+    assert!(out.contains("Diagnostics check: 0 files differ"), "{out}");
+
     // Only warnings are left: a rule that is an error fails the check
     fs::remove_file(dir.path("src/a/B.java")).unwrap();
     write(
@@ -1729,6 +1746,43 @@ fn projects_follow_their_own_rules() {
             "{args:?}: {err}"
         );
         assert!(!err.contains("module-typo"), "{err}");
+    }
+}
+
+/// A module that is also found as a project of its own follows the project that lists it.
+#[test]
+fn modules_follow_the_project_that_lists_them() {
+    let java = "class A {\n    void run(int x) {\n        x = x;\n    }\n}\n";
+    let list = |modules: &str| format!("<packaging>pom</packaging>{modules}");
+    let flat = "<modules><module>../lib</module></modules>";
+    let nested = "<modules><module>inner</module></modules>";
+    let profile = "<profiles><profile><id>p</id><activation><jdk>1.8</jdk></activation><modules><module>lib</module></modules></profile></profiles>";
+    for (parent, body) in [("parent/", flat), ("", profile)] {
+        let dir = Dir::new(&[
+            ("lib/pom.xml", &pom("lib", &list(nested))),
+            ("lib/inner/pom.xml", &pom("inner", "")),
+            ("lib/inner/src/main/java/A.java", java),
+            // The file of a module is not read
+            (
+                "lib/java-analyzer.toml",
+                "[rules]\nself-assignment = 'off'\ntypo = 'off'\n",
+            ),
+        ]);
+        write(
+            &dir.path(&format!("{parent}pom.xml")),
+            pom("parent", &list(body)),
+        );
+        write(
+            &dir.path(&format!("{parent}java-analyzer.toml")),
+            "[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\n",
+        );
+        let (code, out, err) = dir.check(&["."]);
+        assert_eq!((code, err.as_str()), (1, ""), "{out}");
+        assert!(
+            out.starts_with("lib/inner/src/main/java/A.java:3:9: error[self-assignment]"),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
     }
 }
 
