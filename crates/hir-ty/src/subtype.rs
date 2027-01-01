@@ -3,7 +3,7 @@
 //! 这里的判断在遇到 `Unknown` 或尚未推断出的类型参数时一律从宽：
 //! 宁可漏报，不可误报。
 
-use std::{cmp::Reverse, collections::VecDeque};
+use std::{cell::Cell, cmp::Reverse, collections::VecDeque};
 
 use base_db::Db;
 use hir_def::{ClassId, ClassKey, PrimitiveType};
@@ -316,7 +316,41 @@ fn is_object(db: &dyn Db, class: ClassId) -> bool {
     class.binary_name(db) == "java/lang/Object"
 }
 
+/// How many type nodes one subtype test may compare below `? super`. It swaps the two sides,
+/// so a class like `C<X> extends N<N<? super C<C<X>>>>` leads to ever longer types and never to an answer.
+/// Types that multiply below `? extends` between two swaps are not counted, so such a class can still take long.
+const SUBTYPE_BUDGET: u32 = 4096;
+
 pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) -> bool {
+    is_subtype_within(db, platform, sub, sup, &mut { SUBTYPE_BUDGET })
+}
+
+/// Takes the size of `ty` off the budget. Counting steps is not enough: the types can double with every step.
+fn spend(ty: &Ty, budget: &mut u32) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match ty {
+        Ty::Class(_, parts) | Ty::Intersection(parts) => parts.iter().all(|ty| spend(ty, budget)),
+        Ty::Array(ty) | Ty::Wildcard(Wildcard::Extends(ty) | Wildcard::Super(ty)) => {
+            spend(ty, budget)
+        }
+        Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
+            spend(upper, budget) && lower.as_ref().is_none_or(|lower| spend(lower, budget))
+        }
+        _ => true,
+    }
+}
+
+/// A test that runs out of budget answers `true`, as for a type that is not known.
+fn is_subtype_within(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    sub: &Ty,
+    sup: &Ty,
+    budget: &mut u32,
+) -> bool {
     if sub == sup {
         return true;
     }
@@ -327,28 +361,35 @@ pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) 
         (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
         (Ty::Null, _) => true,
         // 捕获变量是它上界的子类型（`CAP extends Number` 可以当作 Number 用）
-        (Ty::Wildcard(Wildcard::Capture { .. }), _) => is_subtype(
+        (Ty::Wildcard(Wildcard::Capture { .. }), _) => is_subtype_within(
             db,
             platform,
             &Subst::capture_receiver(db, platform, sub),
             sup,
+            budget,
         ),
         // 还没推断出来的类型参数：从宽
         (_, Ty::TypeParam(_)) => true,
-        (_, Ty::Intersection(parts)) => parts.iter().all(|p| is_subtype(db, platform, sub, p)),
+        (_, Ty::Intersection(parts)) => parts
+            .iter()
+            .all(|p| is_subtype_within(db, platform, sub, p, budget)),
         (_, Ty::Wildcard(Wildcard::Unbounded)) => true,
-        (_, Ty::Wildcard(Wildcard::Extends(bound))) => is_subtype(db, platform, sub, bound),
-        (_, Ty::Wildcard(Wildcard::Super(bound))) => is_subtype(db, platform, bound, sub),
+        (_, Ty::Wildcard(Wildcard::Extends(bound))) => {
+            is_subtype_within(db, platform, sub, bound, budget)
+        }
+        (_, Ty::Wildcard(Wildcard::Super(bound))) => {
+            is_subtype_within(db, platform, bound, sub, budget)
+        }
         // 赋给捕获变量：只有当值在下界之内（`? super L` 捕获出来的变量收 L 及其子类型）
         (_, Ty::Wildcard(Wildcard::Capture { lower, .. })) => lower
             .as_ref()
-            .is_some_and(|lower| is_subtype(db, platform, sub, lower)),
+            .is_some_and(|lower| is_subtype_within(db, platform, sub, lower, budget)),
         (_, Ty::Class(class, _)) if is_object(db, *class) => true,
         (Ty::Array(a), Ty::Array(b)) => {
             if a.is_primitive() || b.is_primitive() {
                 a == b
             } else {
-                is_subtype(db, platform, a, b)
+                is_subtype_within(db, platform, a, b, budget)
             }
         }
         (Ty::Array(_), Ty::Class(class, _)) => {
@@ -359,7 +400,9 @@ pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) 
         }
         (_, Ty::Class(target, sup_args)) => {
             match find_super_keeping_raw(db, platform, sub, *target) {
-                Some(found) => type_args_contained(db, platform, found.type_args(), sup_args),
+                Some(found) => {
+                    type_args_contained(db, platform, found.type_args(), sup_args, budget)
+                }
                 None => false,
             }
         }
@@ -468,6 +511,7 @@ fn type_args_contained(
     platform: hir_def::Platform,
     sub_args: &[Ty],
     sup_args: &[Ty],
+    budget: &mut u32,
 ) -> bool {
     // 任一侧是原始类型：未经检查的转换，允许
     if sub_args.is_empty() || sup_args.is_empty() || sub_args.len() != sup_args.len() {
@@ -476,15 +520,27 @@ fn type_args_contained(
     sub_args
         .iter()
         .zip(sup_args)
-        .all(|(sub, sup)| type_arg_contains(db, platform, sup, sub))
+        .all(|(sub, sup)| type_arg_contains(db, platform, sup, sub, budget))
 }
 
 /// 类型实参的包含关系（JLS §4.5.1）：`sup` 是否包含 `sub`。
-fn type_arg_contains(db: &dyn Db, platform: hir_def::Platform, sup: &Ty, sub: &Ty) -> bool {
+fn type_arg_contains(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    sup: &Ty,
+    sub: &Ty,
+    budget: &mut u32,
+) -> bool {
+    // A written `? super` makes the right side longer; below `? extends` it is a part of the one before
+    let mut swapped = |sub: &Ty, sup: &Ty| {
+        !spend(sub, budget)
+            || !spend(sup, budget)
+            || is_subtype_within(db, platform, sub, sup, budget)
+    };
     match sup {
         Ty::Unknown | Ty::Wildcard(Wildcard::Unbounded) => true,
         Ty::Wildcard(Wildcard::Extends(bound)) => {
-            is_subtype(db, platform, &sub.upper_bound(db, platform), bound)
+            is_subtype_within(db, platform, &sub.upper_bound(db, platform), bound, budget)
         }
         Ty::Wildcard(Wildcard::Super(bound)) => match sub {
             Ty::Wildcard(
@@ -493,9 +549,9 @@ fn type_arg_contains(db: &dyn Db, platform: hir_def::Platform, sup: &Ty, sub: &T
                     lower: Some(sub_bound),
                     ..
                 },
-            ) => is_subtype(db, platform, bound, sub_bound),
+            ) => swapped(bound, sub_bound),
             Ty::Wildcard(_) => false,
-            _ => is_subtype(db, platform, bound, sub),
+            _ => swapped(bound, sub),
         },
         _ => {
             same_type(db, platform, sub, sup)
@@ -536,6 +592,7 @@ pub struct Incompatibility<'a> {
     platform: hir_def::Platform,
     reliable: &'a dyn Fn(ClassId) -> bool,
     in_scope: &'a dyn Fn(hir_def::TypeParamId) -> bool,
+    steps: Cell<u32>,
 }
 
 impl<'a> Incompatibility<'a> {
@@ -550,6 +607,7 @@ impl<'a> Incompatibility<'a> {
             platform,
             reliable,
             in_scope,
+            steps: Cell::new(0),
         }
     }
 
@@ -620,6 +678,11 @@ impl<'a> Incompatibility<'a> {
             return false;
         }
         if sub == sup {
+            return false;
+        }
+        // The depth alone does not help with wide types: every level multiplies the work
+        self.steps.set(self.steps.get() + 1);
+        if self.steps.get() > 256 {
             return false;
         }
         let db = self.db;

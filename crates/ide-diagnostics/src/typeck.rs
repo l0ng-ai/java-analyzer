@@ -6624,7 +6624,6 @@ fn class_type_checks(
     lombok: bool,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = sema.platform(file);
     let ty = sema.resolve_type(file, &ast::Type::ClassType(class_ty.clone()));
     type_access(db, sema, file, class_ty, &ty, out);
     let has_args = class_ty
@@ -6683,7 +6682,7 @@ fn class_type_checks(
     }
     if has_args {
         type_arg_shape(db, &ty, class_ty, out);
-        type_arg_bounds(db, platform, &ty, class_ty, out);
+        type_arg_bounds(sema, file, &ty, class_ty, out);
     } else if may_be_class_type_param {
         static_type_param(sema, file, &ty, class_ty, out);
     }
@@ -7219,16 +7218,36 @@ fn wildcard_args_disjoint(
     }
 }
 
+/// A type parameter of a class can be named at the type: the class is one of those around it.
+fn class_param_in_scope(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    class_ty: &ast::ClassType,
+    param: hir::TypeParamId,
+) -> bool {
+    let hir::GenericOwner::Class(owner) = param.owner else {
+        return true;
+    };
+    let node = class_ty.syntax();
+    sema.local_classes_at(file, node).contains(&owner)
+        || std::iter::successors(sema.enclosing_class(file, node), |class| {
+            hir::outer_class(sema.db, *class)
+        })
+        .any(|class| class == owner)
+}
+
 /// `Box<String>`：写明的类型实参是否在类型参数的上界之内。
 ///
 /// 只跳过不确定的那一个实参：含有未知类型、继承链解析不全，或者要看通配符的捕获才能判断。
 fn type_arg_bounds(
-    db: &dyn Db,
-    platform: hir::Platform,
+    sema: &Semantics<'_>,
+    file: SourceFile,
     ty: &Ty,
     class_ty: &ast::ClassType,
     out: &mut Vec<Diagnostic>,
 ) {
+    let db = sema.db;
+    let platform = sema.platform(file);
     let Some(arg_nodes) = class_ty
         .type_arg_list()
         .map(|l| l.args().collect::<Vec<_>>())
@@ -7242,8 +7261,13 @@ fn type_arg_bounds(
         return;
     };
     let class = *class;
-    if args.len() != arg_nodes.len() {
-        return;
+    // The arguments of the enclosing classes follow: `Outer<String>.Inner<Integer>`
+    let inner = args.len() != arg_nodes.len();
+    if inner {
+        let own = class_header(db, class).map_or(0, |h| h.type_params.len());
+        if arg_nodes.len() != own || args.len() < own || has_outer_instance(class_ty) {
+            return;
+        }
     }
     let subst = hir::Subst::for_class(db, platform, class, args);
     for (idx, (arg, node)) in args.iter().zip(&arg_nodes).enumerate() {
@@ -7293,7 +7317,18 @@ fn type_arg_bounds(
             if wildcard && bound_uses_wildcard_capture(bound, &subst) {
                 continue;
             }
-            let bound = bound.subst(&subst);
+            let written = bound;
+            let bound = written.subst(&subst);
+            // `B<Number>.C<..>` in a subclass of `A<String>`: the `T` of `A` is not replaced, or
+            // comes back with the arguments
+            if inner
+                && (written.mentions_params_where(&|param| subst.get(param).is_none())
+                    || bound.mentions_params_where(&|param| {
+                        !class_param_in_scope(sema, file, class_ty, param)
+                    }))
+            {
+                continue;
+            }
             let checkable = if wildcard {
                 wildcard_bound_certain(db, &bound)
             } else if open(&bound) {
