@@ -753,6 +753,60 @@ fn the_language_server_reports_the_same() {
         }
         reported(&mut stdin, &printed, warning);
     }
+
+    // A source directory that is made after the import follows the rules at once
+    let tests = MIXED[0]
+        .1
+        .replace("[\"src\"]", "[\"src\"]\ntest_sources = [\"test\"]");
+    let rules = "[rules]\nself-assignment = \"error\"\nunused-assignment = \"off\"\n";
+    write(&config, tests + rules);
+    let test = dir.path("test/Test.java");
+    for (path, kind) in [(&config, 2), (&test, 1)] {
+        if path == &test {
+            write(
+                path,
+                "class Test {\n    void run(int x) {\n        x = x;\n    }\n}\n",
+            );
+        }
+        let out = dir.check(&["."]).1;
+        assert_eq!(
+            out.contains("test/Test.java:3:9: error[self-assignment]"),
+            kind == 1,
+            "{out}"
+        );
+        let mut printed: Vec<&str> = out.lines().collect();
+        printed.sort();
+        let uri = lsp_types::Url::from_file_path(path).unwrap();
+        send(
+            &mut stdin,
+            json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {
+                "changes": [{"uri": uri, "type": kind}],
+            }}),
+        );
+        if kind == 1 {
+            let text = fs::read_to_string(path).unwrap();
+            let document = json!({"uri": uri, "languageId": "java", "version": 1, "text": text});
+            for (id, method, params) in [
+                (
+                    None,
+                    "textDocument/didOpen",
+                    json!({"textDocument": document}),
+                ),
+                (
+                    Some(2),
+                    "workspace/diagnostic",
+                    json!({"previousResultIds": []}),
+                ),
+            ] {
+                let mut message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+                if let Some(id) = id {
+                    message["id"] = json!(id);
+                }
+                send(&mut stdin, message);
+            }
+        }
+        reported(&mut stdin, &printed, "");
+    }
     let _ = server.kill();
     let _ = server.wait();
 }
@@ -1783,6 +1837,146 @@ fn modules_follow_the_project_that_lists_them() {
             "{out}"
         );
         assert_eq!(out.lines().count(), 1, "{out}");
+    }
+}
+
+/// Only the modules that the outer project imports too follow it.
+#[test]
+fn modules_that_only_the_inner_project_imports_follow_it() {
+    let java = "class A {\n    void run(int x) {\n        x = x;\n    }\n}\n";
+    let list = |modules: &str| format!("<packaging>pom</packaging>{modules}");
+    let profile = "<profiles><profile><id>testing</id><modules><module>app</module></modules></profile></profiles>";
+    let dir = Dir::new(&[
+        (
+            "parent/pom.xml",
+            &pom(
+                "parent",
+                &list("<modules><module>core</module><module>../lib</module></modules>"),
+            ),
+        ),
+        ("parent/core/pom.xml", &pom("core", "")),
+        ("parent/core/src/main/java/A.java", java),
+        ("lib/pom.xml", &pom("lib", &list(profile))),
+        ("lib/.mvn/maven.config", "-Ptesting\n"),
+        ("lib/app/pom.xml", &pom("app", "")),
+        ("lib/app/src/main/java/A.java", java),
+        (
+            "lib/java-analyzer.toml",
+            "[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\nraw-typ = 'error'\n",
+        ),
+    ]);
+    for args in [&["."][..], &["parent", "lib/app"], &["lib/app", "parent"]] {
+        let (code, out, err) = dir.check(args);
+        assert_eq!(code, 2, "{args:?}: {out}");
+        assert!(err.contains("unknown code `raw-typ`"), "{args:?}: {err}");
+        let lines: Vec<&str> = out
+            .lines()
+            .map(|line| line.split_once(']').unwrap().0)
+            .collect();
+        let expected = [
+            "lib/app/src/main/java/A.java:3:9: error[self-assignment",
+            "parent/core/src/main/java/A.java:3:9: warning[self-assignment",
+            "parent/core/src/main/java/A.java:3:13: warning[unused-assignment",
+        ];
+        assert_eq!(lines, expected, "{args:?}");
+    }
+}
+
+/// The result of checking both, which does not depend on the order.
+fn in_any_order(dir: &Dir, one: &str, two: &str) -> (i32, String, String) {
+    let result = dir.check(&[one, two]);
+    let order = |text: &str| {
+        let text = text.replace("a/../", "").replace("b/../", "");
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    let other = dir.check(&[two, one]);
+    assert_eq!(
+        (result.0, order(&result.1), order(&result.2)),
+        (other.0, order(&other.1), order(&other.2))
+    );
+    result
+}
+
+const SELF_ASSIGNMENT: &str = "class A {\n    void run(int x) {\n        x = x;\n    }\n}\n";
+const STRICT: &str = "[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\n";
+
+/// Files that several projects compile have the highest severity that one of them gives.
+#[test]
+fn shared_sources_follow_the_strictest_project() {
+    let shared = "[[module]]\nname = 'app'\nsources = ['../common', 'src']\n";
+    let dir = Dir::new(&[
+        ("a/java-analyzer.toml", shared),
+        ("b/java-analyzer.toml", &format!("{shared}{STRICT}")),
+        ("common/A.java", SELF_ASSIGNMENT),
+        ("a/src/Own.java", &SELF_ASSIGNMENT.replace('A', "Own")),
+    ]);
+    let (code, out, err) = in_any_order(&dir, "a", "b");
+    assert_eq!((code, err.as_str()), (1, ""), "{out}");
+    assert!(
+        out.contains("common/A.java:3:9: error[self-assignment]"),
+        "{out}"
+    );
+    // Not off in the other project
+    assert!(
+        out.contains("common/A.java:3:13: warning[unused-assignment]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a/src/Own.java:3:9: warning[self-assignment]"),
+        "{out}"
+    );
+}
+
+/// The file of each project is checked, also when they have the same module.
+#[test]
+fn projects_with_the_same_module_are_all_checked() {
+    let dir = Dir::new(&[("common/A.java", SELF_ASSIGNMENT)]);
+    let root = dir.path("common").display().to_string().replace('\\', "/");
+    let module = format!("[[module]]\nname = 'app'\nroot = '{root}'\nsources = ['.']\n");
+    write(&dir.path("a/java-analyzer.toml"), &module);
+    write(
+        &dir.path("b/java-analyzer.toml"),
+        format!("{module}{STRICT}mispelled = 'error'\n"),
+    );
+    let (code, out, err) = in_any_order(&dir, "a", "b");
+    assert_eq!(code, 2, "{out}");
+    assert!(err.contains("unknown code `mispelled`"), "{err}");
+    assert!(
+        out.contains("common/A.java:3:9: error[self-assignment]"),
+        "{out}"
+    );
+}
+
+/// A module in the directory of another project, with other sources or with some of the same.
+#[test]
+fn borrowed_directories_follow_their_own_project() {
+    for source in ["generated", "src/main/java"] {
+        let borrowed =
+            format!("[[module]]\nname = 'user'\nroot = '../home'\nsources = ['{source}']\n");
+        let dir = Dir::new(&[
+            ("home/pom.xml", &pom("home", "")),
+            (
+                "home/java-analyzer.toml",
+                "[rules]\nself-assignment = 'error'\nraw-typ = 'error'\n",
+            ),
+            ("home/src/main/java/A.java", SELF_ASSIGNMENT),
+            ("home/src/test/java/Test.java", "class Test {\n}\n"),
+            ("home/generated/G.java", "class G {\n}\n"),
+            (
+                "user/java-analyzer.toml",
+                &format!("{borrowed}[rules]\nmispelled = 'off'\n"),
+            ),
+        ]);
+        let (code, out, err) = in_any_order(&dir, "home", "user");
+        assert_eq!(code, 2, "{source}: {out}");
+        assert!(err.contains("unknown code `raw-typ`"), "{source}: {err}");
+        assert!(err.contains("unknown code `mispelled`"), "{source}: {err}");
+        assert!(
+            out.contains("home/src/main/java/A.java:3:9: error[self-assignment]"),
+            "{source}: {out}"
+        );
     }
 }
 

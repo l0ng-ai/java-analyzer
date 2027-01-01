@@ -55,7 +55,7 @@ mod views;
 
 use std::{
     panic::AssertUnwindSafe,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -914,7 +914,7 @@ impl Analysis {
         self.with_db(|db| match Self::file(db, file_id) {
             Some(file) => {
                 let diagnostics = ide_diagnostics::whole_file_diagnostics(db, file, config);
-                Self::apply_rules(db, Self::module_of(db, file_id), diagnostics)
+                Self::apply_rules(db, file.dir(db), diagnostics)
             }
             None => Vec::new(),
         })
@@ -922,21 +922,12 @@ impl Analysis {
 
     fn apply_rules(
         db: &RootDatabase,
-        module: Option<base_db::ModuleId>,
+        dir: &str,
         mut diagnostics: Vec<Diagnostic>,
     ) -> Vec<Diagnostic> {
         let project = base_db::workspace(db).project(db);
-        if let Some(module) = module.and_then(|id| project.modules.get(id.0 as usize)) {
-            ide_diagnostics::apply_rules(&module.rules, &mut diagnostics);
-        }
+        ide_diagnostics::apply_rules(project.rules_of(Path::new(dir)), &mut diagnostics);
         diagnostics
-    }
-
-    fn module_of(db: &RootDatabase, file_id: FileId) -> Option<base_db::ModuleId> {
-        match base_db::workspace(db).files(db).get(file_id)?.kind {
-            FileKind::Workspace { module, .. } => module,
-            _ => None,
-        }
     }
 
     pub fn diagnostics(
@@ -947,13 +938,13 @@ impl Analysis {
         self.with_db(|db| match Self::file(db, file_id) {
             Some(file) => {
                 let diagnostics = ide_diagnostics::diagnostics(db, file, config);
-                Self::apply_rules(db, Self::module_of(db, file_id), diagnostics)
+                Self::apply_rules(db, file.dir(db), diagnostics)
             }
             None => Self::config_file(db, file_id)
                 .filter(|_| config.semantic)
                 .map(|r| {
                     let diagnostics = ide_diagnostics::config_file_diagnostics(db, &r);
-                    Self::apply_rules(db, r.module, diagnostics)
+                    Self::apply_rules(db, &r.dir, diagnostics)
                 })
                 .unwrap_or_default(),
         })

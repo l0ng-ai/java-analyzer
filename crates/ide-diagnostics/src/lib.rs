@@ -92,7 +92,8 @@ use syntax::{
 };
 use view::View;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The highest comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     Error,
     Warning,
@@ -3774,7 +3775,6 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -4012,7 +4012,6 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),

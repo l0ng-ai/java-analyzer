@@ -868,7 +868,6 @@ fn manual_graph(
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -987,6 +986,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
         });
     }
     ProjectGraph {
+        rules: Default::default(),
         modules: vec![ModuleData {
             name: root
                 .file_name()
@@ -1008,7 +1008,6 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -1192,6 +1191,7 @@ fn load_root(
                 toolchain_jdk = import.toolchain_jdk;
                 versions = import.versions;
                 let graph = ProjectGraph {
+                    rules: Default::default(),
                     modules: import.modules,
                     libraries: import.libraries,
                     jdk: None,
@@ -1216,6 +1216,7 @@ fn load_root(
                 coordinates = import.coordinates;
                 task_roots = import.task_roots;
                 let graph = ProjectGraph {
+                    rules: Default::default(),
                     modules: import.modules,
                     libraries: import.libraries,
                     jdk: None,
@@ -1265,9 +1266,7 @@ fn load_root(
     problems.extend(unresolved_problems(&missing, failure.as_ref()));
 
     let profiles = config.spring_active_profiles();
-    let rules = Arc::new(config.rules(root));
     for module in &mut graph.modules {
-        module.rules = rules.clone();
         module.spring_active_profiles = profiles.clone();
     }
 
@@ -1821,7 +1820,6 @@ struct RootImport {
     modules: Range<usize>,
     /// 还没有算 `shared_roots`
     project: ImportedProject,
-    rules: Arc<Rules>,
     /// `project.modules` 的下标和那个模块的源码根
     source_roots: Vec<(usize, PathBuf)>,
     /// 各模块的根目录和源码根
@@ -1855,11 +1853,6 @@ impl RootImport {
                 imported_by: Vec::new(),
                 shared_roots: Vec::new(),
             },
-            rules: graph
-                .modules
-                .first()
-                .map(|m| m.rules.clone())
-                .unwrap_or_default(),
             source_roots: graph
                 .modules
                 .iter()
@@ -2259,8 +2252,10 @@ fn load_and_merge(
     let mut modules = FxHashSet::default();
     let mut maven_roots = Vec::new();
     let mut setups = Vec::new();
+    let mut rules = Vec::new();
     for root in roots {
         let setup = RootSetup::read(root, options);
+        rules.push(Arc::new(setup.config.rules(root)));
         let mut maven_root = setup.maven_root(root, options, windows);
         if let Some(maven_root) = maven_root.as_mut().filter(|_| roots.len() > 1) {
             maven_root.use_cli &= !is_imported(root, maven_root, &mut modules);
@@ -2384,45 +2379,47 @@ fn load_and_merge(
             }
         }
     }
-    share_rules(&mut merged.graph, &imports);
+    merged.graph.rules = rule_dirs(&imports, &rules);
     merged.build_files.sort();
     merged.build_files.dedup();
     (merged, imports)
 }
 
-/// A project that another one lists as a module follows the `[rules]` of that one, as it does when only the
-/// other one is found.
-fn share_rules(graph: &mut ProjectGraph, imports: &[RootImport]) {
-    let is_empty = |rules: &Rules| rules.levels.is_empty() && !rules.malformed;
-    if imports.len() < 2 || imports.iter().all(|import| is_empty(&import.rules)) {
-        return;
+/// The `[rules]` that the files in each directory follow: those of all projects that import the directory,
+/// without the projects that are only a part of another one.
+fn rule_dirs(imports: &[RootImport], rules: &[Arc<Rules>]) -> BTreeMap<PathBuf, Vec<Arc<Rules>>> {
+    let is_empty = |rules: &Arc<Rules>| rules.levels.is_empty() && !rules.malformed;
+    if rules.iter().all(is_empty) {
+        return BTreeMap::new();
     }
-    let roots: Vec<PathBuf> = imports.iter().map(|i| real_path(&i.project.root)).collect();
-    let listed: Vec<FxHashSet<PathBuf>> = imports
-        .iter()
-        .map(|import| {
-            let modules = import.project.modules.iter();
-            modules
-                .map(|id| real_path(&graph.module(*id).root))
-                .collect()
+    let real = |import: &RootImport| import.dirs.iter().map(|dir| real_path(dir)).collect();
+    let dirs: Vec<FxHashSet<PathBuf>> = imports.iter().map(real).collect();
+    let mut importers: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    for (import, dirs) in dirs.iter().enumerate() {
+        for dir in dirs {
+            importers.entry(dir).or_default().push(import);
+        }
+    }
+    // A module of another project that was also found by itself. With the other one alone its file is not read
+    let is_part = |inner: usize| {
+        let outer = importers.get(real_path(&imports[inner].project.root).as_path());
+        outer.into_iter().flatten().any(|outer| {
+            dirs[inner].len() < dirs[*outer].len() && dirs[inner].is_subset(&dirs[*outer])
         })
-        .collect();
-    let lists = |outer: usize, inner: usize| {
-        listed[outer].contains(&roots[inner]) && !listed[inner].contains(&roots[outer])
     };
-    for (index, import) in imports.iter().enumerate() {
-        let mut owner = index;
-        // With different profiles in each `.mvn`, projects can list each other in a circle
-        for _ in imports {
-            let outer = (0..imports.len()).find(|outer| lists(*outer, owner));
-            owner = outer.unwrap_or(owner);
-        }
-        if owner != index {
-            for module in &import.project.modules {
-                graph.modules[module.0 as usize].rules = imports[owner].rules.clone();
-            }
+    let parts: Vec<bool> = (0..imports.len()).map(is_part).collect();
+    let mut found = BTreeMap::new();
+    for (dir, importers) in &importers {
+        let own = importers.iter().filter(|import| !parts[**import]);
+        let own: Vec<Arc<Rules>> = own.map(|import| rules[*import].clone()).collect();
+        found.insert(dir.to_path_buf(), own);
+    }
+    for dir in imports.iter().flat_map(|import| &import.dirs) {
+        if !found.contains_key(dir) {
+            found.insert(dir.clone(), found[&real_path(dir)].clone());
         }
     }
+    found
 }
 
 /// 前面的根已经导入了 `root` 这个 Maven 工程的所有模块，不用再为它运行 Maven：合并时重复的模块只留
@@ -2999,7 +2996,6 @@ mod tests {
                 .map(|jar| ((*jar).clone(), Scope::Compile))
                 .collect(),
             spring_active_profiles: None,
-            rules: Default::default(),
             transitive_dependencies: false,
             source_sets: Vec::new(),
         };
@@ -3206,6 +3202,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The time does not grow with the square or cube of the number of projects.
+    #[test]
+    fn rules_of_many_projects_are_found_fast() {
+        let count = 3000;
+        let import = |i: usize| {
+            let root = PathBuf::from(format!("/nonexistent/{i}"));
+            RootImport {
+                jdk: None,
+                requested_jdk: None,
+                api_release: None,
+                modules: i..i + 1,
+                project: ImportedProject {
+                    root: root.clone(),
+                    ..ImportedProject::default()
+                },
+                source_roots: Vec::new(),
+                dirs: vec![root.join("src"), root],
+                coordinates: Vec::new(),
+                pom_modules: Vec::new(),
+                unresolved: Vec::new(),
+                libraries: Vec::new(),
+            }
+        };
+        let imports: Vec<RootImport> = (0..count).map(import).collect();
+        let none = Arc::new(Rules::default());
+        let mut rules = vec![none; count];
+        rules[0] = Arc::new(Rules {
+            malformed: true,
+            ..Rules::default()
+        });
+        let start = std::time::Instant::now();
+        let found = rule_dirs(&imports, &rules);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(found.len(), 2 * count);
+        assert!(found[Path::new("/nonexistent/0/src")][0].malformed);
+    }
+
     /// 一组里的几个根导入同一个模块时，合并只留第一份：能用的 JDK API 仍按组里最高的 `--release`，
     /// 和根的顺序无关。用不到的库在平台上只占位，按路径找不到；根导入了、没有模块用的库在它的平台上。
     #[test]
@@ -3221,7 +3254,6 @@ mod tests {
             api_release: Some(Some(release)),
             modules: module..module + 1,
             project: ImportedProject::default(),
-            rules: Default::default(),
             source_roots: Vec::new(),
             dirs: vec![PathBuf::from(dir)],
             coordinates: Vec::new(),
@@ -3247,7 +3279,6 @@ mod tests {
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -3259,6 +3290,7 @@ mod tests {
         };
         let app = import(0, "/app", 21, 21);
         let graph = ProjectGraph {
+            rules: Default::default(),
             jdk: app.jdk.clone(),
             modules: vec![module(0), module(1)],
             libraries: vec![jar("new.jar"), jar("old.jar"), jar("unused.jar")],
@@ -3424,7 +3456,6 @@ active_profiles = \"dev\"",
             output_dirs: vec![],
             encoding: None,
             spring_active_profiles: Some(vec![profile.into()]),
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -3635,12 +3666,12 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
         };
         let graph = |modules| ProjectGraph {
+            rules: Default::default(),
             modules,
             libraries: Vec::new(),
             jdk: None,
@@ -3736,7 +3767,6 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -3747,6 +3777,7 @@ active_profiles = \"dev\"",
         };
 
         let mut first = ProjectGraph {
+            rules: Default::default(),
             modules: vec![module(
                 "/a",
                 vec![dep(DependencyTarget::Library(LibraryId(0)))],
@@ -3755,6 +3786,7 @@ active_profiles = \"dev\"",
             jdk: None,
         };
         let second = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 module(
                     "/b/core",
@@ -3793,6 +3825,7 @@ active_profiles = \"dev\"",
 
         // 嵌套的根又导入了一次 /b/core：依赖它的模块指向已有的那份，后面的模块编号跟着少一位
         let nested = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 module("/b/core", Vec::new()),
                 module(
@@ -3825,6 +3858,7 @@ active_profiles = \"dev\"",
                 ..module("/c", Vec::new())
             };
             ProjectGraph {
+                rules: Default::default(),
                 modules: vec![named("lib"), named("app")],
                 libraries: Vec::new(),
                 jdk: None,
@@ -3853,7 +3887,6 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -3863,6 +3896,7 @@ active_profiles = \"dev\"",
             scope: Scope::Compile,
         };
         let mut graph = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 module("/lib", Vec::new()),
                 module(
@@ -4859,12 +4893,18 @@ active_profiles = \"dev\"",
             let config = Path::new(place).join(CONFIG_FILE_NAME);
             write(config.to_str().unwrap(), rules);
         }
-        let same = load_projects(std::slice::from_ref(&dir), &options);
+        let same = load_projects(std::slice::from_ref(&dir), &options).graph;
+        let levels = |graph: &ProjectGraph, dir: &Path| -> usize {
+            graph
+                .rules_of(dir)
+                .iter()
+                .map(|rules| rules.levels.len())
+                .sum()
+        };
         let same: Vec<_> = same
-            .graph
             .modules
             .iter()
-            .map(|m| (&m.root, m.rules.levels.len()))
+            .map(|m| (&m.root, levels(&same, &m.root)))
             .collect();
         let own = [0, 1, 1, 0, 0];
         assert_eq!(same, roots.iter().zip(own).collect::<Vec<_>>());

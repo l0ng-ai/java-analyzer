@@ -250,7 +250,6 @@ pub(crate) mod tests {
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
@@ -339,6 +338,7 @@ pub(crate) mod tests {
             ],
         );
         let graph = ProjectGraph {
+            rules: Default::default(),
             modules: vec![app, core],
             libraries,
             jdk: None,
@@ -400,6 +400,7 @@ pub(crate) mod tests {
         .unwrap();
         let core_jar = touch(&repo, "g/core/1/core-1.jar");
         let graph = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 module(&dir.join("app"), vec![(lib(0), Scope::Compile)]),
                 module(&core_dir, Vec::new()),

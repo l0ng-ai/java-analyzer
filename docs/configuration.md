@@ -130,11 +130,14 @@ values are `error`, `warning` and `off`. Rules that are not listed keep their se
   an `error`.
 - Hints, such as `unused-import`, can be raised. `check` then prints them.
 - Syntax and compile errors cannot be turned off or lowered.
-- An unknown code, a code that is always an error and an unknown value are reported, and the rest of the file
-  still applies. The editor shows a warning, `check` exits with 2.
+- An unknown code, a code that is always an error, an unknown value and a `rules` that is no table are
+  reported, and the rest of the file still applies. The editor shows a warning, `check` exits with 2.
 - The file is read in the root directory of each imported project and applies to all modules of that project.
   Files in the directories of its modules, or in a directory that only contains separate projects, are not
-  read. Without a build file, it is read when the directory itself is checked or opened, not for paths in it.
+  read. Without a build file, a file with just `[rules]` is read when the directory itself is checked or
+  opened, not for paths in it.
+- When several projects that are checked or opened together import the same directory, each diagnostic in it
+  has the highest severity that one of them gives it, whatever their order.
 - A file with just `[rules]` does not change which projects are found. With any other content, a file in the
   root of a Maven project ends the search for separate projects below it that its POM does not list.
 - The editor's `diagnostics` object can still turn groups of diagnostics off in the editor.

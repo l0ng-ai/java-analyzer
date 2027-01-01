@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 
 use base_db::{ModuleId, ProjectGraph, Rules};
@@ -14,9 +15,14 @@ pub fn rule_problems<'a>(
     graph: &ProjectGraph,
     modules: impl Iterator<Item = &'a ModuleId>,
 ) -> BTreeSet<String> {
-    let rules: BTreeMap<&Path, &Rules> = modules
-        .map(|module| &*graph.module(*module).rules)
-        .map(|rules| (rules.config.as_path(), rules))
+    let dirs = modules.flat_map(|module| {
+        let module = graph.module(*module);
+        let sources = module.source_roots.iter().map(|root| &root.path);
+        std::iter::once(&module.root).chain(sources)
+    });
+    let rules: BTreeMap<&Path, &Rules> = dirs
+        .flat_map(|dir| graph.rules_of(dir))
+        .map(|rules| (rules.config.as_path(), &**rules))
         .collect();
     rules.into_values().flat_map(problems).collect()
 }
@@ -56,25 +62,28 @@ fn problems(rules: &Rules) -> Vec<String> {
         .collect()
 }
 
-/// Like suppression in the source, which comes first, this does not apply to errors.
-pub fn apply_rules(rules: &Rules, diagnostics: &mut Vec<Diagnostic>) {
-    if rules.levels.is_empty() {
+/// Like suppression in the source, which comes first, this does not apply to errors. When several projects
+/// compile the file, each diagnostic has the highest severity that one of them gives it, so that checking
+/// them together does not miss what checking one of them reports.
+pub fn apply_rules(rules: &[Arc<Rules>], diagnostics: &mut Vec<Diagnostic>) {
+    if rules.iter().all(|rules| rules.levels.is_empty()) {
         return;
     }
     diagnostics.retain_mut(|diagnostic| {
         if diagnostic.severity == Severity::Error {
             return true;
         }
-        match rules
-            .levels
-            .get(diagnostic.code.as_str())
-            .map(String::as_str)
-        {
-            Some("off") => return false,
-            Some("warning") => diagnostic.severity = Severity::Warning,
-            Some("error") => diagnostic.severity = Severity::Error,
-            _ => {}
-        }
-        true
+        let level = |rules: &Arc<Rules>| {
+            let level = rules.levels.get(diagnostic.code.as_str());
+            match level.map(String::as_str) {
+                Some("off") => None,
+                Some("warning") => Some(Severity::Warning),
+                Some("error") => Some(Severity::Error),
+                _ => Some(diagnostic.severity),
+            }
+        };
+        let highest = rules.iter().filter_map(level).min();
+        diagnostic.severity = highest.unwrap_or(diagnostic.severity);
+        highest.is_some()
     });
 }

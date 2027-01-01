@@ -1868,7 +1868,6 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             replaced_jars: Vec::new(),
             repackaged_jars,
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: source_sets(project),
@@ -3094,6 +3093,7 @@ fi
         ]);
         let import = convert(serde_json::from_value(json).unwrap());
         let graph = base_db::ProjectGraph {
+            rules: Default::default(),
             modules: import.modules,
             libraries: import.libraries,
             jdk: None,

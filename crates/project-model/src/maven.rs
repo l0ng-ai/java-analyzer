@@ -6077,7 +6077,6 @@ fn resolve_once(
                 replaced_jars: Vec::new(),
                 repackaged_jars: Vec::new(),
                 spring_active_profiles: None,
-                rules: Default::default(),
                 artifact: None,
                 transitive_dependencies: false,
                 source_sets: Vec::new(),
@@ -6337,7 +6336,6 @@ fn resolve_once(
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             transitive_dependencies: true,
             source_sets: Vec::new(),
         });
@@ -7827,6 +7825,7 @@ mod tests {
         assert!(missing.is_empty(), "{missing:?}");
         assert!(import.messages.is_empty(), "{:?}", import.messages);
         base_db::ProjectGraph {
+            rules: Default::default(),
             modules: import.modules,
             libraries: import.libraries,
             jdk: None,
@@ -8018,6 +8017,7 @@ mod tests {
         assert!(missing.is_empty(), "{missing:?}");
         assert!(import.messages.is_empty(), "{:?}", import.messages);
         let graph = base_db::ProjectGraph {
+            rules: Default::default(),
             modules: import.modules,
             libraries: import.libraries,
             jdk: None,
@@ -8610,6 +8610,7 @@ mod tests {
             assert!(missing.is_empty(), "{name}: {missing:?}");
             assert!(import.messages.is_empty(), "{name}: {:?}", import.messages);
             let graph = base_db::ProjectGraph {
+                rules: Default::default(),
                 modules: import.modules,
                 libraries: import.libraries,
                 jdk: None,
@@ -11288,6 +11289,7 @@ mod tests {
         };
         let import = import_with(&dir.join("pom.xml"), false, None, &setup).unwrap();
         let graph = base_db::ProjectGraph {
+            rules: Default::default(),
             modules: import.modules,
             libraries: import.libraries,
             jdk: None,

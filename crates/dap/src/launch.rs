@@ -1072,12 +1072,12 @@ mod tests {
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
-            rules: Default::default(),
             artifact: None,
             transitive_dependencies: false,
             source_sets: Vec::new(),
         };
         let graph = |a: Option<&str>, b: Option<&str>| ProjectGraph {
+            rules: Default::default(),
             modules: vec![module("a", a), module("b", b)],
             libraries: Vec::new(),
             jdk: None,
@@ -1131,6 +1131,7 @@ mod tests {
             ]
         };
         let graph = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 ModuleData {
                     name: "app".into(),
@@ -1156,7 +1157,6 @@ mod tests {
                     replaced_jars: Vec::new(),
                     repackaged_jars: Vec::new(),
                     spring_active_profiles: None,
-                    rules: Default::default(),
                     artifact: None,
                     transitive_dependencies: false,
                     source_sets: Vec::new(),
@@ -1182,7 +1182,6 @@ mod tests {
                     replaced_jars: Vec::new(),
                     repackaged_jars: Vec::new(),
                     spring_active_profiles: None,
-                    rules: Default::default(),
                     artifact: None,
                     transitive_dependencies: false,
                     source_sets: Vec::new(),

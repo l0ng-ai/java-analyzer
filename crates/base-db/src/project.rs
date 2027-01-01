@@ -239,8 +239,6 @@ pub struct ModuleData {
     /// Explicit assumed Spring profiles for this application; None means unknown.
     /// A configured empty list uses the standard Spring default profile.
     pub spring_active_profiles: Option<Vec<String>>,
-    /// Of the project that lists this module, when the module was also found as a project of its own
-    pub rules: std::sync::Arc<Rules>,
     /// `dependencies` 已经是按构建工具规则解析出的完整传递闭包（Maven 导入：版本仲裁、
     /// exclusion、optional 都处理过，经由依赖模块到达的库和模块也在里面）。这时拼运行时
     /// 类路径不能再展开依赖模块自己的依赖，否则会带进被排除的和 optional 的依赖。
@@ -307,9 +305,18 @@ pub struct ProjectGraph {
     pub modules: Vec<ModuleData>,
     pub libraries: Vec<LibraryData>,
     pub jdk: Option<JdkInfo>,
+    /// Module and source directories, as written and as on disk → the rules of the projects that import them.
+    /// Empty when no project has any
+    pub rules: BTreeMap<PathBuf, Vec<Arc<Rules>>>,
 }
 
 impl ProjectGraph {
+    /// What the files in `dir` follow: a directory that was made after the import follows the one around it.
+    pub fn rules_of(&self, dir: &Path) -> &[Arc<Rules>] {
+        let rules = dir.ancestors().find_map(|dir| self.rules.get(dir));
+        rules.map_or(&[], Vec::as_slice)
+    }
+
     pub fn module(&self, id: ModuleId) -> &ModuleData {
         &self.modules[id.0 as usize]
     }
