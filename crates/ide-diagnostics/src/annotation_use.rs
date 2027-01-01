@@ -18,7 +18,7 @@ use syntax::{
 };
 
 use crate::{
-    hierarchy_is_resolved, known_type_names, type_names_checkable, unresolved_field,
+    hierarchy_is_resolved, known_type_names, not_a_value, type_names_checkable, unresolved_field,
     unresolved_name, Diagnostic, DiagnosticCode, Severity,
 };
 
@@ -479,7 +479,26 @@ fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
     {
         return Vec::new();
     }
-    let unknown = |name: &ast::NameRef| ctx.sema.classify_name_ref(file, name).is_none();
+    // A name that is no part of a longer one (`A.B`, `A.class`) has to be a constant
+    let is_value = |name: &ast::NameRef| {
+        let expr = name.syntax().parent();
+        expr.as_ref().is_some_and(|expr| {
+            matches!(
+                expr.kind(),
+                SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS
+            )
+        }) && expr.and_then(|expr| expr.parent()).is_some_and(|parent| {
+            !matches!(
+                parent.kind(),
+                SyntaxKind::FIELD_ACCESS | SyntaxKind::CLASS_LITERAL
+            )
+        })
+    };
+    let unknown = |name: &ast::NameRef| match ctx.sema.classify_name_ref(file, name) {
+        None => true,
+        Some(Definition::Class(_) | Definition::Package(_)) => is_value(name),
+        Some(_) => false,
+    };
     let names: Vec<ast::NameRef> = node
         .descendants()
         .filter_map(ast::NameRef::cast)
@@ -582,6 +601,9 @@ fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
                         return None;
                     }
                     unresolved_name(name)
+                }
+                InferDiagnosticKind::NotAValue { name, package } if static_imports_resolved => {
+                    not_a_value(name, *package)
                 }
                 InferDiagnosticKind::UnresolvedField { name, receiver }
                     if on_known_class(name_ref) =>

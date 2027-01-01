@@ -310,6 +310,36 @@ fn types_that_the_module_of_a_class_does_not_see_are_unknown() {
     client.shutdown();
 }
 
+/// The source may be newer than the output, and have a type or a variable that the output does not.
+#[test]
+fn names_of_other_languages_may_be_of_another_kind() {
+    if std::env::var_os("JAVA_HOME").is_none() {
+        return;
+    }
+    let text = |name: &str, package: &str| {
+        format!("package app;\nimport static {package}.Made.make;\nclass {name} extends {package}.Made {{ make a; Object b = String; }}\n")
+    };
+    let (kotlin, java) = (text("Kotlin", "lib"), text("Java", "own"));
+    let files = [
+        ("app/src/main/java/app/Kotlin.java", kotlin.as_str()),
+        ("app/src/main/java/app/Java.java", java.as_str()),
+        (
+            "lib/src/main/java/own/Made.java",
+            "package own;\npublic class Made { public static int make() { return 1; } }\n",
+        ),
+    ];
+    let made = class("lib/Made", "make", Some("Made.kt"));
+    let classes = [("lib/build/classes/kotlin/main/lib/Made.class", made)];
+    let (project, mut client) = start(&files, &classes);
+    wait_error_codes(
+        &mut client,
+        &project.url(files[1].0),
+        &["unresolved-type", "unresolved-name"],
+    );
+    wait_error_codes(&mut client, &project.url(files[0].0), &[]);
+    client.shutdown();
+}
+
 /// A named module exports the packages of its classes in other languages like the ones in Java.
 #[test]
 fn modules_export_classes_of_other_languages() {

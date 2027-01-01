@@ -1068,7 +1068,7 @@ fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) ->
 }
 
 /// 类或外层类上有没有 [`LOMBOK_WITHOUT_STATIC_MEMBERS`] 以外的 Lombok 注解（或者看不出来有没有）。
-/// `only_methods`：只关心方法，日志注解不算，单个导入的别的库的注解也不算。
+/// `only_methods`：日志注解不算（它的字段已经合成），单个导入的别的库的注解也不算。
 fn has_other_lombok_annotation(db: &dyn base_db::Db, class: ClassId, only_methods: bool) -> bool {
     lombok_annotation_adds(db, class, only_methods, false)
 }
@@ -1248,6 +1248,36 @@ fn only_builder_adds_static_members(db: &dyn base_db::Db, class: ClassId, by_val
     class_header(db, class)
         .is_some_and(|data| by_value || data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS))
         && !lombok_annotation_adds(db, class, false, true)
+}
+
+/// The last name of `a.b.C`.
+fn last_name(expr: &ast::Expr) -> Option<ast::NameRef> {
+    match expr {
+        ast::Expr::NameExpr(it) => it.name_ref(),
+        ast::Expr::FieldAccess(it) => it.name_ref(),
+        _ => None,
+    }
+}
+
+/// Whether `class` certainly has no static fields and member types other than those we see. Lombok may
+/// generate one other than the logger, and the output of another language may be older than its source.
+pub fn static_members_are_known(
+    db: &dyn base_db::Db,
+    platform: hir_def::Platform,
+    class: ClassId,
+) -> bool {
+    let is_output = |class| {
+        matches!(hir_def::class_origin(db, class), Some(hir_def::ClassOrigin::Binary { container })
+            if hir_def::module_of_output(db, container).is_some())
+    };
+    hierarchy_resolved(db, hir_def::ClassKey::new(db, class))
+        && std::iter::once(class)
+            .chain(
+                hir_def::all_supers_from(db, platform, class)
+                    .iter()
+                    .copied(),
+            )
+            .all(|class| !has_other_lombok_annotation(db, class, true) && !is_output(class))
 }
 
 /// 类及其所有祖先的声明父类型是否都解析成功。
@@ -1472,7 +1502,75 @@ impl InferCtx<'_> {
     pub(super) fn infer_expr(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> Ty {
         match self.infer_value(expr, expected) {
             Value::Ty(ty) => ty,
-            Value::Type(_) | Value::Package(_) => Ty::Unknown,
+            value => {
+                self.report_not_a_value(expr, matches!(value, Value::Package(_)));
+                Ty::Unknown
+            }
+        }
+    }
+
+    /// The name of a type or a package where a value is needed: no variable has that name (JLS 6.5.6).
+    #[inline(never)]
+    fn report_not_a_value(&mut self, expr: &ast::Expr, package: bool) {
+        if let Some(name_ref) = last_name(expr).filter(|_| self.declarations_are_known(expr)) {
+            let name = name_ref.text();
+            let kind = InferDiagnosticKind::NotAValue { name, package };
+            self.diagnostic(name_ref.syntax().text_range(), kind);
+        }
+    }
+
+    /// All the classes that could declare a variable or a type for a part of the name `expr` are known.
+    fn declarations_are_known(&self, expr: &ast::Expr) -> bool {
+        let Some(name) = last_name(expr).map(|name| name.text()) else {
+            return false;
+        };
+        let known = |class| static_members_are_known(self.db, self.platform, class);
+        let ast::Expr::FieldAccess(access) = expr else {
+            return !self.no_jdk && self.unqualified_sources_are(known, Some(&name));
+        };
+        access.receiver().is_some_and(|receiver| {
+            (match self.resolution_of(&receiver) {
+                Some(Resolution::Class(class)) => known(*class),
+                Some(Resolution::Package(_)) => true,
+                _ => false,
+            }) && self.declarations_are_known(&receiver)
+        })
+    }
+
+    fn resolution_of(&self, expr: &ast::Expr) -> Option<&Resolution> {
+        let range = last_name(expr)?.syntax().text_range();
+        self.result.resolutions.get(&range)
+    }
+
+    /// `config.class`, `config.this` with a variable `config`: only a type can be written there, and a
+    /// type with the name of the variable is not declared (JLS 6.5.5).
+    #[inline(never)]
+    fn report_not_a_type(&mut self, expr: &ast::Expr) {
+        let (Some(name_ref), Some(Resolution::Local(_) | Resolution::Field(_))) =
+            (last_name(expr), self.resolution_of(expr))
+        else {
+            return;
+        };
+        let (db, name) = (self.db, name_ref.text());
+        let range = name_ref.syntax().text_range();
+        let has_type = if let ast::Expr::FieldAccess(access) = expr {
+            let Some(receiver) = access.receiver() else {
+                return;
+            };
+            let Some(Resolution::Class(class)) = self.resolution_of(&receiver) else {
+                // `a.b.class` with a variable `a`: the first name is the one that is no type
+                return self.report_not_a_type(&receiver);
+            };
+            member_type(db, *class, &name).is_some()
+        } else {
+            let mut scope = self.scope;
+            scope.decl_limit = Some(self.source.decl_limit(range.start()));
+            resolve_simple_type(db, &scope, &name).is_some()
+                || self.local_type_names.contains_key(&name)
+                || package_exists(db, self.platform, &name)
+        };
+        if !has_type && self.declarations_are_known(expr) {
+            self.diagnostic(range, InferDiagnosticKind::NotAType { name });
         }
     }
 
@@ -1617,7 +1715,11 @@ impl InferCtx<'_> {
             }
             match value {
                 Value::Type(class) => Ty::class(class),
-                _ => Ty::Unknown,
+                Value::Ty(_) => {
+                    self.report_not_a_type(&e);
+                    Ty::Unknown
+                }
+                Value::Package(_) => Ty::Unknown,
             }
         } else {
             Ty::Unknown
@@ -1718,7 +1820,11 @@ impl InferCtx<'_> {
                         // 外层链解析不了：不下结论，类型照旧
                         None => this_ty(db, class),
                     },
-                    _ => Ty::Unknown,
+                    Value::Ty(_) => {
+                        self.report_not_a_type(&qualifier);
+                        Ty::Unknown
+                    }
+                    Value::Package(_) => Ty::Unknown,
                 },
                 None => self.this_ty(),
             },
@@ -1745,7 +1851,11 @@ impl InferCtx<'_> {
                             self.qualified_super_ty(class)
                         }
                     }
-                    _ => Ty::Unknown,
+                    Value::Ty(_) => {
+                        self.report_not_a_type(&qualifier);
+                        Ty::Unknown
+                    }
+                    Value::Package(_) => Ty::Unknown,
                 },
                 None => self.super_ty(),
             },

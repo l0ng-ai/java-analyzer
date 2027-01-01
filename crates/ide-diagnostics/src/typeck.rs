@@ -2367,7 +2367,7 @@ pub(crate) fn is_not_a_statement(stmt: &ast::ExprStmt) -> bool {
 
 /// switch 表达式的箭头分支（如 `int y = switch (v) { default -> 1; };` 里的 `1;`）看起来是
 /// 表达式语句，其实是 yield 的值：跳过。冒号形式的分支和箭头分支里的块是真正的语句，不跳过。
-fn is_switch_expr_value_arm(stmt: &SyntaxNode) -> bool {
+pub(crate) fn is_switch_expr_value_arm(stmt: &SyntaxNode) -> bool {
     let Some(case) = stmt.parent().and_then(ast::SwitchCase::cast) else {
         return false;
     };

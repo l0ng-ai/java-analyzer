@@ -48,10 +48,10 @@ pub use hir_ty::{
     lombok_adds_constructors, lombok_may_add_method, lombok_may_add_static, lookup_field,
     lookup_methods, lower_type_ref, lub, member_super_tys, method_data, method_flags, method_sig,
     method_sig_from, non_interface_components, record_component_types, resolve_call, same_args,
-    suspend_lru, type_param_bounds, type_param_bounds_from, type_param_name, Arg, BodyId, BodyKey,
-    BodyTree, CallInfo, FieldCandidate, InferDiagnostic, InferDiagnosticKind, InferenceResult,
-    InheritedField, LocalData, LocalId, LocalKind, MethodCandidate, MethodSig, Resolution, Subst,
-    Ty, Wildcard,
+    static_members_are_known, suspend_lru, type_param_bounds, type_param_bounds_from,
+    type_param_name, Arg, BodyId, BodyKey, BodyTree, CallInfo, FieldCandidate, InferDiagnostic,
+    InferDiagnosticKind, InferenceResult, InheritedField, LocalData, LocalId, LocalKind,
+    MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,
 };
 
 pub use crate::{

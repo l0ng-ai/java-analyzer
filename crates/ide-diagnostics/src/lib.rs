@@ -635,6 +635,118 @@ fn in_incomplete_statement(root: &SyntaxNode, errors: &[TextSize], range: TextRa
         .any(|&offset| start <= offset && offset <= end)
 }
 
+/// The code around a name is still being typed: the parser or `not-a-statement` says enough, and what
+/// the name is for is not known yet (`String` is where `String s` starts, and `List<` before another
+/// statement is a comparison). Looks at the body only: a missing `;` or `)` shows in how the
+/// statement ends.
+fn is_unfinished(root: &SyntaxNode, range: TextRange) -> bool {
+    let name = match root.covering_element(range) {
+        syntax::NodeOrToken::Node(node) => Some(node),
+        syntax::NodeOrToken::Token(token) => token.parent(),
+    };
+    let Some(name) = name else {
+        return true;
+    };
+    // `for (int i =` before `String s = a;`
+    let is_declaration = name.parent().is_some_and(|n| ast::Expr::can_cast(n.kind()))
+        && is_followed_by_name(root, range, true);
+    let is_name = |n: &SyntaxNode| {
+        matches!(
+            n.kind(),
+            SyntaxKind::NAME_REF | SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS
+        )
+    };
+    let qualified = name.ancestors().take_while(|n| is_name(n)).last();
+    let end = qualified.map_or(range.end(), |n| n.text_range().end());
+    let user = name.ancestors().find(|n| !is_name(n));
+    // `try (Reader` before `Reader in = open()`
+    let is_resource = user.as_ref().is_some_and(|n| {
+        n.kind() == SyntaxKind::RESOURCE && n.children().all(|n| n.kind() != SyntaxKind::NAME)
+    });
+    let mut next = std::iter::successors(root.token_at_offset(end).right_biased(), |token| {
+        token.next_token()
+    })
+    .skip_while(|token| token.kind().is_trivia());
+    let after = next.next();
+    // `a +` before `List<String> x = b;`
+    let is_type_argument = after.as_ref().is_some_and(|token| token.text() == "<")
+        || user
+            .and_then(ast::BinaryExpr::cast)
+            .and_then(|binary| binary.op_token())
+            .is_some_and(|op| matches!(op.text(), "<" | ">" | ">>" | ">>>"));
+    // `config.` before `this.x = y;`
+    let is_qualifier = after.is_some_and(|token| token.text() == ".")
+        && next
+            .take_while(|token| token.kind().is_trivia())
+            .any(|token| token.text().contains('\n'));
+    let last_token = |n: &SyntaxNode| {
+        std::iter::successors(n.last_token(), |token| token.prev_token())
+            .map(|token| token.kind())
+            .find(|kind| !kind.is_trivia())
+    };
+    let declaration = name.ancestors().find(|n| {
+        // The value of `default -> x;` is a part of the statement with the switch expression
+        (ast::Stmt::can_cast(n.kind())
+            && n.parent()
+                .is_none_or(|parent| parent.kind() != SyntaxKind::FOR_INIT)
+            && !(typeck::is_switch_expr_value_arm(n)
+                && last_token(n) == Some(SyntaxKind::SEMICOLON)))
+            || matches!(
+                n.kind(),
+                SyntaxKind::FIELD_DECL | SyntaxKind::METHOD_DECL | SyntaxKind::ENUM_CONSTANT
+            )
+    });
+    let Some(declaration) = declaration else {
+        return true;
+    };
+    let last = last_token(&declaration);
+    let is_complete = match declaration.kind() {
+        SyntaxKind::ENUM_CONSTANT => {
+            matches!(last, Some(SyntaxKind::R_PAREN | SyntaxKind::R_CURLY))
+        }
+        SyntaxKind::LOCAL_VAR_DECL
+        | SyntaxKind::EXPR_STMT
+        | SyntaxKind::RETURN_STMT
+        | SyntaxKind::THROW_STMT
+        | SyntaxKind::YIELD_STMT
+        | SyntaxKind::ASSERT_STMT
+        | SyntaxKind::DO_WHILE_STMT
+        | SyntaxKind::FIELD_DECL => last == Some(SyntaxKind::SEMICOLON),
+        _ => matches!(last, Some(SyntaxKind::SEMICOLON | SyntaxKind::R_CURLY)),
+    };
+    is_declaration
+        || is_type_argument
+        || is_qualifier
+        || is_resource
+        || !is_complete
+        || ast::ExprStmt::cast(declaration).is_some_and(|stmt| typeck::is_not_a_statement(&stmt))
+}
+
+/// Whether the next token is an identifier, on the same line unless `on_any_line`.
+fn is_followed_by_name(root: &SyntaxNode, range: TextRange, on_any_line: bool) -> bool {
+    let first = root.token_at_offset(range.end()).right_biased();
+    std::iter::successors(first, |token| token.next_token())
+        .find(|token| !token.kind().is_trivia() || !on_any_line && token.text().contains('\n'))
+        .is_some_and(|token| token.kind() == SyntaxKind::IDENT)
+}
+
+fn not_a_value(name: &str, package: bool) -> (String, DiagnosticCode) {
+    (
+        if package {
+            base_db::tr!(
+                "这里需要一个值，`{name}` 是包名",
+                "Expected a value, but `{name}` is a package"
+            )
+        } else {
+            base_db::tr!(
+                "这里需要一个值，`{name}` 是类型名",
+                "Expected a value, but `{name}` is a type"
+            )
+        },
+        DiagnosticCode::UnresolvedName,
+    )
+}
+
 fn unresolved_name(name: &str) -> (String, DiagnosticCode) {
     (
         base_db::tr!("无法解析符号 `{name}`", "Cannot resolve symbol `{name}`"),
@@ -702,6 +814,27 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     continue
                 }
                 InferDiagnosticKind::UnresolvedName { name } => unresolved_name(name),
+                InferDiagnosticKind::NotAValue { .. } | InferDiagnosticKind::NotAType { .. }
+                    if is_unfinished(&view.root, range) =>
+                {
+                    continue
+                }
+                InferDiagnosticKind::NotAValue { name, package } => not_a_value(name, *package),
+                // An import of the name that is not resolved is reported itself
+                InferDiagnosticKind::NotAType { name }
+                    if !type_names_checkable(view.db, view.file)
+                        || known_type_names(view.db, view.file).contains(name.as_str())
+                            && !imports_only_members(view.db, view.file, name) =>
+                {
+                    continue
+                }
+                InferDiagnosticKind::NotAType { name } => (
+                    base_db::tr!(
+                        "这里需要一个类型，`{name}` 是变量名",
+                        "Expected a type, but `{name}` is a variable"
+                    ),
+                    DiagnosticCode::UnresolvedType,
+                ),
                 InferDiagnosticKind::UnresolvedField { name, receiver } => {
                     unresolved_field(name, receiver)
                 }
@@ -1037,6 +1170,34 @@ fn hierarchy_is_resolved_tracked(
         })
 }
 
+/// `import static C.name` brings in a static field or method, and certainly no import brings in a type of
+/// that name.
+fn imports_only_members(db: &dyn Db, file: SourceFile, name: &hir::Name) -> bool {
+    let platform = hir::Platform::of_file(db, file);
+    hir::imports_static_member(db, file, name)
+        && hir::item_tree(db, file).imports.iter().all(|import| {
+            let path = &import.segments[..];
+            let (path, is_member) = match path.split_last() {
+                _ if import.is_on_demand => (path, false),
+                Some((last, path)) if last == name => (path, true),
+                _ => return true,
+            };
+            if !import.is_static && !import.is_on_demand {
+                return false;
+            }
+            let Some(class) = hir::resolve_import_class_visible(db, file, path) else {
+                // `import java.util.*`
+                return !import.is_static;
+            };
+            let receiver = hir::Ty::class(class);
+            hir::static_members_are_known(db, platform, class)
+                && hir::member_type(db, class, name).is_none()
+                && (!is_member
+                    || hir::lookup_field(db, platform, &receiver, name).is_some()
+                    || !hir::lookup_methods(db, platform, &receiver, name).is_empty())
+        })
+}
+
 /// 按需 import 和模块导入都解析得了：只有这样，解析不了的简单名才确定是错的。
 #[salsa::tracked(returns(clone))]
 fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
@@ -1119,7 +1280,8 @@ fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
 /// 只报确定的：带限定符的名字只在限定符解析成已知的类（继承链完整）或已知的包时才报；
 /// 没有登记成类的匿名类里的名字只在能确定它不是父类型继承来的成员类型时才报
 /// （`outer.new Inner() { ... }`、枚举常量的类体里一律不报）；有按需 import 解析不了的文件不报。
-fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+/// `infer`: the ones that say nothing in a statement that is not finished.
+fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>, infer: &mut Vec<Diagnostic>) {
     let (db, file, sema) = (view.db, view.file, &view.sema);
     if !type_names_checkable(db, file) {
         return;
@@ -1208,7 +1370,14 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             .get_or_insert_with(|| known_type_names(db, file))
             .contains(name.as_str())
             && !hir::local_class_declared_later(db, &scope, &name);
-        if known_here {
+        // `when` of a static import is mostly a call that broken code around it turns into a type: only a
+        // name after it on the same line shows a declaration
+        let imported_member = known_here && imports_only_members(db, file, &name);
+        if known_here && !imported_member
+            || imported_member
+                && (is_unfinished(&view.root, name_ref.syntax().text_range())
+                    || !is_followed_by_name(&view.root, name_ref.syntax().text_range(), false))
+        {
             continue;
         }
         let on_demand = hir::on_demand_import_candidates(db, file, &name);
@@ -1230,7 +1399,8 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         while let Some(class) = enclosing {
             let ok = *resolved_hierarchy
                 .entry(class)
-                .or_insert_with(|| hierarchy_is_resolved(db, class));
+                .or_insert_with(|| hierarchy_is_resolved(db, class))
+                && (!imported_member || hir::static_members_are_known(db, view.platform, class));
             if !ok {
                 reliable = false;
                 break;
@@ -1257,6 +1427,11 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             )
         } else {
             base_db::tr!("无法解析类型 `{name}`", "Cannot resolve type `{name}`")
+        };
+        let out = if imported_member {
+            &mut *infer
+        } else {
+            &mut *out
         };
         out.push(Diagnostic {
             range: name_ref.syntax().text_range(),
@@ -2678,7 +2853,7 @@ fn basic_groups(view: &View<'_>, groups: &mut Groups) {
         infer_diagnostics(view, &mut groups.infer)
     });
     timing::timed("unresolved_types", || {
-        unresolved_types(view, &mut groups.unresolved)
+        unresolved_types(view, &mut groups.unresolved, &mut groups.infer)
     });
     timing::timed("unused_locals", || unused_locals(view, &mut groups.unused));
     timing::timed("unused_parameters", || {
@@ -9016,6 +9191,268 @@ class Main {
             diags.contains(&(DiagnosticCode::UnresolvedName, "missing".to_owned())),
             "{diags:?}"
         );
+    }
+
+    fn unresolved(text: &str) -> Vec<String> {
+        let diags = check(text).into_iter();
+        diags
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedName | DiagnosticCode::UnresolvedType
+                )
+            })
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    #[test]
+    fn types_and_packages_are_not_values() {
+        for (statement, name) in [
+            ("Object x = String;", "String"),
+            ("f(Main);", "Main"),
+            ("f(Outer.Nested);", "Nested"),
+            ("f(java.lang.String);", "String"),
+            ("f(java.lang);", "lang"),
+            ("if (o == String) { }", "String"),
+            ("String = null;", "String"),
+            ("for (Object x = String; ; ) { }", "String"),
+            ("try (Object i = String) { }", "String"),
+            ("Runnable r = () -> f(String);", "String"),
+            ("Object x = switch (1) { default -> String; };", "String"),
+        ] {
+            let text = format!(
+                "class Outer {{ static class Nested {{ }} }}
+class Main {{ void f(Object o) {{ {statement} }} }}"
+            );
+            assert_eq!(unresolved(&text), [name], "{statement}");
+        }
+        assert_eq!(
+            unresolved(
+                "@interface An { String value(); }
+@An(String) class Main { @An(value = Main) int f; }"
+            ),
+            ["String", "Main"]
+        );
+        // A variable with the name of a type, and a type where only its members are used
+        assert_eq!(
+            unresolved(
+                "class Main { Object String; void f(Object o) { f(String); f(Main.class); f(java.lang.String.valueOf(1)); } }"
+            ),
+            [""; 0]
+        );
+    }
+
+    /// The type that is not loaded may declare the variable.
+    #[test]
+    fn types_are_not_values_needs_known_supertypes() {
+        for (classes, statement) in [
+            ("class Outer extends Missing { static class Nested { } }", "f(Outer.Nested);"),
+            ("class Outer implements Missing { static class Nested { } }", "f(Outer.Nested);"),
+            (
+                "class Base extends Missing { } class Outer extends Base { static class Nested { } }",
+                "f(Outer.Nested);",
+            ),
+            (
+                "class Outer extends Missing { static class Nested { static class Deep { } } }",
+                "f(Outer.Nested.Deep);",
+            ),
+        ] {
+            let text = format!("{classes}
+class Main {{ void f(Object o) {{ {statement} }} }}");
+            assert_eq!(unresolved(&text), ["Missing"], "{text}");
+        }
+        assert_eq!(
+            unresolved("class Main extends Missing { void f(Object o) { f(String); } }"),
+            ["Missing"]
+        );
+    }
+
+    #[test]
+    fn names_of_wrong_kind_need_known_static_imports() {
+        for import in ["b.Limits.*", "b.Limits.String"] {
+            let text = format!(
+                "//- /a/Main.java\npackage a;\nimport static {import};\nimport static b.Api.Tag;\n@interface An {{ int value(); }}\n@An(String) class Main {{ Object a = String; Tag b; Object f(int Tag) {{ return Tag.class; }} }}\n//- /b/Limits.java\npackage b;\npublic class Limits extends Missing {{ public static int String() {{ return 0; }} }}\n//- /b/Api.java\npackage b;\npublic class Api {{ public static void Tag() {{ }} }}\n"
+            );
+            let names = unresolved(&text);
+            let expected: &[&str] = if import.ends_with('*') {
+                &[]
+            } else {
+                &["Tag", "Tag"]
+            };
+            assert_eq!(names, expected, "{import}");
+        }
+    }
+
+    /// The class that Lombok generates, or completes, for a `@Builder` on a method.
+    #[test]
+    fn names_of_wrong_kind_need_known_lombok_members() {
+        for text in [
+            "class Main { @lombok.Builder(builderClassName = \"Options\") static int f(String s) { return 1; } static int Options; Class<?> g() { return Main.Options.class; } Class<?> h(int Options) { return Options.class; } }",
+            "class Main { @lombok.Builder(builderClassName = \"Opts\") static int f(int org) { return org; } static class Opts { int getOrg() { return org; } } }\n//- /org/A.java\npackage org;\nclass A { }",
+        ] {
+            let text = format!("//- /Main.java\n{text}\n//- /lombok/Builder.java\npackage lombok;\npublic @interface Builder {{ String builderClassName() default \"\"; }}\n");
+            assert_eq!(unresolved(&text), [""; 0], "{text}");
+        }
+    }
+
+    #[test]
+    fn names_of_wrong_kind_with_a_logger_or_a_generated_type() {
+        let lombok = "//- /lombok/Builder.java\npackage lombok;\npublic @interface Builder { String builderClassName() default \"\"; }\n//- /lombok/extern/slf4j/Slf4j.java\npackage lombok.extern.slf4j;\npublic @interface Slf4j { }\n//- /b/Limits.java\npackage b;\npublic class Limits { public static void Options() { } }\n//- /b/Base.java\npackage b;\npublic class Base { @lombok.Builder(builderClassName = \"Options\") static int f(String s) { return 1; } }\n";
+        let with =
+            |main: &str| unresolved(&format!("//- /a/Main.java\npackage a;\n{main}\n{lombok}"));
+        assert_eq!(
+            with("import lombok.extern.slf4j.Slf4j;\n@Slf4j class Main { Object a = String; }"),
+            ["String"]
+        );
+        assert_eq!(
+            with("import static b.Limits.Options;\nclass Main { Options a; }"),
+            ["Options"]
+        );
+        for text in [
+            "import static b.Limits.Options;\nclass Main extends b.Base { Options a; }",
+            "import static b.Limits.Options;\nimport b.Base.*;\nclass Main { Options a; }",
+        ] {
+            assert_eq!(with(text), [""; 0], "{text}");
+        }
+    }
+
+    /// Every declaration starts like this: the syntax error or `not-a-statement` says enough.
+    #[test]
+    fn types_are_values_while_typing() {
+        for statement in [
+            "String",
+            "String;",
+            "java.util.List",
+            "java.util.List;",
+            "String.",
+            "String x = String",
+            "f(String",
+            "f(String)",
+            "return String",
+            "List<",
+            "List<List<Object>",
+            "for (int i =",
+            "Object[] a = { String }",
+            "return new Object[] { String }",
+            "return switch (1) { default -> String; }",
+            "return switch (1) { default -> String };",
+            "return switch (1) { case 1 -> String default -> 1; };",
+            "Object a = o +",
+            "Object a = o.",
+            "o. // comment",
+            "o.a.",
+            "Object a = this.a.a.",
+            "try (String { }",
+            "try (java.util.List) { }",
+            "for (int i = 0; i <",
+            "o.",
+            "f(o).",
+            "if (String",
+            "Object o2 = Main.class == String",
+        ] {
+            for next in [
+                "",
+                "return o;",
+                "o.hashCode();",
+                "this.hashCode();",
+                "super.hashCode();",
+                "new Main().hashCode();",
+                "List<Object> x = null;",
+                "List<List<Object>> x = null;",
+            ] {
+                let text = format!(
+                    "import java.util.List;\nclass Main {{ Main a; Object f(Main o) {{ {statement}\n{next} }} }}"
+                );
+                let wrong_kind = check_messages(&text).into_iter().find(|(_, message)| {
+                    message.starts_with("Expected a ") || message.starts_with("这里需要一个")
+                });
+                assert_eq!(wrong_kind, None, "{statement} before {next}");
+            }
+        }
+    }
+
+    #[test]
+    fn variables_are_not_types() {
+        for (expr, name) in [
+            ("config.class", "config"),
+            ("Main.config.class", "config"),
+            ("o.class", "o"),
+            ("config.this", "config"),
+        ] {
+            let text =
+                format!("class Main {{ static Main config; void f(Object o) {{ f({expr}); }} }}");
+            assert_eq!(unresolved(&text), [name], "{expr}");
+        }
+        for text in [
+            // A type of that name exists, or may be inherited
+            "class config { } class Main { Object config; void f(Object o) { f(config.class); } }",
+            "class Main extends Missing { Object config; void f(Object o) { f(config.class); } }",
+        ] {
+            let names = unresolved(text);
+            assert!(!names.contains(&"config".to_owned()), "{text}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn statically_imported_members_are_not_types() {
+        let with = |limits: &str, body: &str| {
+            unresolved(&format!(
+                "//- /a/Main.java
+package a;
+
+import static b.Limits.MAX;
+
+class Main {{ {body} }}
+//- /b/Limits.java
+package b;
+
+{limits}
+"
+            ))
+        };
+        let limits = "public class Limits { public static final int MAX = 1; }";
+        assert_eq!(with(limits, "MAX size;"), ["MAX"]);
+        assert_eq!(with(limits, "void f(MAX size) { }"), ["MAX"]);
+        assert_eq!(with(limits, "void f() { MAX size = null; }"), ["MAX"]);
+        // The start of a call, with or without a statement after it
+        assert_eq!(
+            with(
+                limits,
+                "void f(int size) { MAX
+ size = 1; }"
+            ),
+            [""; 0]
+        );
+        assert_eq!(
+            with(
+                limits,
+                "void f() { MAX
+ Object size = null; }"
+            ),
+            [""; 0]
+        );
+        assert_eq!(with(limits, "void f() { new\n MAX(1); }"), [""; 0]);
+        assert_eq!(with(limits, "void f() { new Main<\n MAX(1); }"), [""; 0]);
+        // Without the end of the method before them, statements become members
+        assert_eq!(
+            with(limits, "void f() MAX(1); f(MAX, 2); f(MAX); }"),
+            [""; 0]
+        );
+        assert_eq!(
+            with(limits, "void f() { MAX // a\n Object size = null; }"),
+            [""; 0]
+        );
+        assert_eq!(with(limits, "void f() { MAX size = ; }"), [""; 0]);
+        for limits in [
+            "public class Limits { public static final int MAX = 1; public static class MAX { } }",
+            "public class Limits extends Missing { public static final int MAX = 1; }",
+            "class Base extends Missing { } public class Limits extends Base { public static final int MAX = 1; }",
+            "import lombok.Builder;
+@Builder public class Limits { public static final int MAX = 1; }",
+        ] {
+            assert_eq!(with(limits, "MAX size;"), [""; 0], "{limits}");
+        }
     }
 
     /// catch 可能在 try 体执行到一半时进来：blank final 在 try 里赋过值之后，catch 里再

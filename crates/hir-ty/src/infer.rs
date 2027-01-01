@@ -14,6 +14,7 @@ pub(crate) mod expr;
 mod pattern_scope;
 
 pub(crate) use expr::hierarchy_resolved;
+pub use expr::static_members_are_known;
 pub use pattern_scope::can_complete_normally;
 
 use std::sync::Arc;
@@ -284,6 +285,15 @@ struct ResultTy {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum InferDiagnosticKind {
     UnresolvedName {
+        name: Name,
+    },
+    /// The name of a type or a package where a value is needed (`int x = String;`)
+    NotAValue {
+        name: Name,
+        package: bool,
+    },
+    /// The name of a variable where a type is needed (`config.class`)
+    NotAType {
         name: Name,
     },
     UnresolvedField {
@@ -3055,6 +3065,7 @@ impl<'a> InferCtx<'a> {
             !matches!(
                 diagnostic.kind,
                 InferDiagnosticKind::UnresolvedName { .. }
+                    | InferDiagnosticKind::NotAValue { .. }
                     | InferDiagnosticKind::AmbiguousField { .. }
                     | InferDiagnosticKind::AmbiguousImport { .. }
             ) || !self.may_be_enum_label(node, diagnostic.range)
