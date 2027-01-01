@@ -543,6 +543,84 @@ are not printed. The diagnostics are those of the language server with its defau
 - It does not replace the compiler: code without errors here can still fail to compile, see
   [limitations](limitations.md).
 
+### GitHub Actions
+
+This workflow checks a Maven project on pushes to `main` and on pull requests. The problem matcher in it turns
+the errors and warnings into annotations on their lines:
+
+```yaml
+name: java-analyzer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # To update, take the checksum from java-analyzer-linux-x86_64.gz.sha256 of the new release
+  JA_VERSION: v0.3.41
+  JA_SHA256: da7b4a78b27777cdf3ff32f0829e3588ab0c94d9838228784f11030999afe488
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/java-analyzer
+          key: java-analyzer-${{ env.JA_VERSION }}-${{ hashFiles('**/pom.xml') }}
+      - name: Install java-analyzer
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo java-analyzer.gz "https://github.com/l0ng-ai/java-analyzer/releases/download/$JA_VERSION/java-analyzer-linux-x86_64.gz"
+          echo "$JA_SHA256  java-analyzer.gz" | sha256sum --check
+          gunzip java-analyzer.gz
+          chmod +x java-analyzer
+          cat > java-analyzer.json <<'EOF'
+          {
+            "problemMatcher": [
+              {
+                "owner": "java-analyzer",
+                "pattern": [
+                  {
+                    "regexp": "^(.+):(\\d+):(\\d+): (error|warning)(\\[.+)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "severity": 4,
+                    "message": 5
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+      - name: Generate sources
+        run: ./mvnw -B generate-sources generate-test-sources
+      # Maven stops at a compile error in the previous step. Check anyway, the job still fails
+      - name: Check
+        if: ${{ !cancelled() }}
+        run: |
+          echo "::add-matcher::$RUNNER_TEMP/java-analyzer.json"
+          "$RUNNER_TEMP/java-analyzer" check .
+```
+
+- Exit codes 1 and 2 both fail the job. Don't pipe the output of `check` into another command in this step:
+  the default shell runs without `pipefail`, so the step would get the exit code of that command.
+- GitHub shows at most 10 errors and 10 warnings per step next to the code. The log has all of them.
+- Without a Maven wrapper, use `mvn` instead of `./mvnw`.
+- For Gradle, set `cache: gradle`, use `hashFiles('**/*.gradle*', '**/gradle-wrapper.properties')` in the cache key and run
+  the tasks that generate the sources of the project, if it has any. `check` runs Gradle itself.
+
 ## Caches
 
 The `java-analyzer/` directory under the system cache directory holds `index/` for class
