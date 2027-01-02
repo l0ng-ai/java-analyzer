@@ -22,7 +22,7 @@ use ide_db::{editorconfig::EditorConfig, TextEdit};
 use rustc_hash::FxHashMap;
 use syntax::{
     ast::{self, AstNode},
-    Parse, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
+    Parse, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize, WalkEvent,
 };
 
 /// 一组从 `.editorconfig` 读的设置：字段名就是键名去掉 `ij_java_` 前缀。
@@ -140,6 +140,15 @@ editorconfig_options! {
     }
 }
 
+editorconfig_options! {
+    /// 只有一行的 Javadoc 要不要展开成多行。
+    JavadocOptions: bool {
+        doc_enable_formatting = true,
+        doc_enable_leading_asterisks = true,
+        doc_do_not_wrap_if_one_line = true,
+    }
+}
+
 /// `{` 放在哪里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BraceStyle {
@@ -180,6 +189,7 @@ pub struct FormatOptions {
     pub keep_first_column_comment: bool,
     pub blank_lines: BlankLineOptions,
     pub spacing: SpacingOptions,
+    pub javadoc: JavadocOptions,
     /// 类、接口、枚举、记录的 `{`；`None` 时保持原样
     pub class_brace_style: Option<BraceStyle>,
     /// 方法、构造器的 `{`；`None` 时保持原样
@@ -213,6 +223,7 @@ impl Default for FormatOptions {
             keep_first_column_comment: true,
             blank_lines: BlankLineOptions::default(),
             spacing: SpacingOptions::default(),
+            javadoc: JavadocOptions::default(),
             class_brace_style: None,
             method_brace_style: None,
             brace_style: None,
@@ -286,6 +297,7 @@ impl FormatOptions {
         }
         options.blank_lines.apply(config);
         options.spacing.apply(config);
+        options.javadoc.apply(config);
         let brace = |key: &str| config.get(key).and_then(BraceStyle::parse);
         if let Some(style) = brace("ij_java_brace_style") {
             options.brace_style = Some(style);
@@ -538,6 +550,106 @@ fn flush_blank_run(run: &mut Vec<BlankLine>, target: usize, edits: &mut Vec<Text
 }
 
 pub(crate) fn format(
+    parse: &Parse<ast::CompilationUnit>,
+    text: &str,
+    range: Option<TextRange>,
+    options: &FormatOptions,
+) -> Vec<TextEdit> {
+    let mut edits = format_whitespace(parse, text, range, options);
+    let javadoc = &options.javadoc;
+    // 关掉 Javadoc 格式化时 IDEA 也不展开；关掉行首星号时展开的样子不同，不动
+    if javadoc.doc_enable_formatting
+        && javadoc.doc_enable_leading_asterisks
+        && !javadoc.doc_do_not_wrap_if_one_line
+    {
+        // 会多出 `*`，而拆行和折行只能改空白，所以放在最后
+        let opened = open_one_line_javadocs(&parse.syntax_node(), text, range, &edits);
+        edits.extend(opened);
+        edits.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
+    }
+    edits
+}
+
+/// 把声明自己的、独占一行的 `/** 文字 */` 展开成多行，文字原样保留。沿着声明走，每个声明只看一次它的
+/// Javadoc；和 IDEA 一样不动方法、字段和枚举常量里面的，初始化块里面的也不动。选区要包含整个注释。
+/// `edits` 是已经算好的其他修改。
+fn open_one_line_javadocs(
+    root: &SyntaxNode,
+    text: &str,
+    range: Option<TextRange>,
+    edits: &[TextEdit],
+) -> Vec<TextEdit> {
+    use SyntaxKind::*;
+    const BLANK: [char; 2] = [' ', '\t'];
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let open = |token: SyntaxToken| {
+        let comment = token.text_range();
+        if range.is_some_and(|r| !r.contains_range(comment)) {
+            return None;
+        }
+        // `/***` 开头的不是 Javadoc；`**/` 结尾的照样留着
+        let inner = token
+            .text()
+            .strip_prefix("/**")
+            .filter(|rest| !rest.starts_with('*') && !rest.contains(['\n', '\r']))?
+            .strip_suffix("*/")?
+            .trim_end_matches('*');
+        // 只看紧挨着的空白：一行可以很长，上面有很多声明
+        let (before, after) = (
+            &text[..usize::from(comment.start())],
+            text[usize::from(comment.end())..].trim_start_matches(BLANK),
+        );
+        let (above, before) = before.split_at(before.trim_end_matches(BLANK).len());
+        if !(above.is_empty() || above.ends_with('\n'))
+            || !(after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
+        {
+            return None;
+        }
+        // 这一行重排后的缩进
+        let n = edits.partition_point(|edit| edit.range.end() <= comment.start());
+        let indent = edits[..n]
+            .last()
+            .filter(|edit| edit.range.end() == comment.start())
+            .map_or(Some(before), |edit| edit.new_text.rsplit('\n').next())?;
+        let first = format!("{indent} * {}", inner.trim_matches(BLANK));
+        Some(TextEdit::replace(
+            TextRange::at(comment.start() + TextSize::of("/**"), TextSize::of(inner)),
+            format!(
+                "{newline}{}{newline}{indent} ",
+                first.trim_end_matches(BLANK)
+            ),
+        ))
+    };
+    let mut opened = Vec::new();
+    let mut walk = root.preorder();
+    while let Some(event) = walk.next() {
+        let WalkEvent::Enter(node) = event else {
+            continue;
+        };
+        match node.kind() {
+            // `package` 只在 `package-info.java` 里有 Javadoc，别的文件里它上面的是许可证之类
+            COMPILATION_UNIT => {
+                let mut kinds = node.children().map(|child| child.kind());
+                if kinds.next() != Some(PACKAGE_DECL) || !kinds.all(|kind| kind == IMPORT_DECL) {
+                    continue;
+                }
+            }
+            CLASS_DECL | INTERFACE_DECL | ENUM_DECL | RECORD_DECL | ANNOTATION_TYPE_DECL => {}
+            METHOD_DECL | CONSTRUCTOR_DECL | FIELD_DECL | ENUM_CONSTANT | MODULE_DECL => {
+                walk.skip_subtree();
+            }
+            CLASS_BODY => continue,
+            _ => {
+                walk.skip_subtree();
+                continue;
+            }
+        }
+        opened.extend(ast::doc_comment(&node).and_then(open));
+    }
+    opened
+}
+
+fn format_whitespace(
     parse: &Parse<ast::CompilationUnit>,
     text: &str,
     range: Option<TextRange>,
@@ -1762,6 +1874,45 @@ mod tests {
         let once = apply(input, format(&parse, input, None, &options));
         let parse = CompilationUnit::parse(&once);
         assert!(format(&parse, &once, None, &options).is_empty());
+    }
+
+    #[test]
+    fn one_line_javadocs_open_up_on_request() {
+        let input = "import b.B;\n/** no Javadoc */\nimport c.C;\n\n/** A class. */\nclass A {\n/** {@inheritDoc} */\n  int x;\n\n\t/**@return the name**/\n    String f() {\n        /** Local class. */\n        class L {\n        }\n        /** no Javadoc */\n        return null;\n    }\n\n    static {\n        /** Local class. */\n        class M {\n        }\n    }\n\n    /** */\n    int y;\n    /* plain */\n    /** same line */ int z;\n    /*** banner */\n    int w;\n}\n";
+        let kept = "import b.B;\n/** no Javadoc */\nimport c.C;\n\n/** A class. */\nclass A {\n    /** {@inheritDoc} */\n    int x;\n\n    /**@return the name**/\n    String f() {\n        /** Local class. */\n        class L {\n        }\n        /** no Javadoc */\n        return null;\n    }\n\n    static {\n        /** Local class. */\n        class M {\n        }\n    }\n\n    /** */\n    int y;\n    /* plain */\n    /** same line */ int z;\n    /*** banner */\n    int w;\n}\n";
+        check(input, kept);
+        let key = "[*.java]\nij_java_doc_do_not_wrap_if_one_line";
+        check_with(&editorconfig(&format!("{key} = true\n")), input, kept);
+        // `check_with` 还会再格式化一遍，看有没有改动
+        check_with(
+            &editorconfig(&format!("{key} = false\n")),
+            input,
+            "import b.B;\n/** no Javadoc */\nimport c.C;\n\n/**\n * A class.\n */\nclass A {\n    /**\n     * {@inheritDoc}\n     */\n    int x;\n\n    /**\n     * @return the name\n     **/\n    String f() {\n        /** Local class. */\n        class L {\n        }\n        /** no Javadoc */\n        return null;\n    }\n\n    static {\n        /** Local class. */\n        class M {\n        }\n    }\n\n    /**\n     *\n     */\n    int y;\n    /* plain */\n    /** same line */ int z;\n    /*** banner */\n    int w;\n}\n",
+        );
+        for off in ["formatting", "leading_asterisks"] {
+            let config = format!("{key} = false\nij_java_doc_enable_{off} = false\n");
+            check_with(&editorconfig(&config), input, kept);
+        }
+    }
+
+    #[test]
+    fn opening_javadocs_keeps_crlf_tabs_and_the_range() {
+        let config = "[*.java]\nindent_style = tab\nmax_line_length = 60\nij_java_doc_do_not_wrap_if_one_line = false\n";
+        let options = editorconfig(config);
+        check_with(
+            &options,
+            "class A {\r\n  /** Größe 大小 */\r\n  int x; int y;\r\n}\r\n",
+            "class A {\r\n\t/**\r\n\t * Größe 大小\r\n\t */\r\n\tint x;\r\n\tint y;\r\n}\r\n",
+        );
+        let input = "/** A. */\nclass A {\n\t/** B. */\n\tint x;\n}\n";
+        let parse = CompilationUnit::parse(input);
+        let second_line = TextRange::new(10.into(), 32.into());
+        assert_eq!(
+            apply(input, format(&parse, input, Some(second_line), &options)),
+            "/** A. */\nclass A {\n\t/**\n\t * B.\n\t */\n\tint x;\n}\n"
+        );
+        let root = parse.syntax_node();
+        assert!(format_while_typing(&root, input, None, &options).is_empty());
     }
 
     #[test]
