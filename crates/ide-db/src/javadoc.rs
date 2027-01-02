@@ -5,6 +5,8 @@
 //! 和一小部分 HTML（`<p>`、`<pre>`、`<code>`、`<b>`、`<i>`、`<li>` …）。
 //! `///` 注释（JEP 467）的正文本来就是 Markdown：只处理标签和 `[Foo#bar]` 这样的引用链接。
 
+use std::collections::HashSet;
+
 /// 去掉 `/** ... */` 和每行开头的 ` * `，返回纯内容。
 fn strip_comment_markers(raw: &str) -> String {
     let body = raw.trim();
@@ -46,9 +48,11 @@ fn strip_markdown_markers(raw: &str) -> String {
     lines.join("\n").trim_matches('\n').to_owned()
 }
 
-/// Markdown 的每一行是否在代码块里（围栏，或空行之后缩进 4 格）。
+/// Markdown 的每一行是否在代码块里（围栏，或空行之后缩进 4 格；列表项里从它的正文算起）。
 pub(crate) fn markdown_code_lines(text: &str) -> Vec<bool> {
     let mut fence: Option<&str> = None;
+    // 所在的各层列表项的正文从第几列开始
+    let mut items: Vec<usize> = Vec::new();
     let mut indented = false;
     let mut after_blank = true;
     text.lines()
@@ -60,21 +64,53 @@ pub(crate) fn markdown_code_lines(text: &str) -> Vec<bool> {
                 }
                 return true;
             }
-            let marker = trimmed
-                .find(|c| !trimmed.starts_with(c))
-                .map_or(trimmed, |end| &trimmed[..end]);
-            if marker.len() >= 3 && marker.starts_with(['`', '~']) {
+            // `- ```java`
+            let item = list_marker(trimmed);
+            let first = &trimmed[item.unwrap_or(0).min(trimmed.len())..];
+            let marker = first
+                .find(|c| !first.starts_with(c))
+                .map_or(first, |end| &first[..end]);
+            // 反引号围栏的同一行后面不能再有反引号：```` ```x``` ```` 是行内代码
+            if marker.len() >= 3
+                && (marker.starts_with('~')
+                    || marker.starts_with('`') && !first[marker.len()..].contains('`'))
+            {
                 fence = Some(marker);
                 return true;
             }
             if !trimmed.is_empty() {
-                indented = (after_blank || indented)
-                    && (line.starts_with("    ") || line.starts_with('\t'));
+                let indent: usize = line
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .map(|c| if c == '\t' { 4 } else { 1 })
+                    .sum();
+                if after_blank || indented || item.is_some() {
+                    while items.last().is_some_and(|&content| indent < content) {
+                        items.pop();
+                    }
+                }
+                indented =
+                    (after_blank || indented) && indent >= items.last().copied().unwrap_or(0) + 4;
+                if let Some(marker) = item.filter(|_| !indented) {
+                    items.push(indent + marker);
+                }
             }
             after_blank = trimmed.is_empty();
             indented
         })
         .collect()
+}
+
+/// 列表项的正文从第几个字节开始：标记（`-`、`1.`）和后面的空格，超过 4 个空格时只算一个。
+fn list_marker(line: &str) -> Option<usize> {
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = match rest.len() == line.len() {
+        true => rest.strip_prefix(['-', '*', '+']),
+        false => rest.strip_prefix(['.', ')']),
+    }?;
+    let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    let marker = line.len() - rest.len();
+    (spaces > 0).then(|| marker + if spaces > 4 { 1 } else { spaces })
 }
 
 /// `Foo#bar(int)` → `Foo.bar(int)`；`#bar` → `bar`；带标签时取标签。
@@ -193,23 +229,69 @@ fn render_inline_tags(text: &str, inherit_doc: &str, legacy_html: bool) -> Strin
 
 /// 渲染 `///` 注释的正文：代码原样保留，其余部分的行内标签和引用链接换成 Markdown。
 fn render_markdown(text: &str, inherit_doc: &str) -> String {
+    map_markdown(
+        text,
+        &MarkdownMap {
+            code: &|code| code.to_owned(),
+            tag: &|tag| Some(render_inline_tags(tag, inherit_doc, false)),
+            link: &|label, reference| {
+                is_java_reference(reference).then(|| match label {
+                    Some(label) => label.to_owned(),
+                    None => format!("`{}`", render_link_target(&reference.replace('\\', ""))),
+                })
+            },
+        },
+    )
+}
+
+/// 把 `///` 注释写成 `/** */` 里的样子：代码去掉，`[Foo#bar]` 换成 `{@link Foo#bar}`。
+pub(crate) fn markdown_to_block_tags(raw: &str) -> String {
+    map_markdown(
+        &strip_markdown_markers(raw),
+        &MarkdownMap {
+            // 代码块的一行留下换行，行内代码留一个字符：它后面的 `@see` 不在行首
+            code: &|code| if code.ends_with('\n') { "\n" } else { "`" }.to_owned(),
+            tag: &|tag| match tag[2..tag.len() - 1].split(char::is_whitespace).next() {
+                Some("code" | "literal" | "snippet") => Some("`".to_owned()),
+                // 里面的照样看：`{@return the [Foo]}`
+                _ => None,
+            },
+            link: &|_, reference| {
+                let reference = reference.replace('\\', "").replace(['\n', '\r'], " ");
+                let reference = reference.trim();
+                (!reference.is_empty() && !reference.contains('{'))
+                    .then(|| format!("{{@link {reference}}}"))
+            },
+        },
+    )
+}
+
+/// 代码（代码块的一行、行内代码）、行内标签和引用链接各换成什么；返回 `None` 的照原样，接着看里面。
+struct MarkdownMap<'a> {
+    code: &'a dyn Fn(&str) -> String,
+    tag: &'a dyn Fn(&str) -> Option<String>,
+    link: &'a dyn Fn(Option<&str>, &str) -> Option<String>,
+}
+
+fn map_markdown(text: &str, map: &MarkdownMap<'_>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prose = String::new();
+    let definitions = link_definitions(text);
     for (line, is_code) in text.split_inclusive('\n').zip(markdown_code_lines(text)) {
         if is_code {
-            out.push_str(&render_markdown_prose(&prose, text, inherit_doc));
+            out.push_str(&map_markdown_prose(&prose, &definitions, map));
             prose.clear();
-            out.push_str(line);
+            out.push_str(&(map.code)(line));
         } else {
             prose.push_str(line);
         }
     }
-    out.push_str(&render_markdown_prose(&prose, text, inherit_doc));
+    out.push_str(&map_markdown_prose(&prose, &definitions, map));
     out
 }
 
-/// 渲染代码块以外的一段。`text` 是整段正文，用来查 `[label]: url` 定义。
-fn render_markdown_prose(prose: &str, text: &str, inherit_doc: &str) -> String {
+/// 代码块以外的一段。
+fn map_markdown_prose(prose: &str, definitions: &HashSet<&str>, map: &MarkdownMap<'_>) -> String {
     let mut out = String::with_capacity(prose.len());
     let mut rest = prose;
     while let Some(start) = rest.find(['\\', '`', '{', '[']) {
@@ -217,21 +299,24 @@ fn render_markdown_prose(prose: &str, text: &str, inherit_doc: &str) -> String {
         rest = &rest[start..];
         let (rendered, len) = match rest.as_bytes()[0] {
             b'\\' => (None, 1 + rest[1..].chars().next().map_or(0, char::len_utf8)),
-            b'`' => (None, code_span_len(rest)),
+            b'`' => match code_span_len(rest) {
+                Some(len) => (Some((map.code)(&rest[..len])), len),
+                None => (None, rest.len() - rest.trim_start_matches('`').len()),
+            },
             b'{' => match rest.strip_prefix("{@").and_then(inline_tag_end) {
                 Some(end) => {
                     let len = end + "{@}".len();
-                    (
-                        Some(render_inline_tags(&rest[..len], inherit_doc, false)),
-                        len,
-                    )
+                    let mapped = (map.tag)(&rest[..len]);
+                    let len = if mapped.is_some() { len } else { 1 };
+                    (mapped, len)
                 }
                 None => (None, 1),
             },
-            _ => match reference_link(rest, text) {
-                Some((rendered, len)) => (Some(rendered), len),
-                None => (None, 1),
-            },
+            _ => reference_link(rest, definitions)
+                .and_then(|(label, reference, len)| {
+                    Some((Some((map.link)(label, reference)?), len))
+                })
+                .unwrap_or((None, 1)),
         };
         out.push_str(rendered.as_deref().unwrap_or(&rest[..len]));
         rest = &rest[len..];
@@ -240,29 +325,41 @@ fn render_markdown_prose(prose: &str, text: &str, inherit_doc: &str) -> String {
     out
 }
 
-/// 开头的 `` `code` `` 有多长；没有配对的反引号时只算开头那几个。
-fn code_span_len(text: &str) -> usize {
+/// 开头的 `` `code` `` 有多长；这一段里没有配对的反引号时不是代码。
+fn code_span_len(text: &str) -> Option<usize> {
     let ticks = |s: &str| s.len() - s.trim_start_matches('`').len();
     let open = ticks(text);
     let mut pos = open;
     while let Some(start) = text[pos..].find('`') {
+        let mut lines = text[pos..pos + start].split('\n').skip(1).peekable();
+        while let Some(line) = lines.next() {
+            if lines.peek().is_some() && line.trim().is_empty() {
+                return None;
+            }
+        }
         pos += start;
         let close = ticks(&text[pos..]);
         pos += close;
         if close == open {
-            return pos;
+            return Some(pos);
         }
     }
-    open
+    None
 }
 
-/// 开头的 `[Foo#bar]` 或 `[文字][Foo#bar]`：渲染结果和它的长度。普通的 Markdown 链接不处理。
-fn reference_link(text: &str, document: &str) -> Option<(String, usize)> {
+/// 开头的 `[Foo#bar]` 或 `[文字][Foo#bar]`：文字、引用和总长度。是不是 Java 的引用由调用方判断，普通的
+/// Markdown 链接不算。
+fn reference_link<'a>(
+    text: &'a str,
+    definitions: &HashSet<&str>,
+) -> Option<(Option<&'a str>, &'a str, usize)> {
     let end = closing_bracket(text)?;
     let first = &text[1..end];
     let after = &text[end + 1..];
-    if after.starts_with(['(', ':']) {
-        return None;
+    if let Some((destination, _)) = after.strip_prefix('(').and_then(|s| s.split_once(')')) {
+        if destination.trim().is_empty() || is_destination(destination) {
+            return None;
+        }
     }
     let second_end = after
         .starts_with('[')
@@ -274,14 +371,42 @@ fn reference_link(text: &str, document: &str) -> Option<(String, usize)> {
         }
         _ => (None, first, end + 1),
     };
-    if !is_java_reference(reference) || document.contains(&format!("[{reference}]:")) {
-        return None;
+    (!definitions.contains(reference)).then_some((label, reference, len))
+}
+
+/// `[label]: url` 定义的名字。段落中间的和 `[Foo]: 说明文字` 不是定义。
+fn link_definitions(text: &str) -> HashSet<&str> {
+    let mut found = HashSet::new();
+    let mut in_paragraph = false;
+    let mut lines = text.lines().zip(markdown_code_lines(text)).peekable();
+    while let Some((line, is_code)) = lines.next() {
+        let line = line.trim();
+        let label = (!is_code && !in_paragraph && line.starts_with('['))
+            .then(|| closing_bracket(line))
+            .flatten()
+            .filter(|end| {
+                line[end + 1..].strip_prefix(':').is_some_and(|rest| {
+                    // 地址可以写在下一行
+                    let next = lines.peek().map_or("", |(next, _)| next);
+                    is_destination(if rest.trim().is_empty() { next } else { rest })
+                })
+            });
+        found.extend(label.map(|end| &line[1..end]));
+        in_paragraph = !is_code && !line.is_empty() && !line.starts_with('#') && label.is_none();
     }
-    let rendered = match label {
-        Some(label) => label.to_owned(),
-        None => format!("`{}`", render_link_target(&reference.replace('\\', ""))),
-    };
-    Some((rendered, len))
+    found
+}
+
+/// `url`、`<url>` 或 `url "title"`。
+fn is_destination(text: &str) -> bool {
+    if text.trim_start().starts_with('<') {
+        return true;
+    }
+    let mut words = text.split_whitespace();
+    words.next().is_some()
+        && words
+            .next()
+            .is_none_or(|title| title.starts_with(['"', '\'', '(']))
 }
 
 /// 与开头的 `[` 配对的 `]`，跳过转义的方括号（`[#f(int\[\])]`）。
@@ -1136,7 +1261,7 @@ mod tests {
              ///\n\
              /// - keeps `a[0]`, a < b and {@code x}\n\
              ///\n\
-             ///     @Override [String]\n\
+             ///       @Override [String]\n\
              ///\n\
              /// ```java\n\
              /// @Test {@code y}\n\
@@ -1151,7 +1276,7 @@ mod tests {
             "Sums the *values*, see `List.size()` or the list.\n\
              \n\
              - keeps `a[0]`, a < b and `x`\n\
-             \n    @Override [String]\n\
+             \n      @Override [String]\n\
              \n\
              ```java\n\
              @Test {@code y}\n\
@@ -1170,12 +1295,48 @@ mod tests {
             "[Spec](https://example.com)",
             "[1] and \\[String]",
             "[the spec][jls]\n\n[jls]: https://example.com",
+            "[List]\n\n# Links\n[List]:\n  https://example.com",
+            "[List](<https://example.com/a b>)",
             "an unclosed [List or `tick",
         ] {
             let raw: Vec<String> = text.lines().map(|line| format!("/// {line}")).collect();
             assert_eq!(javadoc_to_markdown(&raw.join("\n")), text);
         }
         assert_eq!(javadoc_to_markdown("/// [#f(int\\[\\])]"), "`f(int[])`");
+        // Followed by text, this is not the definition of a link.
+        assert_eq!(
+            javadoc_to_markdown("/// [List]: the values"),
+            "`List`: the values"
+        );
+        assert_eq!(
+            javadoc_to_markdown("/// [{@code a}, {@link List}] and [List](see below)"),
+            "[`a`, `List`] and `List`(see below)"
+        );
+    }
+
+    #[test]
+    fn markdown_code_in_list_items() {
+        let text = "\
+- item
+
+    a paragraph
+
+     still one
+
+        code
+- ```x``` is not a fence
+  1. nested
+
+     a paragraph
+  ~~~
+  code
+  ~~~";
+        let code: Vec<&str> = text
+            .lines()
+            .zip(markdown_code_lines(text))
+            .filter_map(|(line, code)| (code && !line.is_empty()).then_some(line.trim()))
+            .collect();
+        assert_eq!(code, ["code", "~~~", "code", "~~~"]);
     }
 
     #[test]

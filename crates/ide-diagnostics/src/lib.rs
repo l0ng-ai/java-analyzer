@@ -1641,12 +1641,14 @@ fn unresolved_segment(path: &[ast::NameRef], name: &ast::NameRef) -> Diagnostic 
 }
 
 /// 除 import 以外，文件里出现过的全部标识符，加上文档注释里引用的类型（`{@link Foo}`、
-/// `@see Foo`、`@throws Foo` 的第一段）。普通注释里的词不算：注释掉的代码不再用到它导入的类。
+/// `@see Foo`、`@throws Foo` 的第一段，还有 `///` 注释里的 `[Foo]`）。普通注释里的词不算：注释掉的代码不再用到它导入的类。
 pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     let mut used = FxHashSet::default();
     // 只需要名字和是否位于 import 内，直接遍历绿树，不为每个 token 创建游标。
     let green = cu.syntax().green();
     let mut stack = vec![(green.children(), false)];
+    // 连续的 `///` 行合起来是一条文档注释（JEP 467）
+    let mut markdown = String::new();
     while let Some((children, in_import)) = stack.last_mut() {
         let Some(child) = children.next() else {
             stack.pop();
@@ -1654,6 +1656,18 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
         };
         let in_import = *in_import;
         let kind = SyntaxKind::from_u16(child.kind().0);
+        if let syntax::NodeOrToken::Token(token) = &child {
+            let text = token.text();
+            if kind == SyntaxKind::LINE_COMMENT && text.starts_with("///") {
+                markdown.push_str(text);
+                markdown.push('\n');
+            } else if !markdown.is_empty()
+                && !(kind == SyntaxKind::WHITESPACE && text.matches('\n').count() < 2)
+            {
+                use_doc_types(&markdown, &mut used);
+                markdown.clear();
+            }
+        }
         match child {
             syntax::NodeOrToken::Node(node) => {
                 stack.push((
@@ -1671,21 +1685,29 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
                     && token.text().starts_with("/**")
                     && token.text() != "/**/" =>
             {
-                for target in ide_db::doc_links::doc_targets(token.text()) {
-                    let ty = match target {
-                        ide_db::doc_links::DocTarget::Type(path) => path,
-                        ide_db::doc_links::DocTarget::Member { ty, .. } => ty,
-                        _ => continue,
-                    };
-                    if let Some(first) = ty.into_iter().next() {
-                        used.insert(first);
-                    }
-                }
+                use_doc_types(token.text(), &mut used);
             }
             _ => {}
         }
     }
+    if !markdown.is_empty() {
+        use_doc_types(&markdown, &mut used);
+    }
     used
+}
+
+/// 文档注释里引用的类型，只记第一段。
+fn use_doc_types(comment: &str, used: &mut FxHashSet<String>) {
+    for target in ide_db::doc_links::doc_targets(comment) {
+        let ty = match target {
+            ide_db::doc_links::DocTarget::Type(path) => path,
+            ide_db::doc_links::DocTarget::Member { ty, .. } => ty,
+            _ => continue,
+        };
+        if let Some(first) = ty.into_iter().next() {
+            used.insert(first);
+        }
+    }
 }
 
 /// 暂停（`true`）或恢复本 crate 所有带 LRU 查询的上限（和各自属性里的值一致），
@@ -8928,6 +8950,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Optional;
 import java.util.Iterator;
+import java.util.ArrayList;
 
 /**
  * Keeps a {@link Map} of entries; see also {@link Set#add(Object)}.
@@ -8937,6 +8960,9 @@ import java.util.Iterator;
 class Main {
     // List<String> names = new ArrayList<>();
     /* Iterator<String> it; */
+
+    /// At most the capacity of the [ArrayList].
+    int size;
 }
 "#,
         );
@@ -8950,6 +8976,73 @@ class Main {
             ["import java.util.List;", "import java.util.Iterator;"],
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn import_usage_reads_markdown_doc_comments() {
+        // What counts follows the doc comment parser of JDK 25 (JEP 467).
+        let text = r#"
+/// A [Link], [some text][Text#run(Param, Array\[\])] and {@link Tag}: Prose is not a link.
+///
+/// - item
+///
+///     more about [Listed]: a paragraph of the item
+///
+/// ```java
+/// [Fenced] {@link Fenced}
+/// @see Fenced
+/// ```
+/// @see AfterFence
+class Main {
+    /// - ```java
+    ///   [FencedItem]
+    ///   ```
+    ///
+    /// [Explained]: text, not a definition.
+    int field;
+
+    /// ```
+
+    /// [NextComment] and {@code `} `[Ticks]`
+    /// {@return a [Returned], after an unclosed ` tick}
+    ///
+    ///     [Indented]
+    ///
+    /// `[Ticks]` {@code [Literal]} \[Escaped] [Defined] [Url](https://example.com)
+    ///
+    /// [Defined]: https://example.com
+    ///
+    /// @throws Thrown if so
+    /// @see Seen#method(Array2[])
+    int run() { return 0; }
+}
+"#;
+        let expected = [
+            "AfterFence",
+            "Array",
+            "Array2",
+            "Explained",
+            "Link",
+            "Listed",
+            "Main",
+            "NextComment",
+            "Param",
+            "Returned",
+            "Seen",
+            "Tag",
+            "Text",
+            "Thrown",
+            "field",
+            "run",
+        ]
+        .map(str::to_owned);
+        for text in [text.to_owned(), text.replace('\n', "\r\n")] {
+            let cu = ast::CompilationUnit::parse(&text).tree();
+            assert_eq!(
+                used_identifiers(&cu),
+                expected.clone().into_iter().collect::<FxHashSet<_>>()
+            );
+        }
     }
 
     #[test]

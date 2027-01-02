@@ -52,11 +52,14 @@ pub fn doc_segments(token: &SyntaxToken) -> Vec<DocSegment> {
         .collect()
 }
 
-/// 仅提取引用目标，供不需要源码位置的检查使用。
+/// 仅提取引用目标，供不需要源码位置的检查使用。`text` 是 `/** */` 注释，或者连续的 `///` 行。
 pub fn doc_targets(text: &str) -> impl Iterator<Item = DocTarget> {
-    parse_segments(text)
-        .into_iter()
-        .map(|(_, _, target)| target)
+    let segments = if text.starts_with("///") {
+        parse_segments(&crate::javadoc::markdown_to_block_tags(text))
+    } else {
+        parse_segments(text)
+    };
+    segments.into_iter().map(|(_, _, target)| target)
 }
 
 fn is_ident_char(c: char) -> bool {
