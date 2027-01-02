@@ -76,6 +76,35 @@ public class OrderResource {
     @GET
     public String /*@orders*/all() { return ""; }
 }
+//- /app/ApiConstants.java
+package app;
+
+public class ApiConstants {
+    public static final String GATEWAY_ADMIN = "/resource/admin";
+    public static final String GATEWAY_OPEN = "/resource/open";
+}
+//- /app/AdminItemController.java
+package app;
+
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping(ApiConstants.GATEWAY_ADMIN + "/items")
+public class AdminItemController {
+    @PostMapping("/list")
+    public String /*@adminList*/list() { return ""; }
+}
+//- /app/OpenItemController.java
+package app;
+
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping(ApiConstants.GATEWAY_OPEN + "/items")
+public class OpenItemController {
+    @PostMapping("/list")
+    public String /*@openList*/list() { return ""; }
+}
 //? symbol "/api/users" "GET /api/users" list
 //? symbol "/api/users" "GET /api/users/{id}" get
 //? symbol "/api/users" "POST /api/users" create
@@ -90,4 +119,6 @@ public class OrderResource {
 //? symbol "/live" "GET /api/users/live" live
 //? symbol "/first" "GET /api/users/first" either
 //? symbol "/second" "GET /api/users/second" either
+//? symbol "/items" "POST /resource/admin/items/list" adminList
+//? symbol "/items" "POST /resource/open/items/list" openList
 //? diag none

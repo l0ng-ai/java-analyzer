@@ -9,7 +9,7 @@
 //! （路径变量 `{id}` / `{name:regex}` 当作通配），用于在两边之间跳转和查找引用。
 //! `@FeignClient` 的服务名和某个模块的 `spring.application.name` 相同时，优先那个模块里的端点。
 
-use std::sync::Arc;
+use std::{cell::OnceCell, sync::Arc};
 
 use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, WindowGroup, WindowScope};
 use hir::Definition;
@@ -108,28 +108,32 @@ pub(crate) fn annotations(node: &SyntaxNode) -> Vec<(String, ast::Annotation)> {
         .unwrap_or_default()
 }
 
+type StringEval<'a> = &'a dyn Fn(&ast::Expr) -> Option<String>;
+
 /// 节点里的字符串值。整个属性值（或数组里的一个元素）是只由字符串字面量拼成的 `"/a" + "/b"`
-/// 时它是一个值；别的表达式里的字面量各算一个。
-fn string_literals(node: &SyntaxNode) -> Vec<String> {
+/// 时它是一个值；有求值器时也求值常量表达式；别的表达式里的字面量各算一个。
+fn string_literals(node: &SyntaxNode, eval: Option<StringEval<'_>>) -> Vec<String> {
     let mut res = Vec::new();
     let mut walk = node.preorder_with_tokens();
     while let Some(event) = walk.next() {
         match event {
             syntax::WalkEvent::Enter(syntax::NodeOrToken::Node(node)) => {
-                let whole_value = node.kind() == SyntaxKind::BINARY_EXPR
-                    && node
-                        .ancestors()
-                        .skip(1)
-                        .find(|a| a.kind() != SyntaxKind::PAREN_EXPR)
-                        .is_some_and(|a| {
-                            matches!(
-                                a.kind(),
-                                SyntaxKind::ANNOTATION_ARG | SyntaxKind::ARRAY_INITIALIZER
-                            )
-                        });
+                let whole_value = !matches!(
+                    node.kind(),
+                    SyntaxKind::ARRAY_INITIALIZER | SyntaxKind::PAREN_EXPR
+                ) && node
+                    .ancestors()
+                    .skip(1)
+                    .find(|a| a.kind() != SyntaxKind::PAREN_EXPR)
+                    .is_some_and(|a| {
+                        matches!(
+                            a.kind(),
+                            SyntaxKind::ANNOTATION_ARG | SyntaxKind::ARRAY_INITIALIZER
+                        )
+                    });
                 if let Some(text) = ast::Expr::cast(node)
                     .filter(|_| whole_value)
-                    .and_then(|expr| literal_concat(&expr))
+                    .and_then(|expr| literal_concat(&expr).or_else(|| eval.and_then(|f| f(&expr))))
                 {
                     res.push(text);
                     walk.skip_subtree();
@@ -173,15 +177,43 @@ fn literal_ranges(node: &SyntaxNode) -> Vec<TextRange> {
         .collect()
 }
 
+fn eval_constant_string(
+    db: &dyn Db,
+    file: SourceFile,
+    decl: &ast::TypeDecl,
+    class: &OnceCell<Option<hir::ClassId>>,
+    expr: &ast::Expr,
+) -> Option<String> {
+    let class = (*class.get_or_init(|| {
+        let sema = hir::Semantics::new(db);
+        sema.class_of_decl(file, decl)
+            .or_else(|| sema.local_class_of_decl(file, decl))
+    }))?;
+    let result = hir::infer_annotation_value(db, file, class, expr);
+    match hir::strict_expr_constant(db, &result, expr.syntax()) {
+        Ok(hir::Constant::Str(s)) => Some(s),
+        Ok(hir::Constant::StrUtf16(units)) => Some(String::from_utf16_lossy(&units)),
+        _ => None,
+    }
+}
+
 /// 注解里这些属性（或不带名字的唯一实参）的字符串值。
 pub(crate) fn attribute_strings(annotation: &ast::Annotation, keys: &[&str]) -> Vec<String> {
+    attribute_strings_in(annotation, keys, None)
+}
+
+fn attribute_strings_in(
+    annotation: &ast::Annotation,
+    keys: &[&str],
+    eval: Option<StringEval<'_>>,
+) -> Vec<String> {
     let Some(args) = annotation.arg_list() else {
         return Vec::new();
     };
     let named: Vec<ast::AnnotationArg> = args.args().collect();
     if named.iter().all(|arg| arg.name_ref().is_none()) {
         return if keys.contains(&"value") {
-            string_literals(args.syntax())
+            string_literals(args.syntax(), eval)
         } else {
             Vec::new()
         };
@@ -190,15 +222,19 @@ pub(crate) fn attribute_strings(annotation: &ast::Annotation, keys: &[&str]) -> 
     for arg in &named {
         let key = arg.name_ref().map(|n| n.text().to_string());
         if key.as_deref().is_some_and(|k| keys.contains(&k)) {
-            res.extend(string_literals(arg.syntax()));
+            res.extend(string_literals(arg.syntax(), eval));
         }
     }
     res
 }
 
 /// 注解里的路径：`("/x")`、`(value = "/x")`、`(path = {"/x", "/y"})`。没写时是空串。
-fn paths_of(annotation: &ast::Annotation, keys: &[&str]) -> Vec<String> {
-    let mut paths = attribute_strings(annotation, keys);
+fn paths_of(
+    annotation: &ast::Annotation,
+    keys: &[&str],
+    eval: Option<StringEval<'_>>,
+) -> Vec<String> {
+    let mut paths = attribute_strings_in(annotation, keys, eval);
     if paths.is_empty() {
         paths.push(String::new());
     }
@@ -311,13 +347,17 @@ impl Mapping {
 }
 
 /// Spring MVC 风格（服务端控制器和 Feign 客户端共用）的方法映射。
-fn mvc_mapping(method_annotations: &[(String, ast::Annotation)], jaxrs: bool) -> Mapping {
+fn mvc_mapping(
+    method_annotations: &[(String, ast::Annotation)],
+    jaxrs: bool,
+    eval: Option<StringEval<'_>>,
+) -> Mapping {
     let mut mapping = Mapping::default();
     for (name, annotation) in method_annotations {
         if let Some(verb) = spring_verb(name) {
             mapping.add(
                 vec![verb.to_owned()],
-                paths_of(annotation, &["value", "path"]),
+                paths_of(annotation, &["value", "path"], eval),
                 annotation,
             );
         } else if name == "RequestMapping" {
@@ -325,13 +365,17 @@ fn mvc_mapping(method_annotations: &[(String, ast::Annotation)], jaxrs: bool) ->
             if verbs.is_empty() {
                 verbs.push("ANY".to_owned());
             }
-            mapping.add(verbs, paths_of(annotation, &["value", "path"]), annotation);
+            mapping.add(
+                verbs,
+                paths_of(annotation, &["value", "path"], eval),
+                annotation,
+            );
         } else if !jaxrs {
             continue;
         } else if let Some(verb) = jaxrs_verb(name) {
             mapping.verbs.push(verb.to_owned());
         } else if name == "Path" {
-            mapping.paths = paths_of(annotation, &["value"]);
+            mapping.paths = paths_of(annotation, &["value"], eval);
             mapping.literals.extend(literal_ranges(annotation.syntax()));
         }
     }
@@ -339,17 +383,20 @@ fn mvc_mapping(method_annotations: &[(String, ast::Annotation)], jaxrs: bool) ->
 }
 
 /// HTTP 接口的方法映射：`@GetExchange("/x")`、`@HttpExchange(method = "POST", url = "/x")`。
-fn exchange_mapping(method_annotations: &[(String, ast::Annotation)]) -> Mapping {
+fn exchange_mapping(
+    method_annotations: &[(String, ast::Annotation)],
+    eval: Option<StringEval<'_>>,
+) -> Mapping {
     let mut mapping = Mapping::default();
     for (name, annotation) in method_annotations {
         if let Some(verb) = exchange_verb(name) {
             mapping.add(
                 vec![verb.to_owned()],
-                paths_of(annotation, &["value", "url"]),
+                paths_of(annotation, &["value", "url"], eval),
                 annotation,
             );
         } else if name == "HttpExchange" {
-            let mut verbs: Vec<String> = attribute_strings(annotation, &["method"])
+            let mut verbs: Vec<String> = attribute_strings_in(annotation, &["method"], eval)
                 .into_iter()
                 .map(|m| m.to_uppercase())
                 .filter(|m| is_verb(m))
@@ -357,13 +404,20 @@ fn exchange_mapping(method_annotations: &[(String, ast::Annotation)]) -> Mapping
             if verbs.is_empty() {
                 verbs.push("ANY".to_owned());
             }
-            mapping.add(verbs, paths_of(annotation, &["value", "url"]), annotation);
+            mapping.add(
+                verbs,
+                paths_of(annotation, &["value", "url"], eval),
+                annotation,
+            );
         }
     }
     mapping
 }
 
-fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>) {
+fn type_endpoints(db: &dyn Db, file: SourceFile, decl: &ast::TypeDecl, out: &mut Vec<Endpoint>) {
+    let file_id = file.file_id(db);
+    let class = OnceCell::new();
+    let eval = |expr: &ast::Expr| eval_constant_string(db, file, decl, &class, expr);
     let class_annotations = annotations(decl.syntax());
     let find = |wanted: &str| {
         class_annotations
@@ -372,14 +426,19 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
             .map(|(_, a)| a)
     };
     let is_interface = decl.syntax().kind() == SyntaxKind::INTERFACE_DECL;
-    let request_mapping = find("RequestMapping").map(|a| paths_of(a, &["value", "path"]));
+    let request_mapping =
+        find("RequestMapping").map(|a| paths_of(a, &["value", "path"], Some(&eval)));
     // Feign 客户端：url 的路径部分 + path 属性 + 类上的 `@RequestMapping`
     let feign = find("FeignClient").map(|feign| {
-        let service = attribute_strings(feign, &["value", "name"])
+        let service = attribute_strings_in(feign, &["value", "name"], Some(&eval))
             .into_iter()
             .next();
-        let url = attribute_strings(feign, &["url"]).into_iter().next();
-        let path = attribute_strings(feign, &["path"]).into_iter().next();
+        let url = attribute_strings_in(feign, &["url"], Some(&eval))
+            .into_iter()
+            .next();
+        let path = attribute_strings_in(feign, &["path"], Some(&eval))
+            .into_iter()
+            .next();
         let base = join_path(
             &url_path(url.as_deref().unwrap_or("")),
             path.as_deref().unwrap_or(""),
@@ -394,13 +453,13 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
     });
     let exchange = find("HttpExchange");
     let exchange_prefixes: Vec<String> = exchange
-        .map(|a| paths_of(a, &["value", "url"]))
+        .map(|a| paths_of(a, &["value", "url"], Some(&eval)))
         .unwrap_or_else(|| vec![String::new()])
         .iter()
         .map(|url| url_path(url))
         .collect();
     let server_prefixes: Vec<String> = request_mapping
-        .or_else(|| find("Path").map(|a| paths_of(a, &["value"])))
+        .or_else(|| find("Path").map(|a| paths_of(a, &["value"], Some(&eval))))
         .unwrap_or_else(|| vec![String::new()]);
     let class_name = decl.name().map(|n| n.text().to_string());
     let Some(body) = decl.body() else { return };
@@ -411,10 +470,14 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
             let side = Side::Client {
                 service: service.clone(),
             };
-            (side, prefixes, mvc_mapping(&method_annotations, false))
+            (
+                side,
+                prefixes,
+                mvc_mapping(&method_annotations, false, Some(&eval)),
+            )
         } else {
             let mapping = if is_interface || exchange.is_some() {
-                exchange_mapping(&method_annotations)
+                exchange_mapping(&method_annotations, Some(&eval))
             } else {
                 Mapping::default()
             };
@@ -428,7 +491,7 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
                 (
                     Side::Server,
                     &server_prefixes,
-                    mvc_mapping(&method_annotations, true),
+                    mvc_mapping(&method_annotations, true, Some(&eval)),
                 )
             }
         };
@@ -533,7 +596,14 @@ impl TypeShape {
     }
 }
 
-fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Option<TypeShape> {
+fn type_shape(
+    db: &dyn Db,
+    file: SourceFile,
+    decl: &ast::TypeDecl,
+    explicit_imports: &FxHashSet<SmolStr>,
+) -> Option<TypeShape> {
+    let class = OnceCell::new();
+    let eval = |expr: &ast::Expr| eval_constant_string(db, file, decl, &class, expr);
     let class_annotations = annotations(decl.syntax());
     let find = |wanted: &str| {
         class_annotations
@@ -565,13 +635,13 @@ fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Op
         );
     }
     let prefixes = find("RequestMapping")
-        .map(|a| paths_of(a, &["value", "path"]))
-        .or_else(|| find("Path").map(|a| paths_of(a, &["value"])));
+        .map(|a| paths_of(a, &["value", "path"], Some(&eval)))
+        .or_else(|| find("Path").map(|a| paths_of(a, &["value"], Some(&eval))));
     let body = decl.body()?;
     let mut methods = Vec::new();
     for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
         let Some(name) = method.name() else { continue };
-        let mapping = mvc_mapping(&annotations(method.syntax()), true);
+        let mapping = mvc_mapping(&annotations(method.syntax()), true, Some(&eval));
         let modifiers = method.syntax().children().find_map(ast::ModifierList::cast);
         methods.push(MethodShape {
             name: SmolStr::new(name.text()),
@@ -596,11 +666,15 @@ fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Op
         if !has_supers {
             return None;
         }
-        let service = attribute_strings(feign, &["value", "name"])
+        let service = attribute_strings_in(feign, &["value", "name"], Some(&eval))
             .into_iter()
             .next();
-        let url = attribute_strings(feign, &["url"]).into_iter().next();
-        let path = attribute_strings(feign, &["path"]).into_iter().next();
+        let url = attribute_strings_in(feign, &["url"], Some(&eval))
+            .into_iter()
+            .next();
+        let path = attribute_strings_in(feign, &["path"], Some(&eval))
+            .into_iter()
+            .next();
         let base = join_path(
             &url_path(url.as_deref().unwrap_or("")),
             path.as_deref().unwrap_or(""),
@@ -682,7 +756,7 @@ fn file_shapes(db: &dyn Db, file: SourceFile, scan: Scan) -> Arc<Vec<TypeShape>>
     Arc::new(
         root.descendants()
             .filter_map(ast::TypeDecl::cast)
-            .filter_map(|decl| type_shape(&decl, &explicit_imports))
+            .filter_map(|decl| type_shape(db, file, &decl, &explicit_imports))
             .collect(),
     )
 }
@@ -1489,7 +1563,7 @@ fn file_endpoints(db: &dyn Db, file: SourceFile) -> Arc<Vec<Endpoint>> {
     let root = base_db::parse_uncached(db, file).syntax_node();
     let mut res = Vec::new();
     for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
-        type_endpoints(&decl, file.file_id(db), &mut res);
+        type_endpoints(db, file, &decl, &mut res);
     }
     Arc::new(res)
 }
@@ -3708,5 +3782,215 @@ public class Broken extends Base {
         assert_eq!(score("/api/orders/1", "/api/users/{id}"), None);
         assert_eq!(score("/files/a/b", "/files/**"), Some(2));
         assert_eq!(score("/", "/"), Some(0));
+    }
+
+    #[test]
+    fn cross_class_static_constants_in_request_mapping() {
+        use crate::navigation::workspace_symbols;
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /common/ApiUrlConstants.java
+package common;
+public class ApiUrlConstants {
+    private static final String BASE = "/resource/iscmpurchase";
+    public static final String GATEWAY_ADMIN = BASE;
+    public static final String GATEWAY_OPEN = BASE + "/open";
+}
+//- /common/ApiPaths.java
+package common;
+public interface ApiPaths {
+    String LIST_PATH = "/list";
+}
+//- /web/SupplierSettlementQueryController.java
+package web;
+import common.ApiPaths;
+import common.ApiUrlConstants;
+@RestController
+@RequestMapping(ApiUrlConstants.GATEWAY_ADMIN + "/supplier/settlement")
+public class SupplierSettlementQueryController {
+    @PostMapping(ApiPaths.LIST_PATH)
+    public String list() { return ""; }
+}
+//- /web/OpenSupplierSettlementQueryController.java
+package web;
+import common.ApiUrlConstants;
+@RestController
+@RequestMapping(ApiUrlConstants.GATEWAY_OPEN + "/supplier/settlement")
+public class OpenSupplierSettlementQueryController {
+    @PostMapping("/list")
+    public String list() { return ""; }
+}
+//- /web/StaticImportController.java
+package web;
+import static common.ApiUrlConstants.GATEWAY_ADMIN;
+@RestController
+@RequestMapping(GATEWAY_ADMIN)
+public class StaticImportController {
+    @GetMapping({GATEWAY_ADMIN + "/a", "/b"})
+    public String items() { return ""; }
+}
+//- /web/MissingConstController.java
+package web;
+@RestController
+@RequestMapping(Missing.PREFIX + "/fallback")
+public class MissingConstController {
+    @GetMapping("/ok")
+    public String ok() { return ""; }
+}
+"#,
+        );
+        let found = routes(&fx);
+        for (route, class) in [
+            (
+                "POST /resource/iscmpurchase/supplier/settlement/list",
+                "SupplierSettlementQueryController",
+            ),
+            (
+                "POST /resource/iscmpurchase/open/supplier/settlement/list",
+                "OpenSupplierSettlementQueryController",
+            ),
+            (
+                "GET /resource/iscmpurchase/resource/iscmpurchase/a",
+                "StaticImportController",
+            ),
+            ("GET /resource/iscmpurchase/b", "StaticImportController"),
+            ("GET /fallback/ok", "MissingConstController"),
+        ] {
+            assert!(
+                has_route(&found, route, class),
+                "missing {route} {class}: {found:?}"
+            );
+        }
+
+        let symbols: Vec<_> = workspace_symbols(
+            &fx.db,
+            crate::WindowScope::All,
+            "/supplier/settlement",
+            20,
+            0,
+        )
+        .into_iter()
+        .map(|t| (t.name.to_string(), t.container))
+        .collect();
+        assert_eq!(
+            symbols,
+            vec![
+                (
+                    "POST /resource/iscmpurchase/supplier/settlement/list".to_owned(),
+                    Some("SupplierSettlementQueryController".to_owned()),
+                ),
+                (
+                    "POST /resource/iscmpurchase/open/supplier/settlement/list".to_owned(),
+                    Some("OpenSupplierSettlementQueryController".to_owned()),
+                ),
+            ]
+        );
+
+        let constants = fx.file_by_path("/common/ApiUrlConstants.java").source;
+        let updated = constants
+            .text(&fx.db)
+            .replace("\"/resource/iscmpurchase\"", "\"/v2/iscmpurchase\"");
+        hir::edit_text(
+            &mut fx.db,
+            constants,
+            updated.into(),
+            base_db::salsa::Durability::LOW,
+        );
+        let found = routes(&fx);
+        assert!(
+            has_route(
+                &found,
+                "POST /v2/iscmpurchase/supplier/settlement/list",
+                "SupplierSettlementQueryController"
+            ),
+            "{found:?}"
+        );
+        assert!(
+            has_route(
+                &found,
+                "POST /v2/iscmpurchase/open/supplier/settlement/list",
+                "OpenSupplierSettlementQueryController"
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn cross_class_constants_in_contract_and_inherited_endpoints() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /common/ApiUrlConstants.java
+package common;
+public class ApiUrlConstants {
+    public static final String GATEWAY_ADMIN = "/resource/iscmpurchase";
+    public static final String GATEWAY_OPEN = "/resource/iscmpurchase/open";
+    public static final String DETAIL = "/detail";
+}
+//- /api/UserApi.java
+package api;
+import common.ApiUrlConstants;
+@RequestMapping(ApiUrlConstants.GATEWAY_ADMIN + "/users")
+public interface UserApi {
+    @GetMapping(ApiUrlConstants.DETAIL)
+    String detail();
+}
+//- /web/UserController.java
+package web;
+import api.UserApi;
+@RestController
+public class UserController implements UserApi {
+    public String detail() { return ""; }
+}
+//- /web/BaseController.java
+package web;
+import common.ApiUrlConstants;
+public abstract class BaseController {
+    @GetMapping(ApiUrlConstants.DETAIL)
+    public String detail() { return ""; }
+}
+//- /web/OpenController.java
+package web;
+import common.ApiUrlConstants;
+@RestController
+@RequestMapping(ApiUrlConstants.GATEWAY_OPEN + "/items")
+public class OpenController extends BaseController {}
+//- /client/PurchaseClient.java
+package client;
+import common.ApiUrlConstants;
+@FeignClient(name = "purchase", path = ApiUrlConstants.GATEWAY_OPEN)
+public interface PurchaseClient {
+    @GetMapping("/items" + ApiUrlConstants.DETAIL)
+    String detail();
+}
+"#,
+        );
+        let found = routes(&fx);
+        assert!(
+            has_route(
+                &found,
+                "GET /resource/iscmpurchase/users/detail",
+                "UserController"
+            ),
+            "{found:?}"
+        );
+        assert!(
+            has_route(
+                &found,
+                "GET /resource/iscmpurchase/open/items/detail",
+                "OpenController"
+            ),
+            "{found:?}"
+        );
+        let nav = crate::navigation::goto_definition(
+            &fx.db,
+            crate::WindowScope::All,
+            at(&fx, "/client/PurchaseClient.java", "detail()"),
+        )
+        .expect("Feign client resolves constant path");
+        assert_eq!(nav.info.len(), 1, "{:?}", nav.info);
+        assert_eq!(
+            nav.info[0].file,
+            crate::navigation::NavFile::Source(fx.file_by_path("/web/BaseController.java").file_id)
+        );
     }
 }
