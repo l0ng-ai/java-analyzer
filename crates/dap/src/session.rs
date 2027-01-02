@@ -1064,9 +1064,7 @@ impl Session {
                                 // 重新安装的单步是从被过滤的方法里开始的，返回发起单步的那一行算新位置；
                                 // 用户的那次单步不会停在这里，接着走
                                 continue_step = Some(active);
-                            } else if step_suspension_readable(vm, *thread)
-                                && !left_step_location(vm, *thread, location)
-                            {
+                            } else if step_suspension_holds(vm, *thread, location) {
                                 merge(
                                     &mut stop,
                                     Stop {
@@ -1944,6 +1942,9 @@ fn is_synthetic_method(vm: &Vm, location: &Location) -> bool {
         .is_some_and(|method| method.is_synthetic())
 }
 
+/// 虚拟线程的单步停止要过这么久再确认一次。
+const VIRTUAL_STEP_RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// 单步事件对应的挂起是否还在：线程已经结束或已经被继续运行时它的栈读不出来，这时报
 /// `stopped` 只会让客户端拿到一个读不到调用栈的停点（INVALID_THREAD / THREAD_NOT_SUSPENDED）。
 fn step_suspension_readable(vm: &Vm, thread: u64) -> bool {
@@ -1951,6 +1952,23 @@ fn step_suspension_readable(vm: &Vm, thread: u64) -> bool {
         && vm
             .frames(thread, 0, 1)
             .is_ok_and(|frames| !frames.is_empty())
+}
+
+/// 线程是否真的停在单步事件的位置。
+///
+/// 条件断点在虚拟线程上调用过方法后，JVM 会把还在运行的虚拟线程报成已挂起，刚收到事件时栈顶也
+/// 可能还在原处。真停住的线程不会动，所以虚拟线程隔一会儿再看一次。
+fn step_suspension_holds(vm: &Vm, thread: u64, location: &Location) -> bool {
+    let holds =
+        || step_suspension_readable(vm, thread) && !left_step_location(vm, thread, location);
+    if !holds() {
+        return false;
+    }
+    if matches!(vm.thread_is_virtual(thread), Ok(true)) {
+        std::thread::sleep(VIRTUAL_STEP_RECHECK);
+        return holds();
+    }
+    true
 }
 
 /// 线程已经不在单步事件的位置：它又跑过了，事件的挂起没有真的拦住它。
