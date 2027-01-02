@@ -105,7 +105,7 @@ pub use crate::{
     },
     code_lens::{CodeLens, CodeLensKind},
     event_markers::{EventMarker, EventMarkerDirection, EventMarkerTarget},
-    formatting::{BlankLineOptions, BraceStyle, FormatOptions, SpacingOptions},
+    formatting::{BlankLineOptions, BraceStyle, FormatOptions, JavadocOptions, SpacingOptions},
     hierarchy::CallItem,
     hierarchy_refactor::extract_superclass::ExtractSuperclassInfo,
     hierarchy_refactor::{
