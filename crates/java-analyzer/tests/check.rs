@@ -2168,3 +2168,100 @@ fn without_locale_variables_the_output_is_english() {
     );
     assert!(stderr(Some("zh_CN.UTF-8")).contains("至少一个工程"));
 }
+
+/// Only a terminal gets the source: everything else on stdout and stderr stays as it is in a pipe.
+#[cfg(unix)]
+#[test]
+fn a_terminal_shows_the_source() {
+    let wide =
+        "class Wide {\n\t/* 中文 */ Missing one;\n\tString s = \"\u{1b}[31m😀\"; Missing two;\n}\n";
+    let dir = Dir::new(&[
+        (
+            "src/main/java/End.java",
+            "class End {\r\n    int b = 1  \r\n}",
+        ),
+        (
+            "src/main/java/Lines.java",
+            "class Lines {\r\n    int a = \"中\"  \r\n        + \"b\";\r\n}\r\n",
+        ),
+        (
+            "src/main/java/Marked.java",
+            "\u{feff}class Marked { Missing missing; }",
+        ),
+        ("src/main/java/Wide.java", wide),
+    ]);
+    let (code, piped, err) = dir.check(&["."]);
+
+    let (terminal_code, shown, terminal_err) = in_terminal(dir.command());
+    assert_eq!((terminal_code, terminal_err), (code, err));
+    let lines: Vec<&str> = shown.lines().collect();
+    let firsts: String = lines
+        .chunks(3)
+        .map(|lines| format!("{}\n", lines[0]))
+        .collect();
+    assert_eq!(firsts, piped);
+    let snippets: Vec<String> = lines.chunks(3).map(|lines| lines[1..].join("\n")).collect();
+    let expected = [
+        // At the end of the line, spaces after it are not shown
+        "2 |     int b = 1\n  |              ^",
+        // The first line of a range over two lines
+        "2 |     int a = \"中\"\n  |             ^^^^",
+        "1 | class Marked { Missing missing; }\n  | ^",
+        "1 | class Marked { Missing missing; }\n  |                ^^^^^^^",
+        "2 | \t/* 中文 */ Missing one;\n  | \t           ^^^^^^^",
+        "3 | \tString s = \"�[31m😀\"; Missing two;\n  | \t                      ^^^^^^^",
+    ];
+    assert_eq!(snippets, expected);
+
+    // The decoder removes the byte order mark when the encoding of the project is another one
+    let utf16 = "<properties><project.build.sourceEncoding>UTF-16</project.build.sourceEncoding></properties>";
+    let other = Dir::maven(&[
+        ("pom.xml", &pom("app", utf16)),
+        (
+            "src/main/java/Other.java",
+            "\u{feff}/*中*/ class Other { Missing f; }\n",
+        ),
+    ]);
+    let (code, shown, _) = in_terminal(other.command());
+    assert_eq!(code, 1, "{shown}");
+    let snippet = "\n1 | /*中*/ class Other { Missing f; }\n  |                      ^^^^^^^\n";
+    assert!(shown.ends_with(snippet), "{shown}");
+}
+
+/// Exit code, output in a terminal and stderr of `check .`.
+#[cfg(unix)]
+fn in_terminal(mut command: Command) -> (i32, String, String) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::ptr::null_mut;
+    let (mut master, mut terminal) = (0, 0);
+    // SAFETY: both file descriptors are written before they are read, and owned once below
+    let (mut master, terminal) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut terminal,
+                null_mut(),
+                null_mut(),
+                null_mut()
+            ),
+            0
+        );
+        // Programs that other tests start must not keep the terminal open
+        libc::fcntl(terminal, libc::F_SETFD, libc::FD_CLOEXEC);
+        (
+            fs::File::from_raw_fd(master),
+            OwnedFd::from_raw_fd(terminal),
+        )
+    };
+    command.args(["check", "."]).stdout(terminal);
+    let child = command.stderr(Stdio::piped()).spawn().unwrap();
+    // The last copy of the terminal in this process, reading ends when the child exits
+    drop(command);
+    let mut shown = Vec::new();
+    // Linux reports the end as an error
+    let _ = master.read_to_end(&mut shown);
+    let output = child.wait_with_output().unwrap();
+    let shown = String::from_utf8(shown).unwrap().replace("\r\n", "\n");
+    let err = String::from_utf8(output.stderr).unwrap();
+    (output.status.code().unwrap(), shown, err)
+}

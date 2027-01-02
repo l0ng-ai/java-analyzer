@@ -4,7 +4,8 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs::File,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
+    ops::Range,
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,6 +20,7 @@ use base_db::{DependencyTarget, ModuleId, ProjectGraph, SourceRoot};
 use ide::{DiagnosticsConfig, FileKind, Severity};
 use project_model::{ImportProblem, LoadOptions, LoadedProject, ProjectKind};
 use rayon::prelude::*;
+use unicode_width::UnicodeWidthStr;
 
 use super::{on_analysis_pool, Workspace};
 
@@ -292,6 +294,7 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
         .map(|(path, file)| (shown(path), file))
         .collect();
     files.sort();
+    let in_terminal = io::stdout().is_terminal();
     let reports = files
         .par_iter()
         .map_with(analysis, |analysis, (path, file)| {
@@ -303,24 +306,37 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
                 key(a).cmp(&key(b)).then_with(|| a.message.cmp(&b.message))
             });
             let index = analysis.line_index(*file)?;
-            let mut index = index.context("no line index")?;
+            let whole_lines = index.context("no line index")?;
+            let mut index = Arc::clone(&whole_lines);
             // 位置从 BOM 后面算起，和编辑器一样
             if vfs::starts_with_utf8_bom(path) {
                 index = Arc::new(index.after_bom());
             }
+            let source = match in_terminal {
+                true => analysis.file_text(*file)?,
+                false => None,
+            };
             let lines = diagnostics.iter().map(|diagnostic| {
                 let position = index.line_col(diagnostic.range.start());
                 let severity = match diagnostic.severity {
                     Severity::Error => "error",
                     _ => "warning",
                 };
+                let snippet = source.as_deref().and_then(|source| {
+                    // 磁盘上的 BOM 不一定还在文本里，所以不用 index
+                    let number = whole_lines.line_col(diagnostic.range.start()).line;
+                    let line = whole_lines.line_range(number)?;
+                    let range = diagnostic.range.intersect(line)? - line.start();
+                    Some(snippet(&source[line], range.into(), number + 1))
+                });
                 format!(
-                    "{}:{}:{}: {severity}[{}] {}\n",
+                    "{}:{}:{}: {severity}[{}] {}\n{}",
                     path.display(),
                     position.line + 1,
                     position.col + 1,
                     diagnostic.code.as_str(),
-                    diagnostic.message.replace('\n', " ")
+                    diagnostic.message.replace('\n', " "),
+                    snippet.unwrap_or_default()
                 )
             });
             let errors = diagnostics
@@ -358,6 +374,30 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
         }
     }
     Ok(code)
+}
+
+/// 诊断所在的那一行，下面用 `^` 标出它的范围。
+fn snippet(line: &str, range: Range<usize>, number: u32) -> String {
+    let text = line.trim_start_matches('\u{feff}');
+    let bom = line.len() - text.len();
+    let line = text.trim_end_matches([' ', '\t', '\r', '\n']);
+    let start = range.start.saturating_sub(bom).min(line.len());
+    let end = range.end.saturating_sub(bom).clamp(start, line.len());
+    // 标记按显示宽度对齐，制表符照抄：它有多宽由终端决定
+    let fill = |text: &str, with: &str| {
+        let parts = text.split('\t').map(|part| with.repeat(part.width()));
+        parts.collect::<Vec<_>>().join("\t")
+    };
+    let indent = fill(&line[..start], " ");
+    let mut marks = fill(&line[start..end], "^");
+    // 空的范围、没有宽度的字符
+    if !marks.contains('^') {
+        marks = "^".to_owned();
+    }
+    // 源码里的转义序列不能传给终端
+    let shown = line.replace(|c: char| c.is_control() && c != '\t', "\u{fffd}");
+    let margin = " ".repeat(number.to_string().len());
+    format!("{number} | {shown}\n{margin} | {indent}{marks}\n")
 }
 
 /// 命令行上的一个路径。
@@ -693,5 +733,65 @@ fn describe(problem: &ImportProblem, graph: &ProjectGraph) -> String {
             }
             text
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snippet;
+
+    /// The snippet of the range between the two `|` in `source`, which is line 7.
+    fn marked(source: &str) -> String {
+        let parts: Vec<&str> = source.splitn(3, '|').collect();
+        let start = parts[0].len();
+        snippet(&parts.concat(), start..start + parts[1].len(), 7)
+    }
+
+    #[test]
+    fn marks_follow_the_display_width() {
+        for (source, indent, marks) in [
+            ("int |x|;", "    ", "^"),
+            // Wide characters before and in the range
+            ("/* 中文 */ |Missing| one;", "           ", "^^^^^^^"),
+            ("var s = |\"中文，ｱ\"|;", "        ", "^^^^^^^^^"),
+            ("\"한글\" |x|", "       ", "^"),
+            // An emoji of one and of several characters
+            ("\"😀\" |x|", "     ", "^"),
+            ("\"👨‍👩‍👧\" |x|", "     ", "^"),
+            // Combining characters have no width
+            ("\"e\u{301}\" |x|", "    ", "^"),
+            ("|\u{200b}|int x;", "", "^"),
+            // Tabs are as wide as the terminal makes them
+            ("\t中\t|x|", "\t  \t", "^"),
+            ("\tf(|a,\tb|);", "\t  ", "^^\t^"),
+            // Empty, at the end of the line, in spaces after it, over the end
+            ("int x||;", "     ", "^"),
+            ("int x||", "     ", "^"),
+            ("int x  | |  \r\n", "     ", "^"),
+            ("void |run() {  \r\n|", "     ", "^^^^^^^"),
+            ("||", "", "^"),
+            // A byte order mark is not shown, a range can start before it
+            ("\u{feff}|int| x;", "", "^^^"),
+            ("||\u{feff}int x;", "", "^"),
+        ] {
+            let shown = source.replace(['|', '\u{feff}'], "");
+            let expected = format!("7 | {}\n  | {indent}{marks}\n", shown.trim_end());
+            assert_eq!(marked(source), expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn control_characters_are_replaced() {
+        assert_eq!(
+            marked("\"\u{1b}[31m\u{7f}\u{9b}\" |x|;\r\n"),
+            "7 | \"�[31m��\" x;\n  |           ^\n"
+        );
+        // Also at the end of the line
+        assert_eq!(marked("}  |\u{b}|\r\n"), "7 | }  �\n  |    ^\n");
+    }
+
+    #[test]
+    fn the_margin_is_as_wide_as_the_number() {
+        assert_eq!(snippet("a b", 2..3, 1200), "1200 | a b\n     |   ^\n");
     }
 }

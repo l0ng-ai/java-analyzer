@@ -578,6 +578,15 @@ are not printed. [Rules](rules.md) explains the codes. The diagnostics are those
 its default settings: `@SuppressWarnings`, `//noinspection` and [`[rules]`](#rule-severities) apply, the
 editor's `diagnostics` object does not.
 
+When standard output is a terminal, each diagnostic is followed by its source line with the range marked below,
+or by the first line of a longer range. A pipe or a file gets only the lines described above.
+
+```text
+src/main/java/com/example/Main.java:12:9: error[unresolved-type] Cannot resolve type `Missing`
+12 |         Missing missing;
+   |         ^^^^^^^
+```
+
 | Exit code | Meaning |
 |---|---|
 | 0 | No errors; there may be warnings |
@@ -624,6 +633,8 @@ repos:
   Untracked files stay, so a commit that uses a class from a file you forgot to add still passes. Deleted
   files are not passed, and a commit without `.java` files skips the hook.
 - pre-commit shows the output of a hook only when it fails. Add `verbose: true` to see the warnings as well.
+- On Linux and macOS, pre-commit runs hooks in a terminal when it prints in color, so the source lines are shown
+  as well. This includes CI jobs that pass `--color=always`, as the `pre-commit/action` GitHub Action does.
 - The commit is also refused when `check` exits with 2, for example because a dependency is missing or the
   commit has only `.java` files that are in no source root. Leave templates out with `exclude`, such as
   `exclude: ^src/test/resources/`.
