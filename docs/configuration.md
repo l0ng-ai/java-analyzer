@@ -124,7 +124,8 @@ nullable-dereference = "error"
 ```
 
 The keys are the codes that `check` prints in brackets, such as `raw-type` in `warning[raw-type]`, and the
-values are `error`, `warning` and `off`. Rules that are not listed keep their severity.
+values are `error`, `warning` and `off`. [Rules](rules.md) explains each code. Rules that are not listed keep
+their severity.
 
 - `@SuppressWarnings` and `//noinspection` are applied first, so they also excuse a place from a rule that is
   an `error`.
@@ -573,9 +574,9 @@ with 123 when `check` finds an error or could not check something.
 
 Each line is `path:line:column: severity[code] message`, sorted by path and position. Paths below the
 current directory are relative to it, columns count UTF-8 bytes from 1. Hints, such as unused imports,
-are not printed. The diagnostics are those of the language server with its default settings:
-`@SuppressWarnings`, `//noinspection` and [`[rules]`](#rule-severities) apply, the editor's `diagnostics`
-object does not.
+are not printed. [Rules](rules.md) explains the codes. The diagnostics are those of the language server with
+its default settings: `@SuppressWarnings`, `//noinspection` and [`[rules]`](#rule-severities) apply, the
+editor's `diagnostics` object does not.
 
 | Exit code | Meaning |
 |---|---|

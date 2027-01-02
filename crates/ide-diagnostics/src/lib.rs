@@ -319,8 +319,6 @@ pub enum DiagnosticCode {
     DuplicateClass,
     /// `_` 用在无名变量 / 模式不允许的位置（读、赋值目标、方法形参等）
     UnderscoreNotAllowed,
-    /// 声明写在了不允许的位置（目前是方法里的注解类型声明）
-    MisplacedDeclaration,
     /// 构造器序言（`super(...)` / `this(...)` 之前）引用了正在构造的实例，或给有初值的字段赋值
     ConstructorPrologue,
     /// 包声明和文件在源码根下的目录不对应（IDEA 也会报，javac 不报）
@@ -432,7 +430,6 @@ codes! {
         NotEnclosingClass => "not-enclosing-class",
         DuplicateClass => "duplicate-class",
         UnderscoreNotAllowed => "underscore-not-allowed",
-        MisplacedDeclaration => "misplaced-declaration",
         ConstructorPrologue => "constructor-prologue",
         PackageMismatch => "package-mismatch",
         DuplicateModuleDirective => "duplicate-module-directive",

@@ -87,3 +87,17 @@ pub fn apply_rules(rules: &[Arc<Rules>], diagnostics: &mut Vec<Diagnostic>) {
         highest.is_some()
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_code_is_explained() {
+        let docs = include_str!("../../../docs/rules.md");
+        let rules = RULES.iter().map(|code| format!("### `{code}`"));
+        let errors = ERRORS.iter().map(|code| format!("| `{code}` |"));
+        let missing: Vec<_> = rules.chain(errors).filter(|e| !docs.contains(e)).collect();
+        assert!(missing.is_empty(), "add to docs/rules.md: {missing:?}");
+    }
+}

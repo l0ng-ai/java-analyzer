@@ -4,7 +4,7 @@ Every diagnostic carries a stable code, for example `unreachable-code`. The lang
 it into the `code` field of each LSP diagnostic (`source` is `java-analyzer`), so a client can
 register the diagnostics in its own inspection settings, map them onto the severities of an IDEA
 inspection profile, or import and export `inspection/*.xml` profiles, without matching on
-messages.
+messages. [Rules](rules.md) explains each code.
 
 To turn a warning or hint off for a whole project, or to report it with another severity, list its code under
 [`[rules]` in `java-analyzer.toml`](configuration.md#rule-severities). It applies to the editor and to
